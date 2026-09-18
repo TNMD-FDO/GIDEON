@@ -1,0 +1,36 @@
+# Shell scripts must check out with LF on every machine (core.autocrlf=true on
+# Windows would otherwise turn them into CRLF, which Git Bash cannot run).
+*.sh text eol=lf
+
+# The export boundary is listed in tools/exportboundary.py and held equal by tests/test_export_boundary.py.
+.scratch/ export-ignore
+docs/handoffs/ export-ignore
+docs/teach/ export-ignore
+docs/1-plans/ export-ignore
+docs/3-code-review/ export-ignore
+docs/5-tuto/ export-ignore
+docs/6-memo/ export-ignore
+.claude/ export-ignore
+CLAUDE.md export-ignore
+CONTEXT.md export-ignore
+docs/agents/ export-ignore
+skills-lock.json export-ignore
+.out-of-scope/ export-ignore
+docs/4-unit-tests/ export-ignore
+docs/release-notes/TEMPLATE.md export-ignore
+docs/box-ledger.md export-ignore
+tools/tracker.py export-ignore
+tools/cycles.py export-ignore
+tests/test_tracker.py export-ignore
+tests/test_cycles.py export-ignore
+tests/test_skills_vendored.py export-ignore
+tests/test_evidence_hygiene.py export-ignore
+tests/test_release_git.py export-ignore
+tests/test_worktree_claim.py export-ignore
+tests/test_trip.py export-ignore
+tests/test_release_export.py export-ignore
+eval/seed/prototype-qa/ export-ignore
+.github/workflows/acceptance.yml export-ignore
+.github/workflows/pin-watch.yml export-ignore
+.github/dependabot.yml export-ignore
+bin/ export-ignore
