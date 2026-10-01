@@ -1,4 +1,4 @@
-"""Append-only audit transport for §19.4.
+"""Append-only audit transport.
 
 Audit rows contain ids and identifiers only, never document or query text.
 The writer therefore sends its SQL through the Postgres container's stdin
@@ -23,7 +23,7 @@ _PSQL_FLAGS: Final[tuple[str, ...]] = ("-v", "ON_ERROR_STOP=1", "--single-transa
 
 @dataclass(frozen=True, slots=True)
 class AuditRow:
-    """One §19.4 row whose fields are identifiers rather than content."""
+    """One audit row whose fields are identifiers rather than content."""
 
     run_id: str
     kind: str
@@ -61,7 +61,10 @@ def _has_forbidden_text(value: object) -> bool:
 
 
 def _escape(value: str) -> str:
-    return value.replace("'", "''")
+    # psql applies backslash escapes inside a quoted \set argument, so a
+    # JSON escape such as \u00a7 or \" would reach the server without its
+    # backslash unless it is doubled first.
+    return value.replace("\\", "\\\\").replace("'", "''")
 
 
 def _set_variable(name: str, value: str) -> str:

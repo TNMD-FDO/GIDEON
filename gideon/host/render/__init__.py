@@ -24,6 +24,7 @@ class RenderInputs:
     release: str
     secrets: Mapping[str, str] = field(default_factory=dict)
     checkout: str = ""
+    api_sources_digest: str = ""
     no_gpu: bool = False
     build_box: bool = False
 
@@ -153,6 +154,7 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         GrafanaContactPointsArtifact,
         GrafanaDashboardsProviderArtifact,
         GrafanaDatasourcesArtifact,
+        GrafanaEvalArtifact,
         GrafanaGpuArtifact,
         GrafanaLdapArtifact,
         GrafanaOverviewArtifact,
@@ -176,6 +178,10 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         BackupTimerArtifact,
         DrillServiceArtifact,
         DrillTimerArtifact,
+        NightlyServiceArtifact,
+        NightlyTimerArtifact,
+        ProposalsTallyServiceArtifact,
+        ProposalsTallyTimerArtifact,
         ReconcileServiceArtifact,
         ReconcileTimerArtifact,
         VerifyServiceArtifact,
@@ -196,6 +202,7 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         GrafanaOverviewArtifact,
         GrafanaBackupArtifact,
         GrafanaGpuArtifact,
+        GrafanaEvalArtifact,
         PgBackRestConfArtifact(),
         CaddyfileArtifact(),
         OwuiEnvArtifact(),
@@ -211,6 +218,10 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         DrillTimerArtifact(),
         VerifyServiceArtifact(),
         VerifyTimerArtifact(),
+        NightlyServiceArtifact(),
+        NightlyTimerArtifact(),
+        ProposalsTallyServiceArtifact(),
+        ProposalsTallyTimerArtifact(),
     )
 
 

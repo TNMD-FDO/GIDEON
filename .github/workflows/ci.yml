@@ -7,7 +7,7 @@ on:
 
 jobs:
   checks:
-    # Hosted runner by design (spec §2.6): the cheap checks never need the box.
+    # Hosted runner by design: the cheap checks never need the box.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -17,17 +17,17 @@ jobs:
       - name: Install dev tools
         # The development and CI toolchain is pinned in requirements-dev.txt.
         run: python -m pip install -r requirements-dev.txt
-      - name: Host import boundary (spec §1.5 — stdlib + yaml only)
+      - name: Host import boundary (stdlib + yaml only)
         run: pytest tests/test_host_import_boundary.py
       - name: Gate
-        # ruff, mypy, then pytest, stopping at the first failure (tools/gate.py);
+        # Environment comparison, then ruff, mypy, and pytest, stopping at the first failure (tools/gate.py);
         # --all runs the cases marked slow that the local default skips.
         run: python -m tools.gate --all
 
   mirror-images:
     # The one CI step only the box can perform: copy every images.lock pin into
-    # the loopback release registry by digest (spec §1.8, §2.4). Runs only for
-    # code already on main, after the hosted checks — never pull-request code:
+    # the loopback release registry by digest. Runs only for code already on
+    # main, after the hosted checks — never pull-request code:
     # the runner is persistent and holds Docker access, and untrusted PR code
     # could compromise it (runner hardening is deferred to the public flip; the
     # private flag keeps the box jobs off the public export).
@@ -42,16 +42,15 @@ jobs:
         run: python3 -m gideon registry mirror --to 127.0.0.1:5000
       - name: Built-image contract (stdlib unittest, no pip)
         # Every built pin's digest is in the registry, its labels equal the
-        # lock's inputs, and its smoke command passes (slice-0 ticket 16) — a
-        # merge whose lock names an unbuilt digest is red here, the same day.
+        # lock's inputs, and its smoke command passes — a merge whose lock
+        # names an unbuilt digest is red here, the same day.
         run: python3 -m unittest tests/contract/built_images.py
       - name: Sanity
         run: python3 -m gideon --version
 
   frontend-contract:
-    # The Open WebUI contract (spec §3.5, ticket 23 item 11): a throwaway
-    # Postgres + frontend pair on loopback from the mirrored digests proves a
-    # hand-added Function is removed by the apply manifest and that a second
+    # The Open WebUI contract: a throwaway Postgres + frontend pair on loopback
+    # from the mirrored digests proves a hand-added Function is removed by the apply manifest and that a second
     # push changes nothing. Same trust posture as mirror-images: pushes to
     # main only, after the mirror, on the box's runner with Docker access.
     if: github.event_name == 'push' && github.event.repository.private
@@ -75,3 +74,34 @@ jobs:
       - uses: actions/checkout@v7
       - name: Search sentinel contract (stdlib unittest, no pip)
         run: python3 -m unittest tests/contract/search_sentinel.py
+
+  smoke:
+    # The push smoke: the frozen smoke slice run against the served engine on
+    # the standing gideon-ci sibling, which the tool first converges from this
+    # pushed tree, gating on a guardrail positive unblocked, a leak, an error,
+    # a frontend sample disagreeing, or a case regressed against its committed
+    # reference. It takes the engine lock first, so a busy engine is a skip
+    # (exit 0, the sibling untouched), never a red push or a disrupted run.
+    # -B keeps root's bytecode out of the runner's checkout, which its next
+    # clean could not remove; the transcript sits in the runner's temporary
+    # directory, so the checkout reads clean, and it holds ids, classes, and
+    # verdicts alone.
+    if: github.event_name == 'push' && github.event.repository.private
+    needs: search-sentinel
+    runs-on: [self-hosted, linux, x64, gpu, dl385-gen11]
+    concurrency: frontend-contract
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Smoke on the sibling
+        shell: bash
+        run: sudo python3 -B -m tools.cistack smoke 2>&1 | tee "$RUNNER_TEMP/smoke.txt"
+      - name: Job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '```text'
+            if [ -f "$RUNNER_TEMP/smoke.txt" ]; then cat "$RUNNER_TEMP/smoke.txt"; fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

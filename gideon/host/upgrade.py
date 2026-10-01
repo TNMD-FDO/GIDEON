@@ -1,4 +1,4 @@
-"""The forward release upgrade command (§2.1 and §3.6 step 7).
+"""The forward release upgrade command.
 
 Forward upgrades and rollbacks run the engine verify child after structural
 verify and before their applied audit row; a failure records the failed phase.
@@ -24,9 +24,11 @@ import yaml  # type: ignore[import-untyped]
 import gideon
 from gideon.host import audit as audit_module
 from gideon.host import backup, backupset, preflight, site, stack
+from gideon.host.checks import PreflightCheck, Severity
 from gideon.host.render.engine import ENGINE_SERVICE_NAME
 from gideon.host.report import StageResult, command_detail, print_stage, refusal
 from gideon.host.stages import aware_now, site_problem
+from gideon.host.steps import Step
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
@@ -49,14 +51,18 @@ _VERSION_ASSIGNMENT_RE: Final = re.compile(
     r"^\s*__version__\s*=\s*([\"'])([^\"']+)\1\s*$", re.MULTILINE
 )
 _HEADING_RE: Final = re.compile(r"^#{1,6}\s+", re.MULTILINE)
-_NO_BREAKING: Final = "Breaking: changelog names none."
+_NO_BREAKING: Final = "Breaking: the release notes name none."
 _PRE_RELEASE_SET_SUFFIX: Final = re.compile(r"-\d{8}T\d{6}Z$")
 
-# The standing next step by where the run failed (plan §3): before the checkout
+# The next step depends on where the run failed: before the checkout
 # nothing has moved; at the new tree's provision or preflight the product is still
 # the previous release; at or after its apply only a rollback goes back.
 _BEFORE_NEW_TREE_FIX: Final = (
     "Correct the refusal, then re-run sudo python3 -m gideon upgrade {tag}."
+)
+_PREFLIGHT_ADVISORY_FIX: Final = (
+    "The new release's provision stage converges this step after checkout, and its "
+    "preflight judges it. No operator action is needed now."
 )
 _AFTER_CHECKOUT_FIX: Final = (
     "Reboot if asked or correct the refusal, then re-run sudo python3 -m gideon upgrade "
@@ -487,40 +493,50 @@ def _breaking_text(
     *,
     checkout: Path,
     owner: _CheckoutOwner,
+    current: Version,
     tag: str,
     version: Version,
 ) -> str:
-    suffix = f"_v{version}.md"
-    try:
-        listing = _run_git(
-            io,
-            checkout,
-            owner,
-            ("ls-tree", "--name-only", tag, "docs/2-changelog/"),
+    """The ``## Breaking`` sections of the release notes the cross passes.
+
+    Each crossed major's ``v<K>.0.0`` note, then the target's own when it is a
+    later minor or patch, read from the target tag's tree in version order.
+    There is no changelog fallback: a lower tag refuses before this reader, so
+    every target it sees is ``v1.0.0`` or later, whose major note the release
+    note contract requires; the changelog is internal and not exported.
+    """
+    note_versions = [
+        Version(major, 0, 0)
+        for major in range(current.major + 1, version.major + 1)
+    ]
+    if version.minor != 0 or version.patch != 0:
+        note_versions.append(version)
+    sections: list[str] = []
+    for note_version in note_versions:
+        try:
+            shown = _run_git(
+                io,
+                checkout,
+                owner,
+                ("show", f"{tag}:docs/release-notes/v{note_version}.md"),
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if shown.returncode != 0:
+            continue
+        lines = shown.stdout.splitlines()
+        start = next((index for index, line in enumerate(lines) if line.strip() == "## Breaking"), None)
+        if start is None:
+            continue
+        end = next(
+            (index for index in range(start + 1, len(lines)) if _HEADING_RE.match(lines[index])),
+            len(lines),
         )
-    except (OSError, subprocess.SubprocessError):
-        return _NO_BREAKING
-    if listing.returncode != 0:
-        return _NO_BREAKING
-    note = next((line.strip() for line in listing.stdout.splitlines() if line.strip().endswith(suffix)), None)
-    if note is None:
-        return _NO_BREAKING
-    try:
-        shown = _run_git(io, checkout, owner, ("show", f"{tag}:{note}"))
-    except (OSError, subprocess.SubprocessError):
-        return _NO_BREAKING
-    if shown.returncode != 0:
-        return _NO_BREAKING
-    lines = shown.stdout.splitlines()
-    start = next((index for index, line in enumerate(lines) if line.strip() == "## Breaking"), None)
-    if start is None:
-        return _NO_BREAKING
-    end = next(
-        (index for index in range(start + 1, len(lines)) if _HEADING_RE.match(lines[index])),
-        len(lines),
-    )
-    section = "\n".join(lines[start:end]).strip()
-    return section or _NO_BREAKING
+        section = "\n".join(lines[start:end]).strip()
+        if section:
+            sections.append(section)
+
+    return "\n\n".join(sections) or _NO_BREAKING
 
 
 def _version_stage(
@@ -573,11 +589,14 @@ def _version_stage(
             target_from_tag,
         )
     if target_from_tag.major != current.major:
+        # The release notes are the one reader of a major's Breaking section
+        # (see _breaking_text for why the changelog is not a second).
         print(
             _breaking_text(
                 io,
                 checkout=checkout,
                 owner=owner,
+                current=current,
                 tag=tag,
                 version=target_from_tag,
             )
@@ -605,13 +624,42 @@ def _version_stage(
     )
 
 
+def _run_current_preflight(
+    child: argparse.Namespace,
+    *,
+    host: Host,
+    site_path: PathLike,
+    lock_path: PathLike | None = None,
+    models_path: PathLike | None = None,
+    egress_path: PathLike | None = None,
+    courts_path: PathLike | None = None,
+    steps: Sequence[Step] | None = None,
+    checks: Sequence[PreflightCheck] | None = None,
+) -> int:
+    """Run the current tree's checks before the new release converges the host."""
+
+    return preflight.run_preflight(
+        child,
+        host=host,
+        site_path=site_path,
+        lock_path=lock_path,
+        models_path=models_path,
+        egress_path=egress_path,
+        courts_path=courts_path,
+        steps=steps,
+        checks=checks,
+        advisory_fix=_PREFLIGHT_ADVISORY_FIX,
+        observer=getattr(child, "observe", None),
+    )
+
+
 def _default_runners(
     io: LockingHost, *, site_path: PathLike, rendered_dir: PathLike
 ) -> dict[str, Runner]:
     """The current tree's in-process commands with the keyword arguments they take."""
 
     return {
-        "preflight": lambda child: preflight.run_preflight(
+        "preflight": lambda child: _run_current_preflight(
             child, host=io, site_path=site_path
         ),
         "backup": lambda child: backup.run_backup_run(
@@ -624,6 +672,30 @@ def _runner_stage(name: str, command_path: str, code: int, fix: str) -> StageRes
     if code == 0:
         return StageResult(name, True, f"{command_path} completed", "")
     return StageResult(name, False, f"{command_path} refused (exit {code})", fix)
+
+
+def _preflight_stage(
+    code: int, observed: Sequence[preflight.ObservedRow], fix: str
+) -> StageResult:
+    """The pre-checkout row, naming the provision steps left to the new release.
+
+    An injected runner that observes nothing gets the generic forms.
+    """
+
+    result = _runner_stage("preflight", "preflight", code, fix)
+    warned = [
+        row.name
+        for row in observed
+        if row.provision_step and row.report.severity is Severity.WARN
+    ]
+    if not result.ok or not warned:
+        return result
+    noun, pronoun = ("step", "it") if len(warned) == 1 else ("steps", "them")
+    return replace(
+        result,
+        detail=f"{result.detail}; {len(warned)} unconverged provision {noun}: "
+        f"{', '.join(warned)}; the new release's provision converges {pronoun}",
+    )
 
 
 def _backup_label_pattern(tag: str) -> re.Pattern[str]:
@@ -1239,7 +1311,7 @@ def _run_rollback(
     now: datetime | None,
     audit_api: Any,
 ) -> int:
-    """Restore the pre-upgrade set and re-apply the release it describes (ADR-0005)."""
+    """Restore the pre-upgrade set and re-apply the release it describes."""
 
     tag = getattr(args, "tag", None)
     if tag is not None and (not isinstance(tag, str) or _release_tag(tag) is None):
@@ -1566,11 +1638,13 @@ def run_upgrade(
     if not version_result.ok or current_version is None or target_version is None:
         return 1
 
+    observed: list[preflight.ObservedRow] = []
     with timer.timed("preflight"):
-        current_preflight = _runner_stage(
-            "preflight",
-            "preflight",
-            phase_runners["preflight"](argparse.Namespace(command_path="preflight")),
+        current_preflight = _preflight_stage(
+            phase_runners["preflight"](
+                argparse.Namespace(command_path="preflight", observe=observed.append)
+            ),
+            observed,
             before_fix,
         )
     print_stage(current_preflight)

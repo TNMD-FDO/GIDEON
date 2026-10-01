@@ -8,10 +8,12 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
 from gideon.host import (
+    backuplock,
     egress,
     grafana,
     owui,
@@ -50,7 +52,7 @@ from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.render.owui import BREAK_GLASS
 from gideon.host.report import StageResult, command_detail, print_stage, refusal
 from gideon.host.site import SiteConfig
-from gideon.host.sysio import Host, PathLike, RealHost
+from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
@@ -147,10 +149,13 @@ _PRINTED_LOGINS: Final[Mapping[str, str]] = {
     "gideon_admin_password": BREAK_GLASS.username,
     "grafana_admin_password": GRAFANA_ADMIN_USER,
 }
-PRINT_ONCE_SUFFIX: Final = " — into the office password manager now (§1.7)."
+PRINT_ONCE_SUFFIX: Final = " — into the office password manager now."
+# An earlier tag's suffix carried a parenthesised trailer before its period;
+# the line still matches it, so a transcript from that tag is redacted too.
 PRINT_ONCE_LINE: Final = re.compile(
     r"^[^()\n]+ \([^)]*\): (?P<value>.+?)"
-    + re.escape(PRINT_ONCE_SUFFIX)
+    + re.escape(PRINT_ONCE_SUFFIX[:-1])
+    + r"(?:\s+\([^()\n]*\))?\."
     + r"$"
 )
 
@@ -352,7 +357,7 @@ def _models_stage(
     egress_path: PathLike,
     pull_models: PullModels,
 ) -> StageResult:
-    """Converge the weights tree to the profile before any service restarts (§5.4, §3.6)."""
+    """Converge the weights tree to the profile before any service restarts."""
 
     allowlist_result = egress.load_egress_allowlist(egress_path, host=io)
     if not allowlist_result.ok or allowlist_result.allowlist is None:
@@ -895,6 +900,16 @@ def _applied_units(context: _ApplyContext, suffix: str) -> set[str]:
     }
 
 
+def _never_loaded(io: Host, unit: str) -> bool:
+    """Whether systemd knows no unit of this name, so it is already disabled."""
+
+    try:
+        result = io.run(["systemctl", "show", "--property=LoadState", "--value", unit])
+    except OSError:
+        return False
+    return result.returncode == 0 and result.stdout.strip() == "not-found"
+
+
 def _timers_stage(
     io: Host, rendered_dir: PathLike, context: _ApplyContext
 ) -> StageResult:
@@ -903,8 +918,10 @@ def _timers_stage(
     A timer refuses to start unless the service it triggers is a loaded unit,
     so services are linked (``systemctl link`` is idempotent) before any timer
     is enabled; units the previous apply rendered and this one does not are
-    disabled first.  An absolute path to ``enable`` links and enables in one
-    idempotent call.
+    disabled first.  A stale unit systemd has never loaded here — an applied
+    record restored from a host of another kind names units this host never
+    linked — counts as disabled; any other disable failure refuses.  An
+    absolute path to ``enable`` links and enables in one idempotent call.
     """
 
     service_paths = _rendered_units(context, ".service")
@@ -932,7 +949,7 @@ def _timers_stage(
         failure = run_systemctl(
             ["systemctl", "disable", "--now", unit], unit, "disable", f"journalctl -u {unit}"
         )
-        if failure is not None:
+        if failure is not None and not _never_loaded(io, unit):
             return failure
     rendered_root = Path(rendered_dir)
     for relative_path in service_paths:
@@ -1102,7 +1119,7 @@ def converge(
 def run_apply(
     args: object,
     *,
-    host: Host | None = None,
+    host: LockingHost | None = None,
     rendered_dir: PathLike = _RENDERED_DIR,
     site_path: PathLike = _SITE_PATH,
     lock_path: PathLike | None = None,
@@ -1115,6 +1132,7 @@ def run_apply(
     clock: Callable[[], float] = time.monotonic,
     client_factory: Callable[..., owui.Client] | None = None,
     grafana_client_factory: Callable[..., grafana.Client] | None = None,
+    now: datetime | None = None,
 ) -> int:
     """Run the ordered render/apply/verify stages."""
 
@@ -1124,9 +1142,25 @@ def run_apply(
         print(refusal("apply", "root is required.", _ROOT_FIX), file=sys.stderr)
         return 1
     preconditions_result = preconditions(io)
-    print_stage(preconditions_result)
     if not preconditions_result.ok:
+        print_stage(preconditions_result)
         return 1
+
+    lock_claim = backuplock.claim(
+        io,
+        command="gideon apply",
+        now=now if now is not None else datetime.now(UTC),
+    )
+    if lock_claim.refusal is not None:
+        print_stage(lock_claim.refusal)
+        return 1
+    preconditions_result = StageResult(
+        preconditions_result.name,
+        True,
+        f"{preconditions_result.detail}; {lock_claim.detail}",
+        preconditions_result.fix,
+    )
+    print_stage(preconditions_result)
 
     checkout = Path(__file__).parents[2] if root is None else Path(root)
     actual_lock = checkout / "host.lock" if lock_path is None else lock_path
@@ -1135,18 +1169,21 @@ def run_apply(
     actual_egress = (
         checkout / "config" / "egress.yaml" if egress_path is None else egress_path
     )
-    return converge(
-        io,
-        rendered_dir=rendered_dir,
-        site_path=site_path,
-        lock_path=actual_lock,
-        images_path=actual_images,
-        models_path=actual_models,
-        egress_path=actual_egress,
-        pull_models=pull_models or weights.pull_profile,
-        root=checkout,
-        sleep=sleep,
-        clock=clock,
-        client_factory=client_factory,
-        grafana_client_factory=grafana_client_factory,
-    )
+    try:
+        return converge(
+            io,
+            rendered_dir=rendered_dir,
+            site_path=site_path,
+            lock_path=actual_lock,
+            images_path=actual_images,
+            models_path=actual_models,
+            egress_path=actual_egress,
+            pull_models=pull_models or weights.pull_profile,
+            root=checkout,
+            sleep=sleep,
+            clock=clock,
+            client_factory=client_factory,
+            grafana_client_factory=grafana_client_factory,
+        )
+    finally:
+        backuplock.release_claim(io, lock_claim)

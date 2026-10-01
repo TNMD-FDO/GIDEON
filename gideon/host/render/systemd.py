@@ -14,10 +14,26 @@ _DRILL_SERVICE_TEMPLATE = "systemd/gideon-backup-drill.service.tmpl"
 _DRILL_TIMER_TEMPLATE = "systemd/gideon-backup-drill.timer.tmpl"
 _VERIFY_SERVICE_TEMPLATE = "systemd/gideon-backup-verify.service.tmpl"
 _VERIFY_TIMER_TEMPLATE = "systemd/gideon-backup-verify.timer.tmpl"
+_NIGHTLY_SERVICE_TEMPLATE = "systemd/gideon-eval-nightly.service.tmpl"
+_NIGHTLY_TIMER_TEMPLATE = "systemd/gideon-eval-nightly.timer.tmpl"
+_PROPOSALS_TALLY_SERVICE_TEMPLATE = "systemd/gideon-proposals-tally.service.tmpl"
+_PROPOSALS_TALLY_TIMER_TEMPLATE = "systemd/gideon-proposals-tally.timer.tmpl"
 
 RECONCILE_CALENDAR: Final = "*-*-* 03:00:00"
 BACKUP_CALENDAR: Final = "*-*-* 01:00:00"
 VERIFY_ALL_CALENDAR: Final = "Sat *-01,04,07,10-8..14 04:00:00"
+# The box ledger's earliest GIDEON hour: general-smoke's measured nine minutes
+# and guardrails' four hours end near 01:30, the 01:00 backup shares the disk
+# and not the engine, and the rest of the night before 06:00 is a hand run's.
+NIGHTLY_CALENDAR: Final = "*-*-* 21:00:00"
+# After the quiet window's 06:00 close, so Monday's message reads that morning's count.
+PROPOSALS_TALLY_CALENDAR: Final = "*-*-* 07:00:00"
+NIGHTLY_SUITES: Final = ("general-smoke", "guardrails")
+# The build box alone runs this line with `-`, so a failed pair never fails the unit.
+NIGHTLY_CHALLENGER_COMMAND: Final = "eval run --challenger --stack ci --kind nightly"
+# Ten hours, 21:00 to 06:00 plus the last judge readings and one turn's bound:
+# a backstop the command's own 06:00 deadline is meant to make unreachable.
+NIGHTLY_TIMEOUT_START_SECONDS: Final = 36000
 
 DRILL_CALENDAR: Final[Mapping[str, str]] = {
     "1w": "Sat *-*-* 04:00:00",
@@ -149,4 +165,66 @@ class VerifyTimerArtifact(_SystemdArtifact):
     def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
         substitutions = dict(super()._substitutions(inputs))
         substitutions["calendar"] = _calendar_with_zone(VERIFY_ALL_CALENDAR, inputs)
+        return substitutions
+
+
+class NightlyServiceArtifact(_SystemdArtifact):
+    """Render the nightly eval suites and the build box's third challenger line."""
+
+    name = "gideon-eval-nightly-service"
+    relative_path = "systemd/gideon-eval-nightly.service"
+    template_paths = (_NIGHTLY_SERVICE_TEMPLATE,)
+
+    def applies(self, inputs: RenderInputs) -> bool:
+        """Omit the service on no-GPU hosts, where its suites would refuse."""
+
+        return not inputs.no_gpu
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["challenger_line"] = (
+            f"ExecStart=-/usr/bin/python3 -m gideon {NIGHTLY_CHALLENGER_COMMAND}\n"
+            if inputs.build_box
+            else ""
+        )
+        substitutions["timeout_start_seconds"] = str(NIGHTLY_TIMEOUT_START_SECONDS)
+        return substitutions
+
+
+class NightlyTimerArtifact(_SystemdArtifact):
+    """Render the office-zoned nightly timer for the eval suites."""
+
+    name = "gideon-eval-nightly-timer"
+    relative_path = "systemd/gideon-eval-nightly.timer"
+    template_paths = (_NIGHTLY_TIMER_TEMPLATE,)
+
+    def applies(self, inputs: RenderInputs) -> bool:
+        """Omit the timer on no-GPU hosts so it never starts a refusing service."""
+
+        return not inputs.no_gpu
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["calendar"] = _calendar_with_zone(NIGHTLY_CALENDAR, inputs)
+        return substitutions
+
+
+class ProposalsTallyServiceArtifact(_SystemdArtifact):
+    """Render the daily proposals tally service on every host."""
+
+    name = "gideon-proposals-tally-service"
+    relative_path = "systemd/gideon-proposals-tally.service"
+    template_paths = (_PROPOSALS_TALLY_SERVICE_TEMPLATE,)
+
+
+class ProposalsTallyTimerArtifact(_SystemdArtifact):
+    """Render the persistent office-zoned proposals tally timer."""
+
+    name = "gideon-proposals-tally-timer"
+    relative_path = "systemd/gideon-proposals-tally.timer"
+    template_paths = (_PROPOSALS_TALLY_TIMER_TEMPLATE,)
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["calendar"] = _calendar_with_zone(PROPOSALS_TALLY_CALENDAR, inputs)
         return substitutions

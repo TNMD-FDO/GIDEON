@@ -8,13 +8,29 @@ from gideon.host import weights
 from gideon.host.images import ImagePin, RegistryTarget, parse_registry, reference
 from gideon.host.models import GIGABYTE, HardwareProfile, ModelPin
 from gideon.host.render import Artifact, RenderInputs
+from gideon.host.render.api import (
+    API_CHAT_HEADER,
+    API_HEALTH_PATH,
+    API_IMAGE_NAME,
+    API_MOUNT_TARGET,
+    API_SECRET_NAME,
+    API_SERVICE_NAME,
+    API_SOURCE_HEADER,
+    API_WORKING_DIRECTORY,
+    api_enabled,
+)
 from gideon.host.render.engine import (
     ENGINE_PORT,
     ENGINE_SECRET_NAME,
     ENGINE_SERVICE_NAME,
+    engine_base_url,
 )
 from gideon.host.render.grafana import DASHBOARDS_MOUNT, GRAFANA_ADMIN_USER
-from gideon.host.render.owui import PERMISSIONS_TEMPLATE, owui_environment
+from gideon.host.render.owui import (
+    EVAL_IDENTITY,
+    PERMISSIONS_TEMPLATE,
+    owui_environment,
+)
 from gideon.host.render.pgbackrest import (
     PG_BACKREST_CONF_PATH,
     PGDATA,
@@ -31,8 +47,11 @@ from gideon.host.render.searxng import (
 )
 from gideon.host.render.yamlout import dump
 
-# The systemd collector's units: the registry and the runner exist on the
-# build box alone (slice-0 ticket 21), so every other host collects GIDEON's.
+PROJECT_NAME: Final = "gideon"
+NETWORK_NAME: Final = "gideon"
+
+# The systemd collector's units: the registry and runner exist on the build
+# box alone, so every other host collects GIDEON's.
 BUILD_BOX_UNIT_PATTERN: Final = r"^(gideon-registry|actions\.runner\..+|gideon-.*)\.service$"
 UNIT_PATTERN: Final = r"^gideon-.*\.service$"
 
@@ -61,17 +80,16 @@ OWUI_HEALTHCHECK: Mapping[str, object] = {
     "retries": 5,
     "start_period": "120s",
 }
-# The frontend's command (slice-1 ticket 69): the image declares no entrypoint
-# and its command is ``bash start.sh``, whose script hands any container
-# argument to uvicorn *in place of* its own defaults, so the two defaults are
-# restated before ``--no-access-log``.  The flag empties the access logger's
+# The frontend's command: the image declares no entrypoint and its command is
+# ``bash start.sh``, whose script hands any container argument to uvicorn
+# *in place of* its own defaults, so the two defaults are restated before
+# ``--no-access-log``. The flag empties the access logger's
 # handlers and stops its propagation, and it holds only because the rendered
 # ``AUDIT_UVICORN_LOGGER_NAMES`` (render/owui.py) keeps the frontend's startup
 # from re-attaching a handler there — each connection asks that logger for
-# handlers once, when it opens.  The pinned image's and uvicorn's facts are
-# docs/research/ingress-log-filter-and-frontend-access-line.md §B4, §C1–C2,
-# re-read at a frontend bump (ticket 41's runbook step); the drill's frontend
-# shares it.  exempt: no figure — a decision.
+# handlers once, when it opens. The frontend details are re-read at a frontend
+# bump, and the drill's frontend shares the command.
+# exempt: no figure — a decision.
 OWUI_COMMAND: Final[tuple[str, ...]] = (
     "bash",
     "start.sh",
@@ -84,12 +102,11 @@ OWUI_COMMAND: Final[tuple[str, ...]] = (
 OWUI_ENV_FILE: tuple[Mapping[str, str], ...] = (
     {"path": "/etc/gideon/rendered/open-webui/env", "format": "raw"},
 )
-# SearXNG (§15, [06] item 9) runs as shipped — the pinned image's entrypoint,
+# SearXNG runs as shipped — the pinned image's entrypoint,
 # default user, and command untouched — on the Compose network alone, and is
-# present iff web.search is on.  The image declares no HEALTHCHECK and carries
-# wget but no curl (docs/research/searxng-service-and-owui-search.md §3); the
-# bounds are starting values (ADR-0017), the start period the seconds granian
-# takes to serve /healthz on the box.
+# present iff web.search is on. The image declares no HEALTHCHECK and carries
+# wget but no curl. These are starting bounds; the start period is the seconds
+# Granian takes to serve /healthz on the box.
 SEARXNG_HEALTHCHECK: Final[Mapping[str, object]] = {
     "test": [
         "CMD",
@@ -104,10 +121,26 @@ SEARXNG_HEALTHCHECK: Final[Mapping[str, object]] = {
     "retries": 3,
     "start_period": "30s",
 }
+# The API image carries Python but no curl, so its healthcheck uses the
+# standard-library client; these are SearXNG's starting bounds. exempt: the
+# service is expected to become ready in a second or two.
+API_HEALTHCHECK: Final[Mapping[str, object]] = {
+    "test": [
+        "CMD",
+        "python",
+        "-c",
+        "import urllib.request; urllib.request.urlopen("
+        f"'http://127.0.0.1:{ENGINE_PORT}{API_HEALTH_PATH}', timeout=4).read()",
+    ],
+    "interval": "30s",
+    "timeout": "5s",
+    "retries": 3,
+    "start_period": "30s",
+}
 
 # vLLM v0.27.1's image supplies ``[vllm, serve]`` as its entrypoint and no
-# command.  The wrapper replaces that entrypoint so the Compose secret is read
-# before the same server is exec'd (docs/research/vllm-engine-service.md §1, §3).
+# command. The wrapper replaces that entrypoint to read the mounted API-key
+# file before execing the same server.
 ENGINE_READY_SECONDS: Final = 900
 ENGINE_SERVER: Final = "vllm serve"
 ENGINE_USAGE_SWITCHES: Final[Mapping[str, str]] = {
@@ -115,11 +148,11 @@ ENGINE_USAGE_SWITCHES: Final[Mapping[str, str]] = {
     "DO_NOT_TRACK": "1",
 }
 # The engine's two probes — the container healthcheck's path below and
-# Prometheus's default metrics path — are the lines vLLM's access log excludes
-# (slice-1 ticket 51): render provisions both probes, so render silences what
-# it causes, and a turn's own request line keeps its shape.  The option takes
-# one comma-separated string on v0.27.1, never two arguments
-# (docs/research/vllm-engine-service.md §11).  exempt: no figure — a decision.
+# Prometheus's default metrics path — are the lines vLLM's access log excludes:
+# render provisions both probes, so render silences what it causes, and a
+# turn's own request line keeps its shape. The option takes one
+# comma-separated string on v0.27.1, never two arguments.
+# exempt: no figure — a decision.
 ENGINE_HEALTH_PATH: Final = "/health"
 ENGINE_ACCESS_LOG_EXCLUDED_PATHS: Final[tuple[str, ...]] = (ENGINE_HEALTH_PATH, "/metrics")
 ENGINE_HEALTHCHECK: Mapping[str, object] = {
@@ -243,13 +276,12 @@ def searxng_service(
     upstream's own Compose file runs it), no ``depends_on`` either way (a
     search is a per-turn call, and the frontend must start without it).
     The settings file is a read-only bind mount at the entrypoint's config
-    path, which leaves an existing file untouched (the note's §2); the
-    signing key and any proxy ride the env file, never the settings.  The
-    access log is granian's default off, pinned by name so no request line
-    carrying a query URL is ever written ([22] item 15; the note's §5e).  The
-    logging file separately sets SearXNG's network logger to ERROR: access-log
-    off controls request lines, while this file suppresses application warning
-    lines that carry a failed request URL (research note §B2, §B3, and §B7.4).
+    path, which leaves an existing file untouched; the signing key and any
+    proxy ride the env file, never the settings. The access log is Granian's
+    default off, pinned by name so no request line carrying a query URL is
+    ever written. The logging file separately sets SearXNG's network logger
+    to ERROR: access-log off controls request lines, while this file suppresses
+    application warning lines that carry a failed request URL.
     """
 
     return {
@@ -266,6 +298,55 @@ def searxng_service(
             f"/etc/gideon/rendered/searxng/logging.json:{SEARXNG_LOGGING_PATH}:ro",
         ],
         "healthcheck": dict(SEARXNG_HEALTHCHECK),
+        "networks": ["gideon"],
+    }
+
+
+def api_service(inputs: RenderInputs, target: RegistryTarget) -> Mapping[str, object]:
+    """Build the API service from the applying checkout's mounted package.
+
+    It has no ports: callers reach it on the Compose network. The read-only
+    mount is the tree that applied this render, and the label is what causes
+    the service to be recreated when its declared code moves.
+    """
+
+    if not inputs.checkout:
+        raise ValueError(
+            "Render input checkout is empty; the gideon-api service needs the "
+            "release checkout's absolute path. Re-run render with a checkout."
+        )
+    if not inputs.api_sources_digest:
+        raise ValueError(
+            "Render input api_sources_digest is empty; the gideon-api service's "
+            "label needs the digest of its declared sources. Re-run render from a "
+            "release checkout, whose loader gathers it."
+        )
+    return {
+        "image": reference(target, image_pin(inputs, API_IMAGE_NAME)),
+        "restart": "unless-stopped",
+        "environment": {
+            "GIDEON_ENGINE_URL": engine_base_url(),
+            "GIDEON_ENGINE_API_KEY_FILE": f"/run/secrets/{ENGINE_SECRET_NAME}",
+            "GIDEON_API_KEY_FILE": f"/run/secrets/{API_SECRET_NAME}",
+            "GIDEON_API_PORT": str(ENGINE_PORT),
+            "GIDEON_SOURCE_HEADER": API_SOURCE_HEADER,
+            "GIDEON_EVAL_IDENTITY": EVAL_IDENTITY.email,
+            "GIDEON_CHAT_HEADER": API_CHAT_HEADER,
+            "TZ": inputs.site.office.timezone,
+        },
+        "command": ["python", "-m", "gideon.api"],
+        "working_dir": API_WORKING_DIRECTORY,
+        "volumes": [
+            f"{inputs.checkout}/gideon:{API_MOUNT_TARGET}:ro",
+        ],
+        "group_add": [str(inputs.facts.service_gid)],
+        "secrets": [
+            ENGINE_SECRET_NAME,
+            API_SECRET_NAME,
+            "postgres_gideon_audit_password",
+        ],
+        "labels": {"org.gideon.api-sources-digest": inputs.api_sources_digest},
+        "healthcheck": dict(API_HEALTHCHECK),
         "networks": ["gideon"],
     }
 
@@ -536,7 +617,7 @@ def _compose_document(inputs: RenderInputs) -> Mapping[str, object]:
                 "/data/bulk/openwebui:/app/backend/data",
                 "/etc/gideon/ca.pem:/etc/gideon/ca.pem:ro",
             ],
-            "secrets": ["webui_secret_key", "postgres_gideon_audit_password"],
+            "secrets": ["webui_secret_key"],
             "healthcheck": dict(OWUI_HEALTHCHECK),
             "networks": ["gideon"],
         },
@@ -599,7 +680,12 @@ def _compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     # both directions, before the marker and the site gate which ones this
     # host runs: the lock is release content, complete everywhere, so a no-GPU
     # host or a search-off site refuses the same lock a GPU host would.
-    known_services = (*services, ENGINE_SERVICE_NAME, SEARXNG_SERVICE_NAME)
+    known_services = (
+        *services,
+        ENGINE_SERVICE_NAME,
+        SEARXNG_SERVICE_NAME,
+        API_SERVICE_NAME,
+    )
     unknown_services = tuple(
         row.service for row in inputs.profile.memory if row.service not in known_services
     )
@@ -622,6 +708,7 @@ def _compose_document(inputs: RenderInputs) -> Mapping[str, object]:
             f"{names}. Add {rows} to models.lock, then re-run render."
         )
     engine = None if inputs.no_gpu else engine_service(inputs, target)
+    api = api_service(inputs, target) if api_enabled(inputs.no_gpu) else None
 
     ordered: dict[str, object] = {}
     for name, service in services.items():
@@ -629,6 +716,8 @@ def _compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         if name == "open-webui":
             if engine is not None:
                 ordered[ENGINE_SERVICE_NAME] = engine
+            if api is not None:
+                ordered[API_SERVICE_NAME] = api
             if search_enabled(inputs):
                 ordered[SEARXNG_SERVICE_NAME] = searxng_service(inputs, target)
     services = ordered
@@ -637,6 +726,10 @@ def _compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         secrets[ENGINE_SECRET_NAME] = {
             "file": f"/etc/gideon/secrets/{ENGINE_SECRET_NAME}"
         }
+        if api is not None:
+            secrets[API_SECRET_NAME] = {
+                "file": f"/etc/gideon/secrets/{API_SECRET_NAME}"
+            }
     else:
         # No engine and no GPU exporter are rendered on a no-GPU host; their
         # pins stay required and mirrored, but the existing exporter entry is
@@ -644,7 +737,7 @@ def _compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         del services["dcgm-exporter"]
     # Every rendered service carries its row's limit, applied here in one place
     # after the marker and the site have settled which services this host runs.
-    # §7.6's key is mem_limit, not deploy.resources.limits.memory, and the value
+    # The key is mem_limit, not deploy.resources.limits.memory, and the value
     # is an exact byte count: Compose reads a g suffix as binary, 7.4 % over the
     # lock's decimal-gigabyte unit.
     limited: dict[str, object] = {}
@@ -653,9 +746,9 @@ def _compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         limited[name] = {**service, "mem_limit": memory_limit_bytes(inputs.profile, name)}
     services = limited
     return {
-        "name": "gideon",
+        "name": PROJECT_NAME,
         "services": services,
-        "networks": {"gideon": {}},
+        "networks": {NETWORK_NAME: {}},
         "volumes": {"caddy_data": {}, "caddy_config": {}},
         "secrets": secrets,
     }

@@ -1,4 +1,4 @@
-"""Truth tables for the install-time preflight checks (spec §1.5, §2.3)."""
+"""Truth tables for install-time preflight and egress checks."""
 
 import dataclasses
 import os
@@ -17,7 +17,11 @@ from gideon.host.checks.artifacts import (
     JurisdictionCheck,
     OsKernelCheck,
 )
-from gideon.host.checks.capacity import DataVolumeCheck
+from gideon.host.checks.capacity import (
+    DATA_DF_ARGV,
+    DataVolumeCheck,
+    parse_size_and_available,
+)
 from gideon.host.checks.network import (
     PROBE_TIMEOUT_SECONDS,
     EgressCheck,
@@ -26,6 +30,7 @@ from gideon.host.checks.network import (
     PortsCheck,
 )
 from gideon.host.checks.services import BackupSshCheck, LdapCheck, SmtpCheck
+from gideon.host.courts import Court, CourtMap, CourtSource
 from gideon.host.egress import EgressAllowlist, EgressGroup, EgressHost
 from gideon.host.ldap import ldapsearch_argv
 from gideon.host.lock import load_host_lock
@@ -40,6 +45,30 @@ LOCK = _LOCK
 _MODELS = load_models_lock("models.lock").lock
 assert _MODELS is not None
 MODELS = _MODELS
+
+COURTS = CourtMap(
+    source=CourtSource(
+        file="courts-2099-01-02.csv.bz2",
+        date="2099-01-02",
+        sha256="f" * 64,
+        rows=5,
+        levels={
+            "scotus": 0,
+            "circuit": 1,
+            "district": 1,
+            "state_supreme": 1,
+            "state_appellate": 1,
+            "other": 0,
+        },
+    ),
+    courts={
+        "fx-circuit": Court("fx-circuit", "fx-circuit", None, "circuit", "Fictitious Circuit"),
+        "fx-district": Court("fx-district", "fx-circuit", "TN", "district", "Fictitious District"),
+        "fx-state": Court("fx-state", "fx-circuit", "TN", "state_supreme", "Fictitious Supreme Court"),
+        "fx-app": Court("fx-app", "fx-circuit", "TN", "state_appellate", "Fictitious Appellate Court"),
+        "fx-other": Court("fx-other", None, None, "other", "Fictitious Other Court"),
+    },
+)
 
 SITE_TEMPLATE = """\
 office:
@@ -69,6 +98,20 @@ def make_site(*, states: str = "", smtp_user: str | None = None, extra: str = ""
         states=states,
         smtp_user_line=f"    user: {smtp_user}\n" if smtp_user is not None else "",
         extra=extra,
+    )
+    host = FakeHost(files={"/tmp/site.yaml": text})
+    result = load_site(Path("/tmp/site.yaml"), host=host)
+    assert result.config is not None, render_errors(result.errors)
+    return result.config
+
+
+def make_jurisdiction_site(
+    *, circuit: str = "fx-circuit", district: str = "fx-district", states: str = ""
+):
+    text = SITE_TEMPLATE.format(states=states, smtp_user_line="", extra="")
+    text = text.replace(
+        "circuit: ca6, districts: [tnmd]",
+        f"circuit: {circuit}, districts: [{district}]",
     )
     host = FakeHost(files={"/tmp/site.yaml": text})
     result = load_site(Path("/tmp/site.yaml"), host=host)
@@ -197,6 +240,7 @@ def context(
     site=None,
     lock=None,
     models=None,
+    courts=None,
     *,
     no_gpu: bool = False,
 ) -> PreflightContext:
@@ -206,6 +250,7 @@ def context(
         models=models or MODELS,
         site=site or make_site(),
         egress=ALLOWLIST,
+        courts=courts or COURTS,
         no_gpu=no_gpu,
     )
 
@@ -247,7 +292,7 @@ class Registry(unittest.TestCase):
 
 
 class Egress(unittest.TestCase):
-    """§2.3: probe both pre-install groups plus the site registry host."""
+    """The check probes both pre-install egress groups and the site's registry host."""
 
     REGISTRY_PROBE = probe_argv("https://ghcr.io/v2/")
 
@@ -309,6 +354,7 @@ class Egress(unittest.TestCase):
             models=MODELS,
             site=make_site(),
             egress=allowlist,
+            courts=COURTS,
             no_gpu=False,
         )
         report = EgressCheck().run(preflight_context)
@@ -334,6 +380,7 @@ class Egress(unittest.TestCase):
         self.assertIn("a.example", report.detail)
         self.assertIn("b.example", report.detail)
         self.assertIn("egress_proxy", report.fix)
+        self.assertIn("docs/runbooks/release-files.md §5", report.fix)
 
     def test_corpus_group_is_not_probed_pre_install(self) -> None:
         host = FakeHost(commands=self.outcomes())
@@ -503,7 +550,7 @@ class Hostname(unittest.TestCase):
         report = HostnameCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
         self.assertIn("gideon.test", report.detail)
-        self.assertIn("§3.6", report.fix)
+        self.assertIn("docs/runbooks/office-services-setup.md §2", report.fix)
 
 
 class Ntp(unittest.TestCase):
@@ -514,7 +561,7 @@ class Ntp(unittest.TestCase):
         self.assertEqual(NtpCheck().run(context(host)).severity, Severity.PASS)
 
     def test_unsynchronized_warns_not_refuses(self) -> None:
-        """§1.5 warn table: NTP unsynced warns."""
+        """An unsynchronized NTP clock produces a warning."""
 
         host = FakeHost(commands={self.TIMEDATECTL: completed(self.TIMEDATECTL, "no\n")})
         report = NtpCheck().run(context(host))
@@ -523,7 +570,7 @@ class Ntp(unittest.TestCase):
 
 
 class DataVolume(unittest.TestCase):
-    DF = ("df", "-B1", "--output=size,avail", "/data")
+    DF = DATA_DF_ARGV
 
     def host(self, size: int | None, available: int = 10_000) -> FakeHost:
         if size is None:
@@ -539,6 +586,7 @@ class DataVolume(unittest.TestCase):
         self.assertIn(format_gb(size), report.detail)
         self.assertIn(f"{MODELS.profiles[0].requires.data_volume_gb} GB", report.detail)
         self.assertIn(f"{MODELS.profiles[0].requires.data_volume_gb} GB", report.fix)
+        self.assertIn(" GB at /data, or set", report.fix)
         self.assertIn("hardware_profile", report.fix)
 
     def test_at_floor_passes_with_size_free_bytes_and_floor(self) -> None:
@@ -574,6 +622,14 @@ class DataVolume(unittest.TestCase):
         self.assertIn("skipped: no-GPU host", report.detail)
         self.assertIn(format_gb(size), report.detail)
         self.assertEqual(report.fix, "")
+
+    def test_lifted_df_parser_reads_the_last_measurement_row(self) -> None:
+        self.assertEqual(parse_size_and_available(" Size Avail\n123 45\n"), (123, 45))
+
+    def test_lifted_df_parser_refuses_malformed_or_negative_values(self) -> None:
+        for output in ("", "Size Avail\n", "Size Avail\n1 two\n", "Size Avail\n-1 2\n"):
+            with self.subTest(output=output):
+                self.assertIsNone(parse_size_and_available(output))
 
 
 class FormatGb(unittest.TestCase):
@@ -779,7 +835,7 @@ class Ldap(unittest.TestCase):
         host = FakeHost(files=dict(self.PASSWORD))
         report = LdapCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
-        self.assertIn("§3.6", report.fix)
+        self.assertIn("docs/runbooks/office-services-setup.md §1", report.fix)
 
 
 SSH_BASE = (
@@ -818,7 +874,7 @@ class BackupSsh(unittest.TestCase):
         host = FakeHost(commands={SSH_CONNECT: completed(SSH_CONNECT, "", 255)})
         report = BackupSshCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
-        self.assertIn("§1.9", report.fix)
+        self.assertIn("docs/runbooks/office-services-setup.md §3", report.fix)
 
     def test_unwritable_path_refuses_with_path_fix(self) -> None:
         host = FakeHost(
@@ -830,7 +886,7 @@ class BackupSsh(unittest.TestCase):
         report = BackupSshCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
         self.assertIn("/volume1/backup", report.detail)
-        self.assertIn("§3.7", report.fix)
+        self.assertIn("docs/runbooks/office-services-setup.md §3", report.fix)
 
     def test_writable_path_passes(self) -> None:
         host = FakeHost(
@@ -870,7 +926,8 @@ class BackupSsh(unittest.TestCase):
         )
         self.assertEqual(
             report.fix,
-            "Install rsync and coreutils sha256sum on the backup target per the office-services runbook (§3.7), then re-run preflight.",
+            "Install rsync and coreutils sha256sum on the backup target per "
+            "docs/runbooks/office-services-setup.md §3, then re-run preflight.",
         )
 
 
@@ -955,51 +1012,104 @@ class Smtp(unittest.TestCase):
 
 
 class Jurisdiction(unittest.TestCase):
-    COURT_MAP: ClassVar[dict[str, tuple[str, ...]]] = {
-        "tenn": ("tennctapp", "tenncrimapp")
-    }
-
-    def test_without_court_data_the_check_is_inert(self) -> None:
-        report = JurisdictionCheck().run(context(FakeHost()))
-        self.assertEqual(report.severity, Severity.INERT)
-        self.assertIn("slices 2–3", report.detail)
-
     def test_known_ids_pass(self) -> None:
-        report = JurisdictionCheck({}, {"ca6", "tnmd"}).run(context(FakeHost()))
+        report = JurisdictionCheck().run(
+            context(FakeHost(), site=make_jurisdiction_site(), courts=COURTS)
+        )
         self.assertEqual(report.severity, Severity.PASS)
+        self.assertIn("2 jurisdiction id(s) resolved", report.detail)
+        self.assertIn("courts[] rules are not judged", report.detail)
+
+    def test_no_lockfile_pass_names_the_unjudged_rules(self) -> None:
+        report = JurisdictionCheck().run(
+            context(FakeHost(), site=make_jurisdiction_site())
+        )
+        self.assertEqual(report.severity, Severity.PASS)
+        self.assertIn("rules are not judged until a lockfile is installed", report.detail)
 
     def test_unknown_district_refuses_naming_it(self) -> None:
-        report = JurisdictionCheck({}, {"ca6"}).run(context(FakeHost()))
+        site = make_jurisdiction_site(district="fx-distrct")
+        report = JurisdictionCheck().run(context(FakeHost(), site=site))
         self.assertEqual(report.severity, Severity.REFUSE)
-        self.assertIn("tnmd", report.detail)
+        self.assertIn("district 'fx-distrct' (nearest 'fx-district')", report.detail)
 
     def test_unknown_state_refuses_naming_it(self) -> None:
-        """§1.5 refuse table: an unknown jurisdiction id — states included."""
+        """An unknown jurisdiction ID, including a state ID, refuses."""
 
-        site = make_site(states="tennn")
-        report = JurisdictionCheck(self.COURT_MAP, {"ca6", "tnmd"}).run(
-            context(FakeHost(), site=site)
-        )
+        site = make_jurisdiction_site(states="fx-stte")
+        report = JurisdictionCheck().run(context(FakeHost(), site=site))
         self.assertEqual(report.severity, Severity.REFUSE)
-        self.assertIn("tennn", report.detail)
+        self.assertIn("state 'fx-stte' (nearest 'fx-state')", report.detail)
+
+    def test_every_bad_id_is_reported_together(self) -> None:
+        site = make_jurisdiction_site(
+            circuit="fx-circut", district="fx-distrct", states="fx-stte"
+        )
+        report = JurisdictionCheck().run(context(FakeHost(), site=site))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        for identifier in ("fx-circut", "fx-distrct", "fx-stte"):
+            self.assertIn(identifier, report.detail)
+
+    def test_wrong_circuit_level_refuses_naming_both_levels(self) -> None:
+        site = make_jurisdiction_site(circuit="fx-district")
+        report = JurisdictionCheck().run(context(FakeHost(), site=site))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("circuit 'fx-district' is a district court, not a circuit", report.detail)
+
+    def test_wrong_district_level_refuses_naming_both_levels(self) -> None:
+        site = make_jurisdiction_site(district="fx-circuit")
+        report = JurisdictionCheck().run(context(FakeHost(), site=site))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("district 'fx-circuit' is a circuit court, not a district", report.detail)
+
+    def test_wrong_state_level_names_the_state_supreme_court(self) -> None:
+        site = make_jurisdiction_site(states="fx-app")
+        report = JurisdictionCheck().run(context(FakeHost(), site=site))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("state 'fx-app' is a state_appellate court, not a state_supreme", report.detail)
+        self.assertIn("(its state's court of last resort: 'fx-state')", report.detail)
+
+    def test_map_refusal_fix_names_the_site_key_and_map(self) -> None:
+        site = make_jurisdiction_site(district="fx-missing")
+        report = JurisdictionCheck().run(context(FakeHost(), site=site))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("/etc/gideon/site.yaml", report.fix)
+        self.assertIn("courts.yaml lists every court id with its level", report.fix)
+        self.assertTrue(report.fix.endswith("re-run preflight."))
 
     def test_state_without_installed_courts_warns_naming_the_runbook(self) -> None:
-        """§1.5 warn table: a known state whose courts are not yet in courts[]."""
+        """A known state absent from the installed courts list produces a warning."""
 
-        site = make_site(states="tenn")
-        report = JurisdictionCheck(self.COURT_MAP, {"ca6", "tnmd"}).run(
+        site = make_jurisdiction_site(states="fx-state")
+        report = JurisdictionCheck({"fx-circuit", "fx-district"}).run(
             context(FakeHost(), site=site)
         )
         self.assertEqual(report.severity, Severity.WARN)
-        self.assertIn("tenn", report.detail)
-        self.assertIn("§8.7", report.fix)
+        self.assertIn("fx-state", report.detail)
+        self.assertIn("derived corpus cut", report.fix)
 
     def test_state_with_installed_courts_passes(self) -> None:
-        site = make_site(states="tenn")
+        site = make_jurisdiction_site(states="fx-state")
         report = JurisdictionCheck(
-            self.COURT_MAP, {"ca6", "tnmd", "tennctapp", "tenncrimapp"}
+            {"fx-circuit", "fx-district", "fx-app"}
         ).run(context(FakeHost(), site=site))
         self.assertEqual(report.severity, Severity.PASS)
+
+    def test_missing_circuit_in_lockfile_refuses(self) -> None:
+        site = make_jurisdiction_site(states="fx-state")
+        report = JurisdictionCheck({"fx-district", "fx-app"}).run(
+            context(FakeHost(), site=site)
+        )
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("not in the corpus lockfile's courts[]: circuit 'fx-circuit'", report.detail)
+
+    def test_missing_district_in_lockfile_refuses(self) -> None:
+        site = make_jurisdiction_site(states="fx-state")
+        report = JurisdictionCheck({"fx-circuit", "fx-app"}).run(
+            context(FakeHost(), site=site)
+        )
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("not in the corpus lockfile's courts[]: district 'fx-district'", report.detail)
 
 
 UNAME = ("uname", "-m")
@@ -1286,7 +1396,7 @@ class DriverTested(unittest.TestCase):
         self.assertEqual(report.severity, Severity.PASS, report.detail)
 
     def test_driver_above_tested_warns(self) -> None:
-        """§1.5 warn table: driver above tested warns."""
+        """A driver above the tested version produces a warning."""
 
         tested = LOCK.driver.tested or "1000.0.0"
         next_major = int(tested.split(".", 1)[0]) + 1

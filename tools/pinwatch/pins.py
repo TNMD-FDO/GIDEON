@@ -3,21 +3,23 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Literal, cast
+from typing import cast
 
 from gideon.host import models, weights
 from gideon.host.images import (
-    BuiltImagePin as LockedBuiltImagePin,
-)
-from gideon.host.images import (
+    AptWatch,
     ImageLock,
     MirroredImagePin,
+    PypiWatch,
+)
+from gideon.host.images import (
+    BuiltImagePin as LockedBuiltImagePin,
 )
 from gideon.host.lock import HostLock
 from gideon.host.models import (
     ModelPin as LockedModelPin,
 )
-from tools.pinwatch import hub
+from tools.pinwatch import hub, pypi
 from tools.pinwatch.fetch import Fetcher, FetchError
 from tools.pinwatch.oci import (
     Reference,
@@ -31,6 +33,7 @@ from tools.pinwatch.oci import (
     resolve_digest,
     tag_shape,
 )
+from tools.pinwatch.paths import PROVENANCE_PATH, LockName
 from tools.pinwatch.skills import MATT_SOURCE, Provenance
 from tools.pinwatch.sources import (
     apt_package_versions,
@@ -43,13 +46,6 @@ from tools.pinwatch.sources import (
     ubuntu_cloud_image,
     version_tuple,
 )
-
-LockName = Literal[
-    "images.lock",
-    "host.lock",
-    "models.lock",
-    "docs/agents/tooling.md",
-]
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +96,15 @@ class Pin:
 
         raise NotImplementedError
 
+    @property
+    def note_paths(self) -> tuple[str, ...]:
+        """Return the lock paths the release note compares.
+
+        These are the owned paths unless a pin records a value the watch never writes.
+        """
+
+        return self.key_paths
+
     def resolve(self, fetcher: Fetcher) -> Bump | None:
         """Resolve this pin and return a bump when upstream has moved."""
 
@@ -138,8 +143,8 @@ def _newest_image_tag(
 ) -> str:
     """Choose a tag, breaking SearXNG's same-date ties from image metadata.
 
-    The dated-tag rule and registry-recorded tie-break belong to
-    docs/research/searxng-service-and-owui-search.md §1.
+    The dated-tag rule and the registry-recorded tie-break are those of the
+    research note verified against the SearXNG pin.
     """
 
     candidates = newest_same_shape_candidates(tags, reference.tag)
@@ -223,7 +228,7 @@ class ImagePin(Pin):
 
 @dataclass(frozen=True, slots=True)
 class BuiltImagePin(Pin):
-    """The base digest watched for a built image pin (§2.2/§2.4)."""
+    """The base digest watched for a built image pin."""
 
     image: LockedBuiltImagePin
 
@@ -231,6 +236,15 @@ class BuiltImagePin(Pin):
     def key_paths(self) -> tuple[str, ...]:
         prefix = f"images.{self.image.name}"
         return (f"{prefix}.base", f"{prefix}.base_digest")
+
+    @property
+    def note_paths(self) -> tuple[str, ...]:
+        """Add the pushed digest after the base, so a moved base tag is named first.
+
+        `inputs_digest` stays out: a rebuild that pushed the same digest pulls nothing.
+        """
+
+        return (*self.key_paths, f"images.{self.image.name}.digest")
 
     def current(self) -> str:
         return f"{self.image.base}@{self.image.base_digest}"
@@ -267,7 +281,7 @@ class BuiltImagePin(Pin):
 
 @dataclass(frozen=True, slots=True)
 class AptPackagePin(Pin):
-    """A watched Debian package version used as a built-image argument (§2.2)."""
+    """A watched Debian package version used as a built-image argument."""
 
     image: LockedBuiltImagePin
     argument: str
@@ -281,6 +295,8 @@ class AptPackagePin(Pin):
 
     def resolve(self, fetcher: Fetcher) -> Bump | None:
         watch = self.image.watch[self.argument]
+        if not isinstance(watch, AptWatch):
+            raise ValueError(f"{self.id} is not watched at an apt index")
         versions = apt_package_versions(fetcher, watch.apt_index, watch.package)
         current = self.current()
         candidate = newest(versions)
@@ -297,6 +313,43 @@ class AptPackagePin(Pin):
                 ),
             ),
             watch.apt_index,
+            True,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PypiProjectPin(Pin):
+    """A watched PyPI project release used as a built-image argument."""
+
+    image: LockedBuiltImagePin
+    argument: str
+
+    @property
+    def key_paths(self) -> tuple[str, ...]:
+        return (f"images.{self.image.name}.build_args.{self.argument}",)
+
+    def current(self) -> str:
+        return self.image.build_args[self.argument]
+
+    def resolve(self, fetcher: Fetcher) -> Bump | None:
+        watch = self.image.watch[self.argument]
+        if not isinstance(watch, PypiWatch):
+            raise ValueError(f"{self.id} is not watched on PyPI")
+        current = self.current()
+        candidate = pypi.pypi_version(fetcher, watch.project, current)
+        if candidate is None:
+            return None
+        return Bump(
+            self.id,
+            self.lock,
+            (
+                Change(
+                    f"images.{self.image.name}.build_args.{self.argument}",
+                    current,
+                    candidate,
+                ),
+            ),
+            pypi.project_page(watch.project, candidate),
             True,
         )
 
@@ -378,7 +431,7 @@ class GithubReleasePin(Pin):
 
 @dataclass(frozen=True, slots=True)
 class SkillPin(Pin):
-    """A skill-source record: a proposal a person completes on its branch (ADR-0033)."""
+    """A skill-source record: a proposal a person completes on its branch."""
 
     def upstream_url(self, value: str) -> str:
         """The upstream page for one recorded value (a tag or a commit)."""
@@ -402,7 +455,7 @@ class SkillPin(Pin):
 
 @dataclass(frozen=True, slots=True)
 class SkillBranchPin(SkillPin):
-    """The Matt Pocock ``main`` head recorded in tooling.md §2."""
+    """The upstream ``main`` commit and date in the provenance record."""
 
     commit: str
     date: str
@@ -615,8 +668,8 @@ def pin_registry(
     """Build the ordered pin registry from the four loaded records.
 
     The order is the plan's pins table: images in lock order, with each built
-    image followed by its watched arguments, then the host pins, the models,
-    and the Matt Pocock skills' record.
+    image followed by its watched apt and PyPI arguments, then the host pins,
+    the models, and the Matt Pocock skills' record.
     """
 
     pins: list[Pin] = []
@@ -625,15 +678,12 @@ def pin_registry(
             pins.append(ImagePin(f"images.{image.name}", "images.lock", image))
         elif isinstance(image, LockedBuiltImagePin):
             pins.append(BuiltImagePin(f"images.{image.name}", "images.lock", image))
-            pins.extend(
-                AptPackagePin(
-                    f"images.{image.name}.build_args.{argument}",
-                    "images.lock",
-                    image,
-                    argument,
-                )
-                for argument in image.watch
-            )
+            for argument, watch in image.watch.items():
+                pin_id = f"images.{image.name}.build_args.{argument}"
+                if isinstance(watch, AptWatch):
+                    pins.append(AptPackagePin(pin_id, "images.lock", image, argument))
+                elif isinstance(watch, PypiWatch):
+                    pins.append(PypiProjectPin(pin_id, "images.lock", image, argument))
     pins.extend(
         (
             RegistryImagePin(
@@ -696,7 +746,7 @@ def pin_registry(
             ),
             SkillBranchPin(
                 "skills.matt-pocock",
-                "docs/agents/tooling.md",
+                PROVENANCE_PATH,
                 commit=provenance.matt_commit,
                 date=provenance.matt_date,
             ),

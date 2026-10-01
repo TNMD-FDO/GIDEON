@@ -1,24 +1,22 @@
-"""The frontend contract: the apply manifest is desired state (spec §3.5, ticket 23 item 11).
+"""The frontend contract: the apply manifest is desired state.
 
 Runs on the self-hosted runner after ``mirror-images`` (never on a hosted
 runner: it needs Docker and the release registry's mirrored digests) as
 ``python3 -m unittest tests/contract/owui_apply_manifest.py`` — the file has
 no ``test_`` prefix so the hosted pytest run never collects it.  It brings up
-a throwaway Compose project (Postgres + Open WebUI on loopback) in production
-order — Postgres, ``stores.converge``, then the frontend — adds a Function by
-hand, pushes the rendered example manifest with ``owui.bootstrap``, and
-proves the hand Function is gone, the two rendered Filter Functions (the
-arithmetic guardrail and the citation stamp), both model records with
-General's attachment key, groups, and keys match, and a further push changes
-nothing. Both Functions are hand-edited, toggled, and removed through the
-frontend routes, General's attachment key is hand-dropped, and the next
-desired-state push restores all of it.
+a throwaway Compose project (Postgres, Open WebUI, and a standard-library model
+stub on loopback) in production order — Postgres, ``stores.converge``, then the
+frontend — adds a Function by hand, pushes the rendered example manifest with
+``owui.bootstrap``, and proves the hand Function is gone, the rendered branch-gate Function, both model
+records with General's empty attachment list, groups, and keys match, and a
+further push changes nothing. The rendered Function is hand-edited, toggled,
+and removed through the frontend routes, General's attachment list is
+hand-added, and the next desired-state push restores all of it.
 
 It also proves the signed-in environment facts: the rendered ``default_models``
 value and the disabled evaluation arena are visible through session-only config
 routes, survive their panel edits only until the frontend restarts, and return
-to the rendered values after restart (see
-``docs/research/owui-default-model-and-arena.md`` §§1–2, 4).
+to the rendered values after restart.
 
 Environment: ``GIDEON_CONTRACT_REGISTRY`` (default ``127.0.0.1:5000``),
 ``GIDEON_CONTRACT_PORT`` (default ``18081``).  The caller needs Docker access.
@@ -43,22 +41,27 @@ sys.path.insert(0, str(ROOT))
 import gideon.host.secrets as secret_files
 from gideon.host import owui, stores
 from gideon.host.images import load_image_lock, parse_registry, reference
+from gideon.host.models import HardwareProfile, load_models_lock, select_profile
 from gideon.host.render.engine import ENGINE_SERVICE_NAME
 from gideon.host.render.owui import (
     ALLOWED_ENDPOINTS,
-    ARITHMETIC_GUARDRAIL_ID,
     BASE_MODEL_CAPABILITIES,
     BREAK_GLASS,
-    CITATION_STAMP_ID,
     EVAL_IDENTITY,
     GENERAL_CAPABILITIES,
     GENERAL_PRESET_ID,
     SERVICE_GROUP,
 )
+from gideon.host.report import Problem
+from gideon.host.site import load_site
 from gideon.host.sysio import RealHost
+from gideon.improvement import owuifeedback
+from gideon.improvement.feedback import FeedbackReading
 
 MANIFEST = ROOT / "tests/fixtures/render/example/open-webui/manifest.yaml"
 COMPOSE_TEMPLATE = ROOT / "tests/contract/compose.yaml"
+STUB_TEMPLATE = ROOT / "tests/contract/sentinel/stub.py"
+EXAMPLE_SITE = ROOT / "config/site.example.yaml"
 REGISTRY = os.environ.get("GIDEON_CONTRACT_REGISTRY", "127.0.0.1:5000")
 PORT = int(os.environ.get("GIDEON_CONTRACT_PORT", "18081"))
 BASE_URL = f"http://127.0.0.1:{PORT}"
@@ -71,6 +74,20 @@ HAND_ADDED_FUNCTION = {
     "content": "class Filter:\n    def __init__(self):\n        pass\n\n    def inlet(self, body, __user__=None):\n        return body\n",
     "meta": {"description": "contract probe"},
 }
+
+
+def stub_model_id() -> str:
+    """Return the selected profile's generator served name for the stub."""
+
+    site_result = load_site(EXAMPLE_SITE)
+    models_result = load_models_lock(ROOT / "models.lock")
+    assert site_result.config is not None and not site_result.errors
+    assert models_result.lock is not None and not models_result.errors
+    profile = select_profile(models_result.lock, site_result.config.hardware_profile)
+    assert isinstance(profile, HardwareProfile)
+    generator = profile.model("generator")
+    assert generator is not None
+    return generator.serve.served_name
 
 
 def image_references() -> dict[str, str]:
@@ -87,6 +104,8 @@ class ContractStack:
         self.directory = Path(tempfile.mkdtemp(prefix="gideon-ci-contract-"))
         self.secrets = self.directory / "secrets"
         self.secrets.mkdir(mode=0o700)
+        self.site_path = self.directory / "site.yaml"
+        shutil.copy(EXAMPLE_SITE, self.site_path)
         # Every role the stores stage converges needs its password file, so the
         # set is derived from the release's role table — a new role (v0.0.22's
         # metrics reader) must never leave this harness behind.
@@ -102,6 +121,7 @@ class ContractStack:
             path.write_text(value + "\n")
             path.chmod(0o440)
         shutil.copy(COMPOSE_TEMPLATE, self.directory / "compose.yaml")
+        shutil.copy2(STUB_TEMPLATE, self.directory / "stub.py")
         database_url = (
             f"postgresql://openwebui:{quote(self.passwords['postgres_openwebui_password'], safe='')}"
             "@postgres:5432/openwebui"
@@ -119,6 +139,8 @@ class ContractStack:
             f"CONTRACT_PORT={PORT}\n"
             f"ALLOWED_ENDPOINTS={','.join(ALLOWED_ENDPOINTS)}\n"
             f"DEFAULT_MODELS={GENERAL_PRESET_ID}\n"
+            "STUB_MODE=ok\n"
+            f"STUB_MODEL_ID={stub_model_id()}\n"
         )
 
     def compose(self, *args: str) -> subprocess.CompletedProcess[str]:
@@ -221,7 +243,7 @@ class ApplyManifestContract(unittest.TestCase):
         assert isinstance(meta, dict)
         self.assertEqual(meta["capabilities"], dict(BASE_MODEL_CAPABILITIES))
         # Readable by every verified user but hidden from the selector: the base
-        # hop of General's access check (docs/research/owui-preset-system-prompt.md §6).
+        # hop of General's access check.
         self.assertIs(meta["hidden"], True)
         self.assertTrue(
             all(value is None for key, value in meta.items() if key not in {"capabilities", "hidden"})
@@ -246,8 +268,7 @@ class ApplyManifestContract(unittest.TestCase):
         self.assertEqual(presets.status, 200, presets.body)
         assert isinstance(presets.body, dict)
         # The admin preset listing returns General's full params and grants;
-        # the base route is separate (docs/research/owui-preset-system-prompt.md
-        # §2.1–2.3, docs/research/owui-model-record.md §1.3).
+        # the base route is separate.
         items = presets.body["items"]
         assert isinstance(items, list)
         self.assertEqual(len(items), 1)
@@ -277,6 +298,9 @@ class ApplyManifestContract(unittest.TestCase):
                 if key not in {"description", "capabilities", "suggestion_prompts", "filterIds"}
             )
         )
+        # The rendered attachment list is empty since the cutover, and the push
+        # overwrites a live one with it — the key is kept so that it does.
+        self.assertEqual(rendered_meta["filterIds"], [])
         self.assertEqual(general_meta["filterIds"], rendered_meta["filterIds"])
         grants = general["access_grants"]
         assert isinstance(grants, list)
@@ -297,6 +321,30 @@ class ApplyManifestContract(unittest.TestCase):
             self.assertIsInstance(chat, dict)
             assert isinstance(chat, dict)
             self.assertFalse(chat["web_upload"])
+            self.assertTrue(chat["rate_response"])
+
+    def _assert_live_model_listing(self, client: owui.Client, *, arena: bool = False) -> None:
+        """Hold the chat-facing listing to the stub model and General."""
+
+        listing = client.request("GET", "/api/models")
+        self.assertEqual(listing.status, 200, listing.body)
+        self.assertIsInstance(listing.body, dict)
+        assert isinstance(listing.body, dict)
+        rows = listing.body["data"]
+        self.assertIsInstance(rows, list)
+        assert isinstance(rows, list)
+        ids = {
+            row["id"]
+            for row in rows
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        }
+        expected = {stub_model_id(), GENERAL_PRESET_ID}
+        if arena:
+            self.assertEqual(len(rows), len(expected) + 1)
+            self.assertEqual(len(ids - expected), 1)
+        else:
+            self.assertEqual(ids, expected)
+            self.assertEqual(len(rows), len(expected))
 
     def _assert_manifest_function_state(self, admin: owui.Client) -> None:
         """Hold the Function listing, source row, and empty valves to the manifest."""
@@ -305,12 +353,14 @@ class ApplyManifestContract(unittest.TestCase):
         functions = document["functions"]
         assert isinstance(functions, list)
         expected_ids = [function["id"] for function in functions]
-        self.assertEqual(expected_ids, [ARITHMETIC_GUARDRAIL_ID, CITATION_STAMP_ID])
 
         listing = admin.request("GET", "/api/v1/functions/")
         self.assertEqual(listing.status, 200, listing.body)
         assert isinstance(listing.body, list)
-        self.assertEqual([row["id"] for row in listing.body], expected_ids)
+        # A set: the pinned list route's order follows neither the ids nor the
+        # push, and the inlets' running order is the frontend's own per-request
+        # sort by (priority, id).
+        self.assertEqual(sorted(row["id"] for row in listing.body), sorted(expected_ids))
 
         for expected in functions:
             assert isinstance(expected, dict)
@@ -365,20 +415,16 @@ class ApplyManifestContract(unittest.TestCase):
 
         # The eval key reaches what it is for and nothing administrative.
         eval_client = client_factory(api_key=(self.stack.secrets / "gideon_eval_api_key").read_text().strip())
-        eval_models = eval_client.request("GET", "/api/models")
-        self.assertEqual(eval_models.status, 200, eval_models.body)
-        self.assertEqual(eval_models.body, {"data": []})
+        self._assert_live_model_listing(eval_client)
         self.assertIn(eval_client.request("GET", "/api/v1/users/all").status, (401, 403))
-        # The chat-facing list is intentionally empty without an engine, while
-        # the base listing remains admin-only (docs/research/owui-model-record.md §8.3).
+        # The base listing remains admin-only.
         self.assertIn(eval_client.request("GET", "/api/v1/models/base").status, (401, 403))
         # The admin key is bound to the allowlist too.
         self.assertEqual(admin.request("GET", "/api/v1/auths/").status, 403)
 
-        # The admin model editor uses these full-column update/create routes
-        # (docs/research/owui-model-record.md §6 and §8.2); use its session,
-        # not the API key, for the hand edits.  The base record's edit flips a
-        # capability, drops `hidden`, and empties the grant list at once.
+        # The admin model editor uses full-column update and create routes; use
+        # its session, not the API key, for the hand edits. The base record's
+        # edit flips a capability, drops `hidden`, and empties the grant list.
         edited_capabilities = dict(BASE_MODEL_CAPABILITIES)
         edited_capabilities["builtin_tools"] = True
         edited = session.request(
@@ -396,9 +442,8 @@ class ApplyManifestContract(unittest.TestCase):
         )
         self.assertEqual(edited.status, 200, edited.body)
         # The update route replaces the full preset row, including params,
-        # description, grants, and the attachment key; this hand edit drops
-        # `filterIds` deliberately (docs/research/owui-preset-system-prompt.md
-        # §2.1–2.3, docs/research/owui-model-record.md §1.2, §6).
+        # description, grants, and the attachment list; this hand edit adds a
+        # stray Function id.
         edited_general = session.request(
             "POST",
             "/api/v1/models/model/update",
@@ -412,6 +457,7 @@ class ApplyManifestContract(unittest.TestCase):
                     "suggestion_prompts": [
                         {"title": ["Fictitious", "hand-edit"], "content": "hand-edited"}
                     ],
+                    "filterIds": [HAND_ADDED_FUNCTION["id"]],
                 },
                 "params": {"system": "hand-edited"},
                 "access_grants": [],
@@ -435,45 +481,27 @@ class ApplyManifestContract(unittest.TestCase):
         document = self.manifest()
         functions = document["functions"]
         assert isinstance(functions, list)
-        function = functions[0]
-        assert isinstance(function, dict)
-        function_edit = session.request(
-            "POST",
-            f"/api/v1/functions/id/{ARITHMETIC_GUARDRAIL_ID}/update",
-            {
-                **function,
-                "content": "class Filter:\n    pass\n",
-            },
-        )
-        self.assertEqual(function_edit.status, 200, function_edit.body)
-        toggled = session.request(
-            "POST", f"/api/v1/functions/id/{ARITHMETIC_GUARDRAIL_ID}/toggle"
-        )
-        self.assertEqual(toggled.status, 200, toggled.body)
-        globally_toggled = session.request(
-            "POST", f"/api/v1/functions/id/{ARITHMETIC_GUARDRAIL_ID}/toggle/global"
-        )
-        self.assertEqual(globally_toggled.status, 200, globally_toggled.body)
-
-        stamp_function = functions[1]
-        assert isinstance(stamp_function, dict)
-        stamp_edit = session.request(
-            "POST",
-            f"/api/v1/functions/id/{CITATION_STAMP_ID}/update",
-            {
-                **stamp_function,
-                "content": "class Filter:\n    pass\n",
-            },
-        )
-        self.assertEqual(stamp_edit.status, 200, stamp_edit.body)
-        stamp_toggled = session.request(
-            "POST", f"/api/v1/functions/id/{CITATION_STAMP_ID}/toggle"
-        )
-        self.assertEqual(stamp_toggled.status, 200, stamp_toggled.body)
-        stamp_globally_toggled = session.request(
-            "POST", f"/api/v1/functions/id/{CITATION_STAMP_ID}/toggle/global"
-        )
-        self.assertEqual(stamp_globally_toggled.status, 200, stamp_globally_toggled.body)
+        for function in functions:
+            assert isinstance(function, dict)
+            identifier = function["id"]
+            assert isinstance(identifier, str)
+            function_edit = session.request(
+                "POST",
+                f"/api/v1/functions/id/{identifier}/update",
+                {
+                    **function,
+                    "content": "class Filter:\n    pass\n",
+                },
+            )
+            self.assertEqual(function_edit.status, 200, function_edit.body)
+            toggled = session.request(
+                "POST", f"/api/v1/functions/id/{identifier}/toggle"
+            )
+            self.assertEqual(toggled.status, 200, toggled.body)
+            globally_toggled = session.request(
+                "POST", f"/api/v1/functions/id/{identifier}/toggle/global"
+            )
+            self.assertEqual(globally_toggled.status, 200, globally_toggled.body)
 
         stray = session.request(
             "POST",
@@ -497,14 +525,14 @@ class ApplyManifestContract(unittest.TestCase):
         self._assert_manifest_model_state(admin, users[BREAK_GLASS.email].id)
 
         # The pinned delete route answers the DELETE method alone (a POST is 405).
-        removed = session.request(
-            "DELETE", f"/api/v1/functions/id/{ARITHMETIC_GUARDRAIL_ID}/delete"
-        )
-        self.assertEqual(removed.status, 200, removed.body)
-        removed_stamp = session.request(
-            "DELETE", f"/api/v1/functions/id/{CITATION_STAMP_ID}/delete"
-        )
-        self.assertEqual(removed_stamp.status, 200, removed_stamp.body)
+        for function in functions:
+            assert isinstance(function, dict)
+            identifier = function["id"]
+            assert isinstance(identifier, str)
+            removed = session.request(
+                "DELETE", f"/api/v1/functions/id/{identifier}/delete"
+            )
+            self.assertEqual(removed.status, 200, removed.body)
         third = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
         self.assertTrue(third.ok, third.problem)
         self.assertEqual(third.removed_functions, ())
@@ -523,11 +551,12 @@ class ApplyManifestContract(unittest.TestCase):
         assert isinstance(config.body, dict)
         self.assertIsInstance(config.body["default_models"], str)
         self.assertEqual(config.body["default_models"], GENERAL_PRESET_ID)
+        features = config.body["features"]
+        self.assertIsInstance(features, dict)
+        assert isinstance(features, dict)
+        self.assertIs(features["enable_message_rating"], True)
 
-        models = admin.request("GET", "/api/models")
-        self.assertEqual(models.status, 200, models.body)
-        assert isinstance(models.body, dict)
-        self.assertEqual(models.body["data"], [])
+        self._assert_live_model_listing(admin)
 
         edited_models = admin.request(
             "POST",
@@ -539,6 +568,25 @@ class ApplyManifestContract(unittest.TestCase):
             },
         )
         self.assertEqual(edited_models.status, 200, edited_models.body)
+
+        admin_form = admin.request("GET", "/api/v1/auths/admin/config")
+        self.assertEqual(admin_form.status, 200, admin_form.body)
+        self.assertIsInstance(admin_form.body, dict)
+        assert isinstance(admin_form.body, dict)
+        edited_form = dict(admin_form.body)
+        edited_form["ENABLE_MESSAGE_RATING"] = False
+        rating_edit = admin.request(
+            "POST", "/api/v1/auths/admin/config", edited_form
+        )
+        self.assertEqual(rating_edit.status, 200, rating_edit.body)
+        edited_rating_config = admin.request("GET", "/api/config")
+        self.assertEqual(edited_rating_config.status, 200, edited_rating_config.body)
+        assert isinstance(edited_rating_config.body, dict)
+        edited_features = edited_rating_config.body["features"]
+        self.assertIsInstance(edited_features, dict)
+        assert isinstance(edited_features, dict)
+        self.assertIs(edited_features["enable_message_rating"], False)
+
         edited_config = admin.request("GET", "/api/config")
         self.assertEqual(edited_config.status, 200, edited_config.body)
         assert isinstance(edited_config.body, dict)
@@ -555,16 +603,9 @@ class ApplyManifestContract(unittest.TestCase):
         assert isinstance(arena_config.body, dict)
         self.assertTrue(arena_config.body["ENABLE_EVALUATION_ARENA_MODELS"])
 
-        # The arena entry cannot show here even with the toggle on: the pinned
-        # list builder returns an empty list before it appends the arena when
-        # there are no base models (`utils/models.py:112-114`), and this stack
-        # has no engine.  The toggle's effect on the list is the box's proof
-        # (the admin's chat-facing list before and after apply); here the
-        # config read-back is what the restart reverts.
-        enabled_models = admin.request("GET", "/api/models")
-        self.assertEqual(enabled_models.status, 200, enabled_models.body)
-        assert isinstance(enabled_models.body, dict)
-        self.assertEqual(enabled_models.body["data"], [])
+        # The live listing now proves the arena entry appears beside the stub
+        # model and General; the config read-back is what the restart reverts.
+        self._assert_live_model_listing(admin, arena=True)
 
         restarted = self.stack.compose("restart", "open-webui")
         self.assertEqual(restarted.returncode, 0, restarted.stderr)
@@ -575,14 +616,86 @@ class ApplyManifestContract(unittest.TestCase):
         self.assertEqual(restored_config.status, 200, restored_config.body)
         assert isinstance(restored_config.body, dict)
         self.assertEqual(restored_config.body["default_models"], GENERAL_PRESET_ID)
-        restored_models = admin.request("GET", "/api/models")
-        self.assertEqual(restored_models.status, 200, restored_models.body)
-        assert isinstance(restored_models.body, dict)
-        self.assertEqual(restored_models.body["data"], [])
+        restored_features = restored_config.body["features"]
+        self.assertIsInstance(restored_features, dict)
+        assert isinstance(restored_features, dict)
+        self.assertIs(restored_features["enable_message_rating"], True)
+        self._assert_live_model_listing(admin)
         restored_arena = admin.request("GET", "/api/v1/evaluations/config")
         self.assertEqual(restored_arena.status, 200, restored_arena.body)
         assert isinstance(restored_arena.body, dict)
         self.assertFalse(restored_arena.body["ENABLE_EVALUATION_ARENA_MODELS"])
+
+    def test_rating_round_trip_reads_ids_alone_and_the_export_is_refused(self) -> None:
+        """The adapter reads a user's rating as five fields; the key reaches no export."""
+
+        # Sorted after the hand-added case, whose first bootstrap asserts the
+        # mint; converged again here so the case also runs alone.
+        converged = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
+        self.assertTrue(converged.ok, converged)
+        sentinel = "FICTIONAL_FEEDBACK_BODY_SENTINEL_8K"
+        token = client_factory().signin(
+            EVAL_IDENTITY.email,
+            self.stack.passwords["gideon_eval_password"],
+        )
+        user = client_factory(token=token)
+        chat_id = "fictional-feedback-chat"
+        message_id = "fictional-feedback-message"
+        posted = user.request(
+            "POST",
+            "/api/v1/evaluations/feedback",
+            {
+                "type": "rating",
+                "data": {
+                    "rating": -1,
+                    "model_id": GENERAL_PRESET_ID,
+                    "comment": sentinel,
+                    "tags": [sentinel],
+                },
+                "meta": {
+                    "arena": False,
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "message_index": 0,
+                    "model_id": GENERAL_PRESET_ID,
+                },
+                "snapshot": {
+                    "chat": {"messages": [{"role": "user", "content": sentinel}]}
+                },
+            },
+        )
+        self.assertEqual(posted.status, 200, posted.body)
+        self.assertIsInstance(posted.body, dict)
+        assert isinstance(posted.body, dict)
+        created_at = posted.body["created_at"]
+        self.assertIs(type(created_at), int)
+
+        reading = owuifeedback.read(
+            ContractHost(), self.stack.site_path, client_factory
+        )
+        self.assertNotIsInstance(reading, Problem)
+        self.assertIsInstance(reading, FeedbackReading)
+        assert isinstance(reading, FeedbackReading)
+        self.assertEqual(len(reading.records), 1)
+        record = reading.records[0]
+        self.assertEqual(
+            (
+                record.rating,
+                record.chat_id,
+                record.message_id,
+                record.model_id,
+                record.created_at,
+            ),
+            ("down", chat_id, message_id, GENERAL_PRESET_ID, created_at),
+        )
+        self.assertNotIn(sentinel, repr(reading))
+
+        admin_key = (self.stack.secrets / "gideon_admin_api_key").read_text().strip()
+        admin_api = client_factory(api_key=admin_key)
+        exported = admin_api.request(
+            "GET", "/api/v1/evaluations/feedbacks/all/export"
+        )
+        self.assertEqual(exported.status, 403)
 
     def test_store_convergence_is_idempotent_and_the_audit_role_is_insert_only(self) -> None:
         again = stores.converge(ContractHost(), self.stack.directory, root=ROOT)

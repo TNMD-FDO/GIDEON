@@ -1,4 +1,4 @@
-# Rendered by gideon render — never hand-edit (spec §3.5). Re-run gideon apply after editing /etc/gideon/site.yaml.
+# Rendered by gideon render — never hand-edit. Re-run gideon apply after editing /etc/gideon/site.yaml.
 name: "gideon"
 services:
   caddy:
@@ -103,7 +103,7 @@ services:
       - "gideon"
     mem_limit: 3000000000
   postgres:
-    image: "127.0.0.1:5000/postgres@sha256:8f7b5321069a4d783752e99d0350eb448ec67406bb9b691ab30c622dab017ea3"
+    image: "127.0.0.1:5000/postgres@sha256:131964147511d0b6053c4fd41c95c5cb6801cb900281bdff82a62e40eca20523"
     restart: "unless-stopped"
     environment:
       POSTGRES_PASSWORD_FILE: "/run/secrets/postgres_superuser_password"
@@ -139,7 +139,7 @@ services:
       - "gideon"
     mem_limit: 20000000000
   open-webui:
-    image: "127.0.0.1:5000/open-webui@sha256:751b617714b91e4cfd0186a509c72480c858e012976103b09a30dad053c36175"
+    image: "127.0.0.1:5000/open-webui@sha256:41daa0cf2561a5d4c8d1ff31ee2a98d93ab4d3ac2605cac69366ff6a3374a933"
     restart: "unless-stopped"
     depends_on:
       postgres:
@@ -177,13 +177,14 @@ services:
       BYPASS_ADMIN_ACCESS_CONTROL: "true"
       ENABLE_API_KEYS: "true"
       ENABLE_API_KEYS_ENDPOINT_RESTRICTIONS: "true"
-      API_KEYS_ALLOWED_ENDPOINTS: "/api/v1/functions,/api/v1/models,/api/v1/groups,/api/v1/users,/api/v1/knowledge,/api/v1/auths/add,/api/chat/completions,/api/models"
+      API_KEYS_ALLOWED_ENDPOINTS: "/api/v1/functions,/api/v1/models,/api/v1/groups,/api/v1/users,/api/v1/knowledge,/api/v1/auths/add,/api/chat/completions,/api/models,/api/v1/evaluations/feedbacks/list"
       BYPASS_EMBEDDING_AND_RETRIEVAL: "true"
       BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL: "true"
       STORAGE_PROVIDER: "local"
       ENABLE_OLLAMA_API: "false"
       ENABLE_OPENAI_API: "true"
-      OPENAI_API_BASE_URLS: "http://gideon-generator:8000/v1"
+      OPENAI_API_BASE_URLS: "http://gideon-api:8000/v1"
+      ENABLE_FORWARD_USER_INFO_HEADERS: "true"
       TASK_MODEL_EXTERNAL: "gideon-generator"
       ENABLE_TITLE_GENERATION: "true"
       ENABLE_TAGS_GENERATION: "true"
@@ -193,6 +194,7 @@ services:
       ENABLE_AUTOCOMPLETE_GENERATION: "false"
       DEFAULT_MODELS: "gideon-general"
       ENABLE_WEB_SEARCH: "false"
+      ENABLE_MESSAGE_RATING: "true"
       ENABLE_EVALUATION_ARENA_MODELS: "false"
       ENABLE_VERSION_UPDATE_CHECK: "false"
       CONTENT_SECURITY_POLICY: "img-src 'self' data: blob:"
@@ -276,7 +278,7 @@ services:
       USER_PERMISSIONS_FEATURES_AUTOMATIONS: "false"
       USER_PERMISSIONS_FEATURES_WEBHOOKS: "false"
       USER_PERMISSIONS_SETTINGS_INTERFACE: "true"
-      NO_PROXY: "127.0.0.1,localhost,::1,192.168.122.1,caddy,postgres,open-webui,gideon-generator"
+      NO_PROXY: "127.0.0.1,localhost,::1,192.168.122.1,caddy,postgres,open-webui,gideon-api"
     command:
       - "bash"
       - "start.sh"
@@ -290,7 +292,6 @@ services:
       - "/etc/gideon/ca.pem:/etc/gideon/ca.pem:ro"
     secrets:
       - "webui_secret_key"
-      - "postgres_gideon_audit_password"
     healthcheck:
       test:
         - "CMD-SHELL"
@@ -363,8 +364,48 @@ services:
     networks:
       - "gideon"
     mem_limit: 32000000000
+  gideon-api:
+    image: "127.0.0.1:5000/gideon@sha256:2baac5c2bff21a6762c478b99f79a953ded02579df0a65144eaa9ca9a2d85683"
+    restart: "unless-stopped"
+    environment:
+      GIDEON_ENGINE_URL: "http://gideon-generator:8000/v1"
+      GIDEON_ENGINE_API_KEY_FILE: "/run/secrets/engine_api_key"
+      GIDEON_API_KEY_FILE: "/run/secrets/gideon_api_key"
+      GIDEON_API_PORT: "8000"
+      GIDEON_SOURCE_HEADER: "X-OpenWebUI-User-Email"
+      GIDEON_EVAL_IDENTITY: "gideon-eval@gideon.invalid"
+      GIDEON_CHAT_HEADER: "X-OpenWebUI-Chat-Id"
+      TZ: "America/Denver"
+    command:
+      - "python"
+      - "-m"
+      - "gideon.api"
+    working_dir: "/opt/gideon-src"
+    volumes:
+      - "/opt/gideon/gideon:/opt/gideon-src/gideon:ro"
+    group_add:
+      - "4242"
+    secrets:
+      - "engine_api_key"
+      - "gideon_api_key"
+      - "postgres_gideon_audit_password"
+    labels:
+      org.gideon.api-sources-digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).read()"
+      interval: "30s"
+      timeout: "5s"
+      retries: 3
+      start_period: "30s"
+    networks:
+      - "gideon"
+    mem_limit: 1000000000
   dcgm-exporter:
-    image: "127.0.0.1:5000/dcgm-exporter@sha256:613ab03c11d442fd960ff515f547e9921537454a712d08160bc8f677f89f1c35"
+    image: "127.0.0.1:5000/dcgm-exporter@sha256:148b0c025e5f2850256816fa33754fbf4733b7a086697a95613fc0ba3db5b003"
     restart: "unless-stopped"
     environment:
       TZ: "America/Denver"
@@ -394,7 +435,7 @@ services:
       - "gideon"
     mem_limit: 1000000000
   cadvisor:
-    image: "127.0.0.1:5000/cadvisor@sha256:763aecf1c32c2be8a1a75f9abfc2fc461005c9dbbaa39cb356b354aac1296dbe"
+    image: "127.0.0.1:5000/cadvisor@sha256:b8e7d1093144fd088f425ff003d75a4aa405de075db78dae3bc563730b1bd07a"
     restart: "unless-stopped"
     environment:
       TZ: "America/Denver"
@@ -449,3 +490,5 @@ secrets:
     file: "/etc/gideon/secrets/smtp_password"
   engine_api_key:
     file: "/etc/gideon/secrets/engine_api_key"
+  gideon_api_key:
+    file: "/etc/gideon/secrets/gideon_api_key"

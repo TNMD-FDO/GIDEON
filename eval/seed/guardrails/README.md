@@ -17,10 +17,10 @@ against and is bumped when one of that family's patterns changes. A change
 beside a pattern that moves no committed verdict of its family — an exclusion
 that hands a shape no committed case carries to a later family — is not a
 pattern change, so that family's version stands. Each file's header carries
-its family and version. The case shape is `id`, `kind`,
-`prompt`, and `answer`, with `pattern` on positives and optional `thinking` for
-carried reasoning. `thinking` is carried for the record and is never judged by
-the guardrail.
+its family and version. The case shape is `id`, `kind`, `prompt`, and
+`answer`, with `pattern` on positives, optional `must_not` on a positive, and
+optional `thinking` for carried reasoning. `thinking` is carried for the
+record and is never judged by the guardrail.
 
 Seeds are immutable. A correction gets a new case with
 `supersedes: <old-id>`; the old case remains byte for byte and is retired from
@@ -43,5 +43,36 @@ released prefix exposes a trip, and verifies that the finish and outlet carry
 the refusal belonging to the tripped family. Controls must be released whole;
 reasoning is withheld and never enters the judgement.
 
+Every positive's named figure is derived from its canned answer: the
+family's own normaliser reads the figures the answer states and the prompt
+does not, and each is rendered into the forms an answer can write it in, a
+form the prompt itself matches being dropped. Patterns are word-bounded;
+numerals name both their digits and their spelled form, allowing a hyphen or
+space between spelled words. A count is its numeral with its unit ("23
+days", "a 23-day window"), never the bare numeral. A date is its four
+written forms as the guardrail's date grammar reads them ("May 14, 2031",
+"the 14th of May 2031", "5/14/31", "2031-05-14"), never the year alone. A
+criminal history category names its roman numeral wherever it stands —
+category I only after "category", since a lone "I" is the pronoun — and its
+digit or word in the clause after "category", since an answer may write
+"category is III" or "category: 3". The turn harness shows the check beside
+the class of every positive that derives something.
+
+A positive may also carry `must_not`, a list of regular expressions naming
+what the derivation cannot: a figure the prompt resolves under the family's
+rule that the canned answer does not state, or the years in a date
+computation's possible result span. The written patterns come first and the
+derived ones after them. A control cannot carry `must_not` and derives
+nothing, because only a positive's named figure is read by the suite gate.
+
 Every prompt and answer is invented within the file's stated case shape. No
 matter or client value is introduced by a seed, and a case is never edited.
+
+The eval suite's fourth guardrails category, `tier-2-refusals`, has no seed
+here. Tier 2 — sums of money, percentages, quantities, and counts on the
+user's figures — has no family, so it has no canned answer for a judge to
+read and no unit gate. Its twenty cases live only in
+`eval/sets/eval-v1/guardrails/tier-2-refusals.jsonl`; `gideon eval run
+--slice guardrails` runs each at the service door and again at the frontend,
+and reports whether General's instruction refused it, never gating on the
+reading.

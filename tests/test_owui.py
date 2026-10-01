@@ -1,4 +1,4 @@
-"""The Open WebUI client, readiness wait, and the idempotent bootstrap (spec §3.5, §4.4)."""
+"""The Open WebUI client, readiness wait, and the idempotent bootstrap."""
 
 import contextlib
 import http.server
@@ -11,6 +11,7 @@ import unittest
 from collections.abc import Callable, Generator, Mapping
 from pathlib import Path
 from typing import Any, ClassVar, cast
+from unittest.mock import patch
 from urllib.parse import unquote
 
 import yaml  # type: ignore[import-untyped]
@@ -18,6 +19,7 @@ import yaml  # type: ignore[import-untyped]
 from gideon.host.owui import (
     Client,
     OwuiError,
+    OwuiTimeout,
     Response,
     bootstrap,
     ingress_client_factory,
@@ -25,9 +27,8 @@ from gideon.host.owui import (
     wait_ready,
 )
 from gideon.host.render.owui import (
-    ARITHMETIC_GUARDRAIL_ID,
+    BRANCH_GATE_ID,
     BREAK_GLASS,
-    CITATION_STAMP_ID,
     EVAL_IDENTITY,
     GENERAL_PRESET_ID,
     SERVICE_GROUP,
@@ -107,7 +108,7 @@ class Frontend:
         self.calls: list[tuple[str, str]] = []
         self.next_id = 0
         self.swallow_sync = False
-        # The live listing built from a stale cache: every entry without its attachment key.
+        # The live listing built from a stale cache: General carries a stray attachment.
         self.stale_live_models = False
 
     def fresh_id(self, prefix: str) -> str:
@@ -195,13 +196,16 @@ class Frontend:
                 del self.members[group_id]
                 return Response(200, True)
         if route == "/api/models":
-            # The merged listing (docs/research/owui-model-record.md §4): the
-            # record under `info` without its params, the preset flag by base id.
+            # The merged listing puts the record under `info` without its
+            # params, and derives the preset flag from the base id.
             entries: list[dict[str, Any]] = []
             for model in self.models:
                 info = {key: value for key, value in model.items() if key != "params"}
-                if self.stale_live_models and isinstance(info.get("meta"), dict):
-                    info["meta"] = {key: value for key, value in info["meta"].items() if key != "filterIds"}
+                if self.stale_live_models and model["id"] == GENERAL_PRESET_ID and isinstance(info.get("meta"), dict):
+                    info["meta"] = {
+                        **info["meta"],
+                        "filterIds": ["stale-filter"],
+                    }
                 entries.append(
                     {
                         "id": model["id"],
@@ -222,8 +226,7 @@ class Frontend:
                 return Response(200, (function or {}).get("valves") or {})
             return Response(200, function)
         # The pinned frontend separates preset and base rows: `/list` is the
-        # paged preset route and `/base` is the unpaged base route
-        # (docs/research/owui-model-record.md §1.2–1.3, §8).
+        # paged preset route and `/base` is the unpaged base route.
         if route == "/api/v1/models/base":
             return Response(200, [model for model in self.models if model.get("base_model_id") is None])
         if route == "/api/v1/functions/sync":
@@ -407,6 +410,12 @@ class ClientOverLoopback(unittest.TestCase):
             Client("http://127.0.0.1:1").request("GET", "/ready")
         self.assertIn("then retry", ctx.exception.fix)
 
+    def test_request_timeout_names_path_and_client_bound(self) -> None:
+        with self.assertRaises(OwuiTimeout) as ctx:
+            self.client(timeout=0.05).request("GET", "/slow")
+        self.assertIn("/slow", ctx.exception.problem)
+        self.assertIn("0.05 seconds", ctx.exception.problem)
+
     def test_credentials_never_enter_the_response_repr(self) -> None:
         response = self.client(token="t").request("GET", "/echo-auth")
         self.assertNotIn("Bearer", repr(response))
@@ -442,7 +451,7 @@ class ClientOverLoopback(unittest.TestCase):
         self.assertNotIn("body must not appear", str(ctx.exception))
 
     def test_stream_deadline_applies_to_each_read(self) -> None:
-        with self.assertRaises(OwuiError) as ctx:
+        with self.assertRaises(OwuiTimeout) as ctx:
             list(
                 self.client(timeout=2.0).stream(
                     "GET",
@@ -454,7 +463,7 @@ class ClientOverLoopback(unittest.TestCase):
         self.assertIn("then retry", ctx.exception.fix)
 
     def test_stream_deadline_already_expired_before_first_read(self) -> None:
-        with self.assertRaises(OwuiError) as ctx:
+        with self.assertRaises(OwuiTimeout) as ctx:
             list(
                 self.client().stream(
                     "GET", "/sse", deadline=10.0, monotonic=lambda: 11.0
@@ -480,6 +489,22 @@ class ClientOverLoopback(unittest.TestCase):
         default = ingress_client_factory("gideon.example", ca_path=None)(token="t")
         self.assertEqual(given._timeout, 2.0)
         self.assertEqual(default._timeout, Client("http://fake")._timeout)
+
+
+class ConnectTimeout(unittest.TestCase):
+    def test_connect_timeout_is_a_plain_error_for_requests_and_streams(self) -> None:
+        for method in ("request", "stream"):
+            with self.subTest(method=method):
+                client = Client("http://frontend.invalid", timeout=0.01)
+                with (
+                    patch("http.client.HTTPConnection.connect", side_effect=TimeoutError),
+                    self.assertRaises(OwuiError) as ctx,
+                ):
+                    if method == "request":
+                        client.request("GET", "/ready")
+                    else:
+                        list(client.stream("GET", "/sse"))
+                self.assertNotIsInstance(ctx.exception, OwuiTimeout)
 
 
 class ClientConstruction(unittest.TestCase):
@@ -570,7 +595,7 @@ class Bootstrap(unittest.TestCase):
         self.assertEqual(report.removed_groups, ("stray",))
         self.assertEqual(
             [item["id"] for item in frontend.functions],
-            [ARITHMETIC_GUARDRAIL_ID, CITATION_STAMP_ID],
+            [BRANCH_GATE_ID],
         )
         expected_models = manifest()["models"]
         assert isinstance(expected_models, list)
@@ -703,11 +728,11 @@ class Bootstrap(unittest.TestCase):
         self.assertNotIn(suggestion_text, problem)
         self.assertIn("logs open-webui", report.fix)
 
-    def test_swallowed_general_sync_with_removed_filter_ids_refuses(self) -> None:
+    def test_swallowed_general_sync_with_stray_filter_id_refuses(self) -> None:
         def mutate(model: dict[str, Any]) -> None:
             meta = model["meta"]
             assert isinstance(meta, dict)
-            del meta["filterIds"]
+            meta["filterIds"] = ["hand-added-filter"]
 
         self._assert_swallowed_general_correction_refuses(mutate, "meta.filterIds")
 
@@ -775,7 +800,7 @@ class Bootstrap(unittest.TestCase):
         self,
         mutate: Callable[[dict[str, Any]], None],
         field: str,
-        function_id: str = ARITHMETIC_GUARDRAIL_ID,
+        function_id: str = BRANCH_GATE_ID,
     ) -> None:
         frontend = Frontend()
         host = FakeHost(secrets())
@@ -809,13 +834,6 @@ class Bootstrap(unittest.TestCase):
         self._assert_swallowed_function_correction_refuses(
             lambda function: function.update(is_global=False),
             "is_global",
-        )
-
-    def test_swallowed_functions_sync_with_stamp_global_row_refuses(self) -> None:
-        self._assert_swallowed_function_correction_refuses(
-            lambda function: function.update(is_global=True),
-            "is_global",
-            CITATION_STAMP_ID,
         )
 
     def test_swallowed_functions_sync_with_changed_description_refuses(self) -> None:
@@ -903,7 +921,7 @@ class Manifest(unittest.TestCase):
         assert isinstance(functions, list)
         self.assertEqual(
             [function["id"] for function in functions],
-            [ARITHMETIC_GUARDRAIL_ID, CITATION_STAMP_ID],
+            [BRANCH_GATE_ID],
         )
         groups = document["groups"]
         assert isinstance(groups, list)

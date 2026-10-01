@@ -5,7 +5,10 @@ not use the host-I/O seam for HTTP.  Secret files and the manifest still go
 through :class:`gideon.host.sysio.Host`; credentials never appear in command
 arguments, diagnostics, or object representations.  Apply, users reconcile,
 and the turn harness are its callers; slice 2's eval command will use the same
-streaming path.
+streaming path.  Every failure is an ``OwuiError``; the client's own bound
+expiring on a request's send or read, or on a stream's deadline, is its
+subclass ``OwuiTimeout``, while a connection that cannot be set up, a connect
+timeout included, is the plain class.
 """
 
 import contextlib
@@ -35,16 +38,15 @@ _VALID_ROLES: Final[frozenset[str]] = frozenset({"admin", "user", "pending"})
 _FUNCTIONS_PATH: Final[str] = "/api/v1/functions/"
 # The bare /api/v1/models/ path is served by the single-page app; the JSON
 # listing is /list, paginated like knowledge — and it holds preset rows only.
-# A base model's own row is listed by /base, unpaged and admin-only; the
-# removal report and the read-back need both (docs/research/owui-model-record.md §1.3).
+# A base model's row is listed by /base, unpaged and admin-only; the removal
+# report and read-back therefore need both endpoints.
 _MODELS_PATH: Final[str] = "/api/v1/models/list"
 _BASE_MODELS_PATH: Final[str] = "/api/v1/models/base"
 # The live listing every signed-in caller sees.  The frontend's chat route reads
 # a per-worker model cache that only this listing refreshes — a browser hits it
 # on every page load, an API-path caller never — so a record the sync pushed is
-# live for every path only after one read of it (docs/research/
-# owui-model-record.md §8.1; slice-1 ticket 14's proof, where the stamp's
-# attachment stayed stale for the harness's managed turn until a page loaded).
+# live for every path only after one read of it; before that read, an API-path
+# managed turn still sees the stale record.
 _LIVE_MODELS_PATH: Final[str] = "/api/models"
 _KNOWLEDGE_PATH: Final[str] = "/api/v1/knowledge/"
 _MANIFEST_FIX: Final[str] = "Correct /etc/gideon/rendered/open-webui/manifest.yaml, then retry."
@@ -57,6 +59,10 @@ class OwuiError(Exception):
         super().__init__(problem)
         self.problem = problem
         self.fix = fix
+
+
+class OwuiTimeout(OwuiError):
+    """The client's request or stream bound expired."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,11 +216,16 @@ class Client:
         """Send one JSON request and return its status without raising for HTTP errors."""
 
         encoded, headers, target = self._prepare(path, body, "application/json")
+        connection: http.client.HTTPConnection | None = None
         try:
             connection = self._connection()
+            connection.connect()
         except OwuiError:
             raise
         except OSError as exc:
+            if connection is not None:
+                with contextlib.suppress(OSError):
+                    connection.close()
             raise OwuiError(
                 f"Open WebUI request failed for {path}.",
                 _RETRY_FIX,
@@ -224,6 +235,11 @@ class Client:
             response = connection.getresponse()
             raw = response.read()
             status = response.status
+        except TimeoutError as exc:
+            raise OwuiTimeout(
+                f"Open WebUI request for {path} timed out after {self._timeout:g} seconds.",
+                _RETRY_FIX,
+            ) from exc
         except (OSError, http.client.HTTPException) as exc:
             raise OwuiError(
                 f"Open WebUI request failed for {path}.",
@@ -267,6 +283,7 @@ class Client:
         try:
             try:
                 connection = self._connection()
+                connection.connect()
             except OwuiError:
                 raise
             except OSError as exc:
@@ -317,7 +334,7 @@ class Client:
             except OwuiError:
                 raise
             except TimeoutError as exc:
-                raise OwuiError(
+                raise OwuiTimeout(
                     f"Open WebUI stream for {path} timed out.",
                     _RETRY_FIX,
                 ) from exc
@@ -340,7 +357,7 @@ class Client:
             return
         remaining = min(self._timeout, deadline - monotonic())
         if remaining <= 0:
-            raise OwuiError("Open WebUI stream timed out.", _RETRY_FIX)
+            raise OwuiTimeout("Open WebUI stream timed out.", _RETRY_FIX)
         if sock is None:
             raise OwuiError("Open WebUI stream socket is unavailable.", _RETRY_FIX)
         sock.settimeout(remaining)
@@ -701,6 +718,23 @@ def _logs_fix(rendered_dir: PathLike) -> str:
     return stack.logs_fix(rendered_dir, "open-webui")
 
 
+def loopback_client_factory(
+    base_url: str,
+    *,
+    timeout: float = _DEFAULT_TIMEOUT,
+) -> Callable[..., Client]:
+    """A plain-HTTP factory for a frontend published on loopback, with no ingress.
+
+    The ``gideon-ci`` sibling's frontend has no Caddy and no certificate: its
+    tool and the turn harness under ``--stack ci`` reach it at *base_url*.
+    """
+
+    def factory(*, api_key: str | None = None, token: str | None = None) -> Client:
+        return Client(base_url, api_key=api_key, token=token, timeout=timeout)
+
+    return factory
+
+
 def ingress_client_factory(
     hostname: str,
     *,
@@ -846,9 +880,9 @@ def _live_attachment_difference(
 ) -> str | None:
     """The live listing's entry disagreeing with the manifest's attachment key, or None.
 
-    The listing carries the record under ``info`` with its ``meta``; the
-    per-model Filter attachment is the one key a turn's path reads from it
-    (docs/research/owui-filter-function.md §3.2).  Names the field, never a value.
+    The listing carries the record under ``info`` with its ``meta``; turns
+    read the per-model Filter attachment from ``info.meta.filterIds``. Names
+    the field, never a value.
     """
 
     identifier = desired.get("id")
@@ -888,9 +922,9 @@ def _refresh_live_models(client: Client, desired_by_id: Mapping[str, Mapping[str
 def _read_back(kind: str, listed: Sequence[str], desired: frozenset[str]) -> None:
     """Refuse unless a sync's read-back holds exactly the manifest's ids.
 
-    The pinned sync routes answer a swallowed persistence failure with HTTP
-    200 and an empty list (docs/research/owui-model-record.md §1.2), so the
-    listing after the push, never the status, is the proof.
+    The sync route can swallow a persistence failure and still answer HTTP 200
+    with an empty list. The listing after the push, never the status, is the
+    proof.
     """
 
     differing = sorted(desired.symmetric_difference(listed))

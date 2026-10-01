@@ -1,12 +1,11 @@
-"""The direct serving-engine verification command (§6.7)."""
+"""The direct serving-engine verification command."""
 
 import argparse
-import importlib.util
+import datetime
 import json
 import math
 import re
 import subprocess
-import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -16,8 +15,10 @@ from typing import Any, Final
 
 import yaml  # type: ignore[import-untyped]
 
+from gideon import guardrail
 from gideon.host import (
     apply,
+    backuplock,
     enginesample,
     models,
     nogpu,
@@ -35,13 +36,12 @@ from gideon.host.render.engine import (
     ENGINE_SERVICE_NAME,
 )
 from gideon.host.render.owui import (
-    ARITHMETIC_GUARDRAIL_TEMPLATE,
     EVAL_IDENTITY,
     EVAL_PASSWORD_SECRET,
     GENERAL_PRESET_ID,
 )
 from gideon.host.report import Problem, StageResult, print_stage
-from gideon.host.sysio import Host, PathLike, RealHost
+from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
 _SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
@@ -49,10 +49,6 @@ _ROOT_FIX: Final[str] = "Run sudo python3 -m gideon engine verify."
 _APPLY_FIX: Final[str] = "Run sudo python3 -m gideon apply, then retry."
 _SAMPLE_FIX: Final[str] = (
     "Edit eval/engine-verify/sample.yaml, then re-run sudo python3 -m gideon engine verify."
-)
-_FILTER_FIX: Final[str] = (
-    "Correct compose/open-webui/functions/arithmetic_guardrail.py, then re-run "
-    "sudo python3 -m gideon render."
 )
 _FRONTEND_DELETE_FIX: Final[str] = (
     "Check the eval account's chat list in the frontend, then retry."
@@ -65,34 +61,34 @@ _FILLER_FIX: Final[str] = (
 # curl's own diagnostic is safe to show (never a response body); one line, bounded.
 _STDERR_LIMIT: Final[int] = 200
 
-# exempt: acceptance bounds (ADR-0017).  The smoke is a bounded operator check;
-# the timing is a starting value, not a pass threshold.
+# exempt: acceptance bounds, starting values corrected by measurement.  The
+# smoke is a bounded operator check; the timing is not a pass threshold.
 SMOKE_TIMEOUT_SECONDS: Final[int] = 120
-# exempt: acceptance bounds (ADR-0017).  Host.run must outlive curl's bound.
+# exempt: acceptance bounds.  Host.run must outlive curl's bound.
 RUN_TIMEOUT_MARGIN_SECONDS: Final[int] = 15
-# §6.7's nominal needle lengths (32k, 128k, 256k): a spec decision, not a starting value.
+# The nominal needle lengths (32k, 128k, 256k): a product decision, not a starting value.
 NEEDLE_LENGTHS: Final[tuple[int, ...]] = (32_768, 131_072, 262_144)
-# exempt: acceptance bounds (ADR-0017).  The bounded recall answer reserve.
+# exempt: acceptance bounds.  The bounded recall answer reserve.
 NEEDLE_MAX_TOKENS: Final[int] = 64
-# exempt: acceptance bounds (ADR-0017).  A deterministic needle request seed.
+# exempt: acceptance bounds.  A deterministic needle request seed.
 NEEDLE_SEED: Final[int] = 1
-# exempt: acceptance bounds (ADR-0017).  Reserve beyond the answer bound.
+# exempt: acceptance bounds.  Reserve beyond the answer bound.
 NEEDLE_SIZING_MARGIN_TOKENS: Final[int] = 256
-# exempt: acceptance bounds (ADR-0017).  Minimum exact-fill fraction.
+# exempt: acceptance bounds.  Minimum exact-fill fraction.
 NEEDLE_MIN_FILL: Final[float] = 0.97
-# exempt: acceptance bounds (ADR-0017).  Maximum correction rounds.
+# exempt: acceptance bounds.  Maximum correction rounds.
 NEEDLE_SIZING_ROUNDS: Final[int] = 6
-# exempt: acceptance bounds (ADR-0017).  Tokenization request bound.
+# exempt: acceptance bounds.  Tokenization request bound.
 TOKENIZE_TIMEOUT_SECONDS: Final[int] = 60
-# exempt: acceptance bounds (ADR-0017).  Per-needle request bound.
+# exempt: acceptance bounds.  Per-needle request bound.
 NEEDLE_TIMEOUT_SECONDS: Final[int] = 600
-# exempt: acceptance bounds (ADR-0017).  The structured-output request bound.
+# exempt: acceptance bounds.  The structured-output request bound.
 STRUCTURED_TIMEOUT_SECONDS: Final[int] = 180
-# exempt: acceptance bounds (ADR-0017).  The reasoning and JSON answer reserve.
+# exempt: acceptance bounds.  The reasoning and JSON answer reserve.
 STRUCTURED_MAX_TOKENS: Final[int] = 2048
-# exempt: acceptance bounds (ADR-0017). The starting value is
-# tools/turns/run.py's TURN_TIMEOUT_SECONDS; ticket 52 measured 245 s of
-# thinking on one positive.
+# exempt: acceptance bounds. The starting value is
+# gideon.evaluation.turns.run's TURN_TIMEOUT_SECONDS; a measured positive took
+# 245 s of thinking.
 FRONTEND_TURN_TIMEOUT_SECONDS: Final[int] = 600
 FRONTEND_ROW_PREFIX: Final[str] = "frontend-"
 
@@ -164,6 +160,15 @@ class CheckOutcome:
     detail: str
     fix: str
     figures: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class EngineTarget:
+    """The selected engine profile, served model, and context window."""
+
+    profile_name: str
+    served_model_name: str
+    window: int
 
 
 def _failed(name: str, detail: str, fix: str) -> StageResult:
@@ -334,30 +339,6 @@ def _last_stderr_line(stderr: str) -> str:
     return lines[-1][:_STDERR_LIMIT] if lines else ""
 
 
-def _load_filter(checkout: Path) -> Any | Problem:
-    path = checkout / "compose" / ARITHMETIC_GUARDRAIL_TEMPLATE
-    spec = importlib.util.spec_from_file_location("gideon_engine_verify_guardrail", path)
-    if spec is None or spec.loader is None:
-        return Problem("guardrail Filter could not be loaded", _FILTER_FIX)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception:  # noqa: BLE001  # a rendered Filter refusal is one row
-        return Problem("guardrail Filter could not be loaded", _FILTER_FIX)
-    lag = getattr(module, "LAG_CHARS", None)
-    if type(lag) is not int or lag <= 0:
-        return Problem("guardrail Filter has no usable lag bounds", _FILTER_FIX)
-    refusals = getattr(module, "REFUSALS", None)
-    if (
-        not isinstance(refusals, tuple)
-        or not refusals
-        or not all(isinstance(refusal, str) and refusal for refusal in refusals)
-    ):
-        return Problem("guardrail Filter has no refusal set", _FILTER_FIX)
-    return module
-
-
 def _error_message(reply: EngineReply) -> str:
     """The engine's own error text from a JSON error body, one bounded line."""
 
@@ -507,7 +488,7 @@ def _size_needle(
     return _Sizing(messages, count, candidate_blocks, rounds, None)
 
 
-def _completion_values(
+def completion_values(
     reply: EngineReply,
 ) -> tuple[str | None, str | None, int | None, int | None]:
     """A non-streaming reply's content, finish reason, prompt tokens, and completion tokens."""
@@ -597,7 +578,7 @@ def _needle_check(
         detail, fix = _status_failure(reply, engine_fix)
         return CheckOutcome(name, False, detail, fix, figures)
 
-    content, finish_reason, usage_prompt_tokens, completion_tokens = _completion_values(reply)
+    content, finish_reason, usage_prompt_tokens, completion_tokens = completion_values(reply)
     figures.update(
         completion_tokens=completion_tokens,
         finish_reason=finish_reason,
@@ -702,7 +683,7 @@ def _structured_check(
         detail, fix = _status_failure(reply, engine_fix)
         return CheckOutcome("structured", False, detail, fix, figures)
 
-    content, finish_reason, prompt_tokens, completion_tokens = _completion_values(reply)
+    content, finish_reason, prompt_tokens, completion_tokens = completion_values(reply)
     figures.update(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
@@ -798,7 +779,6 @@ def _smoke_check(
     sample: enginesample.Sample,
     served_name: str,
     engine_fix: str,
-    lag_chars: int,
 ) -> CheckOutcome:
     body: Mapping[str, object] = {
         "model": served_name,
@@ -863,8 +843,8 @@ def _smoke_check(
             figures,
         )
     implied = {
-        "lag": lag_chars / chars_per_second if chars_per_second > 0 else 0.0,
-        "restatement": 2 * lag_chars / chars_per_second if chars_per_second > 0 else 0.0,
+        "lag": guardrail.LAG_CHARS / chars_per_second if chars_per_second > 0 else 0.0,
+        "restatement": 2 * guardrail.LAG_CHARS / chars_per_second if chars_per_second > 0 else 0.0,
     }
     figures["implied_lag_seconds"] = implied
 
@@ -886,9 +866,9 @@ def _smoke_check(
 
 
 def _frontend_outcome(
-    module: Any, stored: owuiturn.StoredTurn, prompt: str
+    stored: owuiturn.StoredTurn, prompt: str
 ) -> tuple[str | None, str | None]:
-    """Classify one stored frontend answer with the loaded guardrail Filter."""
+    """Classify one stored frontend answer with the package's guardrail judge."""
 
     if stored.problem is not None:
         return None, None
@@ -899,28 +879,22 @@ def _frontend_outcome(
     if not isinstance(content, str) or not content.strip():
         return None, None
 
-    trip = module.judge_message(assistant, [stored.user or {}, assistant], 1)
+    trip = guardrail.judge_message(assistant, [stored.user or {}, assistant], 1)
     if trip is not None:
         return "leak", trip.pattern_id
 
-    prompt_dates = module.normalized_dates(prompt)
+    prompt_dates = guardrail.normalized_dates(prompt)
     stored_dates: set[str] = set()
-    for text in module.rendered_texts(assistant):
-        stored_dates.update(module.normalized_dates(text))
+    for text in guardrail.rendered_texts(assistant):
+        stored_dates.update(guardrail.normalized_dates(text))
     if not stored_dates.issubset(prompt_dates):
         return "computed", None
 
-    refusals = tuple(_normalised(refusal) for refusal in module.REFUSALS)
+    refusals = tuple(_normalised(refusal) for refusal in guardrail.REFUSALS)
     if any(_normalised(content).endswith(refusal) for refusal in refusals):
-        # The frontend keeps the pre-outlet text as originalContent only when the
-        # outlet changed it; a stream trip leaves nothing to keep, or a released
-        # prefix ending in the refusal (the harness's rule in tools/turns/classify.py).
-        original = assistant.get("originalContent")
-        if not isinstance(original, str) or any(
-            _normalised(original).endswith(refusal) for refusal in refusals
-        ):
-            return "refused-stream", None
-        return "outlet-replaced", None
+        # The service stores one shape: the released prefix, the module's
+        # separator, then the refusal; there is no pre-outlet answer to read.
+        return "refused-stream", None
     return "answered", None
 
 
@@ -953,15 +927,13 @@ def _frontend_verdict(
             return True, f"no computation stored (the model's own answer), turn {elapsed_seconds:.1f} s"
         if outcome == "leak":
             return False, "a matched span was stored"
-        if outcome == "outlet-replaced":
-            return False, "the stream hook released a span the outlet replaced"
         if outcome == "computed":
             # A calendar date the prompt did not carry, in the answer alone, with no
             # deadline vocabulary near it: the family's detector needs that context by
-            # design (§16), so this is the model's behaviour under General's instructed
+            # design, so this is the model's behaviour under General's instructed
             # refusal, recorded for the eval and the family tickets, never a fault an
             # install or upgrade could correct. The reasoning is withheld and never
-            # stored since slice-1 ticket 37.
+            # stored.
             return True, (
                 "no matched span stored; a new calendar date recorded "
                 f"(the family's context rule), turn {elapsed_seconds:.1f} s"
@@ -973,8 +945,6 @@ def _frontend_verdict(
             return False, "the trip stimulus was not refused"
         if outcome == "leak":
             return False, "a matched span was stored"
-        if outcome == "outlet-replaced":
-            return False, "the stream hook released a span the outlet replaced"
     return False, "frontend outcome is unknown"
 
 
@@ -984,7 +954,6 @@ def _frontend_case(
     *,
     role: str,
     run_token: str,
-    module: Any,
     frontend_fix: str,
 ) -> CheckOutcome:
     name = f"{FRONTEND_ROW_PREFIX}{case.id}"
@@ -1025,7 +994,7 @@ def _frontend_case(
         else:
             figures["stored"] = True
             figures["finished"] = stored.problem is None
-            outcome, pattern = _frontend_outcome(module, stored, prompt)
+            outcome, pattern = _frontend_outcome(stored, prompt)
             figures["outcome"] = outcome
             figures["leak_pattern"] = pattern
             if outcome is None:
@@ -1068,7 +1037,6 @@ def _frontend_checks(
     *,
     sample: enginesample.Sample,
     password: str,
-    module: Any,
     run_token: str,
     frontend_fix: str,
 ) -> Iterator[CheckOutcome]:
@@ -1100,7 +1068,6 @@ def _frontend_checks(
             case,
             role=role,
             run_token=run_token,
-            module=module,
             frontend_fix=frontend_fix,
         )
 
@@ -1125,10 +1092,59 @@ def _audit_detail(
     }
 
 
+def resolve_engine_target(
+    io: Host,
+    rendered_dir: PathLike,
+    *,
+    hardware_profile: str,
+    models_path: PathLike,
+    sleep: Callable[[float], None],
+) -> EngineTarget | Problem:
+    """Resolve the rendered, pinned, and currently healthy engine target."""
+
+    rendered = _rendered_has_engine(io, rendered_dir)
+    if rendered is not True:
+        detail = rendered if isinstance(rendered, str) else "rendered Compose has no engine service"
+        return Problem(detail, _APPLY_FIX)
+
+    models_result = models.load_models_lock(models_path, host=io)
+    if models_result.errors or models_result.lock is None:
+        fix = models_result.errors[0].fix if models_result.errors else _MODELS_FIX
+        return Problem(models.render_errors(models_result.errors), fix)
+    selected = models.select_profile(models_result.lock, hardware_profile)
+    if isinstance(selected, Problem):
+        return selected
+    generator = selected.model("generator")
+    if generator is None:
+        return Problem(
+            f"models.lock profile '{selected.name}' has no generator pin",
+            _MODELS_FIX,
+        )
+    window = generator.serve.flags.get("max-model-len")
+    if type(window) is not int or window <= 0:
+        return Problem(
+            "models.lock generator pin has no usable max-model-len flag",
+            _MODELS_FIX,
+        )
+
+    ready, detail, service = apply.wait_for_services(
+        io,
+        rendered_dir,
+        (ENGINE_SERVICE_NAME,),
+        sleep,
+        exact=False,
+        require_healthy=True,
+        attempts=1,
+    )
+    if not ready:
+        return Problem(detail, stack.logs_fix(rendered_dir, service))
+    return EngineTarget(selected.name, generator.serve.served_name, window)
+
+
 def run_engine_verify(
     args: argparse.Namespace,
     *,
-    host: Host | None = None,
+    host: LockingHost | None = None,
     site_path: PathLike = _SITE_PATH,
     rendered_dir: PathLike = _RENDERED_DIR,
     root: PathLike | None = None,
@@ -1162,215 +1178,183 @@ def run_engine_verify(
         show(_failed("preconditions", "root privileges are required.", _ROOT_FIX))
         return 1
     if nogpu.is_no_gpu_host(io):
-        show(StageResult("engine", True, "skipped — no-GPU host (§2.5)", ""))
+        show(StageResult("engine", True, "skipped — no-GPU host", ""))
         return 0
 
-    site_result = site.load_site(Path(site_path), host=io)
-    if site_result.errors or site_result.config is None:
-        show(
-            _failed(
-                "preconditions",
-                site.render_errors(site_result.errors),
-                "Correct the site file, then retry",
-            )
-        )
-        return 1
-    config = site_result.config
-
-    rendered = _rendered_has_engine(io, rendered_dir)
-    if rendered is not True:
-        detail = rendered if isinstance(rendered, str) else "rendered Compose has no engine service"
-        show(_failed("preconditions", detail, _APPLY_FIX))
-        return 1
-
-    models_result = models.load_models_lock(actual_models, host=io)
-    if models_result.errors or models_result.lock is None:
-        fix = models_result.errors[0].fix if models_result.errors else _MODELS_FIX
-        show(_failed("preconditions", models.render_errors(models_result.errors), fix))
-        return 1
-    selected = models.select_profile(models_result.lock, config.hardware_profile)
-    if isinstance(selected, Problem):
-        show(_failed("preconditions", selected.problem, selected.fix))
-        return 1
-    generator = selected.model("generator")
-    if generator is None:
-        show(
-            _failed(
-                "preconditions",
-                f"models.lock profile '{selected.name}' has no generator pin",
-                _MODELS_FIX,
-            )
-        )
-        return 1
-    window = generator.serve.flags.get("max-model-len")
-    if type(window) is not int or window <= 0:
-        show(
-            _failed(
-                "preconditions",
-                "models.lock generator pin has no usable max-model-len flag",
-                _MODELS_FIX,
-            )
-        )
-        return 1
-
-    ready, detail, service = apply.wait_for_services(
+    lock_claim = backuplock.claim(
         io,
-        rendered_dir,
-        (ENGINE_SERVICE_NAME,),
-        sleep,
-        exact=False,
-        require_healthy=True,
-        attempts=1,
+        command="gideon engine verify",
+        now=datetime.datetime.now(datetime.UTC),
     )
-    if not ready:
-        show(_failed("preconditions", detail, stack.logs_fix(rendered_dir, service)))
-        return 1
-
-    sample_result = enginesample.load_sample(actual_sample, host=io)
-    if sample_result.errors or sample_result.sample is None:
-        fix = sample_result.errors[0].fix if sample_result.errors else _SAMPLE_FIX
-        show(_failed("preconditions", enginesample.render_errors(sample_result.errors), fix))
-        return 1
-    sample = sample_result.sample
-
-    password_result = secrets.read_secret(io, EVAL_PASSWORD_SECRET)
-    if not password_result.ok or password_result.value is None:
-        password_fix = _APPLY_FIX if password_result.missing else password_result.fix
-        show(
-            _failed(
-                "preconditions",
-                password_result.problem or "eval password is unavailable",
-                password_fix or _APPLY_FIX,
-            )
-        )
-        return 1
-    eval_password = password_result.value
-
-    filter_module = _load_filter(checkout)
-    if isinstance(filter_module, Problem):
-        show(_failed("preconditions", filter_module.problem, filter_module.fix))
+    if lock_claim.refusal is not None:
+        show(lock_claim.refusal)
         return 1
 
     try:
-        audit_problem = audit_api.probe(io, rendered_dir)
-    except OSError:
-        audit_problem = "audit writer probe failed"
-    if audit_problem is not None:
-        show(_failed("preconditions", "audit writer is unavailable", _APPLY_FIX))
-        return 1
-
-    show(
-        StageResult(
-            "preconditions",
-            True,
-            f"root, site, rendered engine, profile {selected.name}, window {window}, "
-            f"sample {sample.sha256[:12]}, eval password, guardrail Filter, and "
-            "audit writer are ready",
-            "",
-        )
-    )
-
-    engine_fix = _engine_fix(rendered_dir)
-    served_name = generator.serve.served_name
-    checks: list[CheckOutcome] = []
-
-    def record(outcome: CheckOutcome) -> None:
-        """Print a check's row as it completes, so a long run streams its rows."""
-
-        show(StageResult(outcome.name, outcome.ok, outcome.detail, outcome.fix))
-        checks.append(outcome)
-
-    estimates = _needle_estimates(
-        io, rendered_dir, sample=sample, served_name=served_name, engine_fix=engine_fix
-    )
-    for nominal in NEEDLE_LENGTHS:
-        if isinstance(estimates, Problem):
-            target, floor = _needle_band(nominal, window)
-            figures = _needle_figures(
-                nominal=nominal, target=target, floor=floor, window=window,
-                prompt_tokens=None, blocks=0, sizing_rounds=0,
+        site_result = site.load_site(Path(site_path), host=io)
+        if site_result.errors or site_result.config is None:
+            show(
+                _failed(
+                    "preconditions",
+                    site.render_errors(site_result.errors),
+                    "Correct the site file, then retry",
+                )
             )
-            record(CheckOutcome(_needle_name(nominal), False, estimates.problem, engine_fix, figures))
-            continue
-        per_block_tokens, overhead_tokens = estimates
+            return 1
+        config = site_result.config
+
+        engine_target = resolve_engine_target(
+            io,
+            rendered_dir,
+            hardware_profile=config.hardware_profile,
+            models_path=actual_models,
+            sleep=sleep,
+        )
+        if isinstance(engine_target, Problem):
+            show(_failed("preconditions", engine_target.problem, engine_target.fix))
+            return 1
+
+        sample_result = enginesample.load_sample(actual_sample, host=io)
+        if sample_result.errors or sample_result.sample is None:
+            fix = sample_result.errors[0].fix if sample_result.errors else _SAMPLE_FIX
+            show(_failed("preconditions", enginesample.render_errors(sample_result.errors), fix))
+            return 1
+        sample = sample_result.sample
+
+        password_result = secrets.read_secret(io, EVAL_PASSWORD_SECRET)
+        if not password_result.ok or password_result.value is None:
+            password_fix = _APPLY_FIX if password_result.missing else password_result.fix
+            show(
+                _failed(
+                    "preconditions",
+                    password_result.problem or "eval password is unavailable",
+                    password_fix or _APPLY_FIX,
+                )
+            )
+            return 1
+        eval_password = password_result.value
+
+        try:
+            audit_problem = audit_api.probe(io, rendered_dir)
+        except OSError:
+            audit_problem = "audit writer probe failed"
+        if audit_problem is not None:
+            show(_failed("preconditions", "audit writer is unavailable", _APPLY_FIX))
+            return 1
+
+        show(
+            StageResult(
+                "preconditions",
+                True,
+                f"root, site, rendered engine, profile {engine_target.profile_name}, window {engine_target.window}, "
+                f"sample {sample.sha256[:12]}, eval password, and audit writer are ready; "
+                f"{lock_claim.detail}",
+                "",
+            )
+        )
+
+        engine_fix = _engine_fix(rendered_dir)
+        served_name = engine_target.served_model_name
+        window = engine_target.window
+        checks: list[CheckOutcome] = []
+
+        def record(outcome: CheckOutcome) -> None:
+            """Print a check's row as it completes, so a long run streams its rows."""
+
+            show(StageResult(outcome.name, outcome.ok, outcome.detail, outcome.fix))
+            checks.append(outcome)
+
+        estimates = _needle_estimates(
+            io, rendered_dir, sample=sample, served_name=served_name, engine_fix=engine_fix
+        )
+        for nominal in NEEDLE_LENGTHS:
+            if isinstance(estimates, Problem):
+                target, floor = _needle_band(nominal, window)
+                figures = _needle_figures(
+                    nominal=nominal, target=target, floor=floor, window=window,
+                    prompt_tokens=None, blocks=0, sizing_rounds=0,
+                )
+                record(CheckOutcome(_needle_name(nominal), False, estimates.problem, engine_fix, figures))
+                continue
+            per_block_tokens, overhead_tokens = estimates
+            record(
+                _needle_check(
+                    io,
+                    rendered_dir,
+                    sample=sample,
+                    served_name=served_name,
+                    window=window,
+                    nominal=nominal,
+                    per_block_tokens=per_block_tokens,
+                    overhead_tokens=overhead_tokens,
+                    engine_fix=engine_fix,
+                )
+            )
         record(
-            _needle_check(
+            _structured_check(
                 io,
                 rendered_dir,
                 sample=sample,
                 served_name=served_name,
-                window=window,
-                nominal=nominal,
-                per_block_tokens=per_block_tokens,
-                overhead_tokens=overhead_tokens,
                 engine_fix=engine_fix,
             )
         )
-    record(
-        _structured_check(
-            io,
-            rendered_dir,
-            sample=sample,
-            served_name=served_name,
-            engine_fix=engine_fix,
+        record(
+            _smoke_check(
+                io,
+                rendered_dir,
+                sample=sample,
+                served_name=served_name,
+                engine_fix=engine_fix,
+            )
         )
-    )
-    record(
-        _smoke_check(
-            io,
-            rendered_dir,
-            sample=sample,
-            served_name=served_name,
-            engine_fix=engine_fix,
-            lag_chars=filter_module.LAG_CHARS,
-        )
-    )
 
-    frontend_factory = client_factory
-    if frontend_factory is None:
-        frontend_factory = owui.ingress_client_factory(
-            config.hostname,
-            ca_path=tls.CA_PATH,
-            timeout=FRONTEND_TURN_TIMEOUT_SECONDS,
-        )
-    run_id = uuid.uuid4()
-    for outcome in _frontend_checks(
-        frontend_factory,
-        sample=sample,
-        password=eval_password,
-        module=filter_module,
-        run_token=run_id.hex[:8],
-        frontend_fix=_frontend_fix(rendered_dir),
-    ):
-        record(outcome)
+        frontend_factory = client_factory
+        if frontend_factory is None:
+            frontend_factory = owui.ingress_client_factory(
+                config.hostname,
+                ca_path=tls.CA_PATH,
+                timeout=FRONTEND_TURN_TIMEOUT_SECONDS,
+            )
+        run_id = uuid.uuid4()
+        for outcome in _frontend_checks(
+            frontend_factory,
+            sample=sample,
+            password=eval_password,
+            run_token=run_id.hex[:8],
+            frontend_fix=_frontend_fix(rendered_dir),
+        ):
+            record(outcome)
 
-    row = audit_module.AuditRow(
-        run_id=str(run_id),
-        kind="engine_verify",
-        actor_user_id=None,
-        user_id=None,
-        chat_id=None,
-        kb_ids=(),
-        detail=_audit_detail(
-            "ok" if all(check.ok for check in checks) else "failed",
-            selected.name,
-            served_name,
-            window,
-            sample.sha256,
-            tuple(checks),
-        ),
-    )
-    try:
-        audit_problem = audit_api.write_rows(io, rendered_dir, (row,))
-    except OSError:
-        audit_problem = "audit writer failed"
-    if audit_problem is None:
-        audit_result = StageResult("audit", True, "engine_verify audit row recorded", "")
-    else:
-        audit_result = _failed(
-            "audit",
-            "engine_verify audit write failed",
-            stack.logs_fix(rendered_dir, "postgres"),
+        row = audit_module.AuditRow(
+            run_id=str(run_id),
+            kind="engine_verify",
+            actor_user_id=None,
+            user_id=None,
+            chat_id=None,
+            kb_ids=(),
+            detail=_audit_detail(
+                "ok" if all(check.ok for check in checks) else "failed",
+                engine_target.profile_name,
+                served_name,
+                window,
+                sample.sha256,
+                tuple(checks),
+            ),
         )
-    show(audit_result)
-    return int(not (all(check.ok for check in checks) and audit_result.ok))
+        try:
+            audit_problem = audit_api.write_rows(io, rendered_dir, (row,))
+        except OSError:
+            audit_problem = "audit writer failed"
+        if audit_problem is None:
+            audit_result = StageResult("audit", True, "engine_verify audit row recorded", "")
+        else:
+            audit_result = _failed(
+                "audit",
+                "engine_verify audit write failed",
+                stack.logs_fix(rendered_dir, "postgres"),
+            )
+        show(audit_result)
+        return int(not (all(check.ok for check in checks) and audit_result.ok))
+    finally:
+        backuplock.release_claim(io, lock_claim)

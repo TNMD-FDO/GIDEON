@@ -9,17 +9,19 @@ import stat as stat_module
 import subprocess
 import unittest
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import grafana, nogpu, owui, pgbackrest, rotate, weights
+from gideon.host import backuplock, grafana, nogpu, owui, pgbackrest, rotate, weights
 from gideon.host.apply import run_apply
 from gideon.host.egress import EgressAllowlist
 from gideon.host.images import load_image_lock
 from gideon.host.models import HardwareProfile
 from gideon.host.owui import Response
 from gideon.host.render import ARTIFACTS
+from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.render.command import run_render
 from gideon.host.render.engine import ENGINE_SERVICE_NAME
 from gideon.host.secrets import SECRET_REGISTRY, SECRETS_DIR
@@ -153,6 +155,25 @@ SYSTEMCTL_ENABLE_VERIFY = (
     f"{RENDERED}/systemd/gideon-backup-verify.timer",
 )
 SYSTEMCTL_ACTIVE_VERIFY = ("systemctl", "is-active", "gideon-backup-verify.timer")
+SYSTEMCTL_LINK_NIGHTLY = (
+    "systemctl",
+    "link",
+    f"{RENDERED}/systemd/gideon-eval-nightly.service",
+)
+SYSTEMCTL_ENABLE_NIGHTLY = (
+    "systemctl",
+    "enable",
+    "--now",
+    f"{RENDERED}/systemd/gideon-eval-nightly.timer",
+)
+SYSTEMCTL_ACTIVE_NIGHTLY = ("systemctl", "is-active", "gideon-eval-nightly.timer")
+SYSTEMCTL_LINK_PROPOSALS = (
+    "systemctl", "link", f"{RENDERED}/systemd/gideon-proposals-tally.service",
+)
+SYSTEMCTL_ENABLE_PROPOSALS = (
+    "systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-proposals-tally.timer",
+)
+SYSTEMCTL_ACTIVE_PROPOSALS = ("systemctl", "is-active", "gideon-proposals-tally.timer")
 CERT = CERT_PATH
 HANDSHAKE = (
     "openssl",
@@ -207,13 +228,14 @@ def ps_rows(*rows: Mapping[str, str]) -> str:
 _FIXTURE_SERVICES: tuple[str, ...] = tuple(
     yaml.safe_load((ROOT / "tests/fixtures/render/example/compose.yaml").read_text())["services"]
 )
-_HEALTHCHECKED = frozenset({"postgres", "open-webui", ENGINE_SERVICE_NAME})
+_HEALTHCHECKED = frozenset({"postgres", "open-webui", ENGINE_SERVICE_NAME, API_SERVICE_NAME})
 
 
 def running_rows(
     *,
     include_dcgm: bool = True,
     include_engine: bool = True,
+    include_api: bool = True,
     include_searxng: bool = True,
 ) -> str:
     services = tuple(
@@ -221,6 +243,7 @@ def running_rows(
         for service in _FIXTURE_SERVICES
         if (include_dcgm or service != "dcgm-exporter")
         and (include_engine or service != ENGINE_SERVICE_NAME)
+        and (include_api or service != API_SERVICE_NAME)
         and (include_searxng or service != "searxng")
     )
     return ps_rows(
@@ -394,6 +417,8 @@ class ApplyHost:
         files: Mapping[str, str],
         *,
         euid: int = 0,
+        lock_holder: str | None = None,
+        lock_error: OSError | None = None,
     ) -> None:
         self.commands: dict[tuple[str, ...], Outcome] = dict(commands)
         self.files = dict(files)
@@ -404,6 +429,11 @@ class ApplyHost:
         self.write_modes: dict[str, int] = {}
         self.chown_calls: list[tuple[str, int, int]] = []
         self.chown_failure = False
+        self.lock_holder = lock_holder
+        self.lock_error = lock_error
+        self.locks: dict[str, str] = {}
+        self.lock_records: list[str] = []
+        self.lock_log: list[tuple[str, str]] = []
         self.frontend = FakeFrontend()
         self.grafana = FakeGrafanaClient()
 
@@ -497,6 +527,24 @@ class ApplyHost:
     ) -> None:
         del path, mode, parents, exist_ok
 
+    def take_lock(self, path: PathLike, record: str) -> str | None:
+        key = os.fspath(path)
+        self.lock_log.append(("take", key))
+        self.lock_records.append(record)
+        if self.lock_error is not None:
+            raise self.lock_error
+        if self.lock_holder is not None:
+            return self.lock_holder
+        if key in self.locks:
+            return self.locks[key]
+        self.locks[key] = record
+        return None
+
+    def release_lock(self, path: PathLike) -> None:
+        key = os.fspath(path)
+        self.lock_log.append(("release", key))
+        self.locks.pop(key, None)
+
     def geteuid(self) -> int:
         return self.euid
 
@@ -515,6 +563,8 @@ def base_files(site: Path = EXAMPLE) -> dict[str, str]:
             ROOT / "migrations" / "0001_audit_log.sql"
         ).read_text(),
         SITE: site.read_text(),
+        str(ROOT / "gideon/api/__init__.py"): (ROOT / "gideon/api/__init__.py").read_text(),
+        str(ROOT / "gideon/guardrail/__init__.py"): (ROOT / "gideon/guardrail/__init__.py").read_text(),
         CERT: "cert",
         "/etc/gideon/ca.pem": "ca",
     }
@@ -564,6 +614,12 @@ def healthy_commands(
         SYSTEMCTL_LINK_VERIFY: done(SYSTEMCTL_LINK_VERIFY),
         SYSTEMCTL_ENABLE_VERIFY: done(SYSTEMCTL_ENABLE_VERIFY),
         SYSTEMCTL_ACTIVE_VERIFY: done(SYSTEMCTL_ACTIVE_VERIFY, stdout="active\n"),
+        SYSTEMCTL_LINK_NIGHTLY: done(SYSTEMCTL_LINK_NIGHTLY),
+        SYSTEMCTL_ENABLE_NIGHTLY: done(SYSTEMCTL_ENABLE_NIGHTLY),
+        SYSTEMCTL_ACTIVE_NIGHTLY: done(SYSTEMCTL_ACTIVE_NIGHTLY, stdout="active\n"),
+        SYSTEMCTL_LINK_PROPOSALS: done(SYSTEMCTL_LINK_PROPOSALS),
+        SYSTEMCTL_ENABLE_PROPOSALS: done(SYSTEMCTL_ENABLE_PROPOSALS),
+        SYSTEMCTL_ACTIVE_PROPOSALS: done(SYSTEMCTL_ACTIVE_PROPOSALS, stdout="active\n"),
         PS: done(
             PS,
             stdout=running_rows(
@@ -640,7 +696,9 @@ def run_apply_once(host: ApplyHost) -> tuple[int, str, str]:
     return code, out.getvalue(), err.getvalue()
 
 
-def run_rotate(host: ApplyHost, name: str) -> tuple[int, str, str]:
+def run_rotate(
+    host: ApplyHost, name: str, *, now: datetime | None = None
+) -> tuple[int, str, str]:
     out = io.StringIO()
     err = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -653,6 +711,7 @@ def run_rotate(host: ApplyHost, name: str) -> tuple[int, str, str]:
             clock=lambda: 0.0,
             client_factory=client_factory(host),
             grafana_client_factory=grafana_client_factory(host),
+            now=now,
         )
     return code, out.getvalue(), err.getvalue()
 
@@ -710,13 +769,131 @@ class RealStack(unittest.TestCase):
 class EngineRotation(RealStack):
     def test_engine_rotates_mount_and_carried_consumers_then_converges(self) -> None:
         host = self.applied_host()
+        host.lock_log.clear()
+        host.lock_records.clear()
         path = f"{SECRETS_DIR}/engine_api_key"
         old_value = host.files[path].strip()
         before_manifest = yaml.safe_load(host.files[f"{RENDERED}/applied.yaml"])
         baseline_calls = len(host.calls)
         baseline_writes = len(host.writes)
 
+        instant = datetime(2026, 9, 3, 1, 0, tzinfo=UTC)
+        code, out, err = run_rotate(host, "engine_api_key", now=instant)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("preconditions: ok — Docker Compose is available, a verified apply is recorded, and no change is pending; engine lock taken", out)
+        self.assertEqual(
+            backuplock.parse(host.lock_records[0]),
+            backuplock.Record("gideon secrets rotate engine_api_key", os.getpid(), instant),
+        )
+        self.assertEqual(
+            stages(out),
+            [
+                "preconditions",
+                "plan",
+                "rotate",
+                "recreate",
+                "secrets",
+                "render",
+                "registry",
+                "pull",
+                "models",
+                "recreate",
+                "stores",
+                "start",
+                "apply-manifest",
+                "verify",
+                "timers",
+                "record",
+            ],
+        )
+        new_value = host.files[path].strip()
+        self.assertNotEqual(new_value, old_value)
+        self.assertEqual(host.write_modes[path], 0o440)
+        self.assertIn((path, 0, 4242), host.chown_calls)
+        calls = argv_calls(host)[baseline_calls:]
+        self.assertEqual(calls.count(force_recreate(ENGINE_SERVICE_NAME)), 1)
+        self.assertEqual(calls.count(force_recreate(API_SERVICE_NAME)), 1)
+        self.assertEqual(calls.count(force_recreate("open-webui")), 0)
+        self.assertLess(
+            calls.index(force_recreate(ENGINE_SERVICE_NAME)),
+            calls.index(force_recreate(API_SERVICE_NAME)),
+        )
+        self.assertEqual(
+            yaml.safe_load(host.files[f"{RENDERED}/applied.yaml"])["services"][ENGINE_SERVICE_NAME],
+            before_manifest["services"][ENGINE_SERVICE_NAME],
+        )
+        self.assertEqual(host.writes[-1], f"{RENDERED}/applied.yaml")
+        written = host.writes[baseline_writes:]
+        allowed = {path}
+        for written_path in written:
+            if new_value in host.files[written_path]:
+                self.assertIn(written_path, allowed)
+        self.assertNotIn(f"{RENDERED}/open-webui/env", written)
+        for command, environment in host.calls[baseline_calls:]:
+            self.assertNotIn(new_value, command)
+            if environment is not None:
+                self.assertNotIn(new_value, environment.values())
+        for command, input_text in host.inputs[baseline_calls:]:
+            self.assertNotIn(new_value, command)
+            self.assertNotIn(new_value, input_text or "")
+        self.assertEqual(
+            host.lock_log,
+            [("take", backuplock.ENGINE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path)],
+        )
+        assert_no_secret_text(self, out + err, (new_value,))
+
+    def test_rotation_refuses_a_foreign_claim_before_plan_or_write(self) -> None:
+        host = self.applied_host()
+        host.lock_log.clear()
+        holder = backuplock.Record(
+            "eval run fixture", os.getpid() + 1, datetime(2026, 9, 3, tzinfo=UTC)
+        )
+        host.lock_holder = holder.to_json()
+        before_files = dict(host.files)
+        before_writes = list(host.writes)
+        host.calls.clear()
+
         code, out, err = run_rotate(host, "engine_api_key")
+
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(stages(out), ["preconditions"])
+        self.assertIn(holder.command, out)
+        self.assertIn(f"pid {holder.pid}", out)
+        self.assertIn("ps -p", out)
+        self.assertEqual(host.files, before_files)
+        self.assertEqual(host.writes, before_writes)
+        self.assertEqual(
+            [call for call in argv_calls(host) if call[0] == "docker"], [VERSION]
+        )
+        self.assertEqual(host.lock_log, [("take", backuplock.ENGINE_LOCK.path)])
+
+    def test_rotation_nested_claim_passes_without_releasing(self) -> None:
+        host = self.applied_host()
+        host.lock_log.clear()
+        holder = backuplock.Record(
+            "outer command", os.getpid(), datetime(2026, 9, 3, tzinfo=UTC)
+        )
+        host.locks[backuplock.ENGINE_LOCK.path] = holder.to_json()
+
+        code, out, err = run_rotate(host, "engine_api_key")
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("engine lock held by this process", out)
+        self.assertEqual(host.lock_log, [("take", backuplock.ENGINE_LOCK.path)])
+        self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
+
+
+class ApiRotation(RealStack):
+    def test_gideon_api_key_rotates_mount_and_frontend_carrier_then_converges(self) -> None:
+        host = self.applied_host()
+        path = f"{SECRETS_DIR}/gideon_api_key"
+        env_path = f"{RENDERED}/open-webui/env"
+        old_value = host.files[path].strip()
+        baseline_calls = len(host.calls)
+        baseline_writes = len(host.writes)
+
+        code, out, err = run_rotate(host, "gideon_api_key")
 
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(
@@ -740,25 +917,23 @@ class EngineRotation(RealStack):
                 "record",
             ],
         )
+        self.assertIn("recreate: ok — recreated gideon-api: mount gideon_api_key", out)
         self.assertIn("start: ok — recreated open-webui: changed rendered files", out)
         new_value = host.files[path].strip()
         self.assertNotEqual(new_value, old_value)
         self.assertEqual(host.write_modes[path], 0o440)
         self.assertIn((path, 0, 4242), host.chown_calls)
         calls = argv_calls(host)[baseline_calls:]
-        self.assertEqual(calls.count(force_recreate(ENGINE_SERVICE_NAME)), 1)
+        self.assertEqual(calls.count(force_recreate(ENGINE_SERVICE_NAME)), 0)
+        self.assertEqual(calls.count(force_recreate(API_SERVICE_NAME)), 1)
         self.assertEqual(calls.count(force_recreate("open-webui")), 1)
         self.assertLess(
-            calls.index(force_recreate(ENGINE_SERVICE_NAME)),
+            calls.index(force_recreate(API_SERVICE_NAME)),
             calls.index(force_recreate("open-webui")),
         )
-        self.assertEqual(
-            yaml.safe_load(host.files[f"{RENDERED}/applied.yaml"])["services"][ENGINE_SERVICE_NAME],
-            before_manifest["services"][ENGINE_SERVICE_NAME],
-        )
-        self.assertEqual(host.writes[-1], f"{RENDERED}/applied.yaml")
+        self.assertIn(new_value, host.files[env_path])
         written = host.writes[baseline_writes:]
-        allowed = {path, f"{RENDERED}/open-webui/env"}
+        allowed = {path, env_path}
         for written_path in written:
             if new_value in host.files[written_path]:
                 self.assertIn(written_path, allowed)
@@ -788,11 +963,13 @@ class RefusalClasses(RealStack):
                 host.calls.clear()
                 host.inputs.clear()
                 host.writes.clear()
+                host.lock_log.clear()
                 code, out, err = run_rotate(host, name)
                 self.assertEqual(code, 1)
                 self.assertEqual(out, "")
                 self.assertEqual(host.calls, [])
                 self.assertEqual(host.writes, [])
+                self.assertEqual(host.lock_log, [])
                 for text in expected:
                     self.assertIn(text, err)
                 assert_no_secret_text(self, out + err)
@@ -804,6 +981,7 @@ class RefusalClasses(RealStack):
         self.assertEqual(out, "")
         self.assertIn("secrets rotate engine_api_key", err)
         self.assertEqual(host.calls, [])
+        self.assertEqual(host.lock_log, [])
         assert_no_secret_text(self, out + err)
 
 
@@ -822,6 +1000,7 @@ class Preconditions(RealStack):
         self.assertEqual(host.files[f"{SECRETS_DIR}/engine_api_key"], "fixture-engine_api_key\n")
         self.assertEqual(host.writes, [])
         self.assertEqual(argv_calls(host), [VERSION])
+        self.assertEqual(host.lock_log, [])
         assert_no_secret_text(self, out + err)
 
     def test_pending_render_change_refuses_before_the_secret_write(self) -> None:
@@ -829,6 +1008,7 @@ class Preconditions(RealStack):
         host.files[SITE] = host.files[SITE].replace("csa1@example.org", "changed@example.org")
         host.calls.clear()
         host.writes.clear()
+        host.lock_log.clear()
         code, out, err = run_rotate(host, "engine_api_key")
         self.assertEqual(code, 1)
         self.assertEqual(err, "")
@@ -836,6 +1016,7 @@ class Preconditions(RealStack):
         self.assertIn("sudo python3 -m gideon apply", out)
         self.assertEqual(host.files[f"{SECRETS_DIR}/engine_api_key"], "fixture-engine_api_key\n")
         self.assertEqual(host.writes, [])
+        self.assertEqual(host.lock_log, [])
         assert_no_secret_text(self, out + err)
 
 
@@ -860,35 +1041,67 @@ class PartialRotation(RealStack):
         assert_no_secret_text(self, out + err)
 
     def test_failed_mount_recreate_requires_apply_then_a_fresh_rotation(self) -> None:
+        # The connection key is the carried secret since the cutover: its value
+        # reaches the frontend's rendered env file, so a rotation that dies past
+        # the write leaves a pending change the next run is refused on.
+        host = self.applied_host()
+        api_recreate = force_recreate(API_SERVICE_NAME)
+        host.commands[api_recreate] = done(api_recreate, rc=1, stderr="service failed")
+        code, out, err = run_rotate(host, "gideon_api_key")
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")
+        self.assertIn("sudo docker compose", out)
+        self.assertIn(f"logs {API_SERVICE_NAME}", out)
+        self.assertIn("sudo python3 -m gideon apply", out)
+        self.assertIn("sudo python3 -m gideon secrets rotate gideon_api_key again", out)
+        self.assertEqual(host.lock_log[-1], ("release", backuplock.ENGINE_LOCK.path))
+        first_value = host.files[f"{SECRETS_DIR}/gideon_api_key"]
+
+        host.calls.clear()
+        host.writes.clear()
+        code, out, err = run_rotate(host, "gideon_api_key")
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")
+        self.assertIn("preconditions: refuse", out)
+        self.assertIn("apply", out)
+        self.assertEqual(host.writes, [])
+        self.assertEqual(host.files[f"{SECRETS_DIR}/gideon_api_key"], first_value)
+
+        host.commands[api_recreate] = done(api_recreate)
+        code, out, err = run_apply_once(host)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("start: ok — recreated open-webui: changed rendered files", out)
+        code, out, err = run_rotate(host, "gideon_api_key")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("rotate: ok", out)
+        assert_no_secret_text(self, out + err)
+
+    def test_failed_engine_recreate_leaves_no_pending_change_so_a_rerun_proceeds(self) -> None:
+        # The engine key is carried by nothing since the cutover — its two homes
+        # are the engine's and the service's Compose mounts — so a rotation that
+        # dies past the write moves no rendered byte, the recreate judgment stays
+        # empty, and the recovery is the re-run itself rather than an apply.
         host = self.applied_host()
         engine_recreate = force_recreate(ENGINE_SERVICE_NAME)
         host.commands[engine_recreate] = done(engine_recreate, rc=1, stderr="engine failed")
         code, out, err = run_rotate(host, "engine_api_key")
         self.assertEqual(code, 1)
         self.assertEqual(err, "")
-        self.assertIn("sudo docker compose", out)
-        self.assertIn("logs gideon-generator", out)
-        self.assertIn("sudo python3 -m gideon apply", out)
+        self.assertIn(f"logs {ENGINE_SERVICE_NAME}", out)
         self.assertIn("sudo python3 -m gideon secrets rotate engine_api_key again", out)
         first_value = host.files[f"{SECRETS_DIR}/engine_api_key"]
 
-        host.calls.clear()
-        host.writes.clear()
-        code, out, err = run_rotate(host, "engine_api_key")
-        self.assertEqual(code, 1)
-        self.assertEqual(err, "")
-        self.assertIn("preconditions: refuse", out)
-        self.assertIn("apply", out)
-        self.assertEqual(host.writes, [])
-        self.assertEqual(host.files[f"{SECRETS_DIR}/engine_api_key"], first_value)
-
         host.commands[engine_recreate] = done(engine_recreate)
-        code, out, err = run_apply_once(host)
-        self.assertEqual((code, err), (0, ""), out)
-        self.assertIn("start: ok — recreated open-webui: changed rendered files", out)
+        baseline_calls = len(host.calls)
         code, out, err = run_rotate(host, "engine_api_key")
         self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("preconditions: ok", out)
         self.assertIn("rotate: ok", out)
+        self.assertNotEqual(host.files[f"{SECRETS_DIR}/engine_api_key"], first_value)
+        calls = argv_calls(host)[baseline_calls:]
+        self.assertEqual(calls.count(force_recreate(ENGINE_SERVICE_NAME)), 1)
+        self.assertEqual(calls.count(force_recreate(API_SERVICE_NAME)), 1)
+        self.assertEqual(calls.count(force_recreate("open-webui")), 0)
         assert_no_secret_text(self, out + err)
 
 
@@ -924,6 +1137,7 @@ class OtherRotations(RealStack):
         self.assertIn("no service on this host consumes searxng_secret_key", out)
         self.assertEqual(len(off.writes), baseline_writes)
         self.assertEqual(argv_calls(off)[baseline_calls:].count(force_recreate("searxng")), 0)
+        self.assertEqual(off.lock_log[-1], ("release", backuplock.ENGINE_LOCK.path))
         assert_no_secret_text(self, out + err)
 
     def test_minted_key_is_removed_and_reminted_without_recreating_a_service(self) -> None:
@@ -948,7 +1162,12 @@ class OtherRotations(RealStack):
     def test_no_gpu_engine_key_is_a_no_write_skip(self) -> None:
         host = self.new_host()
         host.files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
-        host.commands[PS] = done(PS, stdout=running_rows(include_dcgm=False, include_engine=False))
+        host.commands[PS] = done(
+            PS,
+            stdout=running_rows(
+                include_dcgm=False, include_engine=False, include_api=False
+            ),
+        )
         code, _out, err = run_apply_once(host)
         self.assertEqual((code, err), (0, ""))
         baseline_writes = len(host.writes)

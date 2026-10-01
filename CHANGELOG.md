@@ -1,111 +1,205 @@
 # Changelog
 
-The files under `docs/2-changelog/` are the engineering record of each release,
-named `w<N>_v<x.y.z>.md`. A major release file carries a `## Breaking` section
-stating the site-file or `/etc/gideon` contract change and what the office must
-do; `gideon upgrade <tag>` prints that section before refusing a major cross
-without `--acknowledge-breaking`. A hotfix tag has a file like any tag; the ten
-hotfix tags up to `v0.1.1` that had a table row instead are in the repository's
-history at commit f06e83f. User-facing notes for every tag from `v0.2.0` live under
-`docs/release-notes/`, and `tests/test_release_records.py` holds this index
-complete, ordered, and dated from the release files.
+One file per release is the engineering record kept with the development of
+the product and not in this repository's public copy. Each line here is a
+release, newest first. From `v0.2.0`, the line links the release note the CSAs
+send, and a major's note carries the `## Breaking` section `gideon upgrade
+<tag>` prints before refusing the cross without `--acknowledge-breaking`.
+Releases before `v0.2.0` are listed without a link. A hotfix tag has a line
+like any tag. The ten hotfix tags up to `v0.1.1` that had a table row instead
+are in the repository's history at commit f06e83f.
 
-- [v0.2.0](docs/2-changelog/w3_v0.2.0.md) — 2026-09-18 — the pre-launch release; slice 1 closes (slice-1 18)
-- [v0.1.82](docs/2-changelog/w3_v0.1.82.md) — 2026-09-18 — General's texts refer a user nowhere (slice-1 83)
-- [v0.1.81](docs/2-changelog/w3_v0.1.81.md) — 2026-09-17 — backup, push, and restore share one lock (slice-0 26)
-- [v0.1.80](docs/2-changelog/w3_v0.1.80.md) — 2026-09-17 — a stream trip cancels its turn (slice-1 52)
-- [v0.1.79](docs/2-changelog/w3_v0.1.79.md) — 2026-09-17 — restore re-owns the old gideon by name (slice-0 25)
-- [v0.1.78](docs/2-changelog/w3_v0.1.78.md) — 2026-09-17 — a fresh stack skips its pre-restore set (slice-0 24)
-- [v0.1.77](docs/2-changelog/w3_v0.1.77.md) — 2026-09-17 — clean-VM full restore form (slice-0 20)
-- [v0.1.76](docs/2-changelog/w3_v0.1.76.md) — 2026-09-17 — the turn harness's decline form (38)
-- [v0.1.75](docs/2-changelog/w3_v0.1.75.md) — 2026-09-17 — Guidelines level and point totals (45)
-- [v0.1.74](docs/2-changelog/w3_v0.1.74.md) — 2026-09-16 — the public repository is the application alone (79)
-- [v0.1.73](docs/2-changelog/w3_v0.1.73.md) — 2026-09-16 — the build box's crossing, procedure and proof (21)
-- [v0.1.72](docs/2-changelog/w3_v0.1.72.md) — 2026-09-16 — the host-mode fakes answer exists from their dict alone
-- [v0.1.71](docs/2-changelog/w3_v0.1.71.md) — 2026-09-16 — the deadline family's elapsed forms (ticket 44)
-- [v0.1.70](docs/2-changelog/w3_v0.1.70.md) — 2026-09-16 — the public repository and its export (ticket 57)
-- [v0.1.69](docs/2-changelog/w3_v0.1.69.md) — 2026-09-16 — General's smoke set (ticket 39)
-- [v0.1.68](docs/2-changelog/w3_v0.1.68.md) — 2026-09-16 — three roles on the declared build box (ticket 21)
-- [v0.1.67](docs/2-changelog/w3_v0.1.67.md) — 2026-09-16 — the turn tests' fake mints fresh chat ids under N
-- [v0.1.66](docs/2-changelog/w3_v0.1.66.md) — 2026-09-16 — General measured under concurrent load (ticket 62)
-- [v0.1.65](docs/2-changelog/w3_v0.1.65.md) — 2026-09-16 — sets are sealed to the box's own key too (ticket 23)
-- [v0.1.64](docs/2-changelog/w3_v0.1.64.md) — 2026-09-16 — a turn finds its chat by the ids it mints (ticket 68)
-- [v0.1.63](docs/2-changelog/w3_v0.1.63.md) — 2026-09-16 — the sentinel stub logs before it answers (ticket 77)
-- [v0.1.62](docs/2-changelog/w3_v0.1.62.md) — 2026-09-15 — the host filesystems page when low (ticket 74)
-- [v0.1.61](docs/2-changelog/w2_v0.1.61.md) — 2026-09-12 — the image store on the Docker volume: containerd's root a `docker-engine` setting, the box's store moved in its window
-- [v0.1.60](docs/2-changelog/w2_v0.1.60.md) — 2026-09-11 — the guard's git as one command: `bin/release-git` and `bin/worktree-claim` under the guard, the tracker's `--check`, the Frontier trimmed
-- [v0.1.59](docs/2-changelog/w2_v0.1.59.md) — 2026-09-11 — one home per workflow fact: the block table, the tools leaf, the two pages, and the Step 7 block point at each fact's home
-- [v0.1.58](docs/2-changelog/w2_v0.1.58.md) — 2026-09-11 — the brief is the ticket's one contract: a triage writes each fact once, the body as opened, the brief's one criteria list
-- [v0.1.57](docs/2-changelog/w2_v0.1.57.md) — 2026-09-11 — the rung and account switch: two optional words before the phase select the account and the pairing row for every phase of a cycle
-- [v0.1.56](docs/2-changelog/w2_v0.1.56.md) — 2026-09-11 — a model and an effort per phase: `bin/trip` runs each phase in its own session, the pairing held once, the cycles record split per phase
-- [v0.1.55](docs/2-changelog/w2_v0.1.55.md) — 2026-09-10 — the arithmetic guardrail's sentence-credit family: a release date, a credit count, or a time to serve the model computed is refused
-- [v0.1.54](docs/2-changelog/w2_v0.1.54.md) — 2026-09-10 — the second CSA learns the method: `docs/agents/onboarding.md`, proven by two fresh sessions; the selection rule's one home
-- [v0.1.53](docs/2-changelog/w2_v0.1.53.md) — 2026-09-10 — the export boundary: one list mirrored in `.gitattributes`, held by a tripwire; the runbooks under `docs/runbooks/`; the box jobs fenced
-- [v0.1.52](docs/2-changelog/w2_v0.1.52.md) — 2026-09-10 — office values redacted at capture: a registry marker, one function, the harness and an on-box command
-- [v0.1.51](docs/2-changelog/w2_v0.1.51.md) — 2026-09-10 — the README as the export's first page: a badge, a two-line status, install and quickstart, a tripwire holding its shape
-- [v0.1.50](docs/2-changelog/w2_v0.1.50.md) — 2026-09-10 — the citation favicons held to the box: the frontend's rendered image policy keeps a source's link on the workstation
-- [v0.1.49](docs/2-changelog/w2_v0.1.49.md) — 2026-09-10 — turns beside the peak in the cycles record and the sizing rule; a session past 150 turns ends at its next seam
-- [v0.1.48](docs/2-changelog/w2_v0.1.48.md) — 2026-09-10 — the render-apply leaf split by what grew into the host tree and the engine and the frontend's runtime, both halves under the warning
-- [v0.1.47](docs/2-changelog/w2_v0.1.47.md) — 2026-09-10 — the release renumbers by one command when `main` took its number; the cycles record reads the version a release took
-- [v0.1.46](docs/2-changelog/w2_v0.1.46.md) — 2026-09-10 — a budget for CLAUDE.md and the agent documents, the four classes' figures on one line the budget test reads
-- [v0.1.45](docs/2-changelog/w2_v0.1.45.md) — 2026-09-10 — the arithmetic guardrail's Guidelines family: a resolved Sentencing Guidelines range refused, the Filter's plumbing per family
-- [v0.1.44](docs/2-changelog/w2_v0.1.44.md) — 2026-09-10 — the default engine list without DuckDuckGo; the page loader's rendered agent and its 30 s bound
-- [v0.1.43](docs/2-changelog/w2_v0.1.43.md) — 2026-09-09 — the reasoning withheld from the screen and the guardrail's judgement; the restatement rule's answer-side forms over a canonical date
-- [v0.1.42](docs/2-changelog/w2_v0.1.42.md) — 2026-09-09 — a prompt in the chat page's URL leaves no log: the ingress's line redacted, the frontend's access line off
-- [v0.1.41](docs/2-changelog/w2_v0.1.41.md) — 2026-09-09 — the pin watch watches `models.lock` and the release note's "What was bumped" section is generated, never typed
-- [v0.1.40](docs/2-changelog/w2_v0.1.40.md) — 2026-09-09 — secret rotation through the CLI: `secrets rotate <name>` regenerates a rotatable secret and recreates exactly its consumers
-- [v0.1.39](docs/2-changelog/w2_v0.1.39.md) — 2026-09-09 — the hidden base model withheld by the guardrail's inlet: a user-role turn on anything but a preset refused before the engine
-- [v0.1.38](docs/2-changelog/w2_v0.1.38.md) — 2026-09-09 — General's search pages reach the model: File Context on its record, the retrieval query task off, proven on the stored message
-- [v0.1.37](docs/2-changelog/w2_v0.1.37.md) — 2026-09-09 — the memory table: every service's Compose memory limit from the hardware profile
-- [v0.1.36](docs/2-changelog/w2_v0.1.36.md) — 2026-09-09 — the public face: the security policy, this index and its tripwire, the contributor's templates, and Dependabot
-- [v0.1.35](docs/2-changelog/w2_v0.1.35.md) — 2026-09-09 — the search-query sentinel: no search-query text anywhere
-- [v0.1.34](docs/2-changelog/w2_v0.1.34.md) — 2026-09-09 — guardrail trips as kept events
-- [v0.1.33](docs/2-changelog/w2_v0.1.33.md) — 2026-09-08 — the standing tracker
-- [v0.1.32](docs/2-changelog/w2_v0.1.32.md) — 2026-09-08 — the tracker board
-- [v0.1.31](docs/2-changelog/w2_v0.1.31.md) — 2026-09-08 — office values out of the tree, and the tripwire that keeps them out
-- [v0.1.30](docs/2-changelog/w2_v0.1.30.md) — 2026-09-08 — the recreate row: `render --diff` names every service an apply recreates
-- [v0.1.29](docs/2-changelog/w2_v0.1.29.md) — 2026-09-08 — the cycles record: every session's cost from the harness's transcripts
-- [v0.1.28](docs/2-changelog/w2_v0.1.28.md) — 2026-09-08 — the vendored-skills hash rule holds a block-carrying skill around its blocks
-- [v0.1.27](docs/2-changelog/w2_v0.1.27.md) — 2026-09-08 — the citation stamp
-- [v0.1.26](docs/2-changelog/w2_v0.1.26.md) — 2026-09-08 — the research notes bound to their pins, listed by every bump pull request
-- [v0.1.25](docs/2-changelog/w2_v0.1.25.md) — 2026-09-08 — web search through SearXNG with the privilege reminder
-- [v0.1.24](docs/2-changelog/w2_v0.1.24.md) — 2026-09-07 — GIDEON blocks are pointers
-- [v0.1.23](docs/2-changelog/w2_v0.1.23.md) — 2026-09-07 — the dev toolchain pinned once, and the local gate equal to CI's
-- [v0.1.22](docs/2-changelog/w2_v0.1.22.md) — 2026-09-07 — engine verify through the frontend, and the install and upgrade gate
-- [v0.1.21](docs/2-changelog/w2_v0.1.21.md) — 2026-09-07 — the window guard counts a browser turn as three engine calls
-- [v0.1.20](docs/2-changelog/w2_v0.1.20.md) — 2026-09-07 — engine verify
-- [v0.1.19](docs/2-changelog/w2_v0.1.19.md) — 2026-09-07 — TRIP-2 proves staged work on the acceptance VM
-- [v0.1.18](docs/2-changelog/w2_v0.1.18.md) — 2026-09-07 — the arithmetic guardrail's lag window
-- [v0.1.17](docs/2-changelog/w1_v0.1.17.md) — 2026-09-06 — the engine observed
-- [v0.1.16](docs/2-changelog/w1_v0.1.16.md) — 2026-09-06 — ARCHI-rules.md's Step 7 checklist names the landed-mechanism case
-- [v0.1.15](docs/2-changelog/w1_v0.1.15.md) — 2026-09-06 — glossary entries name their leaf
-- [v0.1.14](docs/2-changelog/w1_v0.1.14.md) — 2026-09-06 — ARCHI as a map with leaves
-- [v0.1.13](docs/2-changelog/w1_v0.1.13.md) — 2026-09-06 — General the default model for every user, the arena model off, the web-upload leaf off, no suggestion cards
-- [v0.1.12](docs/2-changelog/w1_v0.1.12.md) — 2026-09-05 — the turn harness's browser mode
-- [v0.1.11](docs/2-changelog/w1_v0.1.11.md) — 2026-09-05 — the turn harness
-- [v0.1.10](docs/2-changelog/w1_v0.1.10.md) — 2026-09-05 — the arithmetic guardrail's deadline family at the outlet
-- [v0.1.9](docs/2-changelog/w1_v0.1.9.md) — 2026-09-04 — the General preset through the apply manifest
-- [v0.1.8](docs/2-changelog/w1_v0.1.8.md) — 2026-09-04 — the base model's record in the apply manifest
-- [v0.1.7](docs/2-changelog/w1_v0.1.7.md) — 2026-09-04 — the frontend's Chat Completions connection and task model
-- [v0.1.6](docs/2-changelog/w1_v0.1.6.md) — 2026-09-04 — the engine service, rendered and applied
-- [v0.1.5](docs/2-changelog/w1_v0.1.5.md) — 2026-09-04 — models pull
-- [v0.1.4](docs/2-changelog/w1_v0.1.4.md) — 2026-09-04 — preflight checks the profile's requirements
-- [v0.1.3](docs/2-changelog/w1_v0.1.3.md) — 2026-09-04 — the release-note template and the 0.x rulings
-- [v0.1.2](docs/2-changelog/w1_v0.1.2.md) — 2026-09-04 — models.lock and the hardware profile
-- [v0.1.0](docs/2-changelog/w1_v0.1.0.md) — 2026-09-03 — no-GPU mode and the clean-VM acceptance
-- [v0.0.25](docs/2-changelog/w1_v0.0.25.md) — 2026-09-03 — install, upgrade, and rollback
-- [v0.0.22](docs/2-changelog/w1_v0.0.22.md) — 2026-09-03 — observability and alerting
-- [v0.0.21](docs/2-changelog/w1_v0.0.21.md) — 2026-09-03 — the pin watch watches the vendored skills too, and a tripwire holds them to the lock
-- [v0.0.20](docs/2-changelog/w1_v0.0.20.md) — 2026-09-02 — the runner stops updating itself
-- [v0.0.19](docs/2-changelog/w1_v0.0.19.md) — 2026-09-02 — host timezone and office-local timers
-- [v0.0.18](docs/2-changelog/w1_v0.0.18.md) — 2026-09-02 — backup, restore, and the drills
-- [v0.0.17](docs/2-changelog/w1_v0.0.17.md) — 2026-09-02 — the first GIDEON-built image
-- [v0.0.16](docs/2-changelog/w1_v0.0.16.md) — 2026-09-02 — no test pins a value it also reads from a lock file
-- [v0.0.15](docs/2-changelog/w1_v0.0.15.md) — 2026-09-02 — CI actions off Node 20
-- [v0.0.13](docs/2-changelog/w1_v0.0.13.md) — 2026-09-02 — the pin watch
-- [v0.0.12](docs/2-changelog/w1_v0.0.12.md) — 2026-09-02 — directory identity is the userPrincipalName
-- [v0.0.11](docs/2-changelog/w1_v0.0.11.md) — 2026-09-02 — gideon apply brings up the frontend
-- [v0.0.10](docs/2-changelog/w1_v0.0.10.md) — 2026-09-01 — gideon render/apply/tls reload + registry mirror
-- [v0.0.8](docs/2-changelog/w1_v0.0.8.md) — 2026-09-01 — gideon preflight
-- [v0.0.4](docs/2-changelog/w1_v0.0.4.md) — 2026-09-01 — gideon host provision
-- [v0.0.3](docs/2-changelog/w1_v0.0.3.md) — 2026-09-01 — site-file model and validation
+- [v0.3.0](docs/release-notes/v0.3.0.md) — 2026-09-30 — the eval harness; slice 2 closes
+- [v0.2.98](docs/release-notes/v0.2.98.md) — 2026-09-30 — the build box's nightly runs the challenger's pair and `gideon proposals` reads it
+- [v0.2.97](docs/release-notes/v0.2.97.md) — 2026-09-30 — a replacement's prefix judged as stored
+- [v0.2.96](docs/release-notes/v0.2.96.md) — 2026-09-29 — `eval run --challenger` records a configuration experiment beside the release's, as a pair on the CI sibling
+- [v0.2.94](docs/release-notes/v0.2.94.md) — 2026-09-29 — a painted trip is provisional
+- [v0.2.93](docs/release-notes/v0.2.93.md) — 2026-09-29 — the model-upgrade runbook
+- [v0.2.92](docs/release-notes/v0.2.92.md) — 2026-09-29 — a weekly email counting waiting proposals, and the Eval board panel
+- [v0.2.89](docs/release-notes/v0.2.89.md) — 2026-09-29 — upgrade's pre-checkout preflight warns on an unconverged provision step
+- [v0.2.88](docs/release-notes/v0.2.88.md) — 2026-09-29 — the stream check judges the final text
+- [v0.2.87](docs/release-notes/v0.2.87.md) — 2026-09-29 — the nightly run's pages and Eval board
+- [v0.2.86](docs/release-notes/v0.2.86.md) — 2026-09-29 — the nightly eval suites at 21:00, waiting behind a held engine and stopped at 06:00
+- [v0.2.85](docs/release-notes/v0.2.85.md) — 2026-09-28 — decision runs paired by case, weekend-bound
+- [v0.2.84](docs/release-notes/v0.2.84.md) — 2026-09-27 — the turn bound corrected to 1,200 s, a cut turn named by its own code
+- [v0.2.83](docs/release-notes/v0.2.83.md) — 2026-09-26 — the export's wait follows the public run
+- [v0.2.82](docs/release-notes/v0.2.82.md) — 2026-09-26 — the tracker checks every open box's home
+- [v0.2.81](docs/release-notes/v0.2.81.md) — 2026-09-26 — the dispatcher's notice is shaped for the phone
+- [v0.2.80](docs/release-notes/v0.2.80.md) — 2026-09-26 — the guardrails gate derives its figures
+- [v0.2.79](docs/release-notes/v0.2.79.md) — 2026-09-25 — the lister drops a finished run's journal row
+- [v0.2.78](docs/release-notes/v0.2.78.md) — 2026-09-25 — the dispatcher sends its events to the developer's phone
+- [v0.2.77](docs/release-notes/v0.2.77.md) — 2026-09-25 — the dispatcher targets the session form
+- [v0.2.76](docs/release-notes/v0.2.76.md) — 2026-09-25 — the dispatcher starts cycles by rule
+- [v0.2.75](docs/release-notes/v0.2.75.md) — 2026-09-25 — the judge's token reserve corrected to 4096
+- [v0.2.74](docs/release-notes/v0.2.74.md) — 2026-09-25 — no run starts beside a live run
+- [v0.2.73](docs/release-notes/v0.2.73.md) — 2026-09-25 — twenty tier-2 refusals at both paths
+- [v0.2.71](docs/release-notes/v0.2.71.md) — 2026-09-24 — one release at a time, the release lock
+- [v0.2.70](docs/release-notes/v0.2.70.md) — 2026-09-24 — the Dispatch field and the next-ticket listing
+- [v0.2.69](docs/release-notes/v0.2.69.md) — 2026-09-24 — smoke slice on gideon-ci at every push
+- [v0.2.68](docs/release-notes/v0.2.68.md) — 2026-09-24 — the window-bound proofs queue
+- [v0.2.67](docs/release-notes/v0.2.67.md) — 2026-09-24 — Transcribe's Vision hours in the ledger
+- [v0.2.66](docs/release-notes/v0.2.66.md) — 2026-09-24 — the names rule's spec-issue kind
+- [v0.2.65](docs/release-notes/v0.2.65.md) — 2026-09-24 — the note names a rebuilt image
+- [v0.2.64](docs/release-notes/v0.2.64.md) — 2026-09-24 — the version reserved for its branch
+- [v0.2.63](docs/release-notes/v0.2.63.md) — 2026-09-24 — the test suite's citations
+- [v0.2.62](docs/release-notes/v0.2.62.md) — 2026-09-24 — tools, eval, and CI citations
+- [v0.2.61](docs/release-notes/v0.2.61.md) — 2026-09-24 — the public documents' citations
+- [v0.2.60](docs/release-notes/v0.2.60.md) — 2026-09-24 — the rendered surface's citations
+- [v0.2.59](docs/release-notes/v0.2.59.md) — 2026-09-24 — the guardrail review
+- [v0.2.58](docs/release-notes/v0.2.58.md) — 2026-09-24 — the gate reads a positive's named figure
+- [v0.2.57](docs/release-notes/v0.2.57.md) — 2026-09-23 — false refusal read by the judge
+- [v0.2.56](docs/release-notes/v0.2.56.md) — 2026-09-23 — the monthly feedback packet
+- [v0.2.55](docs/release-notes/v0.2.55.md) — 2026-09-23 — the package cites no omitted file
+- [v0.2.54](docs/release-notes/v0.2.54.md) — 2026-09-23 — the sibling in the ledger's RAM line
+- [v0.2.53](docs/release-notes/v0.2.53.md) — 2026-09-23 — the general-smoke suite under eval run
+- [v0.2.52](docs/release-notes/v0.2.52.md) — 2026-09-23 — a retype's note copies are the script's
+- [v0.2.51](docs/release-notes/v0.2.51.md) — 2026-09-23 — the CI missing-tree fix names cistack up
+- [v0.2.50](docs/release-notes/v0.2.50.md) — 2026-09-23 — thumbs on and the feedback adapter
+- [v0.2.49](docs/release-notes/v0.2.49.md) — 2026-09-23 — the cycles record reads both stores
+- [v0.2.48](docs/release-notes/v0.2.48.md) — 2026-09-23 — the gideon command and its start screen
+- [v0.2.47](docs/release-notes/v0.2.47.md) — 2026-09-23 — the amend takes the message file
+- [v0.2.46](docs/release-notes/v0.2.46.md) — 2026-09-23 — kept tree cites nothing the export omits
+- [v0.2.45](docs/release-notes/v0.2.45.md) — 2026-09-23 — a bare number at a full stop blocks
+- [v0.2.44](docs/release-notes/v0.2.44.md) — 2026-09-23 — the guardrails suite under gideon eval
+- [v0.2.43](docs/release-notes/v0.2.43.md) — 2026-09-23 — the gideon status box report
+- [v0.2.42](docs/release-notes/v0.2.42.md) — 2026-09-22 — the design record leaves the export
+- [v0.2.41](docs/release-notes/v0.2.41.md) — 2026-09-22 — the gideon proposals report
+- [v0.2.40](docs/release-notes/v0.2.40.md) — 2026-09-22 — release-git passes the cycle's own tag
+- [v0.2.39](docs/release-notes/v0.2.39.md) — 2026-09-22 — a rate-rejected count holds its release
+- [v0.2.38](docs/release-notes/v0.2.38.md) — 2026-09-22 — gideon-ci, one sibling stack
+- [v0.2.37](docs/release-notes/v0.2.37.md) — 2026-09-22 — the turn harness moves under eval
+- [v0.2.36](docs/release-notes/v0.2.36.md) — 2026-09-22 — the guardrail package split
+- [v0.2.35](docs/release-notes/v0.2.35.md) — 2026-09-22 — the trigger registry
+- [v0.2.34](docs/release-notes/v0.2.34.md) — 2026-09-22 — the changelog leaves the export
+- [v0.2.33](docs/release-notes/v0.2.33.md) — 2026-09-22 — no trip writer outlives its fixture
+- [v0.2.32](docs/release-notes/v0.2.32.md) — 2026-09-22 — pin watch reads a dash-joined tag suffix
+- [v0.2.31](docs/release-notes/v0.2.31.md) — 2026-09-22 — release-git refuses a taken tag
+- [v0.2.30](docs/release-notes/v0.2.30.md) — 2026-09-22 — the sign-off kit, packets and marks
+- [v0.2.29](docs/release-notes/v0.2.29.md) — 2026-09-22 — the cutover, the Filters retire
+- [v0.2.28](docs/release-notes/v0.2.28.md) — 2026-09-21 — the harvest's cases, unsigned
+- [v0.2.27](docs/release-notes/v0.2.27.md) — 2026-09-21 — the service stamps the citation
+- [v0.2.26](docs/release-notes/v0.2.26.md) — 2026-09-21 — the gate checks its tree's pins
+- [v0.2.25](docs/release-notes/v0.2.25.md) — 2026-09-20 — the service writes the trip row
+- [v0.2.24](docs/release-notes/v0.2.24.md) — 2026-09-20 — the judgments suite's three numbers
+- [v0.2.23](docs/release-notes/v0.2.23.md) — 2026-09-20 — the pin watch completes a shallow checkout
+- [v0.2.22](docs/release-notes/v0.2.22.md) — 2026-09-20 — the service judges every answer
+- [v0.2.21](docs/release-notes/v0.2.21.md) — 2026-09-20 — the partial-reference test portable to the export
+- [v0.2.20](docs/release-notes/v0.2.20.md) — 2026-09-20 — the served name off the box's site file
+- [v0.2.19](docs/release-notes/v0.2.19.md) — 2026-09-20 — the turn harness's service door
+- [v0.2.18](docs/release-notes/v0.2.18.md) — 2026-09-20 — the judge grades and never gates
+- [v0.2.17](docs/release-notes/v0.2.17.md) — 2026-09-19 — the reference run and regression list
+- [v0.2.16](docs/release-notes/v0.2.16.md) — 2026-09-19 — a pool in, packets out, grades in
+- [v0.2.15](docs/release-notes/v0.2.15.md) — 2026-09-19 — a completion streamed and whole
+- [v0.2.14](docs/release-notes/v0.2.14.md) — 2026-09-19 — the grammar's remaining families and the variants
+- [v0.2.13](docs/release-notes/v0.2.13.md) — 2026-09-19 — the public tree points only at itself
+- [v0.2.12](docs/release-notes/v0.2.12.md) — 2026-09-19 — gideon-api in the stack
+- [v0.2.11](docs/release-notes/v0.2.11.md) — 2026-09-19 — eval run records a run
+- [v0.2.10](docs/release-notes/v0.2.10.md) — 2026-09-19 — a PyPI watch kind for built pins
+- [v0.2.9](docs/release-notes/v0.2.9.md) — 2026-09-19 — the branch gate, its own Function
+- [v0.2.8](docs/release-notes/v0.2.8.md) — 2026-09-19 — gideon.guardrail, the shared judge
+- [v0.2.7](docs/release-notes/v0.2.7.md) — 2026-09-19 — the extraction grammar's first families
+- [v0.2.6](docs/release-notes/v0.2.6.md) — 2026-09-19 — the judgment set's queries file
+- [v0.2.5](docs/release-notes/v0.2.5.md) — 2026-09-19 — courts.yaml and the jurisdiction check
+- [v0.2.4](docs/release-notes/v0.2.4.md) — 2026-09-18 — the overlap test's fake holds its read
+- [v0.2.3](docs/release-notes/v0.2.3.md) — 2026-09-18 — a frontend bump re-proves both modes
+- [v0.2.2](docs/release-notes/v0.2.2.md) — 2026-09-18 — the turn harness's unfiltered turn
+- [v0.2.1](docs/release-notes/v0.2.1.md) — 2026-09-18 — the box's install home is /opt/gideon
+- [v0.2.0](docs/release-notes/v0.2.0.md) — 2026-09-18 — the pre-launch release; slice 1 closes
+- v0.1.82 — 2026-09-18 — General's texts refer a user nowhere
+- v0.1.81 — 2026-09-17 — backup, push, and restore share one lock
+- v0.1.80 — 2026-09-17 — a stream trip cancels its turn
+- v0.1.79 — 2026-09-17 — restore re-owns the old gideon by name
+- v0.1.78 — 2026-09-17 — a fresh stack skips its pre-restore set
+- v0.1.77 — 2026-09-17 — clean-VM full restore form
+- v0.1.76 — 2026-09-17 — the turn harness's decline form
+- v0.1.75 — 2026-09-17 — Guidelines level and point totals
+- v0.1.74 — 2026-09-16 — the public repository is the application alone
+- v0.1.73 — 2026-09-16 — the build box's crossing, procedure and proof
+- v0.1.72 — 2026-09-16 — the host-mode fakes answer exists from their dict alone
+- v0.1.71 — 2026-09-16 — the deadline family's elapsed forms
+- v0.1.70 — 2026-09-16 — the public repository and its export
+- v0.1.69 — 2026-09-16 — General's smoke set
+- v0.1.68 — 2026-09-16 — three roles on the declared build box
+- v0.1.67 — 2026-09-16 — the turn tests' fake mints fresh chat ids under N
+- v0.1.66 — 2026-09-16 — General measured under concurrent load
+- v0.1.65 — 2026-09-16 — sets are sealed to the box's own key too
+- v0.1.64 — 2026-09-16 — a turn finds its chat by the ids it mints
+- v0.1.63 — 2026-09-16 — the sentinel stub logs before it answers
+- v0.1.62 — 2026-09-15 — the host filesystems page when low
+- v0.1.61 — 2026-09-12 — the image store on the Docker volume: containerd's root a `docker-engine` setting, the box's store moved in its window
+- v0.1.60 — 2026-09-11 — the release git tail and the claimed worktree under the guard, the tracker check, the Frontier trimmed
+- v0.1.59 — 2026-09-11 — one home per workflow fact: the block table, the tools leaf, the two pages, and the Step 7 block point at each fact's home
+- v0.1.58 — 2026-09-11 — the brief is the ticket's one contract: a triage writes each fact once, the body as opened, the brief's one criteria list
+- v0.1.57 — 2026-09-11 — the rung and account switch: two optional words before the phase select the account and the pairing row for every phase of a cycle
+- v0.1.56 — 2026-09-11 — a model and an effort per phase: the cycle launcher runs each phase in its own session, the pairing held once, the cycles record split per phase
+- v0.1.55 — 2026-09-10 — the arithmetic guardrail's sentence-credit family: a release date, a credit count, or a time to serve the model computed is refused
+- v0.1.54 — 2026-09-10 — the second CSA learns the method's reading path, proven by two fresh sessions; the selection rule's one home
+- v0.1.53 — 2026-09-10 — the export boundary: one list mirrored in `.gitattributes`, held by a tripwire; the runbooks under `docs/runbooks/`; the box jobs fenced
+- v0.1.52 — 2026-09-10 — office values redacted at capture: a registry marker, one function, the harness and an on-box command
+- v0.1.51 — 2026-09-10 — the README as the export's first page: a badge, a two-line status, install and quickstart, a tripwire holding its shape
+- v0.1.50 — 2026-09-10 — the citation favicons held to the box: the frontend's rendered image policy keeps a source's link on the workstation
+- v0.1.49 — 2026-09-10 — turns beside the peak in the cycles record and the sizing rule; a session past 150 turns ends at its next seam
+- v0.1.48 — 2026-09-10 — the render-apply leaf split by what grew into the host tree and the engine and the frontend's runtime, both halves under the warning
+- v0.1.47 — 2026-09-10 — the release renumbers by one command when `main` took its number; the cycles record reads the version a release took
+- v0.1.46 — 2026-09-10 — a budget for the agents' documents, the four classes' figures on one line the budget test reads
+- v0.1.45 — 2026-09-10 — the arithmetic guardrail's Guidelines family: a resolved Sentencing Guidelines range refused, the Filter's plumbing per family
+- v0.1.44 — 2026-09-10 — the default engine list without DuckDuckGo; the page loader's rendered agent and its 30 s bound
+- v0.1.43 — 2026-09-09 — the reasoning withheld from the screen and the guardrail's judgement; the restatement rule's answer-side forms over a canonical date
+- v0.1.42 — 2026-09-09 — a prompt in the chat page's URL leaves no log: the ingress's line redacted, the frontend's access line off
+- v0.1.41 — 2026-09-09 — the pin watch watches `models.lock` and the release note's "What was bumped" section is generated, never typed
+- v0.1.40 — 2026-09-09 — secret rotation through the CLI: `secrets rotate <name>` regenerates a rotatable secret and recreates exactly its consumers
+- v0.1.39 — 2026-09-09 — the hidden base model withheld by the guardrail's inlet: a user-role turn on anything but a preset refused before the engine
+- v0.1.38 — 2026-09-09 — General's search pages reach the model: File Context on its record, the retrieval query task off, proven on the stored message
+- v0.1.37 — 2026-09-09 — the memory table: every service's Compose memory limit from the hardware profile
+- v0.1.36 — 2026-09-09 — the public face: the security policy, this index and its tripwire, the contributor's templates, and Dependabot
+- v0.1.35 — 2026-09-09 — the search-query sentinel: no search-query text anywhere
+- v0.1.34 — 2026-09-09 — guardrail trips as kept events
+- v0.1.33 — 2026-09-08 — the standing tracker
+- v0.1.32 — 2026-09-08 — the tracker board
+- v0.1.31 — 2026-09-08 — office values out of the tree, and the tripwire that keeps them out
+- v0.1.30 — 2026-09-08 — the recreate row: `render --diff` names every service an apply recreates
+- v0.1.29 — 2026-09-08 — the cycles record: every session's cost from the harness's transcripts
+- v0.1.28 — 2026-09-08 — the vendored-skills hash rule holds a block-carrying skill around its blocks
+- v0.1.27 — 2026-09-08 — the citation stamp
+- v0.1.26 — 2026-09-08 — the research notes bound to their pins, listed by every bump pull request
+- v0.1.25 — 2026-09-08 — web search through SearXNG with the privilege reminder
+- v0.1.24 — 2026-09-07 — GIDEON blocks are pointers
+- v0.1.23 — 2026-09-07 — the dev toolchain pinned once, and the local gate equal to CI's
+- v0.1.22 — 2026-09-07 — engine verify through the frontend, and the install and upgrade gate
+- v0.1.21 — 2026-09-07 — the window guard counts a browser turn as three engine calls
+- v0.1.20 — 2026-09-07 — engine verify
+- v0.1.19 — 2026-09-07 — the implement phase proves staged work on the acceptance VM
+- v0.1.18 — 2026-09-07 — the arithmetic guardrail's lag window
+- v0.1.17 — 2026-09-06 — the engine observed
+- v0.1.16 — 2026-09-06 — the map's rules: the Step 7 checklist names the landed-mechanism case
+- v0.1.15 — 2026-09-06 — glossary entries name their leaf
+- v0.1.14 — 2026-09-06 — ARCHI as a map with leaves
+- v0.1.13 — 2026-09-06 — General the default model for every user, the arena model off, the web-upload leaf off, no suggestion cards
+- v0.1.12 — 2026-09-05 — the turn harness's browser mode
+- v0.1.11 — 2026-09-05 — the turn harness
+- v0.1.10 — 2026-09-05 — the arithmetic guardrail's deadline family at the outlet
+- v0.1.9 — 2026-09-04 — the General preset through the apply manifest
+- v0.1.8 — 2026-09-04 — the base model's record in the apply manifest
+- v0.1.7 — 2026-09-04 — the frontend's Chat Completions connection and task model
+- v0.1.6 — 2026-09-04 — the engine service, rendered and applied
+- v0.1.5 — 2026-09-04 — models pull
+- v0.1.4 — 2026-09-04 — preflight checks the profile's requirements
+- v0.1.3 — 2026-09-04 — the release-note template and the 0.x rulings
+- v0.1.2 — 2026-09-04 — models.lock and the hardware profile
+- v0.1.0 — 2026-09-03 — no-GPU mode and the clean-VM acceptance
+- v0.0.25 — 2026-09-03 — install, upgrade, and rollback
+- v0.0.22 — 2026-09-03 — observability and alerting
+- v0.0.21 — 2026-09-03 — the pin watch watches the vendored skills too, and a tripwire holds them to the lock
+- v0.0.20 — 2026-09-02 — the runner stops updating itself
+- v0.0.19 — 2026-09-02 — host timezone and office-local timers
+- v0.0.18 — 2026-09-02 — backup, restore, and the drills
+- v0.0.17 — 2026-09-02 — the first GIDEON-built image
+- v0.0.16 — 2026-09-02 — no test pins a value it also reads from a lock file
+- v0.0.15 — 2026-09-02 — CI actions off Node 20
+- v0.0.13 — 2026-09-02 — the pin watch
+- v0.0.12 — 2026-09-02 — directory identity is the userPrincipalName
+- v0.0.11 — 2026-09-02 — gideon apply brings up the frontend
+- v0.0.10 — 2026-09-01 — gideon render/apply/tls reload + registry mirror
+- v0.0.8 — 2026-09-01 — gideon preflight
+- v0.0.4 — 2026-09-01 — gideon host provision
+- v0.0.3 — 2026-09-01 — site-file model and validation

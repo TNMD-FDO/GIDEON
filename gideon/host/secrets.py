@@ -9,7 +9,7 @@ import hashlib
 import re
 import secrets as token_secrets
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal
@@ -22,12 +22,30 @@ RotationClass = Literal["rewrite", "remint", "role", "account", "seeded"]
 """How a secret's value is held beyond its file, if anywhere."""
 # A file rotation is safe only when the file alone holds the value; a second
 # home must be changed through that consumer's own route.
-SECRETS_DIR: Final = Path("/etc/gideon/secrets")
+SECRETS_DIR = Path("/etc/gideon/secrets")
 SERVICE_GROUP: Final = "gideon"
 SERVICE_GROUP_PROBLEM: Final = f"the {SERVICE_GROUP} service group is missing or invalid"
 _SERVICE_GROUP_FIX: Final = (
     "Run sudo python3 -m gideon host provision --only service-user, then retry."
 )
+
+
+def select_directory(path: Path) -> None:
+    """Point every reader and fix text at ``path`` for the rest of the process.
+
+    The one sanctioned way to move the module off ``/etc/gideon/secrets``:
+    ``tools.cistack`` and ``tools.turns --stack ci`` call it once per process
+    for the sibling's directory, and the contract harnesses for their stack's.
+    """
+
+    global SECRETS_DIR
+    SECRETS_DIR = path
+
+
+def current_directory() -> Path:
+    """Return the directory the readers currently use, for a tool's rows."""
+
+    return SECRETS_DIR
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +90,7 @@ SECRET_REGISTRY: Final[tuple[GeneratedSecret, ...]] = (
         "postgres_gideon_audit_password",
         "password",
         False,
-        "audit writer database role and frontend guardrail trip writer",
+        "audit writer database role and gideon-api trip writer",
         "role",
     ),
     GeneratedSecret("webui_secret_key", "password", False, "Open WebUI session signing", "rewrite"),
@@ -80,7 +98,9 @@ SECRET_REGISTRY: Final[tuple[GeneratedSecret, ...]] = (
     GeneratedSecret("gideon_eval_password", "password", False, "GIDEON evaluation identity", "account"),
     GeneratedSecret("grafana_admin_password", "password", True, "break-glass Grafana administrator", "seeded"),
     GeneratedSecret("postgres_gideon_ro_metrics_password", "password", False, "metrics reader database role", "role"),
+    GeneratedSecret("postgres_gideon_eval_password", "password", False, "eval-run writer database role", "role"),
     GeneratedSecret("engine_api_key", "password", False, "the engine's API key (gideon-generator)", "rewrite"),
+    GeneratedSecret("gideon_api_key", "password", False, "the gideon-api connection key carried by Open WebUI", "rewrite"),
     GeneratedSecret("searxng_secret_key", "password", False, "SearXNG's signing key", "rewrite"),
     GeneratedSecret("gideon_admin_api_key", "minted", False, "apply and reconcile", "remint"),
     GeneratedSecret("gideon_eval_api_key", "minted", False, "evaluation identity", "remint"),
@@ -95,9 +115,8 @@ ROTATABLE_NAMES: Final[frozenset[str]] = frozenset(
 )
 
 _APPLY_COMMAND: Final = "sudo python3 -m gideon apply"
-# Grafana mounts the two below as Compose file secrets, and apply's recreate
-# rule judges rendered files only, so its recreate after a replacement is by
-# hand (the gap slice-1 ticket 24's triage recorded).
+# Grafana mounts these Compose file secrets, and apply's recreate rule judges
+# rendered files only. The replacement therefore needs a manual recreate.
 _GRAFANA_RECREATE: Final = (
     "sudo docker compose -f /etc/gideon/rendered/compose.yaml "
     "up -d --no-deps --force-recreate grafana"
@@ -112,12 +131,13 @@ def _grafana_mounted_replacement(name: str) -> str:
     )
 
 
-# The office's replacement path per supplied secret (§1.7's four), the fix the
-# rotation command prints for each; every path is a command sequence (§1.5).
+# Each office-supplied secret has a replacement path; the rotation command
+# prints it as a command sequence.
 SUPPLIED_REGISTRY: Final[tuple[SuppliedSecret, ...]] = (
     SuppliedSecret(
         "tls_key",
-        "Replace the certificate and key at their fixed homes (§1.6), then run "
+        "Replace the certificate and key at their fixed homes per "
+        "docs/runbooks/office-services-setup.md §4, then run "
         "sudo python3 -m gideon tls reload.",
     ),
     SuppliedSecret("ldap_bind_password", _grafana_mounted_replacement("ldap_bind_password")),
@@ -190,7 +210,7 @@ def read_secret(host: Host, name: str) -> SecretReadResult:
     if path.name != name or not name:
         return SecretReadResult(
             problem=f"Invalid secret file name: {name!r}.",
-            fix="Use a secret file name under /etc/gideon/secrets.",
+            fix=f"Use a secret file name under {SECRETS_DIR}.",
         )
     try:
         value = host.read_text(path).rstrip("\r\n")
@@ -295,8 +315,13 @@ def rotate_generated(host: Host, name: str) -> RotateResult:
     return RotateResult(written=written)
 
 
-def ensure_generated(host: Host) -> EnsureResult:
-    """Create absent password-kind registry entries with mode ``0440``."""
+def ensure_generated(host: Host, *, skip: Collection[str] = ()) -> EnsureResult:
+    """Create absent password-kind registry entries with mode ``0440``.
+
+    ``skip`` names entries a selected directory never holds — the
+    ``gideon-ci`` sibling mounts production's engine key and runs no Grafana
+    or SearXNG.
+    """
 
     if host.geteuid() != 0:
         return EnsureResult(
@@ -316,7 +341,7 @@ def ensure_generated(host: Host) -> EnsureResult:
     created: list[str] = []
     printed: dict[str, str] = {}
     for secret in SECRET_REGISTRY:
-        if secret.kind != "password":
+        if secret.kind != "password" or secret.name in skip:
             continue
         if host.exists(secret_path(secret.name)):
             continue
@@ -327,7 +352,7 @@ def ensure_generated(host: Host) -> EnsureResult:
                 tuple(created),
                 printed,
                 problem=f"Unable to create generated secret: {problem}",
-                fix="Correct ownership and mode for /etc/gideon/secrets, then retry.",
+                fix=f"Correct ownership and mode for {SECRETS_DIR}, then retry.",
             )
         created.append(secret.name)
         if secret.print_once:

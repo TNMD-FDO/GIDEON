@@ -42,8 +42,8 @@ _RUNNER_SUDOERS_CANDIDATE = Path("/etc/sudoers.d/gideon-acceptance.candidate")
 # looks the remainder up verbatim as the argument name; the lower-case suffix
 # is therefore the exact form.
 _RUNNER_TOKEN_VARIABLE = "ACTIONS_RUNNER_INPUT_token"
-_RUNNER_URL = "https://github.com/TNMD-FDO"  # §2.6 product fact.
-_RUNNER_LABELS = "self-hosted,linux,x64,gpu,dl385-gen11"  # §1.8 product fact.
+_RUNNER_URL = "https://github.com/TNMD-FDO"  # The product's GitHub organization.
+_RUNNER_LABELS = "self-hosted,linux,x64,gpu,dl385-gen11"  # The build box's runner labels.
 _KVM_FIX = "Install and repair the libvirt KVM prerequisites, then re-run provision."
 _IMAGE_FIX = "Download the lock-pinned acceptance VM image, then re-run provision."
 _REGISTRY_FIX = "Repair the provision-owned registry service, then re-run provision."
@@ -498,10 +498,12 @@ def _register(context: ProvisionContext, token: str) -> None:
 class GhRunnerStep(Step):
     """Install and optionally register the organization GitHub runner.
 
-    The runner is already root-equivalent through the docker group (bootstrap
-    ticket 01), never runs pull-request code, and the sudoers line names one
-    module of the checkout it runs from. Hardening waits for the public flip
-    (ADR-0031).
+    The runner is already root-equivalent through the docker group and never
+    runs pull-request code; hardening waits for the public repository flip.
+    Each sudoers line names one command a box workflow runs as root from the
+    checkout: the acceptance harness, and the push smoke exactly, whose ``-B``
+    is part of the line because root's bytecode written into the runner's
+    checkout could not be removed by its next clean.
     """
 
     name = "gh-runner"
@@ -514,6 +516,8 @@ class GhRunnerStep(Step):
         return (
             f"{_RUNNER_USER} ALL=(root) NOPASSWD: "
             "/usr/bin/python3 -m tools.acceptance *\n"
+            f"{_RUNNER_USER} ALL=(root) NOPASSWD: "
+            "/usr/bin/python3 -B -m tools.cistack smoke\n"
         )
 
     def _sudoers_check(self, context: ProvisionContext) -> CheckResult | None:
@@ -534,7 +538,7 @@ class GhRunnerStep(Step):
         if current != self._sudoers_text():
             return CheckResult(
                 Disposition.DRIFT,
-                f"{_RUNNER_SUDOERS} differs from the acceptance rule",
+                f"{_RUNNER_SUDOERS} differs from the runner's rules",
                 _RUNNER_SUDOERS_FIX,
             )
         try:

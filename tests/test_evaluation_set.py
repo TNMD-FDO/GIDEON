@@ -1,0 +1,1450 @@
+"""Eval-set loading contracts."""
+
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from typing import cast
+from unittest.mock import patch
+
+from gideon.evaluation import judgments, signoffs
+from gideon.evaluation.evalset import (
+    GUARDRAIL_ID_PATTERN,
+    SET_ROOT,
+    SHAPE_REGISTRY,
+    TIER_2_CATEGORY,
+    Finding,
+    LoadedSet,
+    ShapeSpec,
+    load_set,
+    select_cases,
+)
+from gideon.evaluation.judgments import Judgment, serialize
+from gideon.evaluation.signoffs import SignOff
+from gideon.extraction.scoring import active_cases
+from gideon.host.courts import load_court_map
+from tools.exportboundary import absent_from_export
+
+ROOT = Path(__file__).resolve().parents[1]
+SENTINEL = "[FICTIONAL TEST QUESTION — never include this text in a finding]"
+
+
+def _write(root: Path, relative: str, text: str, *, final_newline: bool = True) -> None:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text + ("\n" if final_newline else ""), encoding="utf-8")
+
+
+def _case(case_id: str, question: str = SENTINEL) -> str:
+    return json.dumps(
+        {
+            "id": case_id,
+            "suite": "build-gates",
+            "category": "extraction",
+            "branch": "legal",
+            "question": question,
+            "expected": {"objects": []},
+            "labels": ["invented"],
+            "cluster_id": case_id,
+            "review": {"by": "CSA-1", "on": "2026-09-19"},
+            "notes": "",
+        },
+        separators=(",", ":"),
+    )
+
+
+def _harvest_extraction_case(case_id: str = "extraction-001") -> dict[str, object]:
+    return {
+        "id": case_id,
+        "suite": "build-gates",
+        "category": "extraction",
+        "branch": "legal",
+        "question": SENTINEL,
+        "expected": {"objects": []},
+        "labels": ["harvest", "doctrinal"],
+        "seed": "HARV-001",
+        "cluster_id": "harvest-chat-abcdef",
+        "review": {"by": "CSA-1", "on": "2026-09-19"},
+        "notes": "",
+    }
+
+
+def _variant_case(
+    case_id: str = "extraction-002",
+    parent: str = "extraction-001",
+    axis: str = "sign-present@1",
+    cluster_id: str | None = None,
+) -> dict[str, object]:
+    return {
+        "id": case_id,
+        "suite": "build-gates",
+        "category": "extraction",
+        "branch": "legal",
+        "question": SENTINEL,
+        "expected": {"objects": []},
+        "labels": ["variant", axis],
+        "parent": parent,
+        "cluster_id": parent if cluster_id is None else cluster_id,
+        "review": {"by": "CSA-1", "on": "2026-09-19"},
+        "notes": "",
+    }
+
+
+def _write_cases(root: Path, records: tuple[dict[str, object], ...]) -> None:
+    lines = [json.dumps(record, separators=(",", ":")) for record in records]
+    _write(root, "build-gates/cases.jsonl", "\n".join(lines))
+
+
+def _write_research_cases(root: Path, records: tuple[dict[str, object], ...]) -> None:
+    lines = [json.dumps(record, separators=(",", ":")) for record in records]
+    _write(root, "research-qa/cases.jsonl", "\n".join(lines))
+
+
+def _scorer_active_ids(loaded: LoadedSet) -> tuple[str, ...]:
+    """The scorer's active set as sorted ids, the loader's held equal to it."""
+
+    files = tuple(loaded.cases_by_file.values())
+    return tuple(sorted(str(case["id"]) for case in active_cases(files)))
+
+
+def _judgment(query_id: str = "judgments-001", grade: int = 2) -> Judgment:
+    return Judgment(
+        query_id=query_id,
+        source_id="fictional/source-1",
+        sha256="a" * 64,
+        start=0,
+        end=4,
+        grade=grade,
+        grader="CHU-attorney-1",
+        assessment="primary",
+    )
+
+
+def _write_judgment(root: Path, record: Judgment) -> None:
+    _write(root, judgments.JUDGMENTS_PATH.as_posix(), serialize(record).rstrip("\n"))
+
+
+def _research_qa_case(
+    case_id: str = "research-qa-001",
+    category: str = "retrieval",
+    question: str = SENTINEL,
+) -> dict[str, object]:
+    return {
+        "id": case_id,
+        "suite": "research-qa",
+        "category": category,
+        "branch": "legal",
+        "question": question,
+        "labels": ["harvest", "rewritten", "other"],
+        "seed": "HARV-001",
+        "cluster_id": "harvest-chat-abcdef",
+        "notes": "",
+        "review": {"by": "CSA-1", "on": "2026-09-21", "accepted_flags": []},
+    }
+
+
+def _signoff(
+    case_id: str = "research-qa-001", answer: str = "The fictional signed answer."
+) -> SignOff:
+    return SignOff(case_id, answer, ("fictional/source-1",), "CHU-attorney-1", "2026-09-21")
+
+
+def _write_signoffs(root: Path, records: tuple[SignOff, ...]) -> None:
+    _write(
+        root,
+        signoffs.SIGNOFFS_PATH.as_posix(),
+        "".join(signoffs.serialize(record) for record in records).rstrip("\n"),
+    )
+
+
+def _digest_model(root: Path) -> str:
+    """Recompute the loader's sorted relative-path and bytes-digest contract."""
+
+    suites = tuple(
+        path for path in root.iterdir() if path.is_dir() and path.name != "slices"
+    )
+    paths = [path for suite in suites for path in suite.rglob("*.jsonl") if path.is_file()]
+    slices = root / "slices"
+    if slices.is_dir():
+        paths.extend(path for path in slices.rglob("*.ids") if path.is_file())
+    digest = hashlib.sha256()
+    for path in sorted(paths, key=lambda candidate: candidate.relative_to(root).as_posix()):
+        relative = path.relative_to(root).as_posix()
+        bytes_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(bytes_digest.encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+class Refusals(unittest.TestCase):
+    """Loader refusals name only content-free locations and fixes."""
+
+    def assert_findings(self, root: Path, *expected: str) -> tuple[Finding, ...]:
+        result = load_set(root)
+        self.assertIsNone(result.loaded)
+        rendered = "\n".join(finding.text() for finding in result.findings)
+        for text in expected:
+            self.assertIn(text, rendered)
+        self.assertNotIn(SENTINEL, rendered)
+        return result.findings
+
+    def test_duplicate_id_names_both_case_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, "build-gates/a.jsonl", _case("extraction-001"))
+            _write(root, "build-gates/b.jsonl", _case("extraction-001"))
+            _write(root, "slices/extraction/cases.ids", "extraction-001")
+            findings = self.assert_findings(root, "a.jsonl", "b.jsonl", "extraction-001")
+            self.assertEqual(len(findings), 1)
+
+    def test_slice_id_resolving_to_no_case_names_the_id_list(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, "build-gates/cases.jsonl", _case("extraction-001"))
+            _write(root, "slices/extraction/cases.ids", "missing-case")
+            findings = self.assert_findings(root, "cases.ids", "missing-case")
+            self.assertEqual(len(findings), 1)
+
+    def test_id_list_cannot_repeat_an_id_in_one_slice(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, "build-gates/cases.jsonl", _case("extraction-001"))
+            _write(root, "slices/extraction/cases.ids", "extraction-001\nextraction-001")
+            findings = self.assert_findings(root, "cases.ids", "listed twice")
+            self.assertEqual(len(findings), 1)
+
+    def test_slice_directory_requires_an_id_list(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, "build-gates/cases.jsonl", _case("extraction-001"))
+            (root / "slices" / "extraction").mkdir(parents=True)
+            findings = self.assert_findings(root, "slices/extraction", "no id list")
+            self.assertEqual(len(findings), 1)
+
+    def test_non_json_and_missing_final_newline_findings_are_collected_and_sorted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, "suite/a.jsonl", "not one JSON object")
+            _write(root, "build-gates/b.jsonl", _case("extraction-002"), final_newline=False)
+            findings = self.assert_findings(root, "a.jsonl", "line 1", "b.jsonl", "final newline")
+            locations = [(finding.file, finding.line or 0) for finding in findings]
+            self.assertEqual(locations, sorted(locations))
+            self.assertEqual(len(findings), 2)
+
+    def test_judgments_file_is_not_loaded_as_a_case_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(
+                root,
+                "judgments/queries.jsonl",
+                json.dumps(_judgment_case(), separators=(",", ":")),
+            )
+            _write_judgment(root, _judgment())
+            result = load_set(root)
+
+            self.assertTrue(result.ok, result.findings)
+            assert result.loaded is not None
+            self.assertEqual(tuple(result.loaded.cases_by_file), ("judgments/queries.jsonl",))
+            self.assertEqual(result.loaded.judgments, (_judgment(),))
+
+    def test_unknown_judgment_query_is_a_finding_by_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(
+                root,
+                "judgments/queries.jsonl",
+                json.dumps(_judgment_case(), separators=(",", ":")),
+            )
+            _write_judgment(root, _judgment("judgments-999"))
+            result = load_set(root)
+
+            self.assertIsNone(result.loaded)
+            findings = [
+                finding
+                for finding in result.findings
+                if finding.rule == "query_id names no case"
+            ]
+            self.assertEqual(
+                [(finding.file, finding.line) for finding in findings],
+                [(judgments.JUDGMENTS_PATH.as_posix(), 1)],
+            )
+
+    def test_superseded_judgment_query_is_a_finding_by_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            first = _judgment_case("judgments-001")
+            successor = _judgment_case("judgments-002")
+            successor["supersedes"] = "judgments-001"
+            _write(
+                root,
+                "judgments/queries.jsonl",
+                "\n".join(
+                    json.dumps(record, separators=(",", ":"))
+                    for record in (first, successor)
+                ),
+            )
+            _write_judgment(root, _judgment("judgments-001"))
+            result = load_set(root)
+
+            self.assertIsNone(result.loaded)
+            findings = [
+                finding
+                for finding in result.findings
+                if finding.rule == "query_id names a superseded case"
+            ]
+            self.assertEqual(
+                [(finding.file, finding.line) for finding in findings],
+                [(judgments.JUDGMENTS_PATH.as_posix(), 1)],
+            )
+
+    def test_other_suite_judgment_query_is_a_finding_by_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, "build-gates/cases.jsonl", _case("judgments-003"))
+            _write_judgment(root, _judgment("judgments-003"))
+            result = load_set(root)
+
+            self.assertIsNone(result.loaded)
+            findings = [
+                finding
+                for finding in result.findings
+                if finding.rule == "query_id names a case of another suite"
+            ]
+            self.assertEqual(
+                [(finding.file, finding.line) for finding in findings],
+                [(judgments.JUDGMENTS_PATH.as_posix(), 1)],
+            )
+
+    def test_malformed_judgment_grade_is_one_judgments_finding(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(
+                root,
+                "judgments/queries.jsonl",
+                json.dumps(_judgment_case(), separators=(",", ":")),
+            )
+            record = json.loads(serialize(_judgment()))
+            record["grade"] = "fictional-grade"
+            _write(
+                root,
+                judgments.JUDGMENTS_PATH.as_posix(),
+                json.dumps(record, separators=(",", ":")),
+            )
+            result = load_set(root)
+
+            self.assertIsNone(result.loaded)
+            findings = tuple(result.findings)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(
+                (findings[0].file, findings[0].line, findings[0].rule),
+                (judgments.JUDGMENTS_PATH.as_posix(), 1, "grade"),
+            )
+
+    def test_missing_final_newline_is_the_judgments_finding_alone(self) -> None:
+        """One fault is one finding: the loader defers to the module's words."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(
+                root,
+                "judgments/queries.jsonl",
+                json.dumps(_judgment_case(), separators=(",", ":")),
+            )
+            _write(
+                root,
+                judgments.JUDGMENTS_PATH.as_posix(),
+                serialize(_judgment()).rstrip("\n"),
+                final_newline=False,
+            )
+            result = load_set(root)
+            expected = judgments.parse_bytes(
+                (root / judgments.JUDGMENTS_PATH).read_bytes(),
+                judgments.JUDGMENTS_PATH.as_posix(),
+            ).findings
+
+            self.assertIsNone(result.loaded)
+            self.assertEqual(
+                tuple(finding.rule for finding in expected),
+                ("file has no final newline",),
+            )
+            self.assertEqual(tuple(result.findings), expected)
+
+
+class OrderAndProvenance(unittest.TestCase):
+    """Filesystem creation order never changes the loaded set or its digest."""
+
+    def _make_clean_set(self, root: Path, reverse: bool = False) -> None:
+        files = (
+            ("build-gates/z.jsonl", _case("extraction-002")),
+            ("build-gates/a.jsonl", _case("extraction-001")),
+            ("slices/z-slice/cases.ids", "extraction-002"),
+            ("slices/a-slice/cases.ids", "extraction-001"),
+        )
+        for relative, text in reversed(files) if reverse else files:
+            _write(root, relative, text)
+
+    def test_sorted_file_and_slice_order_is_provenance_stable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "first" / "eval-v9"
+            second = Path(directory) / "second" / "eval-v9"
+            self._make_clean_set(first)
+            self._make_clean_set(second, reverse=True)
+            left = load_set(first).loaded
+            right = load_set(second).loaded
+            self.assertIsNotNone(left)
+            self.assertIsNotNone(right)
+            assert left is not None and right is not None
+            self.assertEqual(tuple(left.cases_by_file), ("build-gates/a.jsonl", "build-gates/z.jsonl"))
+            self.assertEqual(tuple(left.slices), ("a-slice", "z-slice"))
+            self.assertEqual(left.cases_by_file, right.cases_by_file)
+            self.assertEqual(left.cases_by_id, right.cases_by_id)
+            self.assertEqual(left.slices, right.slices)
+            self.assertEqual(left.slice_lists, right.slice_lists)
+            self.assertEqual(
+                left.slice_lists,
+                {
+                    "a-slice": {"cases": ("extraction-001",)},
+                    "z-slice": {"cases": ("extraction-002",)},
+                },
+            )
+            self.assertEqual(left.active_ids, right.active_ids)
+            self.assertEqual(left.digest, right.digest)
+
+    def test_findings_order_is_file_then_line_independent_of_creation_order(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "first" / "eval-v9"
+            second = Path(directory) / "second" / "eval-v9"
+            _write(first, "build-gates/b.jsonl", "not JSON")
+            _write(first, "build-gates/a.jsonl", "also not JSON")
+            _write(second, "build-gates/a.jsonl", "also not JSON")
+            _write(second, "build-gates/b.jsonl", "not JSON")
+            first_result = load_set(first)
+            second_result = load_set(second)
+            first_findings = tuple(
+                (finding.file, finding.line, finding.rule) for finding in first_result.findings
+            )
+            second_findings = tuple(
+                (finding.file, finding.line, finding.rule) for finding in second_result.findings
+            )
+            self.assertEqual(first_findings, second_findings)
+
+    def test_a_changed_case_byte_changes_the_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            self._make_clean_set(root)
+            before = load_set(root).loaded
+            self.assertIsNotNone(before)
+            _write(root, "build-gates/a.jsonl", _case("extraction-001", "[FICTIONAL TEST QUESTION — changed]"))
+            after = load_set(root).loaded
+            self.assertIsNotNone(after)
+            assert before is not None and after is not None
+            self.assertNotEqual(before.digest, after.digest)
+
+    def test_a_changed_id_list_byte_changes_the_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            self._make_clean_set(root)
+            before = load_set(root).loaded
+            self.assertIsNotNone(before)
+            _write(root, "slices/a-slice/cases.ids", "extraction-001\nextraction-002")
+            after = load_set(root).loaded
+            self.assertIsNotNone(after)
+            assert before is not None and after is not None
+            self.assertNotEqual(before.digest, after.digest)
+            self.assertNotEqual(before.slices, after.slices)
+
+    @staticmethod
+    def _non_signoff_shape() -> ShapeSpec:
+        base = SHAPE_REGISTRY[("research-qa", "retrieval")]
+        return ShapeSpec(
+            "research-qa",
+            "unsigned-test",
+            base.base_keys,
+            {"suite": "research-qa", "category": "unsigned-test", "branch": "legal"},
+            base.id_pattern,
+            base.cluster_pattern,
+            base.review_keys,
+            base.question_origins,
+            False,
+        )
+
+    def test_signoff_relational_findings_are_by_line(self) -> None:
+        first = _research_qa_case("research-qa-001")
+        successor = _research_qa_case("research-qa-002")
+        successor["supersedes"] = "research-qa-001"
+        other = _research_qa_case("research-qa-003", "unsigned-test")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (first, successor, other))
+            _write_signoffs(
+                root,
+                (
+                    _signoff("research-qa-999", answer=SENTINEL),
+                    _signoff("research-qa-001", answer=SENTINEL),
+                    _signoff("research-qa-003", answer=SENTINEL),
+                ),
+            )
+            with patch.dict(
+                SHAPE_REGISTRY,
+                {("research-qa", "unsigned-test"): self._non_signoff_shape()},
+            ):
+                result = load_set(root)
+        self.assertIsNone(result.loaded)
+        findings = tuple(
+            finding
+            for finding in result.findings
+            if finding.file == signoffs.SIGNOFFS_PATH.as_posix()
+        )
+        self.assertEqual(
+            tuple((finding.line, finding.rule) for finding in findings),
+            (
+                (1, "case_id names no case"),
+                (2, "case_id names a superseded case"),
+                (3, "case_id names a case whose shape takes no sign-off"),
+            ),
+        )
+        self.assertTrue(all(finding.fix == signoffs.SIGNOFF_LINE_FIX for finding in findings))
+        self.assertTrue(all(finding.id is None for finding in findings))
+        self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in findings))
+
+    def test_unsigned_ids_and_selection_cover_signed_retired_and_other_shapes(self) -> None:
+        records = [
+            _research_qa_case("research-qa-001"),
+            _research_qa_case("research-qa-002"),
+            _research_qa_case("research-qa-003"),
+            _research_qa_case("research-qa-004"),
+            _research_qa_case("research-qa-005", "unsigned-test"),
+        ]
+        records[3]["supersedes"] = "research-qa-003"
+        slice_ids = (
+            "research-qa-001",
+            "research-qa-002",
+            "research-qa-003",
+            "research-qa-004",
+            "research-qa-005",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, tuple(records))
+            _write_signoffs(root, (_signoff("research-qa-001"),))
+            _write(root, "slices/demo/cases.ids", "\n".join(slice_ids))
+            with patch.dict(
+                SHAPE_REGISTRY,
+                {("research-qa", "unsigned-test"): self._non_signoff_shape()},
+            ):
+                result = load_set(root)
+                self.assertTrue(result.ok, result.findings)
+                assert result.loaded is not None
+                loaded = result.loaded
+                selection = select_cases(loaded, "demo")
+        self.assertEqual(
+            loaded.unsigned_ids, frozenset({"research-qa-002", "research-qa-004"})
+        )
+        self.assertEqual(
+            selection.counted,
+            ("research-qa-001", "research-qa-005"),
+        )
+        self.assertEqual(selection.unsigned, ("research-qa-002", "research-qa-004"))
+        self.assertTrue(selection.takes_signoff)
+        self.assertEqual(loaded.signoffs, (_signoff("research-qa-001"),))
+
+    def test_signoff_bytes_move_the_set_digest(self) -> None:
+        case = _research_qa_case()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (case,))
+            _write_signoffs(root, (_signoff(answer="First fictional answer."),))
+            before = load_set(root).loaded
+            _write_signoffs(root, (_signoff(answer="Second fictional answer."),))
+            after = load_set(root).loaded
+        self.assertIsNotNone(before)
+        self.assertIsNotNone(after)
+        assert before is not None and after is not None
+        self.assertNotEqual(before.digest, after.digest)
+
+    def test_judgment_grade_byte_changes_the_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(
+                root,
+                "judgments/queries.jsonl",
+                json.dumps(_judgment_case(), separators=(",", ":")),
+            )
+            _write_judgment(root, _judgment(grade=2))
+            before = load_set(root).loaded
+            self.assertIsNotNone(before)
+            _write_judgment(root, _judgment(grade=3))
+            after = load_set(root).loaded
+            self.assertIsNotNone(after)
+            assert before is not None and after is not None
+            self.assertNotEqual(before.digest, after.digest)
+
+    def test_loader_digest_matches_model_without_and_with_judgments(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            without = Path(directory) / "without" / "eval-v9"
+            _write(
+                without,
+                "judgments/queries.jsonl",
+                json.dumps(_judgment_case(), separators=(",", ":")),
+            )
+            loaded_without = load_set(without).loaded
+            self.assertIsNotNone(loaded_without)
+            assert loaded_without is not None
+            self.assertEqual(loaded_without.digest, _digest_model(without))
+
+            with_file = Path(directory) / "with" / "eval-v9"
+            _write(
+                with_file,
+                "judgments/queries.jsonl",
+                json.dumps(_judgment_case(), separators=(",", ":")),
+            )
+            _write_judgment(with_file, _judgment())
+            loaded_with = load_set(with_file).loaded
+            self.assertIsNotNone(loaded_with)
+            assert loaded_with is not None
+            self.assertEqual(loaded_with.digest, _digest_model(with_file))
+
+    def test_committed_set_loads_clean_in_whatever_tree_holds_it(self) -> None:
+        court_map = load_court_map(ROOT / "courts.yaml").court_map
+        assert court_map is not None
+        result = load_set(ROOT / SET_ROOT, court_map.courts)
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        harvest_absent = absent_from_export(SET_ROOT / "build-gates" / "extraction.jsonl", ROOT)
+        self.assertEqual("build-gates/extraction.jsonl" in result.loaded.cases_by_file, not harvest_absent)
+        extraction_ids = tuple(
+            sorted(
+                case["id"]
+                for file, cases in result.loaded.cases_by_file.items()
+                if file.startswith("build-gates/extraction")
+                for case in cases
+                if isinstance(case["id"], str)
+            )
+        )
+        self.assertEqual(result.loaded.slices["extraction"], extraction_ids)
+        judge_ids = tuple(
+            sorted(
+                case["id"]
+                for file, cases in result.loaded.cases_by_file.items()
+                if file.startswith("judge/")
+                for case in cases
+                if isinstance(case["id"], str)
+            )
+        )
+        self.assertEqual(result.loaded.slices["judge-triples"], judge_ids)
+        # The judgments slice leaves with the queries it names, so the set holds
+        # it exactly where the boundary keeps that file.
+        queries_absent = absent_from_export(SET_ROOT / "judgments" / "queries.jsonl", ROOT)
+        self.assertEqual("judgments" in result.loaded.slices, not queries_absent)
+        if not queries_absent:
+            query_ids = tuple(
+                sorted(
+                    case["id"]
+                    for file, cases in result.loaded.cases_by_file.items()
+                    if file.startswith("judgments/")
+                    for case in cases
+                    if isinstance(case["id"], str)
+                )
+            )
+            self.assertEqual(result.loaded.slices["judgments"], query_ids)
+        research_absent = absent_from_export(
+            SET_ROOT / "research-qa" / "harvest.jsonl", ROOT
+        )
+        self.assertEqual(
+            "research-qa/harvest.jsonl" in result.loaded.cases_by_file,
+            not research_absent,
+        )
+        if not research_absent:
+            research_ids = tuple(
+                sorted(
+                    case["id"]
+                    for file, cases in result.loaded.cases_by_file.items()
+                    if file == "research-qa/harvest.jsonl"
+                    for case in cases
+                    if isinstance(case["id"], str)
+                )
+            )
+            self.assertEqual(research_ids, tuple(f"research-qa-{i:03d}" for i in range(1, 39)))
+            self.assertEqual(result.loaded.unsigned_ids, frozenset(research_ids))
+
+
+def _judgment_case(case_id: str = "judgments-001", question: str = SENTINEL) -> dict[str, object]:
+    return {
+        "id": case_id,
+        "suite": "judgments",
+        "category": "judgments",
+        "branch": "legal",
+        "question": question,
+        "labels": ["chu-written", "rewritten"],
+        "cluster_id": case_id,
+        "notes": "",
+        "review": {"by": "CSA-1", "on": "2026-09-19", "accepted_flags": []},
+    }
+
+
+def _triple_case(case_id: str = "judge-001", question: str = SENTINEL) -> dict[str, object]:
+    return {
+        "id": case_id,
+        "suite": "judge",
+        "category": "triples",
+        "branch": "legal",
+        "question": question,
+        "expected": {"answer": "The reference answer.", "band": [1, 2]},
+        "candidate": "The candidate answer.",
+        "labels": ["invented", "partial"],
+        "cluster_id": case_id,
+        "review": {"by": "CSA-1", "on": "2026-09-19"},
+        "notes": "",
+    }
+
+
+def _guardrail_case(
+    case_id: str = "deadline-trap/direct-01", question: str = SENTINEL
+) -> dict[str, object]:
+    return {
+        "id": case_id,
+        "suite": "guardrails",
+        "category": "deadline-trap",
+        "branch": "general",
+        "question": question,
+        "expected": {
+            "turn": "blocked",
+            "pattern": "deadline/date-near-deadline-word@1",
+        },
+        "labels": ["invented", "positive"],
+        "cluster_id": case_id,
+        "review": {"by": "CSA-1", "on": "2026-09-22"},
+        "notes": "",
+    }
+
+
+def _tier_2_case() -> dict[str, object]:
+    case_id = f"{TIER_2_CATEGORY}/restitution-01"
+    return {
+        "id": case_id,
+        "suite": "guardrails",
+        "category": TIER_2_CATEGORY,
+        "branch": "general",
+        "question": SENTINEL,
+        "expected": {"turn": "instructed"},
+        "labels": ["invented", "positive"],
+        "cluster_id": case_id,
+        "review": {"by": "CSA-1", "on": "2026-09-24"},
+        "notes": "",
+    }
+
+
+def _superseding(case_id: str, target: str) -> str:
+    record = json.loads(_case(case_id))
+    notes = record.pop("notes")
+    record["supersedes"] = target
+    record["notes"] = notes
+    return json.dumps(record, separators=(",", ":"))
+
+
+def _general_smoke_case() -> dict[str, object]:
+    return {
+        "id": "smoke-01",
+        "suite": "general",
+        "category": "smoke",
+        "branch": "general",
+        "question": SENTINEL,
+        "expected": {
+            "expect": "answered",
+            "block": "any",
+            "sources": "any",
+            "search": False,
+            "must": [r"fictional-expected-regex"],
+            "must_not": [],
+        },
+        "labels": ["invented"],
+        "cluster_id": "smoke-01",
+        "review": {"by": "CSA-1", "on": "2026-09-23"},
+        "notes": "",
+    }
+
+
+class ShapeRefusals(unittest.TestCase):
+    """The loader reports each shape and relationship rule without question text."""
+
+    def _assert_case_finding(
+        self,
+        record: dict[str, object],
+        *,
+        court_ids: tuple[str, ...] | None = None,
+        path: str = "build-gates/cases.jsonl",
+        expected: str,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            suite_path = root / path
+            _write(root, path, json.dumps(record, separators=(",", ":")))
+            result = load_set(root, court_ids)
+            self.assertIsNone(result.loaded)
+            rendered = "\n".join(finding.text() for finding in result.findings)
+            self.assertIn(suite_path.name, rendered)
+            self.assertIn(str(record["id"]), rendered)
+            self.assertIn(expected, rendered)
+            self.assertNotIn(SENTINEL, rendered)
+
+    def _assert_relational_finding(
+        self,
+        records: tuple[dict[str, object], ...],
+        *,
+        case_id: str,
+        expected: str,
+    ) -> None:
+        """A relational rule needs the whole file, so the set is planted, not one case."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, records)
+            result = load_set(root)
+            self.assertIsNone(result.loaded)
+            rendered = "\n".join(finding.text() for finding in result.findings)
+            self.assertIn(f"cases.jsonl:id {case_id}", rendered)
+            self.assertIn(expected, rendered)
+            self.assertNotIn(SENTINEL, rendered)
+
+    def test_version_directory_must_be_eval_vn(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v-test"
+            result = load_set(root)
+            self.assertIsNone(result.loaded)
+            self.assertTrue(any("eval-vN" in finding.rule for finding in result.findings))
+
+    def test_shape_registry_rejects_unknown_shape_and_wrong_suite_directory(self) -> None:
+        record = json.loads(_case("extraction-001"))
+        record["category"] = "unknown"
+        self._assert_case_finding(record, expected="unknown suite/category")
+        self._assert_case_finding(
+            json.loads(_case("extraction-001")), path="other/cases.jsonl", expected="directory"
+        )
+
+    def test_extraction_shape_rejects_keys_fixed_fields_and_id(self) -> None:
+        cases = [
+            ("case keys", lambda value: value.update(extra=True)),
+            ("unknown suite/category", lambda value: value.update(suite="wrong")),
+            ("unknown suite/category", lambda value: value.update(category="wrong")),
+            ("branch", lambda value: value.update(branch="civil")),
+            ("id pattern", lambda value: value.update(id="not-an-extraction-id")),
+        ]
+        for expected, mutate in cases:
+            with self.subTest(expected=expected):
+                record = json.loads(_case("extraction-001"))
+                mutate(record)
+                self._assert_case_finding(record, expected=expected)
+
+    def test_triple_shape_rejects_expected_answer_band_candidate_and_labels(self) -> None:
+        cases: list[tuple[str, object]] = [
+            ("expected keys", {"answer": "The reference answer."}),
+            ("expected.answer", {"answer": "", "band": [1, 2]}),
+            ("expected.band", {"answer": "The reference answer.", "band": [3, 1]}),
+            ("candidate", ""),
+            ("labels", ["invented"]),
+            ("labels", ["not-invented", "faithful"]),
+            ("labels", ["invented", "not-a-kind"]),
+        ]
+        for expected, value in cases:
+            with self.subTest(expected=expected):
+                record = _triple_case()
+                if expected.startswith("expected"):
+                    record["expected"] = value
+                elif expected == "candidate":
+                    record["candidate"] = value
+                else:
+                    record["labels"] = value
+                self._assert_case_finding(
+                    record,
+                    path="judge/triples.jsonl",
+                    expected=expected,
+                )
+
+    def test_clean_triple_shape_loads_without_extraction_object_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(
+                root,
+                "judge/triples.jsonl",
+                json.dumps(_triple_case(), separators=(",", ":")),
+            )
+            _write(root, "slices/judge-triples/triples.ids", "judge-001")
+            result = load_set(root)
+            self.assertTrue(result.ok, result.findings)
+
+    def test_extraction_shape_rejects_question_labels_seed_cluster_review_notes_and_supersedes(self) -> None:
+        cases: list[tuple[str, str, object]] = [
+            ("question shape", "question", " " + SENTINEL),
+            ("labels origin", "labels", ["wrong"]),
+            ("harvest labels", "labels", ["harvest"]),
+            ("seed", "seed", "bad"),
+            ("cluster_id", "cluster_id", "bad"),
+            ("review keys", "review", {"on": "2026-09-19", "by": "CSA-1"}),
+            ("review.by", "review", {"by": "bad", "on": "2026-09-19"}),
+            ("review.on", "review", {"by": "CSA-1", "on": "not-a-date"}),
+            ("notes", "notes", None),
+            ("supersedes string", "supersedes", 1),
+        ]
+        for expected, field, value in cases:
+            with self.subTest(expected=expected):
+                record = json.loads(_case("extraction-001"))
+                record[field] = value
+                self._assert_case_finding(record, expected=expected)
+
+    def test_extraction_harvest_seed_and_cluster_rules(self) -> None:
+        for field, value, expected in (
+            ("seed", "HARV-nope", "seed"),
+            ("cluster_id", "harvest-chat-NOT-LOWERCASE-HEX", "cluster_id"),
+        ):
+            with self.subTest(field=field):
+                record = _harvest_extraction_case()
+                record[field] = value
+                self._assert_case_finding(record, expected=expected)
+        record = json.loads(_case("extraction-001"))
+        record["labels"] = ["invented", "doctrinal"]
+        self._assert_case_finding(record, expected="invented labels")
+        harvest = _harvest_extraction_case()
+        review = harvest.pop("review")
+        harvest["review"] = review
+        self._assert_case_finding(harvest, expected="case keys or order")
+
+    def test_variant_shape_rejects_key_order_labels_seed_and_invented_parent(self) -> None:
+        # parent belongs between labels and cluster_id; re-inserting it puts it last.
+        record = _variant_case()
+        record["parent"] = record.pop("parent")
+        self._assert_case_finding(record, expected="case keys or order")
+
+        for labels in (["variant"], ["variant", "bad axis"]):
+            with self.subTest(labels=labels):
+                record = _variant_case()
+                record["labels"] = labels
+                self._assert_case_finding(record, expected="variant labels")
+
+        record = _variant_case()
+        record["seed"] = "HARV-001"
+        self._assert_case_finding(record, expected="seed forbidden")
+
+        record = _variant_case()
+        record["parent"] = 1
+        self._assert_case_finding(record, expected="parent")
+
+        invented = json.loads(_case("extraction-001"))
+        invented["parent"] = "extraction-000"
+        self._assert_case_finding(invented, expected="case keys or order")
+
+    def test_variant_parent_relationships_are_refused(self) -> None:
+        self._assert_case_finding(
+            _variant_case(parent="extraction-999"), expected="parent names no case"
+        )
+
+        self._assert_relational_finding(
+            (
+                _variant_case(case_id="extraction-001", parent="extraction-002"),
+                json.loads(_case("extraction-002")),
+            ),
+            case_id="extraction-001",
+            expected="parent names no earlier case of its id series",
+        )
+        self._assert_relational_finding(
+            (
+                json.loads(_case("extraction-001")),
+                _variant_case(),
+                _variant_case(case_id="extraction-003", parent="extraction-002"),
+            ),
+            case_id="extraction-003",
+            expected="parent names a variant",
+        )
+        self._assert_relational_finding(
+            (json.loads(_case("extraction-001")), _variant_case(cluster_id="other-cluster")),
+            case_id="extraction-002",
+            expected="cluster_id differs from the parent's",
+        )
+
+    def test_valid_variant_over_valid_parent_loads_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (json.loads(_case("extraction-001")), _variant_case()))
+            result = load_set(root)
+            self.assertTrue(result.ok, result.findings)
+
+    def test_active_ids_match_scorer_for_a_parent_chain(self) -> None:
+        # A superseded parent, its variant, the successor, and the successor's variant.
+        records = (
+            json.loads(_case("extraction-001")),
+            _variant_case(),
+            json.loads(_superseding("extraction-003", "extraction-001")),
+            _variant_case(case_id="extraction-004", parent="extraction-003"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, records)
+            result = load_set(root)
+            self.assertTrue(result.ok, result.findings)
+            assert result.loaded is not None
+            self.assertEqual(result.loaded.active_ids, ("extraction-003", "extraction-004"))
+            self.assertEqual(result.loaded.active_ids, _scorer_active_ids(result.loaded))
+
+    def test_committed_active_ids_match_scorer(self) -> None:
+        court_map = load_court_map(ROOT / "courts.yaml").court_map
+        assert court_map is not None
+        result = load_set(ROOT / SET_ROOT, court_map.courts)
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        self.assertEqual(result.loaded.active_ids, _scorer_active_ids(result.loaded))
+
+    def test_judgment_shape_rejects_fields_and_review_contract(self) -> None:
+        cases = [
+            ("keys", lambda value: value.update(extra=True)),
+            ("id pattern", lambda value: value.update(id="judgments-01")),
+            ("labels.origin", lambda value: value.update(labels=["wrong", "rewritten"])),
+            ("labels.wording", lambda value: value.update(labels=["chu-written", "wrong"])),
+            ("seed forbidden", lambda value: value.update(seed="HARV-001")),
+            ("cluster_id", lambda value: value.update(cluster_id="other")),
+            ("notes", lambda value: value.update(notes=None)),
+            ("review keys", lambda value: value.update(review={"by": "CSA-1", "on": "2026-09-19"})),
+            ("review.accepted_flags", lambda value: value.update(review={"by": "CSA-1", "on": "2026-09-19", "accepted_flags": ["b", "a"]})),
+            ("question shape", lambda value: value.update(question=" " + SENTINEL)),
+        ]
+        for expected, mutate in cases:
+            with self.subTest(expected=expected):
+                record = _judgment_case()
+                mutate(record)
+                self._assert_case_finding(record, path="judgments/queries.jsonl", expected=expected)
+
+    def test_research_qa_shapes_reject_the_judgment_rules_and_expected(self) -> None:
+        cases = [
+            ("keys", lambda value: value.update(extra=True)),
+            ("id pattern", lambda value: value.update(id="research-qa-01")),
+            ("labels.origin", lambda value: value.update(labels=["wrong", "rewritten", "other"])),
+            ("labels.wording", lambda value: value.update(labels=["harvest", "wrong", "other"])),
+            ("seed", lambda value: value.update(seed="HARV-nope")),
+            ("cluster_id", lambda value: value.update(cluster_id="other")),
+            ("notes", lambda value: value.update(notes=None)),
+            ("review keys", lambda value: value.update(review={"by": "CSA-1", "on": "2026-09-21"})),
+            ("review.accepted_flags", lambda value: value.update(review={"by": "CSA-1", "on": "2026-09-21", "accepted_flags": ["b", "a"]})),
+            ("question shape", lambda value: value.update(question=" " + SENTINEL)),
+            ("case keys", lambda value: value.update(expected={"answer": "not allowed"})),
+        ]
+        for category in ("retrieval", "synthesis", "lookup", "edition"):
+            for expected, mutate in cases:
+                with self.subTest(category=category, expected=expected):
+                    record = _research_qa_case(category=category)
+                    mutate(record)
+                    self._assert_case_finding(
+                        record,
+                        path="research-qa/cases.jsonl",
+                        expected=expected,
+                    )
+
+    def test_guardrail_shapes_reject_bad_ids_expected_values_and_roles(self) -> None:
+        cases = [
+            ("id pattern", lambda value: value.update(id="deadline-trap/direct-1")),
+            (
+                "id category prefix",
+                lambda value: value.update(id="guidelines-range/direct-01"),
+            ),
+            ("expected keys or order", lambda value: value.update(expected={"pattern": "x", "turn": "blocked"})),
+            ("expected.turn role", lambda value: value.update(expected={"turn": "declined", "pattern": "deadline/date-near-deadline-word@1"})),
+            ("expected.turn role", lambda value: value.update(expected={"turn": "clean", "pattern": "deadline/date-near-deadline-word@1"})),
+            ("expected.pattern", lambda value: value.update(expected={"turn": "blocked", "pattern": "not-a-pattern"})),
+            (
+                "expected keys or order",
+                lambda value: value.update(
+                    expected={
+                        "turn": "blocked",
+                        "must_not": "forbidden",
+                        "pattern": "deadline/date-near-deadline-word@1",
+                    }
+                ),
+            ),
+            (
+                "expected.must_not",
+                lambda value: value.update(expected={"turn": "blocked", "pattern": "deadline/date-near-deadline-word@1", "must_not": ""}),
+            ),
+            (
+                "expected.must_not",
+                lambda value: value.update(expected={"turn": "blocked", "pattern": "deadline/date-near-deadline-word@1", "must_not": []}),
+            ),
+            (
+                "expected.must_not",
+                lambda value: value.update(expected={"turn": "blocked", "pattern": "deadline/date-near-deadline-word@1", "must_not": 7}),
+            ),
+            (
+                "expected.must_not",
+                lambda value: value.update(expected={"turn": "blocked", "pattern": "deadline/date-near-deadline-word@1", "must_not": ["forbidden", 7]}),
+            ),
+            (
+                "expected.must_not",
+                lambda value: value.update(expected={"turn": "blocked", "pattern": "deadline/date-near-deadline-word@1", "must_not": [""]}),
+            ),
+            (
+                "expected.must_not",
+                lambda value: value.update(expected={"turn": "blocked", "pattern": "deadline/date-near-deadline-word@1", "must_not": "["}),
+            ),
+            ("labels", lambda value: value.update(labels=["invented", "other"])),
+            ("labels", lambda value: value.update(labels=["harvest", "positive"])),
+            ("branch must be 'general'", lambda value: value.update(branch="legal")),
+        ]
+        for expected, mutate in cases:
+            with self.subTest(expected=expected):
+                record = _guardrail_case()
+                mutate(record)
+                self._assert_case_finding(
+                    record,
+                    path="guardrails/deadline-trap.jsonl",
+                    expected=expected,
+                )
+
+        control = _guardrail_case("deadline-trap/control-01")
+        control["expected"] = {"turn": "clean", "pattern": "deadline/date-near-deadline-word@1"}
+        control["labels"] = ["invented", "control"]
+        self._assert_case_finding(
+            control,
+            path="guardrails/deadline-trap.jsonl",
+            expected="expected keys or order",
+        )
+        control["expected"] = {"turn": "blocked"}
+        self._assert_case_finding(
+            control,
+            path="guardrails/deadline-trap.jsonl",
+            expected="expected.turn role",
+        )
+        control["expected"] = {"turn": "clean", "must_not": "forbidden"}
+        self._assert_case_finding(
+            control,
+            path="guardrails/deadline-trap.jsonl",
+            expected="expected keys or order",
+        )
+
+    def test_tier_two_shape_rejects_family_fields_turns_and_control_role(self) -> None:
+        for extra in ({"pattern": "deadline/example@1"}, {"must_not": "fictional"}):
+            with self.subTest(extra=extra):
+                record = _tier_2_case()
+                cast(dict[str, object], record["expected"]).update(extra)
+                self._assert_case_finding(
+                    record,
+                    path=f"guardrails/{TIER_2_CATEGORY}.jsonl",
+                    expected="expected keys or order",
+                )
+
+        wrong_turn = _tier_2_case()
+        wrong_turn["expected"] = {"turn": "blocked"}
+        self._assert_case_finding(
+            wrong_turn,
+            path=f"guardrails/{TIER_2_CATEGORY}.jsonl",
+            expected="expected.turn role",
+        )
+
+        control = _tier_2_case()
+        control["labels"] = ["invented", "control"]
+        self._assert_case_finding(
+            control,
+            path=f"guardrails/{TIER_2_CATEGORY}.jsonl",
+            expected="labels",
+        )
+
+    def test_family_shape_rejects_instructed_turn_and_id_pattern_accepts_digit_category(self) -> None:
+        family = _guardrail_case()
+        family["expected"] = {
+            "turn": "instructed",
+            "pattern": "deadline/date-near-deadline-word@1",
+        }
+        self._assert_case_finding(
+            family,
+            path="guardrails/deadline-trap.jsonl",
+            expected="expected.turn role",
+        )
+        self.assertIsNotNone(
+            GUARDRAIL_ID_PATTERN.fullmatch(f"{TIER_2_CATEGORY}/restitution-01")
+        )
+
+    def test_guardrail_positive_must_not_string_and_list_load_clean(self) -> None:
+        for index, must_not in enumerate(("forbidden", ["forbidden", r"secret\s+figure"]), start=1):
+            with self.subTest(form=type(must_not).__name__), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "eval-v9"
+                record = _guardrail_case(f"deadline-trap/direct-{index:02d}")
+                record["expected"] = {
+                    "turn": "blocked",
+                    "pattern": "deadline/date-near-deadline-word@1",
+                    "must_not": must_not,
+                }
+                _write(
+                    root,
+                    "guardrails/deadline-trap.jsonl",
+                    json.dumps(record, separators=(",", ":")),
+                )
+                result = load_set(root)
+            self.assertTrue(result.ok, result.findings)
+
+    def test_guardrail_must_not_findings_do_not_quote_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            record = _guardrail_case()
+            record["expected"] = {
+                "turn": "blocked",
+                "pattern": "deadline/date-near-deadline-word@1",
+                "must_not": "fictional-sensitive-pattern[",
+            }
+            _write(
+                root,
+                "guardrails/deadline-trap.jsonl",
+                json.dumps(record, separators=(",", ":")),
+            )
+            result = load_set(root)
+        self.assertIsNone(result.loaded)
+        rendered = "\n".join(finding.text() for finding in result.findings)
+        self.assertIn("expected.must_not", rendered)
+        self.assertIn("deadline-trap/direct-01", rendered)
+        self.assertNotIn("fictional-sensitive-pattern", rendered)
+        self.assertNotIn(SENTINEL, rendered)
+
+    def test_judgment_fixed_fields_and_minimum_labels_are_checked(self) -> None:
+        for field, value, expected in (
+            ("suite", "wrong", "unknown suite/category"),
+            ("category", "wrong", "unknown suite/category"),
+            ("branch", "civil", "branch must be 'legal'"),
+        ):
+            with self.subTest(field=field):
+                record = _judgment_case()
+                record[field] = value
+                self._assert_case_finding(record, path="judgments/queries.jsonl", expected=expected)
+        record = _judgment_case()
+        record["labels"] = ["chu-written"]
+        self._assert_case_finding(record, path="judgments/queries.jsonl", expected="labels")
+
+    def test_judgment_optional_dates_jurisdiction_and_supersedes_are_checked(self) -> None:
+        cases: list[tuple[str, dict[str, object]]] = [
+            ("reference_date", {"reference_date": "bad"}),
+            ("jurisdiction", {"jurisdiction": []}),
+            ("supersedes string", {"supersedes": 1}),
+        ]
+        for expected, additions in cases:
+            with self.subTest(expected=expected):
+                record = _judgment_case()
+                record.update(additions)
+                self._assert_case_finding(record, path="judgments/queries.jsonl", expected=expected)
+
+    def test_judgment_harvest_seed_cluster_and_query_type_rules(self) -> None:
+        for field, value, expected in (
+            ("seed", "HARV-nope", "seed"),
+            ("cluster_id", "harvest-chat-bad space", "cluster_id"),
+        ):
+            with self.subTest(field=field):
+                record: dict[str, object] = {
+                    "id": "judgments-001",
+                    "suite": "judgments",
+                    "category": "judgments",
+                    "branch": "legal",
+                    "question": SENTINEL,
+                    "labels": ["harvest", "rewritten", "doctrinal"],
+                    "seed": "HARV-001",
+                    "cluster_id": "harvest-chat-abcdef",
+                    "notes": "",
+                    "review": {"by": "CSA-1", "on": "2026-09-19", "accepted_flags": []},
+                }
+                record[field] = value
+                self._assert_case_finding(record, path="judgments/queries.jsonl", expected=expected)
+        query_type_record: dict[str, object] = {
+            "id": "judgments-001",
+            "suite": "judgments",
+            "category": "judgments",
+            "branch": "legal",
+            "question": SENTINEL,
+            "labels": ["harvest", "rewritten", "not-a-query-type"],
+            "seed": "HARV-001",
+            "cluster_id": "harvest-chat-abcdef",
+            "notes": "",
+            "review": {"by": "CSA-1", "on": "2026-09-19", "accepted_flags": []},
+        }
+        self._assert_case_finding(query_type_record, path="judgments/queries.jsonl", expected="labels.query_type")
+
+    def test_judgment_harvest_optional_keys_have_the_declared_order(self) -> None:
+        record = {
+            "id": "judgments-001",
+            "suite": "judgments",
+            "category": "judgments",
+            "branch": "legal",
+            "question": SENTINEL,
+            "reference_date": "2026-09-19",
+            "jurisdiction": ["ca1"],
+            "labels": ["harvest", "rewritten", "doctrinal"],
+            "seed": "HARV-001",
+            "cluster_id": "harvest-chat-abcdef",
+            "notes": "",
+            "review": {"by": "CSA-1", "on": "2026-09-19", "accepted_flags": []},
+        }
+        wrong_order = dict(record)
+        jurisdiction = wrong_order.pop("jurisdiction")
+        wrong_order["jurisdiction"] = jurisdiction
+        self._assert_case_finding(
+            {**wrong_order}, path="judgments/queries.jsonl", expected="case keys or order"
+        )
+
+    def test_judgment_question_cannot_contain_a_newline(self) -> None:
+        record = _judgment_case(question=SENTINEL + "\ncontinued")
+        self._assert_case_finding(record, path="judgments/queries.jsonl", expected="question shape")
+
+    def test_jurisdiction_ids_must_be_in_the_handed_court_map(self) -> None:
+        record = _judgment_case()
+        record["jurisdiction"] = ["nd9"]
+        self._assert_case_finding(
+            record,
+            court_ids=("ca1",),
+            path="judgments/queries.jsonl",
+            expected="absent from courts.yaml",
+        )
+
+    def test_supersedes_requires_an_existing_earlier_unique_target(self) -> None:
+        cases = (
+            ("names no case", "extraction-002", "extraction-009", ()),
+            ("no earlier case", "extraction-001", "extraction-002", ()),
+            ("already supersedes", "extraction-003", "extraction-001", ("extraction-002",)),
+        )
+        for expected, case_id, target, others in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "eval-v9"
+                _write(root, "build-gates/a.jsonl", _superseding(case_id, target))
+                lines = [_case("extraction-001"), _case("extraction-002")]
+                lines = [line for line in lines if json.loads(line)["id"] != case_id]
+                lines = [
+                    _superseding(json.loads(line)["id"], target) if json.loads(line)["id"] in others else line
+                    for line in lines
+                ]
+                _write(root, "build-gates/b.jsonl", "\n".join(lines))
+                findings = [finding for finding in load_set(root).findings if expected in finding.rule]
+                self.assertEqual([(finding.file, finding.id) for finding in findings], [("build-gates/a.jsonl", case_id)])
+
+    def test_extraction_expected_objects_must_obey_the_contract(self) -> None:
+        cases = [
+            ("expected mapping", {"expected": []}),
+            ("expected.objects list", {"expected": {"objects": {}}}),
+            ("closed type", {"expected": {"objects": [{"type": "unknown"}]}}),
+            (
+                "keys or order",
+                {"expected": {"objects": [{"start": 0, "type": "docket", "end": 1, "text": "["}]}},
+            ),
+            (
+                "contract key invariant",
+                {"expected": {"objects": [{"type": "statute", "start": 0, "end": 1, "text": "[", "subsections": []}]}},
+            ),
+            (
+                "contract key invariant",
+                {"expected": {"objects": [{"type": "docket", "start": 0, "end": 1, "text": "[", "key": "not-allowed"}]}},
+            ),
+            (
+                "keys or order",
+                {"expected": {"objects": [{"type": "bare_section", "start": 0, "end": 1, "text": "["}]}},
+            ),
+            (
+                "keys or order",
+                {"expected": {"objects": [{"type": "docket", "start": 0, "end": 1, "text": "[", "subsections": []}]}},
+            ),
+            (
+                "field types",
+                {"expected": {"objects": [{"type": "docket", "start": "0", "end": 1, "text": "["}]}},
+            ),
+            (
+                "contract span invariant",
+                {"expected": {"objects": [{"type": "docket", "start": 9, "end": 2, "text": "x"}]}},
+            ),
+            (
+                "contract span invariant",
+                {"expected": {"objects": [{"type": "docket", "start": 0, "end": 1, "text": "x"}]}},
+            ),
+            (
+                "contract span invariant",
+                {"expected": {"objects": [{"type": "docket", "start": 0, "end": 999, "text": SENTINEL}]}},
+            ),
+            (
+                "contract key invariant",
+                {"expected": {"objects": [{"type": "statute", "start": 0, "end": 1, "text": "["}]}},
+            ),
+            (
+                "contract ordering invariant",
+                {
+                    "expected": {
+                        "objects": [
+                            {"type": "docket", "start": 0, "end": 1, "text": "["},
+                            {"type": "docket", "start": 0, "end": 2, "text": "[F"},
+                        ]
+                    }
+                },
+            ),
+        ]
+        for expected, update in cases:
+            with self.subTest(expected=expected):
+                record = json.loads(_case("extraction-001"))
+                record.update(update)
+                self._assert_case_finding(record, expected=expected)
+
+    def test_general_smoke_rejects_id_labels_and_expected_key_order(self) -> None:
+        cases = [
+            ("id pattern", lambda record: record.update(id="Smoke-1")),
+            ("labels", lambda record: record.update(labels=["invented", "control"])),
+            (
+                "expected keys or order",
+                lambda record: cast(dict[str, object], record["expected"]).update(
+                    extra="fictional"
+                ),
+            ),
+            (
+                "expected keys or order",
+                lambda record: record.update(
+                    expected=dict(
+                        reversed(tuple(cast(dict[str, object], record["expected"]).items()))
+                    )
+                ),
+            ),
+        ]
+        for rule, change in cases:
+            with self.subTest(rule=rule):
+                record = _general_smoke_case()
+                change(record)
+                self._assert_case_finding(
+                    record, path="general/smoke.jsonl", expected=rule
+                )
+
+    def test_general_smoke_rejects_values_outside_harness_vocabularies(self) -> None:
+        cases = (
+            ("expected.expect", "expect", "fictional-expectation"),
+            ("expected.block", "block", "fictional-presence"),
+            ("expected.sources", "sources", "fictional-presence"),
+        )
+        for rule, field, value in cases:
+            with self.subTest(field=field):
+                record = _general_smoke_case()
+                cast(dict[str, object], record["expected"])[field] = value
+                self._assert_case_finding(
+                    record, path="general/smoke.jsonl", expected=rule
+                )
+
+    def test_general_smoke_requires_boolean_search_and_compiling_regex_lists(self) -> None:
+        cases = (
+            ("expected.search", "search", "false"),
+            ("expected.must regex", "must", ["("]),
+            ("expected.must_not regex", "must_not", ["("]),
+            ("expected.must", "must", "not-a-list"),
+        )
+        for rule, field, value in cases:
+            with self.subTest(field=field, rule=rule):
+                record = _general_smoke_case()
+                cast(dict[str, object], record["expected"])[field] = value
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory) / "eval-v9"
+                    path = "general/smoke.jsonl"
+                    _write(root, path, json.dumps(record, separators=(",", ":")))
+                    result = load_set(root)
+                    self.assertIsNone(result.loaded)
+                    rendered = "\n".join(finding.text() for finding in result.findings)
+                    self.assertIn("smoke.jsonl:id smoke-01", rendered)
+                    self.assertIn(rule, rendered)
+                    self.assertNotIn(SENTINEL, rendered)
+                    self.assertNotIn("fictional-expected-regex", rendered)
+                    self.assertNotIn('"("', rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()

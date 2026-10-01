@@ -1,9 +1,10 @@
-"""Host-step truth tables, including ticket 28's post-reinstall baseline."""
+"""Host-step truth tables, including the post-reinstall baseline."""
 
 import contextlib
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import unittest
@@ -25,6 +26,15 @@ from gideon.host.steps import (
     package_version,
 )
 from gideon.host.steps.accounts import CsaAccountsStep, ServiceUserStep
+from gideon.host.steps.command import (
+    COMMAND_ANNOUNCEMENT,
+    COMMAND_FIX,
+    COMMAND_MODE,
+    COMMAND_PATH,
+    INSTALL_HOME,
+    GideonCommandStep,
+    command_text,
+)
 from gideon.host.steps.disk import DiskLayoutStep
 from gideon.host.steps.docker import (
     _CONTAINERD_CONFIG,
@@ -70,6 +80,7 @@ from gideon.host.steps.site_dirs import (
 from gideon.host.steps.timezone import TimezoneStep
 from gideon.host.steps.tools import HostToolsStep
 from gideon.host.sysio import Command, PathLike
+from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCK = ROOT / "host.lock"
@@ -224,8 +235,8 @@ def context(host: FakeHost, *, site: SiteConfig | None = None) -> ProvisionConte
     return ProvisionContext(host, lock_result.lock, site)
 
 
-# The committed pins every fake below must agree with (docs/4-unit-tests/TESTING.md,
-# "Lock files in tests"): derived once, never typed.
+# The committed pins every fake below must agree with: derived once from the
+# loaded lock, never typed.
 HOST_LOCK = context(FakeHost()).lock
 
 
@@ -263,9 +274,9 @@ class RegistryContract(unittest.TestCase):
             names.add(step.name)
         self.assertEqual(
             [step.name for step in STEPS[:5]],
-            ["platform", "wait-online", "egress-proxy", "host-tools", "service-user"],
+            ["platform", "wait-online", "egress-proxy", "host-tools", "gideon-command"],
         )
-        self.assertEqual(len(STEPS), 21)
+        self.assertEqual(len(STEPS), 22)
         self.assertEqual(
             {step.name for step in STEPS if step.gpu_host_only},
             {"nvidia-driver", "nvidia-toolkit"},
@@ -303,7 +314,10 @@ class PlatformStepTests(unittest.TestCase):
         result = PlatformStep().check(context(host))
         self.assertEqual(result.disposition, Disposition.UNFIXABLE)
         self.assertTrue(result.halts_run)
-        self.assertIn("§1.9", result.fix)
+        self.assertEqual(
+            result.fix,
+            "Reinstall Ubuntu 26.04 Server on this host, then re-run provision.",
+        )
 
 
 class ProxyStepTests(unittest.TestCase):
@@ -586,6 +600,13 @@ class DiskLayoutStepTests(unittest.TestCase):
         self.assertIn("sdc", multiple_result.detail)
         self.assertIn("other-wwn", multiple_result.detail)
 
+        devices = disk_devices()
+        devices[1]["size"] = devices[0]["size"]
+        small = disk_host(devices)
+        small_result = DiskLayoutStep().check(context(small))
+        self.assertEqual(small_result.disposition, Disposition.UNFIXABLE)
+        self.assertIn("wrong size class for the data-disk layout", small_result.detail)
+
     def test_wipefs_signature_and_missing_wwn_refuse_mutation(self) -> None:
         signed = disk_host(
             disk_devices(),
@@ -719,6 +740,7 @@ class DiskLayoutStepTests(unittest.TestCase):
                 "models",
                 "registry",
                 "drill",
+                "ci",
                 "backup-staging",
                 "acceptance",
                 "observability",
@@ -914,7 +936,7 @@ class NvidiaStepTests(unittest.TestCase):
     def test_toolkit_is_blocked_until_driver_is_loaded(self) -> None:
         result = NvidiaToolkitStep().check(context(FakeHost()))
         self.assertEqual(result.disposition, Disposition.PENDING_INPUT)
-        self.assertIn("Reboot", result.fix)
+        self.assertIn("docs/runbooks/install-upgrade.md §1", result.fix)
 
 
 def docker_commands(
@@ -963,9 +985,9 @@ def docker_files(daemon: Mapping[str, object], *, journald: str = "[Journal]\nSt
 
 class DockerStepTests(unittest.TestCase):
     def test_insecure_registries_follows_the_plain_registry_rule(self) -> None:
-        """A plain, non-loopback site registry (the acceptance VM's bridge address)
-        is listed under insecure-registries; loopback is implicit in Docker and a
-        hostname registry is TLS — neither gets the key ([29] item 13)."""
+        """A plain, non-loopback site registry at the VM bridge address is listed
+        under insecure-registries; loopback is implicit in Docker and a hostname
+        registry is TLS, so neither gets the key."""
 
         base_daemon: dict[str, object] = {
             "data-root": "/var/lib/docker",
@@ -1049,7 +1071,7 @@ class DockerStepTests(unittest.TestCase):
         self.assertEqual(result.disposition, Disposition.UNFIXABLE)
         self.assertIn(os.fspath(_CONTAINERD_DEFAULT_ROOT), result.detail)
         self.assertIn(os.fspath(_CONTAINERD_ROOT), result.detail)
-        self.assertIn("docs/archi/host.md", result.fix)
+        self.assertIn("docs/runbooks/install-upgrade.md §7", result.fix)
 
     def test_store_is_converged_when_both_roots_are_populated(self) -> None:
         daemon = {
@@ -1388,7 +1410,7 @@ class NetworkStepTests(unittest.TestCase):
 
 
 class WaitOnlineStepTests(unittest.TestCase):
-    """The boot-time network wait accepts any one link online (slice-0 ticket 08)."""
+    """The boot-time network wait accepts any one link online."""
 
     DROPIN = os.fspath(_WAIT_ONLINE_DROPIN)
 
@@ -1434,6 +1456,72 @@ class WaitOnlineStepTests(unittest.TestCase):
         )
         self.assertIn("--any", _WAIT_ONLINE_TEXT)
         self.assertEqual(WaitOnlineStep().check(context(host)).disposition, Disposition.CONVERGED)
+
+
+class GideonCommandStepTests(unittest.TestCase):
+    def test_command_file_truth_table(self) -> None:
+        cases: tuple[
+            tuple[
+                str,
+                dict[str, str],
+                dict[str, os.stat_result],
+                Disposition,
+                str,
+            ],
+            ...,
+        ] = (
+            ("missing", {}, {}, Disposition.DRIFT, "missing"),
+            (
+                "different",
+                {os.fspath(COMMAND_PATH): "#!/bin/sh\n"},
+                {os.fspath(COMMAND_PATH): file_stat(COMMAND_MODE)},
+                Disposition.DRIFT,
+                "differs",
+            ),
+            (
+                "wrong mode",
+                {os.fspath(COMMAND_PATH): command_text(INSTALL_HOME)},
+                {os.fspath(COMMAND_PATH): file_stat(0o644)},
+                Disposition.DRIFT,
+                "0644",
+            ),
+            (
+                "converged",
+                {os.fspath(COMMAND_PATH): command_text(INSTALL_HOME)},
+                {os.fspath(COMMAND_PATH): file_stat(COMMAND_MODE)},
+                Disposition.CONVERGED,
+                "the release's command",
+            ),
+        )
+        for name, files, stats, disposition, detail in cases:
+            with self.subTest(name=name):
+                result = GideonCommandStep().check(context(FakeHost(files=files, stats=stats)))
+                self.assertEqual(result.disposition, disposition)
+                self.assertIn(detail, result.detail)
+                self.assertEqual(result.fix, "" if disposition is Disposition.CONVERGED else COMMAND_FIX)
+
+    def test_unreadable_command_is_unfixable(self) -> None:
+        class UnreadableHost(FakeHost):
+            def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
+                raise OSError(os.fspath(path))
+
+        result = GideonCommandStep().check(context(UnreadableHost()))
+        self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+        self.assertIn("cannot read", result.detail)
+        self.assertIn("Repair access", result.fix)
+
+    def test_apply_creates_command_directory_then_writes_executable(self) -> None:
+        host = FakeHost()
+        announcement = GideonCommandStep().apply(context(host))
+        self.assertEqual(announcement, COMMAND_ANNOUNCEMENT)
+        self.assertEqual(
+            host.calls,
+            [
+                ("mkdir", ("/usr/local/bin", 0o755, True, True)),
+                ("write_text", (os.fspath(COMMAND_PATH), command_text(INSTALL_HOME))),
+            ],
+        )
+        self.assertEqual(host.write_modes, [(os.fspath(COMMAND_PATH), COMMAND_MODE)])
 
 
 class TimezoneStepTests(unittest.TestCase):
@@ -1819,7 +1907,10 @@ def runner_settings_fixture(which: bool | str) -> str:
 RUNNER_REMOVE_ARGV = ("runuser", "-u", "gh-runner", "--", "./config.sh", "remove", "--local")
 RUNNER_SUDOERS = "/etc/sudoers.d/gideon-acceptance"
 RUNNER_SUDOERS_CANDIDATE = "/etc/sudoers.d/gideon-acceptance.candidate"
-RUNNER_SUDOERS_TEXT = "gh-runner ALL=(root) NOPASSWD: /usr/bin/python3 -m tools.acceptance *\n"
+RUNNER_SUDOERS_TEXT = (
+    "gh-runner ALL=(root) NOPASSWD: /usr/bin/python3 -m tools.acceptance *\n"
+    "gh-runner ALL=(root) NOPASSWD: /usr/bin/python3 -B -m tools.cistack smoke\n"
+)
 RUNNER_CONFIG_ARGV = (
     "runuser", "-u", "gh-runner", "--", "./config.sh", "--unattended", "--replace",
     "--disableupdate", "--url", "https://github.com/TNMD-FDO", "--labels",
@@ -2215,6 +2306,58 @@ class ServiceStepTests(unittest.TestCase):
                 self.assertEqual(result.disposition, Disposition.DRIFT)
                 self.assertIn(RUNNER_SUDOERS, result.detail)
 
+    def test_runner_sudoers_names_the_acceptance_and_smoke_commands(self) -> None:
+        rules = RUNNER_SUDOERS_TEXT.splitlines()
+        self.assertEqual(len(rules), 2)
+        self.assertEqual(
+            rules[1],
+            "gh-runner ALL=(root) NOPASSWD: /usr/bin/python3 -B -m tools.cistack smoke",
+        )
+
+    def test_runner_sudoers_detects_drift_on_either_command_line(self) -> None:
+        expected = RUNNER_SUDOERS_TEXT.splitlines()
+        step = GhRunnerStep()
+        for index in range(len(expected)):
+            with self.subTest(line=index):
+                host = self._runner_host(
+                    registered="off", service=True, service_enabled=True, service_active=True
+                )
+                changed = expected.copy()
+                changed[index] += " altered"
+                host.files[RUNNER_SUDOERS] = "\n".join(changed) + "\n"
+
+                result = step.check(context(host))
+
+                self.assertEqual(result.disposition, Disposition.DRIFT)
+                self.assertIn("differs from the runner's rules", result.detail)
+
+    def test_workflow_python_commands_are_named_by_runner_sudoers(self) -> None:
+        rules = [line.split("NOPASSWD: ", 1)[1] for line in RUNNER_SUDOERS_TEXT.splitlines()]
+        workflow_paths = [".github/workflows/ci.yml"]
+        acceptance = ".github/workflows/acceptance.yml"
+        if not absent_from_export(acceptance, ROOT):
+            workflow_paths.append(acceptance)
+
+        def allowed(command: str, rule: str) -> bool:
+            # sudo matches a rule without a wildcard exactly, arguments included.
+            if rule.endswith(" *"):
+                return command.startswith(rule.removesuffix("*"))
+            return command == rule
+
+        seen = 0
+        for relative in workflow_paths:
+            for line in (ROOT / relative).read_text(encoding="utf-8").splitlines():
+                if "sudo python3 " not in line or line.lstrip().startswith("#"):
+                    continue
+                command = re.split(r" (?:[12]?>|\|)", line.split("sudo ", 1)[1], maxsplit=1)[0]
+                command = command.strip().replace("python3", "/usr/bin/python3", 1)
+                seen += 1
+                self.assertTrue(
+                    any(allowed(command, rule) for rule in rules),
+                    f"{relative} command has no sudoers rule: {command}",
+                )
+        self.assertGreaterEqual(seen, 1)
+
     def test_runner_sudoers_apply_validates_and_promotes_last(self) -> None:
         host = self._runner_host(
             registered="off", service=True, service_enabled=True, service_active=True
@@ -2347,13 +2490,14 @@ class ServiceStepTests(unittest.TestCase):
 
 
 class BaselineCheckPass(unittest.TestCase):
-    def test_ticket_28_baseline_has_expected_non_site_dispositions(self) -> None:
+    def test_recorded_baseline_has_expected_non_site_dispositions(self) -> None:
         # The recorded post-reinstall box still has no observability homes;
         # disk-layout's first pass therefore remains drift.
         expected = {
             "platform": Disposition.CONVERGED,
             "wait-online": Disposition.DRIFT,
             "host-tools": Disposition.DRIFT,
+            "gideon-command": Disposition.DRIFT,
             "service-user": Disposition.DRIFT,
             "csa-accounts": Disposition.UNFIXABLE,
             "disk-layout": Disposition.DRIFT,
@@ -2376,7 +2520,7 @@ class BaselineCheckPass(unittest.TestCase):
             result = step.check(context(host))
             self.assertEqual(result.disposition, expected[step.name], step.name)
 
-    def test_ticket_28_baseline_disk_replay_sees_the_new_home_after_user_convergence(self) -> None:
+    def test_recorded_baseline_disk_replay_sees_the_new_home_after_user_convergence(self) -> None:
         host = baseline_host()
         host.commands[("getent", "passwd", "gideon")] = completed(
             ("getent", "passwd", "gideon"),
@@ -2392,6 +2536,7 @@ class BaselineCheckPass(unittest.TestCase):
                     "models",
                     "registry",
                     "drill",
+                    "ci",
                     "backup-staging",
                     "acceptance",
                 )

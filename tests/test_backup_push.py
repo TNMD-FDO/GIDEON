@@ -1,4 +1,4 @@
-"""Backup-push stages over the injectable Host seam (spec §19.1, ADR-0026)."""
+"""Backup-push stages over the injectable Host seam."""
 
 import argparse
 import contextlib
@@ -278,7 +278,7 @@ class Preconditions(unittest.TestCase):
             ("rsync", host(), "host provision --only host-tools"),
             ("local", host(), "backup run"),
             ("audit", host(fail_audit=True), "logs postgres"),
-            ("target", host(fail_target=True), "office-services runbook §3"),
+            ("target", host(fail_target=True), "docs/runbooks/office-services-setup.md §3"),
         )
         cases[1][1].files.pop(SITE_PATH)
         cases[2][1].files.pop("/usr/bin/rsync")
@@ -301,7 +301,7 @@ class PushContracts(unittest.TestCase):
         fake = host()
         holder = backuplock.Record("restore", os.getpid() + 1, NOW)
         stored = holder.to_json()
-        fake.locks[backuplock.LOCK_PATH] = stored
+        fake.locks[backuplock.BACKUP_LOCK.path] = stored
         out = io.StringIO()
         err = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -313,7 +313,7 @@ class PushContracts(unittest.TestCase):
         self.assertIn(holder.command, err.getvalue())
         self.assertIn(holder.started.isoformat(), err.getvalue())
         self.assertEqual(fake.calls, [])
-        self.assertEqual(fake.locks[backuplock.LOCK_PATH], stored)
+        self.assertEqual(fake.locks[backuplock.BACKUP_LOCK.path], stored)
 
     def test_listing_parser_and_script(self) -> None:
         parsed = backup._parse_remote_listing(
@@ -365,7 +365,7 @@ class PushContracts(unittest.TestCase):
         assert record is not None
         self.assertEqual(record.command, "backup push")
         self.assertEqual(record.started, NOW)
-        self.assertNotIn(backuplock.LOCK_PATH, fake.locks)
+        self.assertNotIn(backuplock.BACKUP_LOCK.path, fake.locks)
         self.assertEqual(
             [line.split(":", 1)[0] for line in out.getvalue().splitlines()],
             ["record", "list", "push", "finalize", "prune", "check", "audit"],
@@ -452,6 +452,11 @@ class PushContracts(unittest.TestCase):
         self.assertIn("901", push_row)
         self.assertIn("1000", push_row)
         self.assertIn("one filesystem", push_row)
+        self.assertIn(
+            "Fix: Keep every snapshot under one path on one filesystem on the target "
+            "(docs/runbooks/office-services-setup.md §3), then re-run backup push.",
+            push_row,
+        )
         rsync = next(call[0] for call in failed.calls if call[0][0] == "rsync")
         self.assertIn("--link-dest=../20260901T120000Z", rsync)
         self.assertFalse(any(call[0][0] == "ssh" and "mv --" in call[0][-1] for call in failed.calls))
@@ -515,10 +520,16 @@ class PushContracts(unittest.TestCase):
                 argparse.Namespace(verify_all=False), host=fake, now=NOW
             )
         self.assertEqual(code, 1)
-        self.assertNotIn(backuplock.LOCK_PATH, fake.locks)
+        self.assertNotIn(backuplock.BACKUP_LOCK.path, fake.locks)
         check_row = next(line for line in out.getvalue().splitlines() if line.startswith("check:"))
         self.assertIn("1 path(s)", check_row)
         self.assertNotIn("pgbackrest/file", check_row)
+        self.assertIn(
+            "Fix: Re-run sudo python3 -m gideon backup push --verify-all; if it fails "
+            "again, the target's copy is corrupt — check the target's disk per "
+            "docs/runbooks/office-services-setup.md §3.",
+            check_row,
+        )
 
     def test_verify_all_sends_every_inventory_file(self) -> None:
         value = manifest(file_count=500)

@@ -1,4 +1,4 @@
-"""Pure Grafana configuration and dashboard rendering (spec §19.5, ADR-0034)."""
+"""Pure Grafana configuration and dashboard rendering."""
 
 import json
 from typing import Final
@@ -10,8 +10,10 @@ from gideon.host.render import (
     VerbatimArtifact,
     substitute_template,
 )
+from gideon.host.render.api import API_JOB_NAME, api_enabled
 from gideon.host.render.engine import ENGINE_JOB_NAME
 from gideon.host.render.searxng import SEARXNG_JOB_NAME, search_enabled
+from gideon.host.render.systemd import NIGHTLY_SUITES
 
 LDAP_TEMPLATE: Final = "grafana/ldap.toml.tmpl"
 DATASOURCES_TEMPLATE: Final = "grafana/provisioning/datasources/datasources.yaml.tmpl"
@@ -19,6 +21,7 @@ DASHBOARDS_TEMPLATE: Final = "grafana/provisioning/dashboards/provider.yaml.tmpl
 OVERVIEW_TEMPLATE: Final = "grafana/dashboards/overview.json"
 BACKUP_TEMPLATE: Final = "grafana/dashboards/backup.json"
 GPU_TEMPLATE: Final = "grafana/dashboards/gpu.json"
+EVAL_TEMPLATE: Final = "grafana/dashboards/evaluation.json"
 CONTACT_POINTS_TEMPLATE: Final = "grafana/provisioning/alerting/contact-points.yaml.tmpl"
 POLICIES_TEMPLATE: Final = "grafana/provisioning/alerting/policies.yaml.tmpl"
 TIME_INTERVALS_TEMPLATE: Final = "grafana/provisioning/alerting/time-intervals.yaml.tmpl"
@@ -26,14 +29,17 @@ RULES_TEMPLATE: Final = "grafana/provisioning/alerting/rules.yaml.tmpl"
 DRIFT_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/driver-drift-rule.yaml.tmpl"
 ENGINE_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/engine-down-rule.yaml.tmpl"
 # The host-unit rule pages on the registry and runner units, which only the
-# build box runs (slice-0 ticket 21).
+# build box runs.
 HOST_UNIT_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/host-unit-rule.yaml.tmpl"
-# The search probe's rule (slice-1 ticket 15): its own template like the two
+# The search probe's rule: its own template like the two
 # GPU-host rules, rendered only while SearXNG is; "Target down" reads a scrape's
 # `up`, which the blackbox exporter keeps at 1 while the probe itself fails,
 # so each probe has a `probe_success` rule of its own.
 SEARCH_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/search-probe-rule.yaml.tmpl"
-# The local break-glass administrator (§19.5); the password is the generated
+# The API probe's rule, rendered while the GPU-only API service is present.
+API_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/api-probe-rule.yaml.tmpl"
+NIGHTLY_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/nightly-run-rules.yaml.tmpl"
+# The local break-glass administrator; the password is the generated
 # print-once secret `grafana_admin_password`.
 GRAFANA_ADMIN_USER: Final = "grafana-admin"
 # Where the container sees the rendered boards; the provisioning provider
@@ -54,7 +60,7 @@ DRILL_MAX_GAP_DAYS: Final[dict[str, int]] = {
     "6m": 189,
     "1y": 371,
 }
-# The "Engine down" rule's pending period. Slice-1 ticket 06 measured the
+# The "Engine down" rule's pending period. A measurement on the box found the
 # engine healthy 57 s after a plain `compose start` and 185 s after a cold
 # recreate (the bound is ENGINE_READY_SECONDS): the period must clear both, so
 # a deliberate stop/start or an apply's recreate never pages, and it stays
@@ -62,6 +68,10 @@ DRILL_MAX_GAP_DAYS: Final[dict[str, int]] = {
 # while the engine is away (its model list keeps the last fetch). A first
 # start that outruns it pages once and resolves by itself.
 ENGINE_PENDING_PERIOD: Final = "5m"
+# The timer starts at 21:00, but an engine wait may defer a run until 06:00.
+# Consecutive starts can be 33 hours apart; 36 hours leaves room for that
+# wait and pages a missed night at about 09:00. This is a starting value.
+NIGHTLY_OVERDUE_SECONDS: Final = 36 * 3600
 
 
 def drill_overdue_seconds(interval: str) -> int:
@@ -124,7 +134,7 @@ class GrafanaDashboardsProviderArtifact(Artifact):
 
 
 class GrafanaContactPointsArtifact(Artifact):
-    """Provision the single page email contact point."""
+    """Provision the page and weekly nudge email contact points."""
 
     name = "grafana-contact-points"
     relative_path = "grafana/provisioning/alerting/contact-points.yaml"
@@ -143,7 +153,7 @@ class GrafanaContactPointsArtifact(Artifact):
 
 
 class GrafanaPoliciesArtifact(Artifact):
-    """Provision the page policy and the weekly heartbeat route."""
+    """Provision the page policy, heartbeat route, and weekly nudge route."""
 
     name = "grafana-policies"
     relative_path = "grafana/provisioning/alerting/policies.yaml"
@@ -155,7 +165,7 @@ class GrafanaPoliciesArtifact(Artifact):
 
 
 class GrafanaTimeIntervalsArtifact(Artifact):
-    """Provision the office-time Saturday heartbeat window."""
+    """Provision the office-time Saturday heartbeat and Monday nudge windows."""
 
     name = "grafana-time-intervals"
     relative_path = "grafana/provisioning/alerting/time-intervals.yaml"
@@ -182,13 +192,18 @@ class GrafanaRulesArtifact(Artifact):
         ENGINE_RULE_TEMPLATE,
         HOST_UNIT_RULE_TEMPLATE,
         SEARCH_RULE_TEMPLATE,
+        API_RULE_TEMPLATE,
+        NIGHTLY_RULE_TEMPLATE,
     )
 
     def emit(self, inputs: RenderInputs) -> str:
-        # The two GPU-host rules are their own templates so the rules file
+        # The engine and drift rules are their own templates so the rules file
         # carries no code: the engine rule on every GPU host, the drift rule
         # only when host.lock records a tested driver version. A no-GPU host
         # renders neither; the host-unit rule belongs only to the build box.
+        # The nightly run's rules render where its unit does, on a GPU host,
+        # each query enumerating the unit's suites so one that never ran
+        # still has a series.
         # Target down's exclusion of the engine job is one text on every host,
         # inert where no engine job exists.
         driver = inputs.lock.driver.tested
@@ -211,11 +226,29 @@ class GrafanaRulesArtifact(Artifact):
             if search_enabled(inputs)
             else ""
         )
+        api_rule = (
+            substitute_template(inputs, API_RULE_TEMPLATE, {"api_job": API_JOB_NAME})
+            if api_enabled(inputs.no_gpu)
+            else ""
+        )
         # The placeholder's own line ends the block, so the build box's file
         # keeps today's bytes; every other host carries an empty line there.
         host_unit_rule = (
             substitute_template(inputs, HOST_UNIT_RULE_TEMPLATE, {}).removesuffix("\n")
             if inputs.build_box
+            else ""
+        )
+        nightly_rules = (
+            substitute_template(
+                inputs,
+                NIGHTLY_RULE_TEMPLATE,
+                {
+                    "nightly_suites": ", ".join(f"('{suite}')" for suite in NIGHTLY_SUITES),
+                    "overdue_seconds": NIGHTLY_OVERDUE_SECONDS,
+                    "missing_age_seconds": NIGHTLY_OVERDUE_SECONDS + 1,
+                },
+            ).removesuffix("\n")
+            if not inputs.no_gpu
             else ""
         )
         return substitute_template(
@@ -224,8 +257,10 @@ class GrafanaRulesArtifact(Artifact):
             {
                 "drill_threshold": drill_overdue_seconds(inputs.site.backup.drill_interval),
                 "search_rules": search_rule,
+                "api_rules": api_rule,
                 "gpu_rules": engine_rule + driver_rule,
                 "host_unit_rules": host_unit_rule,
+                "nightly_rules": nightly_rules,
                 "engine_job": ENGINE_JOB_NAME,
             },
         )
@@ -249,6 +284,14 @@ GrafanaGpuArtifact = VerbatimArtifact(
     name="grafana-gpu",
     relative_path="grafana/dashboards/gpu.json",
     template_path=GPU_TEMPLATE,
+    owners=("grafana",),
+    applies=lambda inputs: not inputs.no_gpu,
+)
+
+GrafanaEvalArtifact = VerbatimArtifact(
+    name="grafana-eval",
+    relative_path="grafana/dashboards/evaluation.json",
+    template_path=EVAL_TEMPLATE,
     owners=("grafana",),
     applies=lambda inputs: not inputs.no_gpu,
 )

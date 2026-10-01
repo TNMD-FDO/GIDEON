@@ -1,4 +1,4 @@
-"""Render contracts: host facts, the artifacts, and the pure core (spec §3.5)."""
+"""Render contracts: host facts, artifacts, and the pure core."""
 
 import argparse
 import contextlib
@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import nogpu, weights
+from gideon.host import nogpu, secrets, weights
 from gideon.host.images import (
     ImageLock,
     MirroredImagePin,
@@ -32,7 +32,13 @@ from gideon.host.models import (
     load_models_lock,
     select_profile,
 )
-from gideon.host.render import ARTIFACTS, RenderInputs, render_all
+from gideon.host.render import ARTIFACTS, RenderInputs, render_all, systemd
+from gideon.host.render.api import (
+    API_JOB_NAME,
+    API_SERVICE_NAME,
+    api_base_url,
+    api_health_url,
+)
 from gideon.host.render.caddy import CaddyfileArtifact
 from gideon.host.render.command import (
     AppliedManifest,
@@ -66,7 +72,6 @@ from gideon.host.render.engine import (
     ENGINE_PORT,
     ENGINE_SECRET_NAME,
     ENGINE_SERVICE_NAME,
-    engine_base_url,
     engine_metrics_target,
 )
 from gideon.host.render.facts import FactsError, HostFacts, gather_facts
@@ -191,6 +196,7 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
             "postgres_openwebui_password": "postgres-openwebui-password",
             "gideon_admin_password": "gideon-admin-password",
             "engine_api_key": "engine-api-key",
+            "gideon_api_key": "gideon-api-key",
             "searxng_secret_key": "searxng-secret-key",
             **(
                 {"proxy_auth": "proxy-user:p@$$-'\"#password"}
@@ -199,6 +205,7 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
             ),
         },
         checkout="/opt/gideon",
+        api_sources_digest="sha256:" + "0" * 64,
     )
     return replace(base, **overrides)  # type: ignore[arg-type]
 
@@ -274,6 +281,7 @@ class Registry(unittest.TestCase):
                 "grafana/dashboards/overview.json",
                 "grafana/dashboards/backup.json",
                 "grafana/dashboards/gpu.json",
+                "grafana/dashboards/evaluation.json",
                 "postgres/pgbackrest.conf",
                 "caddy/Caddyfile",
                 "open-webui/env",
@@ -289,6 +297,10 @@ class Registry(unittest.TestCase):
                 "systemd/gideon-backup-drill.timer",
                 "systemd/gideon-backup-verify.service",
                 "systemd/gideon-backup-verify.timer",
+                "systemd/gideon-eval-nightly.service",
+                "systemd/gideon-eval-nightly.timer",
+                "systemd/gideon-proposals-tally.service",
+                "systemd/gideon-proposals-tally.timer",
             ],
         )
         self.assertEqual(ARTIFACTS[0].owners, ())
@@ -307,21 +319,22 @@ class Registry(unittest.TestCase):
         self.assertEqual(ARTIFACTS[10].owners, ("grafana",))
         self.assertEqual(ARTIFACTS[11].owners, ("grafana",))
         self.assertEqual(ARTIFACTS[12].owners, ("grafana",))
-        self.assertEqual(ARTIFACTS[13].owners, ("postgres",))
-        self.assertEqual(ARTIFACTS[14].owners, ("caddy",))
-        self.assertEqual(ARTIFACTS[15].owners, ("open-webui",))
-        self.assertTrue(ARTIFACTS[15].secret)
-        self.assertEqual(ARTIFACTS[15].mode, 0o600)
-        self.assertEqual(ARTIFACTS[16].owners, ())
-        self.assertEqual(ARTIFACTS[17].owners, ("searxng",))
-        self.assertEqual(ARTIFACTS[17].mode, 0o644)
+        self.assertEqual(ARTIFACTS[13].owners, ("grafana",))
+        self.assertEqual(ARTIFACTS[14].owners, ("postgres",))
+        self.assertEqual(ARTIFACTS[15].owners, ("caddy",))
+        self.assertEqual(ARTIFACTS[16].owners, ("open-webui",))
+        self.assertTrue(ARTIFACTS[16].secret)
+        self.assertEqual(ARTIFACTS[16].mode, 0o600)
+        self.assertEqual(ARTIFACTS[17].owners, ())
         self.assertEqual(ARTIFACTS[18].owners, ("searxng",))
-        self.assertTrue(ARTIFACTS[18].secret)
-        self.assertEqual(ARTIFACTS[18].mode, 0o600)
-        self.assertEqual(ARTIFACTS[19].relative_path, "searxng/logging.json")
+        self.assertEqual(ARTIFACTS[18].mode, 0o644)
         self.assertEqual(ARTIFACTS[19].owners, ("searxng",))
-        self.assertFalse(ARTIFACTS[19].secret)
-        self.assertEqual(ARTIFACTS[19].mode, 0o644)
+        self.assertTrue(ARTIFACTS[19].secret)
+        self.assertEqual(ARTIFACTS[19].mode, 0o600)
+        self.assertEqual(ARTIFACTS[20].relative_path, "searxng/logging.json")
+        self.assertEqual(ARTIFACTS[20].owners, ("searxng",))
+        self.assertFalse(ARTIFACTS[20].secret)
+        self.assertEqual(ARTIFACTS[20].mode, 0o644)
         self.assertTrue(
             all(
                 artifact.mode == 0o644
@@ -356,6 +369,8 @@ class Compose(unittest.TestCase):
         self.assertNotIn("dcgm-exporter", service_names(inputs(no_gpu=True)))
         self.assertIn(ENGINE_SERVICE_NAME, service_names(inputs()))
         self.assertNotIn(ENGINE_SERVICE_NAME, service_names(inputs(no_gpu=True)))
+        self.assertIn("gideon-api", service_names(inputs()))
+        self.assertNotIn("gideon-api", service_names(inputs(no_gpu=True)))
         # The images apply pulls follow the rendered services, one per service.
         gpu_images = service_images(inputs())
         no_gpu_images = service_images(inputs(no_gpu=True))
@@ -521,8 +536,8 @@ class Engine(unittest.TestCase):
         frontend_environment = frontend["environment"]
         self.assertEqual(frontend_environment["DEFAULT_MODELS"], manifest["models"][1]["id"])
         self.assertEqual(frontend_environment["TASK_MODEL_EXTERNAL"], ENGINE_SERVICE_NAME)
-        self.assertEqual(urlsplit(frontend_environment["OPENAI_API_BASE_URLS"]).hostname, ENGINE_SERVICE_NAME)
-        self.assertEqual(frontend_environment["OPENAI_API_BASE_URLS"], engine_base_url())
+        self.assertEqual(urlsplit(frontend_environment["OPENAI_API_BASE_URLS"]).hostname, API_SERVICE_NAME)
+        self.assertEqual(frontend_environment["OPENAI_API_BASE_URLS"], api_base_url())
 
     def test_wrapper_has_its_dollar_zero_element_so_arguments_start_at_the_repository(self) -> None:
         wrapper = engine_wrapper("/run/secrets/engine_api_key", "vllm serve")
@@ -745,7 +760,7 @@ class Engine(unittest.TestCase):
         self.assertIn("registry in /etc/gideon/site.yaml", str(ctx.exception))
 
     def test_unbuilt_built_pin_refuses_naming_the_build_tool(self) -> None:
-        """A built pin still at its `unbuilt` sentinels cannot render a reference (ticket 16)."""
+        """A built pin at its `unbuilt` sentinels cannot render a reference."""
 
         text = (
             "version: 1\n"
@@ -874,12 +889,13 @@ class PrometheusConfig(unittest.TestCase):
             ("ingress", "http_2xx_ca", "https://caddy/"),
             ("frontend", "http_2xx", "http://open-webui:8080/health"),
             (SEARXNG_JOB_NAME, "http_2xx", searxng_health_url()),
+            (API_JOB_NAME, "http_2xx", api_health_url()),
         ):
             self.assertIn(f"job_name: {job}", text)
             self.assertIn(f"module: [{module}]", text)
             self.assertIn(f"targets: [{target}]", text)
-        self.assertEqual(text.count("target_label: __param_target"), 3)
-        self.assertEqual(text.count("replacement: blackbox-exporter:9115"), 3)
+        self.assertEqual(text.count("target_label: __param_target"), 4)
+        self.assertEqual(text.count("replacement: blackbox-exporter:9115"), 4)
 
     def test_missing_template_is_named(self) -> None:
         with self.assertRaises(ValueError) as ctx:
@@ -895,6 +911,9 @@ class PrometheusConfig(unittest.TestCase):
         self.assertIn(engine_metrics_target(), gpu_text)
         self.assertNotIn("job_name: dcgm", no_gpu_text)
         self.assertNotIn("dcgm-exporter:9400", no_gpu_text)
+        self.assertIn(f"job_name: {API_JOB_NAME}", gpu_text)
+        self.assertIn(api_health_url(), gpu_text)
+        self.assertNotIn(f"job_name: {API_JOB_NAME}", no_gpu_text)
         self.assertNotIn(f"job_name: {ENGINE_JOB_NAME}", no_gpu_text)
         self.assertNotIn(ENGINE_SERVICE_NAME, no_gpu_text)
 
@@ -924,8 +943,80 @@ class Core(unittest.TestCase):
         self.assertTrue(all(artifact.applies(gpu) for artifact in ARTIFACTS))
         self.assertEqual(
             [artifact.name for artifact in ARTIFACTS if not artifact.applies(no_gpu)],
-            ["grafana-gpu"],
+            ["grafana-gpu", "grafana-eval", "gideon-eval-nightly-service", "gideon-eval-nightly-timer"],
         )
+
+    def test_nightly_units_are_zoned_bounded_and_carry_no_secrets(self) -> None:
+        self.assertEqual(systemd.NIGHTLY_CALENDAR, "*-*-* 21:00:00")
+        for site_path in (EXAMPLE, SECOND):
+            for build_box in (False, True):
+                with self.subTest(site=site_path, build_box=build_box):
+                    rendered_inputs = inputs(site_path, build_box=build_box)
+                    rendered = render_all(rendered_inputs)
+                    service = rendered.by_path["systemd/gideon-eval-nightly.service"].content
+                    timer = rendered.by_path["systemd/gideon-eval-nightly.timer"].content
+                    exec_lines = [line for line in service.splitlines() if line.startswith("ExecStart=")]
+                    self.assertEqual(
+                        exec_lines,
+                        [
+                            "ExecStart=-/usr/bin/python3 -m gideon eval run --slice general-smoke --kind nightly",
+                            "ExecStart=/usr/bin/python3 -m gideon eval run --slice guardrails --kind nightly",
+                        ]
+                        + (
+                            [
+                                "ExecStart=-/usr/bin/python3 -m gideon "
+                                f"{systemd.NIGHTLY_CHALLENGER_COMMAND}"
+                            ]
+                            if build_box
+                            else []
+                        ),
+                    )
+                    self.assertEqual(
+                        [
+                            line.split(" --slice ", 1)[1].split(" ", 1)[0]
+                            for line in exec_lines
+                            if " --slice " in line
+                        ],
+                        list(systemd.NIGHTLY_SUITES),
+                    )
+                    self.assertIn(
+                        f"TimeoutStartSec={systemd.NIGHTLY_TIMEOUT_START_SECONDS}", service
+                    )
+                    self.assertNotIn("--force", service)
+                    self.assertNotIn("password", service.lower())
+                    self.assertNotIn(str(secrets.current_directory()), service)
+                    for value in rendered_inputs.secrets.values():
+                        self.assertNotIn(value, service)
+                    self.assertIn(
+                        f"OnCalendar={systemd.NIGHTLY_CALENDAR} {rendered_inputs.site.office.timezone}",
+                        timer,
+                    )
+                    self.assertIn("Persistent=false", timer)
+
+    def test_proposals_tally_units_run_daily_on_every_host_kind(self) -> None:
+        self.assertEqual(systemd.PROPOSALS_TALLY_CALENDAR, "*-*-* 07:00:00")
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(host=name):
+                rendered_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                rendered = render_all(rendered_inputs)
+                service = rendered.by_path["systemd/gideon-proposals-tally.service"].content
+                timer = rendered.by_path["systemd/gideon-proposals-tally.timer"].content
+                self.assertIn("Requires=docker.service", service)
+                self.assertIn("Type=oneshot", service)
+                self.assertIn(f"WorkingDirectory={rendered_inputs.checkout}", service)
+                self.assertEqual(
+                    [line for line in service.splitlines() if line.startswith("ExecStart=")],
+                    ["ExecStart=/usr/bin/python3 -m gideon proposals --record"],
+                )
+                self.assertIn("TimeoutStartSec=900", service)
+                self.assertIn("StandardOutput=journal", service)
+                self.assertIn("StandardError=journal", service)
+                self.assertIn(
+                    f"OnCalendar={systemd.PROPOSALS_TALLY_CALENDAR} "
+                    f"{rendered_inputs.site.office.timezone}",
+                    timer,
+                )
+                self.assertIn("Persistent=true", timer)
 
     def test_manifest_records_the_host_modes(self) -> None:
         for no_gpu, build_box in ((False, False), (False, True), (True, False)):
@@ -971,6 +1062,7 @@ class Core(unittest.TestCase):
                 "grafana/dashboards/overview.json",
                 "grafana/dashboards/backup.json",
                 "grafana/dashboards/gpu.json",
+                "grafana/dashboards/evaluation.json",
                 "postgres/pgbackrest.conf",
                 "caddy/Caddyfile",
                 "open-webui/env",
@@ -986,6 +1078,10 @@ class Core(unittest.TestCase):
                 "systemd/gideon-backup-drill.timer",
                 "systemd/gideon-backup-verify.service",
                 "systemd/gideon-backup-verify.timer",
+                "systemd/gideon-eval-nightly.service",
+                "systemd/gideon-eval-nightly.timer",
+                "systemd/gideon-proposals-tally.service",
+                "systemd/gideon-proposals-tally.timer",
             },
         )
         self.assertEqual(first.by_path["caddy/Caddyfile"].owners, ("caddy",))
@@ -1098,10 +1194,13 @@ def checkout_files() -> dict[str, str]:
             for path in TEMPLATE_PATHS
         },
         SITE: EXAMPLE.read_text(),
+        str(ROOT / "gideon/api/__init__.py"): (ROOT / "gideon/api/__init__.py").read_text(),
+        str(ROOT / "gideon/guardrail/__init__.py"): (ROOT / "gideon/guardrail/__init__.py").read_text(),
         "/etc/gideon/secrets/ldap_bind_password": "bind-$-'\"#password",
         "/etc/gideon/secrets/postgres_openwebui_password": "postgres-openwebui-password",
         "/etc/gideon/secrets/gideon_admin_password": "gideon-admin-password",
         "/etc/gideon/secrets/engine_api_key": "engine-api-key",
+        "/etc/gideon/secrets/gideon_api_key": "gideon-api-key",
         "/etc/gideon/secrets/searxng_secret_key": "searxng-secret-key",
     }
 
@@ -1292,7 +1391,7 @@ class RenderCommand(unittest.TestCase):
         code, out, _ = render(host, diff=True)
         self.assertEqual(code, 0)
         self.assertNotIn("+++ ", out)
-        self.assertIn("Summary: 28 unchanged.", out)
+        self.assertIn(f"Summary: {len(render_all(inputs()).files)} unchanged.", out)
 
     def test_corrupt_applied_manifest_refuses_under_diff(self) -> None:
         host = DirHost(checkout_files())
@@ -1499,7 +1598,7 @@ class RecreateRule(unittest.TestCase):
 
 
 class ByteStableFixtures(unittest.TestCase):
-    """Spec §3.4: both site files render byte-stable against committed fixtures."""
+    """Both site files render byte-stably against committed fixtures."""
 
     REGENERATE = "python3 tests/regenerate_render_fixtures.py"
 
@@ -1510,6 +1609,17 @@ class ByteStableFixtures(unittest.TestCase):
             rendered = render_all(rendered_inputs)
             expected_dir = FIXTURES / name
             with self.subTest(fixture=name):
+                fixture_paths = {
+                    path.relative_to(expected_dir).as_posix()
+                    for path in expected_dir.rglob("*")
+                    if path.is_file()
+                }
+                self.assertEqual(fixture_paths, set(rendered.by_path) | {"manifest.yaml"})
+                nightly_paths = {
+                    "systemd/gideon-eval-nightly.service",
+                    "systemd/gideon-eval-nightly.timer",
+                }
+                self.assertEqual(nightly_paths <= fixture_paths, not no_gpu)
                 for rendered_file in rendered.files:
                     expected = (expected_dir / rendered_file.relative_path).read_text()
                     self.assertEqual(rendered_file.content, expected, f"{name}/{rendered_file.relative_path} drifted; run {self.REGENERATE}")

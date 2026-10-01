@@ -1,4 +1,4 @@
-"""The upgrade command's contracts (§2.1, §3.6 step 7): the forward path over a fake Host."""
+"""The upgrade command's contracts: the forward path over a fake Host."""
 
 import argparse
 import ast
@@ -12,14 +12,16 @@ import unittest
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import gideon
 from gideon.host import audit, backupset, nogpu, upgrade
+from gideon.host.checks import CheckReport, PreflightCheck, PreflightContext, Severity
 from gideon.host.site import load_site
+from gideon.host.steps import CheckResult, Disposition, ProvisionContext, Step
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
-from gideon.host.sysio import Command, PathLike
+from gideon.host.sysio import Command, Host, LockingHost, PathLike
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
@@ -37,6 +39,8 @@ HIGHER = f"v{CURRENT.major}.{CURRENT.minor}.{CURRENT.patch + 1}"
 HIGHER_PRE = f"{HIGHER}-rc.1"
 LOWER_PRE = f"v{CURRENT}-rc.1"
 NEXT_MAJOR = f"v{CURRENT.major + 1}.0.0"
+NEXT_MAJOR_PATCH = f"v{CURRENT.major + 1}.0.1"
+SECOND_MAJOR_PATCH = f"v{CURRENT.major + 2}.0.1"
 FORWARD_ROWS = [
     "preconditions", "fetch", "version", "preflight", "backup", "audit-intent",
     "checkout", "provision", "preflight", "apply", "verify", "engine-verify", "audit-applied",
@@ -104,6 +108,33 @@ HEALTHY = [
 ]
 
 
+class FixedStep(Step):
+    def __init__(self, name: str, disposition: Disposition) -> None:
+        self.name = name
+        self.summary = name
+        self.disposition = disposition
+        self.apply_calls = 0
+
+    def check(self, context: ProvisionContext) -> CheckResult:
+        del context
+        return CheckResult(self.disposition, self.disposition.value, "step fix")
+
+    def apply(self, context: ProvisionContext) -> None:
+        del context
+        self.apply_calls += 1
+
+
+class FixedCheck(PreflightCheck):
+    def __init__(self, name: str, report: CheckReport) -> None:
+        self.name = name
+        self.summary = name
+        self.report = report
+
+    def run(self, context: PreflightContext) -> CheckReport:
+        del context
+        return self.report
+
+
 class FakeHost:
     """A checkout owned by ``owner_uid``, git answering as configured, children by exit code."""
 
@@ -116,7 +147,7 @@ class FakeHost:
         tag_present: bool = True,
         head: str = FROM_COMMIT,
         tree_version: str | None = None,
-        note: str | None = None,
+        notes: Mapping[str, str] | None = None,
         sets: Mapping[str, str] | None = None,
         applied_release: str | None = None,
         failing_child: str | None = None,
@@ -138,7 +169,7 @@ class FakeHost:
         self.tag_present = tag_present
         self.head = head
         self.tree_version = tree_version
-        self.note = note
+        self.notes = dict(notes or {})
         self.applied_release = applied_release
         self.failing_child = failing_child
         self.version_output = version_output
@@ -153,6 +184,13 @@ class FakeHost:
         self.tag = ""
         self.calls: list[tuple[tuple[str, ...], str | None, bool]] = []
         self.files: dict[str, str] = {str(EXAMPLE): EXAMPLE.read_text()}
+        for path in (
+            ROOT / "host.lock",
+            ROOT / "models.lock",
+            ROOT / "config/egress.yaml",
+            ROOT / "courts.yaml",
+        ):
+            self.files[os.fspath(path)] = path.read_text()
         if identity_present:
             self.files[os.fspath(AGE_IDENTITY_PATH)] = "identity\n"
         self.sets = dict(sets or {})
@@ -236,13 +274,11 @@ class FakeHost:
             self.tag = arguments[1].split(":", 1)[0]
             version = self.tree_version or self.tag.removeprefix("v")
             return completed(command, stdout=f'"""GIDEON."""\n\n__version__ = "{version}"\n')
-        if arguments[:2] == ("ls-tree", "--name-only"):
-            if self.note is None:
-                return completed(command, stdout="")
-            tag = arguments[2]
-            return completed(command, stdout=f"docs/2-changelog/w9_{tag}.md\n")
-        if arguments[0] == "show" and "docs/2-changelog/" in arguments[1]:
-            return completed(command, stdout=self.note or "")
+        if arguments[0] == "show" and ":docs/release-notes/" in arguments[1]:
+            path = arguments[1].split(":", 1)[1]
+            if path not in self.notes:
+                return completed(command, returncode=128)
+            return completed(command, stdout=self.notes[path])
         if arguments[:2] == ("checkout", "--detach"):
             self.head = TARGET_COMMIT
             return completed(command)
@@ -258,6 +294,9 @@ class FakeHost:
             return self.files[os.fspath(path)]
         except KeyError as exc:
             raise FileNotFoundError(os.fspath(path)) from exc
+
+    def exists(self, path: PathLike) -> bool:
+        return os.fspath(path) in self.files
 
     def write_text(self, path: PathLike, text: str, *, encoding: str = "utf-8", mode: int = 0o644) -> None:
         del encoding, mode
@@ -342,6 +381,10 @@ def git_as_owner(*arguments: str) -> tuple[str, ...]:
     return ("sudo", "-u", OWNER, "git", *arguments)
 
 
+def release_note_path(tag: str) -> str:
+    return f"docs/release-notes/{tag}.md"
+
+
 class CommandRunner(unittest.TestCase):
     """The in-process invocation both paths' tests share."""
 
@@ -354,11 +397,15 @@ class CommandRunner(unittest.TestCase):
         rollback: bool = False,
         runners: FakeRunners | None = None,
         audit_backend: FakeAudit | None = None,
+        preflight_runner: upgrade.Runner | None = None,
     ) -> tuple[int, str, str, FakeRunners, FakeAudit]:
         nested = runners or FakeRunners()
         if isinstance(host, FakeHost):
             nested.host = host
         backend = audit_backend or FakeAudit()
+        phase_runners = nested.mapping()
+        if preflight_runner is not None:
+            phase_runners["preflight"] = preflight_runner
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = upgrade.run_upgrade(
@@ -367,12 +414,159 @@ class CommandRunner(unittest.TestCase):
                 site_path=EXAMPLE,
                 rendered_dir=RENDERED,
                 checkout=CHECKOUT,
-                runners=nested.mapping(),
+                runners=phase_runners,
                 python=PYTHON,
                 now=NOW,
                 audit=backend,
             )
         return code, out.getvalue(), err.getvalue(), nested, backend
+
+
+def current_preflight_runner(
+    host: FakeHost,
+    *,
+    steps: Sequence[Step],
+    checks: Sequence[PreflightCheck],
+) -> upgrade.Runner:
+    def run(child: argparse.Namespace) -> int:
+        return upgrade._run_current_preflight(
+            child,
+            host=cast(Host, host),
+            site_path=EXAMPLE,
+            lock_path=ROOT / "host.lock",
+            models_path=ROOT / "models.lock",
+            egress_path=ROOT / "config/egress.yaml",
+            courts_path=ROOT / "courts.yaml",
+            steps=steps,
+            checks=checks,
+        )
+
+    return run
+
+
+class PrecheckoutPreflight(CommandRunner):
+    """The current tree reports provision state before backup and checkout."""
+
+    def test_unconverged_steps_reach_new_tree_provision(self) -> None:
+        for disposition in (
+            Disposition.DRIFT,
+            Disposition.UNFIXABLE,
+            Disposition.PENDING_INPUT,
+            Disposition.REBOOT_REQUIRED,
+        ):
+            with self.subTest(disposition=disposition):
+                host = FakeHost(applied_release=HIGHER.removeprefix("v"))
+                step = FixedStep("lagging", disposition)
+                code, out, err, runners, backend = self.run_upgrade(
+                    host,
+                    preflight_runner=current_preflight_runner(
+                        host, steps=[step], checks=[]
+                    ),
+                )
+                self.assertEqual(code, 0, out + err)
+                self.assertIn(
+                    f"lagging: warn — {disposition.value} "
+                    f"Fix: {upgrade._PREFLIGHT_ADVISORY_FIX}",
+                    out,
+                )
+                self.assertIn(
+                    "preflight: ok — preflight completed; 1 unconverged provision "
+                    "step: lagging; the new release's provision converges it",
+                    out,
+                )
+                self.assertIn(
+                    ((PYTHON, "-m", "gideon", "host", "provision"), CHECKOUT, True),
+                    host.calls,
+                )
+                self.assertEqual([name for name, _ in runners.calls], ["backup"])
+                self.assertEqual(
+                    [row.detail["phase"] for row in backend.rows],
+                    ["intent", "applied"],
+                )
+                self.assertEqual(step.apply_calls, 0)
+
+    def test_stage_names_only_warned_steps_in_registry_order(self) -> None:
+        host = FakeHost(applied_release=HIGHER.removeprefix("v"))
+        code, out, err, _, _ = self.run_upgrade(
+            host,
+            preflight_runner=current_preflight_runner(
+                host,
+                steps=[
+                    FixedStep("first", Disposition.DRIFT),
+                    FixedStep("ready", Disposition.CONVERGED),
+                    FixedStep("last", Disposition.PENDING_INPUT),
+                ],
+                checks=[FixedCheck("service", CheckReport(Severity.WARN, "caution"))],
+            ),
+        )
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("service: warn — caution", out)
+        self.assertIn(
+            "preflight: ok — preflight completed; 2 unconverged provision "
+            "steps: first, last; the new release's provision converges them",
+            out,
+        )
+
+    def test_install_time_warning_does_not_change_stage_row(self) -> None:
+        host = FakeHost(applied_release=HIGHER.removeprefix("v"))
+        code, out, err, _, _ = self.run_upgrade(
+            host,
+            preflight_runner=current_preflight_runner(
+                host,
+                steps=[FixedStep("ready", Disposition.CONVERGED)],
+                checks=[FixedCheck("service", CheckReport(Severity.WARN, "caution"))],
+            ),
+        )
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("service: warn — caution", out)
+        self.assertIn("preflight: ok — preflight completed\n", out)
+        self.assertNotIn("unconverged provision", out)
+
+    def test_install_time_refusal_stops_before_backup_and_audit(self) -> None:
+        host = FakeHost()
+        code, out, err, runners, backend = self.run_upgrade(
+            host,
+            preflight_runner=current_preflight_runner(
+                host,
+                steps=[FixedStep("lagging", Disposition.DRIFT)],
+                checks=[
+                    FixedCheck(
+                        "service", CheckReport(Severity.REFUSE, "unavailable", "repair")
+                    )
+                ],
+            ),
+        )
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("lagging: warn — drift", out)
+        self.assertIn("service: refuse — unavailable Fix: repair", out)
+        self.assertIn("preflight: refuse — preflight refused (exit 1)", out)
+        self.assertEqual(runners.calls, [])
+        self.assertEqual(host.sets, {})
+        self.assertEqual(backend.rows, [])
+        self.assertNotIn(("checkout", "--detach", HIGHER), [call[-3:] for call in host.git_calls()])
+
+    def test_default_runner_passes_advisory_fix_and_observer(self) -> None:
+        host = FakeHost()
+        observed: list[upgrade.preflight.ObservedRow] = []
+        child = argparse.Namespace(command_path="preflight", observe=observed.append)
+        with patch.object(upgrade.preflight, "run_preflight", return_value=0) as run:
+            code = upgrade._default_runners(
+                cast(LockingHost, host), site_path=EXAMPLE, rendered_dir=RENDERED
+            )["preflight"](child)
+        self.assertEqual(code, 0)
+        run.assert_called_once_with(
+            child,
+            host=host,
+            site_path=EXAMPLE,
+            lock_path=None,
+            models_path=None,
+            egress_path=None,
+            courts_path=None,
+            steps=None,
+            checks=None,
+            advisory_fix=upgrade._PREFLIGHT_ADVISORY_FIX,
+            observer=observed.append,
+        )
 
 
 class UpgradeTests(CommandRunner):
@@ -491,10 +685,10 @@ class UpgradeTests(CommandRunner):
 
     def test_a_major_cross_prints_the_breaking_section_and_needs_the_flag(self) -> None:
         note = (
-            "# Changelog - Week 9\n\n## Changes\n\nEverything.\n\n## Breaking\n\n"
+            "# Release v9\n\n## What is new\n\nEverything.\n\n## Breaking\n\n"
             "The site key `office.short_name` is required.\n\n## Notes\n\nNone.\n"
         )
-        without = FakeHost(note=note)
+        without = FakeHost(notes={release_note_path(NEXT_MAJOR): note})
         code, out, _, runners, _ = self.run_upgrade(without, tag=NEXT_MAJOR)
         self.assertEqual(code, 1)
         self.assertIn("## Breaking\n\nThe site key `office.short_name` is required.", out)
@@ -503,16 +697,62 @@ class UpgradeTests(CommandRunner):
         self.assertIn(f"re-run upgrade {NEXT_MAJOR} --acknowledge-breaking", out)
         self.assertEqual(runners.calls, [])
 
-        with_flag = FakeHost(note=note, applied_release=NEXT_MAJOR.removeprefix("v"))
+        with_flag = FakeHost(
+            notes={release_note_path(NEXT_MAJOR): note},
+            applied_release=NEXT_MAJOR.removeprefix("v"),
+        )
         code, out, _, _, _ = self.run_upgrade(with_flag, tag=NEXT_MAJOR, acknowledge=True)
         self.assertEqual(code, 0, out)
         self.assertIn("The site key `office.short_name` is required.", out)
         self.assertEqual(rows_of(out), FORWARD_ROWS)
 
-        no_note = FakeHost()
-        code, out, _, _, _ = self.run_upgrade(no_note, tag=NEXT_MAJOR)
+        no_breaking = FakeHost(
+            notes={release_note_path(NEXT_MAJOR): "# Release\n\n## What is new\n\nNothing.\n"}
+        )
+        code, out, _, _, _ = self.run_upgrade(no_breaking, tag=NEXT_MAJOR)
         self.assertEqual(code, 1)
-        self.assertIn("changelog names none", out)
+        self.assertIn("Breaking: the release notes name none.", out)
+
+    def test_a_cross_to_a_later_patch_prints_the_major_release_note(self) -> None:
+        major_section = "The site key `office.short_name` is required."
+        major_note = f"# Release\n\n## Breaking\n\n{major_section}\n\n## Notes\n\nNone.\n"
+        host = FakeHost(notes={release_note_path(NEXT_MAJOR): major_note})
+
+        code, out, _, _, _ = self.run_upgrade(host, tag=NEXT_MAJOR_PATCH)
+
+        self.assertEqual(code, 1)
+        self.assertIn(f"## Breaking\n\n{major_section}", out)
+        self.assertIn(f"re-run upgrade {NEXT_MAJOR_PATCH} --acknowledge-breaking", out)
+        self.assertIn(
+            git_as_owner("show", f"{NEXT_MAJOR_PATCH}:docs/release-notes/{NEXT_MAJOR}.md"),
+            host.git_calls(),
+        )
+
+    def test_crossing_two_majors_prints_sections_in_release_order(self) -> None:
+        first = "The first major changes the site contract."
+        second = "The second major changes the storage contract."
+        target = "The patch release has one operator note."
+        notes = {
+            release_note_path(NEXT_MAJOR): f"## Breaking\n\n{first}\n\n## Notes\n",
+            release_note_path(f"v{CURRENT.major + 2}.0.0"): f"## Breaking\n\n{second}\n\n## Notes\n",
+            release_note_path(SECOND_MAJOR_PATCH): f"## Breaking\n\n{target}\n\n## Notes\n",
+        }
+        host = FakeHost(notes=notes)
+
+        code, out, _, _, _ = self.run_upgrade(host, tag=SECOND_MAJOR_PATCH)
+
+        self.assertEqual(code, 1)
+        self.assertLess(out.index(first), out.index(second))
+        self.assertLess(out.index(second), out.index(target))
+        self.assertIn(f"re-run upgrade {SECOND_MAJOR_PATCH} --acknowledge-breaking", out)
+
+    def test_a_major_cross_with_no_release_note_names_none(self) -> None:
+        host = FakeHost(notes={})
+
+        code, out, _, _, _ = self.run_upgrade(host, tag=NEXT_MAJOR)
+
+        self.assertEqual(code, 1)
+        self.assertIn("Breaking: the release notes name none.", out)
 
     def test_pre_upgrade_set_rule(self) -> None:
         plain = f"pre-{HIGHER}"

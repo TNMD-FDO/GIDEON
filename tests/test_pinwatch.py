@@ -21,6 +21,8 @@ from gideon.host.images import (
     BuiltImagePin,
     ImageLock,
     MirroredImagePin,
+    PypiWatch,
+    compute_inputs_digest,
     load_image_lock,
     load_image_lock_text,
 )
@@ -28,11 +30,12 @@ from gideon.host.lock import HostLock, load_host_lock
 from gideon.host.models import ModelsLock, load_models_lock, load_models_lock_text
 from gideon.host.sysio import PathLike
 from tools.exportboundary import absent_from_export
-from tools.pinwatch import hub, notes
+from tools.pinwatch import hub, notes, pypi
 from tools.pinwatch import patch as patch_module
 from tools.pinwatch.cli import main as pinwatch_main
 from tools.pinwatch.fetch import FetchError, Response, UrllibFetcher
 from tools.pinwatch.oci import (
+    UnreadableTagError,
     created_time,
     image_created,
     leading_component_changed,
@@ -55,6 +58,7 @@ from tools.pinwatch.pins import (
     GithubReleasePin,
     MajorFloorPin,
     ModelPin,
+    PypiProjectPin,
     RegistryImagePin,
     SkillBranchPin,
     VersionFloorPin,
@@ -129,6 +133,16 @@ BUILT_IMAGE_LOCK_TEXT = (
     "        package: pgbackrest\n"
     "    inputs_digest: sha256:" + "b" * 64 + "\n"
     "    digest: sha256:" + "c" * 64 + "\n"
+)
+BUILT_TWO_KIND_IMAGE_LOCK_TEXT = BUILT_IMAGE_LOCK_TEXT.replace(
+    "      PGBACKREST_VERSION: 1000.0.0-1.example\n",
+    "      PGBACKREST_VERSION: 1000.0.0-1.example\n"
+    "      PYPI_VERSION: 1.2.3\n",
+).replace(
+    "        package: pgbackrest\n",
+    "        package: pgbackrest\n"
+    "      PYPI_VERSION:\n"
+    "        pypi_project: example-project\n",
 )
 APT_INDEX = "https://apt.example/dists/fictitious/Packages"
 # Keep the fixture's repeated-hex commit visibly separate from every committed
@@ -266,6 +280,17 @@ def response(
     return Response(status, headers or {}, body)
 
 
+def _pypi_reply(project: str, current: str, candidate: str) -> dict[str, object]:
+    return {
+        "meta": {"api-version": "1.0"},
+        "versions": [current, candidate],
+        "files": [
+            {"filename": f"{project}-{current}.tar.gz", "yanked": False},
+            {"filename": f"{project}-{candidate}.tar.gz", "yanked": False},
+        ],
+    }
+
+
 class DictFetcher:
     """A dict-backed fetcher with optional per-URL response queues."""
 
@@ -285,6 +310,30 @@ class DictFetcher:
         if isinstance(answer, list):
             return answer.pop(0)
         return answer
+
+
+class UnreachableFetcher(DictFetcher):
+    """A dict-backed fetcher whose named URLs fail in transport."""
+
+    def __init__(
+        self,
+        responses: Mapping[str, Response | list[Response]],
+        unreachable: frozenset[str],
+    ) -> None:
+        super().__init__(responses)
+        self.unreachable = unreachable
+
+    def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        method: str = "GET",
+    ) -> Response:
+        if url in self.unreachable:
+            self.calls.append((url, headers, method))
+            raise FetchError(url, "connection refused")
+        return super().get(url, headers=headers, method=method)
 
 
 def _committed_tooling_text() -> str:
@@ -489,6 +538,28 @@ class OciContracts(unittest.TestCase):
         self.assertFalse(same_shape(current, "4.7.0-4.9.0"))
         self.assertFalse(same_shape(current, "4-7-0-4-9-0-distroless"))
 
+    def test_dash_joined_suffix_is_one_same_shape(self) -> None:
+        current = "9.8-slim-example"
+        shape = tag_shape(current)
+        self.assertIsNotNone(shape)
+        assert shape is not None
+        self.assertEqual(shape.components, (9, 8))
+        self.assertEqual(shape.suffix, "slim-example")
+        self.assertEqual(shape.separators, (".",))
+
+        candidates = (
+            "9.9-slim-example",
+            "9.9.1-slim-example",
+            "9.9-slim",
+            "9.9-slim-example-extra",
+            "9.9",
+            "9.9-rc1-slim-example",
+        )
+        self.assertEqual(newest_same_shape(candidates, current), "9.9-slim-example")
+        self.assertEqual(
+            newest_same_shape_candidates(candidates, current), ("9.9-slim-example",)
+        )
+
     def test_existing_pin_shapes_remain_regressions_and_unknown_tags_fail_closed(self) -> None:
         regressions = (
             ("2.11", ("2.12", "3.0"), "3.0"),
@@ -498,8 +569,16 @@ class OciContracts(unittest.TestCase):
         for current, tags, expected in regressions:
             with self.subTest(current=current):
                 self.assertEqual(newest_same_shape(tags, current), expected)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(UnreadableTagError) as caught:
             newest_same_shape(("4.7.0-4.9.0-distroless",), "latest")
+        error = caught.exception
+        self.assertIsInstance(error, ValueError)
+        self.assertEqual(error.tag, "latest")
+        self.assertIn("tag_shape", error.fix)
+        self.assertIn("tools/pinwatch/oci.py", error.fix)
+        self.assertNotIn("images.lock", error.fix)
+        with self.assertRaises(UnreadableTagError):
+            newest_same_shape_candidates(("9.9-slim-example",), "latest")
 
     def test_bearer_challenge_is_anonymous_and_retried_once(self) -> None:
         tags_url = "https://registry-1.docker.io/v2/library/example/tags/list?n=1000"
@@ -1042,6 +1121,20 @@ class PinContracts(unittest.TestCase):
         assert isinstance(image, BuiltImagePin)
         return WatchBuiltImagePin("images.postgres", "images.lock", image)
 
+    def _pypi_pin(self) -> PypiProjectPin:
+        result = load_image_lock_text(BUILT_TWO_KIND_IMAGE_LOCK_TEXT)
+        self.assertTrue(result.ok)
+        assert result.lock is not None
+        image = result.lock.images[0]
+        self.assertIsInstance(image, BuiltImagePin)
+        assert isinstance(image, BuiltImagePin)
+        return PypiProjectPin(
+            "images.postgres.build_args.PYPI_VERSION",
+            "images.lock",
+            image,
+            "PYPI_VERSION",
+        )
+
     def test_built_base_pin_is_always_a_proposal(self) -> None:
         pin = self._built_pin()
         reference = parse_reference(pin.image.base)
@@ -1120,6 +1213,57 @@ class PinContracts(unittest.TestCase):
             pin.argument,
         )
         self.assertIsNone(current_pin.resolve(current))
+
+    def test_pypi_project_pin_proposes_newest_release(self) -> None:
+        result = load_image_lock_text(BUILT_TWO_KIND_IMAGE_LOCK_TEXT)
+        self.assertTrue(result.ok)
+        assert result.lock is not None
+        image = result.lock.images[0]
+        self.assertIsInstance(image, BuiltImagePin)
+        assert isinstance(image, BuiltImagePin)
+        watch = image.watch["PYPI_VERSION"]
+        self.assertIsInstance(watch, PypiWatch)
+        assert isinstance(watch, PypiWatch)
+        pin = PypiProjectPin(
+            "images.postgres.build_args.PYPI_VERSION",
+            "images.lock",
+            image,
+            "PYPI_VERSION",
+        )
+        candidate = "9000.0.1"
+        url = f"{pypi.PYPI_INDEX_ROOT}/{watch.project}/"
+        fetcher = DictFetcher(
+            {url: response(_pypi_reply(watch.project, pin.current(), candidate))}
+        )
+        bump = pin.resolve(fetcher)
+        self.assertIsNotNone(bump)
+        bump = cast(Bump, bump)
+        self.assertEqual(
+            bump.changes,
+            (
+                Change(
+                    pin.key_paths[0],
+                    pin.current(),
+                    candidate,
+                ),
+            ),
+        )
+        self.assertTrue(bump.proposal)
+        self.assertEqual(bump.upstream_url, pypi.project_page(watch.project, candidate))
+        self.assertEqual(fetcher.calls, [(url, {"Accept": pypi.PYPI_ACCEPT}, "GET")])
+
+    def test_pypi_project_pin_is_current_at_the_loaded_value(self) -> None:
+        pin = self._pypi_pin()
+        watch = pin.image.watch[pin.argument]
+        self.assertIsInstance(watch, PypiWatch)
+        assert isinstance(watch, PypiWatch)
+        url = f"{pypi.PYPI_INDEX_ROOT}/{watch.project}/"
+        reply = {
+            "meta": {"api-version": "1.0"},
+            "versions": [pin.current()],
+            "files": [{"filename": f"{watch.project}-{pin.current()}.tar.gz"}],
+        }
+        self.assertIsNone(pin.resolve(DictFetcher({url: response(reply)})))
 
     def test_registry_image_pin(self) -> None:
         old = "sha256:" + "a" * 64
@@ -1395,6 +1539,34 @@ class PinContracts(unittest.TestCase):
         )
         self.assertEqual(pins[2].id, "host.registry_image")
 
+    def test_built_pin_registry_places_both_watch_kinds_in_lock_order(self) -> None:
+        image_result = load_image_lock_text(BUILT_TWO_KIND_IMAGE_LOCK_TEXT)
+        host_result = load_host_lock(ROOT / "host.lock")
+        models_result = load_models_lock(ROOT / "models.lock")
+        self.assertTrue(image_result.ok)
+        self.assertTrue(host_result.ok)
+        self.assertTrue(models_result.ok)
+        assert image_result.lock is not None
+        assert host_result.lock is not None
+        assert models_result.lock is not None
+        pins = pin_registry(
+            image_result.lock,
+            host_result.lock,
+            models_result.lock,
+            _committed_provenance(),
+        )
+        self.assertEqual(
+            [pin.id for pin in pins[:3]],
+            [
+                "images.postgres",
+                "images.postgres.build_args.PGBACKREST_VERSION",
+                "images.postgres.build_args.PYPI_VERSION",
+            ],
+        )
+        self.assertIsInstance(pins[1], AptPackagePin)
+        self.assertIsInstance(pins[2], PypiProjectPin)
+        self.assertEqual(pins[3].id, "host.registry_image")
+
     def test_model_registry_keeps_profiles_in_order_and_ids_distinct(self) -> None:
         image_result = load_image_lock_text(IMAGE_LOCK_TEXT)
         host_result = load_host_lock(ROOT / "host.lock")
@@ -1434,6 +1606,11 @@ class PinContracts(unittest.TestCase):
             built.image,
             "PGBACKREST_VERSION",
         )
+        pypi_pin = self._pypi_pin()
+        pypi_watch = pypi_pin.image.watch[pypi_pin.argument]
+        self.assertIsInstance(pypi_watch, PypiWatch)
+        assert isinstance(pypi_watch, PypiWatch)
+        pypi_url = f"{pypi.PYPI_INDEX_ROOT}/{pypi_watch.project}/"
         registry = RegistryImagePin(
             "host.registry_image",
             "host.lock",
@@ -1460,6 +1637,22 @@ class PinContracts(unittest.TestCase):
             (image, image.resolve(self._registry_responses(image.image.source, ["1.0", "1.1"], "sha256:" + "b" * 64))),
             (built, built.resolve(self._registry_responses(built.image.base, ["1.0", "1.1"], "sha256:" + "d" * 64))),
             (apt, apt.resolve(DictFetcher({APT_INDEX: response(APT_PACKAGES)}))),
+            (
+                pypi_pin,
+                pypi_pin.resolve(
+                    DictFetcher(
+                        {
+                            pypi_url: response(
+                                _pypi_reply(
+                                    pypi_watch.project,
+                                    pypi_pin.current(),
+                                    "9000.0.1",
+                                )
+                            )
+                        }
+                    )
+                ),
+            ),
             (registry, registry.resolve(self._registry_responses(registry.image, ["9000.0.0", "9000.0.1"], "sha256:" + "b" * 64))),
             (runner, runner.resolve(self._release_fetcher(
                 "actions/runner",
@@ -1491,6 +1684,11 @@ class PinContracts(unittest.TestCase):
                 } | {block.key_path for block in bump.blocks}
                 self.assertTrue(paths <= set(pin.key_paths), (pin.id, paths))
 
+    def test_pypi_pin_id_is_in_the_watched_vocabulary(self) -> None:
+        pypi_pin = self._pypi_pin()
+        vocabulary = notes.build_vocabulary((pypi_pin,), "")
+        self.assertEqual(vocabulary.namespace(pypi_pin.id), "watched")
+
 
 class PatchContracts(unittest.TestCase):
     IMAGE_TEXT = (
@@ -1516,6 +1714,81 @@ class PatchContracts(unittest.TestCase):
             replace_scalar(
                 self.IMAGE_TEXT, "images.missing.digest", "sha256:" + "f" * 64
             )
+
+    def test_pypi_bump_changes_one_value_and_inputs_digest(self) -> None:
+        text = BUILT_TWO_KIND_IMAGE_LOCK_TEXT
+        result = load_image_lock_text(text)
+        self.assertTrue(result.ok)
+        assert result.lock is not None
+        image = result.lock.images[0]
+        self.assertIsInstance(image, BuiltImagePin)
+        assert isinstance(image, BuiltImagePin)
+        old = image.build_args["PYPI_VERSION"]
+        new = "9000.0.1"
+        path = "images.postgres.build_args.PYPI_VERSION"
+        bump = Bump(
+            path,
+            "images.lock",
+            (Change(path, old, new),),
+            "https://example.invalid/release",
+            True,
+        )
+        patched = apply_bump(text, bump)
+        self.assertEqual(
+            patched,
+            text.replace(
+                f"      PYPI_VERSION: {old}\n",
+                f"      PYPI_VERSION: {new}\n",
+            ),
+        )
+        patched_result = load_image_lock_text(patched)
+        self.assertTrue(patched_result.ok)
+        assert patched_result.lock is not None
+        patched_image = patched_result.lock.images[0]
+        self.assertIsInstance(patched_image, BuiltImagePin)
+        assert isinstance(patched_image, BuiltImagePin)
+        dockerfile = b"FROM fictitious-base\n"
+        self.assertNotEqual(
+            compute_inputs_digest(
+                patched_image.base_digest, patched_image.build_args, dockerfile
+            ),
+            compute_inputs_digest(image.base_digest, image.build_args, dockerfile),
+        )
+
+    def test_pypi_two_segment_and_digit_values_are_quoted(self) -> None:
+        text = BUILT_TWO_KIND_IMAGE_LOCK_TEXT
+        result = load_image_lock_text(text)
+        self.assertTrue(result.ok)
+        assert result.lock is not None
+        image = result.lock.images[0]
+        self.assertIsInstance(image, BuiltImagePin)
+        assert isinstance(image, BuiltImagePin)
+        old = image.build_args["PYPI_VERSION"]
+        path = "images.postgres.build_args.PYPI_VERSION"
+        for new in ("9000.1", "90001231"):
+            with self.subTest(new=new):
+                bump = Bump(
+                    path,
+                    "images.lock",
+                    (Change(path, old, new),),
+                    "https://example.invalid/release",
+                    True,
+                )
+                patched = apply_bump(text, bump)
+                self.assertEqual(
+                    patched,
+                    text.replace(
+                        f"      PYPI_VERSION: {old}\n",
+                        f'      PYPI_VERSION: "{new}"\n',
+                    ),
+                )
+                patched_result = load_image_lock_text(patched)
+                self.assertTrue(patched_result.ok)
+                assert patched_result.lock is not None
+                patched_image = patched_result.lock.images[0]
+                self.assertIsInstance(patched_image, BuiltImagePin)
+                assert isinstance(patched_image, BuiltImagePin)
+                self.assertEqual(patched_image.build_args["PYPI_VERSION"], new)
 
     def test_replace_block_handles_nested_added_removed_and_quoted_paths(self) -> None:
         old_only = (
@@ -1758,6 +2031,7 @@ class PinWatchHost:
         main_commit: str = "main",
         branch_head: str = "branch-head",
         rev_list_count: int | str = 1,
+        shallow: bool = False,
     ) -> None:
         self.prs = json.dumps(prs or [])
         self.image_text = image_text or IMAGE_LOCK_TEXT
@@ -1778,6 +2052,7 @@ class PinWatchHost:
         self.main_commit = main_commit
         self.branch_head = branch_head
         self.rev_list_count = str(rev_list_count)
+        self.shallow = shallow
         self.calls: list[tuple[tuple[str, ...], str | None]] = []
         self.files: dict[str, str] = {
             "/repo/models.lock": (ROOT / "models.lock").read_text(),
@@ -1816,6 +2091,10 @@ class PinWatchHost:
         if command[:3] == ("git", "rev-list", "--count"):
             return subprocess.CompletedProcess(
                 command, 0, self.rev_list_count + "\n", ""
+            )
+        if command == ("git", "rev-parse", "--is-shallow-repository"):
+            return subprocess.CompletedProcess(
+                command, 0, ("true" if self.shallow else "false") + "\n", ""
             )
         if command[:4] == ("git", "rev-parse", "--verify", "--quiet"):
             return subprocess.CompletedProcess(
@@ -1905,6 +2184,38 @@ def _cli_output(
 
 
 class PullRequestContracts(unittest.TestCase):
+    def test_frontend_bump_body_names_the_two_mode_proof(self) -> None:
+        sentence = (
+            "Before the merge, this bump is proven on the box with the turn "
+            "harness in both modes on `eval/seed/general/frontend-bump.yaml`, "
+            "per the weekly review in `docs/runbooks/pin-watch-app-setup.md`."
+        )
+        frontend = Bump(
+            "images.open-webui",
+            "images.lock",
+            (Change("images.open-webui.digest", "sha256:" + "a" * 64, "sha256:" + "b" * 64),),
+            "https://example.invalid/frontend",
+            False,
+        )
+        self.assertIn(sentence, body_for(frontend, ()))
+
+        other_image = Bump(
+            "images.caddy",
+            "images.lock",
+            (Change("images.caddy.digest", "sha256:" + "a" * 64, "sha256:" + "b" * 64),),
+            "https://example.invalid/caddy",
+            False,
+        )
+        driver = Bump(
+            "host.driver.branch",
+            "host.lock",
+            (Change("driver.branch", "example-old", "example-new"),),
+            "https://example.invalid/driver",
+            False,
+        )
+        self.assertNotIn(sentence, body_for(other_image, ()))
+        self.assertNotIn(sentence, body_for(driver, ()))
+
     def test_pr_helpers_render_and_withdraw_idempotently(self) -> None:
         bump = Bump(
             "images.postgres",
@@ -2109,10 +2420,10 @@ class PullRequestContracts(unittest.TestCase):
         )
         self.assertIn(f"| `{files_path}` | 1 files, 3 bytes | 2 files, 7 bytes |", body)
         self.assertIn("only on a box whose site file selects this pin's profile", body)
-        self.assertIn("maintenance window from go-live (§21)", body)
+        self.assertIn("maintenance window from go-live", body)
         self.assertIn("role `generator`", body)
         self.assertIn("7 GB", body)
-        self.assertIn("Re-judge the memory row per §7.6", body)
+        self.assertIn("Re-judge the profile's memory row", body)
         self.assertIn("python3 tests/regenerate_render_fixtures.py", body)
 
     def test_bound_to_preserves_reading_order(self) -> None:
@@ -2146,7 +2457,7 @@ class PullRequestContracts(unittest.TestCase):
         self.assertIn("bring the checkout that runs provision to the merged commit", body)
         self.assertIn("sudo python3 -m gideon host provision", body)
         self.assertIn("thirty days", body)
-        self.assertIn("office-services-setup.md", body)
+        self.assertIn("ci-runner.md", body)
         driver = Bump(
             "host.driver.branch",
             "host.lock",
@@ -2169,7 +2480,10 @@ class PullRequestContracts(unittest.TestCase):
         )
         assert matt_bump is not None
         matt_body = body_for(matt_bump, ())
-        self.assertIn("docs/agents/tooling.md` §3", matt_body)
+        self.assertIn(
+            "per the skills refresh recipe in `docs/agents/tooling.md` before merging",
+            matt_body,
+        )
         self.assertIn(
             "python3 -m tools.pinwatch.skills --source mattpocock/skills <clone>",
             matt_body,
@@ -2398,6 +2712,32 @@ class CliContracts(unittest.TestCase):
         self.assertEqual(
             set(host.files),
             {"/repo/models.lock", "/repo/requirements-dev.txt"},
+        )
+
+    def test_pypi_project_proposal_is_a_dry_run_row(self) -> None:
+        image_result = load_image_lock_text(BUILT_TWO_KIND_IMAGE_LOCK_TEXT)
+        assert image_result.lock is not None
+        image = image_result.lock.images[0]
+        assert isinstance(image, BuiltImagePin)
+        watch = image.watch["PYPI_VERSION"]
+        assert isinstance(watch, PypiWatch)
+        pin_id = "images.postgres.build_args.PYPI_VERSION"
+        current = image.build_args["PYPI_VERSION"]
+        candidate = "9000.0.1"
+        url = f"{pypi.PYPI_INDEX_ROOT}/{watch.project}/"
+        fetcher = DictFetcher(
+            {url: response(_pypi_reply(watch.project, current, candidate))}
+        )
+        host = PinWatchHost(image_text=BUILT_TWO_KIND_IMAGE_LOCK_TEXT)
+        result, stdout, stderr = _cli_output(
+            host,
+            fetcher,
+            ["--only", pin_id, "--dry-run"],
+        )
+        self.assertEqual(result, 0, stderr)
+        self.assertIn(
+            f"{pin_id}: would opened — {current} → {candidate} (proposal)",
+            stdout,
         )
 
     def test_skill_watch_commit_only_is_unchanged_or_updated_after_main_moves(self) -> None:
@@ -2672,7 +3012,7 @@ class CliContracts(unittest.TestCase):
         self.assertIn("→", stdout)
         commands = [call[0] for call in host.calls]
         self.assertEqual(
-            commands[6:13],
+            commands[7:14],
             [
                 ("git", "checkout", "-B", "pin-watch/images.caddy", "origin/main"),
                 (sys.executable, "tests/regenerate_render_fixtures.py"),
@@ -3004,6 +3344,7 @@ class CliContracts(unittest.TestCase):
         self.assertEqual(
             [call[0][:2] for call in host.calls],
             [
+                ("git", "rev-parse"),
                 ("git", "fetch"),
                 ("git", "show"),
                 ("git", "show"),
@@ -3011,6 +3352,9 @@ class CliContracts(unittest.TestCase):
                 ("git", "show"),
                 ("gh", "pr"),
             ],
+        )
+        self.assertEqual(
+            host.calls[0][0], ("git", "rev-parse", "--is-shallow-repository")
         )
         self.assertEqual(
             [
@@ -3026,7 +3370,7 @@ class CliContracts(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            host.calls[0][0],
+            host.calls[1][0],
             (
                 "git",
                 "fetch",
@@ -3034,6 +3378,46 @@ class CliContracts(unittest.TestCase):
                 "main",
                 "+refs/heads/pin-watch/*:refs/remotes/origin/pin-watch/*",
             ),
+        )
+
+    def test_shallow_checkout_is_completed_by_the_one_fetch(self) -> None:
+        # The hosted runner's depth-1 checkout: over a cut history
+        # ``origin/main..origin/<branch>`` counts the branch's whole fetched
+        # ancestry and read an untouched proposal as completed.
+        host = PinWatchHost(shallow=True)
+        result, _, _ = _cli_output(
+            host,
+            self._caddy_fetcher("1.0", self.CURRENT_DIGEST),
+            ["--only", "images.caddy"],
+        )
+        self.assertEqual(result, 0)
+        fetches = [call[0] for call in host.calls if call[0][:2] == ("git", "fetch")]
+        self.assertEqual(
+            fetches,
+            [
+                (
+                    "git",
+                    "fetch",
+                    "--unshallow",
+                    "origin",
+                    "main",
+                    "+refs/heads/pin-watch/*:refs/remotes/origin/pin-watch/*",
+                )
+            ],
+        )
+
+    def test_unreadable_shallow_state_refuses_before_the_fetch(self) -> None:
+        host = PinWatchHost()
+        host.fail_once[("git", "rev-parse", "--is-shallow-repository")] = "not a repo"
+        result, _, stderr = _cli_output(
+            host,
+            self._caddy_fetcher("1.0", self.CURRENT_DIGEST),
+            ["--only", "images.caddy"],
+        )
+        self.assertEqual(result, 1)
+        self.assertIn("git rev-parse --is-shallow-repository", stderr)
+        self.assertFalse(
+            [call for call in host.calls if call[0][:2] == ("git", "fetch")]
         )
 
     def test_declined_versus_reopened(self) -> None:
@@ -3169,6 +3553,91 @@ class CliContracts(unittest.TestCase):
         body = next(c[1] for c in host.calls if c[0][:3] == ("gh", "pr", "create"))
         self.assertIn("This is a proposal", body or "")
 
+    def test_unreadable_tag_row_names_the_tag_rule(self) -> None:
+        image_text = IMAGE_LOCK_TEXT.replace(
+            "docker.io/library/example:1.0",
+            "docker.io/library/example:latest-fictitious",
+        )
+        tags = "https://registry-1.docker.io/v2/library/example/tags/list?n=1000"
+        host = PinWatchHost(image_text=image_text)
+        result, stdout, stderr = _cli_output(
+            host,
+            DictFetcher({tags: response({"tags": ["latest-fictitious"]})}),
+            ["--only", "images.caddy"],
+        )
+        self.assertEqual(result, 1, stderr)
+        self.assertEqual(stdout.count("images.caddy: failed —"), 1)
+        self.assertIn("tag_shape", stdout)
+        self.assertIn("tools/pinwatch/oci.py", stdout)
+        self.assertNotIn("images.lock", stdout)
+
+    def test_unstable_pypi_version_keeps_the_lock_fix(self) -> None:
+        image_text = BUILT_TWO_KIND_IMAGE_LOCK_TEXT.replace(
+            "      PYPI_VERSION: 1.2.3\n",
+            "      PYPI_VERSION: 9000.0.0rc1\n",
+        )
+        pin_id = "images.postgres.build_args.PYPI_VERSION"
+        host = PinWatchHost(image_text=image_text)
+        result, stdout, stderr = _cli_output(
+            host,
+            DictFetcher({}),
+            ["--only", pin_id],
+        )
+        self.assertEqual(result, 1, stderr)
+        self.assertIn(
+            f"{pin_id}: failed — current PyPI version '9000.0.0rc1' is not stable. "
+            f"Fix: Correct {pin_id} in images.lock, then re-run the pin watch.",
+            stdout,
+        )
+
+    def test_pypi_failure_is_a_row_and_the_run_continues(self) -> None:
+        image_result = load_image_lock_text(BUILT_TWO_KIND_IMAGE_LOCK_TEXT)
+        assert image_result.lock is not None
+        image = image_result.lock.images[0]
+        assert isinstance(image, BuiltImagePin)
+        watch = image.watch["PYPI_VERSION"]
+        assert isinstance(watch, PypiWatch)
+        pypi_url = f"{pypi.PYPI_INDEX_ROOT}/{watch.project}/"
+        driver_url = (
+            "https://developer.download.nvidia.com/compute/cuda/repos/"
+            f"{cast(HostLock, _COMMITTED_HOST_LOCK).driver.repo}/Packages"
+        )
+        driver_reply = response(f"Package: nvidia-driver-pinning-{NEXT_BRANCH}\n")
+        for label, fetcher in (
+            (
+                "unreachable",
+                UnreachableFetcher({driver_url: driver_reply}, frozenset({pypi_url})),
+            ),
+            (
+                "malformed",
+                DictFetcher(
+                    {pypi_url: response(b"{not JSON"), driver_url: driver_reply}
+                ),
+            ),
+        ):
+            with self.subTest(reply=label):
+                host = PinWatchHost(image_text=BUILT_TWO_KIND_IMAGE_LOCK_TEXT)
+                result, stdout, stderr = _cli_output(
+                    host,
+                    fetcher,
+                    [
+                        "--only",
+                        "images.postgres.build_args.PYPI_VERSION",
+                        "--only",
+                        "host.driver.branch",
+                        "--dry-run",
+                    ],
+                )
+                self.assertEqual(result, 1, stderr)
+                self.assertIn(
+                    "images.postgres.build_args.PYPI_VERSION: failed —", stdout
+                )
+                self.assertIn(
+                    f"host.driver.branch: would opened — {DRIVER_BRANCH} → "
+                    f"{NEXT_BRANCH} (proposal)",
+                    stdout,
+                )
+
     def test_loader_refusal_and_unknown_only(self) -> None:
         bad = PinWatchHost(
             image_text="version: 1\nimages:\n  caddy:\n    source: docker.io/library/example:1.0\n    digest: sha256:bad\n"
@@ -3290,7 +3759,7 @@ class CliContracts(unittest.TestCase):
 
 
 class DatedCommitTags(unittest.TestCase):
-    """SearXNG's tag shape (slice-1 ticket 15): a date and a commit hash.
+    """SearXNG's tag shape: a date and a commit hash.
 
     The hash is never part of the shape, a date rollover is never a major
     bump, and a same-date tie is broken by the registry's own creation time

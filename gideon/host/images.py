@@ -1,9 +1,9 @@
 """Image-lock loading and registry reference helpers for host operations.
 
-``images.lock`` has two timeless pin kinds under spec sections §2.2 and §2.4:
-mirrored pins track an upstream ``source`` and digest, while built pins track a
-relative build directory, a mirrored base, build inputs, and the digest of the
-image produced from those inputs.
+``images.lock`` has two timeless pin kinds: mirrored pins track an upstream
+``source`` and digest, while built pins track a relative build directory, a
+mirrored base, build inputs, and the digest of the image produced from those
+inputs.
 """
 
 import difflib
@@ -24,7 +24,7 @@ from gideon.host.sysio import Host, PathLike, RealHost
 
 @dataclass(frozen=True, slots=True)
 class ImagePin:
-    """The common name and produced-image digest for one lock pin (§2.2)."""
+    """The common name and produced-image digest for one lock pin."""
 
     name: str
     digest: str
@@ -32,28 +32,38 @@ class ImagePin:
 
 @dataclass(frozen=True, slots=True)
 class MirroredImagePin(ImagePin):
-    """An upstream image copied into the release registry (§2.2/§2.4)."""
+    """An upstream image copied into the release registry."""
 
     source: str
 
 
 @dataclass(frozen=True, slots=True)
 class AptWatch:
-    """An apt index and package watched for a built image input (§2.2)."""
+    """An apt index and package watched for a built image input."""
 
     apt_index: str
     package: str
 
 
 @dataclass(frozen=True, slots=True)
+class PypiWatch:
+    """A normalized PyPI project watched for a built image input."""
+
+    project: str
+
+
+type WatchEntry = AptWatch | PypiWatch
+
+
+@dataclass(frozen=True, slots=True)
 class BuiltImagePin(ImagePin):
-    """A locally built image whose base and inputs are recorded (§2.2/§2.4)."""
+    """A locally built image whose base and inputs are recorded."""
 
     build: str
     base: str
     base_digest: str
     build_args: Mapping[str, str]
-    watch: Mapping[str, AptWatch]
+    watch: Mapping[str, WatchEntry]
     inputs_digest: str
 
     @property
@@ -107,8 +117,8 @@ LIBVIRT_BRIDGE_CIDR: Final = "192.168.122.0/24"
 _LIBVIRT_BRIDGE_NETWORK = ipaddress.ip_network(LIBVIRT_BRIDGE_CIDR)
 
 _PROXY_AUTH_PATH: Final = Path("/etc/gideon/secrets/proxy_auth")
-# Loopback (the pre-1.0 release registry) and libvirt's bridge address
-# ([29] item 13, the acceptance VM's path) are never proxied.
+# Loopback (the pre-1.0 release registry) and libvirt's bridge address,
+# the acceptance VM's path to that registry, are never proxied.
 NO_PROXY_LOCAL: Final = "127.0.0.1,localhost,::1,192.168.122.1"
 _PROXY_AUTH_FIX: Final = (
     "Run with sudo so the process can read /etc/gideon/secrets/proxy_auth, "
@@ -119,7 +129,7 @@ _PROXY_CREDENTIALS_FIX: Final = (
     "then retry."
 )
 _FIX: Final = (
-    "Edit images.lock; consult docs/archi/host.md."
+    "Edit images.lock; consult docs/runbooks/release-files.md §3."
 )
 _ROOT_KEYS: Final = ("version", "images")
 _MIRRORED_KEYS: Final = ("source", "digest")
@@ -137,6 +147,10 @@ _SECRET_ARG_TOKENS: Final = frozenset(
     {"PASSWORD", "PASSWD", "SECRET", "TOKEN", "KEY", "CREDENTIAL", "CREDENTIALS", "PRIVATE"}
 )
 DEBIAN_PACKAGE_NAME: Final = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,99}$")
+PYPI_PROJECT_NAME: Final = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_PYPI_PROJECT_NAME_INPUT: Final = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+)
 DIGEST: Final = re.compile(r"^sha256:[0-9a-f]{64}$")
 """The one digest grammar; the pin watch validates what it writes against it."""
 _IMAGE_NAME = re.compile(
@@ -385,7 +399,7 @@ def _validate_built_pin(
         watch_items = {}
     else:
         watch_items = watch_value
-    watch: dict[str, AptWatch] = {}
+    watch: dict[str, WatchEntry] = {}
     for key, value in watch_items.items():
         watch_path = _path(f"{image_path}.watch", key)
         if not isinstance(key, str) or key not in build_args:
@@ -400,10 +414,54 @@ def _validate_built_pin(
             continue
         watch_mapping = cast(Mapping[str, object], value)
         for child_key in watch_mapping:
-            if child_key not in ("apt_index", "package"):
+            if child_key not in ("apt_index", "package", "pypi_project"):
                 errors.append(
-                    _unknown(_path(watch_path, child_key), ("apt_index", "package"))
+                    _unknown(
+                        _path(watch_path, child_key),
+                        ("apt_index", "package", "pypi_project"),
+                    )
                 )
+        has_pypi_project = "pypi_project" in watch_mapping
+        has_apt_kind = "apt_index" in watch_mapping or "package" in watch_mapping
+        if has_pypi_project and has_apt_kind:
+            errors.append(
+                _error(
+                    watch_path,
+                    "a watch entry must name exactly one kind: apt_index and "
+                    "package, or pypi_project",
+                )
+            )
+            continue
+        if not has_pypi_project and not has_apt_kind:
+            errors.append(
+                _error(
+                    watch_path,
+                    "a watch entry must name either apt_index and package, "
+                    "or pypi_project",
+                )
+            )
+            continue
+        if has_pypi_project:
+            project = _string(
+                watch_mapping,
+                "pypi_project",
+                errors,
+                error_path=f"{watch_path}.pypi_project",
+            )
+            if project is not None:
+                if PYPI_PROJECT_NAME.fullmatch(project) is None:
+                    if _PYPI_PROJECT_NAME_INPUT.fullmatch(project) is not None:
+                        normalized = re.sub(r"[-_.]+", "-", project).lower()
+                        detail = (
+                            "expected the normalized PyPI project name "
+                            f"{normalized!r} (got {project!r})"
+                        )
+                    else:
+                        detail = f"expected a PyPI project name (got {project!r})"
+                    errors.append(_error(f"{watch_path}.pypi_project", detail))
+                elif isinstance(key, str) and key in build_args:
+                    watch[key] = PypiWatch(project=project)
+            continue
         apt_index = _string(
             watch_mapping,
             "apt_index",
@@ -532,13 +590,18 @@ def _construct_pin(name: str, pin: Mapping[str, object]) -> ImagePin:
         cast(str, key): cast(str, value)
         for key, value in cast(Mapping[object, object], build_args_value).items()
     }
-    watch = {
-        cast(str, key): AptWatch(
-            apt_index=cast(str, cast(Mapping[str, object], value)["apt_index"]),
-            package=cast(str, cast(Mapping[str, object], value)["package"]),
-        )
-        for key, value in cast(Mapping[object, object], watch_value).items()
-    }
+    watch: dict[str, WatchEntry] = {}
+    for key, value in cast(Mapping[object, object], watch_value).items():
+        watch_mapping = cast(Mapping[str, object], value)
+        if "pypi_project" in watch_mapping:
+            watch[cast(str, key)] = PypiWatch(
+                project=cast(str, watch_mapping["pypi_project"])
+            )
+        else:
+            watch[cast(str, key)] = AptWatch(
+                apt_index=cast(str, watch_mapping["apt_index"]),
+                package=cast(str, watch_mapping["package"]),
+            )
     return BuiltImagePin(
         name=name,
         digest=digest,
@@ -556,7 +619,7 @@ def inputs_digest_text(
     build_args: Mapping[str, str],
     dockerfile_bytes: bytes,
 ) -> str:
-    """Return canonical built-image inputs text for §2.2/§2.4 verification."""
+    """Return canonical text for the inputs of a built image."""
 
     lines = [f"base_digest={base_digest}"]
     lines.extend(f"arg {name}={build_args[name]}" for name in sorted(build_args))
@@ -569,7 +632,7 @@ def compute_inputs_digest(
     build_args: Mapping[str, str],
     dockerfile_bytes: bytes,
 ) -> str:
-    """Compute the digest recorded for a built image's inputs (§2.2/§2.4)."""
+    """Compute the digest recorded for a built image's inputs."""
 
     return "sha256:" + hashlib.sha256(
         inputs_digest_text(base_digest, build_args, dockerfile_bytes).encode("utf-8")

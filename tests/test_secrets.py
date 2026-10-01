@@ -1,4 +1,4 @@
-"""Generated secrets: the registry, absent-only generation, and the shared reader (spec §1.7)."""
+"""Generated secrets: the registry, absent-only generation, and the shared reader."""
 
 import os
 import subprocess
@@ -15,10 +15,13 @@ from gideon.host.secrets import (
     SECRETS_DIR,
     SUPPLIED_NAMES,
     SUPPLIED_REGISTRY,
+    current_directory,
     ensure_generated,
     is_generated,
     read_secret,
     rotate_generated,
+    secret_path,
+    select_directory,
     write_secret,
 )
 from gideon.host.sysio import Command, PathLike
@@ -106,7 +109,9 @@ class Registry(unittest.TestCase):
                 "gideon_eval_password",
                 "grafana_admin_password",
                 "postgres_gideon_ro_metrics_password",
+                "postgres_gideon_eval_password",
                 "engine_api_key",
+                "gideon_api_key",
                 "searxng_secret_key",
             ],
         )
@@ -115,12 +120,29 @@ class Registry(unittest.TestCase):
             [secret.name for secret in SECRET_REGISTRY if secret.print_once],
             ["gideon_admin_password", "grafana_admin_password"],
         )
+        eval_secret = next(secret for secret in SECRET_REGISTRY if secret.name == "postgres_gideon_eval_password")
+        self.assertEqual(eval_secret.kind, "password")
+        self.assertFalse(eval_secret.print_once)
+        self.assertEqual(eval_secret.rotation, "role")
         self.assertTrue(all(secret.consumer for secret in SECRET_REGISTRY))
 
         engine = next(secret for secret in SECRET_REGISTRY if secret.name == "engine_api_key")
         self.assertEqual(engine.kind, "password")
         self.assertFalse(engine.print_once)
         self.assertEqual(engine.consumer, "the engine's API key (gideon-generator)")
+        api = next(secret for secret in SECRET_REGISTRY if secret.name == "gideon_api_key")
+        self.assertEqual(api.kind, "password")
+        self.assertFalse(api.print_once)
+        self.assertEqual(api.consumer, "the gideon-api connection key carried by Open WebUI")
+        audit = next(
+            secret
+            for secret in SECRET_REGISTRY
+            if secret.name == "postgres_gideon_audit_password"
+        )
+        self.assertEqual(
+            audit.consumer,
+            "audit writer database role and gideon-api trip writer",
+        )
 
     def test_every_entry_has_the_release_rotation_class(self) -> None:
         classes = {secret.name: secret.rotation for secret in SECRET_REGISTRY}
@@ -136,7 +158,9 @@ class Registry(unittest.TestCase):
                 "gideon_eval_password": "account",
                 "grafana_admin_password": "seeded",
                 "postgres_gideon_ro_metrics_password": "role",
+                "postgres_gideon_eval_password": "role",
                 "engine_api_key": "rewrite",
+                "gideon_api_key": "rewrite",
                 "searxng_secret_key": "rewrite",
                 "gideon_admin_api_key": "remint",
                 "gideon_eval_api_key": "remint",
@@ -146,6 +170,7 @@ class Registry(unittest.TestCase):
             ROTATABLE_NAMES,
             {
                 "engine_api_key",
+                "gideon_api_key",
                 "webui_secret_key",
                 "searxng_secret_key",
                 "gideon_admin_api_key",
@@ -159,6 +184,13 @@ class Registry(unittest.TestCase):
             SUPPLIED_NAMES,
             {Path(KEY_PATH).name, _SMTP_PASSWORD_NAME, PROXY_AUTH_NAME, "ldap_bind_password"},
         )
+        tls_replacement = next(
+            secret.replaced_by
+            for secret in SUPPLIED_REGISTRY
+            if secret.name == "tls_key"
+        )
+        self.assertIn("docs/runbooks/office-services-setup.md §4", tls_replacement)
+        self.assertTrue(tls_replacement.endswith("sudo python3 -m gideon tls reload."))
 
     def test_supplied_secrets_are_not_generated(self) -> None:
         self.assertTrue(is_generated("gideon_admin_password"))
@@ -167,6 +199,25 @@ class Registry(unittest.TestCase):
 
 
 class Reader(unittest.TestCase):
+    def test_selected_directory_moves_readers_and_fix_text(self) -> None:
+        original = current_directory()
+        selected = Path("/tmp/fictitious-gideon-secrets")
+        try:
+            select_directory(selected)
+            self.assertEqual(current_directory(), selected)
+            self.assertEqual(secret_path("x"), selected / "x")
+            host = FakeHost({f"{selected}/x": "value\n"}, dirs={str(selected)})
+            result = read_secret(host, "x")
+            self.assertTrue(result.ok)
+            self.assertEqual(result.value, "value")
+
+            host.unwritable.add(f"{selected}/postgres_superuser_password")
+            refused = ensure_generated(host)
+            self.assertFalse(refused.ok)
+            self.assertIn(str(selected), refused.fix)
+        finally:
+            select_directory(original)
+
     def test_reads_and_strips_the_trailing_newline(self) -> None:
         host = FakeHost({f"{SECRETS_DIR}/x": "value\n"})
         result = read_secret(host, "x")
@@ -230,6 +281,16 @@ class Ensure(unittest.TestCase):
         self.assertEqual(result.printed["grafana_admin_password"] + "\n", host.files[f"{SECRETS_DIR}/grafana_admin_password"])
         for name in MINTED_KIND:
             self.assertNotIn(f"{SECRETS_DIR}/{name}", host.files)
+
+    def test_skipped_entries_are_never_created(self) -> None:
+        host = FakeHost()
+        skip = ("engine_api_key", "grafana_admin_password")
+        result = ensure_generated(host, skip=skip)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.created, tuple(name for name in PASSWORD_KIND if name not in skip))
+        for name in skip:
+            self.assertNotIn(f"{SECRETS_DIR}/{name}", host.files)
+        self.assertEqual(set(result.printed), {"gideon_admin_password"})
 
     def test_second_run_creates_nothing_and_prints_nothing(self) -> None:
         host = FakeHost()
@@ -296,7 +357,7 @@ class Rotation(unittest.TestCase):
 
 
 class Fingerprint(unittest.TestCase):
-    """The keyed secrets fingerprint a backup manifest carries (§19.1, ticket 06)."""
+    """The keyed secrets fingerprint a backup manifest carries."""
 
     def test_keyed_by_the_session_key_digest_and_order_independent(self) -> None:
         digests = {"webui_secret_key": "1" * 64, "ldap_bind_password": "2" * 64, "tls_key": "3" * 64}

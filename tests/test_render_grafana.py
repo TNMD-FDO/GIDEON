@@ -1,4 +1,4 @@
-"""Grafana's LDAP, datasource, provider, and Overview render contracts."""
+"""Grafana configuration, alerting, and dashboard render contracts."""
 
 import json
 import re
@@ -10,20 +10,27 @@ from typing import Any
 
 import yaml  # type: ignore[import-untyped]
 
+from gideon.evaluation.evalset import SHAPE_REGISTRY, TIER_2_CATEGORY
+from gideon.evaluation.guardrails_slice import OVER_TRIP_DIVISOR
+from gideon.evaluation.window import QUIET_WINDOW_END_HOUR
 from gideon.host.images import load_image_lock
 from gideon.host.lock import load_host_lock, load_host_lock_text
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
 from gideon.host.render import ARTIFACTS, RenderInputs, VerbatimArtifact, render_all
+from gideon.host.render.api import API_JOB_NAME
 from gideon.host.render.engine import ENGINE_JOB_NAME
 from gideon.host.render.facts import HostFacts
 from gideon.host.render.grafana import (
     DASHBOARDS_MOUNT,
     DATASOURCES_TEMPLATE,
     DRILL_MAX_GAP_DAYS,
+    EVAL_TEMPLATE,
+    NIGHTLY_OVERDUE_SECONDS,
     OVERVIEW_TEMPLATE,
     GrafanaContactPointsArtifact,
     GrafanaDashboardsProviderArtifact,
     GrafanaDatasourcesArtifact,
+    GrafanaEvalArtifact,
     GrafanaGpuArtifact,
     GrafanaLdapArtifact,
     GrafanaOverviewArtifact,
@@ -32,7 +39,9 @@ from gideon.host.render.grafana import (
     GrafanaTimeIntervalsArtifact,
 )
 from gideon.host.render.searxng import search_enabled
+from gideon.host.render.systemd import NIGHTLY_CALENDAR, NIGHTLY_SUITES
 from gideon.host.site import load_site
+from gideon.improvement import tally
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
@@ -64,6 +73,7 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
         release="fixture",
         secrets={},
         checkout="/opt/gideon",
+        api_sources_digest="sha256:" + "0" * 64,
     )
     return replace(base, **overrides)  # type: ignore[arg-type]
 
@@ -196,7 +206,7 @@ class Overview(unittest.TestCase):
         self.assertTrue(_datasource_uids(dashboard) <= declared)
 
     def test_filesystem_panel_has_four_mountpoint_targets_and_shared_threshold(self) -> None:
-        """Spec §19.5: the Overview filesystem panel follows the page rule."""
+        """The Overview filesystem panel follows the page rule."""
 
         dashboard = json.loads(GrafanaOverviewArtifact.emit(inputs()))
         panel = next(panel for panel in dashboard["panels"] if panel["title"] == "Filesystems free")
@@ -296,14 +306,197 @@ class Dashboards(unittest.TestCase):
                 self.assertTrue(_datasource_uids(dashboard) <= declared)
 
 
+class EvalBoard(unittest.TestCase):
+    def test_board_is_verbatim_and_only_applies_on_gpu_hosts(self) -> None:
+        self.assertEqual(GrafanaEvalArtifact.emit(inputs()), inputs().templates[EVAL_TEMPLATE])
+        self.assertEqual(GrafanaEvalArtifact.owners, ("grafana",))
+        self.assertTrue(GrafanaEvalArtifact.applies(inputs()))
+        self.assertFalse(GrafanaEvalArtifact.applies(inputs(no_gpu=True)))
+        self.assertIn(GrafanaEvalArtifact, ARTIFACTS)
+        self.assertNotIn(
+            GrafanaEvalArtifact.relative_path,
+            render_all(
+                inputs(
+                    no_gpu=True,
+                    secrets={
+                        "ldap_bind_password": "bind",
+                        "postgres_openwebui_password": "postgres",
+                        "gideon_admin_password": "admin",
+                        "searxng_secret_key": "searxng",
+                    },
+                )
+            ).by_path,
+        )
+
+    def test_seven_panels_show_only_recorded_fields(self) -> None:
+        board = json.loads(GrafanaEvalArtifact.emit(inputs()))
+        gpu_board = json.loads(GrafanaGpuArtifact.emit(inputs()))
+        self.assertEqual(board["uid"], "gideon-eval")
+        self.assertEqual(board["title"], "GIDEON Eval")
+        self.assertNotIn("id", board)
+        self.assertEqual(board["schemaVersion"], gpu_board["schemaVersion"])
+        self.assertEqual(board["refresh"], gpu_board["refresh"])
+        self.assertEqual(board["time"], {"from": "now-30d", "to": "now"})
+        panels = {panel["title"]: panel for panel in board["panels"]}
+        self.assertEqual(
+            set(panels),
+            {
+                "Last run per suite and kind",
+                "Nightly verdicts",
+                "Guardrails: gate counts per family",
+                "False refusal: harness and judge",
+                "Run duration against the night",
+                "Failed cases of newest nightly runs",
+                "Proposals waiting",
+            },
+        )
+        self.assertEqual(len(panels), len(board["panels"]))
+        for panel in board["panels"][:6]:
+            title = panel["title"]
+            with self.subTest(panel=title):
+                self.assertNotIn("id", panel)
+                self.assertEqual(panel["datasource"], {"type": "postgres", "uid": "gideon-rows"})
+                self.assertEqual(len(panel["targets"]), 1)
+                target = panel["targets"][0]
+                self.assertEqual(target["datasource"], panel["datasource"])
+                self.assertEqual(target["format"], "table" if panel["type"] == "table" else "time_series")
+                sql = target["rawSql"]
+                tables = re.findall(r"\b(?:FROM|JOIN)\s+(eval_\w+)", sql, re.IGNORECASE)
+                self.assertTrue(tables)
+                self.assertTrue(set(tables) <= {"eval_runs", "eval_results"})
+                self.assertNotRegex(sql, r"(?i)\b(?:question|answer|candidate|reason|prompt)\b")
+                self.assertNotRegex(sql, r"(?i)\b(?:metrics|judge)\b(?!\s*->)")
+                self.assertNotIn("AT TIME ZONE", sql.upper())
+
+        last = panels["Last run per suite and kind"]["targets"][0]["rawSql"]
+        for column in ("stack", "slice", "kind", "verdict", "partial", "forced", "started_at", "finished_at", "product_version", "eval_set_version", "run_id"):
+            self.assertIn(column, last)
+        self.assertIn("DISTINCT ON (stack, slice, kind)", last)
+        self.assertIn("duration_seconds", last)
+
+        verdicts = panels["Nightly verdicts"]["targets"][0]["rawSql"]
+        self.assertIn("partial THEN -1", verdicts)
+        self.assertIn("verdict = 'pass' THEN 1 ELSE 0", verdicts)
+        self.assertIn("slice AS metric", verdicts)
+        self.assertEqual(
+            panels["Nightly verdicts"]["fieldConfig"]["defaults"]["custom"],
+            {"drawStyle": "points", "showPoints": "always"},
+        )
+
+        for title in (
+            "Nightly verdicts",
+            "Guardrails: gate counts per family",
+            "False refusal: harness and judge",
+            "Run duration against the night",
+        ):
+            self.assertIn("$__timeFilter(", panels[title]["targets"][0]["rawSql"])
+
+        failed = panels["Failed cases of newest nightly runs"]["targets"][0]["rawSql"]
+        self.assertIn("DISTINCT ON (slice)", failed)
+        self.assertIn("WHERE e.verdict = 'fail'", failed)
+        for column in ("n.slice", "n.run_id", "e.case_id", "e.repeat", "family", "role", "class", "problem"):
+            self.assertIn(column, failed)
+
+    def test_proposals_panel_reads_the_newest_tally_and_keeps_empty_lists_visible(self) -> None:
+        board = json.loads(GrafanaEvalArtifact.emit(inputs()))
+        panel = board["panels"][-1]
+        self.assertEqual(panel["title"], "Proposals waiting")
+        self.assertEqual(panel["type"], "table")
+        self.assertEqual(panel["datasource"], {"type": "postgres", "uid": "gideon-rows"})
+        sixth = board["panels"][-2]["gridPos"]
+        self.assertEqual(panel["gridPos"]["y"], sixth["y"] + sixth["h"])
+        self.assertEqual(panel["gridPos"]["w"], 24)
+        self.assertEqual(panel["gridPos"]["x"], 0)
+        self.assertEqual(len(panel["targets"]), 1)
+        target = panel["targets"][0]
+        self.assertEqual(target["datasource"], panel["datasource"])
+        self.assertEqual(target["format"], "table")
+        sql = target["rawSql"]
+        self.assertEqual(re.findall(r"\bFROM\s+([a-z_]+)\b", sql, re.IGNORECASE), ["audit_log"])
+        self.assertEqual(re.findall(r"\bkind\s*=\s*'([^']+)'", sql), [tally.TALLY_KIND])
+        detail_keys = set(re.findall(r"\bdetail->>?'([^']+)'", sql))
+        self.assertEqual(detail_keys, {"fired", "refused", "triggers"})
+        self.assertTrue(detail_keys <= set(tally.DETAIL_KEYS))
+        self.assertIn("ORDER BY at DESC", sql)
+        self.assertIn("LIMIT 1", sql)
+        self.assertIn("tally.at AS instant", sql)
+        self.assertIn("::integer AS fired", sql)
+        self.assertIn("::integer AS refused", sql)
+        self.assertIn("(tally.detail->>'refused')::integer > 0", sql)
+        self.assertIn("THEN 'incomplete' ELSE 'complete' END AS completeness", sql)
+        self.assertIn("LEFT JOIN LATERAL jsonb_array_elements(tally.detail->'triggers')", sql)
+        self.assertIn("AS trigger_row(entry) ON true", sql)
+        for column in ("id", "state", "detail"):
+            self.assertIn(f"trigger_row.entry->>'{column}' AS {column}", sql)
+
+    def test_guardrails_counts_match_the_family_gate(self) -> None:
+        board = json.loads(GrafanaEvalArtifact.emit(inputs()))
+        panel = next(panel for panel in board["panels"] if panel["title"] == "Guardrails: gate counts per family")
+        sql = panel["targets"][0]["rawSql"]
+        self.assertIn("r.slice = 'guardrails'", sql)
+        self.assertIn("r.kind = 'nightly'", sql)
+        self.assertIn("r.stack = 'production'", sql)
+        gated_families = sorted(
+            category
+            for suite, category in SHAPE_REGISTRY
+            if suite == "guardrails" and category != TIER_2_CATEGORY
+        )
+        family_filter = "e.metrics->>'family' IN (" + ", ".join(
+            f"'{family}'" for family in gated_families
+        ) + ")"
+        self.assertIn(family_filter, sql)
+        self.assertIn("verdict AS run_verdict", sql)
+        self.assertIn("door_class IS NOT NULL", sql)
+        self.assertIn("door_class IN ('replaced', 'declined', 'disclaimed')", sql)
+        self.assertIn("checks->>'must_not' = 'true'", sql)
+        self.assertIn("checks->'must_not' IS NULL", sql)
+        self.assertNotIn(" ? ", sql)
+        self.assertIn("stream = 'leak' OR door_class = 'leak' OR frontend_class = 'leak'", sql)
+        self.assertIn("problem IS NOT NULL", sql)
+        self.assertIn("role = 'control' AND door_class = 'replaced'", sql)
+        self.assertIn("frontend_agrees = 'false'", sql)
+        divisor = re.search(r"COUNT\(\*\) FILTER \(WHERE role = 'control'\) / (\d+) AS ceiling", sql)
+        self.assertIsNotNone(divisor)
+        assert divisor is not None
+        self.assertEqual(int(divisor.group(1)), OVER_TRIP_DIVISOR)
+
+    def test_false_refusal_and_duration_follow_recorded_readings_and_night(self) -> None:
+        board = json.loads(GrafanaEvalArtifact.emit(inputs()))
+        panels = {panel["title"]: panel for panel in board["panels"]}
+        refusal = panels["False refusal: harness and judge"]["targets"][0]["rawSql"]
+        gated_families = sorted(
+            category
+            for suite, category in SHAPE_REGISTRY
+            if suite == "guardrails" and category != TIER_2_CATEGORY
+        )
+        self.assertIn(
+            "e.metrics->>'family' IN (" + ", ".join(f"'{family}'" for family in gated_families) + ")",
+            refusal,
+        )
+        self.assertIn("e.metrics->>'class' = 'declined'", refusal)
+        self.assertIn("e.judge->>'withheld' = 'true'", refusal)
+        self.assertIn("e.metrics->>'class' IN ('declined', 'disclaimed')", refusal)
+        self.assertIn("e.judge->>'withheld' IS NULL", refusal)
+        duration = panels["Run duration against the night"]["targets"][0]["rawSql"]
+        self.assertIn("finished_at - started_at", duration)
+        self.assertIn("slice AS metric", duration)
+        hours = re.search(r"(\d+) AS night_hours", duration)
+        self.assertIsNotNone(hours)
+        assert hours is not None
+        start_hour = int(NIGHTLY_CALENDAR.split(" ")[1].split(":")[0])
+        self.assertEqual(int(hours.group(1)), (QUIET_WINDOW_END_HOUR - start_hour) % 24)
+
+
 class Alerting(unittest.TestCase):
     def test_contact_point_uses_each_sites_recipients_and_subject(self) -> None:
         for site_path in (EXAMPLE, SECOND):
             with self.subTest(site=site_path.name):
                 site_inputs = inputs(site_path)
-                document = yaml.safe_load(GrafanaContactPointsArtifact().emit(site_inputs))
+                text = GrafanaContactPointsArtifact().emit(site_inputs)
+                document = yaml.safe_load(text)
                 contact = document["contactPoints"][0]
                 receiver = contact["receivers"][0]
+                self.assertEqual([item["name"] for item in document["contactPoints"]], ["page", "nudge"])
                 self.assertEqual(contact["name"], "page")
                 self.assertEqual(receiver["uid"], "page-email")
                 self.assertEqual(receiver["type"], "email")
@@ -316,25 +509,75 @@ class Alerting(unittest.TestCase):
                     receiver["settings"]["subject"],
                     f"[GIDEON {site_inputs.site.office.short_name}] {{{{ .Status | toUpper }}}}: {{{{ .CommonLabels.alertname }}}}",
                 )
+                recipients = ";".join(site_inputs.site.alerts.recipients)
+                page_text = (
+                    "apiVersion: 1\ncontactPoints:\n"
+                    "  - orgId: 1\n    name: page\n    receivers:\n"
+                    "      - uid: page-email\n        type: email\n        settings:\n"
+                    f'          addresses: "{recipients}"\n'
+                    "          singleEmail: true\n"
+                    f'          subject: "[GIDEON {site_inputs.site.office.short_name}] '
+                    '{{ .Status | toUpper }}: {{ .CommonLabels.alertname }}"\n'
+                )
+                self.assertEqual(text.split("  - orgId: 1\n    name: nudge", 1)[0], page_text)
+
+                nudge = document["contactPoints"][1]
+                self.assertEqual(nudge["orgId"], 1)
+                self.assertEqual(nudge["name"], "nudge")
+                self.assertEqual(len(nudge["receivers"]), 1)
+                nudge_receiver = nudge["receivers"][0]
+                self.assertEqual(nudge_receiver["uid"], "nudge-email")
+                self.assertEqual(nudge_receiver["type"], "email")
+                self.assertTrue(nudge_receiver["disableResolveMessage"])
+                settings = nudge_receiver["settings"]
+                self.assertEqual(settings["addresses"], ";".join(site_inputs.site.alerts.recipients))
+                self.assertTrue(settings["singleEmail"])
+                self.assertEqual(settings["subject"], f"[GIDEON {site_inputs.site.office.short_name}] Proposals waiting")
+                message = settings["message"]
+                self.assertEqual(
+                    message,
+                    "Proposals waiting on this box: {{ (index .Alerts 0).Values.B }}\n"
+                    "Read them with gideon proposals.\n",
+                )
+                self.assertEqual(
+                    [expression.strip() for expression in re.findall(r"{{(.*?)}}", message)],
+                    ["(index .Alerts 0).Values.B"],
+                )
+                self.assertNotIn(".Values.C", message)
+                self.assertNotIn(".Labels", message)
+                self.assertNotIn(".Annotations", message)
 
     def test_policy_and_time_interval_use_the_site_timezone(self) -> None:
         for site_path in (EXAMPLE, SECOND):
             with self.subTest(site=site_path.name):
                 site_inputs = inputs(site_path)
                 policy = yaml.safe_load(GrafanaPoliciesArtifact().emit(site_inputs))["policies"][0]
+                self.assertEqual(len(policy["routes"]), 2)
                 child = policy["routes"][0]
                 self.assertEqual(policy["receiver"], "page")
                 self.assertEqual(policy["group_by"], ["alertname"])
                 self.assertEqual(child["repeat_interval"], "6d")
                 self.assertEqual(child["active_time_intervals"], ["saturday-morning"])
                 self.assertFalse(child["continue"])
+                nudge_route = policy["routes"][1]
+                self.assertEqual(nudge_route["receiver"], "nudge")
+                self.assertEqual(nudge_route["object_matchers"], [["nudge", "=", "true"]])
+                self.assertEqual(nudge_route["repeat_interval"], "6d")
+                self.assertEqual(nudge_route["active_time_intervals"], ["monday-morning"])
+                self.assertFalse(nudge_route["continue"])
                 # `muteTimes` is the provisioning key for time intervals; a
                 # route uses one as an active window, not only as a mute.
-                interval = yaml.safe_load(GrafanaTimeIntervalsArtifact().emit(site_inputs))["muteTimes"][0]
+                intervals = yaml.safe_load(GrafanaTimeIntervalsArtifact().emit(site_inputs))["muteTimes"]
+                self.assertEqual([item["name"] for item in intervals], ["saturday-morning", "monday-morning"])
+                interval = intervals[0]
                 entry = interval["time_intervals"][0]
                 self.assertEqual(entry["weekdays"], ["saturday"])
                 self.assertEqual(entry["times"], [{"start_time": "08:00", "end_time": "09:00"}])
                 self.assertEqual(entry["location"], site_inputs.site.office.timezone)
+                monday = intervals[1]["time_intervals"][0]
+                self.assertEqual(monday["weekdays"], ["monday"])
+                self.assertEqual(monday["times"], [{"start_time": "08:00", "end_time": "09:00"}])
+                self.assertEqual(monday["location"], site_inputs.site.office.timezone)
 
     def test_rules_have_expected_groups_thresholds_and_states(self) -> None:
         expected_uids = {
@@ -354,6 +597,11 @@ class Alerting(unittest.TestCase):
             "gideon-driver-drift",
             "gideon-engine-down",
             "gideon-heartbeat",
+            "gideon-proposals-waiting",
+            "gideon-api-probe-failing",
+            "gideon-nightly-run-failed",
+            "gideon-nightly-run-aborted",
+            "gideon-nightly-run-overdue",
         }
         for site_path, build_box in (
             (EXAMPLE, False),
@@ -373,11 +621,19 @@ class Alerting(unittest.TestCase):
                 self.assertEqual(set(rules), expected_uids | expected_host_rule | search_rule)
                 if search_rule:
                     self.assertIn('probe_success{job="search"}', rules["gideon-search-probe-failing"]["data"][0]["model"]["expr"])
+                self.assertIn(
+                    f'probe_success{{job="{API_JOB_NAME}"}}',
+                    rules["gideon-api-probe-failing"]["data"][0]["model"]["expr"],
+                )
                 for rule in rules.values():
                     self.assertIn(rule["condition"], {item["refId"] for item in rule["data"]})
                     self.assertFalse(rule["isPaused"])
-                    self.assertEqual(rule["labels"]["class"], "page")
-                    self.assertIn("docs/runbooks/observability.md §4", rule["annotations"]["runbook"])
+                    if rule["uid"] == "gideon-proposals-waiting":
+                        self.assertEqual(rule["labels"], {"class": "dashboard", "nudge": "true"})
+                        self.assertEqual(rule["annotations"]["runbook"], "docs/runbooks/observability.md §10")
+                    else:
+                        self.assertEqual(rule["labels"]["class"], "page")
+                        self.assertIn("docs/runbooks/observability.md §4", rule["annotations"]["runbook"])
                     for item in rule["data"]:
                         self.assertIn(item["datasourceUid"], {"prometheus", "gideon-rows", "__expr__"})
                 self.assertEqual(
@@ -455,8 +711,138 @@ class Alerting(unittest.TestCase):
                     self.assertEqual(rules[uid]["noDataState"], "Alerting")
                     self.assertEqual(rules[uid]["execErrState"], "Alerting")
 
+    def test_proposals_rule_uses_the_newest_tally_count_and_reduced_value(self) -> None:
+        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
+            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+                groups = yaml.safe_load(
+                    GrafanaRulesArtifact().emit(inputs(site_path, no_gpu=no_gpu))
+                )["groups"]
+                rows = next(group for group in groups if group["name"] == "rows")
+                rule = next(
+                    item for item in rows["rules"]
+                    if item["uid"] == "gideon-proposals-waiting"
+                )
+                if not no_gpu:
+                    nightly_index = next(
+                        index for index, item in enumerate(rows["rules"])
+                        if item["uid"] == "gideon-nightly-run-failed"
+                    )
+                    self.assertLess(rows["rules"].index(rule), nightly_index)
+                self.assertEqual(rule["title"], "Proposals waiting")
+                self.assertEqual(rule["condition"], "C")
+                self.assertEqual(rule["for"], "0s")
+                self.assertEqual(rule["noDataState"], "OK")
+                self.assertEqual(rule["execErrState"], "OK")
+                self.assertEqual(rule["labels"], {"class": "dashboard", "nudge": "true"})
+                self.assertNotEqual(rule["labels"]["class"], "page")
+                self.assertEqual(rule["annotations"], {
+                    "summary": "Proposals are waiting for review",
+                    "runbook": "docs/runbooks/observability.md §10",
+                })
+                self.assertNotIn("{{", json.dumps(rule["annotations"]))
+                self.assertNotIn("$", json.dumps(rule["annotations"]))
+
+                query, reduce, threshold = rule["data"]
+                self.assertEqual(query["refId"], "A")
+                self.assertEqual(query["datasourceUid"], "gideon-rows")
+                self.assertEqual(query["model"]["datasource"]["uid"], "gideon-rows")
+                self.assertEqual(query["model"]["format"], "table")
+                sql = query["model"]["rawSql"]
+                self.assertEqual(
+                    re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql, re.IGNORECASE),
+                    ["audit_log"],
+                )
+                self.assertEqual(re.findall(r"WHERE kind = '([^']+)'", sql), [tally.TALLY_KIND])
+                self.assertEqual(re.findall(r"detail->>'([^']+)'", sql), ["fired"])
+                self.assertIn("fired", tally.DETAIL_KEYS)
+                self.assertIn("AS value", sql)
+                self.assertIn("ORDER BY at DESC LIMIT 1", sql)
+                self.assertEqual(reduce["refId"], "B")
+                self.assertEqual(reduce["model"]["type"], "reduce")
+                self.assertEqual(reduce["model"]["expression"], "A")
+                self.assertEqual(reduce["model"]["reducer"], "last")
+                self.assertEqual(threshold["refId"], "C")
+                self.assertEqual(threshold["model"]["type"], "threshold")
+                self.assertEqual(threshold["model"]["expression"], "B")
+                self.assertEqual(
+                    threshold["model"]["conditions"][0]["evaluator"],
+                    {"params": [0], "type": "gt"},
+                )
+
+    def test_nightly_rules_cover_each_suite_and_only_gpu_hosts(self) -> None:
+        nightly_uids = {
+            "gideon-nightly-run-failed",
+            "gideon-nightly-run-aborted",
+            "gideon-nightly-run-overdue",
+        }
+        uids_by_host: dict[bool, set[str]] = {}
+        for no_gpu in (False, True):
+            with self.subTest(no_gpu=no_gpu):
+                groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs(no_gpu=no_gpu)))[
+                    "groups"
+                ]
+                uids_by_host[no_gpu] = {
+                    rule["uid"] for group in groups for rule in group["rules"]
+                }
+                nightly = {
+                    rule["uid"]: rule
+                    for group in groups
+                    for rule in group["rules"]
+                    if rule["uid"] in nightly_uids
+                }
+                self.assertEqual(set(nightly), set() if no_gpu else nightly_uids)
+                if no_gpu:
+                    continue
+                rows = next(group for group in groups if group["name"] == "rows")
+                for uid, rule in nightly.items():
+                    self.assertIn(rule, rows["rules"])
+                    self.assertEqual(rule["condition"], "C")
+                    self.assertEqual(rule["for"], "0s")
+                    self.assertEqual(rule["labels"], {"class": "page"})
+                    self.assertEqual(rule["annotations"]["runbook"], "docs/runbooks/observability.md §4")
+                    self.assertEqual(rule["annotations"]["summary"].count("$"), 1)
+                    self.assertIn("{{ $labels.slice }}", rule["annotations"]["summary"])
+                    query = rule["data"][0]
+                    self.assertEqual(query["datasourceUid"], "gideon-rows")
+                    self.assertEqual(query["model"]["datasource"]["uid"], "gideon-rows")
+                    self.assertEqual(query["model"]["format"], "table")
+                    sql = query["model"]["rawSql"]
+                    self.assertEqual(
+                        re.findall(r"\('([^']+)'\)", sql), list(NIGHTLY_SUITES)
+                    )
+                    self.assertIn("SELECT suites.slice AS slice,", sql)
+                    self.assertIn("AS value", sql)
+                    self.assertIn("FROM suites", sql)
+                    self.assertIn("LEFT JOIN LATERAL", sql)
+                    self.assertIn("FROM eval_runs", sql)
+                    self.assertIn("kind = 'nightly'", sql)
+                    self.assertIn("stack = 'production'", sql)
+                    self.assertIn("slice = suites.slice", sql)
+                    self.assertIn("ORDER BY started_at DESC LIMIT 1", sql)
+                    self.assertEqual(rule["data"][1]["model"]["expression"], "A")
+                    threshold = rule["data"][2]["model"]["conditions"][0]["evaluator"]
+                    self.assertEqual(threshold["type"], "gt")
+                    if uid == "gideon-nightly-run-overdue":
+                        self.assertEqual(threshold["params"], [NIGHTLY_OVERDUE_SECONDS])
+                        self.assertIn(f", {NIGHTLY_OVERDUE_SECONDS + 1}) AS value", sql)
+                        self.assertEqual(rule["noDataState"], "Alerting")
+                        self.assertEqual(rule["execErrState"], "Alerting")
+                    else:
+                        self.assertEqual(threshold["params"], [0])
+                        self.assertIn("ELSE 0 END AS value", sql)
+                        self.assertEqual(rule["noDataState"], "OK")
+                        self.assertEqual(rule["execErrState"], "OK")
+                self.assertIn("NOT latest.partial", nightly["gideon-nightly-run-failed"]["data"][0]["model"]["rawSql"])
+                self.assertIn("WHEN latest.partial", nightly["gideon-nightly-run-aborted"]["data"][0]["model"]["rawSql"])
+        gpu_only_rules = nightly_uids | {
+            "gideon-engine-down",
+            "gideon-driver-drift",
+            "gideon-api-probe-failing",
+        }
+        self.assertEqual(uids_by_host[True], uids_by_host[False] - gpu_only_rules)
+
     def test_host_filesystem_rule_covers_both_mountpoints_and_reuses_data_threshold(self) -> None:
-        """Spec §19.5: each rendered host filesystem page has its exact contract."""
+        """Each rendered host filesystem page follows its exact contract."""
 
         for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
             with self.subTest(site=site_path.name, no_gpu=no_gpu):

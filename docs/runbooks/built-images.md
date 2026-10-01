@@ -1,6 +1,7 @@
 # Building a GIDEON image (CSA runbook material)
 
-Ticket 16. GIDEON's own images — today `postgres`, Postgres 18 plus pgBackRest —
+GIDEON's own images — `postgres`, Postgres 18 plus pgBackRest, and
+`gideon`, the Python service image —
 are built **on the box, never by CI**: a build is not byte-reproducible, so
 `images.lock` records the digest that was actually pushed, and the hosted checks
 prove the lock is self-consistent (`inputs_digest` recomputed from the base
@@ -11,12 +12,18 @@ does not rebuild.
 
 ## 1. When a build is due
 
-- A **pin-watch proposal** on a built pin: `images.postgres` (the stock base
-  moved) or `images.postgres.build_args.PGBACKREST_VERSION` (PGDG published a
-  newer pgBackRest). Its hosted checks are red by design until the rebuild.
+- A **pin-watch proposal** on a built pin: the base (`images.postgres`, the
+  stock base moved) or any watched build argument — one watched at an apt
+  index, as `images.postgres.build_args.PGBACKREST_VERSION` is (PGDG published
+  a newer pgBackRest), or one watched on PyPI (`pypi_project` in the lock's
+  `watch` entry; a newer stable release). Its hosted checks are red by design
+  until the rebuild.
 - A change under `images/<name>/` — the Dockerfile is a build input, so the
   lock's `inputs_digest` stops matching and the hosted checks go red.
 - A new built pin, written with `digest: unbuilt` and `inputs_digest: unbuilt`.
+
+A pin-watch pull request on a model pin is not an image build. Decide it with
+`docs/runbooks/model-upgrade.md` before merging it.
 
 ## 2. The order: build → record → commit → merge (never the reverse)
 
@@ -33,9 +40,10 @@ pull request: `git fetch origin && git checkout pin-watch/<pin id>`):
    in `images.lock`, and regenerates `tests/fixtures/render/`. Files it writes
    stay owned by you (ownership is restored after `sudo`). A failed smoke
    check pushes nothing and leaves the lock untouched.
-3. `python3 -m tools.imagebuild postgres --to 127.0.0.1:5000 --check` — proves
+3. `sudo python3 -m tools.imagebuild postgres --to 127.0.0.1:5000 --check` — proves
    the registry's image against the lock: digest present, labels equal the
-   lock's inputs, smoke check passes. The self-hosted CI runs the same check
+   lock's inputs, smoke check passes. It pulls, so it needs the Docker access the
+   build has. The self-hosted CI runs the same check
    after every merge (`tests/contract/built_images.py`).
 4. Commit `images.lock` and `tests/fixtures/render/` on the branch and push.
    The hosted checks go green; the next pin-watch run reports the branch
@@ -43,9 +51,35 @@ pull request: `git fetch origin && git checkout pin-watch/<pin id>`):
    at merge time).
 5. Merge when green. The push-only chain runs `mirror-images` (with the
    built-image contract) then `frontend-contract`; a human tags the release
-   (§2.1). The running stack moves at the next `sudo python3 -m gideon apply`:
+   after the merge and green checks. The running stack moves at the next
+   `sudo python3 -m gideon apply`:
    the store tier is recreated onto the new image, so Postgres restarts for
    about a minute — choose the moment.
+
+The `gideon` build follows the same five steps with `python3 -m tools.imagebuild
+gideon`. Its smoke runs Python's `importlib.metadata.version` over the twelve
+image packages after importing `starlette`, `uvicorn`, `httpx`, and `psycopg`,
+and refuses unless the driver loads on the binary libpq implementation and its
+two distributions report the same version — one build argument installs both
+wheels; `--check` repeats that smoke against the recorded built digest. The image is the
+`gideon-api` interpreter and dependency set, while the applying checkout is
+mounted into the running container.
+
+### Several proposals for one image
+
+An image with several watched arguments can have several proposals open at
+once, one pull request each. Complete them with one build:
+
+1. Check out one proposal's branch (`git checkout pin-watch/<pin id>`) and type
+   the other proposals' values into the image's `build_args` there, each as its
+   own pull request's title shows it (`old → new`).
+2. Build, check, and commit as in steps 1–4. When the build's own consistency
+   check fails because a dependency must move too (a new release requiring a
+   newer version of another watched argument), move that argument on the same
+   branch and build again. The pin watch judges the branch `completed` on the
+   proposal's own paths alone, so the extra move does not reopen it.
+3. Merge as in step 5. Leave the sibling pull requests open: the next pin-watch
+   run finds `main` carrying each one's value and withdraws it.
 
 ## 3. Reading the rows
 
@@ -53,11 +87,14 @@ pull request: `git fetch origin && git checkout pin-watch/<pin id>`):
   repository under its own tag; a rebuild starts FROM it, so a build needs no
   egress for the base.
 - `postgres: present` — the built digest the lock names is in the registry.
+- `gideon/base: present | mirrored` and `gideon: present` have the same
+  meanings for the service image and its built digest.
 - `postgres: failed — … Fix: Build and push it with …` — build per §2, or,
   after a `/data/registry` loss, restore the registry from the backup set
   (`sudo python3 -m gideon restore --from staging`, or `--from target`;
-  `/data/registry` is one of the set's file roots — ticket 06's runbook,
-  `backup-restore.md`); until then `apply` refuses at its registry
+  `/data/registry` is one of the set's file roots, so restoring the set brings
+  the registry back too; see `docs/runbooks/backup-restore.md`. Until then
+  `apply` refuses at its registry
   stage.
 - Two builds from the same inputs produce two digests. The lock records the
   one pushed last; earlier ones stay in the registry until `registry gc`
@@ -65,9 +102,10 @@ pull request: `git fetch origin && git checkout pin-watch/<pin id>`):
 
 ## 4. Egress
 
-The base comes from the loopback registry. Inside the build, apt reaches
-`apt.postgresql.org` and `deb.debian.org` — the allowlist's `image-build`
-group (`config/egress.yaml`), probed by the tool before it builds and never by
+The bases come from the loopback registry. Inside the builds, apt reaches
+`apt.postgresql.org` and `deb.debian.org`, and the `gideon` build reaches
+`pypi.org` and `files.pythonhosted.org` — the allowlist's `image-build` group
+(`config/egress.yaml`), probed by the tool before it builds and never by
 preflight, because an office never builds. Behind `egress_proxy` the tool
 passes Docker's predefined proxy build arguments, which Docker keeps out of
 the image history and cache.

@@ -26,14 +26,14 @@ _KEY_URL = "https://download.docker.com/linux/ubuntu/gpg"
 _REPO = "deb [arch=amd64 signed-by=/etc/apt/keyrings/gideon-docker.asc] https://download.docker.com/linux/ubuntu resolute stable\n"
 _JOURNALD_TEXT = "[Journal]\nStorage=persistent\nSystemMaxUse=50G\nMaxRetentionSec=90day\n"
 # Read from the installed containerd's `containerd config default` and `config
-# dump` on 2026-09-10 (ADR-0040).  The metadata database is created on every
+# dump` on 2026-09-10. The metadata database is created on every
 # start, so store presence is judged by snapshot and content entries instead.
 _CONTAINERD_TEXT = "version = 4\nroot = '/var/lib/docker/containerd'\ndisabled_plugins = ['io.containerd.grpc.v1.cri']\n"
 _CONTAINERD_STORE_PATHS = (
     Path("io.containerd.snapshotter.v1.overlayfs/snapshots"),
     Path("io.containerd.content.v1.content/blobs/sha256"),
 )
-_CONTAINERD_STORE_FIX = "Follow the containerd store move procedure in docs/archi/host.md, then re-run provision."
+_CONTAINERD_STORE_FIX = "Follow the containerd store move procedure in docs/runbooks/install-upgrade.md §7, then re-run provision."
 _CONTAINERD_LIST_FIX = "Repair the containerd store directory named above, then re-run provision."
 _VERSION = re.compile(r"(?:^|\s)v?(\d+)(?:\.(\d+))?")
 

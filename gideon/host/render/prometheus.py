@@ -1,8 +1,9 @@
-"""Pure Prometheus configuration rendering (spec §19.5)."""
+"""Pure Prometheus configuration rendering."""
 
 from typing import Final
 
 from gideon.host.render import Artifact, RenderInputs, substitute_template
+from gideon.host.render.api import API_JOB_NAME, api_enabled, api_health_url
 from gideon.host.render.engine import ENGINE_JOB_NAME, engine_metrics_target
 from gideon.host.render.searxng import (
     SEARXNG_JOB_NAME,
@@ -27,7 +28,7 @@ _GPU_JOBS: Final = (
 # The template's $search_jobs line: one blackbox probe of SearXNG's health
 # endpoint, rendered only while the service is (web.search on) and as one
 # blank line otherwise, the $gpu_jobs pattern; its own `probe_success` rule
-# in the Grafana rules file pages on it (slice-1 ticket 15).
+# in the Grafana rules file pages on it.
 _SEARCH_JOBS: Final = (
     f"  - job_name: {SEARXNG_JOB_NAME}\n"
     "    metrics_path: /probe\n"
@@ -35,6 +36,23 @@ _SEARCH_JOBS: Final = (
     "      module: [http_2xx]\n"
     "    static_configs:\n"
     f"      - targets: [{searxng_health_url()}]\n"
+    "    relabel_configs:\n"
+    "      - source_labels: [__address__]\n"
+    "        target_label: __param_target\n"
+    "      - source_labels: [__param_target]\n"
+    "        target_label: instance\n"
+    "      - target_label: __address__\n"
+    "        replacement: blackbox-exporter:9115"
+)
+# The template's $api_jobs line: one blackbox probe of the API service's
+# health endpoint, rendered on every GPU host where the service renders.
+_API_JOBS: Final = (
+    f"  - job_name: {API_JOB_NAME}\n"
+    "    metrics_path: /probe\n"
+    "    params:\n"
+    "      module: [http_2xx]\n"
+    "    static_configs:\n"
+    f"      - targets: [{api_health_url()}]\n"
     "    relabel_configs:\n"
     "      - source_labels: [__address__]\n"
     "        target_label: __param_target\n"
@@ -60,6 +78,7 @@ class PrometheusConfigArtifact(Artifact):
             {
                 "gpu_jobs": "" if inputs.no_gpu else _GPU_JOBS,
                 "search_jobs": _SEARCH_JOBS if search_enabled(inputs) else "",
+                "api_jobs": _API_JOBS if api_enabled(inputs.no_gpu) else "",
             },
         )
 

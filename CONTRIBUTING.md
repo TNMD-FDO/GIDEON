@@ -3,8 +3,7 @@
 ## The dedication
 
 GIDEON is a public-domain work: a United States government work under
-17 U.S.C. § 105, dedicated worldwide under CC0 1.0 Universal (see `LICENSE`,
-[ADR-0004](docs/adr/0004-cc0-public-domain-dedication.md)).
+17 U.S.C. § 105, dedicated worldwide under CC0 1.0 Universal; see `LICENSE`.
 
 **By submitting a contribution to this repository you dedicate that
 contribution to the public domain under the CC0 1.0 Universal dedication,
@@ -27,26 +26,16 @@ public issue or pull request.
 
 ## How the work is organized
 
-- The build spec is `.scratch/greenfield-spec/spec.md`; the vocabulary is
-  the development repository's `CONTEXT.md`; decisions are recorded in
-  `docs/adr/`.
-- The work tracker is `.scratch/` — committed markdown, authoritative despite
-  the name (see `docs/agents/issue-tracker.md`) — in the development
-  repository, `TNMD-FDO/GIDEON-dev`, which is private; the public
-  `TNMD-FDO/GIDEON` receives a filtered export of every tag.
-- How a person works the tracker — the reading order, one worked cycle, the
-  tracker's shapes, the first-day constraints — is in the development
-  repository's `docs/agents/onboarding.md`.
-- A contribution is made in `TNMD-FDO/GIDEON-dev`. Request access through the
-  public repository's [access-request issue form](https://github.com/TNMD-FDO/GIDEON/issues/new?template=access-request.yml);
-  a CSA decides each request. A pull request on the public repository is not
-  merged because the export overwrites `main`.
+- Contribution is by invitation through the [access-request
+  issue form](https://github.com/TNMD-FDO/GIDEON/issues/new?template=access-request.yml);
+  a CSA decides each request under this document's dedication. This repository
+  receives one commit per release, so a pull request here is not merged.
 - Trunk-based development: `main` is always deployable, feature branches are
-  short-lived, every slice ends in a tagged release (spec §2.1, §22). Bump
-  pull requests come from the pin watch (`pin-watch/*` branches, ADR-0031)
-  and are merged by a human, never auto-merged — a merge is a release
-  decision.
-- GIDEON's own images (`images/<name>/Dockerfile`, the built pins in
+  short-lived, and every slice ends in a tagged release. Bump pull requests
+  come from the pin watch on `pin-watch/*` branches, since a pin moves only
+  through a pull request, and a human merges each one, never automatically: a
+  merge is a release decision.
+- GIDEON's own images (`postgres` and `gideon`; `images/<name>/Dockerfile`, the built pins in
   `images.lock`) are built on the box, never by CI. A change under `images/`
   or to a built pin's inputs needs the rebuild in
   `docs/runbooks/built-images.md` before the commit —

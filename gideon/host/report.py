@@ -11,7 +11,7 @@ def one_line(value: object) -> str:
 
 
 def refusal(command: str, problem: object, fix: str) -> str:
-    """The one refusal shape: the command, what is wrong, and the fix last (§1.5)."""
+    """The one refusal shape: the command, what is wrong, and the fix last."""
 
     return f"gideon {command}: {one_line(problem)} Fix: {fix}"
 
@@ -36,6 +36,16 @@ class Problem:
 
     problem: str
     fix: str
+
+
+@dataclass(frozen=True, slots=True)
+class Timeout(Problem):
+    """A problem that is a bound's expiry.
+
+    The caller's own time bound ended the request with the answer still
+    coming.  It prints as any problem and is typed so a caller can tell the
+    bound from a failure.
+    """
 
 
 @dataclass(frozen=True, slots=True)

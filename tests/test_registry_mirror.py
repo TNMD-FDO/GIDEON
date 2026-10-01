@@ -1,4 +1,4 @@
-"""Registry mirror contracts: destination, skopeo argv, idempotence, refusals (spec §2.4)."""
+"""Registry mirror contracts: destination, skopeo argv, idempotence, and refusals."""
 
 import argparse
 import contextlib
@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
 SECOND = ROOT / "tests/fixtures/site/second-office.yaml"
 SITE = "/tmp/site.yaml"
-# Every expectation derives from the committed lock, so a pin-watch bump
-# (ADR-0031) never breaks these contracts.
+# Every expectation derives from the committed lock, so a pin-watch bump that
+# moves values through its pull request never breaks these contracts.
 _COMMITTED_LOCK = load_image_lock(ROOT / "images.lock").lock
 assert _COMMITTED_LOCK is not None, "the committed images.lock must load"
 _PINS = {pin.name: pin for pin in _COMMITTED_LOCK.images}
@@ -36,12 +36,6 @@ def built(name: str) -> BuiltImagePin:
     pin = _PINS[name]
     assert isinstance(pin, BuiltImagePin)
     return pin
-
-
-# The committed postgres pin is built (ticket 16): the mirror probes its base
-# and its built digest, both derived from the loaded lock.
-POSTGRES_BASE_DIGEST = built("postgres").base_digest
-POSTGRES_DIGEST = built("postgres").digest
 
 
 CADDY_SOURCE = mirrored("caddy").source
@@ -64,6 +58,14 @@ LOCK_IMAGES = tuple(
     (pin.name, pin.digest, pin.source)
     for pin in _COMMITTED_LOCK.images
     if isinstance(pin, MirroredImagePin)
+)
+# Each built pin is probed twice, its base under the base's tag then its own
+# digest, in lock order — derived, so a new built pin never moves this.
+BUILT_PROBES = tuple(
+    (pin.name, digest)
+    for pin in _COMMITTED_LOCK.images
+    if isinstance(pin, BuiltImagePin)
+    for digest in (pin.base_digest, pin.digest)
 )
 BUILT_BASE_DIGEST = "sha256:" + "a" * 64
 BUILT_DIGEST = "sha256:" + "b" * 64
@@ -175,8 +177,8 @@ def image_ref(destination: str, name: str, digest: str) -> str:
     return f"{destination}/{name}@{digest}"
 
 
-# The test's own statement of which destinations are plain HTTP (loopback and
-# the libvirt bridge, [29] item 13) — never derived from the code under test.
+# The test states which destinations use plain HTTP (loopback and the libvirt
+# bridge); it never derives them from the code under test.
 _PLAIN_PREFIXES = ("127.", "192.168.122.")
 
 
@@ -272,7 +274,7 @@ class Mirroring(unittest.TestCase):
         code, out, err = mirror(host, to="127.0.0.1:5000")
         self.assertEqual((code, err), (0, ""), out)
         self.assertIn(f"caddy: mirrored — {LOOPBACK_REF}\n", out)
-        # Every other mirrored pin is probed once in lock order, then the
+        # Every other mirrored pin is probed once in lock order, then each
         # built pin's base and digest — derived, so a new pin never moves this.
         self.assertEqual(
             argv_calls(host),
@@ -286,8 +288,10 @@ class Mirroring(unittest.TestCase):
                     for name, digest, _source in LOCK_IMAGES
                     if name != "caddy"
                 ),
-                image_probe("127.0.0.1:5000", "postgres", POSTGRES_BASE_DIGEST),
-                image_probe("127.0.0.1:5000", "postgres", POSTGRES_DIGEST),
+                *(
+                    image_probe("127.0.0.1:5000", name, digest)
+                    for name, digest in BUILT_PROBES
+                ),
             ],
         )
 
