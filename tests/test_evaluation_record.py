@@ -1,11 +1,19 @@
-"""The evaluation recorder: one transaction, bound values, and host constants."""
+"""The evaluation recorder: one transaction, bound values, and host constants.
+
+The binding's round trip runs through a test-side model of ``psql``'s
+single-quote substitution, byte for byte. The id-taking reads bind the run id
+as the reader role; the metrics read's statement never names ``judge``, and
+the newest-run read's statement is restricted; none selects the engine columns.
+"""
 
 import json
 import os
+import re
 import subprocess
 import unittest
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import patch
 
 import gideon
@@ -185,8 +193,64 @@ class Constants(unittest.TestCase):
             next(spec.name for spec in stores.ROLE_SPECS if spec.name == record.METRICS_ROLE),
         )
 
+    def test_public_reader_argv_uses_the_metrics_role_and_reader_flags(self) -> None:
+        argv = tuple(record.reader_argv(RENDERED))
+        self.assertEqual(argv, READER_PSQL)
+        self.assertEqual(argv[argv.index("-U") + 1], record.METRICS_ROLE)
+        self.assertEqual(argv[argv.index("-d") + 1], record.EVAL_DATABASE)
+        self.assertIn("-tA", argv)
+        self.assertNotIn("--single-transaction", argv)
+
 
 class WriteRows(unittest.TestCase):
+    def test_engine_conditions_default_to_unknown(self) -> None:
+        row = run_row()
+        self.assertIsNone(row.engine_in_flight_max)
+        self.assertIsNone(row.engine_preemptions)
+
+    def test_engine_conditions_bind_integers_and_unknowns_after_decision(self) -> None:
+        for maximum, preemptions in ((7, 3), (0, 0), (None, None)):
+            with self.subTest(maximum=maximum, preemptions=preemptions):
+                host = FakeHost()
+                self.assertIsNone(record.write_rows(
+                    host, RENDERED,
+                    run_row(engine_in_flight_max=maximum, engine_preemptions=preemptions), (),
+                ))
+                sql = host.calls[0][1]
+                assert sql is not None
+                insert = sql[sql.index("INSERT INTO eval_runs"):]
+                self.assertIn("decision, engine_in_flight_max, engine_preemptions, gated_cases) VALUES (", insert)
+                expected: list[str] = []
+                for name, value in (("engine_in_flight_max", maximum), ("engine_preemptions", preemptions)):
+                    if value is None:
+                        self.assertNotIn(f"\\set {name} ", sql)
+                        expected.append("NULL")
+                    else:
+                        line = next(line for line in sql.splitlines() if line.startswith(f"\\set {name} "))
+                        self.assertEqual(int(read_psql_set(line, name)), value)
+                        expected.append(f":'{name}'::integer")
+                self.assertTrue(insert.rstrip().endswith(", ".join([*expected, "NULL"]) + ");"))
+
+    def test_gated_cases_default_to_null_and_bind_integers_in_the_last_column(self) -> None:
+        self.assertIsNone(run_row().gated_cases)
+        for count in (39, 0, None):
+            with self.subTest(count=count):
+                host = FakeHost()
+                self.assertIsNone(record.write_rows(
+                    host, RENDERED, run_row(gated_cases=count), (),
+                ))
+                sql = host.calls[0][1]
+                assert sql is not None
+                insert = sql[sql.index("INSERT INTO eval_runs"):]
+                self.assertIn("engine_preemptions, gated_cases) VALUES (", insert)
+                if count is None:
+                    self.assertNotIn("\\set gated_cases ", sql)
+                    self.assertTrue(insert.rstrip().endswith(", NULL);"))
+                else:
+                    line = next(line for line in sql.splitlines() if line.startswith("\\set gated_cases "))
+                    self.assertEqual(int(read_psql_set(line, "gated_cases")), count)
+                    self.assertTrue(insert.rstrip().endswith(", :'gated_cases'::integer);"))
+
     def test_batch_binds_values_and_starts_with_both_partition_calls(self) -> None:
         host = FakeHost()
         self.assertIsNone(record.write_rows(host, RENDERED, run_row(), (result_row("case-z"), result_row("case-a"))))
@@ -317,7 +381,7 @@ class WriteRows(unittest.TestCase):
                 insert = sql[sql.index("INSERT INTO eval_runs"):]
                 if value is None:
                     self.assertNotIn("\\set decision ", sql)
-                    self.assertTrue(insert.rstrip().endswith("NULL);"))
+                    self.assertTrue(insert.rstrip().endswith("NULL, NULL, NULL);"))
                 else:
                     line = next(line for line in sql.splitlines() if line.startswith("\\set decision "))
                     self.assertEqual(json.loads(read_psql_set(line, "decision")), decision)
@@ -332,11 +396,12 @@ class WriteRows(unittest.TestCase):
 class ReadRows(unittest.TestCase):
     def test_read_uses_the_reader_argv_and_binds_the_run_id(self) -> None:
         run_id = "11111111-2222-4333-8444-555555555555"
-        document = {
+        document: dict[str, Any] = {
             "run": {
                 "run_id": run_id,
                 "product_version": gideon.__version__,
                 "corpus_lockfile": None,
+                "generation_id": None,
                 "eval_set_version": "eval-v-fictitious-test",
                 "hardware_profile": "fixture-profile",
                 "slice": "extraction",
@@ -360,6 +425,7 @@ class ReadRows(unittest.TestCase):
         self.assertIsNotNone(loaded)
         assert loaded is not None
         self.assertEqual(loaded.run_id, run_id)
+        self.assertIsNone(loaded.generation_id)
         self.assertFalse(loaded.forced)
         self.assertTrue(loaded.partial)
         self.assertEqual(loaded.decision, {"metric": "fixture-rate", "verdict": "wins"})
@@ -369,9 +435,29 @@ class ReadRows(unittest.TestCase):
         assert sql is not None
         self.assertIn(f"\\set run_id '{run_id}'", sql)
         self.assertIn("WHERE run_id = :'run_id'::uuid", sql)
+        self.assertIn("        generation_id,", sql)
+        self.assertIn("'generation_id', generation_id", sql)
         self.assertEqual(sql.count(run_id), 1)
         self.assertNotIn("metrics", sql)
         self.assertNotIn("judge", sql)
+        self.assertNotIn("engine_in_flight_max", sql)
+        self.assertNotIn("engine_preemptions", sql)
+        self.assertNotIn("gated_cases", sql)
+        generation = "caselaw__corpus-2099-01-03__fictitious-embedding__sample"
+        document["run"]["generation_id"] = generation
+        loaded, problem = record.read_run(FakeHost(stdout=json.dumps(document)), RENDERED, run_id)
+        self.assertIsNone(problem)
+        assert loaded is not None
+        self.assertEqual(loaded.generation_id, generation)
+        invalid: object
+        for invalid in (1, False, []):
+            with self.subTest(generation=invalid):
+                document["run"]["generation_id"] = invalid
+                loaded, problem = record.read_run(FakeHost(stdout=json.dumps(document)), RENDERED, run_id)
+                self.assertIsNone(loaded)
+                assert problem is not None
+                self.assertEqual(problem.problem, "recorded run has an invalid generation id")
+                self.assertIn("eval reference --run", problem.fix)
 
     def test_read_run_metrics_uses_metrics_reader_and_decodes_measurements(self) -> None:
         run_id = "11111111-2222-4333-8444-555555555555"
@@ -406,6 +492,9 @@ class ReadRows(unittest.TestCase):
         self.assertIn("WHERE run_id = :'run_id'::uuid", sql)
         self.assertEqual(sql.count(run_id), 1)
         self.assertNotIn("judge", sql)
+        self.assertNotIn("engine_in_flight_max", sql)
+        self.assertNotIn("engine_preemptions", sql)
+        self.assertNotIn("gated_cases", sql)
 
     def test_read_run_metrics_refusals_carry_their_fixes(self) -> None:
         run_id = "11111111-2222-4333-8444-555555555555"
@@ -475,6 +564,109 @@ class ReadRows(unittest.TestCase):
         assert problem is not None
         self.assertIn("not a UUID", problem.problem)
         self.assertEqual(host.calls, [])
+
+
+class ReadNewestRun(unittest.TestCase):
+    def test_reader_uses_metrics_role_and_selects_only_status_fields(self) -> None:
+        host = FakeHost(stdout="null")
+
+        loaded, problem = record.read_newest_run(host, RENDERED)
+
+        self.assertIsNone(loaded)
+        self.assertIsNone(problem)
+        self.assertEqual(len(host.calls), 1)
+        argv, sql = host.calls[0]
+        self.assertEqual(argv, READER_PSQL)
+        assert sql is not None
+        self.assertIn("FROM eval_runs", sql)
+        self.assertIn("ORDER BY started_at DESC", sql)
+        self.assertIn("finished_at AT TIME ZONE 'UTC'", sql)
+        self.assertIn("'null'::json", sql)
+        for field in ("judge", "metrics", "decision", "overrides", "engine_in_flight_max", "engine_preemptions", "gated_cases"):
+            with self.subTest(field=field):
+                self.assertIsNone(re.search(rf"\b{field}\b", sql))
+
+    def test_row_decodes_to_newest_run_with_aware_utc_time(self) -> None:
+        run_id = "11111111-2222-4333-8444-555555555555"
+        row = {
+            "run_id": run_id,
+            "slice": None,
+            "kind": "smoke",
+            "stack": "ci",
+            "verdict": "fail",
+            "partial": True,
+            "finished_at": "2026-09-19T07:00:01-05:00",
+        }
+
+        loaded, problem = record.read_newest_run(FakeHost(stdout=json.dumps(row)), RENDERED)
+
+        self.assertIsNone(problem)
+        self.assertEqual(
+            loaded,
+            record.NewestRun(
+                run_id=run_id,
+                slice=None,
+                kind="smoke",
+                stack="ci",
+                verdict="fail",
+                partial=True,
+                finished_at=datetime(2026, 9, 19, 12, 0, 1, tzinfo=UTC),
+            ),
+        )
+        assert loaded is not None
+        self.assertEqual(loaded.finished_at.tzinfo, UTC)
+
+    def test_reader_failures_carry_the_postgres_logs_fix(self) -> None:
+        for failure in (OSError("psql unavailable"), subprocess.SubprocessError("psql unavailable")):
+            with self.subTest(failure=type(failure).__name__):
+                host = FakeHost()
+                with patch.object(host, "run", side_effect=failure):
+                    loaded, problem = record.read_newest_run(host, RENDERED)
+                self.assertIsNone(loaded)
+                self.assertIsNotNone(problem)
+                assert problem is not None
+                self.assertIn("command could not run", problem.problem)
+                self.assertEqual(problem.fix, stack.logs_fix(RENDERED, record.POSTGRES_SERVICE))
+                self.assertEqual(host.calls, [])
+
+        loaded, problem = record.read_newest_run(FakeHost(rc=2), RENDERED)
+        self.assertIsNone(loaded)
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("exit 2", problem.problem)
+        self.assertEqual(problem.fix, stack.logs_fix(RENDERED, record.POSTGRES_SERVICE))
+
+    def test_malformed_documents_name_the_field_and_carry_the_logs_fix(self) -> None:
+        row = {
+            "run_id": "11111111-2222-4333-8444-555555555555",
+            "slice": "fixture-slice",
+            "kind": "manual",
+            "stack": "production",
+            "verdict": "pass",
+            "partial": False,
+            "finished_at": "2026-09-19T12:00:01Z",
+        }
+        cases: tuple[tuple[str, str, str], ...] = (
+            ("not json", "{", "invalid JSON"),
+            ("not a mapping", "[]", "invalid document"),
+            ("run id", json.dumps({**row, "run_id": None}), "run id"),
+            ("missing slice", json.dumps({key: value for key, value in row.items() if key != "slice"}), "slice"),
+            ("slice", json.dumps({**row, "slice": 3}), "slice"),
+            ("kind", json.dumps({**row, "kind": False}), "kind"),
+            ("stack", json.dumps({**row, "stack": None}), "stack"),
+            ("verdict", json.dumps({**row, "verdict": 3}), "verdict"),
+            ("partial", json.dumps({**row, "partial": "false"}), "partial"),
+            ("timestamp", json.dumps({**row, "finished_at": "not a date"}), "finished at"),
+            ("naive timestamp", json.dumps({**row, "finished_at": "2026-09-19T12:00:01"}), "finished at"),
+        )
+        for name, stdout, expected in cases:
+            with self.subTest(name=name):
+                loaded, problem = record.read_newest_run(FakeHost(stdout=stdout), RENDERED)
+                self.assertIsNone(loaded)
+                self.assertIsNotNone(problem)
+                assert problem is not None
+                self.assertIn(expected, problem.problem)
+                self.assertEqual(problem.fix, stack.logs_fix(RENDERED, record.POSTGRES_SERVICE))
 
 
 if __name__ == "__main__":

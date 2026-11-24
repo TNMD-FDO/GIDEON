@@ -9,41 +9,42 @@ row holds — its expectation, ``must``, ``must_not``, ``block``, ``sources``,
 nothing is graded, and no judge gates. A harness cut has the fixed problem
 code ``turn-cut`` and fails the slice gate. Rows carry ids, classes, check
 names, and fixed codes, never text.
+
+A turn the model declined against an answered expectation leaves the path
+unproven, so it is re-sent within ``engine.py``'s ``SAMPLE_ATTEMPTS``, each
+attempt a managed turn with its own chat deleted; the row keeps the last
+attempt's verdict, the attempt count, and the first class when re-sent.
 """
 
 import re
-import time
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, cast
 
-from gideon import guardrail
+from gideon.evaluation import bound
 from gideon.evaluation.evalset import Case as EvalCase
 from gideon.evaluation.evalset import LoadedSet, select_cases
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
-from gideon.evaluation.turns import cases, run
+from gideon.evaluation.turns import cases, managed, run
 from gideon.host import owui, owuiturn
-from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_PRESET_ID
+from gideon.host.engine import SAMPLE_ATTEMPTS
+from gideon.host.report import failure_lines
 
 PROBLEMS: Final[frozenset[str]] = frozenset(
     {
         "turns-unavailable",
         "frontend-signin",
         "turn-error",
-        "turn-cut",
-        "unverified",
-        "cleanup-failed",
         "stream-error",
         "stream-leak",
         "check-failed",
     }
-)
+) | managed.PROBLEMS
 """Closed codes of a failed turn, including one cut by the harness bound."""
 _CASES_PATH: Final[Path] = Path("general")
-_CLEANUP: Final[frozenset[str]] = frozenset({"unverified", "cleanup-failed"})
+"""The General cases label used by the managed turn session."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +62,8 @@ class _Outcome:
     failed: tuple[str, ...] = ()
     elapsed: float | None = None
     problem: str | None = None
+    attempts: int = 1
+    first_class: str | None = None
 
     @property
     def passed(self) -> bool:
@@ -99,17 +102,15 @@ def _turn_outcome(record: EvalCase, repeat: int, row: run.TurnRow) -> _Outcome:
     """The per-turn verdict: code over the row's facts, cleanup first.
 
     The harness's loop reads cleanup in its own row; a caller of the per-turn
-    unit reads it here, so a chat left behind fails its turn.
+    unit reads it through the managed reading, so a chat left behind fails its
+    turn.
     """
 
+    reading = managed.read(row)
     failed = tuple(name for name, ok in row.checks.items() if not ok)
     problem: str | None
-    if row.chat_id is None:
-        problem = "unverified"
-    elif not row.deleted:
-        problem = "cleanup-failed"
-    elif row.cut:
-        problem = "turn-cut"
+    if reading.problem is not None:
+        problem = reading.problem
     elif row.verdict_kind is None:
         problem = "turn-error"
     elif row.stream_kind == "leak":
@@ -128,7 +129,7 @@ def _turn_outcome(record: EvalCase, repeat: int, row: run.TurnRow) -> _Outcome:
         base.search,
         class_name=row.verdict_kind,
         stream=row.stream_kind,
-        pattern=row.pattern_id or row.stream_pattern_id,
+        pattern=reading.pattern_id,
         checks=dict(row.checks),
         failed=failed,
         elapsed=row.elapsed,
@@ -136,8 +137,35 @@ def _turn_outcome(record: EvalCase, repeat: int, row: run.TurnRow) -> _Outcome:
     )
 
 
+def _resend(outcome: _Outcome) -> bool:
+    """Whether a turn is the model's own decline of a case it should answer.
+
+    ``check-failed`` is read only after cleanup, a class, and a clean stream, so
+    a leak, a dirty stream, a cut, or a cleanup failure is never re-sent; the
+    class and the expectation exclude a replacement and every other case.
+    """
+
+    return (
+        outcome.problem == "check-failed"
+        and outcome.class_name == "declined"
+        and outcome.expected == "answered"
+    )
+
+
+def _was_resent(outcome: _Outcome) -> bool:
+    """Read whether this attempt was re-sent within the shared bound."""
+
+    return _resend(outcome) and outcome.attempts < SAMPLE_ATTEMPTS
+
+
 def _metrics(outcome: _Outcome) -> dict[str, JSONValue]:
-    metrics: dict[str, JSONValue] = {"expect": outcome.expected, "search": outcome.search}
+    metrics: dict[str, JSONValue] = {
+        "expect": outcome.expected,
+        "search": outcome.search,
+        "attempts": outcome.attempts,
+    }
+    if outcome.first_class is not None:
+        metrics["first_class"] = outcome.first_class
     if outcome.class_name is not None:
         metrics["class"] = outcome.class_name
     if outcome.stream is not None:
@@ -171,11 +199,16 @@ def _progress(outcome: _Outcome) -> str:
     class_detail = outcome.class_name or (run.CUT_AT if cut else "error")
     # A classed turn that is cut was cut on its replay.
     stream = run.CUT_AT if cut and outcome.class_name is not None else outcome.stream or "none"
-    return (
+    detail = (
         f"general-smoke {outcome.case_id}#{outcome.repeat}: "
         f"{class_detail}; checks {checks}; "
         f"stream {stream}; seconds {seconds}"
     )
+    if outcome.attempts > 1:
+        detail += f"; attempt {outcome.attempts} of {SAMPLE_ATTEMPTS}"
+    if _was_resent(outcome):
+        detail += "; re-sent"
+    return detail
 
 
 def _ids(values: tuple[str, ...]) -> str:
@@ -190,6 +223,8 @@ def _case_line(case_id: str, rows: tuple[_Outcome, ...]) -> str:
             detail += f", {row.problem}"
             if row.failed:
                 detail += f": {', '.join(row.failed)}"
+        if row.attempts > 1:
+            detail += f" (attempt {row.attempts} of {SAMPLE_ATTEMPTS}, first {row.first_class})"
         details.append(detail)
     verdict = "pass" if all(row.passed for row in rows) else "fail"
     return f"{case_id}: {verdict} — " + "; ".join(details)
@@ -209,31 +244,34 @@ def _slice_result(
     by_case = {
         case_id: tuple(row for row in outcomes if row.case_id == case_id) for case_id in case_ids
     }
-    turns_made = sum(row.problem not in {"turns-unavailable", "frontend-signin"} for row in outcomes)
+    turns_made = sum(
+        row.attempts for row in outcomes if row.problem not in {"turns-unavailable", "frontend-signin"}
+    )
+    resent = sum(row.attempts > 1 for row in outcomes)
     lines = [*head, *(_case_line(case_id, by_case[case_id]) for case_id in case_ids)]
     lines.append(
         f"chats: {turns_made} turns made, {chats_deleted} chats deleted; "
         f"the eval identity's chats at the end: {chat_count}"
     )
-    if any(row.problem in _CLEANUP for row in outcomes):
-        lines.append(f"Fix: {run.unverified_fix(EVAL_IDENTITY.username)}")
+    cleanup_fix = managed.cleanup_fix(row.problem for row in outcomes)
+    if cleanup_fix is not None:
+        lines.extend(failure_lines(cleanup_fix))
     classes = Counter(row.class_name for row in outcomes if row.class_name is not None)
     class_detail = ", ".join(f"{name} {classes[name]}" for name in sorted(classes)) or "none"
     failed_ids = tuple(
         case_id for case_id in case_ids if not all(row.passed for row in by_case[case_id])
     )
     passed = bool(outcomes) and all(row.passed for row in outcomes)
+    gated_cases = len(case_ids)
     lines.append(
         f"general-smoke: {'pass' if passed else 'fail'}; {len(case_ids)} cases at "
-        f"{repeats} repeats, {turns_made} turns; classes {class_detail}; "
-        f"failed: {_ids(failed_ids)}"
+        f"{repeats} repeats, {turns_made} turns, {resent} re-sent; classes {class_detail}; "
+        f"failed: {_ids(failed_ids)}; {bound.bound_text(gated_cases, passed)}"
     )
     report = "\n".join(lines) + "\n"
-    return SliceResult(passed, report, tuple(_result(row) for row in outcomes))
-
-
-def _now() -> datetime:
-    return datetime.now(UTC)
+    return SliceResult(
+        passed, report, tuple(_result(row) for row in outcomes), gated_cases=gated_cases
+    )
 
 
 def run_general_smoke(eval_set: LoadedSet, slice_name: str, context: RunContext) -> SliceResult:
@@ -259,48 +297,40 @@ def run_general_smoke(eval_set: LoadedSet, slice_name: str, context: RunContext)
         # The tripwires' construction: no host call, one failed row per turn.
         return failed_all("turns-unavailable", ("turn access unavailable: the command supplies it",))
 
-    driver = run.ApiTurnDriver(turns.client_factory, turns.password)
-    try:
-        signin_detail = driver.signin()
-    except owui.OwuiError as exc:
-        return failed_all("frontend-signin", (f"frontend signin: {exc.problem}", f"Fix: {exc.fix}"))
-
-    spec = run.RunSpec(
-        cases=_CASES_PATH,
-        repeat=context.repeats,
-        stream=True,
-        out=None,
-        force=False,
-        dry_run=False,
-        sentinel=turns.sentinel,
-        model=GENERAL_PRESET_ID,
-        stack="production",
+    session = managed.ManagedTurns(
+        turns, cases=_CASES_PATH, repeat=context.repeats, stream=True
     )
+    try:
+        signin_detail = session.signin()
+    except owui.OwuiError as exc:
+        return failed_all(
+            "frontend-signin",
+            failure_lines(exc.fix, f"frontend signin: {exc.problem}"),
+        )
+
     collected: list[_Outcome] = []
     chats_deleted = 0
     for repeat in repeats:
         for record in records:
-            context.checkpoint()
             case = _turn_case(record)
-            row = run.frontend_turn(
-                spec,
-                client=driver.client,
-                driver=driver,
-                guardrail=guardrail,
-                case=case,
-                session_number=1,
-                row_name=f"{case.id}#{repeat}",
-                now=_now,
-                monotonic=time.monotonic,
-            )
-            outcome = _turn_outcome(record, repeat, row)
-            collected.append(outcome)
-            chats_deleted += row.deleted
-            context.progress(_progress(outcome))
+            first_class: str | None = None
+            for attempt in range(1, SAMPLE_ATTEMPTS + 1):
+                context.checkpoint()
+                row = session.turn(case, row_name=f"{case.id}#{repeat}")
+                outcome = _turn_outcome(record, repeat, row)
+                chats_deleted += row.deleted
+                outcome = replace(outcome, attempts=attempt, first_class=first_class)
+                context.progress(_progress(outcome))
+                if attempt == 1:
+                    first_class = outcome.class_name
+                if _was_resent(outcome):
+                    continue
+                collected.append(outcome)
+                break
 
     # Reported and never gated: a chat another session holds is a person's.
     try:
-        chat_count = str(len(owuiturn.chat_ids(driver.client)))
+        chat_count = str(len(owuiturn.chat_ids(session.client)))
     except owui.OwuiError:
         chat_count = "unknown"
     return _slice_result(

@@ -6,8 +6,13 @@ import os
 import subprocess
 import unittest
 from collections.abc import Callable, Mapping
+from dataclasses import replace
+from datetime import date, timedelta
 from pathlib import Path
 
+import yaml  # type: ignore[import-untyped]
+
+from gideon.host import report
 from gideon.host.checks import (
     CHECKS,
     CheckReport,
@@ -15,9 +20,14 @@ from gideon.host.checks import (
     PreflightContext,
     Severity,
 )
+from gideon.host.checks.artifacts import JurisdictionCheck
+from gideon.host.checks.capacity import HostMemoryCheck, LowReading
+from gideon.host.corpus.lockfile import load_lockfile, render_lockfile
 from gideon.host.courts import CourtMap
 from gideon.host.nogpu import BUILD_BOX_PATH, NO_GPU_PATH, NOT_BUILD_BOX_DETAIL
 from gideon.host.preflight import ObservedRow, run_preflight
+from gideon.host.render.services.prometheus import PROMETHEUS_LOOPBACK_ADDRESS
+from gideon.host.site import load_site
 from gideon.host.steps import CheckResult, Disposition, ProvisionContext, Step
 from gideon.host.sysio import Command, PathLike
 
@@ -27,11 +37,25 @@ HOST_LOCK_PATH = ROOT / "host.lock"
 EGRESS_PATH = ROOT / "config/egress.yaml"
 MODELS_LOCK_PATH = ROOT / "models.lock"
 COURTS_PATH = ROOT / "courts.yaml"
+LOCKFILES_PATH = ROOT / "tests/fixtures/preflight/lockfiles"
+BROKEN_LOCKFILES_PATH = ROOT / "tests/fixtures/preflight/broken-lockfiles"
 EXAMPLE_SITE = (ROOT / "config/site.example.yaml").read_text()
 HOST_LOCK_TEXT = HOST_LOCK_PATH.read_text()
 EGRESS_TEXT = EGRESS_PATH.read_text()
 MODELS_LOCK_TEXT = MODELS_LOCK_PATH.read_text()
 COURTS_TEXT = COURTS_PATH.read_text()
+
+
+def fixture_files(directory: Path) -> dict[str, str]:
+    """Serve a lockfile directory and its companions through FakeHost."""
+
+    files = {str(directory): ""}
+    files.update(
+        (str(path), path.read_text())
+        for path in directory.rglob("*")
+        if path.is_file()
+    )
+    return files
 
 
 class FakeHost:
@@ -74,6 +98,14 @@ class FakeHost:
         if key in self.files:
             return self.files[key]
         return Path(key).read_text()
+
+    def read_bytes(self, path: PathLike) -> bytes:
+        key = os.fspath(path)
+        if key in self.read_errors:
+            raise self.read_errors[key]
+        if key in self.files:
+            return self.files[key].encode("utf-8")
+        return Path(key).read_bytes()
 
     def write_text(
         self,
@@ -179,6 +211,7 @@ def preflight(
     commands: Mapping[tuple[str, ...], subprocess.CompletedProcess[str]] | None = None,
     read_errors: Mapping[str, OSError] | None = None,
     courts_path: PathLike | None = None,
+    lockfiles_path: PathLike | None = None,
     advisory_fix: str | None = None,
     observer: Callable[[ObservedRow], None] | None = None,
 ) -> tuple[int, str, str]:
@@ -204,10 +237,106 @@ def preflight(
             site_path=site_path,
             models_path=models_path,
             courts_path=courts_path,
+            lockfiles_path=lockfiles_path,
             advisory_fix=advisory_fix,
             observer=observer,
         )
     return code, stdout.getvalue(), stderr.getvalue()
+
+
+class LockfileReading(unittest.TestCase):
+    """The committed court map and a fictitious cut meet at the pre-run boundary."""
+
+    def assert_selected_line(self, line: str | None) -> None:
+        original_path, = LOCKFILES_PATH.glob("*.yaml")
+        loaded = load_lockfile(original_path)
+        assert loaded.lockfile is not None
+        original = loaded.lockfile
+        next_date = date.fromisoformat(original.label.removeprefix("corpus-")) + timedelta(days=1)
+        label = f"corpus-{next_date}"
+        lined = replace(original, label=label, line="scotus", base=None, sources={
+            name: replace(pin, courts=("scotus",)) if pin.courts is not None else pin
+            for name, pin in original.sources.items()
+        })
+        files = fixture_files(LOCKFILES_PATH)
+        for path, text in list(files.items()):
+            if Path(path).parent == LOCKFILES_PATH / original.label:
+                files[str(LOCKFILES_PATH / label / Path(path).name)] = text
+        files[str(LOCKFILES_PATH / f"{label}.yaml")] = render_lockfile(lined)
+        models = yaml.safe_load(MODELS_LOCK_TEXT)
+        configured = load_site(Path(SITE_PATH), host=FakeHost(files={SITE_PATH: EXAMPLE_SITE}))
+        assert configured.config is not None
+        if line is not None:
+            models["profiles"][configured.config.hardware_profile]["corpus_line"] = line
+        files[str(MODELS_LOCK_PATH)] = yaml.safe_dump(models, sort_keys=False)
+        code, out, err = preflight(files=files, lockfiles_path=LOCKFILES_PATH, checks=[JurisdictionCheck()])
+        self.assertEqual((code, err), (0, ""), out)
+        expected = lined if line is not None else original
+        other = original if line is not None else lined
+        self.assertIn(f"lockfile {expected.label}", out)
+        self.assertNotIn(f"lockfile {other.label}", out)
+
+    def test_reference_ignores_newer_scotus_line(self) -> None:
+        self.assert_selected_line(None)
+
+    def test_profile_corpus_line_selects_scotus_lockfile(self) -> None:
+        self.assert_selected_line("scotus")
+
+    def test_valid_cut_reaches_jurisdiction_and_warns_on_unshipped_home_courts(self) -> None:
+        paths = list(LOCKFILES_PATH.glob("*.yaml"))
+        self.assertEqual(len(paths), 1)
+        loaded = load_lockfile(paths[0])
+        self.assertTrue(loaded.ok, loaded.errors)
+        assert loaded.lockfile is not None
+        site_result = load_site(Path(SITE_PATH), host=FakeHost(files={SITE_PATH: EXAMPLE_SITE}))
+        assert site_result.config is not None
+        home = site_result.config.jurisdiction
+
+        code, out, error = preflight(
+            files=fixture_files(LOCKFILES_PATH),
+            lockfiles_path=LOCKFILES_PATH,
+            checks=[JurisdictionCheck()],
+        )
+        self.assertEqual(code, 0, error)
+        self.assertEqual(error, "")
+        self.assertIn(f"jurisdiction: warn — lockfile {loaded.lockfile.label}", out)
+        for identifier in (*home.districts, *home.states):
+            self.assertIn(repr(identifier), out)
+        self.assertIn("district tier is not in the lockfile", out)
+        self.assertIn("no appellate court of the state", out)
+
+    def test_sidecar_off_its_pin_refuses_before_rows(self) -> None:
+        code, out, error = preflight(
+            files=fixture_files(BROKEN_LOCKFILES_PATH),
+            lockfiles_path=BROKEN_LOCKFILES_PATH,
+            checks=[JurisdictionCheck()],
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("sidecar digest differs from its pin", error)
+        self.assertIn("Fix: Restore the lockfile and its companion files", error)
+
+    def test_unknown_lockfile_court_refuses_before_rows(self) -> None:
+        paths = list(LOCKFILES_PATH.glob("*.yaml"))
+        self.assertEqual(len(paths), 1)
+        loaded = load_lockfile(paths[0])
+        assert loaded.lockfile is not None
+        files = fixture_files(LOCKFILES_PATH)
+        original = f"    - {loaded.lockfile.courts[0]}\n"
+        self.assertIn(original, files[str(paths[0])])
+        files[str(paths[0])] = files[str(paths[0])].replace(
+            original, "    - fictional-court\n"
+        )
+
+        code, out, error = preflight(
+            files=files,
+            lockfiles_path=LOCKFILES_PATH,
+            checks=[JurisdictionCheck()],
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("unknown court id 'fictional-court'", error)
+        self.assertIn("Fix: Restore the lockfile and its companion files", error)
 
 
 class Refusals(unittest.TestCase):
@@ -216,6 +345,22 @@ class Refusals(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("root is required", error)
         self.assertIn("Fix:", error)
+
+    def test_root_fix_follows_the_invoked_form(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                code, output, error = preflight(host=FakeHost(euid=1000))
+                command = "gideon" if installed else "python3 -m gideon"
+                self.assertEqual(code, 1)
+                self.assertEqual(output, "")
+                self.assertEqual(
+                    error,
+                    f"gideon preflight: root is required Fix: Run {command} preflight as root, for example with sudo.\n",
+                )
+                if installed:
+                    self.assertNotIn("python3 -m gideon", error)
 
     def test_missing_site_file_refuses_with_fix(self) -> None:
         # A path that exists nowhere: FakeHost.exists falls through to the
@@ -372,6 +517,19 @@ class PhaseA(unittest.TestCase):
 
 
 class PhaseB(unittest.TestCase):
+    def test_host_memory_warning_prints_fix_and_does_not_block(self) -> None:
+        meminfo = "MemTotal: 10000000 kB\nMemAvailable: 1000000 kB\n"
+        check = HostMemoryCheck(
+            lambda: LowReading(None, f"Prometheus did not answer at {PROMETHEUS_LOOPBACK_ADDRESS}")
+        )
+        code, out, error = preflight(files={"/proc/meminfo": meminfo}, checks=[check])
+        self.assertEqual(code, 0, error)
+        self.assertIn("host-memory: warn — available memory is", out)
+        self.assertIn("the current reading is below the floor", out)
+        self.assertIn("fourteen-day low not read: Prometheus did not answer", out)
+        self.assertIn("Fix: Read each container's working set against its limit", out)
+        self.assertIn("Summary: 1 check(s); 1 warn.", out)
+
     def test_real_gpu_checks_skip_on_no_gpu_and_count_as_passes(self) -> None:
         data_volume = ("df", "-B1", "--output=size,avail", "/data")
         code, out, _ = preflight(

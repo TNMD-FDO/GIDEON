@@ -1,13 +1,45 @@
-"""Evaluation runner and CLI contracts."""
+"""Evaluation runner and CLI contracts.
 
+The runner and the command run in-process through ``cli.main`` over a fake
+``Host``: every stage's and every mode's outcomes and refusals with their
+fixes — the skips, the engine lock released on every path, the window's waiver
+and a forced start, a run aborted at its deadline recorded partial, the
+nightly's wait, the challenger pair's two passes, one lock, and stop rule, and
+every mode fix parsed back through the parser.
+
+The registry's flags are held entry by entry: its categories within the shape
+registry and named once, each committed slice's counted cases within its
+entry's, every ``smoke`` case routed to a part, every engine-naming part owning
+a ``turn_calls``, every directory under ``eval/reference/`` naming a comparing
+slice, and ``--stack ci``'s refusals derived from the registry. The engine's
+checks are skipped for an image-only entry and kept for ``smoke``.
+
+Tripwires: the package's imports by AST, ``turns/`` included (the browser
+driver's Playwright the one exemption, held by its own test); every entry of
+``SLICE_RUNNERS``, enumerated, run over a copy of its slice with one unsigned
+case planted and returning no result for it, so a future runner that filters
+for itself turns red; no runner module holding a ``Fix:`` constant, nor either
+turn-driving runner a cleanup code, ``ApiTurnDriver``, or ``frontend_turn``;
+the ``verdict `` and ``reference:`` lines' invariant on every path; and no
+stack-name literal in ``cli.py``, the package, ``tools/turns/``, or
+``tools/cistack/``.
+
+The record stage reads the engine's conditions once per engine-reaching pass,
+over that pass's own span, and binds both figures or both nulls; a non-engine,
+held, or skipped record reads nothing.
+"""
+
+import argparse
 import ast
 import contextlib
+import inspect
 import io
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,32 +47,51 @@ import unittest
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from test_evaluation_record import read_psql_set
 from test_judge import engine_output, valid_content
+from test_preflight import FakeHost
 
 import gideon
-from gideon.cli import main
+from gideon.cli import build_parser, main
 from gideon.evaluation import (
     challenger,
     command,
+    decision,
+    evalset,
     judge,
     reference,
+    results,
+    sampling,
     signoffs,
     stacks,
     window,
 )
+from gideon.evaluation.conditions import ConditionsReader, EngineConditions
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, load_set, select_cases
 from gideon.evaluation.extraction_slice import run_extraction
 from gideon.evaluation.results import CaseResult, RunContext, SliceResult
-from gideon.evaluation.slices import SLICE_RUNNERS
+from gideon.evaluation.slices import (
+    BUILD_GATES_PARTS,
+    SLICE_RUNNERS,
+    SMOKE_PARTS,
+    CallSurface,
+)
 from gideon.extraction import KEYED_TYPES, SECTION_TYPES, ExactObject, extract
 from gideon.extraction.scoring import MIN_RECALL
-from gideon.host import backuplock, nogpu
+from gideon.host import backuplock, models, nogpu, report, site, stack, weights
+from gideon.host.corpus.lockfile import read_lockfile_directory
+from gideon.host.corpus.sources import SOURCES
+from gideon.host.index.generations import generation_name
+from gideon.host.index.sample import sample_name
+from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
+from gideon.host.render.owui import GENERAL_MODEL_ID
+from gideon.host.render.services.prometheus import PROMETHEUS_LOOPBACK_ADDRESS
 from gideon.host.sysio import Host, PathLike
 from tools.exportboundary import absent_from_export
 
@@ -51,6 +102,92 @@ RESEARCH_QA_CASES_PATH = Path("eval/sets/eval-v1/research-qa/harvest.jsonl")
 
 NOW = datetime(2026, 9, 19, 12, 0, tzinfo=UTC)
 RUN_ID = "11111111-2222-4333-8444-555555555555"
+
+
+def fixture_judge_retry() -> sampling.HeldSet:
+    repository, revision = "example/fictitious-eval-judge", "e" * 40
+    config = weights.snapshot_path(repository, revision, "generation_config.json")
+    host = FakeHost(files={str(config): json.dumps(dict(sampling.THINKING_SAMPLING))})
+    retry = sampling.hold(host, repository, revision, sampling.DEFAULT_SEED)
+    assert isinstance(retry, sampling.HeldSet), retry
+    return retry
+
+
+@lru_cache(maxsize=1)
+def _casecite_labels() -> dict[str, list[dict[str, object]]]:
+    """Read citation replies from the committed set used by command fakes."""
+
+    loaded = load_set(ROOT / SET_ROOT).loaded
+    assert loaded is not None
+    replies: dict[str, list[dict[str, object]]] = {}
+    for case_id, case in loaded.cases_by_id.items():
+        expected = case.get("expected")
+        labels = expected.get("objects") if isinstance(expected, dict) else None
+        if not isinstance(labels, list):
+            continue
+        replies[case_id] = [
+            {
+                **label,
+                "key": None,
+                "pattern_id": None,
+                "subsections": [],
+            }
+            for label in labels
+            if isinstance(label, dict) and label.get("type") == "case_cite"
+        ]
+    return replies
+
+
+def _casecite_reply(input_text: str) -> str:
+    """Reply to the entry's JSON lines with labels read from the set."""
+
+    labels = _casecite_labels()
+    return "".join(
+        json.dumps({"id": request["id"], "objects": labels.get(request["id"], [])}) + "\n"
+        for request in (json.loads(line) for line in input_text.splitlines())
+    )
+
+
+def _generation_row(*, state: str = "live") -> dict[str, str]:
+    """A visibly fictitious generation record, independent of the box's pins."""
+
+    label = "corpus-2099-01-03"
+    return {
+        "gen_id": f"{command.generation.COLLECTION}__{label}__fictitious-embedding",
+        "corpus_lockfile": label,
+        "state": state,
+    }
+
+
+def _copy_sibling_artifacts(checkout: Path) -> None:
+    """Give an owned checkout the committed inputs used to name the sibling sample."""
+
+    shutil.copytree(ROOT / "corpus/lockfiles", checkout / "corpus/lockfiles")
+    shutil.copy2(ROOT / "models.lock", checkout / "models.lock")
+
+
+def _sibling_row(checkout: Path, site_path: Path = ROOT / "config/site.example.yaml") -> dict[str, str]:
+    """Derive the fake's sample row from the checkout's loaded artifacts."""
+
+    directory = read_lockfile_directory(
+        checkout / "corpus/lockfiles", known_sources={source.name: source for source in SOURCES},
+    )
+    assert not directory.errors
+    loaded_site = site.load_site(site_path)
+    assert loaded_site.config is not None
+    loaded_models = models.load_models_lock(checkout / "models.lock")
+    assert loaded_models.lock is not None
+    profile = models.select_profile(loaded_models.lock, loaded_site.config.hardware_profile)
+    assert isinstance(profile, models.HardwareProfile) and profile.embedding_space is not None
+    newest = directory.newest_on(profile.corpus_line)
+    assert newest is not None
+    return {
+        "gen_id": sample_name(generation_name(
+            command.generation.COLLECTION, newest.label, profile.embedding_space.id,
+        )),
+        "corpus_lockfile": newest.label,
+        "state": "built",
+    }
 
 
 class EvalHost:
@@ -76,9 +213,17 @@ class EvalHost:
         self.no_git = no_git
         self.ci_stack_present = ci_stack_present
         self.effective_uid = effective_uid
+        self.image_lock_text = (ROOT / "images.lock").read_text(encoding="utf-8")
+        self.image_probe_rc = 0
         self.calls: list[tuple[tuple[str, ...], str | None]] = []
         self.locks: dict[str, str] = {}
         self.lock_records: list[tuple[str, str]] = []
+        self.queue_output = ""
+        self.queue_code = 0
+        self.queue_locks: list[dict[str, str]] = []
+        self.generation_output = ""
+        self.generation_code = 0
+        self.generation_error: OSError | subprocess.SubprocessError | None = None
 
     def run(
         self,
@@ -94,7 +239,22 @@ class EvalHost:
         del check, cwd, env, timeout, passthrough
         command_argv = tuple(argv)
         self.calls.append((command_argv, input))
+        if command_argv[:3] == ("docker", "image", "inspect"):
+            return subprocess.CompletedProcess(list(command_argv), self.image_probe_rc, "", "image diagnostic")
+        if command_argv[:2] == ("docker", "run") and command_argv[-1] == "gideon.casecite":
+            assert input is not None
+            return subprocess.CompletedProcess(list(command_argv), 0, _casecite_reply(input), "")
         if command_argv[0] == "docker":
+            if input is not None and "FROM public.index_generations" in input:
+                if self.generation_error is not None:
+                    raise self.generation_error
+                return subprocess.CompletedProcess(
+                    list(command_argv), self.generation_code, self.generation_output,
+                    "fictitious generation diagnostic",
+                )
+            if input is not None and "SELECT id FROM procrastinate_jobs" in input:
+                self.queue_locks.append(dict(self.locks))
+                return subprocess.CompletedProcess(list(command_argv), self.queue_code, self.queue_output, "")
             rc = self.probe_rc if input == "SELECT 1;\n" else self.write_rc
             return subprocess.CompletedProcess(list(command_argv), rc, "", "database diagnostic")
         if command_argv[0] == "git" and command_argv[-2:] == ("rev-parse", "HEAD"):
@@ -104,7 +264,12 @@ class EvalHost:
         raise AssertionError(f"unexpected command: {command_argv}")
 
     def read_text(self, path: str | os.PathLike[str], *, encoding: str = "utf-8") -> str:
+        if Path(path).name == "images.lock":
+            return self.image_lock_text
         return Path(path).read_text(encoding=encoding)
+
+    def read_bytes(self, path: PathLike) -> bytes:
+        return Path(path).read_bytes()
 
     def write_text(self, path: str | os.PathLike[str], text: str, *, encoding: str = "utf-8", mode: int = 0o644) -> None:
         raise NotImplementedError
@@ -166,6 +331,7 @@ def _run_kwargs(
     *,
     checkout: Path = ROOT,
     court_path: Path | None = None,
+    raise_signal: Callable[[int], None] = signal.raise_signal,
 ) -> dict[str, Any]:
     return {
         "host": host,
@@ -173,8 +339,10 @@ def _run_kwargs(
         "rendered_dir": "/tmp/evaluation-rendered",
         "site_path": ROOT / "config" / "site.example.yaml",
         "clock": lambda: NOW,
+        "conditions": lambda _started, _finished: EngineConditions(None, None, "not asked"),
         "run_id_factory": lambda: RUN_ID,
         "court_path": ROOT / "courts.yaml" if court_path is None else court_path,
+        "raise_signal": raise_signal,
     }
 
 
@@ -196,26 +364,27 @@ def _reference_files(
     *,
     eval_set_version: str | None = None,
     reference_verdicts: Mapping[str, reference.Verdict] | None = None,
+    slice_name: str = "extraction",
 ) -> None:
     verdicts = {result.case_id: cast(reference.Verdict, result.verdict) for result in results}
     if reference_verdicts is not None:
         verdicts = dict(reference_verdicts)
     version = loaded.version if eval_set_version is None else eval_set_version
-    for list_name, ids in loaded.slice_lists["extraction"].items():
+    for list_name, ids in loaded.slice_lists[slice_name].items():
         value = reference.ReferenceFile(
-            format=reference.FORMAT_VERSION,
+            format=1,
             product_version=gideon.__version__,
             corpus_lockfile=None,
             eval_set_version=version,
             hardware_profile="fictitious-profile",
             tag=f"v{gideon.__version__}",
-            slice="extraction",
+            slice=slice_name,
             list=list_name,
             repeats=1,
             set_digest=loaded.digest,
             cases={case_id: verdicts[case_id] for case_id in ids if case_id in verdicts},
         )
-        path = checkout / reference.REFERENCE_ROOT / "extraction" / f"{list_name}.json"
+        path = checkout / reference.REFERENCE_ROOT / slice_name / f"{list_name}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(reference.serialize_reference(value), encoding="utf-8")
 
@@ -232,21 +401,37 @@ def _changed_result(loaded: Any, changes: Mapping[str, str]) -> SliceResult:
 
 
 def _assert_comparison_lines(
-    test: unittest.TestCase, stdout: str, outcome: str | None = None
+    test: unittest.TestCase,
+    stdout: str,
+    outcome: str | None = None,
+    word: str | None = None,
 ) -> None:
-    """The release's whitelist reads exactly one of each line.
+    """The release's whitelist reads exactly one of each line, in order.
 
-    *outcome* is pinned only where the case is about the comparison; a case
-    about the rows runs against the real checkout, whose committed reference
-    moves with the set, and asserts the counts alone.
+    The ``verdict`` line follows the ``run`` row and precedes the
+    ``reference:`` line. *outcome* and *word* are pinned only where the case
+    is about them; a case about the rows runs against the real checkout,
+    whose committed reference moves with the set, and asserts the counts alone.
     """
 
-    reference_lines = [line for line in stdout.splitlines() if line.startswith("reference: ")]
-    verdict_lines = [line for line in stdout.splitlines() if line.startswith("verdict ")]
+    lines = stdout.splitlines()
+    reference_lines = [line for line in lines if line.startswith("reference: ")]
+    verdict_lines = [line for line in lines if line.startswith("verdict ")]
     test.assertEqual(len(reference_lines), 1, reference_lines)
     if outcome is not None:
         test.assertEqual(reference_lines, [f"reference: {outcome}"])
     test.assertEqual(len(verdict_lines), 1)
+    if word is not None:
+        test.assertEqual(verdict_lines, [f"verdict {word}"])
+    run_index = next(i for i, line in enumerate(lines) if line.startswith("run: ok"))
+    test.assertLess(run_index, lines.index(verdict_lines[0]))
+    test.assertLess(lines.index(verdict_lines[0]), lines.index(reference_lines[0]))
+
+
+def _assert_no_verdict_line(test: unittest.TestCase, stdout: str) -> None:
+    """A run that stops at or before its ``run`` row prints no ``verdict`` line."""
+
+    test.assertFalse([line for line in stdout.splitlines() if line.startswith("verdict ")])
 
 
 def _expected_object(obj: ExactObject) -> dict[str, object]:
@@ -349,8 +534,240 @@ class Runner(unittest.TestCase):
         self.assertGreaterEqual(cast(float, by_id["case-a"].latency_ms), 0.0)
 
 
+class GateBounds(unittest.TestCase):
+    """The reported bound leaves every gate's verdict and fixes intact."""
+
+    def test_all_three_gates_report_the_slice_bound_before_reference_and_decision(self) -> None:
+        spec = SLICE_RUNNERS["guardrails"]
+        assert spec.decision is not None
+        paired = decision.paired_decision(
+            {}, {}, {}, spec.decision, against=RUN_ID,
+            requested_repeats=decision.DECISION_REPEATS,
+            completed_repeats=decision.DECISION_REPEATS, digest_equal=True,
+        )
+        comparison = reference.Comparison("absent", None, (), (), (), (), False)
+        for gate_name in ("_gate", "_reference_gate", "_decision_gate"):
+            for verdict in (True, False):
+                for count in (None, 0, 39):
+                    with self.subTest(gate=gate_name, verdict=verdict, count=count):
+                        result = SliceResult(verdict, "visibly fictitious report\n", (), gated_cases=count)
+                        with patch.object(command, "print_stage") as printer:
+                            if gate_name == "_gate":
+                                actual = command._gate(result, spec, partial=False)
+                            elif gate_name == "_reference_gate":
+                                actual = command._reference_gate(
+                                    result, spec, comparison, slice_name="guardrails",
+                                    set_version="eval-v-fictitious", reference_version="",
+                                    run_id=RUN_ID, written=True, record_root_fix="", partial=False,
+                                )
+                            else:
+                                actual = command._decision_gate(
+                                    result, spec, comparison, paired,
+                                    command._RunRepeats(result, decision.DECISION_REPEATS, decision.DECISION_REPEATS, None),
+                                    slice_name="guardrails", set_version="eval-v-fictitious",
+                                    reference_version="", run_id=RUN_ID, written=True, record_root_fix="",
+                                )
+                        self.assertEqual(actual, verdict)
+                        printer.assert_called_once()
+                        row = cast(report.StageResult, printer.call_args.args[0])
+                        expected = spec.gate_pass if verdict else spec.gate_fail
+                        if count == 0:
+                            expected += "; 0 cases, no bound"
+                        elif count is not None:
+                            expected += (
+                                "; 39 cases, true failure rate ≤ 7.7 % (3/n at 95 %)"
+                                if verdict else "; 39 cases, failed: no bound (3/n at 95 % is a clean run's)"
+                            )
+                        if gate_name != "_gate":
+                            expected += "; no reference for guardrails"
+                        if gate_name == "_decision_gate":
+                            expected += f"; decision {paired.verdict}"
+                        self.assertEqual(row.detail, expected)
+                        self.assertEqual(row.ok, verdict)
+                        self.assertEqual(row.fix, "" if verdict else spec.gate_fix)
+
+
+class RepeatCounts(unittest.TestCase):
+    """The fold keeps one selection's count only when the run finishes."""
+
+    def test_ordinary_and_decision_folds_take_the_first_completed_count(self) -> None:
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        for pairs in (False, True):
+            for count in (None, 0, 39):
+                with self.subTest(pairs=pairs, count=count):
+                    calls = 0
+
+                    def runner(
+                        _loaded: LoadedSet, _name: str, _context: RunContext,
+                        count: int | None = count,
+                    ) -> SliceResult:
+                        nonlocal calls
+                        calls += 1
+                        return SliceResult(
+                            True, "visibly fictitious report\n", (),
+                            gated_cases=count if calls == 1 else 999,
+                        )
+
+                    spec = replace(SLICE_RUNNERS["guardrails"], runner=runner)
+                    folded = command._run_repeats(
+                        spec, loaded, "guardrails", _run_context(),
+                        mode=command._Mode(command._DECISION_KIND if pairs else command._MANUAL_KIND, False),
+                    )
+                    self.assertEqual(folded.result.gated_cases, count)
+                    self.assertFalse(folded.partial)
+                    self.assertEqual(calls, decision.DECISION_REPEATS if pairs else 1)
+
+    def test_overrun_clears_the_count_with_or_without_completed_repeats(self) -> None:
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        for completed in (0, 2):
+            with self.subTest(completed=completed):
+                calls = 0
+
+                def runner(
+                    _loaded: LoadedSet, _name: str, _context: RunContext,
+                    completed: int = completed,
+                ) -> SliceResult:
+                    nonlocal calls
+                    calls += 1
+                    if calls > completed:
+                        raise window.WindowOverrun(NOW)
+                    return SliceResult(True, "visibly fictitious report\n", (), gated_cases=39)
+
+                folded = command._run_repeats(
+                    replace(SLICE_RUNNERS["guardrails"], runner=runner),
+                    loaded, "guardrails", _run_context(), mode=command._Mode(command._DECISION_KIND, False),
+                )
+                self.assertTrue(folded.partial)
+                self.assertEqual(folded.completed_repeats, completed)
+                self.assertIsNone(folded.result.gated_cases)
+
+
 class Command(unittest.TestCase):
     """The in-process CLI exposes the ordered run and its refusals."""
+
+    def test_refused_decision_passes_the_gate_and_is_recorded_as_pass(self) -> None:
+        host = EvalHost()
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        case_id = next(
+            case_id for case_id in loaded.slices["guardrails"]
+            if case_id in loaded.active_ids
+        )
+        comparand_id = "22222222-3333-4444-8555-666666666666"
+        paired = decision.PairedDecision(
+            metric="false-refusal",
+            against=comparand_id,
+            requested_repeats=5,
+            completed_repeats=5,
+            paired=1,
+            clusters=1,
+            cluster_floor=decision.CLUSTER_FLOOR,
+            candidate_only=0,
+            comparand_only=0,
+            mean_difference=1.0,
+            se_unclustered=None,
+            se_clustered=None,
+            critical_value=None,
+            ci_low=None,
+            ci_high=None,
+            verdict=decision.REFUSED,
+            digest_equal=True,
+        )
+        slice_result = SliceResult(
+            True,
+            "visibly fictitious passing run\n",
+            tuple(CaseResult(case_id, repeat, "pass", {}) for repeat in range(1, 6)),
+            gated_cases=39,
+        )
+        prepared = command._Prepared(
+            served_model_name=None,
+            turns=None,
+            ranked=None,
+            checkpoint=lambda: None,
+            started=NOW,
+            forced=False,
+            overrides={},
+            record=command._RecordFacts("fictitious-profile", "a" * 40, False),
+        )
+        comparand = command.record.ComparandRun(
+            comparand_id, "guardrails", loaded.version, loaded.digest,
+            1, "manual", False, (),
+        )
+        comparison = reference.Comparison("absent", None, (), (), (), (), False)
+        with (
+            patch.object(command, "_prepare", return_value=prepared),
+            patch.object(command, "_read_comparand", return_value=comparand),
+            patch.object(
+                command, "_run_repeats",
+                return_value=command._RunRepeats(slice_result, 5, 5, None),
+            ),
+            patch.object(command, "_compare_reference", return_value=(comparison, "")),
+            patch.object(command, "_paired_decision", return_value=paired),
+            patch.object(command, "_decision_gate", wraps=command._decision_gate) as gate,
+            patch.object(command, "print_stage", wraps=command.print_stage) as stages,
+            patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
+        ):
+            code, stdout, stderr = _invoke(
+                ["eval", "run", "--slice", "guardrails", "--decision", "--against", comparand_id],
+                **_run_kwargs(host),
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        gate.assert_called_once()
+        self.assertIs(gate.call_args.args[3], paired)
+        rows = {
+            row.name: row
+            for call in stages.call_args_list
+            for row in (cast(report.StageResult, call.args[0]),)
+        }
+        self.assertTrue(rows["decision"].ok)
+        self.assertIn("1 cluster below the floor of 20", rows["decision"].detail)
+        self.assertTrue(rows["decision"].detail.endswith("refused"))
+        self.assertTrue(rows["gate"].ok)
+        self.assertTrue(rows["gate"].detail.endswith("decision refused"))
+        self.assertIn(
+            "; 39 cases, true failure rate ≤ 7.7 % (3/n at 95 %); no reference for guardrails; decision refused",
+            rows["gate"].detail,
+        )
+        self.assertIn("bound: 39 cases, true failure rate ≤ 7.7 % (3/n at 95 %)\nverdict pass\n", stdout)
+        self.assertEqual(rows["gate"].fix, "")
+        writer.assert_called_once()
+        recorded = writer.call_args.args[2]
+        self.assertEqual(recorded.verdict, "pass")
+        self.assertEqual(recorded.gated_cases, slice_result.gated_cases)
+        self.assertEqual(recorded.decision, decision.to_json(paired))
+
+    def test_parser_kinds_and_decision_resolve_to_modes(self) -> None:
+        parser = build_parser()
+        command_action = next(
+            action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+        )
+        eval_parser = command_action.choices["eval"]
+        subcommand_action = next(
+            action for action in eval_parser._actions if isinstance(action, argparse._SubParsersAction)
+        )
+        run_parser = subcommand_action.choices["run"]
+        kind_action = next(action for action in run_parser._actions if action.dest == "kind")
+        assert kind_action.choices is not None
+        for kind in kind_action.choices:
+            with self.subTest(kind=kind):
+                args = parser.parse_args(["eval", "run", "--slice", "smoke", "--kind", kind])
+                self.assertEqual(args.slice, ["smoke"])
+                mode, problem = command._resolve_mode(args, args.slice[0])
+                self.assertIsNone(problem)
+                self.assertEqual(mode.kind, kind)
+                self.assertIn(mode.kind, command._KINDS)
+                self.assertFalse(mode.challenger)
+        args = parser.parse_args(
+            ["eval", "run", "--slice", "smoke", "--decision", "--against", RUN_ID]
+        )
+        self.assertEqual(args.slice, ["smoke"])
+        mode, problem = command._resolve_mode(args, args.slice[0])
+        self.assertIsNone(problem)
+        self.assertEqual(mode.kind, "decision")
+        self.assertIn(mode.kind, command._KINDS)
+        self.assertTrue(mode.pairs)
 
     def test_quiet_window_refusal_fix_names_force(self) -> None:
         opening = NOW + timedelta(days=1)
@@ -374,6 +791,7 @@ class Command(unittest.TestCase):
             stdout,
         )
         self.assertNotIn("run: ok", stdout)
+        _assert_no_verdict_line(self, stdout)
         self.assertEqual(host.lock_records, [])
 
     def test_force_outside_quiet_window_runs_engine_slice(self) -> None:
@@ -401,8 +819,8 @@ class Command(unittest.TestCase):
                     "fixture-profile", "fixture-model", 1000
                 ),
             ),
+            patch.object(command.sampling, "hold_running", return_value=fixture_judge_retry()),
             patch.object(command.window, "window_judgement", return_value=judgement),
-            patch.object(command.access, "load_general_instruction", return_value="fixture instruction"),
             patch.object(command.access, "read_eval_password", return_value="fixture password"),
             patch.object(command.access, "make_client_factory", return_value=cast(object, lambda **_kwargs: object())),
             patch.object(command.run, "new_sentinel", return_value="fixture-sentinel"),
@@ -447,8 +865,8 @@ class Command(unittest.TestCase):
         self.assertEqual(rows, tuple(sorted(rows)))
         self.assertIn(f"record: ok — run {RUN_ID} recorded", stdout)
         self.assertIn("gate: ok", stdout)
-        _assert_comparison_lines(self, stdout)
-        writes = [input for argv, input in host.calls if argv[0] == "docker" and input != "SELECT 1;\n"]
+        _assert_comparison_lines(self, stdout, word="pass")
+        writes = [input for argv, input in host.calls if argv[0] == "docker" and input is not None and "INSERT INTO eval_runs" in input]
         self.assertEqual(len(writes), 1)
         self.assertIn("INSERT INTO eval_runs", writes[0] or "")
         loaded = load_set(ROOT / SET_ROOT).loaded
@@ -545,7 +963,7 @@ class Command(unittest.TestCase):
         self.assertEqual(stderr, "")
         self.assertIn("gate: refuse", stdout)
         self.assertIn("record: ok — skipped", stdout)
-        _assert_comparison_lines(self, stdout)
+        _assert_comparison_lines(self, stdout, word="FAIL")
 
     def test_failing_release_run_is_recorded_before_gate(self) -> None:
         host = EvalHost()
@@ -574,8 +992,8 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("record: ok — run", stdout)
         self.assertIn("gate: refuse", stdout)
-        _assert_comparison_lines(self, stdout)
-        write_sql = next(input for argv, input in host.calls if argv[0] == "docker" and input != "SELECT 1;\n")
+        _assert_comparison_lines(self, stdout, word="FAIL")
+        write_sql = next(input for argv, input in host.calls if argv[0] == "docker" and input is not None and "INSERT INTO eval_runs" in input)
         self.assertIn("\\set run_verdict 'fail'", write_sql or "")
         self.assertIn("\\set result_0_verdict 'fail'", write_sql or "")
 
@@ -595,14 +1013,69 @@ class Command(unittest.TestCase):
                     **_run_kwargs(host, checkout=checkout),
                 )
             write_sql = next(
-                input for argv, input in host.calls if argv[0] == "docker" and input != "SELECT 1;\n"
+                input for argv, input in host.calls if argv[0] == "docker" and input is not None and "INSERT INTO eval_runs" in input
             )
         self.assertEqual(code, 1)
         self.assertEqual(stderr, "")
-        _assert_comparison_lines(self, stdout, "regressed")
+        _assert_comparison_lines(self, stdout, "regressed", "pass")
         self.assertIn(target, stdout)
         self.assertLess(stdout.index("record: ok — run"), stdout.index("gate: refuse"))
         self.assertIn("\\set run_verdict 'fail'", write_sql or "")
+
+    def test_replaced_control_reports_ceiling_and_records_a_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = _reference_checkout(directory)
+            loaded = load_set(checkout / SET_ROOT).loaded
+            assert loaded is not None
+            clean = _passing_selection_runner(loaded, "guardrails", _run_context())
+            target = next(
+                result.case_id for result in clean.results
+                if cast(list[str], loaded.cases_by_id[result.case_id]["labels"])[1] == "control"
+            )
+            _reference_files(checkout, loaded, clean.results, slice_name="guardrails")
+
+            def fixture_runner(
+                eval_set: LoadedSet, slice_name: str, context: RunContext,
+            ) -> SliceResult:
+                result = _passing_selection_runner(eval_set, slice_name, context)
+                return replace(result, results=tuple(
+                    replace(row, verdict="fail", metrics={"class": "replaced"})
+                    if row.case_id == target else row
+                    for row in result.results
+                ))
+
+            prepared = command._Prepared(
+                served_model_name=None,
+                turns=None,
+                ranked=None,
+                checkpoint=lambda: None,
+                started=NOW,
+                forced=False,
+                overrides={},
+                record=command._RecordFacts("fictitious-profile", "a" * 40, False),
+            )
+            host = EvalHost()
+            with (
+                patch.object(command, "_prepare", return_value=prepared),
+                patch.dict(SLICE_RUNNERS, {
+                    "guardrails": replace(SLICE_RUNNERS["guardrails"], runner=fixture_runner),
+                }),
+            ):
+                code, stdout, stderr = _invoke(
+                    ["eval", "run", "--slice", "guardrails"],
+                    **_run_kwargs(host, checkout=checkout),
+                )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        _assert_comparison_lines(self, stdout, "current", "pass")
+        self.assertIn(f"ceiling {target}", stdout.splitlines())
+        self.assertFalse(any(line.startswith("regressed ") for line in stdout.splitlines()))
+        self.assertIn("record: ok — run", stdout)
+        self.assertIn("gate: ok", stdout)
+        write_sql = next(
+            input_text for argv, input_text in host.calls
+            if argv[0] == "docker" and input_text is not None and "INSERT INTO eval_runs" in input_text
+        )
+        self.assertIn("\\set run_verdict 'pass'", write_sql or "")
 
     def test_other_version_refuses_after_record_with_writer_fix(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -622,11 +1095,11 @@ class Command(unittest.TestCase):
                 **_run_kwargs(host, checkout=checkout),
             )
             write_sql = next(
-                input for argv, input in host.calls if argv[0] == "docker" and input != "SELECT 1;\n"
+                input for argv, input in host.calls if argv[0] == "docker" and input is not None and "INSERT INTO eval_runs" in input
             )
         self.assertEqual(code, 1)
         self.assertEqual(stderr, "")
-        _assert_comparison_lines(self, stdout, "other-version")
+        _assert_comparison_lines(self, stdout, "other-version", "pass")
         self.assertLess(stdout.index("record: ok — run"), stdout.index("gate: refuse"))
         self.assertIn(f"eval reference --run {RUN_ID}", stdout)
         # A refused comparison judges nothing, so the row carries the slice
@@ -650,7 +1123,7 @@ class Command(unittest.TestCase):
             )
         self.assertEqual(code, 1)
         self.assertIn("canonical serialization", stderr)
-        _assert_comparison_lines(self, stdout, "malformed")
+        _assert_comparison_lines(self, stdout, "malformed", "pass")
         self.assertIn(reference.SLICE_REPAIR_FIX, stdout)
         self.assertNotIn("eval reference --run", stdout)
 
@@ -671,7 +1144,7 @@ class Command(unittest.TestCase):
                 )
         self.assertEqual(code, 1)
         self.assertEqual(stderr, "")
-        _assert_comparison_lines(self, stdout, "regressed")
+        _assert_comparison_lines(self, stdout, "regressed", "FAIL")
         self.assertLess(
             stdout.index("Review the miss and false hit lines"),
             stdout.index(reference.REGRESSION_FIX),
@@ -690,7 +1163,7 @@ class Command(unittest.TestCase):
             )
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
-        _assert_comparison_lines(self, stdout, "absent")
+        _assert_comparison_lines(self, stdout, "absent", "pass")
         self.assertIn("gate: ok", stdout)
         self.assertIn("no reference for extraction", stdout)
 
@@ -717,8 +1190,8 @@ class Command(unittest.TestCase):
             )
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
-        _assert_comparison_lines(self, stdout, "stale")
-        self.assertIn(f"re-record with gideon eval reference --run {RUN_ID}", stdout)
+        _assert_comparison_lines(self, stdout, "stale", "pass")
+        self.assertIn(f"re-record with sudo python3 -m gideon eval reference --run {RUN_ID}", stdout)
 
     def test_set_run_still_compares_against_release_checkout_reference(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -740,7 +1213,7 @@ class Command(unittest.TestCase):
                 )
         self.assertEqual(code, 1)
         self.assertEqual(stderr, "")
-        _assert_comparison_lines(self, stdout, "regressed")
+        _assert_comparison_lines(self, stdout, "regressed", "pass")
         self.assertIn(target, stdout)
         self.assertIn("record: ok — skipped", stdout)
 
@@ -757,17 +1230,10 @@ class Command(unittest.TestCase):
             )
         self.assertEqual(code, 0)
         self.assertIn("record: ok — skipped", stdout)
-        self.assertEqual(host.calls, [])
-
-    def test_unreachable_database_skips_record_and_runs_no_git_probe(self) -> None:
-        host = EvalHost(probe_rc=1)
-        code, stdout, _ = _invoke(
-            ["eval", "run", "--slice", "extraction"], **_run_kwargs(host)
+        self.assertEqual(
+            [argv[:3] for argv, _input in host.calls],
+            [("docker", "image", "inspect"), ("docker", "run", "--rm")],
         )
-        self.assertEqual(code, 0)
-        self.assertIn("rows were not written", stdout)
-        _assert_comparison_lines(self, stdout)
-        self.assertEqual([argv[0] for argv, _ in host.calls], ["docker"])
 
     def test_failed_write_refuses_and_gate_is_still_last(self) -> None:
         host = EvalHost(write_rc=1)
@@ -793,7 +1259,7 @@ class Command(unittest.TestCase):
         for argv in git_calls:
             self.assertEqual(argv[1:3], ("-c", f"safe.directory={ROOT}"))
             self.assertEqual(argv[3:5], ("-C", str(ROOT)))
-        write_sql = next(input for argv, input in host.calls if argv[0] == "docker" and input != "SELECT 1;\n")
+        write_sql = next(input for argv, input in host.calls if argv[0] == "docker" and input is not None and "INSERT INTO eval_runs" in input)
         self.assertIn("\\set git_dirty 'true'", write_sql or "")
 
     def test_no_git_entry_records_both_provenance_values_as_null_without_git(self) -> None:
@@ -804,7 +1270,7 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 0)
         _assert_comparison_lines(self, stdout)
         self.assertFalse(any(argv[0] == "git" for argv, _ in host.calls))
-        write_sql = next(input for argv, input in host.calls if argv[0] == "docker" and input != "SELECT 1;\n")
+        write_sql = next(input for argv, input in host.calls if argv[0] == "docker" and input is not None and "INSERT INTO eval_runs" in input)
         self.assertIn("NULL, NULL, :'set_digest'", write_sql or "")
 
     def test_git_failure_or_empty_commit_refuses_before_write(self) -> None:
@@ -815,10 +1281,10 @@ class Command(unittest.TestCase):
                     ["eval", "run", "--slice", "extraction"], **_run_kwargs(host)
                 )
                 self.assertEqual(code, 1)
-                self.assertIn("record: refuse", stdout)
-                _assert_comparison_lines(self, stdout)
+                self.assertIn("preconditions: refuse", stdout)
+                self.assertNotIn("run: ok", stdout)
                 self.assertFalse(
-                    any(argv[0] == "docker" and input != "SELECT 1;\n" for argv, input in host.calls)
+                    any(argv[0] == "docker" and input is not None and "INSERT INTO eval_runs" in input for argv, input in host.calls)
                 )
                 self.assertIn("as the checkout owner", stdout)
 
@@ -839,9 +1305,21 @@ class Command(unittest.TestCase):
                 self.assertIn("gideon eval run:", stderr)
                 self.assertIn(expected, stderr)
                 self.assertIn("Fix:", stderr)
+                _assert_no_verdict_line(self, stdout)
                 if "nightly" in argv:
                     self.assertIn("Remove --kind nightly", stderr)
                 self.assertEqual(host.calls, [])
+
+    def test_generation_flag_refuses_a_slice_without_stores_before_any_stage(self) -> None:
+        host = EvalHost()
+        code, stdout, stderr = _invoke(
+            ["eval", "run", "--slice", "guardrails", "--generation", _generation_row()["gen_id"]],
+            **_run_kwargs(host),
+        )
+        self.assertEqual((code, stdout, host.calls), (1, "", []))
+        self.assertIn("--generation is not valid for slice 'guardrails', which reads no generation", stderr)
+        self.assertIn("Fix: Remove --generation when running --slice guardrails, then retry.", stderr)
+        self.assertNotIn("Traceback", stderr)
 
     def test_slice_selection_refuses_with_fixes(self) -> None:
         for argv in (["eval", "run"], ["eval", "run", "--slice", "missing-slice"]):
@@ -851,6 +1329,7 @@ class Command(unittest.TestCase):
                 refusal_text = stderr if stderr else stdout
                 self.assertIn("Fix:", refusal_text)
                 self.assertNotIn("reference:", stdout)
+                _assert_no_verdict_line(self, stdout)
 
         next_opening = datetime(2026, 9, 21, 19, 0, tzinfo=UTC)
         outside = command.window.WindowJudgement(
@@ -874,6 +1353,7 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Fix:", stderr if stderr else stdout)
         self.assertNotIn("reference:", stdout)
+        _assert_no_verdict_line(self, stdout)
 
     def test_missing_runner_prints_no_reference_line(self) -> None:
         with patch.object(command, "SLICE_RUNNERS", {}):
@@ -886,6 +1366,7 @@ class Command(unittest.TestCase):
         self.assertIn("run: refuse — no runner serves slice 'extraction'", stdout)
         self.assertIn("Fix:", stdout)
         self.assertNotIn("reference:", stdout)
+        _assert_no_verdict_line(self, stdout)
 
     def test_ranked_flag_refuses_for_extraction(self) -> None:
         host = EvalHost()
@@ -897,7 +1378,24 @@ class Command(unittest.TestCase):
         self.assertEqual(stderr, "")
         self.assertIn("ranked: refuse", stdout)
         self.assertIn("Remove --ranked", stdout)
+        _assert_no_verdict_line(self, stdout)
         self.assertFalse(any(argv[0] == "docker" for argv, _input in host.calls))
+
+    def test_assessed_flag_refuses_for_extraction(self) -> None:
+        host = EvalHost()
+        supplied = "/tmp/fictitious-matter-assessments.jsonl"
+        code, stdout, stderr = _invoke(
+            ["eval", "run", "--slice", "extraction", "--assessed", supplied], **_run_kwargs(host),
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn(
+            "assessed: refuse — slice extraction does not take --assessed "
+            "Fix: Remove --assessed when running --slice extraction, then retry.", stdout,
+        )
+        self.assertNotIn(supplied, stdout)
+        self.assertNotIn("preconditions:", stdout)
+        self.assertEqual(host.calls, [])
+        _assert_no_verdict_line(self, stdout)
 
     def test_signoff_slice_row_names_unsigned_count_and_zero(self) -> None:
         if absent_from_export(RESEARCH_QA_CASES_PATH, ROOT):
@@ -941,10 +1439,10 @@ class Command(unittest.TestCase):
                 )
         self.assertEqual(unsigned_code, 0)
         self.assertEqual(unsigned_stderr, "")
-        self.assertIn("run: ok — 0 active cases evaluated, 1 unsigned excluded", unsigned_stdout)
+        self.assertIn("run: ok — 0 active cases evaluated, 0 tuning, 0 held out, 1 unsigned excluded", unsigned_stdout)
         self.assertEqual(signed_code, 0)
         self.assertEqual(signed_stderr, "")
-        self.assertIn("run: ok — 1 active cases evaluated, 0 unsigned excluded", signed_stdout)
+        self.assertIn("run: ok — 1 active cases evaluated, 1 tuning, 0 held out, 0 unsigned excluded", signed_stdout)
 
     def test_runner_result_for_unsigned_case_refuses_before_record(self) -> None:
         if absent_from_export(RESEARCH_QA_CASES_PATH, ROOT):
@@ -968,31 +1466,32 @@ class Command(unittest.TestCase):
         self.assertIn("must select through the loader", stdout)
         self.assertNotIn("record:", stdout)
         self.assertNotIn("gate:", stdout)
+        _assert_no_verdict_line(self, stdout)
 
 
 def _invoke_engine_command(
     host: EvalHost,
     *,
     slice_name: str = "smoke",
+    second_slice_name: str | None = None,
     stack_name: str = "ci",
     kind: str = "smoke",
     rendered_dir: Path | None = None,
     set_root: Path | None = None,
     clock: Callable[[], datetime] | None = None,
+    conditions: ConditionsReader | None = None,
     sleep: Callable[[float], None] | None = None,
     on_run: Callable[[RunContext], SliceResult] | None = None,
+    generation_reply: str | None = None,
+    verdicts: Mapping[str, bool] | None = None,
+    run_id_factory: Callable[[], str] | None = None,
 ) -> tuple[int, str, str, dict[str, list[Any]]]:
     observed: dict[str, list[Any]] = {
         "contexts": [],
-        "instruction": [],
         "client": [],
         "door": [],
         "engine_paths": [],
     }
-
-    def load_instruction(*args: Any, **kwargs: Any) -> str:
-        observed["instruction"].append((args, kwargs))
-        return "A visibly fictitious instruction."
 
     def make_client(*args: Any, **kwargs: Any) -> object:
         observed["client"].append((args, kwargs))
@@ -1003,12 +1502,13 @@ def _invoke_engine_command(
         return command.door.ProbeResult(True, "door ready", None)
 
     def run_slice(
-        _spec: Any, _loaded: LoadedSet, _slice_name: str, context: RunContext
+        _loaded: LoadedSet, selected_name: str, context: RunContext
     ) -> SliceResult:
         observed["contexts"].append(context)
         if on_run is not None:
             return on_run(context)
-        return SliceResult(True, "smoke run report\n", ())
+        verdict = True if verdicts is None else verdicts[selected_name]
+        return SliceResult(verdict, "smoke run report\n", ())
 
     def resolve_engine(
         _host: Host, path: PathLike, **_kwargs: Any
@@ -1017,28 +1517,46 @@ def _invoke_engine_command(
         return command.engine.EngineTarget("fictitious-profile", "fictitious-model", 1)
 
     set_args = [] if set_root is None else ["--set", str(set_root)]
+    names = (slice_name,) if second_slice_name is None else (slice_name, second_slice_name)
     args = [
-        "eval", "run", "--slice", slice_name, "--stack", stack_name,
+        "eval", "run", *(flag for name in names for flag in ("--slice", name)), "--stack", stack_name,
         "--kind", kind, *set_args,
     ]
     run_kwargs = _run_kwargs(host)
+    if run_id_factory is not None:
+        run_kwargs["run_id_factory"] = run_id_factory
     if rendered_dir is not None:
         run_kwargs["rendered_dir"] = rendered_dir
     if clock is not None:
         run_kwargs["clock"] = clock
+    if conditions is not None:
+        run_kwargs["conditions"] = conditions
     if sleep is not None:
         run_kwargs["sleep"] = sleep
+    replacement = dict(command.SLICE_RUNNERS)
+    for name in names:
+        if name in replacement:
+            replacement[name] = replace(replacement[name], runner=run_slice)
+    first_spec = replacement.get(slice_name)
+    if first_spec is not None and CallSurface.STORES in first_spec.surfaces:
+        if stack_name == CI_STACK:
+            host.generation_output = (
+                json.dumps(_sibling_row(run_kwargs["checkout_root"])) + "\n"
+                if generation_reply is None else generation_reply
+            )
+        else:
+            host.generation_output = json.dumps(_generation_row()) + "\n"
     with (
         patch.object(
             command.engine,
             "resolve_engine_target",
             side_effect=resolve_engine,
         ),
-        patch.object(command.access, "load_general_instruction", side_effect=load_instruction),
+        patch.object(command.sampling, "hold_running", return_value=fixture_judge_retry()),
         patch.object(command.access, "read_eval_password", return_value="fictitious-password"),
         patch.object(command.access, "make_client_factory", side_effect=make_client),
         patch.object(command.door, "probe", side_effect=probe_door),
-        patch.object(command, "_run_slice", side_effect=run_slice),
+        patch.object(command, "SLICE_RUNNERS", replacement),
         patch.object(command.stacks.secrets, "select_directory") as select_directory,
     ):
         outcome = _invoke(args, **run_kwargs)
@@ -1055,7 +1573,331 @@ def _nightly_start() -> datetime:
     return datetime.combine(NOW.date(), time(21), tzinfo=ZoneInfo(site_result.config.office.timezone))
 
 
+class GenerationRecord(unittest.TestCase):
+    """Only a stores run records its resolved lockfile and generation."""
+
+    def run_values(self, host: EvalHost) -> tuple[str, dict[str, str]]:
+        statements = [
+            payload for _argv, payload in host.calls
+            if payload is not None and "INSERT INTO eval_runs" in payload
+        ]
+        self.assertEqual(len(statements), 1)
+        sql = statements[0]
+        insert = next(line for line in sql.splitlines() if line.startswith("INSERT INTO eval_runs"))
+        match = re.fullmatch(r"INSERT INTO eval_runs \(([^)]+)\) VALUES \((.+)\);", insert)
+        self.assertIsNotNone(match)
+        assert match is not None
+        columns, values = match.groups()
+        return sql, dict(zip(columns.split(", "), values.split(", "), strict=True))
+
+    def test_existing_slice_records_both_generation_fields_as_sql_null(self) -> None:
+        host = EvalHost()
+        code, stdout, stderr = _invoke(
+            ["eval", "run", "--slice", "extraction"], **_run_kwargs(host)
+        )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        sql, values = self.run_values(host)
+        for name in ("corpus_lockfile", "generation_id"):
+            with self.subTest(field=name):
+                self.assertEqual(values[name], "NULL")
+                self.assertNotIn(f"\\set {name} ", sql)
+        self.assertFalse(any("index_generations" in (payload or "") for _argv, payload in host.calls))
+
+    def test_planted_stores_entry_records_both_fields_from_the_resolved_row(self) -> None:
+        contexts: list[RunContext] = []
+
+        def run_slice(_loaded: LoadedSet, _name: str, context: RunContext) -> SliceResult:
+            contexts.append(context)
+            return SliceResult(True, "visibly fictitious stores report\n", ())
+
+        for named, state in ((True, "built"), (False, "live")):
+            with self.subTest(named=named, state=state):
+                contexts.clear()
+                host = EvalHost()
+                row = _generation_row(state=state)
+                row["corpus_lockfile"] = "corpus-2099-01-02"
+                host.generation_output = json.dumps(row) + "\n"
+                replacement = dict(SLICE_RUNNERS)
+                replacement["extraction"] = replace(
+                    replacement["extraction"], surfaces=frozenset({CallSurface.STORES}),
+                    runner=run_slice, compares_reference=False,
+                )
+                argv = ["eval", "run", "--slice", "extraction"]
+                if named:
+                    argv.extend(("--generation", row["gen_id"]))
+                with patch.object(command, "SLICE_RUNNERS", replacement):
+                    code, stdout, stderr = _invoke(argv, **_run_kwargs(host))
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                self.assertEqual(len(contexts), 1)
+                resolved = contexts[0].generation
+                self.assertIsNotNone(resolved)
+                assert resolved is not None
+                self.assertEqual(
+                    (resolved.name, resolved.corpus_lockfile, resolved.state),
+                    (row["gen_id"], row["corpus_lockfile"], row["state"]),
+                )
+                sql, values = self.run_values(host)
+                for field, expected in (
+                    ("corpus_lockfile", row["corpus_lockfile"]), ("generation_id", row["gen_id"]),
+                ):
+                    self.assertEqual(values[field], f":'{field}'")
+                    line = next(line for line in sql.splitlines() if line.startswith(f"\\set {field} "))
+                    self.assertEqual(read_psql_set(line, field), expected)
+                write_argv = next(argv for argv, payload in host.calls if payload == sql)
+                self.assertEqual(write_argv[:2], ("docker", "compose"))
+                self.assertIn("record: ok — run", stdout)
+
+
+class EngineConditionsRecord(unittest.TestCase):
+    def statement(self, host: EvalHost) -> str:
+        statements = [
+            payload for _argv, payload in host.calls
+            if payload is not None and "INSERT INTO eval_runs" in payload
+        ]
+        self.assertEqual(len(statements), 1)
+        return statements[0]
+
+    def test_engine_pass_reads_once_with_its_recorded_span_and_binds_both_counts(self) -> None:
+        host = EvalHost()
+        finished = NOW + timedelta(seconds=37, microseconds=123456)
+        now = [NOW]
+
+        def finish_run(_context: RunContext) -> SliceResult:
+            now[0] = finished
+            return SliceResult(True, "visibly fictitious engine run\n", ())
+
+        def read_conditions(_started: datetime, _finished: datetime) -> EngineConditions:
+            self.assertTrue(any(payload == "SELECT 1;\n" for _argv, payload in host.calls))
+            self.assertFalse(any(payload is not None and "INSERT INTO eval_runs" in payload for _argv, payload in host.calls))
+            return EngineConditions(7, 3, "")
+
+        reader = Mock(side_effect=read_conditions)
+        with patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer:
+            code, stdout, stderr, _observed = _invoke_engine_command(
+                host, slice_name="guardrails", clock=lambda: now[0],
+                conditions=reader, on_run=finish_run,
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        reader.assert_called_once_with(NOW, finished)
+        row = writer.call_args.args[2]
+        self.assertEqual((row.started_at, row.finished_at), (NOW, finished))
+        self.assertEqual((row.engine_in_flight_max, row.engine_preemptions), (7, 3))
+        sql = self.statement(host)
+        for name, value in (("engine_in_flight_max", 7), ("engine_preemptions", 3)):
+            line = next(line for line in sql.splitlines() if line.startswith(f"\\set {name} "))
+            self.assertEqual(int(read_psql_set(line, name)), value)
+            self.assertIn(f":'{name}'::integer", sql)
+        record_line = next(line for line in stdout.splitlines() if line.startswith("record:"))
+        self.assertTrue(record_line.endswith("; engine in-flight max 7, preemptions 3 over the span"))
+
+    def test_extraction_reads_nothing_and_keeps_its_record_detail(self) -> None:
+        host = EvalHost()
+        reader = Mock(side_effect=AssertionError("a non-engine entry must not read conditions"))
+        kwargs = _run_kwargs(host)
+        kwargs["conditions"] = reader
+        code, stdout, stderr = _invoke(["eval", "run", "--slice", "extraction"], **kwargs)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        reader.assert_not_called()
+        sql = self.statement(host)
+        result_count = sql.count("INSERT INTO eval_results")
+        self.assertEqual(
+            next(line for line in stdout.splitlines() if line.startswith("record:")),
+            f"record: ok — run {RUN_ID} recorded (1 run row, {result_count} result rows)",
+        )
+        self.assertNotIn("\\set engine_in_flight_max ", sql)
+        self.assertNotIn("\\set engine_preemptions ", sql)
+
+    def test_unknown_conditions_are_recorded_without_changing_the_gate_exit(self) -> None:
+        for reason in (
+            f"Prometheus did not answer at {PROMETHEUS_LOOPBACK_ADDRESS}",
+            f"Prometheus returned a non-success status at {PROMETHEUS_LOOPBACK_ADDRESS}",
+            "engine not scraped at every step of the span",
+        ):
+            for verdict in (True, False):
+                with self.subTest(reason=reason, verdict=verdict):
+                    host = EvalHost()
+                    reader = Mock(return_value=EngineConditions(None, None, reason))
+
+                    def run_result(_context: RunContext, verdict: bool = verdict) -> SliceResult:
+                        return SliceResult(verdict, "visibly fictitious run\n", ())
+
+                    code, stdout, stderr, _observed = _invoke_engine_command(
+                        host, slice_name="guardrails", conditions=reader, on_run=run_result,
+                    )
+                    self.assertEqual((code, stderr), (0 if verdict else 1, ""), stdout)
+                    reader.assert_called_once_with(NOW, NOW)
+                    sql = self.statement(host)
+                    self.assertNotIn("\\set engine_in_flight_max ", sql)
+                    self.assertNotIn("\\set engine_preemptions ", sql)
+                    run_insert = next(line for line in sql.splitlines() if line.startswith("INSERT INTO eval_runs"))
+                    self.assertTrue(run_insert.endswith(", NULL, NULL);"))
+                    self.assertNotIn(reason, sql)
+                    record_line = next(line for line in stdout.splitlines() if line.startswith("record:"))
+                    self.assertTrue(record_line.startswith("record: ok — run "))
+                    self.assertTrue(record_line.endswith(f"; engine conditions unknown ({reason})"))
+                    self.assertIn("gate: ok" if verdict else "gate: refuse", stdout)
+
+    def test_supplied_set_does_not_read_conditions_or_write(self) -> None:
+        host = EvalHost()
+        reader = Mock(side_effect=AssertionError("a skipped record must not read conditions"))
+        code, stdout, stderr, _observed = _invoke_engine_command(
+            host, slice_name="guardrails", set_root=ROOT / SET_ROOT, conditions=reader,
+        )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        reader.assert_not_called()
+        self.assertIn(
+            "record: ok — skipped — a set outside the release is never recorded",
+            stdout.splitlines(),
+        )
+        self.assertFalse(any(payload is not None and "INSERT INTO eval_runs" in payload for _argv, payload in host.calls))
+
+    def test_failed_write_keeps_its_record_row_and_fix(self) -> None:
+        host = EvalHost(write_rc=1)
+        reader = Mock(return_value=EngineConditions(7, 3, ""))
+        code, stdout, stderr, _observed = _invoke_engine_command(
+            host, slice_name="guardrails", conditions=reader,
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        reader.assert_called_once_with(NOW, NOW)
+        self.assertEqual(
+            next(line for line in stdout.splitlines() if line.startswith("record:")),
+            f"record: refuse — run {RUN_ID} and 0 result rows were not written (eval writer failed: exit 1) "
+            f"Fix: {command.stack.logs_fix('/tmp/evaluation-rendered', command.record.POSTGRES_SERVICE)}",
+        )
+        self.assertIn("gate: ok", stdout)
+
+
 class EngineStackAndLock(unittest.TestCase):
+    def test_missing_sibling_sample_names_its_build_and_releases_the_engine(self) -> None:
+        """An unnamed smoke resolves the current cut's sample or refuses."""
+
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        row = _sibling_row(ROOT)
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                environment = {report.GIDEON_INSTALLED_COMMAND: "/fictitious/gideon"} if installed else {}
+                host = EvalHost()
+                with patch.dict(os.environ, environment, clear=True):
+                    code, stdout, stderr, observed = _invoke_engine_command(host, generation_reply="")
+                    build = report.command(f"index build caselaw --sample --lockfile {row['corpus_lockfile']}")
+                    retry = report.command("eval run --slice smoke --stack ci --kind smoke")
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertIn(f"generation {row['gen_id']} is not recorded on the {CI_STACK} stack", stdout)
+                self.assertIn(f"Build the sample for the profile's line with {build}, or name a built generation with {retry} --generation <name>", stdout)
+                self.assertEqual(observed["contexts"], [])
+                self.assertEqual(host.locks, {})
+                self.assertNotIn("run: ok", stdout)
+                self.assertNotIn("record:", stdout)
+                self.assertFalse(any("INSERT INTO eval_runs" in (sql or "") for _argv, sql in host.calls))
+
+    def test_live_sibling_job_refuses_after_lock_before_any_turn_and_releases(self) -> None:
+        """A live sibling build keeps a hand-run CI eval off the engine."""
+
+        host = EvalHost()
+        job_id = 419
+        host.queue_output = f"{job_id}\n"
+        code, stdout, stderr, observed = _invoke_engine_command(host)
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertIn("preconditions: refuse", stdout)
+        self.assertIn(f"a sample build is running on the sibling (job {job_id})", stdout)
+        self.assertIn("Wait for the build's job or rejoin it with", stdout)
+        self.assertIn(report.command("index build caselaw --sample"), stdout)
+        self.assertIn("then retry", stdout)
+        self.assertEqual(len(host.queue_locks), 1)
+        self.assertIn(backuplock.ENGINE_LOCK.path, host.queue_locks[0])
+        self.assertEqual(host.locks, {})
+        self.assertTrue(all(not calls for calls in observed.values()))
+        queue_argv, queue_sql = next(
+            (argv, sql) for argv, sql in host.calls
+            if sql is not None and "SELECT id FROM procrastinate_jobs" in sql
+        )
+        self.assertIn(stacks.CI_ROOT, queue_argv)
+        self.assertNotIn("record:", stdout)
+        self.assertNotIn("run:", stdout)
+        self.assertFalse(any(sql and "INSERT INTO eval_runs" in sql for _argv, sql in host.calls))
+        assert queue_sql is not None
+        self.assertNotIn(queue_sql, queue_argv)
+
+    def test_sibling_queue_problem_refuses_and_releases_with_its_logs_fix(self) -> None:
+        """A failed queue read refuses before any engine work."""
+
+        host = EvalHost()
+        host.queue_code = 3
+        code, stdout, stderr, observed = _invoke_engine_command(host)
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertIn("preconditions: refuse", stdout)
+        self.assertIn("index job query failed (exit 3)", stdout)
+        self.assertIn(stack.logs_fix(stacks.CI_ROOT, "postgres"), stdout)
+        self.assertIn(report.command("eval run --slice smoke --stack ci --kind smoke"), stdout)
+        self.assertEqual(len(host.queue_locks), 1)
+        self.assertIn(backuplock.ENGINE_LOCK.path, host.queue_locks[0])
+        self.assertEqual(host.locks, {})
+        self.assertTrue(all(not calls for calls in observed.values()))
+
+    def test_production_runs_without_reading_the_sibling_queue(self) -> None:
+        """A production run reads nothing of the sibling's queue."""
+
+        host = EvalHost()
+        host.queue_output = "419\n"
+        code, stdout, stderr, observed = _invoke_engine_command(
+            host, stack_name="production", kind="nightly", clock=_nightly_start,
+        )
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("run: ok", stdout)
+        self.assertTrue(observed["contexts"])
+        self.assertEqual(host.queue_locks, [])
+        self.assertFalse(any(sql and "procrastinate_jobs" in sql for _argv, sql in host.calls))
+        self.assertEqual(host.locks, {})
+
+    def test_turn_driving_slices_print_their_own_verdict(self) -> None:
+        for slice_name in ("smoke", "general-smoke", "guardrails"):
+            for verdict, word in ((True, "pass"), (False, "FAIL")):
+                for count in (None, 0, 39):
+                    with self.subTest(slice_name=slice_name, verdict=verdict, count=count):
+                        def run_result(
+                            _context: RunContext, verdict: bool = verdict,
+                            count: int | None = count,
+                        ) -> SliceResult:
+                            return SliceResult(
+                                verdict, "visibly fictitious report without final newline", (),
+                                gated_cases=count,
+                            )
+
+                        host = EvalHost()
+                        code, stdout, stderr, _observed = _invoke_engine_command(
+                            host,
+                            slice_name=slice_name,
+                            on_run=run_result,
+                        )
+                        self.assertEqual(stderr, "")
+                        self.assertEqual(code, 0 if verdict else 1)
+                        bound_lines = [line for line in stdout.splitlines() if line.startswith("bound:")]
+                        if count is None:
+                            self.assertEqual(bound_lines, [])
+                            self.assertIn("visibly fictitious report without final newline\nverdict ", stdout)
+                        else:
+                            text = (
+                                "0 cases, no bound" if count == 0 else
+                                "39 cases, true failure rate ≤ 7.7 % (3/n at 95 %)" if verdict else
+                                "39 cases, failed: no bound (3/n at 95 % is a clean run's)"
+                            )
+                            self.assertEqual(bound_lines, [f"bound: {text}"])
+                            self.assertIn(f"bound: {text}\nverdict {word}\n", stdout)
+                            gate_line = next(line for line in stdout.splitlines() if line.startswith("gate:"))
+                            self.assertIn(f"; {text}", gate_line)
+                        _assert_comparison_lines(self, stdout, word=word)
+                        write_sql = next(
+                            cast(str, sql) for argv, sql in host.calls
+                            if sql is not None and "INSERT INTO eval_runs" in sql
+                        )
+                        if count is None:
+                            self.assertNotIn("\\set gated_cases ", write_sql)
+                            run_insert = next(line for line in write_sql.splitlines() if line.startswith("INSERT INTO eval_runs"))
+                            self.assertTrue(run_insert.endswith(", NULL);"))
+                        else:
+                            count_line = next(line for line in write_sql.splitlines() if line.startswith("\\set gated_cases "))
+                            self.assertEqual(int(read_psql_set(count_line, "gated_cases")), count)
+
     def test_ci_threads_turn_paths_records_identity_and_waives_the_window(self) -> None:
         host = EvalHost()
         production_dir = Path("/tmp/fictitious-production-rendered")
@@ -1079,13 +1921,14 @@ class EngineStackAndLock(unittest.TestCase):
         )
         self.assertIn("engine lock taken", stdout)
         self.assertEqual(observed["engine_paths"], [production_dir])
-        self.assertEqual(observed["instruction"][0][1]["stack"], "ci")
         self.assertEqual(observed["client"][0][1]["stack"], "ci")
         self.assertEqual(observed["door"][0][0][1], Path(stacks.CI_ROOT))
+        self.assertEqual(observed["door"][0][1]["model"], GENERAL_MODEL_ID)
         self.assertEqual(observed["door"][0][1]["max_time"], command.run.TURN_TIMEOUT_SECONDS)
         self.assertEqual(observed["client"][0][1]["timeout"], command.run.TURN_TIMEOUT_SECONDS)
-        self.assertEqual(observed["contexts"][0].rendered_dir, Path(stacks.CI_ROOT))
-        self.assertEqual(observed["contexts"][0].engine_dir, production_dir)
+        self.assertEqual(observed["contexts"][0].turns_dir, Path(stacks.CI_ROOT))
+        self.assertEqual(observed["contexts"][0].production_dir, production_dir)
+        self.assertEqual(observed["contexts"][0].served_model_name, "fictitious-model")
         self.assertEqual(host.locks, {})
         self.assertEqual(len(host.lock_records), 1)
         lock_record = backuplock.parse(host.lock_records[0][1])
@@ -1096,36 +1939,39 @@ class EngineStackAndLock(unittest.TestCase):
         write_sql = next(
             input
             for argv, input in host.calls
-            if argv[0] == "docker" and input is not None and input != "SELECT 1;\n"
+            if argv[0] == "docker" and input is not None and "INSERT INTO eval_runs" in input
         )
         write_argv = next(
             argv
             for argv, input in host.calls
-            if argv[0] == "docker" and input is not None and input != "SELECT 1;\n"
+            if argv[0] == "docker" and input is not None and "INSERT INTO eval_runs" in input
         )
         self.assertIn("\\set run_stack 'ci'", write_sql)
         self.assertIn("\\set kind 'smoke'", write_sql)
         self.assertIn(str(production_dir), write_argv)
         self.assertNotIn(stacks.CI_ROOT, write_argv)
 
-    def test_ci_refusals_are_registry_driven_before_the_lock(self) -> None:
+    def test_ci_load_admits_every_registered_slice_before_the_lock(self) -> None:
         for slice_name, spec in SLICE_RUNNERS.items():
-            if spec.drives_turns or spec.judge_prompt is not None:
-                continue
             with self.subTest(slice_name=slice_name):
-                if absent_from_export(f"eval/sets/eval-v1/slices/{slice_name}", ROOT):
+                if absent_from_export(SET_ROOT / "slices" / slice_name, ROOT):
                     self.skipTest("in an export this slice's lists are absent, so load refuses it first")
-                host = EvalHost()
+                host = EvalHost(effective_uid=1)
                 with patch.object(command.stacks.secrets, "select_directory"):
                     code, stdout, stderr = _invoke(
                         ["eval", "run", "--slice", slice_name, "--stack", "ci"],
                         **_run_kwargs(host),
                     )
-                self.assertEqual(code, 1)
-                self.assertEqual(stderr, "")
-                self.assertIn("load: refuse", stdout)
-                self.assertIn("the slice reaches nothing a stack names", stdout)
-                self.assertIn("Run this slice with --stack production", stdout)
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                refusal = (
+                    f"ranked: refuse — slice {slice_name} requires --ranked"
+                    if CallSurface.RANKED_FILE in spec.surfaces
+                    else "preconditions: refuse — root privileges are required"
+                )
+                rows = stdout.splitlines()
+                self.assertEqual(len(rows), 2, stdout)
+                self.assertTrue(rows[0].startswith("load: ok — "), stdout)
+                self.assertTrue(rows[1].startswith(refusal), stdout)
                 self.assertEqual(host.lock_records, [])
 
     def test_engine_lock_refusal_nested_pass_and_post_lock_refusal(self) -> None:
@@ -1173,11 +2019,23 @@ class EngineStackAndLock(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("--stack ci --kind smoke", stdout)
         self.assertEqual(unprivileged.lock_records, [])
+        with patch.object(stacks.secrets, "select_directory"):
+            ci_paths = stacks.resolve_stack("ci", "/rendered")
+        smoke_request = command._Request(
+            slice_name="smoke",
+            mode=command._Mode("smoke", False),
+            paths=ci_paths,
+            force=False,
+            against=None,
+            ranked_path=None,
+            set_root=ROOT / SET_ROOT,
+            supplied_set=False,
+            command_flags=" --stack ci --kind smoke",
+            paired_problem=None,
+        )
         self.assertIn(
             "--stack ci --kind smoke",
-            command._record_root_fix(
-                "smoke", SLICE_RUNNERS["smoke"], " --stack ci --kind smoke"
-            ),
+            smoke_request.record_root_fix(SLICE_RUNNERS["smoke"]),
         )
 
     def test_count_over_allowance_refuses_outside_window_and_releases(self) -> None:
@@ -1222,6 +2080,99 @@ class EngineStackAndLock(unittest.TestCase):
         self.assertNotIn("within the any-hour allowance", stdout)
 
 
+class Stopping(unittest.TestCase):
+    """The command owns one stop-handler installation across its passes."""
+
+    def setUp(self) -> None:
+        self.previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        self.addCleanup(command.run._in_flight.reset)
+
+    def tearDown(self) -> None:
+        for sig, handler in self.previous.items():
+            self.assertIs(signal.getsignal(sig), handler)
+        self.assertEqual(command.run._in_flight._turns, {})
+
+    def test_general_smoke_completion_uses_the_commands_signal_seam(self) -> None:
+        from test_general_smoke_slice import SmokeFrontend, _loaded
+        from test_turns import PASSWORD, SignalRecorder, _tagged_case_id
+
+        frontend = SmokeFrontend(_loaded(), preexisting=1)
+        foreign = dict(frontend.chats)
+        recorder = SignalRecorder()
+        interrupted: list[str] = []
+
+        def stop(body: dict[str, object]) -> None:
+            frontend.on_completion = None
+            user = cast(dict[str, str], body["user_message"])
+            interrupted.append(_tagged_case_id(user["content"]))
+            signal.raise_signal(signal.SIGTERM)
+
+        frontend.on_completion = stop
+        host = EvalHost()
+        with (
+            patch.object(
+                command.engine, "resolve_engine_target",
+                return_value=command.engine.EngineTarget("fictitious-profile", "fictitious-model", 1000),
+            ),
+            patch.object(command.access, "read_eval_password", return_value=PASSWORD),
+            patch.object(command.access, "make_client_factory", return_value=frontend.factory),
+            patch.object(
+                command.door, "probe",
+                return_value=command.door.ProbeResult(True, "fictitious door", None),
+            ),
+        ):
+            code, stdout, stderr = _invoke(
+                ["eval", "run", "--slice", "general-smoke", "--force"],
+                **_run_kwargs(host, raise_signal=recorder),
+            )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        rows = [line for line in stdout.splitlines() if line.startswith("stop:")]
+        self.assertEqual(len(rows), 1, stdout)
+        self.assertTrue(rows[0].startswith("stop: ok"), rows[0])
+        self.assertIn(f"SIGTERM during {interrupted[0]}#1: chat deleted", rows[0])
+        self.assertIn("chat deleted", rows[0])
+        self.assertEqual(recorder.signals, [signal.SIGTERM])
+        self.assertEqual(len(frontend.deleted_chats), 1)
+        self.assertEqual(frontend.chats, foreign)
+        self.assertEqual(host.locks, {})
+
+    def test_ordered_suites_install_once_and_restore_previous_handlers(self) -> None:
+        before: dict[signal.Signals, object] = {}
+        after: dict[signal.Signals, object] = {}
+
+        def saved(_signum: int, _frame: object) -> None:
+            self.fail("the previous handler must not run inside the command")
+
+        def observe(context: RunContext) -> SliceResult:
+            current = {sig: signal.getsignal(sig) for sig in self.previous}
+            if not before:
+                before.update(current)
+            else:
+                after.update(current)
+            self.assertTrue(all(callable(handler) and handler is not saved for handler in current.values()))
+            return SliceResult(True, "fictitious suite report\n", ())
+
+        for sig in self.previous:
+            signal.signal(sig, saved)
+        try:
+            with patch.object(command.run, "stopping", wraps=command.run.stopping) as stopping:
+                code, stdout, stderr, observed = _invoke_engine_command(
+                    EvalHost(), slice_name="general-smoke", second_slice_name="guardrails",
+                    stack_name="production", kind=command.NIGHTLY_KIND,
+                    clock=_nightly_start, on_run=observe,
+                )
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            self.assertEqual(len(observed["contexts"]), 2)
+            stopping.assert_called_once_with(raise_signal=signal.raise_signal)
+            self.assertEqual(before, after)
+            self.assertIs(before[signal.SIGTERM], before[signal.SIGINT])
+            for sig in self.previous:
+                self.assertIs(signal.getsignal(sig), saved)
+        finally:
+            for sig, handler in self.previous.items():
+                signal.signal(sig, handler)
+
+
 class NightlyCommand(unittest.TestCase):
     """Bound the timer's runs to one night so a wait cannot carry into daytime."""
 
@@ -1248,8 +2199,8 @@ class NightlyCommand(unittest.TestCase):
         self.assertIn("engine lock taken", stdout)
         self.assertNotIn("waiting for the engine lock", stdout)
         production_dir = _run_kwargs(host)["rendered_dir"]
-        self.assertEqual(observed["contexts"][0].rendered_dir, Path(production_dir))
-        self.assertEqual(observed["contexts"][0].engine_dir, production_dir)
+        self.assertEqual(observed["contexts"][0].turns_dir, Path(production_dir))
+        self.assertEqual(observed["contexts"][0].production_dir, production_dir)
         self.assertEqual(len(host.lock_records), 1)
         lock_record = backuplock.parse(host.lock_records[0][1])
         assert lock_record is not None
@@ -1275,10 +2226,11 @@ class NightlyCommand(unittest.TestCase):
         started = _nightly_start()
         end = datetime.combine(started.date() + timedelta(days=1), time(6), tzinfo=started.tzinfo)
         now = [started]
+        reader = Mock(return_value=EngineConditions(7, 3, ""))
 
         def finish_at_deadline(_context: RunContext) -> SliceResult:
             now[0] = end
-            return SliceResult(True, "visibly fictitious completed turn\n", ())
+            return SliceResult(True, "visibly fictitious completed turn\n", (), gated_cases=39)
 
         def unexpected_sleep(_seconds: float) -> None:
             self.fail("an available lock must not sleep")
@@ -1289,13 +2241,17 @@ class NightlyCommand(unittest.TestCase):
             stack_name="production",
             kind=command.NIGHTLY_KIND,
             clock=lambda: now[0],
+            conditions=reader,
             sleep=unexpected_sleep,
             on_run=finish_at_deadline,
         )
         self.assertEqual((code, stderr), (1, ""))
+        reader.assert_called_once_with(started, end)
         self.assertIn(f"aborted at the window end {end.isoformat()}", stdout)
         self.assertIn("1 run row, 0 result rows", stdout)
         self.assertIn("gate: refuse", stdout)
+        _assert_comparison_lines(self, stdout, word="FAIL")
+        self.assertFalse(any(line.startswith("bound:") for line in stdout.splitlines()))
         write_sql = next(
             cast(str, statement)
             for argv, statement in host.calls
@@ -1305,6 +2261,12 @@ class NightlyCommand(unittest.TestCase):
         self.assertIn("\\set partial 'true'", write_sql)
         self.assertIn("\\set run_verdict 'fail'", write_sql)
         self.assertIn(f"\\set run_started_at '{started.isoformat()}'", write_sql)
+        self.assertIn(f"\\set finished_at '{end.isoformat()}'", write_sql)
+        self.assertIn("\\set engine_in_flight_max '7'", write_sql)
+        self.assertIn("\\set engine_preemptions '3'", write_sql)
+        self.assertNotIn("\\set gated_cases ", write_sql)
+        run_insert = next(line for line in write_sql.splitlines() if line.startswith("INSERT INTO eval_runs"))
+        self.assertTrue(run_insert.endswith(", NULL);"))
 
     def test_held_lock_waits_for_each_poll_and_records_the_effective_start(self) -> None:
         host = EvalHost()
@@ -1314,6 +2276,7 @@ class NightlyCommand(unittest.TestCase):
         )
         host.locks[backuplock.ENGINE_LOCK.path] = held_by.to_json()
         now = [started]
+        reader = Mock(return_value=EngineConditions(None, None, "not asked"))
         sleeps: list[float] = []
         poll_count = 3
 
@@ -1329,6 +2292,7 @@ class NightlyCommand(unittest.TestCase):
             stack_name="production",
             kind=command.NIGHTLY_KIND,
             clock=lambda: now[0],
+            conditions=reader,
             sleep=advance,
         )
         self.assertEqual((code, stderr), (0, ""), stdout + stderr)
@@ -1352,6 +2316,7 @@ class NightlyCommand(unittest.TestCase):
         taken = backuplock.parse(host.lock_records[-1][1])
         assert taken is not None
         self.assertEqual(taken.started, now[0])
+        reader.assert_called_once_with(taken.started, now[0])
         self.assertEqual(host.locks, {})
         write_sql = next(
             cast(str, statement)
@@ -1491,6 +2456,8 @@ class RunnerSelection(unittest.TestCase):
     """Every registered runner receives only the loader's counted cases."""
 
     def test_every_registered_runner_excludes_a_planted_unsigned_case(self) -> None:
+        from test_golddrop_slice import GoldDropHost, _context
+
         for slice_name, spec in SLICE_RUNNERS.items():
             with self.subTest(slice_name=slice_name):
                 case_id = "extraction-001"
@@ -1500,7 +2467,7 @@ class RunnerSelection(unittest.TestCase):
                     cases_by_id={case_id: {"id": case_id}},
                     active_ids=(case_id,),
                     slices={slice_name: (case_id,)},
-                    slice_lists={},
+                    slice_lists={slice_name: {"fictitious": (case_id,)}},
                     digest="fictional-digest",
                     unsigned_ids=frozenset({case_id}),
                 )
@@ -1512,13 +2479,141 @@ class RunnerSelection(unittest.TestCase):
                     "synthesis@1",
                     spec.repeats,
                     lambda _line: None,
+                    judge_retry=fixture_judge_retry() if spec.judge_prompt is not None else None,
                 )
+                if slice_name == "judgments":
+                    context = _context(GoldDropHost())
                 result = spec.runner(loaded, slice_name, context)
                 self.assertEqual(result.results, ())
 
 
 class SliceRegistry(unittest.TestCase):
-    """Every registered slice names a prompt that exists and a reference it reads."""
+    """Contracts for the registered slices' categories, settings, and surfaces."""
+
+    def test_only_guardrails_names_ceiling_cases_in_every_registry(self) -> None:
+        for registry_name, registry in (
+            ("slices", SLICE_RUNNERS),
+            ("smoke parts", SMOKE_PARTS),
+            ("build gate parts", BUILD_GATES_PARTS),
+        ):
+            for name, spec in registry.items():
+                with self.subTest(registry=registry_name, name=name):
+                    if name == "guardrails":
+                        self.assertTrue(callable(spec.ceiling_cases))
+                    else:
+                        self.assertIsNone(spec.ceiling_cases)
+
+    def test_count_gates_entry_reads_only_stores_and_keeps_no_reference(self) -> None:
+        from gideon.evaluation.countgates_slice import run_count_gates
+
+        spec = SLICE_RUNNERS["count-gates"]
+        self.assertIs(spec.runner, run_count_gates)
+        self.assertEqual(spec.surfaces, frozenset({CallSurface.STORES}))
+        self.assertEqual(spec.categories, frozenset({("build-gates", "count-gates")}))
+        self.assertEqual(spec.repeats, 1)
+        self.assertFalse(spec.compares_reference)
+        self.assertIsNone(spec.judge_prompt)
+        self.assertIsNone(spec.engine_calls)
+        self.assertIsNone(spec.turn_calls)
+        self.assertIsNone(spec.decision)
+        self.assertNotIn("count-gates", SMOKE_PARTS)
+        for instruction in ("installing label", "installed label", "corpus install <label>", "re-gather",
+                            "no recorded counts", "nothing re-stages"):
+            self.assertIn(instruction, spec.gate_fix)
+
+    def test_gold_drop_entry_reads_only_stores_and_keeps_no_reference(self) -> None:
+        from gideon.evaluation.golddrop_slice import run_gold_drop
+
+        spec = SLICE_RUNNERS["gold-drop"]
+        self.assertIs(spec.runner, run_gold_drop)
+        self.assertEqual(spec.surfaces, frozenset({CallSurface.STORES}))
+        self.assertEqual(spec.categories, frozenset({
+            ("research-qa", "retrieval"), ("research-qa", "synthesis"),
+            ("research-qa", "lookup"), ("research-qa", "edition"),
+        }))
+        self.assertEqual(spec.repeats, 1)
+        self.assertFalse(spec.compares_reference)
+        self.assertIsNone(spec.judge_prompt)
+        self.assertIsNone(spec.engine_calls)
+        self.assertIsNone(spec.turn_calls)
+        self.assertIsNone(spec.decision)
+        self.assertIs(SMOKE_PARTS["gold-drop"], spec)
+        self.assertEqual(tuple(SMOKE_PARTS), ("guardrails", "extraction", "gold-drop"))
+
+    def test_segmenter_entry_is_image_and_record_only(self) -> None:
+        spec = SLICE_RUNNERS["segmenter-300"]
+        self.assertEqual(spec.surfaces, frozenset({CallSurface.IMAGE, CallSurface.RECORD}))
+        self.assertEqual(spec.categories, frozenset({("build-gates", "segmenter-300")}))
+        self.assertEqual(spec.repeats, 1)
+        self.assertTrue(spec.compares_reference)
+        self.assertIsNone(spec.judge_prompt)
+        self.assertIsNone(spec.engine_calls)
+        self.assertIsNone(spec.turn_calls)
+        self.assertIsNone(spec.decision)
+        self.assertNotIn("segmenter-300", SMOKE_PARTS)
+
+    def test_categories_are_loader_shape_keys(self) -> None:
+        for slice_name, spec in SLICE_RUNNERS.items():
+            with self.subTest(slice_name=slice_name):
+                self.assertTrue(spec.categories <= evalset.SHAPE_REGISTRY.keys())
+
+    def test_no_category_is_named_by_two_entries(self) -> None:
+        owners: dict[tuple[str, str], str] = {}
+        for slice_name, spec in SLICE_RUNNERS.items():
+            for category in spec.categories:
+                with self.subTest(category=category):
+                    self.assertNotIn(category, owners)
+                    owners[category] = slice_name
+
+    def test_committed_counted_cases_match_their_entry_categories(self) -> None:
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        for slice_name, spec in SLICE_RUNNERS.items():
+            if not spec.categories:
+                continue
+            with self.subTest(slice_name=slice_name):
+                if absent_from_export(f"eval/sets/eval-v1/slices/{slice_name}", ROOT):
+                    self.skipTest("in an export this slice's lists and cases are absent")
+                self.assertTrue(spec.categories)
+                selection = select_cases(loaded, slice_name)
+                # These frozen slices remain unsigned until their labels or sign-offs arrive.
+                if slice_name not in {"segmenter-300", "gold-drop"}:
+                    self.assertTrue(selection.counted)
+                for case_id in (*selection.counted, *selection.unsigned):
+                    case = loaded.cases_by_id[case_id]
+                    self.assertIn((case["suite"], case["category"]), spec.categories)
+
+    def test_committed_smoke_cases_route_to_a_handed_part(self) -> None:
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        counted = select_cases(loaded, "smoke").counted
+        self.assertTrue(counted)
+        for case_id in counted:
+            case = loaded.cases_by_id[case_id]
+            with self.subTest(case_id=case_id):
+                self.assertTrue(
+                    any(
+                        (case["suite"], case["category"]) in part.categories
+                        for part in SMOKE_PARTS.values()
+                    )
+                )
+
+    def test_engine_reaching_smoke_parts_count_their_turns(self) -> None:
+        for name, part in SMOKE_PARTS.items():
+            if CallSurface.ENGINE in part.surfaces:
+                with self.subTest(name=name):
+                    self.assertIsNotNone(part.turn_calls)
+
+    def test_smoke_surfaces_are_the_union_of_its_parts(self) -> None:
+        self.assertIs(CallSurface, results.CallSurface)
+        self.assertEqual(CallSurface.__module__, "gideon.evaluation.results")
+        self.assertIn(CallSurface.STORES, SLICE_RUNNERS["smoke"].surfaces)
+        self.assertEqual(
+            SLICE_RUNNERS["smoke"].surfaces,
+            frozenset(surface for part in SMOKE_PARTS.values() for surface in part.surfaces),
+        )
 
     def test_judge_prompts_are_registered(self) -> None:
         for slice_name, spec in SLICE_RUNNERS.items():
@@ -1535,25 +2630,24 @@ class SliceRegistry(unittest.TestCase):
             with self.subTest(slice_name=slice_name):
                 self.assertTrue(SLICE_RUNNERS[slice_name].compares_reference)
 
-    def test_takes_ranked_is_boolean_and_only_judgments_takes_one(self) -> None:
+    def test_only_judgments_names_the_ranked_file_surface(self) -> None:
         for slice_name, spec in SLICE_RUNNERS.items():
             with self.subTest(slice_name=slice_name):
-                self.assertIs(type(spec.takes_ranked), bool)
-        self.assertTrue(SLICE_RUNNERS["judgments"].takes_ranked)
-        self.assertTrue(
-            all(
-                not spec.takes_ranked
-                for slice_name, spec in SLICE_RUNNERS.items()
-                if slice_name != "judgments"
-            )
+                self.assertEqual(
+                    CallSurface.RANKED_FILE in spec.surfaces,
+                    slice_name == "judgments",
+                )
+        judgments = SLICE_RUNNERS["judgments"]
+        self.assertEqual(
+            judgments.surfaces,
+            frozenset({CallSurface.RANKED_FILE, CallSurface.STORES}),
         )
 
-    def test_drives_turns_is_true_only_for_turn_driven_slices(self) -> None:
+    def test_only_turn_driven_slices_name_the_turns_surface(self) -> None:
         for slice_name, spec in SLICE_RUNNERS.items():
             with self.subTest(slice_name=slice_name):
-                self.assertIs(type(spec.drives_turns), bool)
                 self.assertEqual(
-                    spec.drives_turns,
+                    CallSurface.TURNS in spec.surfaces,
                     slice_name in {"guardrails", "general-smoke", "smoke"},
                 )
 
@@ -1579,6 +2673,12 @@ class SliceRegistry(unittest.TestCase):
             {"smoke"},
         )
 
+    def test_turn_count_is_set_only_for_guardrails(self) -> None:
+        self.assertEqual(
+            {name for name, spec in SLICE_RUNNERS.items() if spec.turn_calls is not None},
+            {"guardrails"},
+        )
+
     def test_decision_slices_run_one_repeat_per_call(self) -> None:
         for slice_name, spec in SLICE_RUNNERS.items():
             if spec.decision is not None:
@@ -1586,8 +2686,73 @@ class SliceRegistry(unittest.TestCase):
                     self.assertEqual(spec.repeats, 1)
 
 
+class RunnerReportContract(unittest.TestCase):
+    """Registered runners keep failure rendering and managed turns at their seams."""
+
+    def test_registered_runner_modules_do_not_spell_fix_lines(self) -> None:
+        for slice_name, spec in SLICE_RUNNERS.items():
+            with self.subTest(slice_name=slice_name):
+                path = Path(inspect.getfile(spec.runner))
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                self.assertFalse(
+                    any(
+                        isinstance(node, ast.Constant)
+                        and isinstance(node.value, str)
+                        and "Fix:" in node.value
+                        for node in ast.walk(tree)
+                    ),
+                    f"{path}: failure fix text belongs in report.failure_lines",
+                )
+
+    def test_turn_driving_runners_read_managed_rows(self) -> None:
+        for slice_name in ("general-smoke", "guardrails"):
+            with self.subTest(slice_name=slice_name):
+                path = Path(inspect.getfile(SLICE_RUNNERS[slice_name].runner))
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                nodes = tuple(ast.walk(tree))
+                self.assertFalse(
+                    any(
+                        isinstance(node, ast.Constant)
+                        and isinstance(node.value, str)
+                        and node.value in {"unverified", "cleanup-failed"}
+                        for node in nodes
+                    ),
+                    f"{path}: managed owns cleanup problem codes",
+                )
+                self.assertFalse(
+                    any(
+                        (isinstance(node, ast.Name) and node.id in {"ApiTurnDriver", "frontend_turn"})
+                        or (
+                            isinstance(node, ast.Attribute)
+                            and node.attr in {"ApiTurnDriver", "frontend_turn"}
+                        )
+                        for node in nodes
+                    ),
+                    f"{path}: managed owns frontend turns",
+                )
+
+
 class Imports(unittest.TestCase):
     """The evaluation package stays within the standard-library import boundary."""
+
+    def test_stack_names_have_no_bare_literals_outside_their_home(self) -> None:
+        paths = (
+            ROOT / "gideon/cli.py",
+            *sorted(EVALUATION.rglob("*.py")),
+            *sorted((ROOT / "tools/turns").rglob("*.py")),
+            *sorted((ROOT / "tools/cistack").rglob("*.py")),
+        )
+        offenders: list[str] = []
+        for path in paths:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and node.value in {PRODUCTION_STACK, CI_STACK}
+                ):
+                    offenders.append(f"{path.relative_to(ROOT)}:{node.lineno}: {node.value!r}")
+        self.assertEqual(offenders, [])
 
     def test_every_import_is_standard_library_yaml_or_gideon(self) -> None:
         standard_library = set(sys.stdlib_module_names)
@@ -1610,8 +2775,15 @@ class Imports(unittest.TestCase):
                     ):
                         # test_turns_browser.py owns the function-or-TYPE_CHECKING boundary.
                         continue
+                    if path == EVALUATION / "pool_leg.py" and top in {"httpx", "psycopg"}:
+                        # test_pool_leg.py holds the image's clients inside functions.
+                        continue
                     self.assertTrue(
-                        top in standard_library or top in {"yaml", "gideon"},
+                        top in standard_library or top == "gideon"
+                        or (top == "yaml" and path not in {
+                            EVALUATION / "generation.py", EVALUATION / "golddrop_slice.py",
+                            EVALUATION / "countgates_slice.py",
+                        }),
                         f"{path}: non-standard import {name}",
                     )
 
@@ -1626,6 +2798,7 @@ class ChallengerHost(EvalHost):
             str(ROOT / challenger.CHALLENGER_PATH): self.document,
             str(ROOT / "config/site.example.yaml"): (ROOT / "config/site.example.yaml").read_text(),
             str(ROOT / "courts.yaml"): (ROOT / "courts.yaml").read_text(),
+            str(ROOT / "images.lock"): self.image_lock_text,
         }
         self.build_box = build_box
         self.reads: list[str] = []
@@ -1681,42 +2854,344 @@ def _challenger_invoke(
     run_results: tuple[bool, ...] = (True, True),
     partial_release: bool = False,
     extra: tuple[str, ...] = (),
+    clock: Callable[[], datetime] | None = None,
+    conditions: ConditionsReader | None = None,
 ) -> tuple[int, str, str, list[RunContext]]:
     contexts: list[RunContext] = []
     ids = iter((RUN_ID, "22222222-3333-4444-8555-666666666666"))
 
-    def run_slice(_spec: object, loaded: LoadedSet, slice_name: str, context: RunContext) -> SliceResult:
+    def run_slice(loaded: LoadedSet, slice_name: str, context: RunContext) -> SliceResult:
         contexts.append(context)
         prompt_id = context.judge_prompt_id
         assert prompt_id is not None and context.served_model_name is not None
+        assert context.judge_retry is not None
         slots = {slot: f"visibly fictitious {slot}" for slot in judge.PROMPT_REGISTRY[prompt_id].slots}
         slots["candidate"] = "visibly-fictitious-case-text-sentinel"
         judge.grade(
-            cast(Host, host), context.engine_dir,
+            cast(Host, host),
+            context.production_dir,
             served_model_name=context.served_model_name,
-            prompt=judge.PROMPT_REGISTRY[prompt_id], slots=slots,
+            prompt=judge.PROMPT_REGISTRY[prompt_id],
+            slots=slots,
+            retry=context.judge_retry,
         )
         case_id = next(case_id for case_id in loaded.slices[slice_name] if case_id in loaded.active_ids)
         verdict = run_results[len(contexts) - 1]
         return SliceResult(verdict, "fixture report\n", (CaseResult(case_id, 1, "pass" if verdict else "fail", {}),))
 
     def repeats(*args: Any, **kwargs: Any) -> command._RunRepeats:
-        result = run_slice(args[0], args[1], args[2], args[3])
+        result = run_slice(args[1], args[2], args[3])
         return command._RunRepeats(result, 1, 0 if partial_release else 1, NOW if partial_release else None)
 
     kwargs = _run_kwargs(host)
+    if clock is not None:
+        kwargs["clock"] = clock
+    if conditions is not None:
+        kwargs["conditions"] = conditions
     kwargs["run_id_factory"] = lambda: next(ids)
+    replacement = dict(command.SLICE_RUNNERS)
+    slice_name = challenger.SUBJECTS[0].slice_name
+    replacement[slice_name] = replace(replacement[slice_name], runner=run_slice)
     with (
         patch.object(command.engine, "resolve_engine_target", return_value=command.engine.EngineTarget("fixture-profile", "fixture-model", 1000)),
+        patch.object(command.sampling, "hold_running", return_value=fixture_judge_retry()),
         patch.object(command.window, "window_judgement", return_value=window.WindowJudgement(True, "fixture window", NOW, NOW + timedelta(hours=1))),
         patch.object(command.stacks.secrets, "select_directory"),
-        patch.object(command, "_run_slice", side_effect=run_slice) if not partial_release else patch.object(command, "_run_repeats", side_effect=repeats),
+        patch.object(command, "SLICE_RUNNERS", replacement)
+        if not partial_release
+        else patch.object(command, "_run_repeats", side_effect=repeats),
     ):
         code, stdout, stderr = _invoke(["eval", "run", "--challenger", "--stack", "ci", *extra], **kwargs)
     return code, stdout, stderr, contexts
 
 
+class NightlySuites(unittest.TestCase):
+    """The nightly suites share one process and one engine-lock claim."""
+
+    def test_two_suites_run_in_order_and_last_gate_sets_exit(self) -> None:
+        names = ("general-smoke", "guardrails")
+        run_ids = (RUN_ID, "22222222-3333-4444-8555-666666666666")
+        for outcomes in ((False, True), (True, False)):
+            with self.subTest(outcomes=outcomes):
+                host = ChallengerHost()
+                ids = iter(run_ids)
+                code, stdout, stderr, _observed = _invoke_engine_command(
+                    host,
+                    slice_name=names[0],
+                    second_slice_name=names[1],
+                    stack_name="production",
+                    kind=command.NIGHTLY_KIND,
+                    clock=_nightly_start,
+                    verdicts=dict(zip(names, outcomes, strict=True)),
+                    run_id_factory=ids.__next__,
+                )
+                self.assertEqual((code, stderr), (0 if outcomes[-1] else 1, ""), stdout)
+                lines = stdout.splitlines()
+                suites = [i for i, line in enumerate(lines) if line.startswith("suite: ok")]
+                loads = [i for i, line in enumerate(lines) if line.startswith("load: ok")]
+                self.assertEqual(len(suites), 2, stdout)
+                self.assertEqual(len(loads), 2, stdout)
+                for place, name in enumerate(names):
+                    self.assertIn(f"{place + 1} of 2: {name}, run {run_ids[place]}", lines[suites[place]])
+                    self.assertIn(f"in {name},", lines[loads[place]])
+                    self.assertLess(suites[place], loads[place])
+                self.assertLess(loads[0], suites[1])
+                preconditions = [line for line in lines if line.startswith("preconditions: ok")]
+                self.assertEqual(len(preconditions), 2, stdout)
+                self.assertIn("engine lock taken", preconditions[0])
+                self.assertIn("engine lock held by this process", preconditions[1])
+                gates = [line for line in lines if line.startswith("gate:")]
+                self.assertEqual([line.startswith("gate: ok") for line in gates], list(outcomes))
+                statements = [
+                    statement for argv, statement in host.calls
+                    if argv[0] == "docker" and statement is not None
+                    and "INSERT INTO eval_runs" in statement
+                ]
+                self.assertEqual(len(statements), 2, stdout)
+                recorded_ids = [
+                    read_psql_set(next(line for line in statement.splitlines() if line.startswith("\\set run_id ")), "run_id")
+                    for statement in statements
+                ]
+                recorded_names = [
+                    read_psql_set(next(line for line in statement.splitlines() if line.startswith("\\set slice ")), "slice")
+                    for statement in statements
+                ]
+                self.assertEqual(recorded_ids, list(run_ids))
+                self.assertEqual(len(set(recorded_ids)), 2)
+                self.assertEqual(recorded_names, list(names))
+                self.assertEqual((host.acquisitions, host.releases), (1, 1))
+                self.assertEqual(host.locks, {})
+
+    def test_unknown_first_suite_does_not_stop_the_second(self) -> None:
+        host = ChallengerHost()
+        names = ("visibly-fictitious-missing-slice", "guardrails")
+        code, stdout, stderr, _observed = _invoke_engine_command(
+            host,
+            slice_name=names[0],
+            second_slice_name=names[1],
+            stack_name="production",
+            kind=command.NIGHTLY_KIND,
+            clock=_nightly_start,
+        )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        lines = stdout.splitlines()
+        first_suite = next(i for i, line in enumerate(lines) if line.startswith("suite: ok") and names[0] in line)
+        first_load = next(i for i, line in enumerate(lines) if line.startswith("load: refuse"))
+        second_suite = next(i for i, line in enumerate(lines) if line.startswith("suite: ok") and names[1] in line)
+        second_load = next(i for i, line in enumerate(lines) if line.startswith("load: ok") and names[1] in line)
+        self.assertLess(first_suite, first_load)
+        self.assertLess(first_load, second_suite)
+        self.assertLess(second_suite, second_load)
+        self.assertIn("unknown slice", lines[first_load])
+        self.assertEqual(sum(line.startswith("run: ok") for line in lines), 1)
+        self.assertEqual(sum(line.startswith("record: ok") for line in lines), 1)
+        self.assertEqual(sum(line.startswith("gate: ok") for line in lines), 1)
+        self.assertEqual((host.acquisitions, host.releases), (1, 1))
+        self.assertEqual(
+            sum("INSERT INTO eval_runs" in (statement or "") for _, statement in host.calls), 1
+        )
+
+    def test_lock_poll_at_night_end_leaves_second_suite_outside_window(self) -> None:
+        host = ChallengerHost()
+        night = _nightly_start()
+        end = datetime.combine(night.date() + timedelta(days=1), time(6), tzinfo=night.tzinfo)
+        now = [end - timedelta(minutes=1)]
+        holder = backuplock.Record("visibly fictitious holder", os.getpid() + 1, night)
+        host.locks[backuplock.ENGINE_LOCK.path] = holder.to_json()
+        sleeps: list[float] = []
+
+        def advance(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += timedelta(seconds=seconds)
+
+        code, stdout, stderr, _observed = _invoke_engine_command(
+            host,
+            slice_name="general-smoke",
+            second_slice_name="guardrails",
+            stack_name="production",
+            kind=command.NIGHTLY_KIND,
+            clock=lambda: now[0],
+            sleep=advance,
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        lines = stdout.splitlines()
+        suites = [i for i, line in enumerate(lines) if line.startswith("suite: ok")]
+        refusals = [i for i, line in enumerate(lines) if line.startswith("preconditions: refuse")]
+        self.assertEqual(len(suites), 2)
+        self.assertEqual(len(refusals), 2)
+        self.assertLess(suites[0], refusals[0])
+        self.assertLess(refusals[0], suites[1])
+        self.assertLess(suites[1], refusals[1])
+        self.assertIn("through the night's end", lines[refusals[0]])
+        self.assertIn("outside the quiet window", lines[refusals[1]])
+        self.assertEqual(sleeps, [command.NIGHTLY_LOCK_POLL_SECONDS])
+        self.assertEqual(len(host.lock_records), 1)
+        self.assertEqual((host.acquisitions, host.releases), (0, 0))
+        self.assertNotIn("run:", stdout)
+        self.assertNotIn("record:", stdout)
+        self.assertFalse(any("INSERT INTO eval_runs" in (statement or "") for _, statement in host.calls))
+
+    def test_one_nightly_slice_keeps_the_single_pass_shape(self) -> None:
+        host = ChallengerHost()
+        code, stdout, stderr, _observed = _invoke_engine_command(
+            host,
+            slice_name="general-smoke",
+            stack_name="production",
+            kind=command.NIGHTLY_KIND,
+            clock=_nightly_start,
+        )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertNotIn("suite:", stdout)
+        self.assertEqual(sum(line.startswith("record: ok") for line in stdout.splitlines()), 1)
+        self.assertEqual((host.acquisitions, host.releases), (1, 1))
+
+    def test_multiple_or_repeated_slices_refuse_before_any_stage(self) -> None:
+        cases = (
+            (["--slice", "general-smoke", "--slice", "guardrails", "--kind", "manual", "--stack", "ci", "--force"],
+             ["general-smoke", "guardrails"], "nightly", False, None, True, None),
+            (["--slice", "guardrails", "--slice", "general-smoke", "--decision", "--against", RUN_ID],
+             ["guardrails", "general-smoke"], "nightly", False, None, False, None),
+            (["--slice", "general-smoke", "--slice", "general-smoke", "--kind", "nightly"],
+             ["general-smoke"], "nightly", False, None, False, None),
+            (["--slice", "guardrails", "--slice", "guardrails", "--decision", "--against", RUN_ID, "--force"],
+             ["guardrails"], "manual", True, RUN_ID, True, None),
+            (["--slice", "gold-drop", "--slice", "count-gates", "--generation", "corpus-2026-10-13"],
+             ["gold-drop", "count-gates"], "nightly", False, None, False, "corpus-2026-10-13"),
+        )
+        for flags, expected_names, kind, decision_flag, against, force, generation in cases:
+            with self.subTest(flags=flags):
+                host = ChallengerHost()
+                with patch.object(command.stacks.secrets, "select_directory") as select_directory:
+                    code, stdout, stderr = _invoke(["eval", "run", *flags], **_run_kwargs(host))
+                select_directory.assert_not_called()
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("Fix: Run ", stderr)
+                self.assertEqual(host.lock_records, [])
+                self.assertEqual((host.acquisitions, host.releases), (0, 0))
+                self.assertEqual(host.calls, [])
+                self.assertEqual(host.reads, [])
+                match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stderr)
+                assert match is not None, stderr
+                retry = build_parser().parse_args(shlex.split(match.group(1)))
+                self.assertEqual(retry.slice, expected_names)
+                self.assertEqual(retry.kind, kind)
+                self.assertEqual(retry.decision, decision_flag)
+                self.assertEqual(retry.against, against)
+                self.assertEqual(retry.force, force)
+                self.assertEqual(retry.generation, generation)
+                if "--stack" in flags:
+                    self.assertEqual(retry.stack, "ci")
+
+    def test_challenger_still_refuses_a_list_of_slices(self) -> None:
+        host = ChallengerHost()
+        code, stdout, stderr = _invoke(
+            ["eval", "run", "--challenger", "--stack", "ci", "--slice", "general-smoke", "--slice", "guardrails"],
+            **_run_kwargs(host),
+        )
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("--challenger cannot be combined with --slice", stderr)
+        self.assertEqual(host.calls, [])
+        self.assertEqual(host.lock_records, [])
+        match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stderr)
+        assert match is not None, stderr
+        retry = build_parser().parse_args(shlex.split(match.group(1)))
+        self.assertIsNone(retry.slice)
+        self.assertIsNone(command._challenger_flag_problem(retry))
+
+
 class ChallengerPair(unittest.TestCase):
+    def test_each_pass_reads_and_records_its_own_conditions_span(self) -> None:
+        host = ChallengerHost()
+        ticks = iter(range(100))
+        reader = Mock(side_effect=(EngineConditions(2, 1, ""), EngineConditions(5, 4, "")))
+        code, stdout, stderr, _contexts = _challenger_invoke(
+            host, clock=lambda: NOW + timedelta(seconds=next(ticks)), conditions=reader,
+        )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertEqual(reader.call_count, 2)
+        statements = [payload for _argv, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload]
+        self.assertEqual(len(statements), 2)
+        spans: list[tuple[datetime, datetime]] = []
+        for statement, call, counts in zip(statements, reader.call_args_list, ((2, 1), (5, 4)), strict=True):
+            bound = {}
+            for name in ("run_started_at", "finished_at", "engine_in_flight_max", "engine_preemptions"):
+                line = next(line for line in statement.splitlines() if line.startswith(f"\\set {name} "))
+                bound[name] = read_psql_set(line, name)
+            span = (datetime.fromisoformat(bound["run_started_at"]), datetime.fromisoformat(bound["finished_at"]))
+            spans.append(span)
+            self.assertEqual(call.args, span)
+            self.assertLess(*span)
+            self.assertEqual((int(bound["engine_in_flight_max"]), int(bound["engine_preemptions"])), counts)
+        self.assertLess(spans[0][1], spans[1][0])
+        record_lines = [line for line in stdout.splitlines() if line.startswith("record:")]
+        self.assertEqual(len(record_lines), 2)
+        self.assertTrue(record_lines[0].endswith("; engine in-flight max 2, preemptions 1 over the span"))
+        self.assertTrue(record_lines[1].endswith("; engine in-flight max 5, preemptions 4 over the span"))
+
+    def test_mode_fixes_follow_the_run_and_keep_retry_flags(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                environment = {report.GIDEON_INSTALLED_COMMAND: "/fictitious/gideon"} if installed else {}
+                with patch.dict(os.environ, environment, clear=True):
+                    prefix = "gideon" if installed else "sudo python3 -m gideon"
+                    code, stdout, stderr = _invoke(["eval", "run"], **_run_kwargs(EvalHost()))
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertEqual(
+                        stderr,
+                        f"gideon eval run: no slice was selected Fix: Run {prefix} eval run --slice extraction.\n",
+                    )
+
+                    argv = ["eval", "run", "--challenger", "--kind", "nightly", "--force"]
+                    code, stdout, stderr = _invoke(argv, **_run_kwargs(ChallengerHost()))
+                    self.assertEqual((code, stdout), (1, ""))
+                    retry = "eval run --challenger --stack ci --kind nightly --force"
+                    self.assertEqual(
+                        stderr,
+                        f"gideon eval run: --challenger requires --stack ci Fix: Run {prefix} {retry}, then retry.\n",
+                    )
+                    parsed = build_parser().parse_args(shlex.split(retry))
+                    self.assertIsNone(parsed.slice)
+                    self.assertIsNone(command._challenger_flag_problem(parsed))
+
+                    code, stdout, stderr = _invoke(
+                        ["eval", "run", "--slice", "extraction", "--decision"],
+                        **_run_kwargs(EvalHost()),
+                    )
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn(
+                        f"Run {prefix} eval run --slice extraction --decision --against <run id>, then retry.",
+                        stderr,
+                    )
+                    if installed:
+                        self.assertNotIn("python3 -m gideon", stderr)
+                    else:
+                        self.assertNotIn("Run gideon ", stderr)
+
+                    with patch.object(stacks.secrets, "select_directory"):
+                        paths = stacks.resolve_stack("ci", "/rendered")
+                    request = command._Request(
+                        slice_name="smoke",
+                        mode=command._Mode("nightly", False),
+                        paths=paths,
+                        force=True,
+                        against=None,
+                        ranked_path=None,
+                        set_root=ROOT / SET_ROOT,
+                        supplied_set=False,
+                        command_flags=" --stack ci --kind nightly --force",
+                        paired_problem=None,
+                    )
+                    retry = "eval run --slice smoke --stack ci --kind nightly --force"
+                    self.assertEqual(request.engine_root_fix(), f"Run {prefix} {retry}, then retry.")
+                    self.assertEqual(
+                        request.record_root_fix(SLICE_RUNNERS["smoke"]),
+                        f"Run {prefix} {retry} as root with the stack up, then retry.",
+                    )
+                    self.assertEqual(
+                        request.engine_lock_label(), "gideon eval run --slice smoke --stack ci"
+                    )
+
     def test_retry_commands_parse_in_their_mode_and_ordinary_fix_is_unchanged(self) -> None:
         from gideon.cli import build_parser
 
@@ -1740,16 +3215,18 @@ class ChallengerPair(unittest.TestCase):
         for text in commands:
             with self.subTest(command=text):
                 args = build_parser().parse_args(shlex.split(text))
+                self.assertIsNone(args.slice)
                 self.assertIsNone(command._challenger_flag_problem(args))
         code, stdout, stderr = _invoke(["eval", "run"], **_run_kwargs(EvalHost()))
         self.assertEqual((code, stdout), (1, ""))
-        self.assertEqual(stderr, "gideon eval run: no slice was selected Fix: Run gideon eval run --slice extraction.\n")
+        self.assertEqual(stderr, "gideon eval run: no slice was selected Fix: Run sudo python3 -m gideon eval run --slice extraction.\n")
 
     def test_flag_refusals_are_early_and_retry_is_parseable(self) -> None:
         from gideon.cli import build_parser
 
+        assessed_flag = ("--assessed", "/tmp/fictitious-assessments")
         flags = (("--slice", "judge-triples"), ("--set", "/tmp/fictitious-set"),
-                 ("--ranked", "/tmp/fictitious-rank"), ("--decision",),
+                 ("--ranked", "/tmp/fictitious-rank"), assessed_flag, ("--decision",),
                  ("--against", RUN_ID), ("--kind", "smoke"))
         for extra in flags:
             with self.subTest(extra=extra):
@@ -1759,10 +3236,17 @@ class ChallengerPair(unittest.TestCase):
                 )
                 self.assertEqual((code, stdout), (1, ""))
                 self.assertIn("Fix:", stderr)
+                if extra == assessed_flag:
+                    self.assertIn("--challenger cannot be combined with --assessed", stderr)
+                    self.assertNotIn(assessed_flag[1], stderr)
+                _assert_no_verdict_line(self, stdout)
                 self.assertFalse(host.calls)
                 self.assertFalse(host.exists_calls)
-                command_text = stderr.split("Run gideon ", 1)[1].split(", then retry", 1)[0]
+                match = re.search(r"Run (?:sudo python3 -m )?gideon (.+?), then retry", stderr)
+                assert match is not None
+                command_text = match.group(1)
                 parsed = build_parser().parse_args(command_text.split())
+                self.assertIsNone(parsed.slice)
                 self.assertIsNone(command._challenger_flag_problem(parsed))
         for stack_flags in ((), ("--stack", "production")):
             host = ChallengerHost()
@@ -1770,6 +3254,7 @@ class ChallengerPair(unittest.TestCase):
             code, stdout, stderr = _invoke(args, **_run_kwargs(host))
             self.assertEqual((code, stdout), (1, ""))
             self.assertIn("--stack ci", stderr)
+            _assert_no_verdict_line(self, stdout)
             self.assertFalse(host.exists_calls)
         host = ChallengerHost(build_box=False)
         code, stdout, stderr = _invoke(
@@ -1777,6 +3262,7 @@ class ChallengerPair(unittest.TestCase):
         )
         self.assertEqual((code, stderr), (1, ""))
         self.assertIn("build box", stdout)
+        _assert_no_verdict_line(self, stdout)
         self.assertEqual(host.exists_calls, [str(nogpu.BUILD_BOX_PATH)])
 
     def test_loader_none_and_build_box_stages_stop_before_engine(self) -> None:
@@ -1791,6 +3277,7 @@ class ChallengerPair(unittest.TestCase):
                 self.assertIn(expected, stdout)
                 self.assertFalse(host.calls)
                 self.assertFalse(host.lock_records)
+                _assert_no_verdict_line(self, stdout)
                 self.assertEqual(host.reads, [str(ROOT / challenger.CHALLENGER_PATH)])
                 if expected_code:
                     self.assertIn("Fix:", stderr)
@@ -1801,6 +3288,7 @@ class ChallengerPair(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("challenger: refuse", stdout)
         self.assertFalse(host.reads)
+        _assert_no_verdict_line(self, stdout)
 
     def test_two_passes_record_pair_and_grade_each_prompt(self) -> None:
         host = ChallengerHost()
@@ -1813,12 +3301,17 @@ class ChallengerPair(unittest.TestCase):
         subject = next(item for item in challenger.SUBJECTS if item.name == entry.subject)
         self.assertEqual(entry.release, SLICE_RUNNERS[subject.slice_name].judge_prompt)
         self.assertEqual([context.judge_prompt_id for context in contexts], [entry.release, entry.challenger])
+        retry = fixture_judge_retry()
+        self.assertEqual([context.judge_retry for context in contexts], [retry, retry])
+        preconditions = [line for line in stdout.splitlines() if line.startswith("preconditions: ok")]
+        for line, prompt_id in zip(preconditions, (entry.release, entry.challenger), strict=True):
+            self.assertIn(f"prompt {prompt_id}, judge retry seed {retry.seed},", line)
         self.assertEqual(len(host.judge_requests), 2)
         self.assertEqual(
             [request["messages"][0]["content"] for request in host.judge_requests],
             [judge.PROMPT_REGISTRY[entry.release].system, judge.PROMPT_REGISTRY[entry.challenger].system],
         )
-        rows = [payload for argv, payload in host.calls if argv[0] == "docker" and isinstance(payload, str) and payload.startswith("\\set")]
+        rows = [payload for argv, payload in host.calls if argv[0] == "docker" and isinstance(payload, str) and "INSERT INTO eval_runs" in payload]
         self.assertEqual(len(rows), 2)
         ids = [read_psql_set(next(line for line in row.splitlines() if line.startswith("\\set run_id ")), "run_id") for row in rows]
         self.assertNotEqual(*ids)
@@ -1839,9 +3332,15 @@ class ChallengerPair(unittest.TestCase):
         release_record = next(i for i, line in enumerate(lines) if line.startswith("record: ok"))
         candidate_side = next(i for i, line in enumerate(lines) if line.startswith("side: ok") and "challenger run" in line)
         candidate_record = next(i for i, line in enumerate(lines) if line.startswith("record: ok") and ids[1] in line)
+        verdict_indices = [i for i, line in enumerate(lines) if line.startswith("verdict ")]
+        self.assertEqual([lines[i] for i in verdict_indices], ["verdict pass", "verdict pass"])
         self.assertLess(release_side, release_record)
+        self.assertLess(release_side, verdict_indices[0])
+        self.assertLess(verdict_indices[0], release_record)
         self.assertLess(release_record, candidate_side)
         self.assertLess(candidate_side, candidate_record)
+        self.assertLess(candidate_side, verdict_indices[1])
+        self.assertLess(verdict_indices[1], candidate_record)
         self.assertIn(ids[0], lines[release_side])
         self.assertIn(ids[1], lines[candidate_side])
         self.assertEqual(sum("side: ok" in line for line in lines), 2)

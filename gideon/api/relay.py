@@ -12,34 +12,31 @@ from starlette.types import Receive, Scope, Send
 
 from gideon import guardrail
 
-from . import judged
-from .sse import DONE_EVENT, EventReassembler
+from . import judged, searchturn
+from .errors import error_body
+from .instruction import instruct_completion_body
+from .model import (
+    MODEL_NOT_FOUND_ERROR,
+    MODEL_NOT_FOUND_STATUS,
+    address_completion_body,
+    admits_model,
+)
+from .settings import Settings
+from .sse import DONE_EVENT, EventReassembler, is_event_stream
 
 _RELAY_LOG = logging.getLogger("gideon.api.relay")
-UPSTREAM_ERROR = {
-    "error": {
-        "message": "The upstream engine is unavailable.",
-        "type": "server_error",
-        "param": None,
-        "code": "upstream_unavailable",
-    }
-}
+UPSTREAM_ERROR = error_body(
+    "The upstream engine is unavailable.",
+    error_type="server_error",
+    code="upstream_unavailable",
+)
 _UPSTREAM_ERROR_EVENT = (
     b"data: " + json.dumps(UPSTREAM_ERROR, separators=(",", ":")).encode("utf-8") + b"\n\n"
 )
-_STREAM_END = b"data: [DONE]\n\n"
 # Two newlines, not one: a failure that cut an event mid-line needs the line
 # ended before the blank line that closes the event.
 _EVENT_BREAK = b"\n\n"
-
-
-def _is_event_stream(content_type: str | None) -> bool:
-    """Return whether a content type has the event-stream media type."""
-
-    if content_type is None:
-        return False
-    media_type = content_type.partition(";")[0].strip()
-    return media_type.casefold() == "text/event-stream"
+_STREAM_END = b"data: " + DONE_EVENT.encode("utf-8") + _EVENT_BREAK
 
 
 async def _run_with_disconnect(work: Callable[[], Awaitable[None]], receive: Receive) -> bool:
@@ -70,14 +67,16 @@ async def _run_with_disconnect(work: Callable[[], Awaitable[None]], receive: Rec
 
 
 class CompletionRelay:
-    """Relay one judged completion response as a stream or after reading it in full."""
+    """Relay one judged completion response as a stream or after reading it in full.
 
-    def __init__(
-        self, source_header: str, chat_header: str, eval_identity: str
-    ) -> None:
-        self._source_header = source_header
-        self._chat_header = chat_header
-        self._eval_identity = eval_identity
+    Admission precedes instruction and judging. The judged state reads the
+    instructed body before its model is addressed to the engine, keeping the
+    trip's branch on General's id while both see the same messages.
+    A search-query task call's row is recorded after admission.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope, receive)
@@ -89,19 +88,29 @@ class CompletionRelay:
         content_type = request.headers.get("content-type")
 
         async def work() -> None:
+            if not admits_model(body, self._settings.model_id):
+                await JSONResponse(
+                    MODEL_NOT_FOUND_ERROR, status_code=MODEL_NOT_FOUND_STATUS
+                )(scope, receive, send)
+                return
             source = judged.source_for_header(
-                request.headers.getlist(self._source_header), self._eval_identity
+                request.headers.getlist(self._settings.source_header), self._settings.eval_identity
             )
-            chat_id = judged.chat_id_for_header(request.headers.getlist(self._chat_header))
-            state = judged.stream_state_from_body(body, source, chat_id)
-            upstream = await request.app.state.engine.completion(body, content_type)
+            chat_id = judged.id_for_header(request.headers.getlist(self._settings.chat_header))
+            user_id = judged.id_for_header(request.headers.getlist(self._settings.user_header))
+            if searchturn.is_search_query_call(body):
+                searchturn.record_search_turn(user_id, chat_id, source)
+            instructed = instruct_completion_body(body, self._settings.instruction)
+            state = judged.stream_state_from_body(instructed, source, chat_id)
+            addressed = address_completion_body(instructed, self._settings.engine_model)
+            upstream = await request.app.state.engine.completion(addressed, content_type)
             if upstream is None:
                 await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
                 return
 
             try:
                 upstream_type = upstream.headers.get("content-type")
-                if upstream.status_code == 200 and _is_event_stream(upstream_type):
+                if upstream.status_code == 200 and is_event_stream(upstream_type):
                     await self._stream(upstream, upstream_type, state, send)
                     return
                 try:

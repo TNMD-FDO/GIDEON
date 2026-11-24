@@ -2,10 +2,12 @@
 
 import ast
 import contextlib
+import hashlib
 import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import unittest
 import xml.etree.ElementTree as ET
@@ -13,17 +15,20 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import cast
 from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import backupset, stack, stages
+from gideon.host import backuproots, backupset, cas, derivedstores, stack, stages, sysio
 from gideon.host import install as host_install
 from gideon.host import restore as host_restore
 from gideon.host import site as host_site
 from gideon.host.apply import PRINT_ONCE_SUFFIX
+from gideon.host.index import level
 from gideon.host.lock import load_host_lock
+from gideon.host.render.engine import MODEL_SERVERS
 from gideon.host.report import Problem, StageResult, stage_line
 from gideon.host.steps.services import acceptance_image_path
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
@@ -48,6 +53,7 @@ from tools.acceptance.run import (
 from tools.pinwatch.fetch import FetchError, Response
 
 ROOT = Path(__file__).resolve().parent.parent
+STORE_ROW = next(root for root in backupset.inventory_roots("/repo") if root.kind is backupset.RootKind.STORE)
 SITE = ROOT / "config/site.example.yaml"
 TEMPLATE = ROOT / "tools/acceptance/domain.xml.tmpl"
 LOCK = ROOT / "host.lock"
@@ -75,6 +81,7 @@ NETWORK = (
     "Autostart: yes\n"
 )
 RESOLVED = "a" * 40
+TRUST_COMMIT = "b" * 40
 # Every git call on the box's checkout names it safe: the harness runs as root
 # over a CSA-owned tree and never runs git as that owner.
 REV_PARSE = ("git", "-c", f"safe.directory={CHECKOUT}", "rev-parse", "--verify", "HEAD^{commit}")
@@ -160,6 +167,7 @@ class FakeHost:
             tuple[tuple[str, ...], Mapping[str, str] | None, str | None, PathLike | None]
         ] = []
         self.writes: list[str] = []
+        self.reads: list[str] = []
         self.directories: set[str] = set()
         self.chowns: list[tuple[str, int, int]] = []
         self.domain_xml: str | None = None
@@ -182,7 +190,12 @@ class FakeHost:
         self.calls.append((command, env, input, cwd))
         if command[:2] == ("ssh-keygen", "-t"):
             key_path = command[command.index("-f") + 1]
+            self.files[key_path] = "FICTITIOUS PRIVATE KEY\n"
             self.files[f"{key_path}.pub"] = "ssh-ed25519 AAAA acceptance-key\n"
+        if command[:1] == ("git",) and command[3:6] == ("worktree", "add", "--detach"):
+            self.files[str(Path(command[6]) / "config/release-signers")] = self.files.get(
+                str(CHECKOUT / "config/release-signers"), "# Fictitious release signers.\n"
+            )
         if command[:2] == ("virsh", "define"):
             self.domain_xml = self.files.get(command[2], "")
         outcome = self.commands.get(command)
@@ -219,6 +232,8 @@ class FakeHost:
                 return completed(command, stdout="gideon 1.2.3\n")
             if script.startswith("sudo sh -c "):
                 return completed(command)
+            if script == fullrestore.TRUST_FORWARD_SCRIPT:
+                return completed(command, stdout="Docker names 127.0.0.1:5000 plain\n")
             if "sudo ./preflight.sh" in script:
                 return completed(command, stdout="preflight: ok\n")
             if "sudo ./install.sh" in script:
@@ -256,6 +271,7 @@ class FakeHost:
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         del encoding
         key = os.fspath(path)
+        self.reads.append(key)
         try:
             return self.files[key]
         except KeyError:
@@ -321,6 +337,7 @@ class FakeHost:
 
 def base_files() -> dict[str, str]:
     return {
+        str(CHECKOUT / "config/release-signers"): "# Fictitious release signers.\n",
         str(CHECKOUT / "host.lock"): LOCK.read_text(),
         str(CHECKOUT / "tools/acceptance/domain.xml.tmpl"): TEMPLATE.read_text(),
         str(CHECKOUT / "tools/acceptance/site.yaml.tmpl"): (
@@ -371,16 +388,22 @@ def phase_b_commands(name: str = "test-vm") -> dict[tuple[str, ...], subprocess.
         str(run_dir / "GIDEON.git"),
     )
     commands[mirror_clone] = completed(mirror_clone)
-    tag_probe = (
-        "git",
-        "-c",
-        f"safe.directory={CHECKOUT}",
-        "rev-parse",
-        "--verify",
-        "refs/tags/HEAD",
+    generate = ("ssh-keygen", "-t", "ed25519", "-N", "", "-C", "gideon-acceptance", "-f", str(run_dir / "signing-key"))
+    commands[generate] = completed(generate)
+    fingerprint = ("ssh-keygen", "-lf", str(run_dir / "signing-key.pub"))
+    commands[fingerprint] = completed(fingerprint, stdout="256 SHA256:fictitious-rehearsal gideon-acceptance (ED25519)\n")
+    worktree = run_dir / "trust"
+    add = ("git", "-C", str(run_dir / "GIDEON.git"), "worktree", "add", "--detach", str(worktree), RESOLVED)
+    commit = (
+        "git", "-C", str(worktree), "-c", "user.name=gideon-acceptance",
+        "-c", "user.email=acceptance@gideon.invalid", "commit", "-qam", "acceptance: trust the rehearsal key",
     )
-    commands[tag_probe] = completed(tag_probe, returncode=128)
-    tag = ("git", "-C", str(run_dir / "GIDEON.git"), "tag", f"acceptance-{RESOLVED[:12]}", RESOLVED)
+    remove = ("git", "-C", str(run_dir / "GIDEON.git"), "worktree", "remove", "--force", str(worktree))
+    for git_command in (add, commit, remove):
+        commands[git_command] = completed(git_command)
+    head = ("git", "-C", str(worktree), "rev-parse", "HEAD")
+    commands[head] = completed(head, stdout=TRUST_COMMIT + "\n")
+    tag = ("git", "-C", str(run_dir / "GIDEON.git"), "tag", f"acceptance-{RESOLVED[:12]}", TRUST_COMMIT)
     commands[tag] = completed(tag)
     customize = (
         "virt-customize",
@@ -553,6 +576,23 @@ def restore_context(
     assert isinstance(selected, backupset.SetRef)
     ctx.restore_set = selected
     return host, ctx, manifest
+
+
+def restore_context_with_store(
+    *, free_space: int = 200
+) -> tuple[FakeHost, HarnessContext, backupset.Manifest, str]:
+    host, ctx, value = restore_context(free_space=free_space)
+    name = hashlib.sha256(b"fictitious object bytes").hexdigest()
+    listing = f"{name}\t{len(b'fictitious object bytes')}\n"
+    pin = backupset.ListingPin(
+        f"{STORE_ROW.name}.listing", len(listing.encode()), hashlib.sha256(listing.encode()).hexdigest(),
+        len(listing.splitlines()), len(b"fictitious object bytes"),
+    )
+    pinned = replace(value, listings={STORE_ROW.name: pin})
+    host.files[backupset.set_dir(value.label) + "/manifest.json"] = pinned.to_json()
+    assert ctx.restore_set is not None
+    ctx.restore_set = replace(ctx.restore_set, manifest=pinned)
+    return host, ctx, pinned, name
 
 
 def vm_root_argv(ctx: HarnessContext, script: str) -> tuple[str, ...]:
@@ -761,6 +801,7 @@ class HarnessCli(unittest.TestCase):
         self.assertIn("Acceptance dry run (full restore):", out)
         self.assertIn("stages: " + ", ".join(FULL_RESTORE_IDENTIFIERS), out)
         self.assertIn(f"run directory: {HARNESS_ROOT / DEFAULT_RESTORE_VM_NAME}", out)
+        self.assertIn("VM: 8 vCPUs, 80 GiB RAM, machine pc", out)
         self.assertEqual(host.calls, [])
         self.assertEqual(host.writes, [])
 
@@ -770,6 +811,10 @@ class HarnessCli(unittest.TestCase):
         self.assertEqual(
             FULL_RESTORE_IDENTIFIERS.index("restore"),
             FULL_RESTORE_IDENTIFIERS.index("snapshot") + 1,
+        )
+        self.assertEqual(
+            FULL_RESTORE_IDENTIFIERS.index("store"),
+            FULL_RESTORE_IDENTIFIERS.index("counts") + 1,
         )
         self.assertEqual(FULL_RESTORE_IDENTIFIERS[1], "set")
         self.assertEqual(
@@ -854,6 +899,28 @@ class HarnessCli(unittest.TestCase):
 
 
 class FullRestoreContracts(unittest.TestCase):
+    def test_set_size_includes_pinned_store_bytes(self) -> None:
+        host, ctx, value, _name = restore_context_with_store()
+        pin = value.listings[STORE_ROW.name]
+        inventory_bytes = sum(entry.size for entries in value.inventory.values() for entry in entries)
+
+        result = fullrestore.select_set(ctx)
+
+        self.assertTrue(result.ok, result.detail)
+        assert ctx.restore_set is not None
+        self.assertEqual(fullrestore._set_size(ctx.restore_set), inventory_bytes + pin.bytes)
+        self.assertIn(f"{inventory_bytes + pin.bytes} bytes", result.detail)
+        self.assertIn("200 bytes free", result.detail)
+        self.assertTrue(any(call[0][:2] == ("df", "-B1") for call in host.calls))
+
+        too_small, selected, _value, _name = restore_context_with_store(
+            free_space=4 * (inventory_bytes + pin.bytes) - 1
+        )
+        refused = fullrestore.select_set(selected)
+        self.assertFalse(refused.ok)
+        self.assertIn(f"at least {4 * (inventory_bytes + pin.bytes)} bytes", refused.detail)
+        self.assertTrue(any(call[0][:2] == ("df", "-B1") for call in too_small.calls))
+
     def test_set_refuses_when_no_complete_set_exists(self) -> None:
         host = FakeHost()
         result = fullrestore.select_set(harness_context(host))
@@ -981,6 +1048,42 @@ class FullRestoreContracts(unittest.TestCase):
             with self.subTest(observed=observed):
                 self.assertTrue(fullrestore.compare_counts(expected, observed))
 
+    def test_compare_counts_lets_the_queue_tables_fall_short_and_never_exceed(self) -> None:
+        # v0.4.0's fourth cut: one `retry_stalled_jobs` run after the copy.
+        expected = {
+            "gideon": {
+                "public.procrastinate_events": 210912,
+                "public.procrastinate_jobs": 70280,
+                "public.users": 3,
+            },
+            "openwebui": {"main.chats": 4},
+        }
+        short = {database: dict(counts) for database, counts in expected.items()}
+        short["gideon"]["public.procrastinate_events"] -= 3
+        short["gideon"]["public.procrastinate_jobs"] -= 1
+
+        self.assertEqual(fullrestore.compare_counts(expected, short), ())
+        detail = fullrestore._counts_detail(expected, short, ())
+        self.assertIn("queue short of the manifest", detail)
+        self.assertIn("gideon.public.procrastinate_events 210912 -> 210909", detail)
+        self.assertIn("gideon.public.procrastinate_jobs 70280 -> 70279", detail)
+        self.assertNotIn("queue short", fullrestore._counts_detail(expected, expected, ()))
+
+        for name in fullrestore.QUEUE_TABLES:
+            above = {database: dict(counts) for database, counts in expected.items()}
+            above["gideon"][name] += 1
+            absent = {database: dict(counts) for database, counts in expected.items()}
+            del absent["gideon"][name]
+            for observed in (above, absent):
+                with self.subTest(name=name, observed=observed["gideon"]):
+                    self.assertEqual(fullrestore.compare_counts(expected, observed), (f"gideon.{name}",))
+        # The rule names the product database's queue alone; elsewhere a table is exact.
+        other = {"openwebui": {"public.procrastinate_jobs": 5}}
+        self.assertTrue(fullrestore.compare_counts(other, {"openwebui": {"public.procrastinate_jobs": 4}}))
+        self.assertTrue(
+            fullrestore.compare_counts(expected, {**short, "gideon": {**short["gideon"], "public.users": 2}})
+        )
+
     def test_compare_counts_rejects_two_audit_partitions_one_higher(self) -> None:
         expected = {
             "gideon": {
@@ -1058,6 +1161,37 @@ class FullRestoreContracts(unittest.TestCase):
         self.assertIn(label, result.detail)
         self.assertIn("7 bytes", result.detail)
 
+    def test_snapshot_copies_the_store_a_set_pins_in_staging(self) -> None:
+        # v0.4.0's first full restore: a set of the staging-store form reached
+        # the VM without the shared store copy, and the fetch's reown refused.
+        host, ctx, pinned, _ = restore_context_with_store()
+        staged = replace(pinned, version=backupset.STORE_IN_STAGING_VERSION)
+        assert ctx.restore_set is not None
+        ctx.restore_set = replace(ctx.restore_set, manifest=staged)
+        self.assertEqual(
+            fullrestore._staged_store(staged), (f"{backupset.STAGING}/./{STORE_ROW.name}",)
+        )
+        self.assertEqual(fullrestore._staged_store(pinned), ())
+        fixed = datetime(2026, 9, 17, 2, tzinfo=UTC)
+        partial = f"{services.ACCEPTANCE_TARGET_PATH}/{backupset.nightly_label(fixed)}{backupset.PARTIAL_SUFFIX}"
+        create = vm_root_argv(ctx, f"install -d -m 0750 {partial}")
+        rsync = (
+            "rsync", "-aH", "--no-owner", "--no-group", "--relative", "--stats",
+            "-e", vm.ssh_option_string(ctx), "--rsync-path", "sudo rsync",
+            f"{backupset.STAGING}/./sets/{staged.label}",
+            f"{backupset.STAGING}/./pgbackrest",
+            f"{backupset.STAGING}/./{STORE_ROW.name}",
+            f"{vm.CSA_ACCOUNT}@{ctx.address}:{partial}/",
+        )
+        host.commands[create] = completed(create)
+        host.commands[rsync] = completed(rsync, returncode=23, stderr="copy failed")
+
+        with patch.object(fullrestore, "_now", return_value=fixed):
+            result = fullrestore.snapshot(ctx)
+
+        self.assertFalse(result.ok)
+        self.assertIn(rsync, [call[0] for call in host.calls])
+
     def test_snapshot_refuses_a_nonzero_rsync_without_finalizing(self) -> None:
         host, ctx, manifest = restore_context()
         label = backupset.nightly_label(datetime(2026, 9, 17, 2, tzinfo=UTC))
@@ -1088,6 +1222,7 @@ class FullRestoreContracts(unittest.TestCase):
             f"pre-restore: ok — {host_restore.FRESH_STACK_SKIPPED_DETAIL}\n"
             f"fetch: ok — selected set {manifest.label}\n"
             f"files: ok — {host_restore.REOWN_MAPPED_DETAIL}\n"
+            f"stores: ok — {level.level_clauses(level.LevelReport((), (), ()))[0]}\n"
             "next: ok — restored\n"
             "Secrets: a rebuilt box\n"
         )
@@ -1109,6 +1244,284 @@ class FullRestoreContracts(unittest.TestCase):
         forward = restore_argv.index("-R")
         self.assertEqual(restore_argv[forward + 1], "127.0.0.1:5000:127.0.0.1:5000")
         self.assertIn("ExitOnForwardFailure=yes", restore_argv)
+        # Docker 29.10 trusts that port as plain only once it is named, so the
+        # trust step runs first, its program on stdin.
+        trust_argv = tuple(vm.ssh_argv(ctx, fullrestore.TRUST_FORWARD_SCRIPT))
+        commands = [call[0] for call in host.calls]
+        self.assertLess(commands.index(trust_argv), commands.index(restore_argv))
+        trust_call = host.calls[commands.index(trust_argv)]
+        self.assertEqual(trust_call[2], fullrestore.TRUST_FORWARD_PROGRAM)
+        self.assertIn("127.0.0.1:5000", shlex.split(trust_argv[-1])[0])
+
+    def test_restore_refuses_when_the_registry_forward_cannot_be_named_plain(self) -> None:
+        host, ctx, _manifest = restore_context()
+        ctx.snapshot_label = "20260917T020000Z"
+        trust_argv = tuple(vm.ssh_argv(ctx, fullrestore.TRUST_FORWARD_SCRIPT))
+        host.commands[trust_argv] = completed(
+            trust_argv, returncode=1, stderr="Docker does not name 127.0.0.1:5000 plain after the reload"
+        )
+
+        restored = fullrestore.restore_target(ctx)
+
+        self.assertFalse(restored.ok)
+        self.assertEqual(restored.name, "restore")
+        self.assertIn("127.0.0.1:5000", restored.detail)
+        self.assertIn("/etc/docker/daemon.json", restored.detail)
+        self.assertNotIn("gideon restore", repr(host.calls))
+
+    def test_trust_forward_program_appends_once_and_reloads_only_on_change(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            calls = root / "calls"
+            (bin_dir / "systemctl").write_text(f'#!/bin/sh\necho "systemctl $*" >> {calls}\n')
+            (bin_dir / "docker").write_text(
+                "#!/bin/sh\n"
+                f'echo "docker $1" >> {calls}\n'
+                """echo '{"127.0.0.1:5000":{"Secure":false},"192.0.2.1:5000":{"Secure":false}}'\n"""
+            )
+            for tool in bin_dir.iterdir():
+                tool.chmod(0o755)
+            daemon = root / "daemon.json"
+            daemon.write_text(
+                json.dumps({"insecure-registries": ["192.0.2.1:5000"], "log-driver": "journald"})
+            )
+            env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+            argv = ["python3", "-", str(daemon), fullrestore.REGISTRY_LOOPBACK]
+            for _ in range(2):
+                ran = subprocess.run(
+                    argv, input=fullrestore.TRUST_FORWARD_PROGRAM, env=env,
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(ran.stdout, "Docker names 127.0.0.1:5000 plain\n")
+
+            settings = json.loads(daemon.read_text())
+            self.assertEqual(settings["insecure-registries"], ["192.0.2.1:5000", "127.0.0.1:5000"])
+            self.assertEqual(settings["log-driver"], "journald")
+            self.assertEqual(daemon.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(
+                calls.read_text().splitlines(),
+                ["systemctl reload docker", "docker info", "docker info"],
+            )
+
+    def test_trust_forward_program_fails_when_docker_keeps_the_forward_secure(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "systemctl").write_text("#!/bin/sh\nexit 0\n")
+            (bin_dir / "docker").write_text("""#!/bin/sh\necho '{"127.0.0.1:5000":{"Secure":true}}'\n""")
+            for tool in bin_dir.iterdir():
+                tool.chmod(0o755)
+            daemon = root / "daemon.json"
+            daemon.write_text("{}")
+            env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+            program = fullrestore.TRUST_FORWARD_PROGRAM.replace("time.sleep(1)", "time.sleep(0)")
+            ran = subprocess.run(
+                ["python3", "-", str(daemon), fullrestore.REGISTRY_LOOPBACK],
+                input=program, env=env, capture_output=True, text=True, check=False,
+            )
+
+            self.assertEqual(ran.returncode, 1)
+            self.assertIn("Docker does not name 127.0.0.1:5000 plain after the reload", ran.stderr)
+
+    def test_restore_requires_recovery_clauses_for_roots_in_the_set(self) -> None:
+        host, ctx, manifest = restore_context()
+        ctx.snapshot_label = "20260917T020000Z"
+        roots = tuple(
+            root for root in backupset.inventory_roots(manifest.checkout)
+            if root.set_may_predate
+        )
+        self.assertEqual(len(roots), 2)
+        clauses = tuple(
+            derivedstores.recovery_clause(result)
+            for result in (
+                derivedstores.StoreRecovery("qdrant", ("example",), 1.2, False),
+                derivedstores.StoreRecovery("opensearch", ("example",), 3.4, False),
+            )
+        )
+        skipped = tuple(
+            derivedstores.no_snapshot_clause(store)
+            for store in ("qdrant", "opensearch")
+        )
+        command = vm_product_argv(
+            ctx, ["python3", "-m", "gideon", "restore", "--from", "target"],
+            "restore.txt", forwards=(fullrestore.REGISTRY_FORWARD,),
+        )
+        base = (
+            f"select: ok — snapshot={ctx.snapshot_label}\n"
+            f"pre-restore: ok — {host_restore.FRESH_STACK_SKIPPED_DETAIL}\n"
+            f"fetch: ok — selected set {manifest.label}\n"
+            f"files: ok — {host_restore.REOWN_MAPPED_DETAIL}\n"
+        )
+        ending = "next: ok — restored\nSecrets: a rebuilt box\n"
+        cases = (
+            ((roots[0].name, roots[1].name), clauses, True, ""),
+            ((roots[0].name, roots[1].name), (clauses[0],), False, "opensearch"),
+            ((roots[0].name, roots[1].name), (clauses[1],), False, "qdrant"),
+            ((roots[0].name, roots[1].name), skipped, True, ""),
+            ((), (), True, ""),
+        )
+        for held, row_clauses, expected, missing in cases:
+            with self.subTest(held=held, clauses=row_clauses):
+                inventory = {
+                    **manifest.inventory,
+                    **dict.fromkeys(held, ()),
+                }
+                selected = replace(manifest, inventory=inventory)
+                assert ctx.restore_set is not None
+                ctx.restore_set = replace(ctx.restore_set, manifest=selected)
+                stores_row = "stores: ok — " + "; ".join((
+                    *row_clauses, *level.level_clauses(level.LevelReport((), (), ())),
+                )) + "\n"
+                host.commands[command] = completed(command, stdout=base + stores_row + ending)
+                result = fullrestore.restore_target(ctx)
+                self.assertEqual(result.ok, expected, result.detail)
+                if missing:
+                    self.assertIn(missing, result.detail)
+
+    def test_restore_requires_every_level_clause_to_match_and_at_least_one_present(self) -> None:
+        host, ctx, manifest = restore_context()
+        ctx.snapshot_label = "20260917T020000Z"
+        command = vm_product_argv(
+            ctx, ["python3", "-m", "gideon", "restore", "--from", "target"],
+            "restore.txt", forwards=(fullrestore.REGISTRY_FORWARD,),
+        )
+        base = (
+            f"select: ok — snapshot={ctx.snapshot_label}\n"
+            f"pre-restore: ok — {host_restore.FRESH_STACK_SKIPPED_DETAIL}\n"
+            f"fetch: ok — selected set {manifest.label}\n"
+            f"files: ok — {host_restore.REOWN_MAPPED_DETAIL}\n"
+        )
+        ending = "next: ok — restored\nSecrets: a rebuilt box\n"
+        outcome = level.LevelOutcome(
+            "fictitious-generation", "caselaw", "built", "whole",
+            7, 7, 11, 11, None, None, "corpus-2099-01-03",
+        )
+        outcomes = (
+            outcome,
+            replace(outcome, name="fictitious-short-generation", outcome="demoted", dense_count=0),
+        )
+        valid = level.level_clauses(level.LevelReport(outcomes, (), ()))
+        empty = level.level_clauses(level.LevelReport((), (), ()))
+        invalid = "level fictitious-generation: unrecognised outcome"
+        cases = (
+            (valid, True, ""), (empty, True, ""),
+            ((), False, "level clause"),
+            (("the store tier running",), False, "level clause"),
+            ((*valid, invalid), False, invalid),
+            ((valid[0] + " extra",), False, valid[0] + " extra"),
+            (("levelled without a recorded outcome",), False, "levelled without a recorded outcome"),
+        )
+        for clauses, expected, issue in cases:
+            with self.subTest(clauses=clauses):
+                stores_row = f"stores: ok — {'; '.join(clauses)}\n" if clauses else ""
+                host.commands[command] = completed(command, stdout=base + stores_row + ending)
+                result = fullrestore.restore_target(ctx)
+                self.assertEqual(result.ok, expected, result.detail)
+                if not expected:
+                    self.assertIn(issue, result.detail)
+                    self.assertIn("restore.txt", result.detail)
+                    self.assertEqual(result.fix, fullrestore.FULL_RESTORE_FIX)
+
+    def test_restore_requires_the_pinned_store_clause_ending_with_nothing_left_out(self) -> None:
+        host, ctx, value, _name = restore_context_with_store()
+        ctx.snapshot_label = "20260917T020000Z"
+        base = (
+            f"select: ok — snapshot={ctx.snapshot_label}\n"
+            f"pre-restore: ok — {host_restore.FRESH_STACK_SKIPPED_DETAIL}\n"
+            f"fetch: ok — selected set {value.label}\n"
+        )
+        ending = (
+            f"stores: ok — {level.level_clauses(level.LevelReport((), (), ()))[0]}\n"
+            "next: ok — restored\nSecrets: a rebuilt box\n"
+        )
+        command = vm_product_argv(
+            ctx, ["python3", "-m", "gideon", "restore", "--from", "target"],
+            "restore.txt", forwards=(fullrestore.REGISTRY_FORWARD,),
+        )
+        good_clause = f"{STORE_ROW.name}: added 1 object(s), {backuproots.NOTHING_LEFT_OUT_DETAIL}"
+        for clause, expected in ((good_clause, True), (f"{STORE_ROW.name}: added 0 object(s), 1 left out", False)):
+            with self.subTest(clause=clause):
+                host.commands[command] = completed(
+                    command,
+                    stdout=base + f"files: ok — {clause}; {host_restore.REOWN_MAPPED_DETAIL}\n" + ending,
+                )
+                result = fullrestore.restore_target(ctx)
+                self.assertEqual(result.ok, expected)
+                if not expected:
+                    self.assertIn("store clause", result.detail)
+
+    def test_store_stage_checks_objects_owners_group_and_modes(self) -> None:
+        host, ctx, value, name = restore_context_with_store()
+        pin = value.listings[STORE_ROW.name]
+        root = Path(STORE_ROW.source)
+        object_path = cas.object_path(name, root)
+        group_command = vm_root_argv(ctx, "getent group gideon")
+        find_script = shlex.join(["find", str(root), "-mindepth", "1", "-printf", r"%p\0%y\0%U\0%G\0%m\0"])
+        find_command = vm_root_argv(ctx, find_script)
+
+        def record(path: Path, kind: str, uid: int, mode: int, *, gid: int = 983) -> str:
+            return "\0".join((str(path), kind, str(uid), str(gid), f"{mode:o}")) + "\0"
+
+        records = "".join(
+            record(path, kind, 0, mode)
+            for path, kind, mode in (
+                (object_path.parent.parent, "d", cas.DIRECTORY_MODE),
+                (object_path.parent, "d", cas.DIRECTORY_MODE),
+                (object_path, "f", cas.OBJECT_MODE),
+            )
+        )
+        host.commands[group_command] = completed(group_command, stdout="gideon:x:983:\n")
+        host.commands[find_command] = completed(find_command, stdout=records)
+
+        result = fullrestore.store(ctx)
+
+        self.assertTrue(result.ok, result.detail)
+        self.assertIn(f"{pin.objects} object(s)", result.detail)
+        self.assertEqual([call[0] for call in host.calls], [group_command, find_command])
+
+        for listing, offender in (
+            (record(object_path, "f", 1, cas.OBJECT_MODE), str(object_path)),
+            (record(object_path, "f", 0, cas.OBJECT_MODE, gid=984), str(object_path)),
+            (record(object_path.parent, "d", 0, 0o755), str(object_path.parent)),
+            (record(object_path, "l", 0, cas.OBJECT_MODE), str(object_path)),
+        ):
+            with self.subTest(offender=offender, listing=listing):
+                host.commands[find_command] = completed(find_command, stdout=listing)
+                refused = fullrestore.store(ctx)
+                self.assertFalse(refused.ok)
+                self.assertIn(offender, refused.detail)
+
+        host.commands[find_command] = completed(find_command, stdout="")
+        missing = fullrestore.store(ctx)
+        self.assertFalse(missing.ok)
+        self.assertIn(f"set pins {pin.objects}", missing.detail)
+
+    def test_store_stage_skips_a_set_without_a_pin_and_refuses_failed_vm_tools(self) -> None:
+        host, ctx, _value = restore_context()
+        skipped = fullrestore.store(ctx)
+        self.assertTrue(skipped.ok)
+        self.assertIn("skipped", skipped.detail)
+        self.assertEqual(host.calls, [])
+
+        host, ctx, _value, _name = restore_context_with_store()
+        group_command = vm_root_argv(ctx, "getent group gideon")
+        host.commands[group_command] = completed(group_command, returncode=1, stderr="denied")
+        refused = fullrestore.store(ctx)
+        self.assertFalse(refused.ok)
+        self.assertIn("gideon group", refused.detail)
+        self.assertIn("denied", refused.detail)
+
+        find_script = shlex.join(["find", STORE_ROW.source, "-mindepth", "1", "-printf", r"%p\0%y\0%U\0%G\0%m\0"])
+        find_command = vm_root_argv(ctx, find_script)
+        host.commands[group_command] = completed(group_command, stdout="gideon:x:983:\n")
+        host.commands[find_command] = completed(find_command, returncode=1, stderr="find denied")
+        refused = fullrestore.store(ctx)
+        self.assertFalse(refused.ok)
+        self.assertIn("find denied", refused.detail)
 
     def test_restore_checks_the_snapshot_fetch_skip_secrets_and_refusals(self) -> None:
         cases = (
@@ -1137,6 +1550,7 @@ class FullRestoreContracts(unittest.TestCase):
                 secrets_line = line if line.startswith("Secrets:") else "Secrets: a rebuilt box"
                 transcript = (
                     f"{select_line}\n{pre_restore_line}\n{fetch_line}\n{files_line}\n"
+                    f"stores: ok — {level.level_clauses(level.LevelReport((), (), ()))[0]}\n"
                     f"next: ok — restored\n{secrets_line}\n"
                 )
                 command = vm_product_argv(
@@ -1271,7 +1685,7 @@ class FullRestoreContracts(unittest.TestCase):
         self.assertLess(decrypt_index, site_writes[0])
         self.assertLess(max(site_writes), apply_index)
 
-    def test_health_and_mode_check_release_services_and_no_gpu_generator(self) -> None:
+    def test_health_and_mode_check_release_services_and_no_gpu_model_servers(self) -> None:
         record = {
             "release": "v-test",
             "inputs": {"no_gpu": True},
@@ -1310,19 +1724,37 @@ class FullRestoreContracts(unittest.TestCase):
                 self.assertFalse(result.ok)
                 self.assertIn(expected, result.detail)
 
-        for value, ps, expected in (
-            ({**record, "services": {**cast(dict[str, str], record["services"]), fullrestore.ENGINE_SERVICE_NAME: "digest"}}, listing, fullrestore.ENGINE_SERVICE_NAME),
-            (record, json.dumps(json.loads(listing) + [{"Service": fullrestore.ENGINE_SERVICE_NAME, "State": "running", "Health": "healthy"}]), fullrestore.ENGINE_SERVICE_NAME),
-        ):
-            with self.subTest(expected=expected, ps=ps):
-                host, ctx, _manifest = restore_context()
-                ctx.applied_record = value
-                ctx.services_listing = ps
-                marker = vm_root_argv(ctx, f"test -e {fullrestore.nogpu.NO_GPU_PATH}")
-                host.commands[marker] = completed(marker)
-                result = fullrestore.mode(ctx)
-                self.assertFalse(result.ok)
-                self.assertIn(expected, result.detail)
+        for member in MODEL_SERVERS:
+            for value, ps, expected in (
+                (
+                    {
+                        **record,
+                        "services": {
+                            **cast(dict[str, str], record["services"]),
+                            member.service_name: "digest",
+                        },
+                    },
+                    listing,
+                    f"the applied record declares {member.service_name}",
+                ),
+                (
+                    record,
+                    json.dumps(
+                        json.loads(listing)
+                        + [{"Service": member.service_name, "State": "running", "Health": "healthy"}]
+                    ),
+                    f"the running project contains {member.service_name}",
+                ),
+            ):
+                with self.subTest(expected=expected, ps=ps):
+                    host, ctx, _manifest = restore_context()
+                    ctx.applied_record = value
+                    ctx.services_listing = ps
+                    marker = vm_root_argv(ctx, f"test -e {fullrestore.nogpu.NO_GPU_PATH}")
+                    host.commands[marker] = completed(marker)
+                    result = fullrestore.mode(ctx)
+                    self.assertFalse(result.ok)
+                    self.assertIn(expected, result.detail)
 
     def test_users_program_prints_only_the_manifest_count_without_a_secret(self) -> None:
         def run_users(stdout: str) -> tuple[StageResult, tuple[str, ...]]:
@@ -1463,6 +1895,23 @@ class ServicesContracts(unittest.TestCase):
         self.assertIsNotNone(ctx.services)
         return host, ctx
 
+    def test_pair_forms_issue_certificates_past_the_fourteen_day_page(self) -> None:
+        for pair_form, days in (("", services.CA_DAYS), ("before", services.PAIR_CA_DAYS)):
+            with self.subTest(pair=pair_form):
+                host = FakeHost(files=base_files())
+                ctx = self._context(host)
+                ctx.spec = replace(ctx.spec, pair=pair_form)
+                result = services.prepare(ctx)
+                self.assertTrue(result.ok, result.detail)
+                issued = [
+                    call[0][call[0].index("-days") + 1]
+                    for call in host.calls
+                    if call[0][:1] == ("openssl",) and "-days" in call[0]
+                ]
+                self.assertEqual(len(issued), 3)
+                self.assertEqual(set(issued), {days})
+        self.assertGreater(int(services.PAIR_CA_DAYS), 14)
+
     def test_services_loads_the_rendered_vm_site_and_binds_the_sink_redactor(self) -> None:
         """The harness keeps the VM site and the sink redactor aligned."""
 
@@ -1514,7 +1963,7 @@ class ServicesContracts(unittest.TestCase):
 
         self.assertEqual(len(openssl), 5)
         self.assertEqual(openssl[0][0:7], ("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"))
-        self.assertEqual(openssl[0][openssl[0].index("-subj") + 1], f"/CN=GIDEON acceptance CA {ctx.run_id}")
+        self.assertEqual(openssl[0][openssl[0].index("-subj") + 1], f"/O=GIDEON acceptance CA/CN={ctx.run_id}")
         self.assertIn("basicConstraints=critical,CA:TRUE", openssl[0])
         # Strict X.509 (Python 3.13+'s default context): the CA carries key usage
         # and a subject key id, each leaf its usages and the server-auth purpose.
@@ -1795,6 +2244,8 @@ class PhaseBBuild(unittest.TestCase):
         self.assertLess(volumes_mib, lvm_mib)
         self.assertEqual(image.OS_DISK_SIZE, f"{image.OS_DISK_GIB}G")
         self.assertGreaterEqual(image.ROOT_LV_MIB, 2 * 36 * 1024)  # the snapshot, twice over
+        # v0.4.0's set, 234,334,115,559 bytes, filled the 128 GiB root LV; half again.
+        self.assertGreaterEqual(image.ROOT_LV_MIB * 1024 * 1024, 234_334_115_559 * 3 // 2)
         script = image._guestfish_script(RUN_DIR / "os.qcow2", IMAGE)
         self.assertIn(f"lvcreate root ubuntu-vg {image.ROOT_LV_MIB}", script.splitlines())
         self.assertIn(f"part-add /dev/sda p {lvm_start} {lvm_end}", script.splitlines())
@@ -1843,35 +2294,97 @@ class PhaseBBuild(unittest.TestCase):
             commands,
         )
         self.assertIn(
-            ("git", "-C", str(RUN_DIR / "GIDEON.git"), "tag", f"acceptance-{RESOLVED[:12]}", RESOLVED),
+            ("git", "-C", str(RUN_DIR / "GIDEON.git"), "tag", f"acceptance-{RESOLVED[:12]}", TRUST_COMMIT),
             commands,
         )
         self.assertEqual(ctx.spec.clone_ref, f"acceptance-{RESOLVED[:12]}")
+        self.assertIn(f"trust commit {TRUST_COMMIT}", result.detail)
+        self.assertIn("SHA256:fictitious-rehearsal", result.detail)
+        self.assertIn(
+            ("ssh-keygen", "-t", "ed25519", "-N", "", "-C", "gideon-acceptance", "-f", str(RUN_DIR / "signing-key")),
+            commands,
+        )
+        self.assertEqual(
+            host.files[str(RUN_DIR / "trust/config/release-signers")],
+            host.files[str(CHECKOUT / "config/release-signers")]
+            + 'gideon-acceptance namespaces="git" ssh-ed25519 AAAA acceptance-key\n',
+        )
+        self.assertNotIn(str(RUN_DIR / "signing-key"), host.reads)
+        self.assertIn(str(RUN_DIR / "signing-key.pub"), host.reads)
+        self.assertIn(
+            ("git", "-C", str(RUN_DIR / "trust"), "-c", "user.name=gideon-acceptance", "-c", "user.email=acceptance@gideon.invalid", "commit", "-qam", "acceptance: trust the rehearsal key"),
+            commands,
+        )
+        self.assertIn(
+            ("git", "-C", str(RUN_DIR / "GIDEON.git"), "worktree", "remove", "--force", str(RUN_DIR / "trust")),
+            commands,
+        )
         customize = next(command for command in commands if command[:1] == ("virt-customize",))
         self.assertIn("--no-network", customize)
         self.assertIn("--copy-in", customize)
         self.assertIn("dracut --force --no-hostonly --regenerate-all", customize)
 
-    def test_tag_ref_is_cloned_without_creating_a_mirror_only_tag(self) -> None:
+    def test_tag_ref_receives_the_trust_commit_and_mirror_only_tag(self) -> None:
         host = FakeHost(commands=phase_b_commands(), files=base_files())
         tag_ref = replace(harness_context(host).spec, ref="v9.8.7")
         ctx = harness_context(host)
         ctx.spec = tag_ref
-        tag_probe = (
-            "git",
-            "-c",
-            f"safe.directory={CHECKOUT}",
-            "rev-parse",
-            "--verify",
-            "refs/tags/v9.8.7",
+        result = image.build(ctx)
+
+        self.assertTrue(result.ok, result.detail)
+        self.assertEqual(ctx.spec.clone_ref, f"acceptance-{RESOLVED[:12]}")
+        self.assertIn(f"trust commit {TRUST_COMMIT}", result.detail)
+        self.assertIn(
+            ("git", "-C", str(RUN_DIR / "GIDEON.git"), "tag", ctx.spec.clone_ref, TRUST_COMMIT),
+            [call[0] for call in host.calls],
         )
-        host.commands[tag_probe] = completed(tag_probe, stdout=RESOLVED + "\n")
+
+    def test_kept_run_reuses_its_signing_key(self) -> None:
+        host = FakeHost(commands=phase_b_commands(), files=base_files())
+        key = str(RUN_DIR / "signing-key")
+        host.files[key] = "FICTITIOUS EXISTING PRIVATE KEY\n"
+        host.files[key + ".pub"] = "ssh-ed25519 AAAA existing-run-key\n"
+        ctx = harness_context(host)
+        ctx.spec = replace(ctx.spec, keep=True)
 
         result = image.build(ctx)
 
         self.assertTrue(result.ok, result.detail)
-        self.assertEqual(ctx.spec.clone_ref, "v9.8.7")
-        self.assertFalse(any(command[0:4] == ("git", "-C", str(RUN_DIR / "GIDEON.git"), "tag") for command in (call[0] for call in host.calls)))
+        self.assertFalse(any(call[0][:2] == ("ssh-keygen", "-t") for call in host.calls))
+        self.assertEqual(host.files[key], "FICTITIOUS EXISTING PRIVATE KEY\n")
+        self.assertIn("existing-run-key", host.files[str(RUN_DIR / "trust/config/release-signers")])
+        self.assertNotIn(key, host.reads)
+
+    def test_failed_fingerprint_refuses_even_when_it_prints_a_fingerprint(self) -> None:
+        host = FakeHost(commands=phase_b_commands(), files=base_files())
+        command = ("ssh-keygen", "-lf", str(RUN_DIR / "signing-key.pub"))
+        host.commands[command] = completed(command, 1, "SHA256:fictitious-rehearsal", "cannot fingerprint")
+
+        result = image.build(harness_context(host))
+
+        self.assertFalse(result.ok)
+        self.assertIn("cannot fingerprint", result.detail)
+        self.assertTrue(result.fix)
+        self.assertEqual(host.writes, [])
+
+    def test_trust_failure_removes_its_worktree_and_refuses(self) -> None:
+        for operation in ("commit", "remove"):
+            with self.subTest(operation=operation):
+                commands = phase_b_commands()
+                command = next(command for command in commands if operation in command)
+                commands[command] = completed(command, 1, stderr=f"{operation} refused")
+                host = FakeHost(commands=commands, files=base_files())
+
+                result = image.build(harness_context(host))
+
+                self.assertFalse(result.ok)
+                self.assertIn(f"{operation} refused", result.detail)
+                self.assertTrue(result.fix)
+                self.assertIn(
+                    ("git", "-C", str(RUN_DIR / "GIDEON.git"), "worktree", "remove", "--force", str(RUN_DIR / "trust")),
+                    [call[0] for call in host.calls],
+                )
+                self.assertFalse(any(call[0][0] == "virt-customize" for call in host.calls))
 
     def test_seed_contains_the_two_csas_and_unprivileged_backup_account(self) -> None:
         host = FakeHost(commands=phase_b_commands(), files=base_files())
@@ -1902,6 +2415,85 @@ class PhaseBBuild(unittest.TestCase):
         commands = [call[0] for call in host.calls]
         self.assertIn(("ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(RUN_DIR / "id_ed25519"), "-C", ctx.run_id), commands)
         self.assertIn(("cloud-localds", str(RUN_DIR / "seed.iso"), str(RUN_DIR / "user-data"), str(RUN_DIR / "meta-data")), commands)
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("ssh-keygen"), "git and ssh-keygen are required")
+class RealRehearsalSigning(unittest.TestCase):
+    def test_trust_commit_and_signed_rc_with_no_global_git_configuration(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        checkout = root / "checkout"
+        checkout.mkdir()
+        run_dir = root / "run"
+        run_dir.mkdir()
+        global_config = root / "gitconfig"
+        global_config.write_text("", encoding="utf-8")
+        environment = patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": str(global_config), "GIT_CONFIG_NOSYSTEM": "1",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        host = sysio.RealHost()
+
+        def git(repository: Path, *arguments: str) -> str:
+            result = host.run(["git", "-C", str(repository), *arguments])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout.strip()
+
+        version = checkout / "gideon/__init__.py"
+        version.parent.mkdir()
+        version.write_text('__version__ = "1.2.3"\n', encoding="utf-8")
+        signers = checkout / "config/release-signers"
+        signers.parent.mkdir()
+        original_signers = "# Fictitious release signers.\n"
+        signers.write_text(original_signers, encoding="utf-8")
+        git(checkout, "init", "-q")
+        git(checkout, "add", ".")
+        git(checkout, "-c", "user.name=Fictitious Maintainer", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fictitious release")
+        resolved = git(checkout, "rev-parse", "HEAD")
+        git(checkout, "tag", "v1.2.3")
+        spec = RunSpec("v1.2.3", resolved, "test-vm", run_dir, root / "out", False, None)
+        ctx = HarnessContext(host, FakeFetcher(), checkout, SITE, TEMPLATE, spec, address="192.0.2.1")
+        mirror = run_dir / "GIDEON.git"
+
+        row = image._mirror(ctx, mirror)
+
+        self.assertTrue(row.ok, row.detail)
+        trust_commit = git(mirror, "rev-parse", ctx.spec.clone_ref)
+        self.assertEqual(ctx.spec.clone_ref, f"acceptance-{resolved[:12]}")
+        self.assertNotEqual(trust_commit, resolved)
+        self.assertIn(f"trust commit {trust_commit}", row.detail)
+        self.assertIn("SHA256:", row.detail)
+        self.assertEqual(git(mirror, "diff", "--name-only", resolved, trust_commit), "config/release-signers")
+        trusted = git(mirror, "show", f"{trust_commit}:config/release-signers")
+        public_key = (run_dir / "signing-key.pub").read_text(encoding="utf-8").strip()
+        self.assertEqual(trusted, original_signers + f'gideon-acceptance namespaces="git" {public_key}')
+        self.assertEqual(git(checkout, "status", "--porcelain"), "")
+        self.assertFalse((run_dir / "trust").exists())
+        destination = root / "vm.git"
+        git(root, "clone", "--mirror", str(mirror), str(destination))
+
+        def local_git(
+            io: sysio.Host, argv: Sequence[str], *, env: Mapping[str, str] | None = None
+        ) -> subprocess.CompletedProcess[str]:
+            command = list(argv)
+            if "push" in command:
+                command[command.index("push") + 1] = str(destination)
+            return io.run(command, env=env)
+
+        with patch.object(rehearsal, "_git", side_effect=local_git):
+            made = rehearsal.make_tag(ctx, "1.2.3", "v1.2.4-rc.1")
+
+        self.assertIsNone(made, made)
+        self.assertEqual(git(destination, "cat-file", "-t", "v1.2.4-rc.1"), "tag")
+        self.assertEqual(git(destination, "show", "v1.2.4-rc.1:config/release-signers"), trusted)
+        self.assertEqual(git(destination, "rev-parse", "v1.2.4-rc.1^"), trust_commit)
+        self.assertEqual(git(destination, "show", "v1.2.4-rc.1:gideon/__init__.py"), '__version__ = "1.2.4-rc.1"')
+        trusted_path = root / "release-signers"
+        trusted_path.write_text(trusted + "\n", encoding="utf-8")
+        git(destination, "-c", f"gpg.ssh.allowedSignersFile={trusted_path}", "verify-tag", "v1.2.4-rc.1")
+        self.assertFalse((run_dir / "rehearsal").exists())
 
 
 class VmContracts(unittest.TestCase):
@@ -1970,6 +2562,7 @@ class VmContracts(unittest.TestCase):
     def test_boot_defines_starts_polls_a_lease_and_waits_for_cloud_init(self) -> None:
         host = FakeHost(commands=phase_b_commands(), files=base_files())
         ctx = harness_context(host, address=None)
+        ctx.spec = replace(ctx.spec, vcpus=14, memory_mib=20 * 1024)
 
         result = vm.boot(ctx)
 
@@ -1977,6 +2570,9 @@ class VmContracts(unittest.TestCase):
         self.assertEqual(ctx.address, "192.168.122.10")
         commands = [call[0] for call in host.calls]
         self.assertLess(commands.index(("virsh", "define", str(RUN_DIR / "domain.xml"))), commands.index(("virsh", "start", "test-vm")))
+        domain_xml = ET.fromstring(host.domain_xml or "")
+        self.assertEqual(domain_xml.findtext("./vcpu"), "14")
+        self.assertEqual(domain_xml.findtext("./memory"), str(20 * 1024))
         self.assertLess(commands.index(("virsh", "start", "test-vm")), commands.index(("virsh", "domifaddr", "test-vm", "--source", "lease")))
         self.assertTrue(any(command[0] == "ssh" and "cloud-init status --wait" in command[-1] for command in commands))
 
@@ -2217,7 +2813,7 @@ class PhaseFourRehearsal(unittest.TestCase):
         )
         host.commands[show] = completed(show, stdout='__version__ = "1.2.3"\n')
         host.files[str(worktree / "gideon/__init__.py")] = '__version__ = "1.2.3"\n'
-        add = ("git", "-C", str(mirror), "worktree", "add", "--detach", str(worktree), RESOLVED)
+        add = ("git", "-C", str(mirror), "worktree", "add", "--detach", str(worktree), ctx.spec.clone_ref)
         commit = (
             "git",
             "-C",
@@ -2230,7 +2826,11 @@ class PhaseFourRehearsal(unittest.TestCase):
             "-qam",
             "acceptance: rehearse v1.2.4-rc.1",
         )
-        tag = ("git", "-C", str(worktree), "tag", "v1.2.4-rc.1")
+        tag = (
+            "git", "-C", str(worktree), "-c", "user.name=gideon-acceptance",
+            "-c", "user.email=acceptance@gideon.invalid", "-c", "gpg.format=ssh",
+            "-c", f"user.signingkey={RUN_DIR / 'signing-key'}", "tag", "-s", "-m", "v1.2.4-rc.1", "v1.2.4-rc.1",
+        )
         push = (
             "git",
             "-C",
@@ -2301,9 +2901,9 @@ class PhaseFourRehearsal(unittest.TestCase):
         self.assertEqual(
             [call[0] for call in git_calls[1:]],
             [
-                ("git", "-C", str(RUN_DIR / "GIDEON.git"), "worktree", "add", "--detach", str(RUN_DIR / "rehearsal"), RESOLVED),
+                ("git", "-C", str(RUN_DIR / "GIDEON.git"), "worktree", "add", "--detach", str(RUN_DIR / "rehearsal"), ctx.spec.clone_ref),
                 ("git", "-C", str(RUN_DIR / "rehearsal"), "-c", "user.name=gideon-acceptance", "-c", "user.email=acceptance@gideon.invalid", "commit", "-qam", "acceptance: rehearse v1.2.4-rc.1"),
-                ("git", "-C", str(RUN_DIR / "rehearsal"), "tag", "v1.2.4-rc.1"),
+                ("git", "-C", str(RUN_DIR / "rehearsal"), "-c", "user.name=gideon-acceptance", "-c", "user.email=acceptance@gideon.invalid", "-c", "gpg.format=ssh", "-c", f"user.signingkey={RUN_DIR / 'signing-key'}", "tag", "-s", "-m", "v1.2.4-rc.1", "v1.2.4-rc.1"),
                 ("git", "-C", str(RUN_DIR / "rehearsal"), "push", "ssh://csa1@192.168.122.10/srv/GIDEON.git", "refs/tags/v1.2.4-rc.1"),
                 ("git", "-C", str(RUN_DIR / "GIDEON.git"), "worktree", "remove", "--force", str(RUN_DIR / "rehearsal")),
             ],
@@ -2356,26 +2956,78 @@ class PhaseFourRehearsal(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("rehearse-1-upgrade.txt", result.detail)
 
-    def test_restore_runs_push_restore_and_apply_in_order(self) -> None:
+    def _restore_context(
+        self,
+        *,
+        run_text: str | None = None,
+        fetched_set: str = "example-nightly-set",
+    ) -> tuple[FakeHost, HarnessContext, list[str]]:
         host = FakeHost()
         ctx = harness_context(host, stage="restore")
+        if run_text is None:
+            run_text = (
+                "postgres: ok — pgBackRest incr backup example-pgbackrest-label; "
+                "archive through 2026-09-17T02:00:00+00:00\n"
+                "manifest: ok — manifest written and set renamed to example-nightly-set\n"
+            )
         commands = (
-            ("restore-1-push.txt", ("python3", "-m", "gideon", "backup", "push")),
-            ("restore-2-restore.txt", ("python3", "-m", "gideon", "restore", "--from", "target")),
-            ("restore-3-apply.txt", ("python3", "-m", "gideon", "apply")),
+            ("restore-1-run.txt", ("python3", "-m", "gideon", "backup", "run")),
+            ("restore-2-push.txt", ("python3", "-m", "gideon", "backup", "push")),
+            ("restore-3-restore.txt", ("python3", "-m", "gideon", "restore", "--from", "target")),
+            ("restore-4-apply.txt", ("python3", "-m", "gideon", "apply")),
+        )
+        outputs = (
+            run_text,
+            "push: ok — copied example-nightly-set\n",
+            "select: ok — source=target; snapshot=example-snapshot; set=chosen after fetch\n"
+            f"fetch: ok — fetched example-snapshot; selected set {fetched_set}; re-owned paths\n",
+            "apply: ok — applied\n",
         )
         expected_scripts: list[str] = []
-        for transcript, command in commands:
+        for (transcript, command), output in zip(commands, outputs, strict=True):
             script = f"cd /opt/gideon && sudo {shlex.join(command)} 2>&1 | tee ~/acceptance/{transcript}"
             ssh = tuple(vm.ssh_argv(ctx, script))
-            host.commands[ssh] = completed(ssh, stdout="ok\n")
+            host.commands[ssh] = completed(ssh, stdout=output)
             expected_scripts.append(script)
+        return host, ctx, expected_scripts
+
+    def test_restore_runs_push_restore_and_apply_in_order(self) -> None:
+        host, ctx, expected_scripts = self._restore_context()
 
         result = rehearsal.restore(ctx)
 
         self.assertTrue(result.ok, result.detail)
         scripts = [shlex.split(call[0][-1])[0] for call in host.calls]
         self.assertEqual(scripts, expected_scripts)
+        self.assertIn("restored set example-nightly-set, pgBackRest incr backup", result.detail)
+        self.assertIn("from the newest target snapshot", result.detail)
+        for transcript in ("restore-1-run.txt", "restore-2-push.txt", "restore-3-restore.txt", "restore-4-apply.txt"):
+            self.assertIn(transcript, result.detail)
+
+    def test_restore_refuses_run_without_manifest_or_postgres_rows(self) -> None:
+        host, ctx, expected_scripts = self._restore_context(run_text="backup: ok — done\n")
+
+        result = rehearsal.restore(ctx)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.name, "restore")
+        self.assertEqual(result.fix, rehearsal.RESTORE_FIX)
+        self.assertIn("restore-1-run.txt", result.detail)
+        self.assertIn("transcript", result.detail)
+        self.assertEqual([shlex.split(call[0][-1])[0] for call in host.calls], expected_scripts[:1])
+
+    def test_restore_refuses_fetch_of_another_set(self) -> None:
+        host, ctx, expected_scripts = self._restore_context(fetched_set="example-other-set")
+
+        result = rehearsal.restore(ctx)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.name, "restore")
+        self.assertEqual(result.fix, rehearsal.RESTORE_FIX)
+        self.assertIn("example-nightly-set", result.detail)
+        self.assertIn("example-other-set", result.detail)
+        self.assertIn("restore-3-restore.txt", result.detail)
+        self.assertEqual([shlex.split(call[0][-1])[0] for call in host.calls], expected_scripts[:3])
 
     def _verify_context(
         self,

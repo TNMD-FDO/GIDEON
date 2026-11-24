@@ -4,13 +4,16 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import subprocess
 import unittest
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from gideon.host import alerts, audit, grafana
+import yaml  # type: ignore[import-untyped]
+
+from gideon.host import alerts, audit, grafana, report, secrets
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.site import load_site
 from gideon.host.sysio import Command, PathLike
@@ -19,6 +22,9 @@ ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
 RENDERED = "/etc/gideon/rendered"
 COMPOSE = (ROOT / "tests/fixtures/render/example/compose.yaml").read_text()
+PAGE_MESSAGE = yaml.safe_load(
+    (ROOT / "tests/fixtures/render/example/grafana/provisioning/alerting/contact-points.yaml").read_text()
+)["contactPoints"][0]["receivers"][0]["settings"]["message"]
 
 
 class FakeHost:
@@ -145,7 +151,7 @@ class CommandTests(unittest.TestCase):
                 "type": receiver_type,
                 "version": "1",
                 "disableResolveMessage": False,
-                "settings": {"addresses": addresses, "singleEmail": True},
+                "settings": {"addresses": addresses, "singleEmail": True, "message": PAGE_MESSAGE},
                 "secureFields": {},
             }
             for index in range(count)
@@ -166,6 +172,10 @@ class CommandTests(unittest.TestCase):
         assert fake.tested is not None
         self.assertEqual(fake.tested[0].uid, "page-email")
         self.assertEqual(fake.tested[1]["uid"], "page-email-0")
+        tested_settings = fake.tested[1]["settings"]
+        self.assertIsInstance(tested_settings, Mapping)
+        assert isinstance(tested_settings, Mapping)
+        self.assertEqual(tested_settings["message"], PAGE_MESSAGE)
         self.assertEqual(fake.tested[2], ("csa1@example.org", "csa2@example.org"))
         self.assertEqual(len(backend.rows), 1)
         detail = backend.rows[0].detail
@@ -254,6 +264,59 @@ class CommandTests(unittest.TestCase):
                 self.assertTrue(out.startswith("preconditions: refuse"))
                 self.assertIn(expected, out)
                 self.assertEqual(backend.rows, [])
+
+    def test_root_and_rendered_stack_fixes_follow_the_invoked_form(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                command = "gideon" if installed else "sudo python3 -m gideon"
+                for host, expected in (
+                    (
+                        FakeHost(euid=1000),
+                        f"preconditions: refuse — root privileges are required. Fix: Run {command} alerts test.\n",
+                    ),
+                    (
+                        FakeHost(compose="services: {}\n"),
+                        f"preconditions: refuse — rendered Compose has no grafana service. Fix: Run {command} apply, then retry.\n",
+                    ),
+                ):
+                    with self.subTest(row=expected):
+                        code, out, backend = self.run_command(host, FakeGrafana())
+                        self.assertEqual(code, 1)
+                        self.assertEqual(out, expected)
+                        self.assertEqual(backend.rows, [])
+                        if installed:
+                            self.assertNotIn("python3 -m gideon", out)
+
+    def test_empty_secret_refuses_before_factory_and_audit(self) -> None:
+        host = FakeHost(secret="")
+        fake = FakeGrafana(receiver=self.receiver())
+        code, out, backend = self.run_command(host, fake)
+        path = secrets.secret_path("grafana_admin_password")
+
+        self.assertEqual(code, 1)
+        self.assertIn(f"preconditions: refuse — Secret file is empty: {path}.", out)
+        self.assertIn(f"Rewrite {path} in place from the office password manager, then retry.", out)
+        self.assertEqual(fake.credentials, [])
+        self.assertEqual(backend.rows, [])
+        self.assertEqual(len(out.splitlines()), 1)
+
+    def test_unreadable_secret_fix_names_password_manager_without_command(self) -> None:
+        class UnreadableSecretHost(FakeHost):
+            def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
+                if str(path) == str(secrets.secret_path("grafana_admin_password")):
+                    raise OSError("fictitious read failure")
+                return super().read_text(path, encoding=encoding)
+
+        code, out, backend = self.run_command(UnreadableSecretHost(), FakeGrafana())
+        path = secrets.secret_path("grafana_admin_password")
+
+        self.assertEqual(code, 1)
+        self.assertIn(f"preconditions: refuse — Secret file is unreadable: {path}", out)
+        self.assertIn(f"Rewrite {path} in place from the office password manager, then retry.", out)
+        self.assertNotIn("apply", out)
+        self.assertEqual(backend.rows, [])
 
     def test_grafana_refusal_names_logs_and_does_not_audit(self) -> None:
         code, out, backend = self.run_command(

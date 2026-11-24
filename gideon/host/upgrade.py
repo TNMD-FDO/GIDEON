@@ -1,42 +1,75 @@
-"""The forward release upgrade command.
+"""Forward release upgrades and rollbacks.
 
 Forward upgrades and rollbacks run the engine verify child after structural
 verify and before their applied audit row; a failure records the failed phase.
+The parent holds the unavailability announcement across the disruptive stages.
 """
 
 import argparse
 import contextlib
 import json
 import re
+import shlex
 import subprocess
 import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import total_ordering
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Protocol
+from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
 
 import gideon
+from gideon.host import (
+    announcesync,
+    backup,
+    backupset,
+    owui,
+    preflight,
+    report,
+    site,
+    stack,
+)
 from gideon.host import audit as audit_module
-from gideon.host import backup, backupset, preflight, site, stack
+from gideon.host.apply import applied_units, disable_unit
 from gideon.host.checks import PreflightCheck, Severity
+from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
+from gideon.host.render.command import read_applied_manifest
 from gideon.host.render.engine import ENGINE_SERVICE_NAME
 from gideon.host.report import StageResult, command_detail, print_stage, refusal
 from gideon.host.stages import aware_now, site_problem
 from gideon.host.steps import Step
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
-from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+from gideon.host.sysio import Host, LockingHost, PathLike, ReadBytesHost, RealHost
+
+
+class UpgradeHost(ReadBytesHost, LockingHost, Protocol):
+    """The locking host with byte reads needed by upgrade's preflight."""
+
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
-_UPGRADE: Final = "sudo python3 -m gideon upgrade"
-_ROLLBACK: Final = f"{_UPGRADE} --rollback"
-_TAG_FIX: Final = f"Provide a release tag such as v1.2.3, then retry {_UPGRADE} <tag>."
+_SYSTEMD_DIR: Final = Path("/etc/systemd/system")
+_RELEASE_SIGNERS: Final = Path("config/release-signers")
+
+
+def _upgrade() -> str:
+    return report.command("upgrade")
+
+
+def _rollback() -> str:
+    return report.command("upgrade --rollback")
+
+
+def _tag_fix() -> str:
+    return f"Provide a release tag such as v1.2.3, then retry {_upgrade()} <tag>."
+
+
 _TAG_GRAMMAR_FIX: Final = (
     "Use a tag matching v<major>.<minor>.<patch> with an optional pre-release suffix, "
     "then retry."
@@ -54,35 +87,127 @@ _HEADING_RE: Final = re.compile(r"^#{1,6}\s+", re.MULTILINE)
 _NO_BREAKING: Final = "Breaking: the release notes name none."
 _PRE_RELEASE_SET_SUFFIX: Final = re.compile(r"-\d{8}T\d{6}Z$")
 
+
 # The next step depends on where the run failed: before the checkout
 # nothing has moved; at the new tree's provision or preflight the product is still
 # the previous release; at or after its apply only a rollback goes back.
-_BEFORE_NEW_TREE_FIX: Final = (
-    "Correct the refusal, then re-run sudo python3 -m gideon upgrade {tag}."
-)
+def _before_new_tree_fix(tag: str) -> str:
+    return f"Correct the refusal, then re-run {_upgrade()} {tag}."
+
+
+def _signature_fix(tag: str) -> str:
+    return (
+        "The tag was not installed. Confirm the tag on the project's tags page and "
+        f"release note, then re-run {_upgrade()} {tag}. If it was signed by a newer "
+        f"key, first run {_upgrade()} <tag> for the release whose config/release-signers "
+        "carries it. See docs/runbooks/install-upgrade.md §2."
+    )
+
+
 _PREFLIGHT_ADVISORY_FIX: Final = (
     "The new release's provision stage converges this step after checkout, and its "
     "preflight judges it. No operator action is needed now."
 )
-_AFTER_CHECKOUT_FIX: Final = (
-    "Reboot if asked or correct the refusal, then re-run sudo python3 -m gideon upgrade "
-    "{tag}; to abandon, sudo python3 -m gideon upgrade --rollback moves the checkout back."
-)
-_AFTER_APPLY_FIX: Final = "Run sudo python3 -m gideon upgrade --rollback."
+
+
+def _after_checkout_fix(tag: str) -> str:
+    return (
+        f"Reboot if asked or correct the refusal, then re-run {_upgrade()} "
+        f"{tag}; to abandon, {_rollback()} moves the checkout back."
+    )
+
+
+def _provision_fix(tag: str) -> str:
+    return (
+        f"Reboot if asked or correct the refusal, then re-run {_upgrade()} "
+        f"{tag}, with {ACKNOWLEDGE_DISRUPTION_FLAG} when the provision row above "
+        f"asks for it; to abandon, {_rollback()} moves the checkout back."
+    )
+
+
+def _after_apply_fix() -> str:
+    return f"Run {_rollback()}."
+
+
 # Rollback's next step is always the same command; only the by-hand cases differ.
-_ROLLBACK_FIX: Final = f"Correct the refusal, then re-run {_ROLLBACK}."
-_ROLLBACK_FETCH_FIX: Final = (
-    f"Run git fetch --tags origin in the checkout as its owner, then re-run {_ROLLBACK}."
-)
-_ROLLBACK_BY_HAND_FIX: Final = (
-    "Go back by hand: sudo python3 -m gideon restore --from staging --set <label> of an "
-    "earlier set, then sudo python3 -m gideon apply."
-)
-_ROLLBACK_SAFETY_FIX: Final = (
-    "Correct backup run's refusal above, or stop the stack with docker compose -f "
-    "/etc/gideon/rendered/compose.yaml down to roll back without a safety set, then "
-    f"re-run {_ROLLBACK}."
-)
+def _rollback_fix() -> str:
+    return f"Correct the refusal, then re-run {_rollback()}."
+
+
+def _leftover_links_listing(unit_dir: Path) -> str:
+    """The command listing GIDEON's unit links whose rendered file is gone, and no other application's."""
+
+    target = re.sub(r"([\\*?\[])", r"\\\1", str(unit_dir))
+    return shlex.join([
+        "sudo", "find", str(_SYSTEMD_DIR), "-xtype", "l",
+        "(", "-name", "*.timer", "-o", "-name", "*.service", ")",
+        "-lname", f"{target}/*", "!", "-lname", f"{target}/*/*",
+        "-printf", r"%p -> %l\n",
+    ])
+
+
+def _rollback_units_fix(
+    io: Host, unit_dir: Path, stale_units: tuple[str, ...] | None, failed_unit: str | None
+) -> str:
+    """The hand route for every stale unit still linked, then the re-run.
+
+    The re-run may be an older tree's that holds no such stage, so the fix
+    names the hand commands too; the links are read again so a refusal part
+    way through the disables covers each unit still owed, never the failed
+    one alone.
+    """
+
+    links = _read_unit_links(io, unit_dir) if stale_units is not None else None
+    steps: list[str] = []
+    if stale_units is None or not isinstance(links, dict):
+        steps.append(
+            f"List the leftover unit links with {_leftover_links_listing(unit_dir)}, "
+            "then run sudo systemctl disable --now <unit> for each unit listed."
+        )
+    else:
+        remaining = [unit for unit in stale_units if unit in links]
+        if remaining:
+            named = "; ".join(
+                f"{unit} ({', '.join(str(path) for path in sorted(links[unit]))})" for unit in remaining
+            )
+            commands = ", ".join(f"sudo systemctl disable --now {unit}" for unit in remaining)
+            steps.append(f"Still linked: {named}. Run {commands}.")
+    steps.append(
+        "Remove a link that outlives its disable with sudo rm -- <link path>, "
+        "then run sudo systemctl daemon-reload."
+    )
+    if stale_units is None:
+        steps.append("Clear each disabled unit that sudo systemctl --failed lists with sudo systemctl reset-failed <unit>.")
+    else:
+        # An already unlinked unit is in no listing, so the names come from the stale set.
+        steps.append(
+            f"Clear each of {', '.join(stale_units)} that sudo systemctl --failed lists "
+            "with sudo systemctl reset-failed <unit>."
+        )
+    if failed_unit is not None:
+        steps.append(f"Read sudo journalctl -u {failed_unit} for the failed disable.")
+    steps.append(f"Then re-run {_rollback()}.")
+    return " ".join(steps)
+
+
+def _rollback_fetch_fix() -> str:
+    return f"Run git fetch --tags --force origin in the checkout as its owner, then re-run {_rollback()}."
+
+
+def _rollback_by_hand_fix() -> str:
+    return (
+        f"Go back by hand: {report.command('restore --from staging --set <label>')} of an "
+        f"earlier set, then {report.command('apply')}."
+    )
+
+
+def _rollback_safety_fix() -> str:
+    return (
+        "Correct backup run's refusal above, or stop the stack with docker compose -f "
+        "/etc/gideon/rendered/compose.yaml down to roll back without a safety set, then "
+        f"re-run {_rollback()}."
+    )
+
 
 Runner = Callable[[argparse.Namespace], int]
 
@@ -199,9 +324,10 @@ class _RollbackPlan:
 # that stopped after its restore's files stage, which leaves the rendered manifest
 # and the applied record both naming the set's release.
 _MARKER_PATH: Final = Path(backupset.STAGING) / "rollback.json"
-_MARKER_FIX: Final = (
-    f"Check {_MARKER_PATH}; remove it when the rollback it names is over, then re-run {_ROLLBACK}."
-)
+
+
+def _marker_fix() -> str:
+    return f"Check {_MARKER_PATH}; remove it when the rollback it names is over, then re-run {_rollback()}."
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,7 +442,7 @@ def _preconditions(
 ) -> tuple[StageResult, _CheckoutOwner | None]:
     """Docker Compose answers and the checkout is a clean work tree with a known owner."""
 
-    docker_fix = f"Run sudo python3 -m gideon host provision --only docker-engine, then re-run {retry}."
+    docker_fix = f"Run {report.command('host provision --only docker-engine')}, then re-run {retry}."
     owner_fix = f"Correct the checkout's ownership and its passwd entry, then re-run {retry}."
     worktree_fix = f"Commit or stash the checkout's changes as its owner, then re-run {retry}."
     try:
@@ -398,8 +524,8 @@ def _resolve_tag(
 
 def _manual_fetch_fix(checkout: Path, owner: _CheckoutOwner, tag: str) -> str:
     return (
-        f"Run git fetch --tags origin in {checkout} as {owner.name}, then re-run "
-        f"sudo python3 -m gideon upgrade {tag}."
+        f"Run git fetch --tags --force origin in {checkout} as {owner.name}, then re-run "
+        f"{_upgrade()} {tag}."
     )
 
 
@@ -410,8 +536,9 @@ def _fetch_stage(
     owner: _CheckoutOwner,
     tag: str,
 ) -> tuple[StageResult, str | None, str | None]:
+    before, _ = _resolve_tag(io, checkout, owner, tag)
     try:
-        fetched = _run_git(io, checkout, owner, ("fetch", "--tags", "origin"))
+        fetched = _run_git(io, checkout, owner, ("fetch", "--tags", "--force", "origin"))
     except (OSError, subprocess.SubprocessError) as exc:
         fetched = subprocess.CompletedProcess([], 1, "", str(exc))
     target_commit, resolve_problem = _resolve_tag(io, checkout, owner, tag)
@@ -441,7 +568,7 @@ def _fetch_stage(
         head = _run_git(io, checkout, owner, ("rev-parse", "HEAD"))
     except (OSError, subprocess.SubprocessError) as exc:
         return (
-            StageResult("fetch", False, f"current commit could not be read: {exc}", _BEFORE_NEW_TREE_FIX.format(tag=tag)),
+            StageResult("fetch", False, f"current commit could not be read: {exc}", _before_new_tree_fix(tag)),
             None,
             None,
         )
@@ -451,7 +578,7 @@ def _fetch_stage(
                 "fetch",
                 False,
                 f"current commit could not be read: {command_detail(head)}",
-                _BEFORE_NEW_TREE_FIX.format(tag=tag),
+                _before_new_tree_fix(tag),
             ),
             None,
             None,
@@ -459,7 +586,7 @@ def _fetch_stage(
     from_commit = next((line.strip() for line in head.stdout.splitlines() if line.strip()), None)
     if from_commit is None:
         return (
-            StageResult("fetch", False, "current commit could not be read", _BEFORE_NEW_TREE_FIX.format(tag=tag)),
+            StageResult("fetch", False, "current commit could not be read", _before_new_tree_fix(tag)),
             None,
             None,
         )
@@ -467,7 +594,47 @@ def _fetch_stage(
         detail = f"fetch failed; tag {tag} was already present at {target_commit}, continuing"
     else:
         detail = f"fetched tags; {tag} resolves to {target_commit}"
+    if before is not None and before != target_commit:
+        detail += f"; moved from {before} by this fetch"
     return StageResult("fetch", True, detail, ""), target_commit, from_commit
+
+
+def _signature_stage(
+    io: Host,
+    *,
+    checkout: Path,
+    owner: _CheckoutOwner,
+    tag: str,
+) -> StageResult:
+    signers = checkout / _RELEASE_SIGNERS
+    if not io.exists(signers):
+        return StageResult(
+            "signature",
+            False,
+            f"release signers file {signers} is missing",
+            f"Restore {signers} from the installed release tag as {owner.name}, then "
+            f"re-run {_upgrade()} {tag}. See docs/runbooks/release-files.md §12.",
+        )
+    try:
+        result = _run_git(
+            io,
+            checkout,
+            owner,
+            ("-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-tag", tag),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        result = subprocess.CompletedProcess([], 1, "", str(exc))
+    if result.returncode != 0:
+        return StageResult(
+            "signature",
+            False,
+            f"tag {tag} is not signed by the release key: {command_detail(result)}",
+            _signature_fix(tag),
+        )
+    detail = f"tag {tag} is signed by the release key"
+    if result.stdout.strip() or result.stderr.strip():
+        detail += f": {command_detail(result)}"
+    return StageResult("signature", True, detail, "")
 
 
 def _tree_version(
@@ -552,7 +719,7 @@ def _version_stage(
         current = Version.parse(gideon.__version__)
         target_from_tag = Version.from_tag(tag)
     except ValueError as exc:
-        return StageResult("version", False, str(exc), _TAG_FIX), None, None
+        return StageResult("version", False, str(exc), _tag_fix()), None, None
     target_from_tree, tree_problem = _tree_version(io, checkout, owner, tag)
     if target_from_tree is None:
         return (
@@ -560,7 +727,7 @@ def _version_stage(
                 "version",
                 False,
                 f"could not read the version from {tag}'s tree: {tree_problem or 'unknown error'}",
-                _BEFORE_NEW_TREE_FIX.format(tag=tag),
+                _before_new_tree_fix(tag),
             ),
             None,
             None,
@@ -582,8 +749,8 @@ def _version_stage(
                 "version",
                 False,
                 f"target {tag} is lower than the current version {current}",
-                "Use sudo python3 -m gideon upgrade --rollback for a release rollback, "
-                "or sudo python3 -m gideon restore --from staging for data restore.",
+                f"Use {_rollback()} for a release rollback, "
+                f"or {report.command('restore --from staging')} for data restore.",
             ),
             current,
             target_from_tag,
@@ -627,7 +794,7 @@ def _version_stage(
 def _run_current_preflight(
     child: argparse.Namespace,
     *,
-    host: Host,
+    host: UpgradeHost,
     site_path: PathLike,
     lock_path: PathLike | None = None,
     models_path: PathLike | None = None,
@@ -654,7 +821,7 @@ def _run_current_preflight(
 
 
 def _default_runners(
-    io: LockingHost, *, site_path: PathLike, rendered_dir: PathLike
+    io: UpgradeHost, *, site_path: PathLike, rendered_dir: PathLike
 ) -> dict[str, Runner]:
     """The current tree's in-process commands with the keyword arguments they take."""
 
@@ -722,7 +889,7 @@ def _backup_stage(
     crossed.
     """
 
-    fix = _BEFORE_NEW_TREE_FIX.format(tag=tag)
+    fix = _before_new_tree_fix(tag)
     try:
         refs = backupset.list_sets(io)
     except OSError as exc:
@@ -746,8 +913,8 @@ def _backup_stage(
                     False,
                     f"checkout is already at {tag}, but no pre-upgrade set for an "
                     "earlier release remains",
-                    "Restore an earlier set by hand with sudo python3 -m gideon restore "
-                    "--from staging --set <label>, then retry upgrade.",
+                    "Restore an earlier set by hand with "
+                    f"{report.command('restore --from staging --set <label>')}, then retry upgrade.",
                 ),
                 None,
             )
@@ -789,7 +956,7 @@ def _backup_stage(
                 f"set {label} records commit {taken.manifest.commit}, not the checkout's "
                 f"{from_commit}, so a rollback could not find it",
                 f"Make git -C {checkout} rev-parse HEAD answer as root, then re-run "
-                f"{_UPGRADE} {tag}.",
+                f"{_upgrade()} {tag}.",
             ),
             None,
         )
@@ -854,7 +1021,7 @@ def _child_stage(
 def _checkout_stage(io: Host, plan: UpgradePlan, owner: _CheckoutOwner) -> StageResult:
     if plan.from_commit == plan.target_commit:
         return StageResult("checkout", True, f"checkout already at {plan.tag}", "")
-    fix = _BEFORE_NEW_TREE_FIX.format(tag=plan.tag)
+    fix = _before_new_tree_fix(plan.tag)
     try:
         result = _run_git(io, plan.checkout, owner, ("checkout", "--detach", plan.tag))
     except (OSError, subprocess.SubprocessError) as exc:
@@ -961,7 +1128,7 @@ def _verify_stage(
         current = _read_stack(io, rendered_dir)
         problem = current if isinstance(current, str) else current.problem()
     if problem is not None:
-        return StageResult("verify", False, problem, _AFTER_APPLY_FIX)
+        return StageResult("verify", False, problem, _after_apply_fix())
     return StageResult(
         "verify",
         True,
@@ -1005,7 +1172,7 @@ def _rollback_select_stage(
     try:
         refs = backupset.list_sets(io)
     except OSError as exc:
-        return StageResult("select", False, f"cannot list backup sets: {exc}", _ROLLBACK_FIX), None
+        return StageResult("select", False, f"cannot list backup sets: {exc}", _rollback_fix()), None
 
     candidates: list[tuple[backupset.SetRef, str, backupset.Manifest]] = []
     for ref in refs:
@@ -1022,7 +1189,7 @@ def _rollback_select_stage(
                 "select",
                 False,
                 f"no complete pre-upgrade set is available{target_text}",
-                _ROLLBACK_BY_HAND_FIX,
+                _rollback_by_hand_fix(),
             ),
             None,
         )
@@ -1036,14 +1203,14 @@ def _rollback_select_stage(
             ("cat-file", "-e", f"{manifest.commit}^{{commit}}"),
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return StageResult("select", False, f"cannot verify set commit: {exc}", _ROLLBACK_FETCH_FIX), None
+        return StageResult("select", False, f"cannot verify set commit: {exc}", _rollback_fetch_fix()), None
     if commit.returncode != 0:
         return (
             StageResult(
                 "select",
                 False,
                 f"set {selected.label} names commit {manifest.commit}, which is not in the checkout",
-                _ROLLBACK_FETCH_FIX,
+                _rollback_fetch_fix(),
             ),
             None,
         )
@@ -1051,7 +1218,7 @@ def _rollback_select_stage(
         target_version = Version.parse(manifest.release)
     except ValueError as exc:
         return (
-            StageResult("select", False, f"set {selected.label} has an invalid release: {exc}", _ROLLBACK_BY_HAND_FIX),
+            StageResult("select", False, f"set {selected.label} has an invalid release: {exc}", _rollback_by_hand_fix()),
             None,
         )
     resumed = ""
@@ -1067,7 +1234,7 @@ def _rollback_select_stage(
                     False,
                     f"the running tree and the applied record are both at {manifest.release}; "
                     "there is nothing to roll back to",
-                    f"Run sudo python3 -m gideon restore --from staging --set {selected.label} "
+                    f"Run {report.command(f'restore --from staging --set {selected.label}')} "
                     "for the data alone.",
                 ),
                 None,
@@ -1137,8 +1304,8 @@ def _rollback_plan_stage(
                     "plan",
                     False,
                     f"a rollback of {marker.set_label} begun {marker.started} is in progress",
-                    f"Re-run {_ROLLBACK} {_release_tag_for_set(marker.set_label) or ''} to finish it, "
-                    f"or {_MARKER_FIX}",
+                    f"Re-run {_rollback()} {_release_tag_for_set(marker.set_label) or ''} to finish it, "
+                    f"or {_marker_fix()}",
                 ),
                 None,
                 None,
@@ -1155,7 +1322,7 @@ def _rollback_plan_stage(
     fresh = _Marker(plan.set_label, needed, False, now.isoformat())
     problem = _write_marker(io, fresh)
     if problem is not None:
-        return StageResult("plan", False, problem, _MARKER_FIX), None, None
+        return StageResult("plan", False, problem, _marker_fix()), None, None
     verdict = "restore needed" if needed else "checkout-only"
     return StageResult("plan", True, f"{verdict}; {reason}", ""), replace(plan, restore_needed=needed), fresh
 
@@ -1172,7 +1339,7 @@ def _rollback_safety_stage(
 
     if not plan.restore_needed:
         return StageResult("safety", True, "skipped (the new release never applied)", "")
-    docker_fix = f"Check that Docker is running (systemctl status docker), then re-run {_ROLLBACK}."
+    docker_fix = f"Check that Docker is running (systemctl status docker), then re-run {_rollback()}."
     current = _read_stack(io, rendered_dir)
     if isinstance(current, str):
         return StageResult("safety", False, current, docker_fix)
@@ -1186,7 +1353,7 @@ def _rollback_safety_stage(
     label = f"pre-rollback-{backupset.nightly_label(now)}"
     code = runner(argparse.Namespace(command_path="backup run", full=True, label=label))
     if code != 0:
-        return StageResult("safety", False, f"backup run refused (exit {code})", _ROLLBACK_SAFETY_FIX)
+        return StageResult("safety", False, f"backup run refused (exit {code})", _rollback_safety_fix())
     return StageResult("safety", True, f"whole stack running; safety set {label} taken", "")
 
 
@@ -1194,9 +1361,9 @@ def _rollback_stop_stage(io: Host, rendered_dir: PathLike) -> StageResult:
     try:
         result = io.run(stack.compose_argv(rendered_dir, "down"))
     except (OSError, subprocess.SubprocessError) as exc:
-        return StageResult("stop", False, f"Compose down failed: {exc}", _ROLLBACK_FIX)
+        return StageResult("stop", False, f"Compose down failed: {exc}", _rollback_fix())
     if result.returncode != 0:
-        return StageResult("stop", False, f"Compose down failed: {command_detail(result)}", _ROLLBACK_FIX)
+        return StageResult("stop", False, f"Compose down failed: {command_detail(result)}", _rollback_fix())
     return StageResult("stop", True, "stack stopped", "")
 
 
@@ -1206,14 +1373,14 @@ def _rollback_identity_stage(io: Host, plan: _RollbackPlan) -> StageResult:
     try:
         refs = backupset.list_sets(io)
     except OSError as exc:
-        return StageResult("identity", False, f"cannot list backup sets: {exc}", _ROLLBACK_FIX)
+        return StageResult("identity", False, f"cannot list backup sets: {exc}", _rollback_fix())
     selected = next((ref for ref in refs if ref.label == plan.set_label), None)
     if selected is None or selected.manifest is None:
         return StageResult(
             "identity",
             False,
             f"selected backup set {plan.set_label} was not found",
-            _ROLLBACK_FIX,
+            _rollback_fix(),
         )
 
     try:
@@ -1225,7 +1392,7 @@ def _rollback_identity_stage(io: Host, plan: _RollbackPlan) -> StageResult:
             "identity",
             False,
             f"cannot inspect {AGE_IDENTITY_PATH}: {exc}",
-            _ROLLBACK_FIX,
+            _rollback_fix(),
         )
     else:
         present = True
@@ -1245,7 +1412,7 @@ def _rollback_identity_stage(io: Host, plan: _RollbackPlan) -> StageResult:
                 "identity",
                 False,
                 f"box identity could not be removed: {exc}",
-                _ROLLBACK_FIX,
+                _rollback_fix(),
             )
         return StageResult(
             "identity",
@@ -1268,9 +1435,9 @@ def _rollback_checkout_stage(io: Host, plan: _RollbackPlan) -> StageResult:
     try:
         head = _run_git(io, plan.checkout, plan.owner, ("rev-parse", "HEAD"))
     except (OSError, subprocess.SubprocessError) as exc:
-        return StageResult("checkout", False, f"current commit could not be read: {exc}", _ROLLBACK_FIX)
+        return StageResult("checkout", False, f"current commit could not be read: {exc}", _rollback_fix())
     if head.returncode != 0:
-        return StageResult("checkout", False, f"current commit could not be read: {command_detail(head)}", _ROLLBACK_FIX)
+        return StageResult("checkout", False, f"current commit could not be read: {command_detail(head)}", _rollback_fix())
     current_commit = next((line.strip() for line in head.stdout.splitlines() if line.strip()), None)
     if current_commit == plan.target_commit:
         return StageResult("checkout", True, f"checkout already at {plan.target_commit}", "")
@@ -1282,9 +1449,9 @@ def _rollback_checkout_stage(io: Host, plan: _RollbackPlan) -> StageResult:
             ("tag", "--points-at", plan.target_commit),
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return StageResult("checkout", False, f"git tag lookup failed: {exc}", _ROLLBACK_FETCH_FIX)
+        return StageResult("checkout", False, f"git tag lookup failed: {exc}", _rollback_fetch_fix())
     if tags.returncode != 0:
-        return StageResult("checkout", False, f"git tag lookup failed: {command_detail(tags)}", _ROLLBACK_FETCH_FIX)
+        return StageResult("checkout", False, f"git tag lookup failed: {command_detail(tags)}", _rollback_fetch_fix())
     ref = next(
         (candidate for candidate in tags.stdout.splitlines() if _release_tag(candidate.strip())),
         plan.target_commit,
@@ -1293,16 +1460,116 @@ def _rollback_checkout_stage(io: Host, plan: _RollbackPlan) -> StageResult:
     try:
         result = _run_git(io, plan.checkout, plan.owner, ("checkout", "--detach", ref))
     except (OSError, subprocess.SubprocessError) as exc:
-        return StageResult("checkout", False, f"git checkout failed: {exc}", _ROLLBACK_FIX)
+        return StageResult("checkout", False, f"git checkout failed: {exc}", _rollback_fix())
     if result.returncode != 0:
-        return StageResult("checkout", False, f"git checkout failed: {command_detail(result)}", _ROLLBACK_FIX)
+        return StageResult("checkout", False, f"git checkout failed: {command_detail(result)}", _rollback_fix())
     return StageResult("checkout", True, f"checked out {ref} for {plan.target_commit} as {plan.owner.name}", "")
+
+
+def _read_unit_links(io: Host, unit_dir: Path) -> dict[str, list[Path]] | str:
+    """Read links to rendered units, including links whose targets are gone."""
+
+    try:
+        result = io.run(["find", str(_SYSTEMD_DIR), "-type", "l", "-printf", r"%P\t%l\n"])
+    except (OSError, UnicodeError) as exc:
+        return f"systemd unit links could not be read: {exc}"
+    if result.returncode != 0:
+        return f"systemd unit links could not be read: {command_detail(result)}"
+    links: dict[str, list[Path]] = {}
+    for line in result.stdout.splitlines():
+        relative_path, tab, target = line.partition("\t")
+        if not tab or not relative_path or not target:
+            return "systemd unit link listing is malformed"
+        path = _SYSTEMD_DIR / relative_path
+        if path.name.endswith((".timer", ".service")) and Path(target).parent == unit_dir:
+            links.setdefault(path.name, []).append(path)
+    return links
+
+
+def _rollback_units_stage(io: Host, *, rendered_dir: PathLike) -> StageResult:
+    """Disable linked units the restored applied record does not name.
+
+    The restore removes the newer release's unit files and returns a record
+    that never named them, so the older tree's apply would leave their enable
+    links standing, and a later upgrade would read a returning timer's link as
+    a person's stop.  Timers go before services; a never-loaded unit counts as
+    disabled only once the links read back show it unlinked.
+    """
+
+    rendered_root = Path(rendered_dir)
+    unit_dir = rendered_root / "systemd"
+    stale_units: tuple[str, ...] | None = None
+
+    def refuse(detail: str, *, failed_unit: str | None = None) -> StageResult:
+        return StageResult("units", False, detail, _rollback_units_fix(io, unit_dir, stale_units, failed_unit))
+
+    try:
+        applied = read_applied_manifest(io, rendered_root / "applied.yaml")
+    except (OSError, TypeError, ValueError) as exc:
+        return refuse(f"restored applied manifest is unreadable: {exc}")
+    links = _read_unit_links(io, unit_dir)
+    if isinstance(links, str):
+        return refuse(links)
+    kept_units = applied_units(applied, ".timer") | applied_units(applied, ".service")
+    stale_units = tuple(sorted(links.keys() - kept_units, key=lambda unit: (unit.endswith(".service"), unit)))
+    if not stale_units:
+        return StageResult("units", True, "no stale unit is linked", "")
+
+    try:
+        reload = io.run(["systemctl", "daemon-reload"])
+    except OSError as exc:
+        return refuse(f"systemctl daemon-reload failed: {exc}")
+    if reload.returncode != 0:
+        return refuse(f"systemctl daemon-reload failed: {command_detail(reload)}")
+    for unit in stale_units:
+        problem = disable_unit(io, unit)
+        if problem is not None:
+            return refuse(problem, failed_unit=unit)
+
+    links = _read_unit_links(io, unit_dir)
+    if isinstance(links, str):
+        return refuse(links)
+    still_linked = [unit for unit in stale_units if unit in links]
+    if still_linked:
+        return refuse(f"still linked after disable: {', '.join(still_linked)}")
+    detail = f"disabled {', '.join(stale_units)}"
+    unreset = [problem for unit in stale_units if (problem := _reset_failed_problem(io, unit)) is not None]
+    if unreset:
+        detail += f"; failed state not reset: {'; '.join(unreset)}"
+    return StageResult("units", True, detail, "")
+
+
+def _reset_failed_problem(io: Host, unit: str) -> str | None:
+    """Clear a disabled unit's failed state, reporting a failure unless the unit reads inactive.
+
+    A timer active when its file went stays in systemd's memory as failed
+    after its disable, listed by ``systemctl --failed`` until a reboot, its
+    load state already ``not-found``; so a failed reset passes only on a read
+    of the unit's activity, which a unit systemd no longer holds answers
+    ``inactive``.  The links are already gone, so a failure is named, never
+    refused.
+    """
+
+    try:
+        result = io.run(["systemctl", "reset-failed", unit])
+    except OSError as exc:
+        problem = f"{unit} ({exc})"
+    else:
+        if result.returncode == 0:
+            return None
+        problem = f"{unit} ({command_detail(result)})"
+    try:
+        state = io.run(["systemctl", "show", "--property=ActiveState", "--value", unit])
+    except OSError:
+        return problem
+    return None if state.returncode == 0 and state.stdout.strip() == "inactive" else problem
 
 
 def _run_rollback(
     args: argparse.Namespace,
     *,
-    io: LockingHost,
+    io: UpgradeHost,
+    config: site.SiteConfig,
     site_path: PathLike,
     rendered_dir: PathLike,
     checkout: Path,
@@ -1310,6 +1577,7 @@ def _run_rollback(
     executable: str,
     now: datetime | None,
     audit_api: Any,
+    client_factory: Callable[..., owui.Client] | None,
 ) -> int:
     """Restore the pre-upgrade set and re-apply the release it describes."""
 
@@ -1326,14 +1594,14 @@ def _run_rollback(
     )
     timer = _StageTimer()
     with timer.timed("preconditions"):
-        preconditions, owner = _preconditions(io, checkout=checkout, retry=_ROLLBACK)
+        preconditions, owner = _preconditions(io, checkout=checkout, retry=_rollback())
     print_stage(preconditions)
     if not preconditions.ok or owner is None:
         return 1
 
     marker = _read_marker(io)
     if isinstance(marker, str):
-        print_stage(StageResult("select", False, marker, _MARKER_FIX))
+        print_stage(StageResult("select", False, marker, _marker_fix()))
         return 1
     with timer.timed("select"):
         select_result, plan = _rollback_select_stage(
@@ -1397,7 +1665,7 @@ def _run_rollback(
             ),
             stage="audit-intent",
             detail="rollback intent recorded",
-            fix=_ROLLBACK_FIX,
+            fix=_rollback_fix(),
         )
     intent_recorded = intent_attempt.ok
     if intent_attempt.ok:
@@ -1425,133 +1693,157 @@ def _run_rollback(
                 ),
                 stage="audit-applied",
                 detail=f"rollback failure recorded at {phase}",
-                fix=_ROLLBACK_FIX,
+                fix=_rollback_fix(),
             )
         print_stage(applied_result)
         return 1
 
-    with timer.timed("stop"):
-        stop_result = (
-            _rollback_stop_stage(io, rendered_dir)
-            if plan.restore_needed
-            else StageResult("stop", True, "skipped (the new release never applied)", "")
-        )
-    print_stage(stop_result)
-    if not stop_result.ok:
-        return failed("stop")
+    timezone = ZoneInfo(config.office.timezone)
+    handle, announced = announcesync.raise_announcement(
+        io, rendered_dir, command=report.command_name("upgrade --rollback"), hostname=config.hostname,
+        timezone=timezone, now=effective_now if now is not None else datetime.now(UTC),
+        client_factory=client_factory,
+    )
+    try:
+        print_stage(announced)
+        with timer.timed("stop"):
+            stop_result = (
+                _rollback_stop_stage(io, rendered_dir)
+                if plan.restore_needed
+                else StageResult("stop", True, "skipped (the new release never applied)", "")
+            )
+        print_stage(stop_result)
+        if not stop_result.ok:
+            return failed("stop")
 
-    with timer.timed("identity"):
-        identity_result = _rollback_identity_stage(io, plan)
-    print_stage(identity_result)
-    if not identity_result.ok:
-        return failed("identity")
+        with timer.timed("identity"):
+            identity_result = _rollback_identity_stage(io, plan)
+        print_stage(identity_result)
+        if not identity_result.ok:
+            return failed("identity")
 
-    with timer.timed("checkout"):
-        checkout_result = _rollback_checkout_stage(io, plan)
-    print_stage(checkout_result)
-    if not checkout_result.ok:
-        return failed("checkout")
+        with timer.timed("checkout"):
+            checkout_result = _rollback_checkout_stage(io, plan)
+        print_stage(checkout_result)
+        if not checkout_result.ok:
+            return failed("checkout")
 
-    if plan.restore_needed:
-        with timer.timed("restore"):
-            restore_result = _child_stage(
+        if plan.restore_needed:
+            with timer.timed("restore"):
+                restore_result = _child_stage(
+                    io,
+                    executable=executable,
+                    checkout=plan.checkout,
+                    name="restore",
+                    arguments=("restore", "--from", "staging", "--set", plan.set_label),
+                    fix=_rollback_fix(),
+                )
+            if restore_result.ok:
+                problem = _write_marker(io, replace(marker, restored=True))
+                if problem is not None:
+                    restore_result = StageResult(
+                        "restore", False, f"restore completed, but the record of it failed: {problem}", _marker_fix()
+                    )
+        elif marker.restored:
+            restore_result = StageResult("restore", True, "skipped (already restored by the earlier run)", "")
+        else:
+            restore_result = StageResult("restore", True, "skipped (the new release never applied)", "")
+        print_stage(restore_result)
+        if not restore_result.ok:
+            return failed("restore")
+
+        if plan.restore_needed or marker.restored:
+            with timer.timed("units"):
+                units_result = _rollback_units_stage(io, rendered_dir=rendered_dir)
+        else:
+            units_result = StageResult("units", True, "skipped (the new release never applied)", "")
+        print_stage(units_result)
+        if not units_result.ok:
+            return failed("units")
+
+        with timer.timed("apply"):
+            apply_result = _child_stage(
                 io,
                 executable=executable,
                 checkout=plan.checkout,
-                name="restore",
-                arguments=("restore", "--from", "staging", "--set", plan.set_label),
-                fix=_ROLLBACK_FIX,
+                name="apply",
+                arguments=("apply",),
+                fix=_rollback_fix(),
             )
-        if restore_result.ok:
-            problem = _write_marker(io, replace(marker, restored=True))
-            if problem is not None:
-                restore_result = StageResult(
-                    "restore", False, f"restore completed, but the record of it failed: {problem}", _MARKER_FIX
-                )
-    elif marker.restored:
-        restore_result = StageResult("restore", True, "skipped (already restored by the earlier run)", "")
-    else:
-        restore_result = StageResult("restore", True, "skipped (the new release never applied)", "")
-    print_stage(restore_result)
-    if not restore_result.ok:
-        return failed("restore")
+        print_stage(apply_result)
+        if not apply_result.ok:
+            return failed("apply")
 
-    with timer.timed("apply"):
-        apply_result = _child_stage(
-            io,
-            executable=executable,
-            checkout=plan.checkout,
-            name="apply",
-            arguments=("apply",),
-            fix=_ROLLBACK_FIX,
-        )
-    print_stage(apply_result)
-    if not apply_result.ok:
-        return failed("apply")
+        with timer.timed("verify"):
+            verify_result = _verify_stage(
+                io,
+                executable=executable,
+                checkout=plan.checkout,
+                rendered_dir=rendered_dir,
+                target=plan.target_version,
+            )
+        print_stage(verify_result)
+        if not verify_result.ok:
+            return failed("verify")
 
-    with timer.timed("verify"):
-        verify_result = _verify_stage(
-            io,
-            executable=executable,
-            checkout=plan.checkout,
-            rendered_dir=rendered_dir,
-            target=plan.target_version,
-        )
-    print_stage(verify_result)
-    if not verify_result.ok:
-        return failed("verify")
+        with timer.timed("engine-verify"):
+            engine_verify_result = _child_stage(
+                io,
+                executable=executable,
+                checkout=plan.checkout,
+                name="engine-verify",
+                arguments=("engine", "verify"),
+                fix=(
+                    "Do not go live on this engine. Run "
+                    f"{stack.logs_fix(rendered_dir, ENGINE_SERVICE_NAME)}, correct the engine or driver, "
+                    f"then run {report.command('engine verify')} by hand."
+                ),
+            )
+        print_stage(engine_verify_result)
+        if not engine_verify_result.ok:
+            return failed("engine-verify")
 
-    with timer.timed("engine-verify"):
-        engine_verify_result = _child_stage(
-            io,
-            executable=executable,
-            checkout=plan.checkout,
-            name="engine-verify",
-            arguments=("engine", "verify"),
-            fix=(
-                "Do not go live on this engine. Run "
-                f"{stack.logs_fix(rendered_dir, ENGINE_SERVICE_NAME)}, correct the engine or driver, "
-                "then run sudo python3 -m gideon engine verify by hand."
-            ),
+        with timer.timed("audit-applied"):
+            applied_result = _write_audit(
+                audit_api,
+                io,
+                rendered_dir,
+                row(
+                    "applied",
+                    durations=dict(timer.durations),
+                    intent_recorded=intent_recorded,
+                ),
+                stage="audit-applied",
+                detail="rollback applied",
+                fix=_rollback_fix(),
+            )
+            # The record goes only once the row is written: a re-run after a failed
+            # row must still find it, or it would refuse with nothing left to do.
+            if applied_result.ok:
+                try:
+                    io.unlink(_MARKER_PATH, missing_ok=True)
+                except OSError as exc:
+                    applied_result = StageResult(
+                        "audit-applied",
+                        False,
+                        f"rollback applied, but the rollback record could not be removed: {exc}",
+                        _marker_fix(),
+                    )
+        print_stage(applied_result)
+        return int(not applied_result.ok)
+    finally:
+        cleared = announcesync.clear_announcement(
+            io, rendered_dir, handle, hostname=config.hostname, timezone=timezone,
+            now=effective_now if now is not None else datetime.now(UTC), client_factory=client_factory,
         )
-    print_stage(engine_verify_result)
-    if not engine_verify_result.ok:
-        return failed("engine-verify")
-
-    with timer.timed("audit-applied"):
-        applied_result = _write_audit(
-            audit_api,
-            io,
-            rendered_dir,
-            row(
-                "applied",
-                durations=dict(timer.durations),
-                intent_recorded=intent_recorded,
-            ),
-            stage="audit-applied",
-            detail="rollback applied",
-            fix=_ROLLBACK_FIX,
-        )
-        # The record goes only once the row is written: a re-run after a failed
-        # row must still find it, or it would refuse with nothing left to do.
-        if applied_result.ok:
-            try:
-                io.unlink(_MARKER_PATH, missing_ok=True)
-            except OSError as exc:
-                applied_result = StageResult(
-                    "audit-applied",
-                    False,
-                    f"rollback applied, but the rollback record could not be removed: {exc}",
-                    _MARKER_FIX,
-                )
-    print_stage(applied_result)
-    return int(not applied_result.ok)
+        if cleared is not None:
+            print_stage(cleared)
 
 
 def run_upgrade(
     args: argparse.Namespace,
     *,
-    host: LockingHost | None = None,
+    host: UpgradeHost | None = None,
     site_path: PathLike = _SITE_PATH,
     rendered_dir: PathLike = _RENDERED_DIR,
     checkout: PathLike | None = None,
@@ -1559,6 +1851,7 @@ def run_upgrade(
     python: str | None = None,
     now: datetime | None = None,
     audit: Any | None = None,
+    client_factory: Callable[..., owui.Client] | None = None,
 ) -> int:
     """Run the forward upgrade or rollback path; exit 0 iff every stage is ok."""
 
@@ -1566,7 +1859,7 @@ def run_upgrade(
     audit_api = audit if audit is not None else audit_module
     rollback = bool(getattr(args, "rollback", False))
     tag = getattr(args, "tag", None)
-    retry = _ROLLBACK if rollback else f"{_UPGRADE} {tag or '<tag>'}"
+    retry = _rollback() if rollback else f"{_upgrade()} {tag or '<tag>'}"
     if io.geteuid() != 0:
         return _refuse("root is required.", f"Run {retry} as root.")
     loaded = site.load_site(Path(site_path), host=io)
@@ -1575,12 +1868,14 @@ def run_upgrade(
             site_problem(loaded) or "the site file is invalid.",
             f"Correct /etc/gideon/site.yaml, then re-run {retry}.",
         )
+    config = loaded.config
     root = Path(__file__).parents[2] if checkout is None else Path(checkout)
     executable = sys.executable if python is None else python
     if rollback:
         return _run_rollback(
             args,
             io=io,
+            config=config,
             site_path=site_path,
             rendered_dir=rendered_dir,
             checkout=root,
@@ -1588,9 +1883,11 @@ def run_upgrade(
             executable=executable,
             now=now,
             audit_api=audit_api,
+            client_factory=client_factory,
         )
+    acknowledge_disruption = bool(getattr(args, "acknowledge_disruption", False))
     if not isinstance(tag, str) or not tag:
-        return _refuse("a target tag is required.", _TAG_FIX)
+        return _refuse("a target tag is required.", _tag_fix())
     try:
         Version.from_tag(tag)
     except ValueError:
@@ -1606,8 +1903,9 @@ def run_upgrade(
         if runners is not None
         else _default_runners(io, site_path=site_path, rendered_dir=rendered_dir)
     )
-    before_fix = _BEFORE_NEW_TREE_FIX.format(tag=tag)
-    after_checkout_fix = _AFTER_CHECKOUT_FIX.format(tag=tag)
+    before_fix = _before_new_tree_fix(tag)
+    after_checkout_fix = _after_checkout_fix(tag)
+    provision_fix = _provision_fix(tag)
     audit_fix = f"Check the rendered Postgres service, then re-run {retry}."
     timer = _StageTimer()
 
@@ -1623,6 +1921,12 @@ def run_upgrade(
         )
     print_stage(fetched)
     if not fetched.ok or target_commit is None or from_commit is None:
+        return 1
+
+    with timer.timed("signature"):
+        signature = _signature_stage(io, checkout=root, owner=owner, tag=tag)
+    print_stage(signature)
+    if not signature.ok:
         return 1
 
     with timer.timed("version"):
@@ -1720,66 +2024,84 @@ def run_upgrade(
         print_stage(result)
         return 1
 
-    with timer.timed("checkout"):
-        checkout_result = _checkout_stage(io, plan, owner)
-    print_stage(checkout_result)
-    if not checkout_result.ok:
-        return failed("checkout")
+    timezone = ZoneInfo(config.office.timezone)
+    handle, announced = announcesync.raise_announcement(
+        io, rendered_dir, command=report.command_name("upgrade"), hostname=config.hostname,
+        timezone=timezone, now=effective_now if now is not None else datetime.now(UTC),
+        client_factory=client_factory,
+    )
+    try:
+        print_stage(announced)
+        with timer.timed("checkout"):
+            checkout_result = _checkout_stage(io, plan, owner)
+        print_stage(checkout_result)
+        if not checkout_result.ok:
+            return failed("checkout")
 
-    # From here on the tree under this process is the new release's; every step is
-    # the new tree's own CLI as a child, and nothing below imports anything.
-    for name, key, arguments, fix in (
-        ("provision", "provision", ("host", "provision"), after_checkout_fix),
-        ("preflight", "new-tree-preflight", ("preflight",), after_checkout_fix),
-        ("apply", "apply", ("apply",), _AFTER_APPLY_FIX),
-    ):
-        with timer.timed(key):
-            result = _child_stage(
+        # The new release's CLI runs in children. The parent uses modules loaded
+        # before checkout for verification, audit, and announcement cleanup.
+        provision_arguments = ("host", "provision") + (
+            (ACKNOWLEDGE_DISRUPTION_FLAG,) if acknowledge_disruption else ()
+        )
+        for name, key, arguments, fix in (
+            ("provision", "provision", provision_arguments, provision_fix),
+            ("preflight", "new-tree-preflight", ("preflight",), after_checkout_fix),
+            ("apply", "apply", ("apply",), _after_apply_fix()),
+        ):
+            with timer.timed(key):
+                result = _child_stage(
+                    io,
+                    executable=executable,
+                    checkout=plan.checkout,
+                    name=name,
+                    arguments=arguments,
+                    fix=fix,
+                )
+            print_stage(result)
+            if not result.ok:
+                return failed(key)
+
+        with timer.timed("verify"):
+            verify_result = _verify_stage(
                 io,
                 executable=executable,
                 checkout=plan.checkout,
-                name=name,
-                arguments=arguments,
-                fix=fix,
+                rendered_dir=rendered_dir,
+                target=plan.target_version,
             )
-        print_stage(result)
-        if not result.ok:
-            return failed(key)
+        print_stage(verify_result)
+        if not verify_result.ok:
+            return failed("verify")
 
-    with timer.timed("verify"):
-        verify_result = _verify_stage(
-            io,
-            executable=executable,
-            checkout=plan.checkout,
-            rendered_dir=rendered_dir,
-            target=plan.target_version,
-        )
-    print_stage(verify_result)
-    if not verify_result.ok:
-        return failed("verify")
+        with timer.timed("engine-verify"):
+            engine_verify_result = _child_stage(
+                io,
+                executable=executable,
+                checkout=plan.checkout,
+                name="engine-verify",
+                arguments=("engine", "verify"),
+                fix=_after_apply_fix(),
+            )
+        print_stage(engine_verify_result)
+        if not engine_verify_result.ok:
+            return failed("engine-verify")
 
-    with timer.timed("engine-verify"):
-        engine_verify_result = _child_stage(
-            io,
-            executable=executable,
-            checkout=plan.checkout,
-            name="engine-verify",
-            arguments=("engine", "verify"),
-            fix=_AFTER_APPLY_FIX,
+        with timer.timed("audit-applied"):
+            applied = _write_audit(
+                audit_api,
+                io,
+                rendered_dir,
+                row("applied", durations=dict(timer.durations)),
+                stage="audit-applied",
+                detail="upgrade applied",
+                fix=audit_fix,
+            )
+        print_stage(applied)
+        return int(not applied.ok)
+    finally:
+        cleared = announcesync.clear_announcement(
+            io, rendered_dir, handle, hostname=config.hostname, timezone=timezone,
+            now=effective_now if now is not None else datetime.now(UTC), client_factory=client_factory,
         )
-    print_stage(engine_verify_result)
-    if not engine_verify_result.ok:
-        return failed("engine-verify")
-
-    with timer.timed("audit-applied"):
-        applied = _write_audit(
-            audit_api,
-            io,
-            rendered_dir,
-            row("applied", durations=dict(timer.durations)),
-            stage="audit-applied",
-            detail="upgrade applied",
-            fix=audit_fix,
-        )
-    print_stage(applied)
-    return int(not applied.ok)
+        if cleared is not None:
+            print_stage(cleared)

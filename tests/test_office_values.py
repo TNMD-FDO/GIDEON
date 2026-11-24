@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from gideon.host.corpus.sources import SOURCES
 from gideon.host.egress import load_egress_allowlist
 from gideon.host.images import LIBVIRT_BRIDGE_CIDR
 from gideon.host.site import FIELD_REGISTRY
@@ -48,6 +49,8 @@ _ACTIONS_EVENT_CONTEXT = "github.event."
 # entry. The public-suffix set is derived from these entries and the seed.
 _CURATED_ALLOWLIST: tuple[str, ...] = (
     "age-encryption.org",
+    "amd.com",
+    "apple.com",
     "archives.gov",
     "arxiv.org",
     "bing.com",
@@ -57,51 +60,72 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "caddyserver.com",
     "chatgpt.com",
     "claude.ai",
+    "codeberg.org",
     "containerd.io",
     "cornell.edu",
     "costbench.com",
     "courtlistener.com",
+    "crates.io",
+    "curl.se",
     "damiencharlotin.com",
     "dingduff.com",
     "doi.org",
+    "federalregister.gov",
     "free.law",
     "freedesktop.org",
     "gcr.io",
     "github.blog",
     "gnu.org",
+    "golang.org",
     "google.com",
     "googleapis.com",
     "googlesource.com",
     "grafana.com",
     "grafana.org",
+    "gravatar.com",
     "gstatic.com",
     "harvey.ai",
     "healthchecks.io",
+    "intel.com",
     "json-schema.org",
+    "jsdelivr.net",
+    "kernel.org",
     "lexisnexis.com",
     "microsoft.com",
+    "mojeek.com",
+    "nvidia.github.io",
     "openai.com",
     "openrouter.ai",
+    "opensearch.org",
     "openssh.com",
     "openwebui.com",
     "pkg.dev",
     "playwright.dev",
     "prometheus.io",
+    "prosemirror.net",
+    "protomaps.com",
     "psycopg.org",
     "pypa.io",
     "pypi.org",
     "python.org",
     "quay.io",
+    "qdrant.io",
+    "qdrant.tech",
+    "qwant.com",
     "readthedocs.io",
     "reason.com",
     "redhat.com",
+    "resource.org",
     "searxng.org",
     "sil.org",
     "socket.io",
     "spellbook.com",
     "stanford.edu",
+    "startpage.com",
     "thomsonreuters.com",
     "vals.ai",
+    "vllm.ai",
+    "w3c.github.io",
     "whatwg.org",
     "yaml.org",
 )
@@ -174,6 +198,40 @@ def _skill_directories(root: Path) -> frozenset[Path]:
     return frozenset(root / ".claude" / "skills" / entry.name for entry in lock.entries)
 
 
+# A built presentation, an iteration folder's HTML, pptx, and PDFs under the memo tree
+# the export omits, is a render of the slide source beside it, which is scanned; its
+# bulk is base64 on a few lines that the hostname scan reads at microseconds a
+# character. The outputs are untracked, but a local build leaves them in the tree, so
+# the walk skips them by shape.
+_PRESENTATIONS = ("docs", "6-memo", "presentations")
+_BUILT_DECK_SUFFIXES = frozenset({".html", ".pptx", ".pdf"})
+
+
+def _is_built_deck(relative: Path) -> bool:
+    parts = relative.parts
+    return (
+        len(parts) == 5
+        and parts[:3] == _PRESENTATIONS
+        and relative.suffix.lower() in _BUILT_DECK_SUFFIXES
+    )
+
+
+# A captured source's page is a third party's bytes pinned by digest: the release
+# maintainer's saved copy under corpus/captures/ and the cut's committed copy beside
+# its lockfile. Its own links name public domains no edit may change, so the public
+# domain rule is waived there; every office-value rule still reads it.
+_CAPTURED_PAGES = frozenset(
+    f"{source.name}.{source.captured_file}" for source in SOURCES if source.captured
+)
+
+
+def _is_captured_page(relative: Path) -> bool:
+    parts = relative.parts
+    if parts[:2] == ("corpus", "captures"):
+        return len(parts) == 3
+    return len(parts) == 4 and parts[:2] == ("corpus", "lockfiles") and parts[3] in _CAPTURED_PAGES
+
+
 def _walk(root: Path) -> Iterator[Path]:
     skill_directories = _skill_directories(root)
     for path in sorted(root.rglob("*")):
@@ -181,6 +239,8 @@ def _walk(root: Path) -> Iterator[Path]:
             continue
         relative_parts = path.relative_to(root).parts
         if any(part in _SKIP_NAMES for part in relative_parts):
+            continue
+        if _is_built_deck(path.relative_to(root)):
             continue
         if any(skill in path.parents for skill in skill_directories):
             continue
@@ -340,6 +400,7 @@ def _hostname_finding(
     hostname_position: bool,
     allowlist: frozenset[str],
     public_suffixes: frozenset[str],
+    third_party: bool = False,
 ) -> _Finding | None:
     labels = token.rstrip(".").lower().split(".")
     if len(labels) < 2 or all(label.isdigit() for label in labels):
@@ -356,7 +417,7 @@ def _hostname_finding(
             f"hostname {token} uses a private-use suffix",
             "replace it with a documentation value — RFC 2606 — or the site key's placeholder",
         )
-    if allowed:
+    if allowed or third_party:
         return None
     if final in public_suffixes:
         return _Finding(
@@ -390,6 +451,7 @@ def _hostname_findings(
     forced: bool,
     allowlist: frozenset[str],
     public_suffixes: frozenset[str],
+    third_party: bool = False,
 ) -> list[_Finding]:
     findings: list[_Finding] = []
     for match in _DOTTED_TOKEN.finditer(line):
@@ -409,6 +471,7 @@ def _hostname_findings(
             hostname_position=_is_hostname_position(line, match.start(), forced=forced),
             allowlist=allowlist,
             public_suffixes=public_suffixes,
+            third_party=third_party,
         )
         if finding is not None:
             findings.append(finding)
@@ -461,6 +524,7 @@ def _text_findings(
     *,
     allowlist: frozenset[str],
     public_suffixes: frozenset[str],
+    third_party: bool = False,
 ) -> list[_Finding]:
     findings: list[_Finding] = []
     if path.suffix.lower() == ".py":
@@ -503,6 +567,7 @@ def _text_findings(
                 forced=_yaml_site_key(line) if path.suffix.lower() in {".yaml", ".yml"} else False,
                 allowlist=allowlist,
                 public_suffixes=public_suffixes,
+                third_party=third_party,
             )
         )
         findings.extend(_dn_findings(path, line_number, line))
@@ -539,6 +604,7 @@ def findings(root: Path) -> list[str]:
                 text,
                 allowlist=allowlist,
                 public_suffixes=public_suffixes,
+                third_party=_is_captured_page(path.relative_to(root)),
             )
         )
     twin = _twin_finding(root)
@@ -644,6 +710,17 @@ class OfficeValueTripwireTests(unittest.TestCase):
                 f"private: {private_host}\n",
                 encoding="utf-8",
             )
+            captured_name = sorted(_CAPTURED_PAGES)[0]
+            (root / "corpus" / "lockfiles" / "corpus-2099-01-01").mkdir(parents=True)
+            (root / "corpus" / "lockfiles" / "corpus-2099-01-01" / captured_name).write_text(
+                f"<script src=https://{public_host}/a.js></script>\n"
+                f"private: {private_host}\n",
+                encoding="utf-8",
+            )
+            (root / "corpus" / "lockfiles" / "corpus-2099-01-01" / "other.html").write_text(
+                f"public: {public_host}\n",
+                encoding="utf-8",
+            )
             seeded = findings(root)
         located = {
             (Path(match.group(1)).name, int(match.group(2)))
@@ -679,6 +756,11 @@ class OfficeValueTripwireTests(unittest.TestCase):
         # A skill's Codex state is skipped; the skill's other files are scanned.
         self.assertNotIn(("run.log", 1), located)
         self.assertIn(("SKILL.md", 1), located)
+        # A captured page's own public links are its source's; a private suffix in it
+        # is still a finding, and a page of another name beside a lockfile is judged whole.
+        self.assertNotIn((captured_name, 1), located)
+        self.assertIn((captured_name, 2), located)
+        self.assertIn(("other.html", 1), located)
         self.assertIn("private-use suffix", text)
         self.assertIn("unallowlisted public domain", text)
         self.assertIn(f"hostname {unusual_host} appears in a hostname position", text)

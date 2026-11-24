@@ -26,6 +26,21 @@ from tools.pinwatch.fetch import Fetcher
 HARNESS_ROOT: Final = Path("/data/acceptance")
 DEFAULT_VM_NAME: Final = "gideon-acceptance"
 DEFAULT_RESTORE_VM_NAME: Final = "gideon-acceptance-restore"
+# The full-restore form puts the box's promoted generation back into both
+# stores, about 60 GB resident at the first promote (qdrant 27,576,979,456
+# and opensearch 32,673,525,760 bytes by their cgroups), so its VM holds that
+# beside Postgres, the worker, and the OS: 80 GiB, set by the developer at
+# v0.4.0 inside GIDEON's host-RAM line in the box ledger. The other forms
+# keep RunSpec's 16 GiB.
+FULL_RESTORE_MEMORY_MIB: Final = 80 * 1024
+DEFAULT_COTENANT_VM_NAMES: Final[Mapping[str, str]] = {
+    "before": "gideon-acceptance-cotenant-before",
+    "after": "gideon-acceptance-cotenant-after",
+}
+DEFAULT_PAIR_VM_NAMES: Final[Mapping[str, str]] = {
+    "before": "gideon-acceptance-pair-before",
+    "after": "gideon-acceptance-pair-after",
+}
 DEFAULT_SITE_PATH: Final = Path("/etc/gideon/site.yaml")
 # The first usable address on libvirt's default bridge is where both the
 # provisioned registry and this run's SMTP sink are reachable from the VM.
@@ -45,10 +60,15 @@ class RunSpec:
     out: Path
     keep: bool
     until: str | None
-    # The tag the VM clones: the ref itself when it is a tag, else the
-    # mirror-only acceptance-<sha12> tag the image stage makes.
+    # The mirror-only acceptance-<sha12> tag: the release plus one signers line
+    # trusting the run-local key, so rehearsal verifies without the release key.
     clone_ref: str = ""
     full_restore: bool = False
+    cotenant: str = ""
+    pair: str = ""
+    transcribe_tag: str = ""
+    vcpus: int = 8
+    memory_mib: int = 16 * 1024
 
 
 StageCallable = Callable[["HarnessContext"], StageResult]
@@ -141,6 +161,14 @@ class HarnessContext:
     box_recipient: str | None = None
     services_listing: str | None = None
     applied_record: Mapping[str, object] | None = None
+    cotenant_arrived: bool = False
+    dropins_before: Mapping[str, bool] | None = None
+    volumes_before: tuple[str, ...] | None = None
+    transcribe_tag: str | None = None
+    transcribe_images: Mapping[str, str] | None = None
+    store_refusal: str | None = None
+    docker_reading: tuple[str, str] | None = None
+    transcribe_root: Path | None = None
 
 
 def authenticated_messages(ctx: "HarnessContext") -> tuple[SinkMessageLike, ...]:

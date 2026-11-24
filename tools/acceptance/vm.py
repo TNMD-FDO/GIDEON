@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Final
 
-from gideon.host import stages
+from gideon.host import cotenants, stages
 from gideon.host.report import StageResult, command_detail
 from gideon.host.sysio import Host, PathLike
 from tools.acceptance import domain
@@ -190,6 +190,8 @@ def run_product(
     cwd: str = VM_CHECKOUT,
     timeout: float | None = None,
     forwards: Sequence[str] = (),
+    sudo: bool = True,
+    input: str | None = None,
 ) -> tuple[StageResult, str]:
     """Run one product command in the VM and keep its transcript on both sides.
 
@@ -197,10 +199,9 @@ def run_product(
     """
 
     transcript = f"{VM_TRANSCRIPTS}/{transcript_name}"
-    script = (
-        f"cd {shlex.quote(cwd)} && sudo {shlex.join(command)} 2>&1 | tee {transcript}"
-    )
-    result = ssh(ctx, script, timeout=timeout, forwards=forwards)
+    privilege = "sudo " if sudo else ""
+    script = f"cd {shlex.quote(cwd)} && {privilege}{shlex.join(command)} 2>&1 | tee {transcript}"
+    result = ssh(ctx, script, input=input, timeout=timeout, forwards=forwards)
     text = redact(result.stdout, ctx.vm_site)
     text = redact(text, ctx.site)
     host_transcript = ctx.spec.out / f"{ctx.stage_index:02d}-{transcript_name}"
@@ -321,6 +322,8 @@ def boot(ctx: HarnessContext) -> StageResult:
         out=ctx.spec.out,
         run_id=ctx.run_id,
         template_path=ctx.template_path,
+        vcpus=ctx.spec.vcpus,
+        memory_mib=ctx.spec.memory_mib,
     )
     if not defined.ok:
         return StageResult("boot", False, defined.detail, defined.fix)
@@ -382,7 +385,7 @@ def row_details(text: str) -> dict[str, tuple[str, str]]:
     return details
 
 
-def provision(ctx: HarnessContext, *, allow_blocked: bool) -> StageResult:
+def provision(ctx: HarnessContext, *, allow_blocked: bool, acknowledge: bool = False) -> StageResult:
     """``host provision --no-gpu`` in the VM, honouring ``reboot-required`` at most twice.
 
     Before the site file the site-dependent steps are ``blocked`` by design
@@ -395,7 +398,10 @@ def provision(ctx: HarnessContext, *, allow_blocked: bool) -> StageResult:
             ctx,
             "provision",
             f"provision{suffix}.txt",
-            ["python3", "-m", "gideon", "host", "provision", "--no-gpu"],
+            [
+                "python3", "-m", "gideon", "host", "provision", "--no-gpu",
+                *([cotenants.ACKNOWLEDGE_DISRUPTION_FLAG] if acknowledge else []),
+            ],
             timeout=PROVISION_TIMEOUT_SECONDS,
         )
         if not result.ok:

@@ -7,10 +7,13 @@ from dataclasses import replace
 from pathlib import Path
 from string import Template
 from typing import cast
+from unittest import mock
 
 import yaml  # type: ignore[import-untyped]
+from test_render import artifact_source_files, declared_source_files, render_templates
 
-from gideon.host.images import load_image_lock
+from gideon.host.egress import load_egress_allowlist
+from gideon.host.images import load_image_lock, parse_registry
 from gideon.host.lock import load_host_lock
 from gideon.host.models import (
     GIGABYTE,
@@ -19,8 +22,8 @@ from gideon.host.models import (
     select_profile,
 )
 from gideon.host.render import ARTIFACTS, RenderInputs, render_all
-from gideon.host.render.api import API_SERVICE_NAME, api_base_url
-from gideon.host.render.compose import STORE_SERVICES, service_names
+from gideon.host.render.api import API_INSTRUCTION_PATH, API_SERVICE_NAME, api_base_url
+from gideon.host.render.compose import NETWORK_NAME, STORE_SERVICES, service_names
 from gideon.host.render.drill import (
     DRILL_PORT,
     DRILL_PROJECT,
@@ -29,25 +32,23 @@ from gideon.host.render.drill import (
 )
 from gideon.host.render.engine import ENGINE_SERVICE_NAME
 from gideon.host.render.facts import HostFacts
+from gideon.host.render.opensearch import OPENSEARCH_METRICS_SECRET_NAME
 from gideon.host.render.owui import (
     ALLOWED_ENDPOINTS,
     AUDIT_EXCLUDED_PATHS,
     AUDIT_LOG_FILE,
-    BASE_MODEL_CAPABILITIES,
-    BASE_MODEL_HIDDEN,
-    BRANCH_GATE_DESCRIPTION,
-    BRANCH_GATE_ID,
-    BRANCH_GATE_NAME,
-    BRANCH_GATE_TEMPLATE,
+    BANNERS_ROUTE,
     BREAK_GLASS,
     EVAL_IDENTITY,
     FEEDBACK_LIST_ROUTE,
     GENERAL_CAPABILITIES,
     GENERAL_FUNCTION_CALLING,
-    GENERAL_PRESET_ID,
+    GENERAL_MODEL_ID,
+    GENERAL_TEMPLATE,
     MODEL_GRANT_CREATED_AT,
     MODEL_GRANT_ID,
     MODEL_GRANT_RESOURCE_TYPE,
+    OWUI_COLLECTION_PREFIX,
     OWUI_SECRET_NAMES,
     SERVICE_GROUP,
     SYNC_ROW_CREATED_AT,
@@ -57,18 +58,30 @@ from gideon.host.render.owui import (
     WEB_LOADER_USER_AGENT,
     WEB_SEARCH_CONFIRMATION_TEXT,
     WEB_SEARCH_RESULT_COUNT,
+    ApiInstructionArtifact,
     ApplyManifestArtifact,
     OwuiEnvArtifact,
-    branch_gate_function,
+    general_instruction_text,
     general_preset_record,
     general_texts,
     owui_environment,
     owui_secret_environment,
     owui_secret_names,
     permission_tree,
-    public_read_grant,
+)
+from gideon.host.render.pgbackrest import PG_BACKREST_CONF_PATH, REPOSITORY_PATH
+from gideon.host.render.qdrant import (
+    QDRANT_READ_ONLY_SECRET_NAME,
+    QDRANT_SERVICE_NAME,
+    qdrant_rest_url,
 )
 from gideon.host.render.searxng import searxng_query_url
+from gideon.host.render.services import declared_sources
+from gideon.host.render.services.open_webui import OpenWebuiService
+from gideon.host.render.services.postgres import (
+    POSTGRES_SHM_SIZE_BYTES,
+    PostgresService,
+)
 from gideon.host.render.systemd import (
     BACKUP_CALENDAR,
     DRILL_CALENDAR,
@@ -97,17 +110,21 @@ SECRETS = {
     "postgres_openwebui_password": "p@ss/word",
     "gideon_admin_password": "admin-password",
     "engine_api_key": "engine-api-key",
+    "embed_api_key": "embed-api-key",
     "gideon_api_key": "gideon-api-key",
     "searxng_secret_key": "searxng-secret-key",
+    "qdrant_api_key": "qdrant-api-key",
+    "qdrant_read_only_api_key": "qdrant-read-only-api-key",
 }
 
 
 def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
+    egress = load_egress_allowlist(ROOT / "config/egress.yaml").allowlist
     site = load_site(site_path).config
     lock = load_host_lock(ROOT / "host.lock").lock
     images = load_image_lock(ROOT / "images.lock").lock
     models = load_models_lock(ROOT / "models.lock").lock
-    assert site is not None and lock is not None and images is not None and models is not None
+    assert site is not None and lock is not None and images is not None and models is not None and egress is not None
     profile = select_profile(models, site.hardware_profile)
     assert isinstance(profile, HardwareProfile)
     base = RenderInputs(
@@ -116,23 +133,75 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
         images=images,
         facts=HostFacts(("GPU-a", "GPU-b"), service_gid=4242),
         profile=profile,
-        templates={name: (ROOT / "compose" / name).read_text() for name in TEMPLATE_PATHS},
+        templates=render_templates(),
         release="fixture",
         secrets=dict(SECRETS),
         checkout="/opt/gideon",
-        api_sources_digest="sha256:" + "0" * 64,
+        source_digests=dict.fromkeys(declared_sources(), "sha256:" + "0" * 64),
+        egress=egress,
     )
     return replace(base, **overrides)  # type: ignore[arg-type]
 
 
 class Environment(unittest.TestCase):
+    def test_store_settings_apply_on_every_host_independent_of_engine(self) -> None:
+        expected = {
+            "VECTOR_DB": "qdrant",
+            "QDRANT_URI": qdrant_rest_url(),
+            "QDRANT_COLLECTION_PREFIX": OWUI_COLLECTION_PREFIX,
+            "ENABLE_QDRANT_MULTITENANCY_MODE": "true",
+            "QDRANT_PREFER_GRPC": "false",
+        }
+        self.assertTrue(qdrant_rest_url().startswith("http://"))
+        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
+            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+                rendered_inputs = inputs(site_path, no_gpu=no_gpu)
+                for engine in (True, False):
+                    environment = owui_environment(rendered_inputs, engine=engine)
+                    self.assertEqual(
+                        {name: environment[name] for name in expected}, expected
+                    )
+                    self.assertNotIn(
+                        SECRETS[QDRANT_READ_ONLY_SECRET_NAME], environment.values()
+                    )
+                    self.assertNotIn(SECRETS["qdrant_api_key"], environment.values())
+                    for name in (
+                        "QDRANT_ON_DISK",
+                        "QDRANT_HNSW_M",
+                        "QDRANT_GRPC_PORT",
+                        "QDRANT_TIMEOUT",
+                    ):
+                        self.assertNotIn(name, environment)
+                without_store = owui_environment(rendered_inputs, store=False)
+                for name in expected:
+                    self.assertNotIn(name, without_store)
+
     def test_rating_switch_is_on_for_every_rendered_host_kind(self) -> None:
         for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
             with self.subTest(site_path=site_path, no_gpu=no_gpu):
                 env = owui_environment(inputs(site_path, no_gpu=no_gpu))
                 self.assertEqual(env["ENABLE_MESSAGE_RATING"], "true")
-        self.assertEqual(len(ALLOWED_ENDPOINTS), 9)
-        self.assertEqual(ALLOWED_ENDPOINTS[8], FEEDBACK_LIST_ROUTE)
+
+    def test_allowlist_ends_with_the_exact_feedback_and_banner_routes(self) -> None:
+        self.assertEqual(len(ALLOWED_ENDPOINTS), 10)
+        self.assertEqual(ALLOWED_ENDPOINTS[-2:], (FEEDBACK_LIST_ROUTE, BANNERS_ROUTE))
+        self.assertEqual(BANNERS_ROUTE, "/api/v1/configs/banners")
+        self.assertNotIn("/api/v1/configs", ALLOWED_ENDPOINTS)
+
+    def test_feature_switches_apply_to_every_frontend_environment(self) -> None:
+        rendered_inputs = inputs()
+        environments = {
+            "gpu": owui_environment(rendered_inputs),
+            "no-gpu": owui_environment(inputs(no_gpu=True)),
+            "disconnected": owui_environment(rendered_inputs, engine=False),
+            "drill": owui_environment(rendered_inputs, engine=False, store=False),
+            "sibling": owui_environment(rendered_inputs, search=False, directory=False),
+        }
+        for frontend, environment in environments.items():
+            with self.subTest(frontend=frontend):
+                for name in ("ENABLE_NOTES", "ENABLE_CALENDAR", "ENABLE_CHANNELS"):
+                    self.assertEqual(environment[name], "false", name)
+                self.assertNotIn("ENABLE_FOLDERS", environment)
 
     def test_the_identity_and_policy_env_is_the_spec_verbatim(self) -> None:
         env = owui_environment(inputs())
@@ -181,14 +250,12 @@ class Environment(unittest.TestCase):
             env["WEB_SEARCH_CONFIRMATION_CONTENT"], WEB_SEARCH_CONFIRMATION_TEXT
         )
         self.assertEqual(env["WEB_SEARCH_DOMAIN_FILTER_LIST"], "[]")
-        self.assertEqual(env["DEFAULT_MODELS"], GENERAL_PRESET_ID)
+        self.assertEqual(env["DEFAULT_MODELS"], GENERAL_MODEL_ID)
         self.assertEqual(env["ENABLE_EVALUATION_ARENA_MODELS"], "false")
         self.assertEqual(env["ENABLE_OPENAI_API"], "true")
         self.assertEqual(env["OPENAI_API_BASE_URLS"], api_base_url())
         self.assertEqual(env["ENABLE_FORWARD_USER_INFO_HEADERS"], "true")
-        generator = inputs().profile.model("generator")
-        assert generator is not None
-        self.assertEqual(env["TASK_MODEL_EXTERNAL"], generator.serve.served_name)
+        self.assertEqual(env["TASK_MODEL_EXTERNAL"], GENERAL_MODEL_ID)
         self.assertEqual(
             {
                 name: env[name]
@@ -209,7 +276,7 @@ class Environment(unittest.TestCase):
                 "ENABLE_RETRIEVAL_QUERY_GENERATION": "false",
                 "ENABLE_FOLLOW_UP_GENERATION": "false",
                 "ENABLE_AUTOCOMPLETE_GENERATION": "false",
-                "DEFAULT_MODELS": GENERAL_PRESET_ID,
+                "DEFAULT_MODELS": GENERAL_MODEL_ID,
             },
         )
         self.assertEqual(
@@ -244,8 +311,11 @@ class Environment(unittest.TestCase):
         for name in ("OPENAI_API_CONFIGS", "TASK_MODEL", "TASK_MODEL_PARAMS", "TEMPERATURE"):
             self.assertNotIn(name, env)
         self.assertEqual(env["ENABLE_VERSION_UPDATE_CHECK"], "false")
+        self.assertEqual(env["RAG_EMBEDDING_MODEL"], "")
+        self.assertEqual(env["HF_HUB_OFFLINE"], "1")
+        for name in ("RAG_EMBEDDING_ENGINE", "OFFLINE_MODE", "RAG_EMBEDDING_MODEL_AUTO_UPDATE"):
+            self.assertNotIn(name, env)
         self.assertEqual(env["CONTENT_SECURITY_POLICY"], "img-src 'self' data: blob:")
-        self.assertNotIn("VECTOR_DB", env)
         self.assertNotIn("NO_PROXY", env)
         for value in env.values():
             self.assertNotIn("password", value.lower())
@@ -267,6 +337,8 @@ class Environment(unittest.TestCase):
             "ENABLE_OTEL_LOGS": "false",
             "ENABLE_QUERIES_CACHE": "false",
             "LOGURU_DIAGNOSE": "false",
+            "RAG_EMBEDDING_MODEL": "",
+            "HF_HUB_OFFLINE": "1",
             "CONTENT_SECURITY_POLICY": "img-src 'self' data: blob:",
         }
         drill = drill_compose_document(inputs())
@@ -366,9 +438,16 @@ class Environment(unittest.TestCase):
         self.assertEqual(env["USER_PERMISSIONS_WORKSPACE_MODELS_ACCESS"], "false")
         self.assertEqual(env["USER_PERMISSIONS_WORKSPACE_MODELS_IMPORT"], "false")
         self.assertEqual(env["USER_PERMISSIONS_FEATURES_API_KEYS"], "false")
+        self.assertEqual(env["USER_PERMISSIONS_FEATURES_NOTES"], "false")
+        self.assertEqual(env["USER_PERMISSIONS_FEATURES_CALENDAR"], "false")
+        self.assertEqual(env["USER_PERMISSIONS_FEATURES_CHANNELS"], "false")
+        self.assertEqual(env["USER_PERMISSIONS_FEATURES_FOLDERS"], "true")
         self.assertEqual(env["USER_PERMISSIONS_FEATURES_WEB_SEARCH"], "true")
         self.assertEqual(env["USER_PERMISSIONS_CHAT_CONTROLS"], "false")
         self.assertEqual(env["USER_PERMISSIONS_CHAT_WEB_UPLOAD"], "false")
+        self.assertEqual(env["USER_PERMISSIONS_CHAT_STT"], "false")
+        self.assertEqual(env["USER_PERMISSIONS_CHAT_CALL"], "false")
+        self.assertEqual(env["USER_PERMISSIONS_CHAT_TTS"], "true")
         self.assertEqual(env["USER_PERMISSIONS_CHAT_MULTIPLE_MODELS"], "false")
         self.assertEqual(env["USER_PERMISSIONS_SHARING_PROMPTS"], "true")
         for name, value in env.items():
@@ -380,7 +459,7 @@ class Environment(unittest.TestCase):
         env = owui_environment(second)
         self.assertTrue(
             env["NO_PROXY"].endswith(
-                ",caddy,postgres,open-webui,gideon-api"
+                ",caddy,postgres,open-webui,gideon-api,qdrant"
             )
         )
         self.assertIn(API_SERVICE_NAME, env["NO_PROXY"])
@@ -394,9 +473,11 @@ class Environment(unittest.TestCase):
         searching = owui_environment(replace(second, site=searching_site))
         self.assertTrue(
             searching["NO_PROXY"].endswith(
-                ",caddy,postgres,open-webui,gideon-api,searxng"
+                ",caddy,postgres,open-webui,gideon-api,searxng,qdrant"
             )
         )
+        without_store = owui_environment(second, store=False)["NO_PROXY"]
+        self.assertNotIn(QDRANT_SERVICE_NAME, without_store.split(","))
 
     def test_no_gpu_and_explicitly_disconnected_environments_have_no_connection(self) -> None:
         no_gpu = owui_environment(inputs(no_gpu=True))
@@ -424,7 +505,7 @@ class Environment(unittest.TestCase):
         self.assertNotIn("SEARXNG_QUERY_URL", disconnected)
         proxied_no_gpu = owui_environment(inputs(SECOND, no_gpu=True))
         self.assertTrue(
-            proxied_no_gpu["NO_PROXY"].endswith(",caddy,postgres,open-webui")
+            proxied_no_gpu["NO_PROXY"].endswith(",caddy,postgres,open-webui,qdrant")
         )
         self.assertNotIn(ENGINE_SERVICE_NAME, proxied_no_gpu["NO_PROXY"])
 
@@ -445,25 +526,40 @@ class Environment(unittest.TestCase):
 class SecretEnv(unittest.TestCase):
     def test_env_file_carries_only_the_values_without_a_file_path(self) -> None:
         values = owui_secret_environment(inputs())
-        self.assertEqual(list(values), ["LDAP_APP_PASSWORD", "DATABASE_URL", "WEBUI_ADMIN_PASSWORD", "OPENAI_API_KEYS"])
+        self.assertEqual(list(values), ["LDAP_APP_PASSWORD", "DATABASE_URL", "WEBUI_ADMIN_PASSWORD", "OPENAI_API_KEYS", "QDRANT_API_KEY"])
         self.assertEqual(values["LDAP_APP_PASSWORD"], SECRETS["ldap_bind_password"])
         self.assertEqual(values["DATABASE_URL"], "postgresql://openwebui:p%40ss%2Fword@postgres:5432/openwebui")
         self.assertEqual(values["OPENAI_API_KEYS"], SECRETS["gideon_api_key"])
+        self.assertEqual(values["QDRANT_API_KEY"], SECRETS[QDRANT_READ_ONLY_SECRET_NAME])
         self.assertNotIn(SECRETS["engine_api_key"], values.values())
+        self.assertNotIn(SECRETS["embed_api_key"], values.values())
 
     def test_directory_false_omits_the_bind_secret_and_name(self) -> None:
         values = owui_secret_environment(inputs(), directory=False)
         self.assertNotIn("LDAP_APP_PASSWORD", values)
         self.assertNotIn("ldap_bind_password", owui_secret_names(inputs(), directory=False))
 
+    def test_store_false_omits_its_key_and_declared_name(self) -> None:
+        self.assertNotIn("QDRANT_API_KEY", owui_secret_environment(inputs(), store=False))
+        self.assertNotIn(QDRANT_READ_ONLY_SECRET_NAME, owui_secret_names(inputs(), store=False))
+        proxied_names = owui_secret_names(
+            inputs(SECOND, secrets={**SECRETS, "proxy_auth": "user:password"})
+        )
+        self.assertLess(
+            proxied_names.index(QDRANT_READ_ONLY_SECRET_NAME),
+            proxied_names.index("proxy_auth"),
+        )
+
     def test_no_gpu_env_file_omits_the_connection_key(self) -> None:
         values = owui_secret_environment(inputs(no_gpu=True, secrets={
             name: value
             for name, value in SECRETS.items()
-            if name not in {"engine_api_key", "gideon_api_key"}
+            if name not in {"engine_api_key", "embed_api_key", "gideon_api_key"}
         }))
         self.assertNotIn("OPENAI_API_KEYS", values)
+        self.assertEqual(values["QDRANT_API_KEY"], SECRETS[QDRANT_READ_ONLY_SECRET_NAME])
         self.assertNotIn(SECRETS["engine_api_key"], values.values())
+        self.assertNotIn(SECRETS["embed_api_key"], values.values())
 
     def test_proxy_credentials_ride_in_the_secret_env_only(self) -> None:
         values = owui_secret_environment(inputs(SECOND, secrets={**SECRETS, "proxy_auth": "user:p@ss"}))
@@ -487,6 +583,9 @@ class SecretEnv(unittest.TestCase):
         self.assertEqual(artifact.owners, ("open-webui",))
         lines = artifact.emit(inputs()).splitlines()
         self.assertEqual(lines[0], f"LDAP_APP_PASSWORD={SECRETS['ldap_bind_password']}")
+        self.assertIn(
+            f"QDRANT_API_KEY={SECRETS[QDRANT_READ_ONLY_SECRET_NAME]}", lines
+        )
         self.assertTrue(all("=" in line and not line.startswith(" ") for line in lines))
         self.assertEqual(
             tuple(name for name in OWUI_SECRET_NAMES),
@@ -495,12 +594,13 @@ class SecretEnv(unittest.TestCase):
                 "postgres_openwebui_password",
                 "gideon_admin_password",
                 "gideon_api_key",
+                QDRANT_READ_ONLY_SECRET_NAME,
             ),
         )
 
 
 class Manifest(unittest.TestCase):
-    def test_groups_identities_and_both_model_records(self) -> None:
+    def test_groups_identities_and_general_record(self) -> None:
         document = yaml.safe_load(ApplyManifestArtifact().emit(inputs(SECOND)))
         groups = {group["name"]: group for group in document["groups"]}
         self.assertEqual(list(groups), ["GIDEON-Users", "GIDEON-Admins", "EXD-Trial", "EXD-Habeas", SERVICE_GROUP])
@@ -508,8 +608,14 @@ class Manifest(unittest.TestCase):
             self.assertEqual(groups[name]["membership"], "ldap")
             self.assertNotIn("members", groups[name])
             self.assertFalse(groups[name]["permissions"]["features"]["api_keys"])
-        for group in groups.values():
-            self.assertFalse(group["permissions"]["chat"]["web_upload"])
+        for name, group in groups.items():
+            with self.subTest(group=name):
+                self.assertFalse(group["permissions"]["chat"]["web_upload"])
+                features = group["permissions"]["features"]
+                self.assertIs(features["notes"], False)
+                self.assertIs(features["calendar"], False)
+                self.assertIs(features["channels"], False)
+                self.assertIs(features["folders"], True)
         service = groups[SERVICE_GROUP]
         self.assertEqual(service["membership"], "manifest")
         self.assertEqual(service["members"], [EVAL_IDENTITY.username])
@@ -523,56 +629,14 @@ class Manifest(unittest.TestCase):
                 {"username": EVAL_IDENTITY.username, "email": EVAL_IDENTITY.email, "role": "user", "groups": [SERVICE_GROUP]},
             ],
         )
-        self.assertEqual(
-            document["functions"],
-            [branch_gate_function(inputs(SECOND))],
-        )
-        function = document["functions"][0]
-        self.assertEqual(
-            function,
-            {
-                "id": BRANCH_GATE_ID,
-                "user_id": SYNC_ROW_USER_ID,
-                "name": BRANCH_GATE_NAME,
-                "type": "filter",
-                "content": inputs(SECOND).templates[BRANCH_GATE_TEMPLATE],
-                "meta": {"description": BRANCH_GATE_DESCRIPTION},
-                "valves": {},
-                "is_active": True,
-                "is_global": True,
-                "updated_at": SYNC_ROW_UPDATED_AT,
-                "created_at": SYNC_ROW_CREATED_AT,
-            },
-        )
-        model = document["models"]
-        self.assertEqual(len(model), 2)
-        self.assertEqual(
-            model[0],
-            {
-                "id": ENGINE_SERVICE_NAME,
-                "user_id": SYNC_ROW_USER_ID,
-                "base_model_id": None,
-                "name": ENGINE_SERVICE_NAME,
-                "params": {},
-                "meta": {"hidden": True, "capabilities": dict(BASE_MODEL_CAPABILITIES)},
-                "access_grants": [dict(public_read_grant(ENGINE_SERVICE_NAME))],
-                "is_active": True,
-                "updated_at": SYNC_ROW_UPDATED_AT,
-                "created_at": SYNC_ROW_CREATED_AT,
-            },
-        )
-        general = model[1]
+        self.assertEqual(document["functions"], [])
+        self.assertEqual(len(document["models"]), 1)
+        general = document["models"][0]
         self.assertEqual(general, general_preset_record(inputs(SECOND)))
-        self.assertEqual(general["id"], GENERAL_PRESET_ID)
+        self.assertEqual(general["id"], GENERAL_MODEL_ID)
         self.assertEqual(general["name"], "General")
-        self.assertEqual(general["base_model_id"], ENGINE_SERVICE_NAME)
-        self.assertEqual(
-            general["params"],
-            {
-                "system": general_texts(inputs(SECOND)).system_prompt,
-                "function_calling": GENERAL_FUNCTION_CALLING,
-            },
-        )
+        self.assertIsNone(general["base_model_id"])
+        self.assertEqual(general["params"], {"function_calling": GENERAL_FUNCTION_CALLING})
         self.assertEqual(
             general["meta"],
             {
@@ -582,60 +646,67 @@ class Manifest(unittest.TestCase):
                 "filterIds": [],
             },
         )
-        self.assertNotIn("filterIds", model[0]["meta"])
         self.assertEqual(
             general["access_grants"],
-            [
-                {
-                    "id": MODEL_GRANT_ID,
-                    "resource_type": MODEL_GRANT_RESOURCE_TYPE,
-                    "resource_id": GENERAL_PRESET_ID,
-                    "principal_type": "user",
-                    "principal_id": "*",
-                    "permission": "read",
-                    "created_at": MODEL_GRANT_CREATED_AT,
-                }
-            ],
+            [{
+                "id": MODEL_GRANT_ID,
+                "resource_type": MODEL_GRANT_RESOURCE_TYPE,
+                "resource_id": GENERAL_MODEL_ID,
+                "principal_type": "user",
+                "principal_id": "*",
+                "permission": "read",
+                "created_at": MODEL_GRANT_CREATED_AT,
+            }],
         )
         self.assertEqual(general["user_id"], SYNC_ROW_USER_ID)
         self.assertEqual(general["updated_at"], SYNC_ROW_UPDATED_AT)
         self.assertEqual(general["created_at"], SYNC_ROW_CREATED_AT)
-        self.assertEqual(set(BASE_MODEL_CAPABILITIES), {
-            "builtin_tools",
-            "file_upload",
-            "file_context",
-            "vision",
-            "memory",
-            "code_interpreter",
-            "image_generation",
-            "web_search",
-            "terminal",
+        self.assertEqual(GENERAL_CAPABILITIES, {
+            "builtin_tools": False,
+            "file_upload": False,
+            "file_context": True,
+            "vision": False,
+            "memory": False,
+            "code_interpreter": False,
+            "image_generation": False,
+            "web_search": True,
+            "terminal": False,
         })
-        self.assertTrue(all(value is False for value in BASE_MODEL_CAPABILITIES.values()))
-        self.assertIs(BASE_MODEL_HIDDEN, True)
-        self.assertEqual(set(GENERAL_CAPABILITIES), set(BASE_MODEL_CAPABILITIES))
-        self.assertEqual(
-            [name for name in BASE_MODEL_CAPABILITIES if BASE_MODEL_CAPABILITIES[name] != GENERAL_CAPABILITIES[name]],
-            ["file_context", "web_search"],
-        )
-        self.assertFalse(GENERAL_CAPABILITIES["file_upload"])
-        self.assertFalse(GENERAL_CAPABILITIES["builtin_tools"])
 
     def test_general_records_differ_between_offices_only_by_the_office_name(self) -> None:
-        first = yaml.safe_load(ApplyManifestArtifact().emit(inputs(EXAMPLE)))["models"][1]
-        second = yaml.safe_load(ApplyManifestArtifact().emit(inputs(SECOND)))["models"][1]
+        first = yaml.safe_load(ApplyManifestArtifact().emit(inputs(EXAMPLE)))["models"][0]
+        second = yaml.safe_load(ApplyManifestArtifact().emit(inputs(SECOND)))["models"][0]
         self.assertEqual(first["meta"]["filterIds"], [])
         self.assertEqual(second["meta"]["filterIds"], [])
         first_name = inputs(EXAMPLE).site.office.name
         second_name = inputs(SECOND).site.office.name
         self.assertNotEqual(first, second)
-        self.assertIn(first_name, first["params"]["system"])
         self.assertIn(first_name, first["meta"]["description"])
         # The second office's web.search is off; its record still differs only by the name.
         renamed = deepcopy(first)
-        renamed["params"]["system"] = first["params"]["system"].replace(first_name, second_name)
         renamed["meta"]["description"] = first["meta"]["description"].replace(first_name, second_name)
         self.assertEqual(renamed, second)
+
+    def test_general_instruction_is_a_service_owned_gpu_artifact(self) -> None:
+        artifact = ApiInstructionArtifact()
+        for site_path in (EXAMPLE, SECOND):
+            with self.subTest(site=site_path):
+                rendered_inputs = inputs(site_path)
+                text = general_instruction_text(rendered_inputs)
+                self.assertEqual(text, general_texts(rendered_inputs).system_prompt + "\n")
+                self.assertEqual(text, artifact.emit(rendered_inputs))
+                self.assertEqual(
+                    render_all(rendered_inputs).by_path[API_INSTRUCTION_PATH].content,
+                    text,
+                )
+                self.assertEqual(text[-1], "\n")
+                self.assertNotEqual(text[-2], "\n")
+        self.assertEqual(artifact.relative_path, API_INSTRUCTION_PATH)
+        self.assertEqual(artifact.owners, (API_SERVICE_NAME,))
+        self.assertEqual(artifact.template_paths, (GENERAL_TEMPLATE,))
+        self.assertTrue(artifact.applies(inputs()))
+        self.assertFalse(artifact.applies(inputs(no_gpu=True)))
+        self.assertNotIn(API_INSTRUCTION_PATH, render_all(inputs(no_gpu=True)).by_path)
 
     def test_general_template_has_exact_keys_and_only_its_release_placeholder(self) -> None:
         source = inputs().templates["open-webui/general.yaml"]
@@ -680,53 +751,18 @@ class Manifest(unittest.TestCase):
             general_texts(rendered_inputs)
         self.assertIn("open-webui/general.yaml", str(ctx.exception))
 
-    def test_no_gpu_manifest_has_no_model_records(self) -> None:
-        document = yaml.safe_load(ApplyManifestArtifact().emit(inputs(no_gpu=True)))
-        self.assertEqual(document["models"], [])
-        self.assertEqual(
-            document["functions"],
-            [branch_gate_function(inputs(no_gpu=True))],
-        )
-
-    def test_branch_gate_is_held_for_all_fixture_sites(self) -> None:
+    def test_functions_are_empty_on_every_host_and_no_gpu_has_no_models(self) -> None:
         for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
             with self.subTest(site_path=site_path, no_gpu=no_gpu):
-                rendered_inputs = inputs(site_path, no_gpu=no_gpu)
-                document = yaml.safe_load(ApplyManifestArtifact().emit(rendered_inputs))
-                self.assertEqual(
-                    document["functions"],
-                    [branch_gate_function(rendered_inputs)],
+                document = yaml.safe_load(
+                    ApplyManifestArtifact().emit(inputs(site_path, no_gpu=no_gpu))
                 )
-
-    def test_branch_gate_refuses_syntax_errors_with_template_and_line(self) -> None:
-        rendered_inputs = inputs(
-            templates={
-                **inputs().templates,
-                BRANCH_GATE_TEMPLATE: "class Filter(\n",
-            }
+                self.assertEqual(document["functions"], [])
+                self.assertEqual(len(document["models"]), 0 if no_gpu else 1)
+        self.assertEqual(
+            ApplyManifestArtifact().template_paths,
+            ("open-webui/permissions.yaml", GENERAL_TEMPLATE),
         )
-        with self.assertRaises(ValueError) as ctx:
-            branch_gate_function(rendered_inputs)
-        self.assertIn(BRANCH_GATE_TEMPLATE, str(ctx.exception))
-        self.assertIn("line 1", str(ctx.exception))
-
-    def test_branch_gate_refuses_a_missing_template(self) -> None:
-        rendered_inputs = inputs(
-            templates={name: value for name, value in inputs().templates.items() if name != BRANCH_GATE_TEMPLATE}
-        )
-        with self.assertRaises(ValueError) as ctx:
-            branch_gate_function(rendered_inputs)
-        self.assertIn(BRANCH_GATE_TEMPLATE, str(ctx.exception))
-
-    def test_missing_generator_refuses_from_manifest(self) -> None:
-        rendered_inputs = inputs()
-        missing_generator = replace(
-            rendered_inputs,
-            profile=replace(rendered_inputs.profile, models=()),
-        )
-        with self.assertRaises(ValueError) as ctx:
-            ApplyManifestArtifact().emit(missing_generator)
-        self.assertIn("models.lock", str(ctx.exception))
 
     def test_dn_form_groups_are_named_by_their_cn(self) -> None:
         document = yaml.safe_load(ApplyManifestArtifact().emit(inputs(DN_GROUPS)))
@@ -862,6 +898,16 @@ class Units(unittest.TestCase):
 
 
 class ComposeShape(unittest.TestCase):
+    def test_opensearch_follows_qdrant_on_every_host(self) -> None:
+        for site_inputs in (inputs(), inputs(SECOND), inputs(no_gpu=True)):
+            with self.subTest(
+                site=site_inputs.site.hostname, no_gpu=site_inputs.no_gpu
+            ):
+                names = service_names(site_inputs)
+                self.assertEqual(
+                    names.index("opensearch"), names.index("qdrant") + 1
+                )
+
     def test_service_order_and_the_store_tier(self) -> None:
         fixture = yaml.safe_load(
             (ROOT / "tests/fixtures/render/example/compose.yaml").read_text()
@@ -870,7 +916,7 @@ class ComposeShape(unittest.TestCase):
             service_names(inputs()),
             tuple(fixture["services"]),
         )
-        self.assertEqual(STORE_SERVICES, ("postgres",))
+        self.assertEqual(STORE_SERVICES, ("postgres", "qdrant", "opensearch"))
 
     def test_compose_document_wires_the_frontend_to_its_dependencies(self) -> None:
         rendered = render_all(inputs())
@@ -920,8 +966,16 @@ class ComposeShape(unittest.TestCase):
                 "ldap_bind_password",
                 "postgres_gideon_ro_metrics_password",
                 "postgres_gideon_audit_password",
+                "postgres_gideon_worker_password",
                 "engine_api_key",
+                "embed_api_key",
                 "gideon_api_key",
+                "qdrant_api_key",
+                "qdrant_read_only_api_key",
+                "opensearch_password",
+                OPENSEARCH_METRICS_SECRET_NAME,
+                "opensearch_transport_key",
+                "opensearch_transport_cert",
             },
         )
         for secret in SECRETS.values():
@@ -939,6 +993,90 @@ class ComposeShape(unittest.TestCase):
                             service["environment"]["TZ"],
                             site_inputs.site.office.timezone,
                         )
+
+    def test_drill_blocks_differ_from_definitions_only_at_drill_keys(self) -> None:
+        rendered_inputs = inputs(SECOND)
+        target = parse_registry(rendered_inputs.site.registry)
+        assert target is not None
+        document = drill_compose_document(rendered_inputs)
+        services = cast(Mapping[str, object], document["services"])
+        cases = (
+            (PostgresService(), {"volumes", "command", "networks"}),
+            (OpenWebuiService(), {"environment", "volumes", "ports"}),
+        )
+        for definition, differences in cases:
+            with self.subTest(service=definition.name):
+                drill = cast(Mapping[str, object], services[definition.name])
+                production = definition.block(rendered_inputs, target)
+                excluded = differences | {"mem_limit", "memswap_limit"}
+                self.assertEqual(
+                    {key: value for key, value in drill.items() if key not in excluded},
+                    {key: value for key, value in production.items() if key not in excluded},
+                )
+                row = rendered_inputs.profile.memory_row(definition.name)
+                assert row is not None
+                self.assertEqual(drill["mem_limit"], row.gb * GIGABYTE)
+                self.assertEqual(list(drill)[-1], "mem_limit")
+
+        postgres = cast(Mapping[str, object], services[PostgresService.name])
+        self.assertEqual(
+            postgres["volumes"],
+            [
+                f"{DRILL_ROOT}/postgres:/var/lib/postgresql",
+                f"{REPOSITORY_PATH}:{REPOSITORY_PATH}:ro",
+                f"/etc/gideon/rendered/postgres/pgbackrest.conf:{PG_BACKREST_CONF_PATH}:ro",
+            ],
+        )
+        self.assertEqual(postgres["networks"], [NETWORK_NAME])
+        self.assertNotIn("command", postgres)
+        self.assertEqual(postgres["shm_size"], POSTGRES_SHM_SIZE_BYTES)
+
+        frontend = cast(Mapping[str, object], services[OpenWebuiService.name])
+        self.assertEqual(
+            frontend["environment"],
+            {
+                **owui_environment(rendered_inputs, engine=False, store=False),
+                "WEBUI_URL": f"http://127.0.0.1:{DRILL_PORT}",
+            },
+        )
+        self.assertEqual(frontend["ports"], [f"127.0.0.1:{DRILL_PORT}:8080"])
+        self.assertEqual(
+            frontend["volumes"],
+            [
+                f"{DRILL_ROOT}/openwebui:/app/backend/data",
+                "/etc/gideon/ca.pem:/etc/gideon/ca.pem:ro",
+            ],
+        )
+        self.assertEqual(
+            document["secrets"],
+            {
+                "postgres_superuser_password": {
+                    "file": "/etc/gideon/secrets/postgres_superuser_password"
+                },
+                "webui_secret_key": {"file": "/etc/gideon/secrets/webui_secret_key"},
+            },
+        )
+
+    def test_drill_secrets_follow_the_definitions_mounted_lists(self) -> None:
+        rendered_inputs = inputs(SECOND)
+        target = parse_registry(rendered_inputs.site.registry)
+        assert target is not None
+        frontend = dict(OpenWebuiService().block(rendered_inputs, target))
+        mounted = cast(list[str], frontend["secrets"])
+        extra_secret = "fictitious_drill_secret"
+        frontend["secrets"] = [*mounted, extra_secret]
+        with mock.patch.object(OpenWebuiService, "block", return_value=frontend):
+            document = drill_compose_document(rendered_inputs)
+
+        secrets = cast(Mapping[str, object], document["secrets"])
+        self.assertEqual(
+            list(secrets),
+            ["postgres_superuser_password", "webui_secret_key", extra_secret],
+        )
+        self.assertEqual(secrets[extra_secret], {"file": f"/etc/gideon/secrets/{extra_secret}"})
+        services = cast(Mapping[str, object], document["services"])
+        drill_frontend = cast(Mapping[str, object], services[OpenWebuiService.name])
+        self.assertEqual(drill_frontend["secrets"], [*mounted, extra_secret])
 
     def test_drill_document_is_isolated_and_does_not_archive(self) -> None:
         document = drill_compose_document(inputs(SECOND))
@@ -961,6 +1099,14 @@ class ComposeShape(unittest.TestCase):
         self.assertNotIn("DEFAULT_MODELS", frontend_environment)
         self.assertEqual(frontend_environment["ENABLE_EVALUATION_ARENA_MODELS"], "false")
         self.assertNotIn("OPENAI_API_BASE_URLS", frontend_environment)
+        for name in (
+            "VECTOR_DB",
+            "QDRANT_URI",
+            "QDRANT_COLLECTION_PREFIX",
+            "ENABLE_QDRANT_MULTITENANCY_MODE",
+            "QDRANT_PREFER_GRPC",
+        ):
+            self.assertNotIn(name, frontend_environment)
         self.assertNotIn("TASK_MODEL_EXTERNAL", frontend_environment)
         self.assertEqual(frontend["depends_on"], {"postgres": {"condition": "service_healthy"}})
         self.assertNotIn("caddy", services)
@@ -1008,9 +1154,10 @@ class CommandSecrets(unittest.TestCase):
             str(ROOT / "host.lock"): (ROOT / "host.lock").read_text(),
             str(ROOT / "images.lock"): (ROOT / "images.lock").read_text(),
             str(ROOT / "models.lock"): (ROOT / "models.lock").read_text(),
+            str(ROOT / "config/egress.yaml"): (ROOT / "config/egress.yaml").read_text(),
             "/etc/gideon/site.yaml": EXAMPLE.read_text(),
-            str(ROOT / "gideon/api/__init__.py"): (ROOT / "gideon/api/__init__.py").read_text(),
-            str(ROOT / "gideon/guardrail/__init__.py"): (ROOT / "gideon/guardrail/__init__.py").read_text(),
+            **declared_source_files(),
+            **artifact_source_files(),
         }
         for name in TEMPLATE_PATHS:
             files[str(ROOT / "compose" / name)] = (ROOT / "compose" / name).read_text()
@@ -1036,7 +1183,7 @@ class CommandSecrets(unittest.TestCase):
 
             def run(self, argv: Command, *, check: bool = False, input: str | None = None, cwd: PathLike | None = None, env: Mapping[str, str] | None = None, timeout: float | None = None, passthrough: bool = False) -> subprocess.CompletedProcess[str]:
                 if tuple(argv) == ("nvidia-smi", "-L"):
-                    return subprocess.CompletedProcess(list(argv), 0, "GPU 0: X (UUID: GPU-a)\n", "")
+                    return subprocess.CompletedProcess(list(argv), 0, "GPU 0: X (UUID: GPU-a)\nGPU 1: X (UUID: GPU-b)\n", "")
                 if tuple(argv) == ("getent", "group", "gideon"):
                     return subprocess.CompletedProcess(list(argv), 0, "gideon:x:4242:\n", "")
                 return subprocess.CompletedProcess(list(argv), 127, "", "")

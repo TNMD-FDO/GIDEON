@@ -7,10 +7,20 @@ import unittest
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from gideon.host import backupset
+from gideon.host import backupset, cas
 from gideon.host.render.ci import CI_ROOT
+from gideon.host.render.opensearch import (
+    OPENSEARCH_DATA_ROOT,
+    OPENSEARCH_SNAPSHOTS_ROOT,
+)
+from gideon.host.render.qdrant import (
+    QDRANT_DATA_ROOT,
+    QDRANT_SNAPSHOTS_ROOT,
+    QDRANT_SNAPSHOTS_TEMP_DIR,
+)
 from gideon.host.sysio import Command, PathLike
 
 
@@ -152,6 +162,9 @@ class LayoutAndLabels(unittest.TestCase):
                 "checkout",
                 "data-registry",
                 "data-bulk-openwebui",
+                "data-fast-qdrant-snapshots",
+                "data-fast-opensearch-snapshots",
+                "data-bulk-cas",
                 "pgbackrest",
             ],
         )
@@ -161,6 +174,7 @@ class LayoutAndLabels(unittest.TestCase):
                 "secrets/",
                 "rendered/open-webui/env",
                 "rendered/searxng/env",
+                "rendered/gideon-egress/env",
                 "no-gpu",
                 "build-box",
                 "backup_age_identity",
@@ -169,10 +183,42 @@ class LayoutAndLabels(unittest.TestCase):
         self.assertEqual(roots[1].source, "/work/GIDEON")
         self.assertEqual(roots[1].exclusions, backupset.CHECKOUT_EXCLUSIONS)
         self.assertIn(".venv/", roots[1].exclusions)
+        self.assertEqual(roots[4].source, QDRANT_SNAPSHOTS_ROOT)
+        self.assertEqual(roots[4].exclusions, (f"/{QDRANT_SNAPSHOTS_TEMP_DIR}/",))
+        self.assertEqual(roots[5].source, OPENSEARCH_SNAPSHOTS_ROOT)
+        self.assertEqual(roots[5].exclusions, ("/tests-*/",))
+        self.assertEqual(roots[-2].source, os.fspath(cas.ROOT))
+        self.assertEqual(roots[-2].exclusions, (".*",))
         self.assertEqual(roots[-1].source, backupset.REPOSITORY_PATH)
         self.assertEqual(
-            [(root.snapshotted, root.restore_in_place) for root in roots],
-            [(True, True), (True, False), (True, True), (True, True), (False, False)],
+            tuple(root.kind for root in roots),
+            (
+                backupset.RootKind.SNAPSHOT,
+                backupset.RootKind.SNAPSHOT,
+                backupset.RootKind.SNAPSHOT,
+                backupset.RootKind.SNAPSHOT,
+                backupset.RootKind.SNAPSHOT,
+                backupset.RootKind.SNAPSHOT,
+                backupset.RootKind.STORE,
+                backupset.RootKind.REPOSITORY,
+            ),
+        )
+        self.assertEqual(
+            [(root.snapshotted, root.restore_in_place, root.user_written, root.set_may_predate) for root in roots],
+            [
+                (True, True, False, False),
+                (True, False, False, False),
+                (True, True, False, False),
+                (True, True, True, False),
+                (True, True, False, True),
+                (True, True, False, True),
+                (False, False, False, False),
+                (False, False, False, False),
+            ],
+        )
+        self.assertEqual(
+            backupset.listing_path(backupset.set_dir("label"), roots[-2].name),
+            f"{backupset.SETS_DIR}/label/{roots[-2].name}.listing",
         )
 
     def test_ci_root_is_outside_every_inventory_root(self) -> None:
@@ -180,6 +226,24 @@ class LayoutAndLabels(unittest.TestCase):
         for root in backupset.inventory_roots("/work/GIDEON"):
             self.assertFalse(ci_root == root.source or ci_root.startswith(f"{root.source}/"))
             self.assertFalse(root.source == ci_root or root.source.startswith(f"{ci_root}/"))
+
+    def test_qdrant_data_root_is_outside_every_inventory_root(self) -> None:
+        store = Path(QDRANT_DATA_ROOT)
+        for root in backupset.inventory_roots("/work/GIDEON"):
+            with self.subTest(root=root.name):
+                source = Path(root.source)
+                self.assertNotEqual(source, store)
+                self.assertNotIn(source, store.parents)
+                self.assertNotIn(store, source.parents)
+
+    def test_opensearch_data_root_is_outside_every_inventory_root(self) -> None:
+        store = Path(OPENSEARCH_DATA_ROOT)
+        for root in backupset.inventory_roots("/work/GIDEON"):
+            with self.subTest(root=root.name):
+                source = Path(root.source)
+                self.assertNotEqual(source, store)
+                self.assertNotIn(source, store.parents)
+                self.assertNotIn(store, source.parents)
 
     def test_labels_grammar_and_kind(self) -> None:
         local = datetime(2026, 9, 2, 7, 8, 9, tzinfo=ZoneInfo("America/Chicago"))
@@ -260,6 +324,37 @@ class InventoryParsing(unittest.TestCase):
 
 
 class ManifestContracts(unittest.TestCase):
+    def test_manifest_versions_and_store_copy_by_form(self) -> None:
+        original = manifest("20260902T120809Z", aware(12))
+        staging = Path("/example/staging")
+        set_path = staging / "sets" / original.label
+        for version, in_staging, destination in (
+            (1, False, set_path / "files" / "example-store"),
+            (2, True, staging / "example-store"),
+        ):
+            with self.subTest(version=version):
+                value = replace(original, version=version)
+                self.assertEqual(backupset.parse_manifest(value.to_json()), value)
+                self.assertEqual(json.loads(value.to_json())["version"], version)
+                self.assertEqual(value.store_in_staging, in_staging)
+                self.assertEqual(
+                    backupset.store_copy(staging, set_path, value, "example-store"),
+                    str(destination),
+                )
+        self.assertEqual(backupset.store_copy_dir(staging, "example-store"), str(staging / "example-store"))
+        for bad_version in (0, 3, True, "2"):
+            with self.subTest(version=bad_version):
+                document = json.loads(original.to_json())
+                document["version"] = bad_version
+                problem = backupset.parse_manifest(json.dumps(document))
+                self.assertIsInstance(problem, backupset.Problem)
+                assert isinstance(problem, backupset.Problem)
+                self.assertIn("version", problem.problem)
+                self.assertIn("1 or 2", problem.problem)
+                if isinstance(bad_version, int):
+                    with self.assertRaisesRegex(ValueError, "version must be 1 or 2"):
+                        replace(original, version=bad_version)
+
     def test_manifest_round_trip_is_deterministic(self) -> None:
         value = manifest("20260902T120809Z", aware(12, minute=8))
         text = value.to_json()
@@ -272,6 +367,68 @@ class ManifestContracts(unittest.TestCase):
         )
         self.assertEqual(json.loads(text)["version"], 1)
         self.assertIn('"archive_through"', text)
+        self.assertNotIn("listings", json.loads(text))
+
+    def test_manifest_listing_round_trip_and_previous_release_shape(self) -> None:
+        """A listing is optional, and every key and root a previous release reads is still written."""
+
+        value = manifest("20260902T120809Z", aware(12))
+        store = next(root for root in backupset.inventory_roots("/opt/gideon") if root.kind is backupset.RootKind.STORE)
+        older_roots = ("etc-gideon", "checkout", "data-registry", "data-bulk-openwebui", "pgbackrest")
+        previous_release = {
+            "version": 1,
+            "label": value.label,
+            "kind": value.kind.value,
+            "started": value.started.isoformat(),
+            "finished": value.finished.isoformat(),
+            "release": value.release,
+            "checkout": value.checkout,
+            "commit": value.commit,
+            "hostname": value.hostname,
+            "previous_label": None,
+            "pgbackrest_label": value.pgbackrest_label,
+            "pgbackrest_type": value.pgbackrest_type,
+            "archive_through": value.archive_through.isoformat(),
+            "row_counts": {"gideon": {"audit_log": 2}},
+            "inventory": {name: [] for name in older_roots},
+            "tarball_sha256": value.tarball_sha256,
+            "recipient": value.recipients[0],
+            "recipients": list(value.recipients),
+            "hard_links": {"sampled": value.hard_links.sampled, "linked": value.hard_links.linked},
+            "secrets_fingerprint": value.secrets_fingerprint,
+            "gideon_ids": {"uid": value.gideon_ids.uid, "gid": value.gideon_ids.gid} if value.gideon_ids else None,
+        }
+        self.assertNotIn("listings", previous_release)
+        self.assertIsInstance(backupset.parse_manifest(json.dumps(previous_release)), backupset.Manifest)
+
+        pin = backupset.ListingPin(f"{store.name}.listing", 80, "c" * 64, 1, 7)
+        current_inventory = {root.name: () for root in backupset.inventory_roots("/opt/gideon") if root.kind is not backupset.RootKind.STORE}
+        current = replace(value, inventory=current_inventory, listings={store.name: pin})
+        written = json.loads(current.to_json())
+        self.assertEqual(backupset.parse_manifest(current.to_json()), current)
+        self.assertEqual(written["listings"][store.name], {
+            "file": pin.file, "size": pin.size, "sha256": pin.sha256,
+            "objects": pin.objects, "bytes": pin.bytes,
+        })
+        self.assertTrue(previous_release.keys() <= written.keys())
+        self.assertTrue(set(older_roots) <= set(written["inventory"]))
+        self.assertNotIn(store.name, written["inventory"])
+
+    def test_malformed_listing_pin_names_its_field(self) -> None:
+        """A malformed listing pin refuses with its field named and the manifest's fix."""
+
+        value = manifest("20260902T120809Z", aware(12))
+        pin = backupset.ListingPin("data-bulk-cas.listing", 0, "c" * 64, 0, 0)
+        document = json.loads(replace(value, listings={"data-bulk-cas": pin}).to_json())
+        for field, bad in (("file", "../escape"), ("size", -1), ("sha256", "bad"), ("objects", "1"), ("bytes", True)):
+            with self.subTest(field=field):
+                broken = json.loads(json.dumps(document))
+                broken["listings"]["data-bulk-cas"][field] = bad
+                problem = backupset.parse_manifest(json.dumps(broken))
+                self.assertIsInstance(problem, backupset.Problem)
+                assert isinstance(problem, backupset.Problem)
+                self.assertIn(f"listings.data-bulk-cas.{field}", problem.problem)
+                self.assertIn("backup run", problem.fix)
 
     def test_manifest_without_gideon_ids_is_an_earlier_shape(self) -> None:
         value = manifest("20260902T120809Z", aware(12))
@@ -383,7 +540,7 @@ class ManifestContracts(unittest.TestCase):
         self.assertIsInstance(problem, backupset.Problem)
         assert isinstance(problem, backupset.Problem)
         self.assertIn("recipients", problem.problem)
-        document["version"] = 2
+        document["version"] = 3
         problem = backupset.parse_manifest(json.dumps(document))
         self.assertIsInstance(problem, backupset.Problem)
         assert isinstance(problem, backupset.Problem)
@@ -466,6 +623,40 @@ class DiscoveryAndSelection(unittest.TestCase):
         self.assertIsInstance(empty, backupset.Problem)
         assert isinstance(empty, backupset.Problem)
         self.assertEqual(empty.fix, "Run sudo python3 -m gideon backup run, then retry.")
+
+    def test_eligible_sets_orders_all_complete_finished_sets_with_an_inclusive_bound(self) -> None:
+        oldest = backupset.SetRef("old", "/old", aware(10), True)
+        middle = backupset.SetRef("middle", "/middle", aware(11), True)
+        newest = backupset.SetRef("new", "/new", aware(12), True)
+        partial = backupset.SetRef("partial.partial", "/partial", aware(13), False)
+        unfinished = backupset.SetRef("unfinished", "/unfinished", None, True)
+        sets = (middle, partial, oldest, unfinished, newest)
+        self.assertEqual(backupset.eligible_sets(sets), [newest, middle, oldest])
+        self.assertEqual(backupset.eligible_sets(sets, aware(11)), [middle, oldest])
+        self.assertEqual(backupset.eligible_sets(sets, aware(14)), [newest, middle, oldest])
+
+    def test_eligible_sets_refuses_when_none_is_complete_or_finished_by_at(self) -> None:
+        oldest = backupset.SetRef("old", "/old", aware(10), True)
+        newest = backupset.SetRef("new", "/new", aware(12), True)
+        partial = backupset.SetRef("partial.partial", "/partial", None, False)
+        unfinished = backupset.SetRef("unfinished", "/unfinished", None, True)
+        for sets in ((), (partial, unfinished)):
+            with self.subTest(sets=sets):
+                empty = backupset.eligible_sets(sets)
+                self.assertIsInstance(empty, backupset.Problem)
+                assert isinstance(empty, backupset.Problem)
+                self.assertEqual(empty.problem, "No complete backup set is available.")
+                self.assertEqual(empty.fix, "Run sudo python3 -m gideon backup run, then retry.")
+        before = backupset.eligible_sets((newest, partial, oldest), aware(9))
+        self.assertIsInstance(before, backupset.Problem)
+        assert isinstance(before, backupset.Problem)
+        assert oldest.finished is not None
+        self.assertEqual(
+            before.problem,
+            "No complete backup set finished by --at; the oldest complete set finished "
+            f"at {oldest.finished.isoformat()}.",
+        )
+        self.assertEqual(before.fix, "Choose a later --at, or omit it for the newest set.")
 
     def test_select_set_by_label_names_the_complete_labels_on_a_miss(self) -> None:
         oldest = backupset.SetRef("pre-v1.0.0", "/old", aware(10), True)

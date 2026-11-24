@@ -3,16 +3,40 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 from typing import TYPE_CHECKING
 
 from gideon.evaluation.rankmetrics import Coordinates
 from gideon.host.sysio import Host, PathLike
 
 if TYPE_CHECKING:
+    from gideon.evaluation.assessments import Assessments
+    from gideon.evaluation.generation import GenerationAccess
+    from gideon.evaluation.sampling import HeldSet
     from gideon.evaluation.turns.access import TurnAccess
 
 type JSONValue = None | bool | int | float | str | list[JSONValue] | Mapping[str, JSONValue]
+
+
+class CallSurface(Enum):
+    """A surface an evaluation slice reaches, and whether it is on the box.
+
+    The record surface asks ``preconditions`` for root and the site file but
+    probes no reader; a runner reports the database refusal if its read fails.
+    The stores surface resolves one index generation before the run and probes
+    no store.
+    """
+
+    ENGINE = ("engine", True)
+    IMAGE = ("image", True)
+    RECORD = ("record", True)
+    STORES = ("stores", True)
+    TURNS = ("turns", True)
+    RANKED_FILE = ("ranked-file", False)
+
+    def __init__(self, _name: str, on_box: bool) -> None:
+        self.on_box = on_box
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,25 +73,48 @@ class CaseResult:
 
 @dataclass(frozen=True, slots=True)
 class SliceResult:
-    """The code-computed gate verdict, report, and per-case results."""
+    """The code-computed gate verdict, report, and per-case results.
+
+    ``gated_cases`` counts the cases the zero-tolerance verdict read, each one
+    a case whose single failure fails the gate. It is ``None`` for a slice
+    whose gate is not zero-tolerance.
+    """
 
     verdict: bool
     report: str
     results: tuple[CaseResult, ...]
+    gated_cases: int | None = field(default=None, kw_only=True)
 
 
-def _no_checkpoint() -> None:
+def no_checkpoint() -> None:
     """Let a run with no deadline pass every checkpoint."""
+
+
+@dataclass(frozen=True, slots=True)
+class ImageAccess:
+    """The pinned service image and checkout mounted for one image-backed run."""
+
+    reference: str
+    checkout: PathLike
 
 
 @dataclass(frozen=True, slots=True)
 class RunContext:
     """The host seams and runner settings for one evaluation slice.
 
-    ``rendered_dir`` is the rendered directory of the stack whose turns run.
-    ``engine_dir`` is the rendered directory of the project whose engine the judge calls.
+    ``turns_dir`` is the rendered directory of the stack whose turns run.
+    ``production_dir`` is the rendered directory of the project whose engine the judge calls.
+    ``judge_retry`` holds the sampling settings and seed for a slice that names a judge prompt.
+    ``checkout`` is the tree the run takes its cases, reference, and provenance
+    from; a runner reads release content such as seeds beneath it, never beside
+    its own module. It is none when no command supplied a checkout.
     ``turns`` is present for a slice that drives turns through the harness's
     service or managed frontend drivers.
+    ``image`` is present for a slice that runs code in the pinned service image.
+    ``generation`` is present for a slice that names the stores surface.
+    ``assessments`` is the optional judge-derived input with grades by query
+    and coordinates, the prompt, and the model. Runners may put facts derived
+    from it under ``judge`` alone in case results.
     ``checkpoint`` is called by a runner between cases and before a case's
     further turns, and a runner never catches what it raises: past the run's
     deadline it raises ``window.WindowOverrun``, so no turn starts after the
@@ -76,12 +123,17 @@ class RunContext:
     """
 
     host: Host
-    rendered_dir: PathLike
-    engine_dir: PathLike
+    turns_dir: PathLike
+    production_dir: PathLike
     served_model_name: str | None
     judge_prompt_id: str | None
     repeats: int
     progress: Callable[[str], None]
     ranked: Mapping[str, tuple[Coordinates, ...]] | None = None
+    assessments: Assessments | None = field(default=None, kw_only=True)
+    judge_retry: HeldSet | None = field(default=None, kw_only=True)
     turns: TurnAccess | None = None
-    checkpoint: Callable[[], None] = _no_checkpoint
+    checkpoint: Callable[[], None] = no_checkpoint
+    checkout: PathLike | None = None
+    image: ImageAccess | None = None
+    generation: GenerationAccess | None = None

@@ -1,4 +1,4 @@
-"""The stdlib Grafana health client used through the HTTPS ingress."""
+"""The stdlib Grafana client and administrator access through the HTTPS ingress."""
 
 import base64
 import http.client
@@ -8,28 +8,52 @@ import re
 import ssl
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final
+from typing import Final, overload
 from urllib.parse import quote, urlsplit
 
+from gideon.host import report, secrets, tls
 from gideon.host.ingress import SniHTTPSConnection
-from gideon.host.sysio import PathLike
+from gideon.host.render.grafana import GRAFANA_ADMIN_USER
+from gideon.host.sysio import Host, PathLike
 
 _DEFAULT_TIMEOUT: Final[float] = 15.0
 _READY_SLEEP_SECONDS: Final[float] = 5.0
 _RETRY_FIX: Final[str] = "Check Grafana availability, then retry."
-_APPLY_FIX: Final[str] = "Run sudo python3 -m gideon apply, then retry."
 _HEALTH_PATH: Final[str] = "/api/health"
+_USER_PATH: Final[str] = "/api/user"
+_ADMIN_SECRET: Final[str] = "grafana_admin_password"
 _RECEIVERS_NAMESPACE: Final[str] = "default"
 _RECEIVERS_PATH: Final[str] = (
     "/apis/notifications.alerting.grafana.app/v1beta1/"
     f"namespaces/{_RECEIVERS_NAMESPACE}/receivers"
 )
 _ALERTS_PATH: Final[str] = "/api/alertmanager/grafana/api/v2/alerts"
-_CONTACT_TEST_FIX: Final[str] = (
-    "Run sudo python3 -m gideon preflight, then correct "
-    "/etc/gideon/secrets/smtp_password."
-)
 _SMTP_CODE = re.compile(r"(?<!\d)(?:[245]\d{2})(?!\d)")
+
+
+def _apply_fix() -> str:
+    return f"Run {report.command('apply')}, then retry."
+
+
+def _administrator_secret_fix(*, missing: bool) -> str:
+    fix = (
+        f"Rewrite {secrets.secret_path(_ADMIN_SECRET)} in place from the office "
+        "password manager, then retry."
+    )
+    if missing:
+        fix += f" A box before its first {report.command('apply')} gets it from that run."
+    return fix
+
+
+def administrator_rotation_route() -> str:
+    """The administrator's rotation command, printed by the board check's sign-in fix."""
+
+    return (
+        f"Run {report.command('secrets rotate grafana_admin_password')}, which resets "
+        f"Grafana's stored password for {GRAFANA_ADMIN_USER} through Grafana's own CLI "
+        "inside the container, needing no old value, then rewrites "
+        f"{secrets.secret_path(_ADMIN_SECRET)} in place and verifies the sign-in."
+    )
 
 
 class GrafanaError(Exception):
@@ -221,7 +245,7 @@ class Client:
         if not 200 <= response.status < 300:
             raise GrafanaError(
                 f"Grafana receiver lookup returned HTTP {response.status}.",
-                _APPLY_FIX,
+                _apply_fix(),
             )
         if not isinstance(response.body, Mapping):
             return None
@@ -257,12 +281,12 @@ class Client:
         if not 200 <= response.status < 300:
             raise GrafanaError(
                 f"Grafana alert lookup returned HTTP {response.status}.",
-                _APPLY_FIX,
+                _apply_fix(),
             )
         if not isinstance(response.body, list):
             raise GrafanaError(
                 "Grafana returned an invalid alert list.",
-                _APPLY_FIX,
+                _apply_fix(),
             )
 
         alerts: list[Alert] = []
@@ -312,7 +336,7 @@ class Client:
         if not isinstance(integration.get("version"), str):
             raise GrafanaError(
                 "Grafana receiver integration has no version.",
-                "Run sudo python3 -m gideon apply, then retry.",
+                _apply_fix(),
             )
         settings = integration.get("settings", {})
         if not isinstance(settings, Mapping):
@@ -363,7 +387,11 @@ class Client:
             ok=ok,
             status_code=response.status,
             problem=None if ok else error_text,
-            fix="" if ok else _CONTACT_TEST_FIX,
+            fix=(
+                ""
+                if ok
+                else f"Run {report.command('preflight')}, then correct /etc/gideon/secrets/smtp_password."
+            ),
             smtp_code=smtp_code,
         )
 
@@ -386,6 +414,34 @@ class ReadyResult:
     ok: bool
     problem: str | None = None
     fix: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Administrator[T]:
+    """Grafana access with the password withheld from repr; the bare factory probes readiness."""
+
+    user: str
+    password: str = field(repr=False)
+    factory: Callable[..., T]
+
+    def client(self) -> T:
+        """Open a client with the administrator's credential."""
+
+        return self.factory(credential=(self.user, self.password))
+
+
+def verify_sign_in(client: Client) -> str | None:
+    """Check the administrator's sign-in once without returning response body text."""
+
+    try:
+        response = client.request("GET", _USER_PATH)
+    except GrafanaError as exc:
+        return exc.problem
+    if 200 <= response.status < 300:
+        return None
+    if response.status in {401, 403}:
+        return f"Grafana refused the sign-in as {GRAFANA_ADMIN_USER}."
+    return f"Grafana sign-in returned HTTP {response.status}."
 
 
 def wait_ready(
@@ -436,3 +492,39 @@ def ingress_client_factory(
         )
 
     return factory
+
+
+@overload
+def administrator[T](
+    host: Host, hostname: str, *, client_factory: Callable[..., T]
+) -> Administrator[T] | report.Problem: ...
+
+
+@overload
+def administrator(
+    host: Host, hostname: str, *, client_factory: None = None
+) -> Administrator[Client] | report.Problem: ...
+
+
+def administrator[T](
+    host: Host, hostname: str, *, client_factory: Callable[..., T] | None = None
+) -> Administrator[T] | Administrator[Client] | report.Problem:
+    """Read the break-glass administrator's access once without opening a client."""
+
+    secret = secrets.read_secret(host, _ADMIN_SECRET)
+    if secret.problem is not None:
+        return report.Problem(
+            secret.problem, _administrator_secret_fix(missing=secret.missing)
+        )
+    if secret.value is None or not secret.value.strip():
+        return report.Problem(
+            f"Secret file is empty: {secrets.secret_path(_ADMIN_SECRET)}.",
+            _administrator_secret_fix(missing=False),
+        )
+    if client_factory is None:
+        return Administrator(
+            GRAFANA_ADMIN_USER,
+            secret.value,
+            ingress_client_factory(hostname, ca_path=tls.CA_PATH),
+        )
+    return Administrator(GRAFANA_ADMIN_USER, secret.value, client_factory)

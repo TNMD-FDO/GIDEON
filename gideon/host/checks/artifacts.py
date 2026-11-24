@@ -1,36 +1,34 @@
 """Checks judged against release artifacts, including the court map."""
 
 import re
-from collections.abc import Collection
 from dataclasses import dataclass
-from subprocess import CompletedProcess
 
-from gideon.host import nogpu
+from gideon.host import gpus, nogpu, report
 from gideon.host.checks import (
+    MEBIBYTE,
     CheckReport,
     PreflightCheck,
     PreflightContext,
     Severity,
     format_gb,
+    meminfo_kb,
+    nvidia_failure,
 )
 from gideon.host.courts import CourtMap
-from gideon.host.models import GIGABYTE, select_profile
+from gideon.host.models import GIGABYTE, AdmittedCard, select_profile
 from gideon.host.report import Problem
-from gideon.host.steps import ProvisionContext, package_version
+from gideon.host.steps.nvidia import loaded_driver_version
 
-_JURISDICTION_FIX = (
+JURISDICTION_FIX = (
     "Correct the jurisdiction key in /etc/gideon/site.yaml; courts.yaml lists "
     "every court id with its level; re-run preflight."
 )
-_LOCKFILE_FIX = "Add the missing court id to the corpus lockfile's courts[]; then re-run preflight."
-_DRIVER_FIX = "Install the lock-pinned NVIDIA driver, then re-run preflight."
 _KERNEL_FIX = "Reconcile the running kernel with the release evidence, then re-run preflight."
 _PROFILE_FIX = (
     "Provide the hardware the profile requires, or set hardware_profile in "
     "/etc/gideon/site.yaml to a profile this host satisfies, then re-run preflight."
 )
 _FACT_FIX = "Restore uname and /proc/meminfo on the host, then re-run preflight."
-_MEBIBYTE = 2**20
 _KIBIBYTE = 1024
 _VERSION = re.compile(r"\d+(?:\.\d+){0,3}")
 
@@ -54,20 +52,29 @@ def _judge_leaf(court_map: CourtMap, leaf: str, identifier: str, level: str) -> 
     return problem
 
 
-class JurisdictionCheck(PreflightCheck):
-    """Validate each site jurisdiction leaf against the committed court map.
+def _derived_cut_fix(label: str, ids: list[str], states: list[str]) -> str:
+    """The derived cut adding *ids*, and each state's courts by lookup, to *label*."""
 
-    Every id must sit in courts.yaml at its leaf's level. The corpus lockfile's
-    ``courts[]`` rules judge ``lockfile_courts``, the one seam, which the
-    registry leaves ``None`` until slice 3 installs a lockfile; the pass row
-    then says those rules were not judged.
+    additions = sorted(set(ids)) + (["<state-court-ids>"] if states else [])
+    fix = f"{report.command('corpus cut')} --base {label} --add-courts {','.join(additions)}"
+    if states:
+        fix += (
+            "; a state's court ids are read from courts.yaml by its state code at the "
+            "state_supreme and state_appellate levels"
+        )
+    return fix + " (docs/runbooks/release-files.md §11); then re-run preflight."
+
+
+class JurisdictionCheck(PreflightCheck):
+    """Judge the site's home courts against the map and context lockfile.
+
+    Every id must resolve at its leaf's level. The registry constructs this
+    check without arguments; the runner supplies any committed lockfile in
+    the context. An absent lockfile leaves that judgment unmade.
     """
 
     name = "jurisdiction"
-    summary = "validate configured jurisdiction against the court map"
-
-    def __init__(self, lockfile_courts: Collection[str] | None = None) -> None:
-        self.lockfile_courts = lockfile_courts
+    summary = "validate configured jurisdiction against the court map and lockfile"
 
     def run(self, context: PreflightContext) -> CheckReport:
         jurisdiction = context.site.jurisdiction
@@ -85,45 +92,65 @@ class JurisdictionCheck(PreflightCheck):
             return CheckReport(
                 Severity.REFUSE,
                 "invalid jurisdiction: " + "; ".join(problems),
-                _JURISDICTION_FIX,
+                JURISDICTION_FIX,
             )
-        if self.lockfile_courts is None:
+        if context.lockfile is None:
             return CheckReport(
                 Severity.PASS,
                 f"{len(leaves)} jurisdiction id(s) resolved in courts.yaml; the corpus "
-                "lockfile's courts[] rules are not judged until a lockfile is installed",
+                "lockfile's courts[] rules are not judged until a lockfile on the profile's line is committed",
             )
 
-        installed = set(self.lockfile_courts)
-        absent = [
-            f"{leaf} {identifier!r}"
-            for leaf, identifier, _ in leaves
-            if leaf != "state" and identifier not in installed
-        ]
-        if absent:
+        lockfile = context.lockfile
+        installed = set(lockfile.courts)
+        carried_levels = {
+            court.level
+            for identifier in installed
+            if (court := context.courts.court(identifier)) is not None
+        }
+        refused: list[str] = []
+        refused_ids: list[str] = []
+        pending: list[str] = []
+        pending_ids: list[str] = []
+        pending_states: list[str] = []
+        for leaf, identifier, level in leaves:
+            if leaf == "state":
+                state = context.courts.courts[identifier].state or ""
+                if not installed.intersection(context.courts.appellate_courts(state)):
+                    pending.append(
+                        f"state {identifier!r} (no appellate court of the state is in the lockfile)"
+                    )
+                    pending_states.append(identifier)
+            elif identifier not in installed:
+                if level in carried_levels:
+                    refused.append(f"{leaf} {identifier!r} ({level} tier is present)")
+                    refused_ids.append(identifier)
+                else:
+                    pending.append(f"{leaf} {identifier!r} ({level} tier is not in the lockfile)")
+                    pending_ids.append(identifier)
+        if refused:
+            detail = (
+                f"lockfile {lockfile.label}: home courts absent from carried tiers: "
+                + ", ".join(refused)
+            )
+            if pending:
+                detail += "; pending: " + ", ".join(pending)
             return CheckReport(
                 Severity.REFUSE,
-                "not in the corpus lockfile's courts[]: " + ", ".join(absent),
-                _LOCKFILE_FIX,
+                detail,
+                "Correct jurisdiction in /etc/gideon/site.yaml, or add the courts with "
+                "a derived cut: " + _derived_cut_fix(lockfile.label, refused_ids + pending_ids, pending_states),
             )
-        pending = [
-            state
-            for state in jurisdiction.states
-            if not installed.intersection(
-                context.courts.appellate_courts(context.courts.courts[state].state or "")
-            )
-        ]
         if pending:
             return CheckReport(
                 Severity.WARN,
-                "no court of state " + ", ".join(map(repr, pending))
-                + " is in the corpus lockfile's courts[]; the state tier is inert "
-                "until a derived cut adds them",
-                "Add the state's courts with a derived corpus cut when they are wanted.",
+                f"lockfile {lockfile.label}: pending: " + ", ".join(pending),
+                "Add the courts with a derived cut when they are wanted: "
+                + _derived_cut_fix(lockfile.label, pending_ids, pending_states),
             )
         return CheckReport(
             Severity.PASS,
-            f"{len(leaves)} jurisdiction id(s) resolved in courts.yaml and the corpus lockfile",
+            f"{len(leaves)} jurisdiction id(s) resolved in courts.yaml and lockfile {lockfile.label}",
         )
 
 
@@ -131,6 +158,7 @@ class JurisdictionCheck(PreflightCheck):
 class _GpuFacts:
     """Facts for one GPU reported by the host probes."""
 
+    uuid: str
     model: str
     compute_capability: str
     vram_bytes: int
@@ -143,16 +171,17 @@ def _gpu_facts(output: str) -> list[_GpuFacts] | None:
         if not line.strip():
             continue
         columns = [column.strip() for column in line.split(",")]
-        if len(columns) != 3 or not columns[0] or not columns[1]:
+        if len(columns) != 4 or not all(columns[:3]):
             return None
-        match = re.fullmatch(r"([0-9]+)\s+MiB", columns[2])
+        match = re.fullmatch(r"([0-9]+)\s+MiB", columns[3])
         if match is None:
             return None
         facts.append(
             _GpuFacts(
-                model=columns[0],
-                compute_capability=columns[1],
-                vram_bytes=int(match.group(1)) * _MEBIBYTE,
+                uuid=columns[0],
+                model=columns[1],
+                compute_capability=columns[2],
+                vram_bytes=int(match.group(1)) * MEBIBYTE,
                 architecture="",
             )
         )
@@ -168,19 +197,18 @@ def _architectures(output: str) -> list[str]:
     return architectures
 
 
-def _mem_total_kb(output: str) -> int | None:
-    for line in output.splitlines():
-        match = re.fullmatch(r"\s*MemTotal:\s*([0-9]+)\s+kB\s*", line)
-        if match is not None:
-            return int(match.group(1))
-    return None
-
-
 class HardwareProfileCheck(PreflightCheck):
-    """Compare live host facts with the selected profile's requirements."""
+    """Compare live host facts with the selected profile's requirements.
+
+    The card count is a minimum. The judged cards are the GPU record's first
+    `count` positions, where render binds the profile's servers, so a driver
+    that enumerates the cards differently moves no judgment; the cards beyond
+    them are unused by the profile and named so.
+    Each judged card must match one entry in the profile's admitted list.
+    """
 
     name = "hardware-profile"
-    summary = "check the configured hardware profile and live GPU facts"
+    summary = "check the configured hardware profile against live GPU facts, the card count a minimum"
 
     def run(self, context: PreflightContext) -> CheckReport:
         profile = select_profile(context.models, context.site.hardware_profile)
@@ -205,12 +233,12 @@ class HardwareProfileCheck(PreflightCheck):
         result = context.host.run(
             [
                 "nvidia-smi",
-                "--query-gpu=name,compute_cap,memory.total",
+                "--query-gpu=uuid,name,compute_cap,memory.total",
                 "--format=csv,noheader",
             ]
         )
         if result.returncode != 0:
-            return _nvidia_failure(result)
+            return nvidia_failure(result)
         facts = _gpu_facts(result.stdout)
         if facts is None:
             return CheckReport(
@@ -221,7 +249,7 @@ class HardwareProfileCheck(PreflightCheck):
 
         architecture_result = context.host.run(["nvidia-smi", "-q"])
         if architecture_result.returncode != 0:
-            return _nvidia_failure(architecture_result)
+            return nvidia_failure(architecture_result)
         architectures = _architectures(architecture_result.stdout)
         if len(architectures) != len(facts):
             return CheckReport(
@@ -230,9 +258,17 @@ class HardwareProfileCheck(PreflightCheck):
                 nogpu.GPU_DRIVER_FIX,
             )
         facts = [
-            _GpuFacts(fact.model, fact.compute_capability, fact.vram_bytes, architecture)
+            _GpuFacts(fact.uuid, fact.model, fact.compute_capability, fact.vram_bytes, architecture)
             for fact, architecture in zip(facts, architectures, strict=True)
         ]
+        recorded = gpus.read(context.host)
+        if isinstance(recorded, Problem):
+            return CheckReport(Severity.REFUSE, recorded.problem, recorded.fix)
+        resolved = gpus.resolve(recorded, tuple(fact.uuid for fact in facts))
+        if isinstance(resolved, Problem):
+            return CheckReport(Severity.REFUSE, resolved.problem, resolved.fix)
+        by_uuid = {fact.uuid: fact for fact in facts}
+        facts = [by_uuid[uuid] for uuid in resolved]
 
         try:
             meminfo = context.host.read_text("/proc/meminfo")
@@ -242,7 +278,7 @@ class HardwareProfileCheck(PreflightCheck):
                 f"could not read /proc/meminfo: {exc}",
                 _FACT_FIX,
             )
-        dram_kb = _mem_total_kb(meminfo)
+        dram_kb = meminfo_kb(meminfo, "MemTotal")
         if dram_kb is None:
             return CheckReport(
                 Severity.REFUSE,
@@ -254,27 +290,25 @@ class HardwareProfileCheck(PreflightCheck):
         shortfalls: list[str] = []
         if platform != required.platform:
             shortfalls.append(f"platform is {platform}, profile requires {required.platform}")
-        if len(facts) != required.gpu.count:
+        if len(facts) < required.gpu.count:
             shortfalls.append(f"GPU count is {len(facts)}, profile requires {required.gpu.count}")
-        for index, fact in enumerate(facts, 1):
-            if fact.model != required.gpu.model:
+        matched: list[tuple[_GpuFacts, AdmittedCard]] = []
+        for position, fact in enumerate(facts[:required.gpu.count]):
+            card = required.gpu.card(fact.model)
+            mismatch = _card_mismatch(fact, card)
+            if mismatch is not None:
                 shortfalls.append(
-                    f"GPU {index} model is {fact.model}, profile requires {required.gpu.model}"
+                    f"GPU index {position} model is {fact.model}, "
+                    f"architecture is {fact.architecture} (per nvidia-smi -q), "
+                    f"and compute capability is {fact.compute_capability}. {mismatch}. "
+                    f"{_admitted_detail(required.gpu.cards)}"
                 )
-            if fact.compute_capability != required.gpu.compute_capability:
-                shortfalls.append(
-                    f"GPU {index} compute capability is {fact.compute_capability}, "
-                    f"profile requires {required.gpu.compute_capability}"
-                )
-            if fact.architecture != required.gpu.architecture:
-                shortfalls.append(
-                    f"GPU {index} architecture is {fact.architecture} (per nvidia-smi -q), "
-                    f"profile requires {required.gpu.architecture}"
-                )
+            elif card is not None:
+                matched.append((fact, card))
             if fact.vram_bytes < required.gpu.vram_gb * GIGABYTE:
-                vram_mib = fact.vram_bytes // _MEBIBYTE
+                vram_mib = fact.vram_bytes // MEBIBYTE
                 shortfalls.append(
-                    f"GPU {index} VRAM is {vram_mib} MiB ({format_gb(fact.vram_bytes)}), "
+                    f"GPU index {position} VRAM is {vram_mib} MiB ({format_gb(fact.vram_bytes)}), "
                     f"profile requires {required.gpu.vram_gb} GB"
                 )
         dram_bytes = dram_kb * _KIBIBYTE
@@ -287,15 +321,16 @@ class HardwareProfileCheck(PreflightCheck):
             prefix = f"profile {profile.name!r}: " if non_reference else ""
             return CheckReport(Severity.REFUSE, prefix + "; ".join(shortfalls), _PROFILE_FIX)
 
-        detail = _matched_detail(platform, facts, dram_bytes)
+        detail = _matched_detail(platform, matched, dram_bytes, len(facts), required.gpu.count)
+        prefix = gpus.UNRECORDED_DETAIL if recorded is None else ""
         if non_reference:
             return CheckReport(
                 Severity.WARN,
-                f"hardware profile is {context.site.hardware_profile!r}, not "
+                prefix + f"hardware profile is {context.site.hardware_profile!r}, not "
                 f"{context.models.reference!r}; its requirements are met: {detail}",
                 "Review the non-reference hardware profile against models.lock, then re-run preflight.",
             )
-        return CheckReport(Severity.PASS, f"profile {profile.name!r} requirements are met: {detail}")
+        return CheckReport(Severity.PASS, prefix + f"profile {profile.name!r} requirements are met: {detail}")
 
 
 def _unreadable_detail(command: str, stderr: str) -> str:
@@ -305,33 +340,48 @@ def _unreadable_detail(command: str, stderr: str) -> str:
     return f"{command} could not determine the host fact" + (f": {detail}" if detail else "")
 
 
-def _nvidia_failure(result: CompletedProcess[str]) -> CheckReport:
-    """Render the shared driver refusal for either NVIDIA probe."""
-
-    returncode = result.returncode
-    stderr = result.stderr.strip()
-    if returncode == 127:
-        detail = "nvidia-smi is not available"
-    else:
-        detail = "nvidia-smi failed"
-        if stderr:
-            detail += f": {stderr}"
-        else:
-            detail += f" with exit code {returncode}"
-    return CheckReport(Severity.REFUSE, detail, nogpu.GPU_DRIVER_FIX)
+def _card_mismatch(fact: _GpuFacts, card: AdmittedCard | None) -> str | None:
+    if card is None:
+        return "No admitted card has that name"
+    differences: list[str] = []
+    if fact.compute_capability != card.compute_capability:
+        differences.append(f"compute capability {card.compute_capability}")
+    if fact.architecture != card.architecture:
+        differences.append(f"architecture {card.architecture}")
+    if differences:
+        return f"The name matches {card.model}, which requires " + " and ".join(differences)
+    return None
 
 
-def _matched_detail(platform: str, facts: list[_GpuFacts], dram_bytes: int) -> str:
-    """Render the facts that matched a selected profile (every GPU matched, so the first speaks for all)."""
-
-    first = facts[0]
-    return (
-        f"GPU count {len(facts)}, model {first.model}; "
-        f"architecture {first.architecture} (per nvidia-smi -q); "
-        f"compute capability {first.compute_capability}; "
-        f"per-GPU VRAM {format_gb(first.vram_bytes)}; "
-        f"DRAM {format_gb(dram_bytes)}; platform {platform}"
+def _admitted_detail(cards: tuple[AdmittedCard, ...]) -> str:
+    entries = ", ".join(
+        f"{card.model} (architecture {card.architecture}, "
+        f"compute capability {card.compute_capability})"
+        for card in cards
     )
+    return f"Admitted cards are {entries} (any edition)"
+
+
+def _matched_detail(
+    platform: str,
+    matched: list[tuple[_GpuFacts, AdmittedCard]],
+    dram_bytes: int,
+    total: int,
+    count: int,
+) -> str:
+    """Render each judged GPU and the entry it matched."""
+
+    count_detail = f"GPU count {total}"
+    if total > count:
+        unused = ", ".join(str(position) for position in range(count, total))
+        count_detail += f", profile requires {count}, unused GPU index {unused}"
+    card_details = [
+        f"GPU index {position} model {fact.model} matches admitted card {card.model}, "
+        f"architecture {fact.architecture} (per nvidia-smi -q), "
+        f"compute capability {fact.compute_capability}, per-GPU VRAM {format_gb(fact.vram_bytes)}"
+        for position, (fact, card) in enumerate(matched)
+    ]
+    return "; ".join([count_detail, *card_details, f"DRAM {format_gb(dram_bytes)}", f"platform {platform}"])
 
 
 def _version_key(value: str) -> tuple[int, ...]:
@@ -342,10 +392,10 @@ def _version_key(value: str) -> tuple[int, ...]:
 
 
 class DriverTestedCheck(PreflightCheck):
-    """Compare the installed driver version with release evidence."""
+    """Compare the loaded driver version with release evidence."""
 
     name = "driver-tested"
-    summary = "compare the installed driver with the tested lock pin"
+    summary = "compare the loaded driver with the tested lock pin"
 
     def run(self, context: PreflightContext) -> CheckReport:
         if context.no_gpu:
@@ -353,12 +403,13 @@ class DriverTestedCheck(PreflightCheck):
         tested = context.lock.driver.tested
         if tested is None:
             return CheckReport(Severity.PASS, "no tested driver version recorded")
-        actual = package_version(
-            ProvisionContext(context.host, context.lock, context.site),
-            context.lock.driver.package,
-        )
+        actual = loaded_driver_version(context.host)
         if actual is None:
-            return CheckReport(Severity.REFUSE, "the locked NVIDIA driver is not installed", _DRIVER_FIX)
+            return CheckReport(
+                Severity.REFUSE,
+                "no NVIDIA driver is loaded",
+                nogpu.GPU_DRIVER_FIX,
+            )
         if _version_key(actual) > _version_key(tested):
             return CheckReport(
                 Severity.WARN,

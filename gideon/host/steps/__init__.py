@@ -1,8 +1,11 @@
 """Provisioning step contracts and the ordered step registry."""
 
+import base64
+import binascii
+import hashlib
 import re
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -10,6 +13,7 @@ from pathlib import Path
 
 from gideon.host.images import LIBVIRT_BRIDGE_CIDR as LIBVIRT_BRIDGE_CIDR
 from gideon.host.lock import HostLock
+from gideon.host.models import ModelsLock
 from gideon.host.secrets import SecretReadResult, read_secret
 from gideon.host.site import SiteConfig
 from gideon.host.sysio import Host
@@ -18,6 +22,47 @@ from gideon.host.sysio import Host
 SITE_MISSING_FIX = (
     "Write /etc/gideon/site.yaml from config/site.example.yaml, then re-run provision."
 )
+
+# The operator's fix when a present shared package is below its required floor.
+PREREQUISITE_FLOOR_FIX = (
+    "Upgrade {package} to at least {floor} in an announced maintenance window "
+    "(docs/runbooks/install-upgrade.md §9), then re-run provision."
+)
+# The operator's fix when apt would change a package beyond the absent set.
+APT_REHEARSAL_FIX = (
+    "Upgrade or remove the named packages yourself, in an announced maintenance "
+    "window when containers are running (docs/runbooks/install-upgrade.md §9), "
+    "then re-run provision."
+)
+BOX_WIDE_SHORTFALL_FIX = (
+    "Agree the named setting with the box's other operators and change it yourself "
+    "by docs/runbooks/install-upgrade.md §10, in an announced maintenance window "
+    "where that section says so, then re-run provision."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class BoxWideSetting:
+    """A host setting shared by every application on the box."""
+
+    name: str
+
+
+def box_wide_shortfall(
+    setting: BoxWideSetting, found: str, needed: str, source: str | None = None
+) -> str:
+    """Describe a moved setting that falls short of the required value."""
+
+    detail = f"{setting.name} is {found!r}, GIDEON needs {needed!r}"
+    if source is not None:
+        detail += f", set by {source}"
+    return detail
+
+
+def stderr_first_line(stderr: str) -> str:
+    """The first line of a failed reader's diagnostic, for its refusal."""
+
+    return stderr.splitlines()[0] if stderr.strip() else "no diagnostic"
 
 
 def wget_argv_for_site(
@@ -115,15 +160,25 @@ def temporary_wgetrc(host: Host, *, command: str, prefix: str = "gideon") -> Ite
         host.unlink(path, missing_ok=True)
 
 
-def fetch_file(context: "ProvisionContext", url: str, dest: str) -> None:
+def fetch_file(
+    context: "ProvisionContext", url: str, dest: str,
+    *, verify: Callable[[str], None] | None = None,
+) -> None:
     """Download *url* to *dest* via a .partial temporary and an atomic move.
 
     wget -O truncates its target immediately, so a failed download must never
     write to *dest* directly — a later run would see the stub and skip it.
+    An optional verifier reads the partial before promotion; a refusal removes it.
     """
 
     partial = f"{dest}.partial"
     context.host.run(wget_argv(context, partial, url), check=True)
+    if verify is not None:
+        try:
+            verify(partial)
+        except Exception:
+            context.host.unlink(partial, missing_ok=True)
+            raise
     context.host.run(["mv", "-f", partial, dest], check=True)
 
 
@@ -140,17 +195,174 @@ def checksum_matches(context: "ProvisionContext", path: str, expected: str) -> b
     return match is not None and match.group(1).lower() == expected.lower()
 
 
-def apt_install(context: "ProvisionContext", packages: Sequence[str]) -> None:
-    """Refresh the package lists, then install *packages*.
+def openpgp_fingerprint(text: str) -> str:
+    """Read the primary v4 fingerprint from an armored OpenPGP public key."""
 
-    A fresh cloud image ships empty apt lists (the acceptance VM found this:
-    ``skopeo`` and ``age`` were "unable to locate" until Docker's step had
-    updated), and a box provisioned weeks apart has stale ones; every install
-    therefore updates first, a few seconds each.
+    lines = iter(text.splitlines())
+    if not any(line.strip() == "-----BEGIN PGP PUBLIC KEY BLOCK-----" for line in lines):
+        raise ValueError("no armored public key block")
+    for line in lines:
+        if not line.strip():
+            break
+        if ":" not in line:
+            raise ValueError("invalid armor header")
+    else:
+        raise ValueError("missing armor body")
+    encoded = []
+    checksum = None
+    for line in lines:
+        line = line.strip()
+        if line == "-----END PGP PUBLIC KEY BLOCK-----":
+            break
+        if line.startswith("="):
+            checksum = line[1:]
+            if next(lines, "").strip() != "-----END PGP PUBLIC KEY BLOCK-----":
+                raise ValueError("missing armor end")
+            break
+        encoded.append(line)
+    else:
+        raise ValueError("missing armor end")
+    # apt trusts every key the file holds, so a second block is never ignored.
+    if any(line.strip() for line in lines):
+        raise ValueError("text after the armor block")
+    try:
+        data = base64.b64decode("".join(encoded), validate=True)
+        expected_crc = base64.b64decode(checksum, validate=True) if checksum is not None else None
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("invalid armor base64") from exc
+    if expected_crc is not None:
+        crc = 0xB704CE
+        for octet in data:
+            crc ^= octet << 16
+            for _ in range(8):
+                crc <<= 1
+                if crc & 0x1000000:
+                    crc ^= 0x1864CFB
+        if expected_crc != crc.to_bytes(3, "big"):
+            raise ValueError("armor checksum mismatch")
+    packets = list(_openpgp_packets(data))
+    if not packets:
+        raise ValueError("no openpgp packets")
+    (tag, body), *rest = packets
+    if tag != _PUBLIC_KEY_TAG:
+        raise ValueError("first packet is not a public key")
+    if not body:
+        raise ValueError("empty public key packet")
+    if body[0] != 4:
+        raise ValueError(f"key version {body[0]} is not v4")
+    if len(body) > 0xFFFF:
+        raise ValueError("public key packet is too long")
+    # Every packet is read: a key appended after the pinned one would be trusted too.
+    for tag, _ in rest:
+        if tag == _PUBLIC_KEY_TAG:
+            raise ValueError("more than one primary key")
+        if tag not in _KEY_COMPANION_TAGS:
+            raise ValueError(f"unexpected packet tag {tag}")
+    return hashlib.sha1(b"\x99" + len(body).to_bytes(2, "big") + body).hexdigest().upper()
+
+
+_PUBLIC_KEY_TAG = 6
+# Signature, trust, user ID, public subkey, and user attribute: what an exported
+# public key carries beside its primary. A subkey is trusted only through the
+# primary's binding signature, so it needs no pin of its own.
+_KEY_COMPANION_TAGS = frozenset({2, 12, 13, 14, 17})
+
+
+def _openpgp_packets(data: bytes) -> Iterator[tuple[int, bytes]]:
+    """Split binary OpenPGP data into (tag, body) pairs, old and new headers alike."""
+
+    offset = 0
+    while offset < len(data):
+        header = data[offset]
+        if not header & 0x80:
+            raise ValueError("invalid packet header")
+        start = offset + 1
+        if header & 0x40:
+            tag = header & 0x3F
+            if len(data) < start + 1:
+                raise ValueError("truncated packet length")
+            first = data[start]
+            if first < 192:
+                length, start = first, start + 1
+            elif first < 224:
+                if len(data) < start + 2:
+                    raise ValueError("truncated packet length")
+                length, start = ((first - 192) << 8) + data[start + 1] + 192, start + 2
+            elif first == 255:
+                if len(data) < start + 5:
+                    raise ValueError("truncated packet length")
+                length, start = int.from_bytes(data[start + 1:start + 5], "big"), start + 5
+            else:
+                raise ValueError("partial packet length")
+        else:
+            tag = (header >> 2) & 0x0F
+            length_type = header & 0x03
+            if length_type == 3:
+                raise ValueError("indeterminate packet length")
+            size = 1 << length_type
+            if len(data) < start + size:
+                raise ValueError("truncated packet length")
+            length, start = int.from_bytes(data[start:start + size], "big"), start + size
+        if start + length > len(data):
+            raise ValueError("truncated packet body")
+        yield tag, data[start:start + length]
+        offset = start + length
+
+
+_APT_UPGRADE = re.compile(r"^Inst\s+(\S+)\s+\[([^]]+)\]\s+\((\S+)")
+_APT_REMOVAL = re.compile(r"^Remv\s+(\S+)")
+
+
+def _rehearsal_changes(stdout: str) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Read package upgrades and removals from an apt install rehearsal."""
+
+    upgrades = []
+    removals = []
+    for line in stdout.splitlines():
+        upgrade = _APT_UPGRADE.match(line)
+        if upgrade is not None:
+            upgrades.append((upgrade.group(1), upgrade.group(2), upgrade.group(3)))
+        removal = _APT_REMOVAL.match(line)
+        if removal is not None:
+            removals.append(removal.group(1))
+    return upgrades, removals
+
+
+def _rehearsal_refusal(
+    absent: Sequence[str], upgrades: Sequence[tuple[str, str, str]], removals: Sequence[str]
+) -> str | None:
+    """Describe every package apt would upgrade, reinstall, or remove."""
+
+    clauses = [f"upgrade {name} {old} → {new}" for name, old, new in upgrades]
+    clauses.extend(f"remove {name}" for name in removals)
+    if not clauses:
+        return None
+    return f"installing {', '.join(absent)} would {'; '.join(clauses)}"
+
+
+def apt_install(context: "ProvisionContext", packages: Sequence[str]) -> None:
+    """Install the absent packages among *packages*, and never move a present one.
+
+    A present package is never named, since ``apt-get install`` moves an
+    installed package to its candidate, and Docker's upgrade restarts every
+    container on the box; the dpkg state word decides presence, so a held
+    package counts. With nothing absent no apt command runs. Otherwise the
+    lists are refreshed first — a fresh cloud image ships empty ones and a
+    box provisioned weeks apart stale ones — and apt's dry run is read before
+    the install: any upgrade or reinstall of a present package, named or
+    pulled in by the resolver, or any removal, is a refusal naming each.
     """
 
+    absent = [package for package in packages if package_version(context, package) is None]
+    if not absent:
+        return
     context.host.run(["apt-get", "update"], check=True)
-    context.host.run(["apt-get", "install", "-y", *packages], check=True)
+    rehearsal = context.host.run(["apt-get", "-s", "install", "-y", *absent], check=True)
+    upgrades, removals = _rehearsal_changes(rehearsal.stdout)
+    refusal = _rehearsal_refusal(absent, upgrades, removals)
+    if refusal is not None:
+        raise StepFailure(refusal, APT_REHEARSAL_FIX)
+    context.host.run(["apt-get", "install", "-y", *absent], check=True)
 
 
 def site_required() -> "CheckResult":
@@ -247,11 +459,18 @@ class StepFailure(Exception):
 
 @dataclass(frozen=True, slots=True)
 class ProvisionContext:
-    """Inputs shared by every provisioning step."""
+    """Inputs shared by every provisioning step.
+
+    ``models`` supplies floors a step may judge. ``no_gpu`` is the run's
+    effective mode, including a --no-gpu --dry-run before its marker exists.
+    """
 
     host: Host
     lock: HostLock
     site: SiteConfig | None
+    models: ModelsLock | None = None
+    no_gpu: bool = False
+    disruption_acknowledged: bool = False
 
 
 class Step:
@@ -264,9 +483,10 @@ class Step:
     summary: str = ""
     needs_site: bool = False
     gpu_host_only: bool = False
-    # The kvm, registry, and gh-runner roles run only on the declared build box.
+    # The kvm, registry, gh-runner, and archive-tools roles run only on the declared build box.
     build_box_only: bool = False
     requires: tuple[str, ...] = ()
+    settings: tuple[BoxWideSetting, ...] = ()
 
     def check(self, context: ProvisionContext) -> CheckResult:
         raise NotImplementedError
@@ -298,7 +518,7 @@ def _registered_steps() -> tuple[Step, ...]:
         SecretsDirsStep,
     )
     from gideon.host.steps.timezone import TimezoneStep
-    from gideon.host.steps.tools import HostToolsStep
+    from gideon.host.steps.tools import ArchiveToolsStep, HostToolsStep
 
     return (
         PlatformStep(),
@@ -323,6 +543,7 @@ def _registered_steps() -> tuple[Step, ...]:
         KvmStep(),
         RegistryStep(),
         GhRunnerStep(),
+        ArchiveToolsStep(),
     )
 
 

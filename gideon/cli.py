@@ -2,7 +2,8 @@
 
 A bare invocation prints the start screen and exits 0. A command is a stub
 until its behaviour lands: its help names where it lands, and it prints
-"not implemented" with the same text and exits non-zero.
+"not implemented" with the same text and exits non-zero. A group holding only
+stubs carries their landing in the top-level help.
 ``preflight.sh``, ``install.sh``, and ``upgrade.sh`` at the repo root are thin
 entrypoints over this CLI.
 
@@ -14,15 +15,22 @@ heavier dependencies inside their handlers, never at module level.
 """
 
 import argparse
+import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 import gideon
 from gideon.host import cli as host_cli
+from gideon.host import report
+from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
+from gideon.host.index.generations import COLLECTIONS
+from gideon.host.render.ci import PRODUCTION_STACK, STACKS
+from gideon.host.render.grafana import START_HERE_CARD
 
-_EVERYTHING_ELSE: Final = "Everything else\n  gideon --help, and the runbooks under docs/runbooks/"
+_EVERYTHING_ELSE: Final = "Everything else\n  gideon --help, and the operator card at "
 _ROOT_LINE: Final = (
     "Every command runs as root: sudo asks for the password at most once a sitting,\n"
     "how often being the office's policy."
@@ -57,26 +65,21 @@ SITUATIONS: Final = (
 )
 
 
-def start_screen() -> str:
+def start_screen(tree_root: Path | None = None) -> str:
     """What a bare ``gideon`` prints: the situations, the everything-else line, the root line."""
+    root = Path(__file__).parents[1] if tree_root is None else tree_root
     blocks = [
         "\n".join([situation.heading, *(f"  gideon {path} {hint}".rstrip() for path, hint in situation.entries)])
         for situation in SITUATIONS
     ]
-    return "\n\n".join(["Where to start:", "\n".join([*blocks, _EVERYTHING_ELSE]), _ROOT_LINE])
+    everything_else = f"{_EVERYTHING_ELSE}{root / START_HERE_CARD}"
+    return "\n\n".join(["Where to start:", "\n".join([*blocks, everything_else]), _ROOT_LINE])
 
 
 _LANDING: Final = {
     "host gpu": "the escape hatch, pulled only on eval evidence of reranker latency during bulk embedding",
-    "corpus cut": "lands in slice 3 (v0.4.0)",
-    "corpus install": "lands in slice 3 (v0.4.0)",
-    "index build": "lands in slice 3 (v0.4.0)",
-    "index promote": "lands in slice 3 (v0.4.0)",
-    "index gc": "lands in slice 3 (v0.4.0)",
-    "index report": "lands in slice 3 (v0.4.0)",
     "registry gc": "in the recorded command surface, no slice scheduled",
     "audit query": "in the recorded command surface, no slice scheduled",
-    "retention sweep": "lands in slice 6 (v0.7.0)",
 }
 
 
@@ -105,10 +108,39 @@ def _stub_parser(
     return parser
 
 
+def _label_stub_groups(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Label each group whose every subcommand is a stub with their landings on its top-level help line."""
+    for name, group in commands.choices.items():
+        # argparse exposes nested choices and their help lines only through _actions and _choices_actions.
+        subcommands = next(
+            (action.choices for action in group._actions if isinstance(action.choices, Mapping)),
+            None,
+        )
+        if not subcommands or not all(child.get_default("handler") is _stub for child in subcommands.values()):
+            continue
+        landings = dict.fromkeys(child.get_default("landing") for child in subcommands.values())
+        help_action = next(action for action in commands._choices_actions if action.dest == name)
+        help_action.help = f"{help_action.help} ({'; '.join(landings)})"
+
+
 def _run_eval(args: argparse.Namespace) -> int:
     from gideon.evaluation import command
 
     return host_cli._guarded("eval run", command.run_eval, args)
+
+
+def _index_build(args: argparse.Namespace) -> int:
+    if args.sample:
+        from gideon.evaluation import sample
+
+        return host_cli._guarded("index build", sample.run_sample_build, args)
+    return host_cli.run_index_build(args)
+
+
+def _index_promote(args: argparse.Namespace) -> int:
+    from gideon.evaluation import command
+
+    return host_cli.run_index_promote(args, run_gates=command.run_eval)
 
 
 def _run_reference(args: argparse.Namespace) -> int:
@@ -158,6 +190,14 @@ def build_parser() -> argparse.ArgumentParser:
     provision.add_argument(
         "--list", action="store_true", help="list the provisioning steps"
     )
+    provision.add_argument(
+        ACKNOWLEDGE_DISRUPTION_FLAG,
+        action="store_true",
+        help=(
+            "acknowledge that this run may restart or reboot every container "
+            "on the box, after the maintenance window is announced"
+        ),
+    )
     provision_mode = provision.add_mutually_exclusive_group()
     provision_mode.add_argument(
         "--no-gpu",
@@ -206,7 +246,29 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="required to cross a major version",
     )
+    upgrade.add_argument(
+        ACKNOWLEDGE_DISRUPTION_FLAG,
+        action="store_true",
+        help="pass the disruption acknowledgment to the new release's host provision",
+    )
     upgrade.set_defaults(handler=host_cli.run_upgrade, command_path="upgrade")
+
+    uninstall = commands.add_parser(
+        "uninstall",
+        help=(
+            "remove GIDEON from this box: its projects, units, firewall chain, networks, "
+            "and command; configuration and data stay unless --purge"
+        ),
+    )
+    uninstall.add_argument(
+        "--purge",
+        action="store_true",
+        help=(
+            "also remove /etc/gideon, GIDEON's /data directories, and its volumes; "
+            "never /data itself"
+        ),
+    )
+    uninstall.set_defaults(handler=host_cli.run_uninstall, command_path="uninstall")
 
     tls = commands.add_parser("tls", help="TLS certificate operations")
     tls_sub = tls.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
@@ -225,9 +287,14 @@ def build_parser() -> argparse.ArgumentParser:
         "name",
         metavar="<name>",
         help=(
-            "the secret to rotate: engine_api_key, webui_secret_key, searxng_secret_key "
+            "the secret to rotate: engine_api_key, embed_api_key, webui_secret_key, searxng_secret_key, "
+            "qdrant_api_key, qdrant_read_only_api_key, opensearch_password, "
+            "opensearch_transport_key, opensearch_transport_cert, "
+            "opensearch_metrics_password "
             "(a new value written to the file), gideon_admin_api_key, gideon_eval_api_key "
-            "(the file removed and re-minted); every other registry name refuses before any "
+            "(the file removed and re-minted), grafana_admin_password "
+            "(Grafana's stored password reset through its CLI, then the file rewritten "
+            "with nothing recreated); every other registry name refuses before any "
             "change, naming the office's path"
         ),
     )
@@ -246,34 +313,126 @@ def build_parser() -> argparse.ArgumentParser:
     verify = engine_sub.add_parser("verify", help="engine verification gate")
     verify.set_defaults(handler=host_cli.run_engine_verify, command_path="engine verify")
 
+    worker = commands.add_parser("worker", help="job worker operations")
+    worker_sub = worker.add_subparsers(
+        dest="subcommand", metavar="<subcommand>", required=True
+    )
+    worker_verify = worker_sub.add_parser(
+        "verify", help="run one job through the queue and read its row back"
+    )
+    worker_verify.set_defaults(
+        handler=host_cli.run_worker_verify, command_path="worker verify"
+    )
+
     models = commands.add_parser("models", help="model artifacts")
     models_sub = models.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
     pull = models_sub.add_parser(
         "pull",
-        help="fetch and verify the profile's models into /data/models",
+        help="fetch and verify the profile's models, and a named candidate, into /data/models",
+    )
+    pull.add_argument(
+        "candidate",
+        nargs="?",
+        metavar="<candidate>",
+        help="candidate from models.lock to pull beside the profile's models",
     )
     pull.set_defaults(handler=host_cli.run_models_pull, command_path="models pull")
 
-    corpus = commands.add_parser("corpus", help="corpus lockfile cuts and installs")
+    corpus = commands.add_parser(
+        "corpus",
+        help="corpus lockfile cuts, upstream watch, and installs",
+        description="Cut corpus lockfiles, run the upstream watch, and install lockfiles.",
+    )
     corpus_sub = corpus.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
-    cut = _stub_parser(corpus_sub, "cut", "corpus cut", "cut a corpus lockfile")
-    cut.add_argument("--base", metavar="<lockfile>", help="lockfile to derive from")
-    cut.add_argument("--add-courts", metavar="<ids>", help="court ids to add to the base")
-    corpus_install = _stub_parser(
-        corpus_sub, "install", "corpus install", "install a corpus lockfile"
+    cut = corpus_sub.add_parser("cut", help="fetch and verify a corpus snapshot, then write its lockfile")
+    cut.add_argument("--base", metavar="<lockfile>",
+                     help="copy the pins of this committed lockfile label (a derived cut)")
+    cut.add_argument("--add-courts", metavar="<ids>",
+                     help="comma-separated court ids to add to the base's courts")
+    cut.add_argument("--line", metavar="<name>",
+                     help="lockfile line this cut extends; the default line when absent; "
+                          "not for use with --base or --add-courts")
+    cut.add_argument("--courts", metavar="<ids>",
+                     help="comma-separated court ids for the line's case-law courts; "
+                          "requires --line; not for use with --base or --add-courts")
+    cut.set_defaults(handler=host_cli.run_corpus_cut, command_path="corpus cut")
+    watch = corpus_sub.add_parser(
+        "watch",
+        help="read each corpus source's index and record whether a cut is due",
+        description=(
+            "Read each corpus source's index and record what is newest and whether a cut is due. "
+            "It fetches no corpus file. The weekly timer runs it, and a person may run it too."
+        ),
+    )
+    watch.set_defaults(handler=host_cli.run_corpus_watch, command_path="corpus watch")
+    corpus_install = corpus_sub.add_parser(
+        "install", help="fetch, verify, stage, and ingest each court's rows, then measure its citation edges against the dump's map, then build the generations whose inputs changed"
     )
     corpus_install.add_argument("label", help="lockfile label, e.g. corpus-2026-08-31")
+    corpus_install.set_defaults(handler=host_cli.run_corpus_install, command_path="corpus install")
 
     index = commands.add_parser("index", help="index generations")
     index_sub = index.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
-    build = _stub_parser(index_sub, "build", "index build", "build a new index generation")
-    build.add_argument("--sample", action="store_true", help="build the eval sample")
-    promote = _stub_parser(
-        index_sub, "promote", "index promote", "switch serving to a generation"
+    build = index_sub.add_parser(
+        "build", help="build a collection's index generation from the record",
+        description=(
+            "Build a collection's index generation from the record: its near-duplicate clusters, "
+            "its lexical index in the search store, and its vectors in the vector store. The build "
+            "materializes each cited case's risk state for the generation before writing its "
+            "build report to the record: the documents per court by status, precedential "
+            "status, and text source, the page-anchor coverage, the agreement figure, "
+            "the distribution of risk states, and the wall-clock."
+        ),
+    )
+    build.add_argument("collection", choices=[item.name for item in COLLECTIONS], help="collection to build")
+    build.add_argument("--lockfile", metavar="LABEL", help="committed corpus lockfile label; defaults to the newest on the profile's line")
+    build.add_argument(
+        "--sample", action="store_true",
+        help="build the eval sample generation on the CI sibling, without clusters, risk states, or a report",
+    )
+    build.set_defaults(handler=_index_build, command_path="index build")
+    promote = index_sub.add_parser(
+        "promote", help="switch serving to a built generation",
+        description=(
+            "Switch serving to a built generation. Run build-gates as one recorded evaluation run, "
+            "promote the record, then point both stores' aliases at the generation. The previous "
+            "generation is retired for seven days. A name ending in __sample targets the CI sibling. "
+            "Run again on a live generation to converge its aliases without repeating the gates."
+        ),
     )
     promote.add_argument("gen", help="generation to promote")
-    _stub_parser(index_sub, "gc", "index gc", "drop retired generations past their hold")
-    _stub_parser(index_sub, "report", "index report", "report generations and build state")
+    promote.set_defaults(handler=_index_promote, command_path="index promote")
+    retire = index_sub.add_parser(
+        "retire", help="retire a generation that was never promoted",
+        description=(
+            "Retire a building, built, or failed generation so that index gc drops its index "
+            "and vectors. The record moves to retired; both stores stand until the next gc. "
+            "A live generation retires only when another is promoted. A name ending in __sample "
+            "targets the CI sibling. Run again on a retired generation to confirm it."
+        ),
+    )
+    retire.add_argument("gen", help="generation to retire")
+    retire.set_defaults(handler=host_cli.run_index_retire, command_path="index retire")
+    gc = index_sub.add_parser("gc", help="drop retired generations past their hold, never-promoted ones at once")
+    gc.add_argument(
+        "--stack", choices=STACKS, default=PRODUCTION_STACK,
+        help="sweep the standing CI sibling's stores instead of production's",
+    )
+    gc.set_defaults(handler=host_cli.run_index_gc, command_path="index gc")
+    index_report = index_sub.add_parser(
+        "report", help="print the corpus inventory from the record",
+        description=(
+            "Print the corpus inventory: the recorded lockfiles, every index generation "
+            "and its state, and the live or named generation's documents per court by "
+            "status and text source, anchor coverage, agreement, and gates. Read from "
+            "the generation rows and the newest build report."
+        ),
+    )
+    index_report.add_argument(
+        "generation", nargs="?", metavar="<generation>",
+        help="a recorded generation's id; bare, each collection's live generation",
+    )
+    index_report.set_defaults(handler=host_cli.run_index_report, command_path="index report")
 
     registry = commands.add_parser("registry", help="local release registry")
     registry_sub = registry.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
@@ -311,8 +470,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     eval_run.add_argument(
         "--stack",
-        choices=("production", "ci"),
-        default="production",
+        choices=STACKS,
+        default=PRODUCTION_STACK,
         help="run the turns against the standing CI sibling instead of production",
     )
     eval_run.add_argument(
@@ -323,8 +482,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     eval_run.add_argument(
         "--slice",
+        action="append",
         metavar="NAME",
-        help="frozen slice to run",
+        help="frozen slice to run; repeat with --kind nightly for the night's suites in order",
     )
     eval_run.add_argument(
         "--set",
@@ -335,6 +495,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--ranked",
         metavar="FILE",
         help="ranked-list JSONL file for the judgments metrics",
+    )
+    eval_run.add_argument(
+        "--assessed",
+        metavar="FILE",
+        help="model assessor's grades file for the judgments report",
+    )
+    eval_run.add_argument(
+        "--generation",
+        metavar="NAME",
+        help="index generation a slice reading the stores runs over; default: the stack's live one",
     )
     eval_run.set_defaults(handler=_run_eval, command_path="eval run")
     eval_reference = eval_sub.add_parser(
@@ -380,8 +550,8 @@ def build_parser() -> argparse.ArgumentParser:
     proposals.set_defaults(handler=_run_proposals, command_path="proposals")
 
     status_help = (
-        "the box status: needs attention, waiting on you, at a glance "
-        "(the front-door brief); needs root; writes nothing"
+        "the box status (the front-door brief): needs attention, waiting on you, "
+        "at a glance, developer (the build box); needs root; writes nothing"
     )
     status = commands.add_parser("status", help=status_help, description=status_help)
     status.set_defaults(handler=_run_status, command_path="status")
@@ -410,6 +580,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     drill.set_defaults(handler=host_cli.run_backup_drill, command_path="backup drill")
 
+    archive = commands.add_parser(
+        "archive", help="the source archive: what the releases pin, copied off the box"
+    )
+    archive_sub = archive.add_subparsers(
+        dest="subcommand", metavar="<subcommand>", required=True
+    )
+    archive_push_help = (
+        "send every pinned snapshot file, the lockfiles directory, and every pinned "
+        "model revision the box holds to the office's source archive; check each "
+        "copy by hash and write one record row; the build box alone"
+    )
+    archive_push = archive_sub.add_parser(
+        "push", help=archive_push_help, description=archive_push_help
+    )
+    archive_push.set_defaults(handler=host_cli.run_archive_push, command_path="archive push")
+
     restore = commands.add_parser(
         "restore", help="restore from a backup set"
     )
@@ -427,6 +613,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="<label>",
         help="restore the named staging set to its archive boundary; rollback is a restore",
     )
+    restore_target.add_argument(
+        "--archive-end",
+        action="store_true",
+        help=(
+            "replay the local archive to its end for a cluster that does not answer; "
+            "Postgres alone, every other root left in place"
+        ),
+    )
     restore.set_defaults(handler=host_cli.run_restore, command_path="restore")
 
     audit = commands.add_parser("audit", help="the append-only audit log")
@@ -443,9 +637,41 @@ def build_parser() -> argparse.ArgumentParser:
 
     retention = commands.add_parser("retention", help="retention sweeps")
     retention_sub = retention.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
-    _stub_parser(
-        retention_sub, "sweep", "retention sweep", "expire chats, uploads, partitions"
+    sweep = retention_sub.add_parser(
+        "sweep",
+        help="delete expired chats, their uploads, and feedback rows",
+        description=(
+            "Delete chats idle past the office's retention, the files their messages name, "
+            "and feedback rows past that interval or left on a swept chat. "
+            "Write one audit row per swept chat. "
+            "Bindings, index points, reference counts, the uploads-root walk, "
+            "the files of a chat its user deleted, and the partition drop remain for slice 6."
+        ),
     )
+    sweep.set_defaults(handler=host_cli.run_retention_sweep, command_path="retention sweep")
+
+    window = commands.add_parser("window", help="record and show the office's maintenance window")
+    window_sub = window.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
+    window_set = window_sub.add_parser("set", help="record a maintenance window or move the standing window")
+    window_set.add_argument(
+        "--start", required=True, metavar="<YYYY-MM-DD HH:MM>", help="start in the office timezone",
+    )
+    window_set.add_argument(
+        "--end", required=True, metavar="<YYYY-MM-DD HH:MM>", help="end in the office timezone",
+    )
+    window_set.set_defaults(handler=host_cli.run_window_set, command_path="window set")
+    window_withdraw = window_sub.add_parser("withdraw", help="withdraw the standing maintenance window")
+    window_withdraw.set_defaults(handler=host_cli.run_window_withdraw, command_path="window withdraw")
+    window_show = window_sub.add_parser("show", help="show the standing maintenance window")
+    window_show.add_argument("--note", action="store_true", help="print only the release note sentence")
+    window_show.set_defaults(handler=host_cli.run_window_show, command_path="window show")
+
+    announcements = commands.add_parser("announcements", help="manage frontend announcements")
+    announcements_sub = announcements.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
+    announcements_sync = announcements_sub.add_parser(
+        "sync", help="synchronize frontend banners with the standing announcements",
+    )
+    announcements_sync.set_defaults(handler=host_cli.run_announcements_sync, command_path="announcements sync")
 
     alerts = commands.add_parser("alerts", help="alerting")
     alerts_sub = alerts.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
@@ -454,10 +680,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     test.set_defaults(handler=host_cli.run_alerts_test, command_path="alerts test")
 
+    _label_stub_groups(commands)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    report.set_form_from_environment(os.environ)
     args = build_parser().parse_args(argv)
     result: int = args.handler(args)
     return result

@@ -1,11 +1,15 @@
 """Store convergence: roles, databases, and the forward-only migration runner."""
 
 import os
+import re
 import subprocess
 import unittest
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from gideon.host import models
+from gideon.host.index import header, sample
+from gideon.host.render import worker
 from gideon.host.stack import exec_argv
 from gideon.host.stores import converge
 from gideon.host.sysio import Command, PathLike
@@ -18,6 +22,7 @@ SECRETS = {
     "/etc/gideon/secrets/postgres_gideon_audit_password": "audit-pw\n",
     "/etc/gideon/secrets/postgres_gideon_ro_metrics_password": "metrics-pw\n",
     "/etc/gideon/secrets/postgres_gideon_eval_password": "eval-pw\n",
+    "/etc/gideon/secrets/postgres_gideon_worker_password": "worker-pw\n",
 }
 MIGRATIONS = {
     f"{ROOT}/migrations/0001_audit_log.sql": (ROOT / "migrations/0001_audit_log.sql").read_text(),
@@ -26,7 +31,25 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0004_eval_runs.sql": (ROOT / "migrations/0004_eval_runs.sql").read_text(),
     f"{ROOT}/migrations/0005_eval_runs_decision.sql": (ROOT / "migrations/0005_eval_runs_decision.sql").read_text(),
     f"{ROOT}/migrations/0006_guardrail_trips_chat_id.sql": (ROOT / "migrations/0006_guardrail_trips_chat_id.sql").read_text(),
-    f"{ROOT}/migrations/0007_second.sql": "CREATE TABLE second (id int);\n",
+    f"{ROOT}/migrations/0007_procrastinate_queue.sql": (ROOT / "migrations/0007_procrastinate_queue.sql").read_text(),
+    f"{ROOT}/migrations/0008_corpus_lockfiles.sql": (ROOT / "migrations/0008_corpus_lockfiles.sql").read_text(),
+    f"{ROOT}/migrations/0009_upstream_observations.sql": (ROOT / "migrations/0009_upstream_observations.sql").read_text(),
+    f"{ROOT}/migrations/0010_documents_opinions.sql": (ROOT / "migrations/0010_documents_opinions.sql").read_text(),
+    f"{ROOT}/migrations/0011_second.sql": "CREATE TABLE second (id int);\n",
+    f"{ROOT}/migrations/0015_search_turns.sql": (ROOT / "migrations/0015_search_turns.sql").read_text(),
+    f"{ROOT}/migrations/0017_index_generations.sql": (ROOT / "migrations/0017_index_generations.sql").read_text(),
+    f"{ROOT}/migrations/0018_chunk_embeddings.sql": (ROOT / "migrations/0018_chunk_embeddings.sql").read_text(),
+    f"{ROOT}/migrations/0019_known_overruled.sql": (ROOT / "migrations/0019_known_overruled.sql").read_text(),
+    f"{ROOT}/migrations/0021_dupe_clusters.sql": (ROOT / "migrations/0021_dupe_clusters.sql").read_text(),
+    f"{ROOT}/migrations/0023_generation_documents.sql": (ROOT / "migrations/0023_generation_documents.sql").read_text(),
+    f"{ROOT}/migrations/0024_eval_runs_engine_conditions.sql": (ROOT / "migrations/0024_eval_runs_engine_conditions.sql").read_text(),
+    f"{ROOT}/migrations/0025_opinions_case_name.sql": (ROOT / "migrations/0025_opinions_case_name.sql").read_text(),
+    f"{ROOT}/migrations/0026_eval_runs_gated_cases.sql": (ROOT / "migrations/0026_eval_runs_gated_cases.sql").read_text(),
+    f"{ROOT}/migrations/0027_stage_counts.sql": (ROOT / "migrations/0027_stage_counts.sql").read_text(),
+    f"{ROOT}/migrations/0028_walk_pipeline.sql": (ROOT / "migrations/0028_walk_pipeline.sql").read_text(),
+    f"{ROOT}/migrations/0029_documents_illegible.sql": (ROOT / "migrations/0029_documents_illegible.sql").read_text(),
+    f"{ROOT}/migrations/0030_generation_gold.sql": (ROOT / "migrations/0030_generation_gold.sql").read_text(),
+    f"{ROOT}/migrations/0032_chunk_embeddings_header.sql": (ROOT / "migrations/0032_chunk_embeddings_header.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -134,7 +157,7 @@ class Converge(unittest.TestCase):
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
         report = converge(host, RENDERED, root=ROOT)
         self.assertTrue(report.ok, report.problem)
-        self.assertEqual(report.created_roles, ("openwebui", "gideon", "gideon_audit", "gideon_ro_metrics", "gideon_eval"))
+        self.assertEqual(report.created_roles, ("openwebui", "gideon", "gideon_audit", "gideon_ro_metrics", "gideon_eval", "gideon_worker"))
         self.assertEqual(report.created_databases, ("openwebui", "gideon"))
         self.assertEqual(
             report.applied_migrations,
@@ -145,14 +168,32 @@ class Converge(unittest.TestCase):
                 "0004_eval_runs",
                 "0005_eval_runs_decision",
                 "0006_guardrail_trips_chat_id",
-                "0007_second",
+                "0007_procrastinate_queue",
+                "0008_corpus_lockfiles",
+                "0009_upstream_observations",
+                "0010_documents_opinions",
+                "0011_second",
+                "0015_search_turns",
+                "0017_index_generations",
+                "0018_chunk_embeddings",
+                "0019_known_overruled",
+                "0021_dupe_clusters",
+                "0023_generation_documents",
+                "0024_eval_runs_engine_conditions",
+                "0025_opinions_case_name",
+                "0026_eval_runs_gated_cases",
+                "0027_stage_counts",
+                "0028_walk_pipeline",
+                "0029_documents_illegible",
+                "0030_generation_gold",
+                "0032_chunk_embeddings_header",
             ),
         )
 
         argvs = [call[0] for call in host.calls]
         self.assertEqual(argvs[0], psql("postgres", "postgres", *QUERY))
         role_statements = [call for call in host.calls if call[1] and "CREATE ROLE" in call[1]]
-        self.assertEqual([call[0] for call in role_statements], [psql("postgres", "postgres", *STATEMENT)] * 5)
+        self.assertEqual([call[0] for call in role_statements], [psql("postgres", "postgres", *STATEMENT)] * 6)
         gideon_sql = role_statements[1][1] or ""
         self.assertIn("\\set pw 'gid''eon-pw'\n", gideon_sql)
         self.assertIn("CREATE ROLE gideon LOGIN PASSWORD :'pw';", gideon_sql)
@@ -163,13 +204,14 @@ class Converge(unittest.TestCase):
             self.assertNotIn("audit-pw", joined)
             self.assertNotIn("metrics-pw", joined)
             self.assertNotIn("eval-pw", joined)
+            self.assertNotIn("worker-pw", joined)
         database_statements = [call[1] for call in host.calls if call[1] and "CREATE DATABASE" in call[1]]
         self.assertEqual(database_statements, ["CREATE DATABASE openwebui OWNER openwebui;\n", "CREATE DATABASE gideon OWNER gideon;\n"])
         # Every migration-side call runs as gideon in gideon; the version row rides in the same transaction.
         self.assertIn(psql("gideon", "gideon", *STATEMENT), argvs)
         self.assertIn(psql("gideon", "gideon", *QUERY), argvs)
         migration_runs = [call for call in host.calls if call[0] == psql("gideon", "gideon", *MIGRATION)]
-        self.assertEqual(len(migration_runs), 7)
+        self.assertEqual(len(migration_runs), sum(path.endswith(".sql") for path in MIGRATIONS))
         first_migration = MIGRATIONS[f"{ROOT}/migrations/0001_audit_log.sql"]
         self.assertTrue((migration_runs[0][1] or "").startswith(first_migration))
         self.assertTrue((migration_runs[0][1] or "").endswith("INSERT INTO schema_migrations (version) VALUES ('0001_audit_log');\n"))
@@ -204,7 +246,7 @@ class Converge(unittest.TestCase):
 
     def test_existing_role_password_is_never_altered(self) -> None:
         server = FreshServer()
-        server.roles.extend(("gideon", "gideon_ro_metrics", "gideon_eval"))
+        server.roles.extend(("gideon", "gideon_ro_metrics", "gideon_eval", "gideon_worker"))
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
         report = converge(host, RENDERED, root=ROOT)
         self.assertTrue(report.ok, report.problem)
@@ -257,8 +299,8 @@ class Converge(unittest.TestCase):
 
         report = converge(FakeHost(respond, {**SECRETS, **MIGRATIONS}), RENDERED, root=ROOT)
         self.assertFalse(report.ok)
-        self.assertIn("0007_second.sql", report.problem or "")
-        self.assertIn("0007_second.sql", report.fix)
+        self.assertIn("0011_second.sql", report.problem or "")
+        self.assertIn("0011_second.sql", report.fix)
         self.assertEqual(
             report.applied_migrations,
             (
@@ -268,6 +310,10 @@ class Converge(unittest.TestCase):
                 "0004_eval_runs",
                 "0005_eval_runs_decision",
                 "0006_guardrail_trips_chat_id",
+                "0007_procrastinate_queue",
+                "0008_corpus_lockfiles",
+                "0009_upstream_observations",
+                "0010_documents_opinions",
             ),
         )
         self.assertEqual(
@@ -279,6 +325,10 @@ class Converge(unittest.TestCase):
                 "0004_eval_runs",
                 "0005_eval_runs_decision",
                 "0006_guardrail_trips_chat_id",
+                "0007_procrastinate_queue",
+                "0008_corpus_lockfiles",
+                "0009_upstream_observations",
+                "0010_documents_opinions",
             ],
         )
 
@@ -295,7 +345,25 @@ class Converge(unittest.TestCase):
                 "0004_eval_runs",
                 "0005_eval_runs_decision",
                 "0006_guardrail_trips_chat_id",
-                "0007_second",
+                "0007_procrastinate_queue",
+                "0008_corpus_lockfiles",
+                "0009_upstream_observations",
+                "0010_documents_opinions",
+                "0011_second",
+                "0015_search_turns",
+                "0017_index_generations",
+                "0018_chunk_embeddings",
+                "0019_known_overruled",
+                "0021_dupe_clusters",
+                "0023_generation_documents",
+                "0024_eval_runs_engine_conditions",
+                "0025_opinions_case_name",
+                "0026_eval_runs_gated_cases",
+                "0027_stage_counts",
+                "0028_walk_pipeline",
+                "0029_documents_illegible",
+                "0030_generation_gold",
+                "0032_chunk_embeddings_header",
             ),
         )
 
@@ -390,3 +458,347 @@ class Migration0005(unittest.TestCase):
         self.assertIn("ADD COLUMN forced boolean NOT NULL DEFAULT false", text)
         self.assertIn("ADD COLUMN partial boolean NOT NULL DEFAULT false", text)
         self.assertIn("ADD COLUMN decision jsonb", text)
+
+
+class Migration0007(unittest.TestCase):
+    def test_worker_grants_are_exact_and_keep_finished_jobs(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0007_procrastinate_queue.sql"]
+        expected = (
+            "GRANT USAGE ON SCHEMA public TO gideon_worker;",
+            "GRANT SELECT, INSERT, UPDATE ON TABLE procrastinate_jobs TO gideon_worker;",
+            "GRANT INSERT ON TABLE procrastinate_events TO gideon_worker;",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE procrastinate_workers TO gideon_worker;",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE procrastinate_periodic_defers TO gideon_worker;",
+            "GRANT USAGE ON SEQUENCE procrastinate_jobs_id_seq TO gideon_worker;",
+            "GRANT USAGE ON SEQUENCE procrastinate_events_id_seq TO gideon_worker;",
+            "GRANT USAGE ON SEQUENCE procrastinate_periodic_defers_id_seq TO gideon_worker;",
+        )
+        self.assertEqual(
+            tuple(line for line in text.splitlines() if line.startswith("GRANT ")),
+            expected,
+            "Fix: restore the worker's reviewed table and sequence grants.",
+        )
+        jobs_grant = re.search(r"^GRANT .+ ON TABLE procrastinate_jobs TO gideon_worker;$", text, re.M)
+        self.assertIsNotNone(jobs_grant, "Fix: restore the worker's jobs-table grant.")
+        assert jobs_grant is not None
+        self.assertNotIn(
+            "DELETE", jobs_grant.group(),
+            "Fix: keep finished jobs; remove DELETE from the jobs-table grant.",
+        )
+        self.assertNotIn(
+            "SECURITY DEFINER", text,
+            "Fix: leave queue functions as invoker functions.",
+        )
+        self.assertNotIn(
+            "schema_migrations", text,
+            "Fix: leave version bookkeeping to the migration runner.",
+        )
+
+
+class Migration0009(unittest.TestCase):
+    def test_observations_are_append_only_and_metrics_can_read_bindings(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0009_upstream_observations.sql"]
+        self.assertIn("PRIMARY KEY (source, observed_at)", text)
+        self.assertIn("CHECK (outcome IN ('observed', 'unanswered'))", text)
+        self.assertIn("(outcome = 'observed') = (latest_label IS NOT NULL)", text)
+        self.assertIn("(outcome = 'unanswered') = (detail IS NOT NULL)", text)
+        grants = tuple(line for line in text.splitlines() if line.startswith("GRANT "))
+        self.assertEqual(grants, (
+            "GRANT SELECT, INSERT ON TABLE upstream_observations TO gideon_worker;",
+            "GRANT SELECT ON TABLE upstream_observations TO gideon_ro_metrics;",
+            "GRANT SELECT ON TABLE corpus_lockfiles TO gideon_ro_metrics;",
+            "GRANT SELECT ON TABLE source_snapshots TO gideon_ro_metrics;",
+            "GRANT SELECT ON TABLE lockfile_sources TO gideon_ro_metrics;",
+        ))
+        self.assertNotIn("schema_migrations", text)
+
+
+class Migration0017(unittest.TestCase):
+    """Generation identity, lifecycle checks, and record access are constrained."""
+
+    def setUp(self) -> None:
+        self.text = MIGRATIONS[f"{ROOT}/migrations/0017_index_generations.sql"]
+
+    def test_identity_and_input_checks_match_the_host_grammar(self) -> None:
+        self.assertIn("CREATE TABLE index_generations", self.text)
+        self.assertIn("gen_id text PRIMARY KEY", self.text)
+        base_pattern = worker.GENERATION_PATTERN.removesuffix(
+            rf"(?:__{worker.SAMPLE_SUFFIX})?"
+        )
+        self.assertIn(f"gen_id ~ '^{base_pattern}$'", self.text)
+        manifest = MIGRATIONS[f"{ROOT}/migrations/0023_generation_documents.sql"]
+        self.assertIn("ALTER TABLE index_generations DROP CONSTRAINT index_generations_gen_id_check;", manifest)
+        self.assertIn("ALTER TABLE index_generations ADD CONSTRAINT index_generations_gen_id_check", manifest)
+        self.assertIn(f"gen_id ~ '^{worker.GENERATION_PATTERN}$'", manifest)
+        self.assertIn("octet_length(gen_id) < 255", manifest)
+        self.assertIn("octet_length(gen_id) < 255", self.text)
+        self.assertIn(
+            f"embedding_space ~ '{models.EMBEDDING_SPACE_ID.pattern}'", self.text,
+        )
+        self.assertIn("corpus_lockfile text NOT NULL REFERENCES corpus_lockfiles(label)", self.text)
+        self.assertIn("lockfiles text[] NOT NULL", self.text)
+        self.assertIn("cardinality(lockfiles) > 0 AND lockfiles @> ARRAY[corpus_lockfile]", self.text)
+        self.assertIn("pipeline text NOT NULL CHECK (pipeline ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$')", self.text)
+        self.assertIn("inputs_hash text NOT NULL CHECK (inputs_hash ~ '^[0-9a-f]{64}$')", self.text)
+        self.assertIn("UNIQUE (collection, inputs_hash)", self.text)
+        for column, expected in (
+            ("collection", set(worker.COLLECTION_NAMES)),
+            ("state", set(worker.GENERATION_STATES)),
+            ("failure_reason", worker.LEXICAL_FAILURE_REASONS),
+        ):
+            with self.subTest(column=column):
+                match = re.search(rf"CHECK \({column} IN \((.*?)\)\)", self.text, re.S)
+                self.assertIsNotNone(match)
+                assert match is not None
+                self.assertEqual(set(re.findall(r"'([^']+)'", match.group(1))), expected)
+
+    def test_lifecycle_checks_and_progress_defaults(self) -> None:
+        sql = " ".join(self.text.split())
+        for check in (
+            "CHECK ((state = 'failed') = (failure_reason IS NOT NULL))",
+            "CHECK ((built_at IS NOT NULL) = ( lexical_built_at IS NOT NULL AND dense_built_at IS NOT NULL ))",
+            "CHECK (promoted_at IS NULL OR state IN ('live', 'retired'))",
+            "CHECK ((state = 'retired') = (retired_at IS NOT NULL))",
+        ):
+            with self.subTest(check=check):
+                self.assertIn(check, sql)
+        self.assertIn("state text NOT NULL", sql)
+        self.assertIn("counts jsonb NOT NULL DEFAULT '{}'::jsonb", sql)
+        self.assertIn("bytes bigint NOT NULL DEFAULT 0 CHECK (bytes >= 0)", sql)
+        self.assertIn("created_at timestamptz NOT NULL DEFAULT now()", sql)
+        for column in ("lexical_built_at", "dense_built_at", "built_at", "promoted_at", "retired_at"):
+            self.assertIn(f"{column} timestamptz", sql)
+
+    def test_grants_allow_progress_and_metrics_reads_without_deletion(self) -> None:
+        grants = tuple(line for line in self.text.splitlines() if line.startswith("GRANT "))
+        self.assertEqual(grants, (
+            "GRANT SELECT, INSERT, UPDATE ON TABLE index_generations TO gideon_worker;",
+            "GRANT SELECT ON TABLE index_generations TO gideon_ro_metrics;",
+        ))
+        self.assertNotIn("DELETE", self.text)
+        self.assertNotIn("schema_migrations", self.text)
+        manifest = MIGRATIONS[f"{ROOT}/migrations/0023_generation_documents.sql"]
+        self.assertEqual(tuple(line for line in manifest.splitlines() if line.startswith("GRANT ")), (
+            "GRANT SELECT, INSERT ON TABLE generation_documents TO gideon_worker;",
+            "GRANT SELECT ON TABLE generation_documents TO gideon_ro_metrics;",
+        ))
+        self.assertNotIn("UPDATE", manifest)
+        self.assertNotIn("DELETE", manifest)
+
+
+class Migration0020(unittest.TestCase):
+    """Manifest rows retain document identity and allow append-only worker writes."""
+
+    def setUp(self) -> None:
+        self.text = MIGRATIONS[f"{ROOT}/migrations/0023_generation_documents.sql"]
+        self.sql = " ".join(self.text.split())
+
+    def test_manifest_has_its_generation_key_hashes_and_write_timestamp(self) -> None:
+        self.assertIn("CREATE TABLE generation_documents", self.sql)
+        self.assertIn("gen_id text NOT NULL REFERENCES index_generations(gen_id)", self.sql)
+        self.assertIn("PRIMARY KEY (gen_id, source_id)", self.sql)
+        self.assertIn(f"source_id ~ '^{sample.SOURCE_ID_PATTERN}$'", self.sql)
+        self.assertIn(f"char_length(source_id) BETWEEN 1 AND {sample.SOURCE_ID_MAX_LENGTH}", self.sql)
+        for column in ("canonical_text_sha256", "doc_id"):
+            self.assertIn(f"{column} text NOT NULL CHECK ({column} ~ '^[0-9a-f]{{64}}$')", self.sql)
+        self.assertIn("indexed_at timestamptz NOT NULL DEFAULT now()", self.sql)
+        self.assertNotIn("schema_migrations", self.text)
+
+    def test_manifest_grants_only_worker_append_and_metrics_read(self) -> None:
+        grants = tuple(line for line in self.text.splitlines() if line.startswith("GRANT "))
+        self.assertEqual(grants, (
+            f"GRANT SELECT, INSERT ON TABLE generation_documents TO {worker.WORKER_ROLE};",
+            f"GRANT SELECT ON TABLE generation_documents TO {worker.METRICS_ROLE};",
+        ))
+        self.assertNotIn("UPDATE", self.text)
+        self.assertNotIn("DELETE", self.text)
+
+    def test_replacement_generation_check_keeps_the_byte_limit_and_optional_sample(self) -> None:
+        self.assertIn("ALTER TABLE index_generations DROP CONSTRAINT index_generations_gen_id_check;", self.sql)
+        self.assertIn("ALTER TABLE index_generations ADD CONSTRAINT index_generations_gen_id_check", self.sql)
+        match = re.search(r"gen_id ~ '([^']+)'", self.text)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(match.group(1), f"^{worker.GENERATION_PATTERN}$")
+        self.assertIn("octet_length(gen_id) < 255", self.sql)
+        base = f"{worker.COLLECTION_NAMES[0]}__corpus-2099-01-03__fictitious-space"
+        for value in (base, sample.sample_name(base)):
+            with self.subTest(value=value):
+                self.assertIsNotNone(re.fullmatch(match.group(1), value))
+        for suffix in ("__unknown", "__sample__sample", "__sample-extra"):
+            with self.subTest(suffix=suffix):
+                self.assertIsNone(re.fullmatch(match.group(1), base + suffix))
+
+
+class Migration0019(unittest.TestCase):
+    """Listed pairs retain their snapshot identity and unresolved decisions."""
+
+    def setUp(self) -> None:
+        self.text = MIGRATIONS[f"{ROOT}/migrations/0019_known_overruled.sql"]
+
+    def test_pair_identity_is_bound_to_both_source_snapshots(self) -> None:
+        self.assertIn("CREATE TABLE known_overruled", self.text)
+        self.assertIn("row_id text PRIMARY KEY CHECK (row_id ~ '^[0-9a-f]{64}$')", self.text)
+        for source, snapshot in (
+            ("source", "source_snapshot"),
+            ("caselaw_source", "caselaw_snapshot"),
+        ):
+            with self.subTest(source=source):
+                self.assertIn(f"{source} text NOT NULL", self.text)
+                self.assertIn(f"{snapshot} date NOT NULL", self.text)
+                self.assertIn(
+                    f"FOREIGN KEY ({source}, {snapshot}) REFERENCES source_snapshots(source, snapshot_date)",
+                    self.text,
+                )
+        self.assertIn("list_order integer NOT NULL CHECK (list_order > 0)", self.text)
+        self.assertIn("ordinal integer NOT NULL CHECK (ordinal >= 0)", self.text)
+        self.assertIn(
+            "UNIQUE (source, source_snapshot, caselaw_source, caselaw_snapshot, list_order, ordinal)",
+            self.text,
+        )
+
+    def test_resolution_and_qualifier_checks_match_the_vocabularies(self) -> None:
+        for column, expected in (
+            ("overruling_resolution", {"cite", "docket", "ambiguous", "absent"}),
+            ("overruled_resolution", {"cite", "name", "ambiguous", "absent"}),
+            ("qualifier", {"in_part", "on_other_grounds", "none"}),
+        ):
+            with self.subTest(column=column):
+                self.assertIn(f"{column} text NOT NULL", self.text)
+                match = re.search(rf"CHECK \({column} IN \((.*?)\)\)", self.text, re.S)
+                self.assertIsNotNone(match)
+                assert match is not None
+                self.assertEqual(set(re.findall(r"'([^']+)'", match.group(1))), expected)
+        for decision in ("overruling", "overruled"):
+            with self.subTest(decision=decision):
+                self.assertIn(f"{decision}_name text NOT NULL", self.text)
+                self.assertIn(f"{decision}_cite text,", self.text)
+                self.assertIn(f"{decision}_cluster bigint,", self.text)
+                self.assertIn(
+                    f"CHECK (({decision}_cluster IS NULL) = ({decision}_resolution IN ('ambiguous', 'absent')))",
+                    self.text,
+                )
+        self.assertIn("overruling_docket text,", self.text)
+        self.assertIn("overruling_year integer NOT NULL", self.text)
+        self.assertIn("overruled_year integer,", self.text)
+        self.assertIn("found_at timestamptz NOT NULL", self.text)
+
+    def test_cluster_index_and_grants_preserve_append_only_rows(self) -> None:
+        sql = " ".join(self.text.split())
+        self.assertIn(
+            "CREATE INDEX known_overruled_overruled_cluster_idx ON known_overruled (overruled_cluster) "
+            "WHERE overruled_cluster IS NOT NULL;",
+            sql,
+        )
+        grants = tuple(line for line in self.text.splitlines() if line.startswith("GRANT "))
+        self.assertEqual(grants, (
+            "GRANT SELECT, INSERT ON TABLE known_overruled TO gideon_worker;",
+            "GRANT SELECT ON TABLE known_overruled TO gideon_ro_metrics;",
+        ))
+        self.assertNotIn("UPDATE", self.text)
+        self.assertNotIn("DELETE", self.text)
+        self.assertNotIn("schema_migrations", self.text)
+
+
+class Migration0021(unittest.TestCase):
+    """Clustering has generation-scoped keys, constrained counts, and limited grants."""
+
+    def setUp(self) -> None:
+        self.text = MIGRATIONS[f"{ROOT}/migrations/0021_dupe_clusters.sql"]
+
+    def test_clusters_and_members_are_constrained_and_cascade_with_the_generation(self) -> None:
+        sql = " ".join(self.text.split())
+        for clause in (
+            "CREATE TABLE dupe_clusters (",
+            "gen_id text NOT NULL REFERENCES index_generations(gen_id) ON DELETE CASCADE",
+            "PRIMARY KEY (gen_id, cluster_id)",
+            "chunk_count bigint NOT NULL CHECK (chunk_count > 0)",
+            "opinion_count bigint NOT NULL CHECK (opinion_count > 0 AND opinion_count <= chunk_count)",
+            "boilerplate boolean NOT NULL",
+            "CREATE TABLE dupe_members ( gen_id text NOT NULL",
+            "PRIMARY KEY (gen_id, content_hash)",
+            "FOREIGN KEY (gen_id, cluster_id) REFERENCES dupe_clusters(gen_id, cluster_id) ON DELETE CASCADE",
+            "CHECK (cluster_id <> content_hash)",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, sql)
+        self.assertEqual(sql.count("cluster_id text NOT NULL CHECK (cluster_id ~ '^[0-9a-f]{64}$')"), 2)
+        self.assertIn("content_hash text NOT NULL CHECK (content_hash ~ '^[0-9a-f]{64}$')", sql)
+        self.assertIn("ALTER TABLE index_generations ADD COLUMN clustered_at timestamptz;", sql)
+        self.assertNotIn("ALTER TABLE chunks", sql)
+
+    def test_grants_allow_whole_set_rebuilds_and_metrics_reads(self) -> None:
+        grants = {line for line in self.text.splitlines() if line.startswith("GRANT ")}
+        self.assertEqual(grants, {
+            f"GRANT {privileges} ON TABLE {table} TO {role};"
+            for table in ("dupe_clusters", "dupe_members")
+            for privileges, role in (
+                ("SELECT, INSERT, DELETE", worker.WORKER_ROLE),
+                ("SELECT", "gideon_ro_metrics"),
+            )
+        })
+        self.assertNotIn("schema_migrations", self.text)
+
+    def test_failure_reason_check_is_replaced_with_the_shared_union(self) -> None:
+        drop = "ALTER TABLE index_generations DROP CONSTRAINT index_generations_failure_reason_check;"
+        add = "ALTER TABLE index_generations ADD CONSTRAINT index_generations_failure_reason_check"
+        self.assertIn(drop, self.text)
+        self.assertIn(add, self.text)
+        self.assertLess(self.text.index(drop), self.text.index(add))
+        match = re.search(r"CHECK \(failure_reason IN \((.*?)\)\)", self.text, re.S)
+        assert match is not None
+        reasons = set(re.findall(r"'([^']+)'", match.group(1)))
+        self.assertEqual(reasons, worker.GENERATION_FAILURE_REASONS)
+        previous = MIGRATIONS[f"{ROOT}/migrations/0018_chunk_embeddings.sql"]
+        previous_match = re.search(r"CHECK \(failure_reason IN \((.*?)\)\)", previous, re.S)
+        assert previous_match is not None
+        self.assertEqual(reasons, set(re.findall(r"'([^']+)'", previous_match.group(1))) | {"cluster-budget"})
+
+    def test_build_report_checks_are_widened_without_changing_the_coupling(self) -> None:
+        previous = (ROOT / "migrations/0020_build_reports.sql").read_text()
+        for column, added in (("failed_stage", "cluster"), ("failure_reason", "cluster-budget")):
+            with self.subTest(column=column):
+                constraint = f"build_reports_{column}_check"
+                drop = f"ALTER TABLE build_reports DROP CONSTRAINT {constraint};"
+                add = f"ALTER TABLE build_reports ADD CONSTRAINT {constraint}"
+                self.assertIn(drop, self.text)
+                self.assertIn(add, self.text)
+                self.assertLess(self.text.index(drop), self.text.index(add))
+                old = re.search(rf"{column} text CHECK \({column} IN \((.*?)\)\)", previous, re.S)
+                new = re.search(rf"{add}\s+CHECK \({column} IN \((.*?)\)\)", self.text, re.S)
+                assert old is not None and new is not None
+                values = set(re.findall(r"'([^']+)'", new.group(1)))
+                self.assertEqual(values, set(re.findall(r"'([^']+)'", old.group(1))) | {added})
+                if column == "failure_reason":
+                    self.assertEqual(values, worker.GENERATION_FAILURE_REASONS)
+        self.assertNotIn("DROP CONSTRAINT build_reports_check", self.text)
+        self.assertNotIn("CHECK ((state = 'failed')", self.text)
+        self.assertNotIn("DROP TABLE", self.text)
+
+
+class Migration0025(unittest.TestCase):
+    def test_case_name_is_nullable_collapsed_metadata_with_existing_grants(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0025_opinions_case_name.sql"]
+        self.assertIn("ALTER TABLE opinions", text)
+        self.assertIn("ADD COLUMN case_name text", text)
+        self.assertIn(
+            "CHECK (case_name IS NULL OR case_name = "
+            "btrim(regexp_replace(case_name, '[[:space:]]+', ' ', 'g')))",
+            " ".join(text.split()),
+        )
+        for forbidden in ("DEFAULT", "NOT NULL", "GRANT", "schema_migrations"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, text)
+
+
+class Migration0032(unittest.TestCase):
+    def test_ledger_adds_the_bare_default_and_rekeys_with_existing_grants(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0032_chunk_embeddings_header.sql"]
+        sql = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
+        self.assertEqual(
+            " ".join(sql.split()),
+            "ALTER TABLE chunk_embeddings ADD COLUMN header_hash text NOT NULL "
+            f"DEFAULT '{header.BARE_HEADER_HASH}' CHECK (header_hash ~ '^[0-9a-f]{{64}}$'); "
+            "ALTER TABLE chunk_embeddings DROP CONSTRAINT chunk_embeddings_pkey; "
+            "ALTER TABLE chunk_embeddings ADD PRIMARY KEY (content_hash, header_hash, embedding_space);",
+        )

@@ -1,6 +1,14 @@
-"""Host-step truth tables, including the post-reinstall baseline."""
+"""Host-step truth tables, including the post-reinstall baseline.
 
+Beyond the leaf's entry: `gideon-command`'s text and mode, containerd
+restarted before Docker when its file changed, `age-identity` repairing
+custody in place, and the Docker, Compose, toolkit, and driver refusals
+each read before any write.
+"""
+
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -11,9 +19,31 @@ import unittest
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
+import yaml  # type: ignore[import-untyped]
+
+from gideon.host import dockerdaemon, report
+from gideon.host.checks import format_gb
+from gideon.host.cotenants import (
+    DOCKER_ACTIVE_ARGV,
+    DOCKER_PS_ARGV,
+    DOCKER_VERSION_ARGV,
+)
 from gideon.host.lock import load_host_lock
+from gideon.host.models import GIGABYTE, ModelsLock, load_models_lock, select_profile
 from gideon.host.provision import run_provision
+from gideon.host.render import worker
+from gideon.host.render.ci import CI_ROOT
+from gideon.host.render.drill import DRILL_ROOT
+from gideon.host.render.opensearch import (
+    OPENSEARCH_DATA_ROOT,
+    OPENSEARCH_GID,
+    OPENSEARCH_SNAPSHOTS_ROOT,
+    OPENSEARCH_UID,
+)
+from gideon.host.render.qdrant import QDRANT_DATA_ROOT, QDRANT_SNAPSHOTS_ROOT
+from gideon.host.report import Problem
 from gideon.host.site import SiteConfig, load_site
 from gideon.host.steps import (
     SITE_MISSING_FIX,
@@ -23,6 +53,8 @@ from gideon.host.steps import (
     ProvisionContext,
     Step,
     StepFailure,
+    apt_install,
+    openpgp_fingerprint,
     package_version,
 )
 from gideon.host.steps.accounts import CsaAccountsStep, ServiceUserStep
@@ -35,25 +67,79 @@ from gideon.host.steps.command import (
     GideonCommandStep,
     command_text,
 )
-from gideon.host.steps.disk import DiskLayoutStep
+from gideon.host.steps.disk import (
+    _DATA_DIRS,
+    DATA_MOUNT,
+    GRAFANA_GID,
+    GRAFANA_UID,
+    PROMETHEUS_GID,
+    PROMETHEUS_UID,
+    DiskLayoutStep,
+    _owner_ids,
+    data_directories,
+)
 from gideon.host.steps.docker import (
+    _ARCHITECTURE,
+    _COMPONENT,
     _CONTAINERD_CONFIG,
     _CONTAINERD_DEFAULT_ROOT,
+    _CONTAINERD_DUMP,
     _CONTAINERD_ROOT,
     _CONTAINERD_STORE_PATHS,
     _CONTAINERD_TEXT,
+    _CONTAINERD_VERIFY,
+    _DAEMON,
+    _JOURNALD_CAT,
+    _JOURNALD_TEXT,
+    _KEY_FINGERPRINT,
+    _KEY_URL,
+    _KEYRING,
+    _PACKAGES,
+    _REPO,
+    _REPOSITORY,
+    _SOURCE,
+    _SUITE,
+    JOURNALD_DROP_IN,
     DockerEngineStep,
+    _verify_keyring,
 )
-from gideon.host.steps.maintenance import UnattendedUpgradesStep
+from gideon.host.steps.maintenance import (
+    _PERIODIC,
+    AUTO_UPGRADES_DROP_IN,
+    NEEDRESTART_DROP_IN,
+    NEEDRESTART_DROP_IN_TEXT,
+    UnattendedUpgradesStep,
+)
 from gideon.host.steps.network import (
-    _WAIT_ONLINE_DROPIN,
+    _DOCKER_USER_UNIT_TEXT,
+    _JUMP,
     _WAIT_ONLINE_FIX,
     _WAIT_ONLINE_TEXT,
+    DOCKER_USER_UNIT,
+    WAIT_ONLINE_DROPIN,
     FirewallStep,
     TimeSyncStep,
     WaitOnlineStep,
+    _docker_user_block,
+    _docker_user_rules,
+    ufw_active,
+    without_block,
 )
-from gideon.host.steps.nvidia import NvidiaDriverStep, NvidiaToolkitStep
+from gideon.host.steps.nvidia import (
+    _DEB_TMP,
+    _DRIVER_PACKAGES,
+    _KERNEL_RELEASE,
+    _KEYRING_FILE,
+    _LEGACY_KEYRING,
+    _LEGACY_SOURCE,
+    _LOADED_TAINT,
+    _LOADED_VERSION,
+    _MODINFO_LICENSE,
+    _MODINFO_VERSION,
+    _TOOLKIT_POLICY,
+    NvidiaDriverStep,
+    NvidiaToolkitStep,
+)
 from gideon.host.steps.platform import PlatformStep
 from gideon.host.steps.proxy import EgressProxyStep
 from gideon.host.steps.services import (
@@ -61,13 +147,18 @@ from gideon.host.steps.services import (
     _RUNNER_REREGISTERED_ANNOUNCEMENT,
     _RUNNER_TOKEN_VARIABLE,
     _RUNNER_WAIT_FIX,
+    MASK_SETUP_FAILURE_CODE,
+    MASK_WRAPPER_PATH,
+    MASK_WRAPPER_PATHS,
+    SMOKE_WRAPPER_PATH,
     GhRunnerStep,
     KvmStep,
     RegistryStep,
     acceptance_image_path,
+    mask_wrapper_text,
+    smoke_wrapper_text,
 )
 from gideon.host.steps.site_dirs import (
-    AGE_IDENTITY_FIX,
     AGE_IDENTITY_LINE,
     AGE_IDENTITY_MODE,
     AGE_IDENTITY_PATH,
@@ -76,16 +167,22 @@ from gideon.host.steps.site_dirs import (
     AgeRecipientStep,
     BackupKeypairStep,
     SecretsDirsStep,
+    age_identity_fix,
 )
 from gideon.host.steps.timezone import TimezoneStep
-from gideon.host.steps.tools import HostToolsStep
+from gideon.host.steps.tools import ArchiveToolsStep, HostToolsStep
 from gideon.host.sysio import Command, PathLike
 from tools.exportboundary import absent_from_export
+from tools.mask import WRAPPER_PATH, wrap
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCK = ROOT / "host.lock"
+MODELS = ROOT / "models.lock"
 EXAMPLE = ROOT / "config/site.example.yaml"
 BASELINE = ROOT / "tests/fixtures/host/baseline-post-reinstall"
+DOCKER_RELEASE_KEY = (ROOT / "tests/fixtures/docker-release-ce-deb.asc").read_text(encoding="utf-8")
+MODELS_LOCK = load_models_lock(MODELS).lock
+assert MODELS_LOCK is not None
 
 
 class FakeHost:
@@ -161,6 +258,8 @@ class FakeHost:
     def listdir(self, path: PathLike) -> list[str]:
         key = os.fspath(path)
         self.calls.append(("listdir", key))
+        if key in self.files:
+            raise NotADirectoryError(f"{key} is not a directory")
         return [Path(name).name for name in self.files if Path(name).parent == Path(key)]
 
     def unlink(self, path: PathLike, *, missing_ok: bool = False) -> None:
@@ -201,6 +300,22 @@ class FakeHost:
         return 0
 
 
+def assert_no_host_mutation(
+    test: unittest.TestCase, host: FakeHost, read_commands: set[tuple[str, ...]]
+) -> None:
+    mutations = [
+        call
+        for call in host.calls
+        if call[0] in {"write_text", "unlink", "mkdir"}
+        or (
+            call[0] == "run"
+            and isinstance(call[1], tuple)
+            and (call[1][0] not in read_commands or call[1][1] is True)
+        )
+    ]
+    test.assertEqual(mutations, [])
+
+
 class PermissionErrorHost(FakeHost):
     """A fake host whose configured store directory cannot be listed."""
 
@@ -224,20 +339,172 @@ def completed(command: Sequence[str], stdout: str = "") -> subprocess.CompletedP
     return subprocess.CompletedProcess(list(command), 0, stdout, "")
 
 
-def context(host: FakeHost, *, site: SiteConfig | None = None) -> ProvisionContext:
+def context(
+    host: FakeHost,
+    *,
+    site: SiteConfig | None = None,
+    no_site: bool = False,
+    models: ModelsLock | None = MODELS_LOCK,
+    no_gpu: bool = False,
+) -> ProvisionContext:
     lock_result = load_host_lock(LOCK)
     assert lock_result.lock is not None
-    if site is None:
+    if no_site:
+        site = None
+    elif site is None:
         site_result = load_site(EXAMPLE)
         assert site_result.config is not None
         site = site_result.config
-    assert isinstance(site, SiteConfig)
-    return ProvisionContext(host, lock_result.lock, site)
+    return ProvisionContext(host, lock_result.lock, site, models, no_gpu)
 
 
 # The committed pins every fake below must agree with: derived once from the
 # loaded lock, never typed.
 HOST_LOCK = context(FakeHost()).lock
+
+CUDA_REPOSITORY = (
+    "https://developer.download.nvidia.com/compute/cuda/repos/"
+    f"{HOST_LOCK.driver.repo}"
+)
+CUDA_SOURCE = (
+    "/etc/apt/sources.list.d/"
+    f"cuda-{HOST_LOCK.driver.repo.replace('/', '-')}.list"
+)
+CUDA_ENTRY = (
+    f"deb [signed-by={_KEYRING_FILE}] {CUDA_REPOSITORY}/ /\n"
+)
+TOOLKIT_PACKAGE = "nvidia-container-toolkit"
+CDI_PATH = "/etc/cdi/nvidia.yaml"
+CDI_READ = ("nvidia-ctk", "cdi", "generate")
+CDI_WRITE = (*CDI_READ, f"--output={CDI_PATH}")
+
+
+def nvidia_generate_commands(
+    text: str, *, diagnostic: str | None = None
+) -> dict[tuple[str, ...], subprocess.CompletedProcess[str]]:
+    """Answer a read-only generate and allow the file-writing form."""
+
+    read = (
+        completed(CDI_READ, text)
+        if diagnostic is None
+        else subprocess.CompletedProcess(
+            list(CDI_READ), 1, "", f"discovering fictitious devices\n{diagnostic}\n\n"
+        )
+    )
+    return {CDI_READ: read, CDI_WRITE: completed(CDI_WRITE)}
+
+
+def nvidia_driver_host(
+    *,
+    loaded_version: str | None = None,
+    disk_version: str | None = None,
+    loaded_closed: bool = False,
+    disk_open: bool = True,
+    packages: Mapping[str, str] | None = None,
+    held: bool = False,
+    files: Mapping[str, str] | None = None,
+    commands: Mapping[tuple[str, ...], subprocess.CompletedProcess[str]] | None = None,
+) -> FakeHost:
+    """Build module, package, and apt readings through one fake Host."""
+
+    installed = dict(packages or {})
+    module_files = {_KERNEL_RELEASE.as_posix(): "0.0.0-fictitious\n", **(files or {})}
+    lsmod = ("lsmod",)
+    version_probe = _MODINFO_VERSION
+    license_probe = _MODINFO_LICENSE
+    package_names = sorted(name for name in installed if name.startswith("nvidia-"))
+    listing = "".join(
+        f"{name} install ok installed {installed[name]}\n" for name in package_names
+    )
+    responses: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {
+        lsmod: completed(lsmod, "nvidia 1 0\n" if loaded_version else ""),
+        version_probe: subprocess.CompletedProcess(
+            list(version_probe), 0 if disk_version else 1,
+            f"{disk_version}\n" if disk_version else "", "" if disk_version else "not found",
+        ),
+        license_probe: subprocess.CompletedProcess(
+            list(license_probe), 0 if disk_version else 1,
+            "Dual MIT/GPL\n" if disk_version and disk_open else "NVIDIA\n" if disk_version else "",
+            "" if disk_version else "not found",
+        ),
+        _DRIVER_PACKAGES: subprocess.CompletedProcess(
+            list(_DRIVER_PACKAGES), 0 if package_names else 1,
+            listing, "" if package_names else "no packages found matching nvidia-*",
+        ),
+        ("apt-mark", "showhold"): completed(
+            ("apt-mark", "showhold"),
+            f"{HOST_LOCK.driver.package}\n" if held else "",
+        ),
+    }
+    if loaded_version is not None:
+        module_files.update(
+            {
+                "/proc/driver/nvidia": "",
+                _LOADED_VERSION.as_posix(): f"{loaded_version}\n",
+                _LOADED_TAINT.as_posix(): "P\n" if loaded_closed else "G\n",
+            }
+        )
+    for name, version in installed.items():
+        query, response = package_result(name, version)
+        responses[query] = response
+    responses.update(commands or {})
+    return FakeHost(files=module_files, commands=responses)
+
+
+def nvidia_install_commands(*packages: str) -> dict[tuple[str, ...], subprocess.CompletedProcess[str]]:
+    """The keyring deb and absent-package apt commands the recipe invokes."""
+
+    deb = str(_DEB_TMP)
+    url = f"{CUDA_REPOSITORY}/{HOST_LOCK.driver.keyring_deb}"
+    wget = ("wget", "-qO", f"{deb}.partial", url)
+    move = ("mv", "-f", f"{deb}.partial", deb)
+    sha = ("sha256sum", deb)
+    dpkg = ("dpkg", "-i", "--force-confmiss", deb)
+    commands = {
+        wget: completed(wget),
+        move: completed(move),
+        sha: completed(sha, f"{HOST_LOCK.driver.keyring_sha256}  {deb}\n"),
+        dpkg: completed(dpkg),
+        DOCKER_VERSION_ARGV: completed(DOCKER_VERSION_ARGV),
+        DOCKER_ACTIVE_ARGV: completed(DOCKER_ACTIVE_ARGV, "active\n"),
+        DOCKER_PS_ARGV: completed(DOCKER_PS_ARGV),
+        ("apt-mark", "hold", HOST_LOCK.driver.package): completed(
+            ("apt-mark", "hold", HOST_LOCK.driver.package)
+        ),
+    }
+    for package in packages:
+        commands.update(dict(apt_command_results([package])))
+    return commands
+
+
+def assert_nvidia_read_only(test: unittest.TestCase, host: FakeHost) -> None:
+    """Assert a refusal made no filesystem or install-side mutation."""
+
+    writes = [
+        call for call in host.calls
+        if call[0] in {"write_text", "unlink", "mkdir", "chmod", "chown"}
+    ]
+    test.assertEqual(writes, [])
+    installs = [
+        argv for argv, _, _ in host.runs
+        if argv[0] in {"apt-get", "dpkg", "wget", "mv"}
+        or (argv[0] == "nvidia-ctk" and any(arg.startswith("--output=") for arg in argv))
+        or argv[:2] in {
+            ("apt-mark", "hold"),
+            ("systemctl", "enable"),
+        }
+    ]
+    test.assertEqual(installs, [])
+
+
+class UnreadableCdiHost(FakeHost):
+    """A fake host whose CDI file raises a read error."""
+
+    def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
+        if os.fspath(path) == CDI_PATH:
+            self.calls.append(("read_text", CDI_PATH))
+            raise OSError("fictitious CDI read error")
+        return super().read_text(path, encoding=encoding)
 
 
 def baseline_host() -> FakeHost:
@@ -258,6 +525,7 @@ def baseline_host() -> FakeHost:
         "/etc/fstab": (BASELINE / "fstab").read_text(),
         "/home/fpdadmin/.ssh/authorized_keys": (BASELINE / "fpdadmin-authorized_keys").read_text(),
         os.fspath(LOCK): LOCK.read_text(),
+        os.fspath(MODELS): MODELS.read_text(),
     }
     return FakeHost(files=files, commands=commands)
 
@@ -276,14 +544,14 @@ class RegistryContract(unittest.TestCase):
             [step.name for step in STEPS[:5]],
             ["platform", "wait-online", "egress-proxy", "host-tools", "gideon-command"],
         )
-        self.assertEqual(len(STEPS), 22)
+        self.assertEqual(len(STEPS), 23)
         self.assertEqual(
             {step.name for step in STEPS if step.gpu_host_only},
             {"nvidia-driver", "nvidia-toolkit"},
         )
         self.assertEqual(
             {step.name for step in STEPS if step.build_box_only},
-            {"kvm", "registry", "gh-runner"},
+            {"kvm", "registry", "gh-runner", "archive-tools"},
         )
         self.assertTrue(
             {
@@ -361,6 +629,53 @@ class ProxyStepTests(unittest.TestCase):
 
 
 class AccountStepTests(unittest.TestCase):
+    SSHD = ("sshd", "-T")
+    POLICY = "/etc/ssh/sshd_config.d/00-gideon-key-only.conf"
+    RETIRED = "/etc/ssh/sshd_config.d/99-gideon-key-only.conf"
+    POLICY_TEXT = "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+
+    def csa_host(self, *, password: str, keyboard: str, files: Mapping[str, str] | None = None) -> FakeHost:
+        commands = {
+            ("getent", "group", "sudo"): completed(
+                ("getent", "group", "sudo"), "sudo:x:27:alice,bob\n"
+            ),
+            ("getent", "passwd", "alice"): completed(
+                ("getent", "passwd", "alice"),
+                "alice:x:1001:27::/home/alice:/bin/bash\n",
+            ),
+            ("getent", "passwd", "bob"): completed(
+                ("getent", "passwd", "bob"),
+                "bob:x:1002:27::/home/bob:/bin/bash\n",
+            ),
+            self.SSHD: completed(
+                self.SSHD,
+                f"passwordauthentication {password}\nkbdinteractiveauthentication {keyboard}\n",
+            ),
+        }
+        keys = {
+            "/home/alice/.ssh/authorized_keys": "ssh-ed25519 AAAA\n",
+            "/home/bob/.ssh/authorized_keys": "ssh-ed25519 BBBB\n",
+        }
+        keys.update(files or {})
+        return FakeHost(commands=commands, files=keys)
+
+    def assert_csa_refusal(self, host: FakeHost, *details: str) -> None:
+        step = CsaAccountsStep()
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
+        for detail in details:
+            self.assertIn(detail, reading.detail)
+        host.calls.clear()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual((raised.exception.detail, raised.exception.fix), (reading.detail, reading.fix))
+        assert_no_host_mutation(
+            self,
+            host,
+            {self.SSHD, ("getent", "group", "sudo"),
+             ("getent", "passwd", "alice"), ("getent", "passwd", "bob")},
+        )
+
     def test_service_user_missing_drifts_and_useradd_applies(self) -> None:
         command = ("useradd", "--system", "--shell", "/usr/sbin/nologin", "gideon")
         host = FakeHost(commands={command: completed(command)})
@@ -404,42 +719,90 @@ class AccountStepTests(unittest.TestCase):
         self.assertEqual(result.disposition, Disposition.UNFIXABLE)
         self.assertIn("at least two CSA accounts", result.fix)
         self.assertNotIn("write_text", {call[0] for call in host.calls})
+        self.assertNotIn(("run", (self.SSHD, False)), host.calls)
+        host.calls.clear()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual((raised.exception.detail, raised.exception.fix), (result.detail, result.fix))
+        assert_no_host_mutation(
+            self, host, {("getent", "group", "sudo"), ("getent", "passwd", "alice")}
+        )
 
     def test_two_csa_keys_allow_policy_to_converge(self) -> None:
-        commands: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {
-            ("getent", "group", "sudo"): completed(
-                ("getent", "group", "sudo"), "sudo:x:27:alice,bob\n"
-            ),
-            ("getent", "passwd", "alice"): completed(
-                ("getent", "passwd", "alice"),
-                "alice:x:1001:27::/home/alice:/bin/bash\n",
-            ),
-            ("getent", "passwd", "bob"): completed(
-                ("getent", "passwd", "bob"),
-                "bob:x:1002:27::/home/bob:/bin/bash\n",
-            ),
-        }
-        files = {
-            "/home/alice/.ssh/authorized_keys": "ssh-ed25519 AAAA\n",
-            "/home/bob/.ssh/authorized_keys": "ssh-ed25519 BBBB\n",
-            "/etc/ssh/sshd_config.d/99-gideon-key-only.conf": "",
-        }
+        host = self.csa_host(password="yes", keyboard="no", files={self.RETIRED: self.POLICY_TEXT})
         reload_command = ("systemctl", "reload", "ssh")
-        commands[reload_command] = completed(reload_command)
-        host = FakeHost(commands=commands, files=files)
+        host.commands[reload_command] = completed(reload_command)
         step = CsaAccountsStep()
         self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
         step.apply(context(host))
+        self.assertEqual(host.files[self.POLICY], self.POLICY_TEXT)
+        self.assertNotIn(self.RETIRED, host.files)
+        mutations = [call for call in host.calls if call[0] in {"write_text", "unlink"} or call == ("run", (reload_command, True))]
         self.assertEqual(
-            host.files["/etc/ssh/sshd_config.d/99-gideon-key-only.conf"],
-            "PasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+            mutations,
+            [("write_text", (self.POLICY, self.POLICY_TEXT)),
+             ("unlink", self.RETIRED), ("run", (reload_command, True))],
         )
-        self.assertIn(
-            ("run", (("systemctl", "reload", "ssh"), True)),
-            host.calls,
+        host.commands[self.SSHD] = completed(
+            self.SSHD, "passwordauthentication no\nkbdinteractiveauthentication no\n"
         )
         recheck = step.check(context(host))
         self.assertEqual(recheck.disposition, Disposition.CONVERGED, recheck)
+
+    def test_login_rule_truth_table(self) -> None:
+        cases: tuple[tuple[str, str, str, dict[str, str], Disposition, str], ...] = (
+            ("default", "yes", "no", {}, Disposition.DRIFT, "installed default"),
+            ("outside policy", "no", "no", {}, Disposition.CONVERGED, "outside GIDEON's drop-in"),
+            ("own policy", "no", "no", {self.POLICY: self.POLICY_TEXT}, Disposition.CONVERGED, "is current"),
+            ("retired file", "no", "no", {self.RETIRED: self.POLICY_TEXT}, Disposition.DRIFT, "retired name"),
+            ("current beside retired", "no", "no", {self.POLICY: self.POLICY_TEXT, self.RETIRED: self.POLICY_TEXT}, Disposition.DRIFT, "current beside its retired file"),
+        )
+        for name, password, keyboard, files, disposition, detail in cases:
+            with self.subTest(name=name):
+                host = self.csa_host(password=password, keyboard=keyboard, files=files)
+                reading = CsaAccountsStep().check(context(host))
+                self.assertEqual(reading.disposition, disposition)
+                self.assertIn(detail, reading.detail)
+                if disposition is Disposition.CONVERGED:
+                    host.calls.clear()
+                    CsaAccountsStep().apply(context(host))
+                    assert_no_host_mutation(
+                        self,
+                        host,
+                        {self.SSHD, ("getent", "group", "sudo"),
+                         ("getent", "passwd", "alice"), ("getent", "passwd", "bob")},
+                    )
+
+    def test_default_login_rule_writes_the_new_policy(self) -> None:
+        host = self.csa_host(password="yes", keyboard="no")
+        reload_command = ("systemctl", "reload", "ssh")
+        host.commands[reload_command] = completed(reload_command)
+        step = CsaAccountsStep()
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        host.calls.clear()
+        step.apply(context(host))
+        self.assertEqual(host.files[self.POLICY], self.POLICY_TEXT)
+        self.assertNotIn(("unlink", self.RETIRED), host.calls)
+        self.assertIn(("run", (reload_command, True)), host.calls)
+
+    def test_moved_short_login_rule_refuses_before_mutation(self) -> None:
+        for password, keyboard, found in (
+            ("yes", "no", "PasswordAuthentication yes"),
+            ("no", "yes", "KbdInteractiveAuthentication yes"),
+        ):
+            with self.subTest(found=found):
+                host = self.csa_host(
+                    password=password, keyboard=keyboard,
+                    files={self.POLICY: self.POLICY_TEXT, self.RETIRED: self.POLICY_TEXT},
+                )
+                self.assert_csa_refusal(host, "SSH login rule", found, "no for both", self.POLICY)
+
+    def test_sshd_reader_failure_refuses_before_mutation(self) -> None:
+        host = self.csa_host(password="yes", keyboard="no")
+        host.commands[self.SSHD] = subprocess.CompletedProcess(
+            list(self.SSHD), 1, "", "fictitious sshd error\n"
+        )
+        self.assert_csa_refusal(host, "sshd -T", "fictitious sshd error")
 
 
 def disk_devices(*, data_children: list[dict[str, object]] | None = None) -> list[dict[str, object]]:
@@ -519,7 +882,526 @@ def disk_command_output(
     return tuple(command), completed(command, output)
 
 
+def add_data_directory(host: FakeHost, names: Sequence[str] = ()) -> None:
+    host.stats["/data"] = directory_stat(0o755)
+    host.files.update({f"/data/{name}": "" for name in names})
+
+
+_GIDEON_UID = 998
+_GIDEON_GID = 998
+_DIRECTORY_OWNERS = {
+    "root": (0, 0),
+    "gideon": (_GIDEON_UID, _GIDEON_GID),
+    "opensearch": (OPENSEARCH_UID, OPENSEARCH_GID),
+    "prometheus": (PROMETHEUS_UID, PROMETHEUS_GID),
+    "grafana": (GRAFANA_UID, GRAFANA_GID),
+}
+
+
+def data_volume_floor_bytes() -> int:
+    selected = context(FakeHost())
+    assert selected.site is not None and selected.models is not None
+    profile = select_profile(selected.models, selected.site.hardware_profile)
+    assert not isinstance(profile, Problem)
+    return profile.requires.data_volume_gb * GIGABYTE
+
+
+def mounted_reply(
+    source: str, fstype: str, size_bytes: int
+) -> tuple[tuple[str, ...], subprocess.CompletedProcess[str]]:
+    findmnt = (
+        "findmnt", "-rn", "-b", "-o", "TARGET,SOURCE,FSTYPE,SIZE", "--mountpoint", "/data"
+    )
+    return findmnt, completed(findmnt, f"/data {source} {fstype} {size_bytes}\n")
+
+
+def mounted_disk_host(
+    source: str,
+    fstype: str,
+    size_bytes: int,
+) -> FakeHost:
+    passwd = ("getent", "passwd", "gideon")
+    findmnt, reply = mounted_reply(source, fstype, size_bytes)
+    host = disk_host(
+        disk_devices(),
+        commands={
+            findmnt: reply,
+            passwd: completed(
+                passwd,
+                f"gideon:x:{_GIDEON_UID}:{_GIDEON_GID}::/nonexistent:/usr/sbin/nologin\n",
+            ),
+        },
+    )
+    add_data_directory(host)
+    return host
+
+
+def populate_data_directories(host: FakeHost) -> None:
+    for directory in _DATA_DIRS:
+        uid, gid = _DIRECTORY_OWNERS[directory.owner]
+        host.stats[str(Path("/data") / directory.relative_path)] = directory_stat(
+            directory.mode, uid, gid
+        )
+
+
 class DiskLayoutStepTests(unittest.TestCase):
+    def test_sibling_project_directories_are_root_owned(self) -> None:
+        layout = {
+            str(DATA_MOUNT / directory.relative_path): (directory.owner, directory.mode)
+            for directory in _DATA_DIRS
+        }
+        for path in (DRILL_ROOT, CI_ROOT):
+            with self.subTest(path=path):
+                self.assertEqual(layout[path], ("root", 0o755))
+        self.assertEqual(_owner_ids(_GIDEON_UID, _GIDEON_GID)["root"], (0, 0))
+
+    def test_data_directories_are_top_level_in_layout_order(self) -> None:
+        names = data_directories()
+        self.assertEqual(
+            names,
+            ("fast", "bulk", "work", "models", "registry", "drill", "ci",
+             "backup-staging", "acceptance", "observability"),
+        )
+        self.assertEqual(len(names), len(set(names)))
+        managed = tuple(directory.relative_path for directory in _DATA_DIRS)
+        self.assertEqual(
+            managed[1:5],
+            (
+                "fast/qdrant",
+                "fast/qdrant-snapshots",
+                "fast/opensearch",
+                "fast/opensearch-snapshots",
+            ),
+        )
+
+    def test_occupied_unmounted_data_refuses_with_sorted_top_level_names(self) -> None:
+        names = ("omega", ".local", "alpha")
+        host = disk_host(disk_devices())
+        add_data_directory(host, names)
+
+        result = DiskLayoutStep().check(context(host))
+
+        self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+        self.assertEqual(
+            result.detail,
+            f"/data is not a mount point and holds 3 entries: {', '.join(sorted(names))}",
+        )
+        self.assertIn("docs/runbooks/install-upgrade.md §8", result.fix)
+        self.assertIn("re-run provision", result.fix)
+
+    def test_occupied_data_caps_reported_names_but_keeps_total(self) -> None:
+        names = tuple(f"entry-{index:02d}" for index in reversed(range(12)))
+        host = disk_host(disk_devices())
+        add_data_directory(host, names)
+
+        result = DiskLayoutStep().check(context(host))
+
+        self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+        self.assertEqual(
+            result.detail,
+            "/data is not a mount point and holds 12 entries: "
+            f"{', '.join(sorted(names)[:10])}, and 2 more",
+        )
+        self.assertNotIn(sorted(names)[10], result.detail)
+        self.assertNotIn(sorted(names)[11], result.detail)
+
+    def test_one_occupied_data_entry_uses_singular(self) -> None:
+        host = disk_host(disk_devices())
+        add_data_directory(host, ("only-entry",))
+
+        result = DiskLayoutStep().check(context(host))
+
+        self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+        self.assertEqual(
+            result.detail,
+            "/data is not a mount point and holds 1 entry: only-entry",
+        )
+
+    def test_occupied_data_apply_refuses_before_any_disk_mutation(self) -> None:
+        host = disk_host(disk_devices())
+        add_data_directory(host, ("client-data",))
+        step = DiskLayoutStep()
+        check = step.check(context(host))
+
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+
+        self.assertEqual(raised.exception.detail, check.detail)
+        self.assertEqual(raised.exception.fix, check.fix)
+        self.assertEqual(
+            [
+                call
+                for call in host.calls
+                if call[0] == "run"
+                and isinstance(call[1], tuple)
+                and isinstance(call[1][0], tuple)
+                and call[1][0][0]
+                in {"pvcreate", "vgcreate", "lvcreate", "mkfs.xfs", "mount"}
+            ],
+            [],
+        )
+        self.assertEqual(
+            [call for call in host.calls if call[0] in {"write_text", "mkdir"}],
+            [],
+        )
+
+    def test_absent_and_empty_data_keep_pv_missing_drift(self) -> None:
+        for present in (False, True):
+            with self.subTest(data_directory_present=present):
+                host = disk_host(disk_devices())
+                if present:
+                    add_data_directory(host)
+
+                result = DiskLayoutStep().check(context(host))
+
+                self.assertEqual(result.disposition, Disposition.DRIFT)
+                self.assertEqual(result.detail, "the data disk PV is missing")
+
+    def test_complete_unmounted_volume_with_occupied_data_refuses(self) -> None:
+        devices = disk_devices(
+            data_children=[
+                {
+                    "name": "sdb1",
+                    "type": "part",
+                    "size": 8730000000000,
+                    "wwn": None,
+                    "fstype": "LVM2_member",
+                    "mountpoint": None,
+                    "pkname": "sdb",
+                }
+            ]
+        )
+        uuid = "fictitious-data-uuid"
+        commands = dict(
+            [
+                disk_command_output(
+                    ("pvs", "--reportformat", "json", "-o", "pv_name,vg_name"),
+                    '{"report":[{"pv":[{"pv_name":"/dev/sdb","vg_name":"vg_data"}]}]}',
+                ),
+                disk_command_output(
+                    ("vgs", "--reportformat", "json", "--units", "b", "-o", "vg_name,vg_size"),
+                    '{"report":[{"vg":[{"vg_name":"vg_data","vg_size":"8730000000000B"}]}]}',
+                ),
+                disk_command_output(
+                    ("lvs", "--reportformat", "json", "-o", "lv_name,vg_name,lv_path"),
+                    '{"report":[{"lv":[{"lv_name":"data","vg_name":"vg_data","lv_path":"/dev/vg_data/data"}]}]}',
+                ),
+                disk_command_output(
+                    ("blkid", "-o", "value", "-s", "TYPE", "/dev/vg_data/data"),
+                    "xfs\n",
+                ),
+                disk_command_output(
+                    ("blkid", "-o", "value", "-s", "UUID", "/dev/vg_data/data"),
+                    f"{uuid}\n",
+                ),
+            ]
+        )
+        host = disk_host(
+            devices,
+            commands=commands,
+            files={
+                "/etc/fstab": (
+                    "# GIDEON BEGIN provision:disk-layout\n"
+                    f"UUID={uuid} /data xfs defaults,nofail 0 2\n"
+                    "# GIDEON END provision:disk-layout\n"
+                )
+            },
+        )
+        step = DiskLayoutStep()
+        unoccupied = step.check(context(host))
+        self.assertEqual(unoccupied.disposition, Disposition.DRIFT)
+        self.assertEqual(unoccupied.detail, "/data is not mounted")
+
+        add_data_directory(host, ("client-data",))
+        occupied = step.check(context(host))
+        self.assertEqual(occupied.disposition, Disposition.UNFIXABLE)
+        self.assertIn("client-data", occupied.detail)
+
+    def test_unlistable_data_refuses_in_check_and_apply(self) -> None:
+        permitted_commands = disk_host(disk_devices()).commands
+        permission_denied = PermissionErrorHost("/data", commands=permitted_commands)
+        add_data_directory(permission_denied, ("client-data",))
+        data_file = disk_host(disk_devices(), files={"/data": "regular file"})
+
+        for host in (permission_denied, data_file):
+            with self.subTest(host=type(host).__name__):
+                step = DiskLayoutStep()
+                result = step.check(context(host))
+                self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                self.assertIn("cannot list /data", result.detail)
+                self.assertIn("Make /data a directory", result.fix)
+
+                with self.assertRaises(StepFailure) as raised:
+                    step.apply(context(host))
+                self.assertEqual(raised.exception.detail, result.detail)
+                self.assertEqual(raised.exception.fix, result.fix)
+                self.assertNotIn("pvcreate", [run[0][0] for run in host.runs])
+
+    def test_mounted_data_does_not_list_its_entries(self) -> None:
+        findmnt = (
+            "findmnt", "-rn", "-b", "-o", "TARGET,SOURCE,FSTYPE,SIZE", "--mountpoint", "/data"
+        )
+        host = disk_host(
+            disk_devices(),
+            commands={findmnt: completed(findmnt, "/data /dev/mapper/vg_data-data xfs 8464103374848\n")},
+        )
+        add_data_directory(host, ("client-data",))
+
+        result = DiskLayoutStep().check(context(host))
+
+        self.assertEqual(result.disposition, Disposition.DRIFT)
+        self.assertEqual(result.detail, "the data disk PV is missing")
+        self.assertNotIn(("listdir", "/data"), host.calls)
+        self.assertEqual([run[0] for run in host.runs].count(findmnt), 1)
+
+    def test_foreign_xfs_and_ext4_mounts_converge_directories_at_floor(self) -> None:
+        floor_bytes = data_volume_floor_bytes()
+        source = "/dev/office-data"
+        step = DiskLayoutStep()
+        for fstype in ("xfs", "ext4"):
+            with self.subTest(fstype=fstype):
+                host = mounted_disk_host(source, fstype, floor_bytes)
+                missing = step.check(context(host))
+                self.assertEqual(missing.disposition, Disposition.DRIFT)
+                self.assertIn("directory /data/fast is missing", missing.detail)
+
+                populate_data_directories(host)
+                current = step.check(context(host))
+                self.assertEqual(current.disposition, Disposition.CONVERGED)
+                self.assertIn("data layout is current; accepted /data mount", current.detail)
+                self.assertIn(source, current.detail)
+                self.assertIn(fstype, current.detail)
+                self.assertIn(format_gb(floor_bytes), current.detail)
+                self.assertNotIn(("listdir", "/data"), host.calls)
+
+    def test_foreign_mount_apply_makes_only_data_directories(self) -> None:
+        host = mounted_disk_host("/dev/office-data", "xfs", data_volume_floor_bytes())
+        step = DiskLayoutStep()
+        self.assertIsNone(step.apply(context(host)))
+
+        expected: list[tuple[str, object]] = []
+        for directory in _DATA_DIRS:
+            path = str(Path("/data") / directory.relative_path)
+            uid, gid = _DIRECTORY_OWNERS[directory.owner]
+            expected.extend(
+                [
+                    ("mkdir", (path, directory.mode, False, True)),
+                    ("chmod", (path, directory.mode)),
+                    ("chown", (path, uid, gid)),
+                ]
+            )
+        mutations = [
+            call for call in host.calls
+            if call[0] in {"mkdir", "chmod", "chown", "write_text", "unlink"}
+        ]
+        self.assertEqual(mutations, expected)
+        self.assertNotIn(("mkdir", ("/data", 0o755, False, True)), host.calls)
+        self.assertTrue({run[0][0] for run in host.runs} <= {"lsblk", "findmnt", "getent"})
+        self.assertNotIn(("read_text", "/etc/fstab"), host.calls)
+        self.assertFalse(any(call[0] == "write_text" for call in host.calls))
+
+    def test_foreign_mount_apply_reowns_and_announces_existing_sibling_directories(self) -> None:
+        host = mounted_disk_host("/dev/office-data", "xfs", data_volume_floor_bytes())
+        populate_data_directories(host)
+        for path in (DRILL_ROOT, CI_ROOT):
+            host.stats[path] = directory_stat(0o755, _GIDEON_UID, _GIDEON_GID)
+        step = DiskLayoutStep()
+        ctx = context(host)
+
+        drift = step.check(ctx)
+        self.assertEqual(drift.disposition, Disposition.DRIFT)
+        self.assertEqual(drift.detail, f"directory {DRILL_ROOT} is not owned by root")
+        self.assertIn("Re-run provision", drift.fix)
+        self.assertNotIn("gideon", drift.fix)
+
+        announcement = step.apply(ctx)
+
+        self.assertIn(("chown", (DRILL_ROOT, 0, 0)), host.calls)
+        self.assertIn(("chown", (CI_ROOT, 0, 0)), host.calls)
+        previous_ids = f"{_GIDEON_UID}:{_GIDEON_GID}"
+        self.assertEqual(
+            announcement,
+            f"Re-owned {DRILL_ROOT} to root (previously {previous_ids}), "
+            f"{CI_ROOT} to root (previously {previous_ids})",
+        )
+
+    def test_foreign_mount_apply_does_not_announce_current_owners(self) -> None:
+        host = mounted_disk_host("/dev/office-data", "xfs", data_volume_floor_bytes())
+        populate_data_directories(host)
+        self.assertIsNone(DiskLayoutStep().apply(context(host)))
+
+    def test_foreign_mount_apply_refuses_unreadable_directory_before_mutation(self) -> None:
+        host = mounted_disk_host("/dev/office-data", "xfs", data_volume_floor_bytes())
+        populate_data_directories(host)
+        del host.stats[CI_ROOT]
+        self.assertFalse(host.exists(CI_ROOT))
+        read_stat = host.stat
+
+        def unreadable_ci_stat(path: PathLike) -> os.stat_result:
+            if os.fspath(path) == CI_ROOT:
+                raise PermissionError("access denied")
+            return read_stat(path)
+
+        with (
+            patch.object(host, "stat", side_effect=unreadable_ci_stat),
+            self.assertRaises(StepFailure) as raised,
+        ):
+            DiskLayoutStep().apply(context(host))
+
+        self.assertEqual(raised.exception.detail, f"cannot inspect {CI_ROOT}: access denied")
+        self.assertEqual(raised.exception.fix, f"Restore access to {CI_ROOT}, then re-run provision.")
+        self.assertFalse(any(call[0] in {"mkdir", "chmod", "chown"} for call in host.calls))
+
+    def test_foreign_mount_size_and_type_shortfalls_refuse_without_mutation(self) -> None:
+        floor_bytes = data_volume_floor_bytes()
+        source = "/dev/office-data"
+        for fstype, size_bytes in (("xfs", floor_bytes - 1), ("btrfs", floor_bytes)):
+            with self.subTest(fstype=fstype):
+                host = mounted_disk_host(source, fstype, size_bytes)
+                step = DiskLayoutStep()
+                result = step.check(context(host))
+                self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                for value in (
+                    "/data mount", source, fstype,
+                    f"{size_bytes} bytes ({format_gb(size_bytes)})",
+                    f"{floor_bytes // GIGABYTE} GB",
+                ):
+                    self.assertIn(value, result.detail)
+                self.assertIn("docs/runbooks/install-upgrade.md §10", result.fix)
+
+                with self.assertRaises(StepFailure) as raised:
+                    step.apply(context(host))
+                self.assertEqual(
+                    (raised.exception.detail, raised.exception.fix),
+                    (result.detail, result.fix),
+                )
+                self.assertEqual(
+                    [call for call in host.calls
+                     if call[0] in {"mkdir", "chmod", "chown", "write_text", "unlink"}],
+                    [],
+                )
+                self.assertTrue({run[0][0] for run in host.runs} <= {"lsblk", "findmnt", "getent"})
+
+    def test_foreign_mount_without_site_waits_for_profile(self) -> None:
+        source = "/dev/office-data"
+        host = mounted_disk_host(source, "ext4", data_volume_floor_bytes())
+        step = DiskLayoutStep()
+        result = step.check(context(host, no_site=True))
+        self.assertEqual(result.disposition, Disposition.PENDING_INPUT)
+        self.assertIn(source, result.detail)
+        self.assertIn("ext4", result.detail)
+        self.assertIn(format_gb(data_volume_floor_bytes()), result.detail)
+        self.assertIn("site file names the profile", result.detail)
+        self.assertEqual(result.fix, SITE_MISSING_FIX)
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host, no_site=True))
+        self.assertEqual(
+            (raised.exception.detail, raised.exception.fix),
+            (result.detail, result.fix),
+        )
+        self.assertFalse(any(call[0] in {"mkdir", "chmod", "chown", "write_text"}
+                             for call in host.calls))
+
+    def test_no_gpu_context_skips_mount_floor_but_still_checks_type(self) -> None:
+        below_floor = data_volume_floor_bytes() - 1
+        step = DiskLayoutStep()
+        host = mounted_disk_host("/dev/office-data", "xfs", below_floor)
+        self.assertNotIn("/etc/gideon/no-gpu", host.files)
+        self.assertEqual(step.check(context(host, no_gpu=True)).disposition, Disposition.DRIFT)
+        populate_data_directories(host)
+        self.assertEqual(step.check(context(host, no_gpu=True)).disposition, Disposition.CONVERGED)
+
+        wrong_type = mounted_disk_host("/dev/office-data", "btrfs", below_floor)
+        self.assertEqual(
+            step.check(context(wrong_type, no_gpu=True)).disposition,
+            Disposition.UNFIXABLE,
+        )
+
+    def test_owned_mount_spellings_keep_the_gideon_disk_path(self) -> None:
+        floor_bytes = data_volume_floor_bytes()
+        for source in ("/dev/mapper/vg_data-data", "/dev/vg_data/data"):
+            with self.subTest(source=source):
+                blank = mounted_disk_host(source, "xfs", floor_bytes)
+                result = DiskLayoutStep().check(context(blank))
+                self.assertEqual(result.disposition, Disposition.DRIFT)
+                self.assertEqual(result.detail, "the data disk PV is missing")
+
+                converged = baseline_host()
+                findmnt, reply = mounted_reply(source, "xfs", floor_bytes)
+                converged.commands[findmnt] = reply
+                passwd = ("getent", "passwd", "gideon")
+                converged.commands[passwd] = completed(
+                    passwd,
+                    f"gideon:x:{_GIDEON_UID}:{_GIDEON_GID}::/nonexistent:/usr/sbin/nologin\n",
+                )
+                add_data_directory(converged)
+                populate_data_directories(converged)
+                current = DiskLayoutStep().check(context(converged))
+                self.assertEqual(current.disposition, Disposition.CONVERGED)
+                self.assertEqual(current.detail, "data layout is current")
+
+    def test_foreign_mount_bypasses_lvm_on_blank_second_disk(self) -> None:
+        host = mounted_disk_host("/dev/office-data", "xfs", data_volume_floor_bytes())
+        self.assertEqual(
+            DiskLayoutStep().check(context(host)).disposition, Disposition.DRIFT
+        )
+        self.assertTrue({run[0][0] for run in host.runs} <= {"lsblk", "findmnt", "getent"})
+        self.assertNotIn(("read_text", "/etc/fstab"), host.calls)
+
+    def test_unreadable_mount_reply_refuses_check_and_apply(self) -> None:
+        floor_bytes = data_volume_floor_bytes()
+        for reply_text in (
+            "/data /dev/office-data xfs\n",
+            "/data /dev/office-data xfs not-a-size\n",
+        ):
+            with self.subTest(reply=reply_text):
+                host = mounted_disk_host("/dev/office-data", "xfs", floor_bytes)
+                findmnt, _ = mounted_reply("/dev/office-data", "xfs", floor_bytes)
+                host.commands[findmnt] = completed(findmnt, reply_text)
+                step = DiskLayoutStep()
+                result = step.check(context(host))
+                self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                self.assertIn("unreadable /data mount", result.detail)
+                with self.assertRaises(StepFailure) as raised:
+                    step.apply(context(host))
+                self.assertEqual(
+                    (raised.exception.detail, raised.exception.fix),
+                    (result.detail, result.fix),
+                )
+                self.assertFalse(any(call[0] in {"mkdir", "chmod", "chown", "write_text"}
+                                     for call in host.calls))
+
+    def test_foreign_mount_unknown_profile_uses_selector_refusal(self) -> None:
+        host = mounted_disk_host("/dev/office-data", "xfs", data_volume_floor_bytes())
+        selected = context(host)
+        assert selected.site is not None and selected.models is not None
+        site = replace(selected.site, hardware_profile="fictional-profile")
+        problem = select_profile(selected.models, site.hardware_profile)
+        assert isinstance(problem, Problem)
+        step = DiskLayoutStep()
+        result = step.check(context(host, site=site))
+        self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+        self.assertEqual((result.detail, result.fix), (problem.problem, problem.fix))
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host, site=site))
+        self.assertEqual(
+            (raised.exception.detail, raised.exception.fix),
+            (result.detail, result.fix),
+        )
+
+    def test_foreign_mount_with_no_models_lock_refuses(self) -> None:
+        host = mounted_disk_host("/dev/office-data", "xfs", data_volume_floor_bytes())
+        step = DiskLayoutStep()
+        result = step.check(context(host, models=None))
+        self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+        self.assertIn("models.lock was not loaded", result.detail)
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host, models=None))
+        self.assertEqual(
+            (raised.exception.detail, raised.exception.fix),
+            (result.detail, result.fix),
+        )
+
     def test_blank_and_partial_gideon_disks_report_first_missing_state(self) -> None:
         blank = disk_host(disk_devices())
         blank_result = DiskLayoutStep().check(context(blank))
@@ -631,33 +1513,6 @@ class DiskLayoutStepTests(unittest.TestCase):
         self.assertEqual(result.disposition, Disposition.UNFIXABLE)
         self.assertIn("stable identity", result.detail)
 
-    def test_firewall_default_allow_policy_is_drift(self) -> None:
-        current_site = context(disk_host(disk_devices())).site
-        assert current_site is not None
-        rules = "".join(
-            f"[ {index}] {port}/tcp                   ALLOW IN    {cidr}                  # gideon-provision\n"
-            for index, (cidr, port) in enumerate(
-                sorted((cidr, port) for cidr in current_site.lan_cidrs for port in (22, 443)),
-                start=1,
-            )
-        )
-        host = FakeHost(
-            commands={
-                ("ufw", "status", "numbered"): completed(
-                    ("ufw", "status", "numbered"), "Status: active\n" + rules
-                ),
-                ("ufw", "status", "verbose"): completed(
-                    ("ufw", "status", "verbose"),
-                    "Status: active\nDefault: allow (incoming), allow (outgoing)\n",
-                ),
-            }
-        )
-        from gideon.host.steps.network import FirewallStep
-
-        result = FirewallStep().check(context(host, site=current_site))
-        self.assertEqual(result.disposition, Disposition.DRIFT)
-        self.assertIn("default incoming policy", result.detail)
-
     def test_vg_data_on_another_device_refuses(self) -> None:
         host = disk_host(
             disk_devices(),
@@ -713,8 +1568,8 @@ class DiskLayoutStepTests(unittest.TestCase):
                     "uuid-data\n",
                 ),
                 disk_command_output(
-                    ("findmnt", "-rn", "-o", "TARGET", "--mountpoint", "/data"),
-                    "/data\n",
+                    ("findmnt", "-rn", "-b", "-o", "TARGET,SOURCE,FSTYPE,SIZE", "--mountpoint", "/data"),
+                    "/data /dev/mapper/vg_data-data xfs 8464103374848\n",
                 ),
                 disk_command_output(
                     ("getent", "passwd", "gideon"),
@@ -739,13 +1594,28 @@ class DiskLayoutStepTests(unittest.TestCase):
                 "work",
                 "models",
                 "registry",
-                "drill",
-                "ci",
                 "backup-staging",
                 "acceptance",
                 "observability",
             )
         }
+        stats[DRILL_ROOT] = directory_stat(0o755)
+        stats[CI_ROOT] = directory_stat(0o755)
+        stats["/data/bulk/cas"] = os.stat_result(
+            (0o42770, 0, 0, 0, 998, 998, 0, 0, 0, 0, 0)
+        )
+        stats[str(worker.SNAPSHOTS_ROOT)] = directory_stat(worker.DIR_MODE, 998, 998)
+        stats[str(worker.WORK_ROOT)] = directory_stat(worker.DIR_MODE, 998, 998)
+        stats[QDRANT_DATA_ROOT] = os.stat_result(
+            (0o40750, 0, 0, 0, 998, 998, 0, 0, 0, 0, 0)
+        )
+        stats[QDRANT_SNAPSHOTS_ROOT] = directory_stat(0o750, 998, 998)
+        stats[OPENSEARCH_DATA_ROOT] = directory_stat(
+            0o700, OPENSEARCH_UID, OPENSEARCH_GID
+        )
+        stats[OPENSEARCH_SNAPSHOTS_ROOT] = directory_stat(
+            0o700, OPENSEARCH_UID, OPENSEARCH_GID
+        )
         stats["/data/observability/prometheus"] = os.stat_result(
             (0o40750, 0, 0, 0, 65534, 65534, 0, 0, 0, 0)
         )
@@ -763,7 +1633,7 @@ class DiskLayoutStepTests(unittest.TestCase):
         )
         step = DiskLayoutStep()
         self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
-        step.apply(context(host))
+        self.assertIsNone(step.apply(context(host)))
         self.assertEqual(
             host.files["/etc/fstab"],
             "# foreign line\n"
@@ -782,6 +1652,126 @@ class DiskLayoutStepTests(unittest.TestCase):
         recheck = step.check(context(host))
         self.assertEqual(recheck.disposition, Disposition.CONVERGED, recheck)
         self.assertIn(
+            ("mkdir", (QDRANT_DATA_ROOT, 0o750, False, True)), host.calls
+        )
+        self.assertIn(("chmod", (QDRANT_DATA_ROOT, 0o750)), host.calls)
+        self.assertIn(("chown", (QDRANT_DATA_ROOT, 998, 998)), host.calls)
+        self.assertIn(("mkdir", (QDRANT_SNAPSHOTS_ROOT, 0o750, False, True)), host.calls)
+        self.assertIn(("chmod", (QDRANT_SNAPSHOTS_ROOT, 0o750)), host.calls)
+        self.assertIn(("chown", (QDRANT_SNAPSHOTS_ROOT, 998, 998)), host.calls)
+        self.assertIn(("mkdir", (OPENSEARCH_DATA_ROOT, 0o700, False, True)), host.calls)
+        self.assertIn(("chmod", (OPENSEARCH_DATA_ROOT, 0o700)), host.calls)
+        self.assertIn(
+            ("chown", (OPENSEARCH_DATA_ROOT, OPENSEARCH_UID, OPENSEARCH_GID)),
+            host.calls,
+        )
+        self.assertIn(("mkdir", (OPENSEARCH_SNAPSHOTS_ROOT, 0o700, False, True)), host.calls)
+        self.assertIn(("chmod", (OPENSEARCH_SNAPSHOTS_ROOT, 0o700)), host.calls)
+        self.assertIn(
+            ("chown", (OPENSEARCH_SNAPSHOTS_ROOT, OPENSEARCH_UID, OPENSEARCH_GID)),
+            host.calls,
+        )
+        correct_qdrant = host.stats.pop(QDRANT_DATA_ROOT)
+        missing_qdrant = step.check(context(host))
+        self.assertEqual(missing_qdrant.disposition, Disposition.DRIFT)
+        self.assertIn(QDRANT_DATA_ROOT, missing_qdrant.detail)
+        host.stats[QDRANT_DATA_ROOT] = directory_stat(0o755, 998, 998)
+        wrong_qdrant_mode = step.check(context(host))
+        self.assertEqual(wrong_qdrant_mode.disposition, Disposition.DRIFT)
+        self.assertIn("0750", wrong_qdrant_mode.detail)
+        host.stats[QDRANT_DATA_ROOT] = correct_qdrant
+        correct_qdrant_snapshots = host.stats.pop(QDRANT_SNAPSHOTS_ROOT)
+        missing_qdrant_snapshots = step.check(context(host))
+        self.assertEqual(missing_qdrant_snapshots.disposition, Disposition.DRIFT)
+        self.assertIn(QDRANT_SNAPSHOTS_ROOT, missing_qdrant_snapshots.detail)
+        host.stats[QDRANT_SNAPSHOTS_ROOT] = directory_stat(0o755, 998, 998)
+        wrong_qdrant_snapshots_mode = step.check(context(host))
+        self.assertEqual(wrong_qdrant_snapshots_mode.disposition, Disposition.DRIFT)
+        self.assertIn("0750", wrong_qdrant_snapshots_mode.detail)
+        host.stats[QDRANT_SNAPSHOTS_ROOT] = correct_qdrant_snapshots
+        correct_opensearch = host.stats.pop(OPENSEARCH_DATA_ROOT)
+        missing_opensearch = step.check(context(host))
+        self.assertEqual(missing_opensearch.disposition, Disposition.DRIFT)
+        self.assertIn(OPENSEARCH_DATA_ROOT, missing_opensearch.detail)
+        host.stats[OPENSEARCH_DATA_ROOT] = directory_stat(
+            0o755, OPENSEARCH_UID, OPENSEARCH_GID
+        )
+        wrong_opensearch_mode = step.check(context(host))
+        self.assertEqual(wrong_opensearch_mode.disposition, Disposition.DRIFT)
+        self.assertIn("0700", wrong_opensearch_mode.detail)
+        host.stats[OPENSEARCH_DATA_ROOT] = directory_stat(0o700, 998, 998)
+        wrong_opensearch_owner = step.check(context(host))
+        self.assertEqual(wrong_opensearch_owner.disposition, Disposition.DRIFT)
+        self.assertIn(OPENSEARCH_DATA_ROOT, wrong_opensearch_owner.detail)
+        host.stats[OPENSEARCH_DATA_ROOT] = correct_opensearch
+        correct_opensearch_snapshots = host.stats.pop(OPENSEARCH_SNAPSHOTS_ROOT)
+        missing_opensearch_snapshots = step.check(context(host))
+        self.assertEqual(missing_opensearch_snapshots.disposition, Disposition.DRIFT)
+        self.assertIn(OPENSEARCH_SNAPSHOTS_ROOT, missing_opensearch_snapshots.detail)
+        host.stats[OPENSEARCH_SNAPSHOTS_ROOT] = directory_stat(
+            0o755, OPENSEARCH_UID, OPENSEARCH_GID
+        )
+        wrong_opensearch_snapshots_mode = step.check(context(host))
+        self.assertEqual(wrong_opensearch_snapshots_mode.disposition, Disposition.DRIFT)
+        self.assertIn("0700", wrong_opensearch_snapshots_mode.detail)
+        host.stats[OPENSEARCH_SNAPSHOTS_ROOT] = directory_stat(0o700, 998, 998)
+        wrong_opensearch_snapshots_owner = step.check(context(host))
+        self.assertEqual(wrong_opensearch_snapshots_owner.disposition, Disposition.DRIFT)
+        self.assertIn(OPENSEARCH_SNAPSHOTS_ROOT, wrong_opensearch_snapshots_owner.detail)
+        host.stats[OPENSEARCH_SNAPSHOTS_ROOT] = correct_opensearch_snapshots
+        cas_path = "/data/bulk/cas"
+        bulk_chown = host.calls.index(("chown", ("/data/bulk", 998, 998)))
+        self.assertEqual(
+            host.calls[bulk_chown + 1 : bulk_chown + 4],
+            [
+                ("mkdir", (cas_path, 0o2770, False, True)),
+                ("chmod", (cas_path, 0o2770)),
+                ("chown", (cas_path, 998, 998)),
+            ],
+        )
+        snapshots_path = str(worker.SNAPSHOTS_ROOT)
+        work_path = str(worker.WORK_ROOT)
+        self.assertIn(
+            ("mkdir", (work_path, worker.DIR_MODE, False, True)), host.calls,
+        )
+        self.assertIn(("chmod", (work_path, worker.DIR_MODE)), host.calls)
+        self.assertEqual(
+            host.calls[bulk_chown + 4 : bulk_chown + 7],
+            [
+                ("mkdir", (snapshots_path, worker.DIR_MODE, False, True)),
+                ("chmod", (snapshots_path, worker.DIR_MODE)),
+                ("chown", (snapshots_path, 998, 998)),
+            ],
+        )
+        correct_cas = host.stats.pop(cas_path)
+        missing_cas = step.check(context(host))
+        self.assertEqual(missing_cas.disposition, Disposition.DRIFT)
+        self.assertIn(cas_path, missing_cas.detail)
+        host.stats[cas_path] = directory_stat(0o770, 998, 998)
+        wrong_mode = step.check(context(host))
+        self.assertEqual(wrong_mode.disposition, Disposition.DRIFT)
+        self.assertIn(cas_path, wrong_mode.detail)
+        self.assertIn("2770", wrong_mode.detail)
+        host.stats[cas_path] = correct_cas
+        correct_snapshots = host.stats.pop(snapshots_path)
+        missing_snapshots = step.check(context(host))
+        self.assertEqual(missing_snapshots.disposition, Disposition.DRIFT)
+        self.assertIn(snapshots_path, missing_snapshots.detail)
+        host.stats[snapshots_path] = directory_stat(0o770, 998, 998)
+        wrong_snapshots_mode = step.check(context(host))
+        self.assertEqual(wrong_snapshots_mode.disposition, Disposition.DRIFT)
+        self.assertIn("2770", wrong_snapshots_mode.detail)
+        host.stats[snapshots_path] = correct_snapshots
+        correct_work = host.stats.pop(work_path)
+        missing_work = step.check(context(host))
+        self.assertEqual(missing_work.disposition, Disposition.DRIFT)
+        self.assertIn(work_path, missing_work.detail)
+        host.stats[work_path] = directory_stat(0o770, 998, 998)
+        wrong_work_mode = step.check(context(host))
+        self.assertEqual(wrong_work_mode.disposition, Disposition.DRIFT)
+        self.assertIn("2770", wrong_work_mode.detail)
+        host.stats[work_path] = correct_work
+        self.assertIn(
             ("chown", ("/data/observability", 998, 998)),
             host.calls,
         )
@@ -798,6 +1788,12 @@ class DiskLayoutStepTests(unittest.TestCase):
             host.calls,
         )
 
+        with patch.dict(host.stats, {DRILL_ROOT: directory_stat(0o755, 0, _GIDEON_GID)}):
+            self.assertEqual(
+                step.apply(context(host)),
+                f"Re-owned {DRILL_ROOT} to root (previously 0:{_GIDEON_GID})",
+            )
+
         host.files["/etc/fstab"] += "/dev/vg_data/data /data xfs defaults 0 0\n"
         stray = step.check(context(host))
         self.assertEqual(stray.disposition, Disposition.DRIFT)
@@ -809,6 +1805,22 @@ def package_result(
 ) -> tuple[tuple[str, ...], subprocess.CompletedProcess[str]]:
     command = ("dpkg-query", "-W", "-f=${Status} ${Version}\\n", package)
     return command, completed(command, f"{status} installed {version}\n")
+
+
+def apt_command_results(
+    packages: Sequence[str],
+) -> tuple[tuple[tuple[str, ...], subprocess.CompletedProcess[str]], ...]:
+    """Record a successful absent-package install and its apt rehearsal."""
+
+    update = ("apt-get", "update")
+    rehearsal = ("apt-get", "-s", "install", "-y", *packages)
+    install = ("apt-get", "install", "-y", *packages)
+    stdout = "".join(f"Inst {package} (99.0-fictitious local)\n" for package in packages)
+    return (
+        (update, completed(update)),
+        (rehearsal, completed(rehearsal, stdout)),
+        (install, completed(install)),
+    )
 
 
 class PackageVersionTests(unittest.TestCase):
@@ -828,18 +1840,280 @@ class PackageVersionTests(unittest.TestCase):
         self.assertIsNone(package_version(context(FakeHost()), "nvidia-open"))
 
 
+class AptInstallTests(unittest.TestCase):
+    def test_all_present_runs_no_apt_command(self) -> None:
+        packages = ("installed-package", "held-package")
+        installed, installed_result = package_result(packages[0], "1.0")
+        held, held_result = package_result(packages[1], "2.0", status="hold ok")
+        host = FakeHost(commands={installed: installed_result, held: held_result})
+
+        apt_install(context(host), packages)
+
+        self.assertEqual([argv for argv, _, _ in host.runs], [installed, held])
+
+    def test_mixed_set_installs_absent_alone_after_rehearsal(self) -> None:
+        present, present_result = package_result("present-package", "1.0")
+        packages = ("present-package", "absent-package")
+        apt_commands = apt_command_results([packages[1]])
+        host = FakeHost(commands={present: present_result, **dict(apt_commands)})
+
+        apt_install(context(host), packages)
+
+        absent_probe = ("dpkg-query", "-W", "-f=${Status} ${Version}\\n", packages[1])
+        self.assertEqual(
+            [argv for argv, _, _ in host.runs],
+            [present, absent_probe, *(argv for argv, _ in apt_commands)],
+        )
+        for argv, _ in apt_commands:
+            self.assertIn(("run", (argv, True)), host.calls)
+
+    def test_bracketed_inst_refuses_listed_or_unlisted_package(self) -> None:
+        absent = "absent-package"
+        for moved in (absent, "other-package"):
+            with self.subTest(moved=moved):
+                commands = dict(apt_command_results([absent]))
+                rehearsal = ("apt-get", "-s", "install", "-y", absent)
+                commands[rehearsal] = completed(
+                    rehearsal,
+                    f"Inst {moved} [1.0-fictitious] (2.0-fictitious local)\n",
+                )
+                host = FakeHost(commands=commands)
+
+                with self.assertRaises(StepFailure) as raised:
+                    apt_install(context(host), [absent])
+
+                self.assertIn(moved, raised.exception.detail)
+                self.assertIn("1.0-fictitious", raised.exception.detail)
+                self.assertIn("2.0-fictitious", raised.exception.detail)
+                self.assertIn("docs/runbooks/install-upgrade.md §9", raised.exception.fix)
+                self.assertNotIn(("run", (("apt-get", "install", "-y", absent), True)), host.calls)
+
+    def test_removal_refuses_and_names_each_package(self) -> None:
+        absent = "absent-package"
+        commands = dict(apt_command_results([absent]))
+        rehearsal = ("apt-get", "-s", "install", "-y", absent)
+        commands[rehearsal] = completed(
+            rehearsal,
+            "Remv first-package [1.0-fictitious]\nRemv second-package [2.0-fictitious]\n",
+        )
+        host = FakeHost(commands=commands)
+
+        with self.assertRaises(StepFailure) as raised:
+            apt_install(context(host), [absent])
+
+        self.assertIn("first-package", raised.exception.detail)
+        self.assertIn("second-package", raised.exception.detail)
+        self.assertNotIn(("run", (("apt-get", "install", "-y", absent), True)), host.calls)
+
+    def test_new_install_lines_pass(self) -> None:
+        absent = "absent-package"
+        commands = dict(apt_command_results([absent]))
+        rehearsal = ("apt-get", "-s", "install", "-y", absent)
+        commands[rehearsal] = completed(
+            rehearsal,
+            "Inst absent-package (99.0-fictitious local)\n"
+            "Inst new-dependency (99.0-fictitious local)\n"
+            "Conf absent-package (99.0-fictitious local)\n",
+        )
+        host = FakeHost(commands=commands)
+
+        apt_install(context(host), [absent])
+
+        self.assertIn(("run", (("apt-get", "install", "-y", absent), True)), host.calls)
+
+
+def armored_packet(packet: bytes) -> str:
+    return (
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n"
+        + base64.b64encode(packet).decode("ascii")
+        + "\n-----END PGP PUBLIC KEY BLOCK-----\n"
+    )
+
+
+def release_key_packets() -> bytes:
+    body = DOCKER_RELEASE_KEY.split("\n\n", 1)[1].split("\n=", 1)[0]
+    return base64.b64decode("".join(body.split()))
+
+
+FICTITIOUS_KEY_BODY = b"\x04fictitious public key"
+FICTITIOUS_KEY = armored_packet(
+    b"\xc6" + bytes([len(FICTITIOUS_KEY_BODY)]) + FICTITIOUS_KEY_BODY
+)
+
+
+class OpenPgpFingerprintTests(unittest.TestCase):
+    def test_release_key_matches_published_fingerprint(self) -> None:
+        self.assertEqual(openpgp_fingerprint(DOCKER_RELEASE_KEY), _KEY_FINGERPRINT)
+
+    def test_changed_base64_body_fails_armor_checksum(self) -> None:
+        start = DOCKER_RELEASE_KEY.index("\n\n") + 2
+        index = start + 30
+        changed = "A" if DOCKER_RELEASE_KEY[index] != "A" else "B"
+        text = DOCKER_RELEASE_KEY[:index] + changed + DOCKER_RELEASE_KEY[index + 1:]
+        with self.assertRaisesRegex(ValueError, "armor checksum mismatch"):
+            openpgp_fingerprint(text)
+
+    def test_non_key_and_empty_text_refuse(self) -> None:
+        for text in ("fictitious non-key text", ""):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "no armored public key block"):
+                openpgp_fingerprint(text)
+
+    def test_old_and_new_packet_lengths_and_armor_headers(self) -> None:
+        expected = hashlib.sha1(
+            b"\x99" + len(FICTITIOUS_KEY_BODY).to_bytes(2, "big") + FICTITIOUS_KEY_BODY
+        ).hexdigest().upper()
+        headers = [
+            b"\x98" + bytes([len(FICTITIOUS_KEY_BODY)]),
+            b"\x99" + len(FICTITIOUS_KEY_BODY).to_bytes(2, "big"),
+            b"\x9a" + len(FICTITIOUS_KEY_BODY).to_bytes(4, "big"),
+            b"\xc6" + bytes([len(FICTITIOUS_KEY_BODY)]),
+            b"\xc6\xff" + len(FICTITIOUS_KEY_BODY).to_bytes(4, "big"),
+        ]
+        for header in headers:
+            with self.subTest(header=header):
+                text = armored_packet(header + FICTITIOUS_KEY_BODY)
+                text = text.replace("BLOCK-----\n\n", "BLOCK-----\nComment: fictitious\n\n", 1)
+                self.assertEqual(openpgp_fingerprint(text), expected)
+        body = FICTITIOUS_KEY_BODY + b"x" * 200
+        packet = b"\xc6" + bytes([192, len(body) - 192]) + body
+        self.assertEqual(
+            openpgp_fingerprint(armored_packet(packet)),
+            hashlib.sha1(b"\x99" + len(body).to_bytes(2, "big") + body).hexdigest().upper(),
+        )
+
+    def test_invalid_packets_refuse_with_lowercase_reasons(self) -> None:
+        for packet, reason in (
+            (b"", "no openpgp packets"),
+            (b"\x00", "invalid packet header"),
+            (b"\xc6", "truncated packet length"),
+            (b"\xc6\xc0", "truncated packet length"),
+            (b"\xc6\xff\x00", "truncated packet length"),
+            (b"\x99\x00", "truncated packet length"),
+            (b"\xc6\xe0", "partial packet length"),
+            (b"\x9b", "indeterminate packet length"),
+            (b"\xcd\x01\x04", "first packet is not a public key"),
+            (b"\xc6\x00", "empty public key packet"),
+            (b"\xc6\x02\x04", "truncated packet body"),
+            (b"\xc6\x01\x05", "key version 5 is not v4"),
+        ):
+            with self.subTest(packet=packet), self.assertRaisesRegex(ValueError, reason):
+                openpgp_fingerprint(armored_packet(packet))
+
+    def test_release_key_with_anything_appended_refuses(self) -> None:
+        released = release_key_packets()
+        extra_key = b"\xc6" + bytes([len(FICTITIOUS_KEY_BODY)]) + FICTITIOUS_KEY_BODY
+        for text, reason in (
+            (armored_packet(released + extra_key), "more than one primary key"),
+            (armored_packet(released + b"\xc5\x01\x04"), "unexpected packet tag 5"),
+            (DOCKER_RELEASE_KEY + FICTITIOUS_KEY, "text after the armor block"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                openpgp_fingerprint(text)
+        self.assertEqual(openpgp_fingerprint(armored_packet(released)), _KEY_FINGERPRINT)
+
+    def test_invalid_armor_refuses(self) -> None:
+        for text, reason in (
+            (FICTITIOUS_KEY.replace("\n\n", "\n"), "invalid armor header"),
+            (FICTITIOUS_KEY.replace("-----END PGP PUBLIC KEY BLOCK-----", ""), "missing armor end"),
+            (FICTITIOUS_KEY.replace("\n\n", "\n\n!"), "invalid armor base64"),
+            (FICTITIOUS_KEY.replace("-----END", "=!!!!\n-----END"), "invalid armor base64"),
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, reason):
+                openpgp_fingerprint(text)
+
+
+class DockerKeyringVerificationTests(unittest.TestCase):
+    def test_downloaded_wrong_key_is_removed_before_source_or_apt(self) -> None:
+        partial = f"{_KEYRING}.partial"
+        host = FakeHost(files={partial: FICTITIOUS_KEY}, commands=docker_absent_commands())
+
+        with self.assertRaises(StepFailure) as raised:
+            DockerEngineStep().apply(context(host))
+
+        self.assertIn(partial, raised.exception.detail)
+        self.assertIn(_KEY_FINGERPRINT, raised.exception.detail)
+        self.assertIn(openpgp_fingerprint(FICTITIOUS_KEY), raised.exception.detail)
+        self.assertIn(str(_KEYRING), raised.exception.fix)
+        self.assertIn(_KEY_URL, raised.exception.fix)
+        self.assertNotIn(partial, host.files)
+        self.assertIn(("unlink", partial), host.calls)
+        self.assertNotIn(str(_KEYRING), host.files)
+        self.assertNotIn(str(_SOURCE), host.files)
+        self.assertFalse(any(argv[0] in {"mv", "apt-get"} for argv, _, _ in host.runs))
+
+    def test_downloaded_release_key_with_an_appended_key_is_never_moved(self) -> None:
+        partial = f"{_KEYRING}.partial"
+        host = FakeHost(
+            files={partial: DOCKER_RELEASE_KEY + FICTITIOUS_KEY}, commands=docker_absent_commands()
+        )
+
+        with self.assertRaises(StepFailure) as raised:
+            DockerEngineStep().apply(context(host))
+
+        self.assertIn("text after the armor block", raised.exception.detail)
+        self.assertNotIn(partial, host.files)
+        self.assertFalse(any(argv[0] in {"mv", "apt-get"} for argv, _, _ in host.runs))
+
+    def test_present_wrong_keyring_refuses_before_source_or_apt(self) -> None:
+        host = FakeHost(files={str(_KEYRING): FICTITIOUS_KEY}, commands=docker_absent_commands())
+
+        with self.assertRaises(StepFailure) as raised:
+            DockerEngineStep().apply(context(host))
+
+        self.assertIn(str(_KEYRING), raised.exception.detail)
+        self.assertIn(_KEY_FINGERPRINT, raised.exception.detail)
+        self.assertIn(openpgp_fingerprint(FICTITIOUS_KEY), raised.exception.detail)
+        self.assertNotIn(str(_SOURCE), host.files)
+        self.assertFalse(any(argv[0] in {"wget", "mv", "apt-get"} for argv, _, _ in host.runs))
+
+    def test_present_right_keyring_proceeds_before_source_and_apt(self) -> None:
+        files = docker_recipe_files(docker_policy())
+        del files[str(_SOURCE)]
+        host = FakeHost(files=files, commands=docker_absent_commands())
+
+        DockerEngineStep().apply(context(host))
+
+        self.assertEqual(host.files[str(_SOURCE)], _REPO)
+        self.assertIn(("run", (("apt-get", "update"), True)), host.calls)
+        self.assertFalse(any(argv[0] in {"wget", "mv"} for argv, _, _ in host.runs))
+
+    def test_keyring_read_and_parse_failures_name_expected_fingerprint_and_fix(self) -> None:
+        for files, reason in (({}, str(_KEYRING)), ({str(_KEYRING): "non-key text"}, "no armored public key block")):
+            with self.subTest(files=files), self.assertRaises(StepFailure) as raised:
+                _verify_keyring(context(FakeHost(files=files)), str(_KEYRING))
+            self.assertIn(str(_KEYRING), raised.exception.detail)
+            self.assertIn(_KEY_FINGERPRINT, raised.exception.detail)
+            self.assertIn(reason, raised.exception.detail)
+            self.assertIn(str(_KEYRING), raised.exception.fix)
+            self.assertIn(_KEY_URL, raised.exception.fix)
+
+    def test_present_sufficient_docker_skips_wrong_keyring(self) -> None:
+        files = docker_recipe_files(docker_policy())
+        files[str(_KEYRING)] = FICTITIOUS_KEY
+        host = FakeHost(files=files, commands={**docker_commands(), **docker_package_commands()})
+
+        DockerEngineStep().apply(context(host))
+
+        self.assertNotIn(("read_text", str(_KEYRING)), host.calls)
+
+
 class DockerKeyringOrderTests(unittest.TestCase):
     def test_apply_fetches_keyring_before_writing_the_source_entry(self) -> None:
-        gpg = "/etc/apt/keyrings/gideon-docker.asc"
-        wget = ("wget", "-qO", f"{gpg}.partial", "https://download.docker.com/linux/ubuntu/gpg")
+        gpg = os.fspath(_KEYRING)
+        wget = ("wget", "-qO", f"{gpg}.partial", _KEY_URL)
         move = ("mv", "-f", f"{gpg}.partial", gpg)
         commands: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {
             wget: completed(wget),
             move: completed(move),
         }
+        docker_probe = ("docker", "--version")
+        commands[docker_probe] = subprocess.CompletedProcess(
+            list(docker_probe), 1, "", "not found"
+        )
+        commands[_JOURNALD_CAT] = docker_commands()[_JOURNALD_CAT]
+        commands[_CONTAINERD_DUMP] = containerd_dump(_CONTAINERD_DEFAULT_ROOT)
+        commands.update(dict(apt_command_results(_PACKAGES)))
         for argv in (
-            ("apt-get", "update"),
-            ("apt-get", "install", "-y", "docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin", "docker-compose-plugin"),
             ("systemctl", "restart", "systemd-journald"),
             ("systemctl", "enable", "--now", "containerd"),
             ("systemctl", "restart", "containerd"),
@@ -847,7 +2121,7 @@ class DockerKeyringOrderTests(unittest.TestCase):
             ("systemctl", "restart", "docker"),
         ):
             commands[argv] = completed(argv)
-        host = FakeHost(commands=commands)
+        host = FakeHost(commands=commands, files={f"{gpg}.partial": DOCKER_RELEASE_KEY})
         DockerEngineStep().apply(context(host))
         fetch_index = host.calls.index(("run", (wget, True)))
         write_index = next(
@@ -855,101 +2129,790 @@ class DockerKeyringOrderTests(unittest.TestCase):
             for index, call in enumerate(host.calls)
             if call[0] == "write_text"
             and isinstance(call[1], tuple)
-            and call[1][0] == "/etc/apt/sources.list.d/gideon-docker.list"
+            and call[1][0] == os.fspath(_SOURCE)
         )
         self.assertLess(fetch_index, write_index)
 
 
 class NvidiaStepTests(unittest.TestCase):
-    def test_driver_disposition_ladder(self) -> None:
-        step = NvidiaDriverStep()
-        missing = FakeHost()
+    """Driver and toolkit outcomes over package, module, apt-source, and CDI readings."""
+
+    def test_absent_driver_refuses_before_legacy_unlinks(self) -> None:
+        pinning = f"nvidia-driver-pinning-{HOST_LOCK.driver.branch}"
+        driver = HOST_LOCK.driver.package
+        legacy_entry = f"deb [signed-by={_LEGACY_KEYRING}] {CUDA_REPOSITORY}/ /\n"
+        commands = nvidia_install_commands(pinning, driver)
+        commands[DOCKER_PS_ARGV] = completed(DOCKER_PS_ARGV, "other-box\tother-project\n")
+        host = nvidia_driver_host(
+            files={str(_LEGACY_SOURCE): legacy_entry}, commands=commands
+        )
+
+        with self.assertRaises(StepFailure) as raised:
+            NvidiaDriverStep().apply(context(host))
+
+        self.assertIn(
+            "installing the NVIDIA driver, which needs a reboot reaches every container",
+            raised.exception.detail,
+        )
+        self.assertIn("project other-project (other-box)", raised.exception.detail)
+        self.assertIn("--acknowledge-disruption", raised.exception.fix)
+        self.assertIn(str(_LEGACY_SOURCE), host.files)
+        assert_nvidia_read_only(self, host)
+
+    def test_acknowledged_driver_install_skips_container_listing(self) -> None:
+        pinning = f"nvidia-driver-pinning-{HOST_LOCK.driver.branch}"
+        driver = HOST_LOCK.driver.package
+        legacy_entry = f"deb [signed-by={_LEGACY_KEYRING}] {CUDA_REPOSITORY}/ /\n"
+        host = nvidia_driver_host(
+            files={str(_LEGACY_SOURCE): legacy_entry},
+            commands=nvidia_install_commands(pinning, driver),
+        )
+
+        NvidiaDriverStep().apply(
+            replace(context(host), disruption_acknowledged=True)
+        )
+
+        runs = [argv for argv, _, _ in host.runs]
+        self.assertNotIn(DOCKER_VERSION_ARGV, runs)
+        self.assertNotIn(DOCKER_ACTIVE_ARGV, runs)
+        self.assertNotIn(DOCKER_PS_ARGV, runs)
+        self.assertNotIn(str(_LEGACY_SOURCE), host.files)
+        self.assertIn(("apt-get", "install", "-y", driver), runs)
+
+    def test_open_driver_from_other_packaging_at_or_above_floor_is_accepted(self) -> None:
         branch = HOST_LOCK.driver.branch
-        self.assertEqual(step.check(context(missing)).disposition, Disposition.DRIFT)
+        package = "nvidia-driver-fictitious-open"
+        for version in (f"{branch}.0.0-fictitious", f"{int(branch) + 1}.0.0-fictitious"):
+            with self.subTest(version=version):
+                host = nvidia_driver_host(
+                    loaded_version=version,
+                    disk_version=version,
+                    packages={package: version},
+                )
+                result = NvidiaDriverStep().check(context(host))
+                self.assertEqual(result.disposition, Disposition.CONVERGED, result.detail)
+                self.assertIn(version, result.detail)
+                self.assertIn(package, result.detail)
+                self.assertIn("not the recipe's", result.detail)
+                assert_nvidia_read_only(self, host)
 
-        legacy = FakeHost(files={"/etc/apt/sources.list.d/gideon-nvidia.list": "dead\n"})
-        legacy_result = step.check(context(legacy))
-        self.assertEqual(legacy_result.disposition, Disposition.DRIFT)
-        self.assertIn("legacy gideon-nvidia", legacy_result.detail)
+    def test_loaded_module_without_modinfo_is_accepted_and_reported(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        host = nvidia_driver_host(loaded_version=version)
+        result = NvidiaDriverStep().check(context(host))
+        self.assertEqual(result.disposition, Disposition.CONVERGED, result.detail)
+        self.assertIn("no package", result.detail)
+        self.assertIn("installed module's version could not be read", result.detail)
+        assert_nvidia_read_only(self, host)
 
-        files = {"/usr/share/keyrings/cuda-archive-keyring.gpg": "keyring"}
-        keyring, keyring_output = package_result("cuda-keyring", "1.1-1")
-        package, package_output = package_result(
-            "nvidia-open", f"{branch}.71.05-1ubuntu1", status="hold ok"
+    def test_short_driver_refuses_before_any_write_in_check_and_apply(self) -> None:
+        branch = HOST_LOCK.driver.branch
+        version = f"{int(branch) - 1}.0.0-fictitious"
+        package = "nvidia-driver-fictitious-open"
+        host = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={package: version},
+            files={str(_LEGACY_SOURCE): f"deb [signed-by={_LEGACY_KEYRING}] {CUDA_REPOSITORY}/ /\n"},
         )
-        pinning, pinning_output = package_result(
-            f"nvidia-driver-pinning-{branch}", f"{branch}-1ubuntu1"
+        step = NvidiaDriverStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+        self.assertIn(version, checked.detail)
+        self.assertIn(branch, checked.detail)
+        self.assertIn(package, checked.detail)
+        self.assertIn("announced maintenance window", checked.fix)
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual((raised.exception.detail, raised.exception.fix), (checked.detail, checked.fix))
+        assert_nvidia_read_only(self, host)
+        self.assertIn(str(_LEGACY_SOURCE), host.files)
+
+    def test_closed_loaded_or_installed_module_refuses(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        package = "nvidia-driver-fictitious-open"
+        for loaded, disk, loaded_closed, disk_open in (
+            (version, None, True, True),
+            (None, version, False, False),
+        ):
+            with self.subTest(loaded=loaded, disk=disk):
+                host = nvidia_driver_host(
+                    loaded_version=loaded,
+                    disk_version=disk,
+                    loaded_closed=loaded_closed,
+                    disk_open=disk_open,
+                    packages={package: version},
+                )
+                step = NvidiaDriverStep()
+                checked = step.check(context(host))
+                self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+                self.assertIn("closed kernel modules", checked.detail)
+                self.assertIn(package, checked.detail)
+                self.assertIn("open kernel modules", checked.fix)
+                with self.assertRaises(StepFailure) as raised:
+                    step.apply(context(host))
+                self.assertEqual(raised.exception.detail, checked.detail)
+                assert_nvidia_read_only(self, host)
+
+    def test_loaded_installed_module_mismatch_requires_window_reboot(self) -> None:
+        branch = HOST_LOCK.driver.branch
+        floor = f"{branch}.0.0-fictitious"
+        older = f"{int(branch) - 1}.0.0-fictitious"
+        newer = f"{int(branch) + 1}.0.0-fictitious"
+        for loaded, disk, loaded_closed in (
+            (floor, newer, False),
+            (older, floor, False),
+            (floor, floor, True),
+        ):
+            with self.subTest(loaded=loaded, disk=disk, loaded_closed=loaded_closed):
+                host = nvidia_driver_host(
+                    loaded_version=loaded,
+                    disk_version=disk,
+                    loaded_closed=loaded_closed,
+                    packages={"nvidia-driver-fictitious-open": disk},
+                )
+                result = NvidiaDriverStep().check(context(host))
+                self.assertEqual(result.disposition, Disposition.REBOOT_REQUIRED, result.detail)
+                self.assertIn(loaded, result.detail)
+                self.assertIn(disk, result.detail)
+                self.assertIn("announced maintenance window", result.fix)
+                if loaded_closed:
+                    self.assertIn("loaded module is closed", result.detail)
+                    self.assertIn("installed module is open", result.detail)
+                assert_nvidia_read_only(self, host)
+
+    def test_installed_short_module_refuses_despite_sufficient_loaded_one(self) -> None:
+        branch = HOST_LOCK.driver.branch
+        loaded = f"{branch}.0.0-fictitious"
+        disk = f"{int(branch) - 1}.0.0-fictitious"
+        host = nvidia_driver_host(loaded_version=loaded, disk_version=disk)
+        step = NvidiaDriverStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+        self.assertIn(disk, checked.detail)
+        self.assertIn(branch, checked.detail)
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual(raised.exception.detail, checked.detail)
+        assert_nvidia_read_only(self, host)
+
+    def test_driver_package_without_module_refuses_and_names_kernel(self) -> None:
+        package = "nvidia-driver-fictitious-open"
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        host = nvidia_driver_host(packages={package: version})
+        step = NvidiaDriverStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+        self.assertIn(package, checked.detail)
+        self.assertIn("0.0.0-fictitious", checked.detail)
+        self.assertIn("dkms autoinstall", checked.fix)
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual(raised.exception.detail, checked.detail)
+        assert_nvidia_read_only(self, host)
+
+    def test_pinning_package_alone_resumes_driver_install(self) -> None:
+        branch = HOST_LOCK.driver.branch
+        pinning = f"nvidia-driver-pinning-{branch}"
+        driver = HOST_LOCK.driver.package
+        host = nvidia_driver_host(
+            packages={pinning: "1.0-fictitious"},
+            commands=nvidia_install_commands(driver),
         )
-        hold = ("apt-mark", "showhold")
-        lsmod = ("lsmod",)
-        commands = {
-            keyring: keyring_output,
-            package: package_output,
-            pinning: pinning_output,
-            hold: completed(hold, "nvidia-open\n"),
-            lsmod: completed(lsmod, "nouveau 12345 0\n"),
+        step = NvidiaDriverStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertIn("driver is not installed", checked.detail)
+        step.apply(context(host))
+        runs = [argv for argv, _, _ in host.runs]
+        self.assertNotIn(("apt-get", "install", "-y", pinning), runs)
+        self.assertIn(("apt-get", "install", "-y", driver), runs)
+        self.assertIn(("apt-mark", "hold", driver), runs)
+
+    def test_absent_driver_installs_keyring_before_packages_and_heals_legacy(self) -> None:
+        branch = HOST_LOCK.driver.branch
+        pinning = f"nvidia-driver-pinning-{branch}"
+        driver = HOST_LOCK.driver.package
+        version = f"{branch}.0.0-fictitious"
+        legacy_entry = f"deb [signed-by={_LEGACY_KEYRING}] {CUDA_REPOSITORY}/ /\n"
+        host = nvidia_driver_host(
+            files={str(_LEGACY_SOURCE): legacy_entry},
+            commands=nvidia_install_commands(pinning, driver),
+        )
+        step = NvidiaDriverStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertIn("legacy", checked.detail)
+        step.apply(context(host))
+        runs = [argv for argv, _, _ in host.runs]
+        deb_install = ("dpkg", "-i", "--force-confmiss", str(_DEB_TMP))
+        pinning_install = ("apt-get", "install", "-y", pinning)
+        driver_install = ("apt-get", "install", "-y", driver)
+        self.assertNotIn(str(_LEGACY_SOURCE), host.files)
+        self.assertLess(host.calls.index(("unlink", str(_LEGACY_SOURCE))), host.calls.index(("run", (deb_install, True))))
+        self.assertLess(runs.index(deb_install), runs.index(pinning_install))
+        self.assertLess(runs.index(pinning_install), runs.index(driver_install))
+        self.assertIn(("apt-mark", "hold", driver), runs)
+        self.assertEqual([call for call in host.calls if call[0] == "write_text"], [])
+
+        converged = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={pinning: "1.0-fictitious", driver: version, "cuda-keyring": "1.0-fictitious"},
+            held=True,
+            files={CUDA_SOURCE: CUDA_ENTRY, str(_KEYRING_FILE): "keyring"},
+        )
+        host.files.update(converged.files)
+        host.commands.update(converged.commands)
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+        prior = len(host.runs)
+        step.apply(context(host))
+        self.assertFalse(any(argv[0] in {"apt-get", "dpkg", "wget", "mv"} for argv, _, _ in host.runs[prior:]))
+
+    def test_installed_keyring_without_its_source_is_reinstalled_with_the_source(self) -> None:
+        driver = HOST_LOCK.driver.package
+        pinning = f"nvidia-driver-pinning-{HOST_LOCK.driver.branch}"
+        host = nvidia_driver_host(
+            packages={"cuda-keyring": "1.0-fictitious"},
+            files={str(_KEYRING_FILE): "keyring"},
+            commands=nvidia_install_commands(pinning, driver),
+        )
+        NvidiaDriverStep().apply(context(host))
+        runs = [argv for argv, _, _ in host.runs]
+        deb_install = ("dpkg", "-i", "--force-confmiss", str(_DEB_TMP))
+        self.assertLess(runs.index(deb_install), runs.index(("apt-get", "install", "-y", driver)))
+
+    def test_recipe_driver_repairs_hold_only_and_then_converges(self) -> None:
+        driver = HOST_LOCK.driver.package
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        hold = ("apt-mark", "hold", driver)
+        host = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={driver: version},
+            commands={hold: completed(hold)},
+        )
+        step = NvidiaDriverStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertIn("not held", checked.detail)
+        self.assertIn("apt-mark", checked.fix)
+        step.apply(context(host))
+        self.assertIn(("run", (hold, True)), host.calls)
+        self.assertFalse(any(argv[0] in {"apt-get", "dpkg", "wget"} for argv, _, _ in host.runs))
+        self.assertNotIn(DOCKER_VERSION_ARGV, [argv for argv, _, _ in host.runs])
+        self.assertNotIn(DOCKER_PS_ARGV, [argv for argv, _, _ in host.runs])
+        host.commands[("apt-mark", "showhold")] = completed(("apt-mark", "showhold"), f"{driver}\n")
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+        prior = len(host.runs)
+        step.apply(context(host))
+        self.assertNotIn(hold, [argv for argv, _, _ in host.runs[prior:]])
+
+    def test_two_cuda_entries_refuse_both_steps_before_any_write(self) -> None:
+        branch = HOST_LOCK.driver.branch
+        version = f"{branch}.0.0-fictitious"
+        other_path = "/etc/apt/sources.list.d/fictitious-second-cuda.list"
+        sources = {
+            CUDA_SOURCE: CUDA_ENTRY,
+            other_path: f"deb [signed-by=/keys/fictitious.gpg] {CUDA_REPOSITORY}/ /\n",
         }
-        reboot = FakeHost(files=files, commands=commands)
-        self.assertEqual(step.check(context(reboot)).disposition, Disposition.REBOOT_REQUIRED)
+        for loaded in (None, version):
+            for step in (NvidiaDriverStep(), NvidiaToolkitStep()):
+                with self.subTest(loaded=loaded, step=step.name):
+                    host = nvidia_driver_host(
+                        loaded_version=loaded,
+                        disk_version=loaded,
+                        files=sources,
+                    )
+                    checked = step.check(context(host))
+                    self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+                    self.assertIn("2 apt sources", checked.detail)
+                    self.assertIn(CUDA_SOURCE, checked.detail)
+                    self.assertIn(other_path, checked.detail)
+                    self.assertIn("Keep one apt source", checked.fix)
+                    with self.assertRaises(StepFailure) as raised:
+                        step.apply(context(host))
+                    self.assertEqual(raised.exception.detail, checked.detail)
+                    assert_nvidia_read_only(self, host)
 
-        commands[lsmod] = completed(lsmod, "nvidia 12345 0\n")
-        live = FakeHost(files={**files, "/proc/driver/nvidia": ""}, commands=commands)
-        self.assertEqual(step.check(context(live)).disposition, Disposition.CONVERGED)
+    def test_unreadable_cuda_sources_refuse_both_steps_before_drift(self) -> None:
+        source_dir = "/etc/apt/sources.list.d"
+        for step in (NvidiaDriverStep(), NvidiaToolkitStep()):
+            with self.subTest(step=step.name):
+                host = PermissionErrorHost(source_dir)
+                checked = step.check(context(host))
+                self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+                self.assertIn(source_dir, checked.detail)
+                self.assertIn("Repair", checked.fix)
+                with self.assertRaises(StepFailure) as raised:
+                    step.apply(context(host))
+                self.assertEqual(raised.exception.detail, checked.detail)
+                assert_nvidia_read_only(self, host)
 
-    def test_driver_apply_installs_keyring_deb_and_heals_legacy_source(self) -> None:
-        host = FakeHost(
-            files={"/etc/apt/sources.list.d/gideon-nvidia.list": "dead\n"},
-        )
-        ctx = context(host)
-        deb = "/var/tmp/gideon-cuda-keyring.deb"
-        url = (
-            "https://developer.download.nvidia.com/compute/cuda/repos/"
-            f"{ctx.lock.driver.repo}/{ctx.lock.driver.keyring_deb}"
-        )
-        wget = ("wget", "-qO", f"{deb}.partial", url)
-        move = ("mv", "-f", f"{deb}.partial", deb)
-        sha = ("sha256sum", deb)
-        dpkg = ("dpkg", "-i", deb)
-        update = ("apt-get", "update")
-        pinning = ("apt-get", "install", "-y", f"nvidia-driver-pinning-{ctx.lock.driver.branch}")
-        install = ("apt-get", "install", "-y", "nvidia-open")
-        hold = ("apt-mark", "hold", "nvidia-open")
-        host.commands.update(
-            {
-                wget: completed(wget),
-                move: completed(move),
-                sha: completed(sha, f"{ctx.lock.driver.keyring_sha256}  {deb}\n"),
-                dpkg: completed(dpkg),
-                update: completed(update),
-                pinning: completed(pinning),
-                install: completed(install),
-                hold: completed(hold),
-            }
-        )
-        NvidiaDriverStep().apply(ctx)
-        self.assertIn(("unlink", "/etc/apt/sources.list.d/gideon-nvidia.list"), host.calls)
-        self.assertIn(("run", (dpkg, True)), host.calls)
-        self.assertIn(("run", (install, True)), host.calls)
-        writes = [call for call in host.calls if call[0] == "write_text"]
-        self.assertEqual(writes, [])
+    def test_foreign_source_refuses_only_when_recipe_must_install(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        foreign_path = "/etc/apt/sources.list.d/fictitious-cuda.list"
+        sources = {foreign_path: f"deb [signed-by=/keys/fictitious.gpg] {CUDA_REPOSITORY}/ /\n"}
+        for step, loaded, packages, named_package in (
+            (NvidiaDriverStep(), None, {}, HOST_LOCK.driver.package),
+            (NvidiaToolkitStep(), version, {}, TOOLKIT_PACKAGE),
+        ):
+            with self.subTest(absent=step.name):
+                host = nvidia_driver_host(loaded_version=loaded, disk_version=loaded, packages=packages, files=sources)
+                checked = step.check(context(host))
+                self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+                self.assertIn(foreign_path, checked.detail)
+                self.assertIn(named_package, checked.fix)
+                with self.assertRaises(StepFailure) as raised:
+                    step.apply(context(host))
+                self.assertEqual(raised.exception.detail, checked.detail)
+                assert_nvidia_read_only(self, host)
 
-    def test_toolkit_is_blocked_until_driver_is_loaded(self) -> None:
-        result = NvidiaToolkitStep().check(context(FakeHost()))
+        driver = nvidia_driver_host(loaded_version=version, disk_version=version, files=sources)
+        driver_result = NvidiaDriverStep().check(context(driver))
+        self.assertEqual(driver_result.disposition, Disposition.CONVERGED)
+        self.assertIn(foreign_path, driver_result.detail)
+        assert_nvidia_read_only(self, driver)
+
+        enabled = ("systemctl", "is-enabled", "nvidia-persistenced")
+        policy = _TOOLKIT_POLICY
+        toolkit = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={TOOLKIT_PACKAGE: HOST_LOCK.minimums.toolkit},
+            files={**sources, CDI_PATH: "fictitious spec"},
+            commands={
+                enabled: completed(enabled, "enabled\n"),
+                policy: completed(policy),
+                **nvidia_generate_commands("fictitious spec"),
+            },
+        )
+        toolkit_result = NvidiaToolkitStep().check(context(toolkit))
+        self.assertEqual(toolkit_result.disposition, Disposition.CONVERGED)
+        self.assertIn(foreign_path, toolkit_result.detail)
+        assert_nvidia_read_only(self, toolkit)
+
+    def test_recipe_path_with_foreign_entry_is_reported_or_refused(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        foreign = f"deb [signed-by=/keys/fictitious.gpg] {CUDA_REPOSITORY}/ /\n"
+        present = nvidia_driver_host(loaded_version=version, disk_version=version, files={CUDA_SOURCE: foreign})
+        result = NvidiaDriverStep().check(context(present))
+        self.assertEqual(result.disposition, Disposition.CONVERGED)
+        self.assertIn(f"source {CUDA_SOURCE} is not the recipe's entry", result.detail)
+        absent = nvidia_driver_host(files={CUDA_SOURCE: foreign})
+        checked = NvidiaDriverStep().check(context(absent))
+        self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+        self.assertIn(CUDA_SOURCE, checked.detail)
+        with self.assertRaises(StepFailure):
+            NvidiaDriverStep().apply(context(absent))
+        assert_nvidia_read_only(self, absent)
+
+    def test_legacy_entry_beside_recipe_is_healed_without_install(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        legacy = f"deb [signed-by={_LEGACY_KEYRING}] {CUDA_REPOSITORY}/ /\n"
+        host = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={HOST_LOCK.driver.package: version},
+            held=True,
+            files={CUDA_SOURCE: CUDA_ENTRY, str(_LEGACY_SOURCE): legacy},
+        )
+        step = NvidiaDriverStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertIn("legacy", checked.detail)
+        step.apply(context(host))
+        self.assertNotIn(str(_LEGACY_SOURCE), host.files)
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+        self.assertFalse(any(argv[0] in {"apt-get", "dpkg", "wget"} for argv, _, _ in host.runs))
+
+    def test_occupied_recipe_path_refuses_only_an_install(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        occupied = {CUDA_SOURCE: "deb https://other.example.test/ubuntu stable main\n"}
+        for step, loaded in ((NvidiaDriverStep(), None), (NvidiaToolkitStep(), version)):
+            with self.subTest(step=step.name):
+                host = nvidia_driver_host(loaded_version=loaded, disk_version=loaded, files=occupied)
+                checked = step.check(context(host))
+                self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+                self.assertIn(CUDA_SOURCE, checked.detail)
+                self.assertIn("no enabled entry", checked.detail)
+                with self.assertRaises(StepFailure) as raised:
+                    step.apply(context(host))
+                self.assertEqual(raised.exception.detail, checked.detail)
+                assert_nvidia_read_only(self, host)
+        present = nvidia_driver_host(loaded_version=version, disk_version=version, files=occupied)
+        self.assertEqual(NvidiaDriverStep().check(context(present)).disposition, Disposition.CONVERGED)
+
+    def test_toolkit_waits_for_a_loaded_driver(self) -> None:
+        host = nvidia_driver_host()
+        result = NvidiaToolkitStep().check(context(host))
         self.assertEqual(result.disposition, Disposition.PENDING_INPUT)
+        self.assertIn("driver must be loaded", result.detail)
         self.assertIn("docs/runbooks/install-upgrade.md §1", result.fix)
+        assert_nvidia_read_only(self, host)
+
+    def test_absent_toolkit_installs_keyring_before_package(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        enable = ("systemctl", "enable", "--now", "nvidia-persistenced")
+        commands = nvidia_install_commands(TOOLKIT_PACKAGE)
+        commands.update({enable: completed(enable), **nvidia_generate_commands("fictitious spec")})
+        host = nvidia_driver_host(loaded_version=version, disk_version=version, commands=commands)
+        step = NvidiaToolkitStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertIn(TOOLKIT_PACKAGE, checked.detail)
+        step.apply(context(host))
+        runs = [argv for argv, _, _ in host.runs]
+        deb_install = ("dpkg", "-i", "--force-confmiss", str(_DEB_TMP))
+        toolkit_install = ("apt-get", "install", "-y", TOOLKIT_PACKAGE)
+        self.assertLess(runs.index(deb_install), runs.index(("apt-get", "update")))
+        self.assertLess(runs.index(("apt-get", "-s", "install", "-y", TOOLKIT_PACKAGE)), runs.index(toolkit_install))
+        self.assertLess(runs.index(deb_install), runs.index(toolkit_install))
+        self.assertNotIn(CDI_PATH, host.files)
+        self.assertNotIn(CDI_READ, runs[:runs.index(toolkit_install)])
+        self.assertLess(runs.index(toolkit_install), runs.index(CDI_WRITE))
+        self.assertIn(("run", (CDI_READ, False)), host.calls)
+        self.assertIn(("run", (CDI_WRITE, True)), host.calls)
+
+    def test_short_toolkit_refuses_before_any_write(self) -> None:
+        floor = HOST_LOCK.minimums.toolkit
+        version = f"{int(floor.split('.')[0]) - 1}.0.0-fictitious"
+        loaded = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        host = nvidia_driver_host(
+            loaded_version=loaded,
+            disk_version=loaded,
+            packages={TOOLKIT_PACKAGE: version},
+        )
+        step = NvidiaToolkitStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+        self.assertIn(version, checked.detail)
+        self.assertIn(floor, checked.detail)
+        self.assertIn(f"Upgrade {TOOLKIT_PACKAGE} to at least {floor}", checked.fix)
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual((raised.exception.detail, raised.exception.fix), (checked.detail, checked.fix))
+        assert_nvidia_read_only(self, host)
+
+    def test_toolkit_service_and_cdi_drift_then_converge(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        enabled = ("systemctl", "is-enabled", "nvidia-persistenced")
+        enable = ("systemctl", "enable", "--now", "nvidia-persistenced")
+        fresh = "kind: fictitious CDI\nname: GPU-00000000-0000-0000-0000-000000000001\n"
+        host = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={TOOLKIT_PACKAGE: HOST_LOCK.minimums.toolkit},
+            commands={enable: completed(enable), **nvidia_generate_commands(fresh)},
+        )
+        step = NvidiaToolkitStep()
+        service = step.check(context(host))
+        self.assertEqual(service.disposition, Disposition.DRIFT)
+        self.assertIn("not enabled", service.detail)
+        step.apply(context(host))
+        self.assertIn(("run", (enable, True)), host.calls)
+        self.assertEqual(host.runs[-1][0], CDI_WRITE)
+        host.commands[enabled] = completed(enabled, "enabled\n")
+        cdi = step.check(context(host))
+        self.assertEqual(cdi.disposition, Disposition.DRIFT)
+        self.assertIn("CDI specification is missing", cdi.detail)
+        step.apply(context(host))
+        self.assertEqual(host.runs[-1][0], CDI_WRITE)
+        host.files[CDI_PATH] = fresh.replace("fictitious CDI", "old fictitious CDI")
+        stale = step.check(context(host))
+        self.assertEqual(stale.disposition, Disposition.DRIFT)
+        self.assertEqual(
+            stale.detail,
+            "the NVIDIA CDI specification differs from a fresh generate "
+            "(a driver, toolkit, or device change)",
+        )
+        step.apply(context(host))
+        self.assertEqual(host.runs[-1][0], CDI_WRITE)
+        host.files[CDI_PATH] = fresh
+        host.commands[_TOOLKIT_POLICY] = completed(_TOOLKIT_POLICY)
+        converged = step.check(context(host))
+        self.assertEqual(converged.disposition, Disposition.CONVERGED)
+        self.assertIn("toolkit and CDI are current", converged.detail)
+        self.assertEqual([argv for argv, _, _ in host.runs].count(CDI_WRITE), 3)
+
+    def test_toolkit_regenerates_spec_naming_other_cards(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        enabled = ("systemctl", "is-enabled", "nvidia-persistenced")
+        enable = ("systemctl", "enable", "--now", "nvidia-persistenced")
+        disk_cards = (
+            "GPU-00000000-0000-0000-0000-000000000001",
+            "GPU-00000000-0000-0000-0000-000000000002",
+        )
+        fresh_cards = (
+            "GPU-00000000-0000-0000-0000-000000000003",
+            "GPU-00000000-0000-0000-0000-000000000004",
+        )
+        disk = f"name: '{disk_cards[1]}'\nname: {disk_cards[0]}\n"
+        fresh = f'name: "{fresh_cards[1]}"\nname: {fresh_cards[0]}\n'
+        host = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={TOOLKIT_PACKAGE: HOST_LOCK.minimums.toolkit},
+            files={CDI_PATH: disk},
+            commands={
+                enabled: completed(enabled, "enabled\n"),
+                enable: completed(enable),
+                **nvidia_generate_commands(fresh),
+            },
+        )
+        step = NvidiaToolkitStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertEqual(
+            checked.detail,
+            "the NVIDIA CDI specification names different cards "
+            f"(on disk: {', '.join(disk_cards)}; fresh: {', '.join(fresh_cards)})",
+        )
+        self.assertIn("Generate the NVIDIA CDI specification", checked.fix)
+        self.assertNotIn(CDI_WRITE, [argv for argv, _, _ in host.runs])
+        step.apply(context(host))
+        self.assertEqual([argv for argv, _, _ in host.runs][-2:], [CDI_READ, CDI_WRITE])
+        self.assertIn(("run", (CDI_WRITE, True)), host.calls)
+
+    def test_current_spec_survives_service_enable_without_regeneration(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        enabled = ("systemctl", "is-enabled", "nvidia-persistenced")
+        enable = ("systemctl", "enable", "--now", "nvidia-persistenced")
+        fresh = "name: GPU-00000000-0000-0000-0000-000000000001\n"
+        host = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={TOOLKIT_PACKAGE: HOST_LOCK.minimums.toolkit},
+            files={CDI_PATH: fresh},
+            commands={enable: completed(enable), **nvidia_generate_commands(fresh)},
+        )
+        step = NvidiaToolkitStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertIn("not enabled", checked.detail)
+        step.apply(context(host))
+        self.assertIn(("run", (enable, True)), host.calls)
+        self.assertIn(CDI_READ, [argv for argv, _, _ in host.runs])
+        self.assertNotIn(CDI_WRITE, [argv for argv, _, _ in host.runs])
+        self.assertEqual(host.files[CDI_PATH], fresh)
+        host.commands[enabled] = completed(enabled, "enabled\n")
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_stale_spec_with_same_cards_names_content_change(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        enabled = ("systemctl", "is-enabled", "nvidia-persistenced")
+        card = "GPU-00000000-0000-0000-0000-000000000001"
+        fresh = f"name: {card}\ncontainerEdits: fictitious-new\n"
+        disk = f"name: {card}\ncontainerEdits: fictitious-old\n"
+        host = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={TOOLKIT_PACKAGE: HOST_LOCK.minimums.toolkit},
+            files={CDI_PATH: disk},
+            commands={
+                enabled: completed(enabled, "enabled\n"),
+                **nvidia_generate_commands(fresh),
+            },
+        )
+        checked = NvidiaToolkitStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertEqual(
+            checked.detail,
+            "the NVIDIA CDI specification differs from a fresh generate "
+            "(a driver, toolkit, or device change)",
+        )
+        self.assertNotIn(card, checked.detail)
+
+    def test_failed_generate_refuses_with_last_diagnostic_before_cdi_write(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        enabled = ("systemctl", "is-enabled", "nvidia-persistenced")
+        enable = ("systemctl", "enable", "--now", "nvidia-persistenced")
+        diagnostic = "fictitious toolkit cannot inspect cards"
+        host = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={TOOLKIT_PACKAGE: HOST_LOCK.minimums.toolkit},
+            files={CDI_PATH: "fictitious prior spec"},
+            commands={
+                enabled: completed(enabled, "enabled\n"),
+                enable: completed(enable),
+                **nvidia_generate_commands("fictitious fresh spec", diagnostic=diagnostic),
+            },
+        )
+        step = NvidiaToolkitStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+        self.assertEqual(checked.detail, f"nvidia-ctk cdi generate failed: {diagnostic}")
+        self.assertNotIn("discovering", checked.detail)
+        self.assertIn("Repair the NVIDIA container toolkit", checked.fix)
+        assert_nvidia_read_only(self, host)
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual(
+            (raised.exception.detail, raised.exception.fix),
+            (checked.detail, checked.fix),
+        )
+        self.assertNotIn(CDI_WRITE, [argv for argv, _, _ in host.runs])
+        self.assertEqual(host.files[CDI_PATH], "fictitious prior spec")
+
+    def test_unreadable_cdi_spec_is_drift_and_regenerated(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        enabled = ("systemctl", "is-enabled", "nvidia-persistenced")
+        enable = ("systemctl", "enable", "--now", "nvidia-persistenced")
+        fresh = "name: GPU-00000000-0000-0000-0000-000000000001\n"
+        setup = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={TOOLKIT_PACKAGE: HOST_LOCK.minimums.toolkit},
+            files={CDI_PATH: "fictitious unreadable spec"},
+            commands={
+                enabled: completed(enabled, "enabled\n"),
+                enable: completed(enable),
+                **nvidia_generate_commands(fresh),
+            },
+        )
+        host = UnreadableCdiHost(files=setup.files, commands=setup.commands)
+        step = NvidiaToolkitStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertIn("fictitious CDI read error", checked.detail)
+        self.assertIn("Generate the NVIDIA CDI specification", checked.fix)
+        assert_nvidia_read_only(self, host)
+        step.apply(context(host))
+        self.assertIn(("run", (CDI_WRITE, True)), host.calls)
+
+    def test_real_toolkit_step_is_skipped_on_no_gpu_host_without_commands(self) -> None:
+        host = baseline_host()
+        host.files["/etc/gideon/no-gpu"] = ""
+        args = type("Arguments", (), {"only": None, "dry_run": False, "list": False})()
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = run_provision(args, host=host, lock_path=LOCK, steps=[NvidiaToolkitStep()])
+        self.assertEqual(code, 0)
+        self.assertIn("nvidia-toolkit: skipped — no-GPU host", stdout.getvalue())
+        self.assertEqual(host.runs, [])
+
+    def test_toolkit_reports_distinct_other_policy_repositories(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        floor = HOST_LOCK.minimums.toolkit
+        first = "https://a.example.test/cuda"
+        second = "https://b.example.test/cuda"
+        policy_text = (
+            f"{TOOLKIT_PACKAGE}:\n  Installed: {floor}\n  Candidate: {floor}\n"
+            f"  Version table:\n *** {floor} 600\n"
+            f"        600 {CUDA_REPOSITORY}/  Packages\n"
+            "        100 /var/lib/dpkg/status\n"
+            f"        500 {second} stable/main amd64 Packages\n"
+            f"        500 {first} stable/main amd64 Packages\n"
+            f"        500 {second} stable/main amd64 Packages\n"
+        )
+        enabled = ("systemctl", "is-enabled", "nvidia-persistenced")
+        host = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={TOOLKIT_PACKAGE: floor},
+            files={CDI_PATH: "fictitious spec", CUDA_SOURCE: CUDA_ENTRY},
+            commands={
+                enabled: completed(enabled, "enabled\n"),
+                _TOOLKIT_POLICY: completed(_TOOLKIT_POLICY, policy_text),
+                **nvidia_generate_commands("fictitious spec"),
+            },
+        )
+        result = NvidiaToolkitStep().check(context(host))
+        self.assertEqual(result.disposition, Disposition.CONVERGED)
+        self.assertIn(f"2 other apt repositories: {first}, {second}", result.detail)
+        self.assertNotIn("/var/lib/dpkg/status", result.detail)
+        self.assertNotIn(CUDA_REPOSITORY, result.detail)
+        assert_nvidia_read_only(self, host)
+
+    def test_toolkit_policy_failure_is_reported_without_refusal(self) -> None:
+        version = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        enabled = ("systemctl", "is-enabled", "nvidia-persistenced")
+        failed = subprocess.CompletedProcess(list(_TOOLKIT_POLICY), 1, "", "fictitious policy failure\nsecond line\n")
+        host = nvidia_driver_host(
+            loaded_version=version,
+            disk_version=version,
+            packages={TOOLKIT_PACKAGE: HOST_LOCK.minimums.toolkit},
+            files={CDI_PATH: "fictitious spec"},
+            commands={
+                enabled: completed(enabled, "enabled\n"),
+                _TOOLKIT_POLICY: failed,
+                **nvidia_generate_commands("fictitious spec"),
+            },
+        )
+        result = NvidiaToolkitStep().check(context(host))
+        self.assertEqual(result.disposition, Disposition.CONVERGED)
+        self.assertIn("apt-cache policy could not be read: fictitious policy failure", result.detail)
+        self.assertNotIn("second line", result.detail)
+        assert_nvidia_read_only(self, host)
+
+    def test_toolkit_rehearsal_refuses_upgrade_of_present_base(self) -> None:
+        loaded = f"{HOST_LOCK.driver.branch}.0.0-fictitious"
+        base = "nvidia-container-toolkit-base"
+        base_version = "1.0-fictitious"
+        base_query, base_result = package_result(base, base_version)
+        rehearsal = ("apt-get", "-s", "install", "-y", TOOLKIT_PACKAGE)
+        commands = nvidia_install_commands(TOOLKIT_PACKAGE)
+        commands[base_query] = base_result
+        commands[rehearsal] = completed(
+            rehearsal,
+            f"Inst {base} [{base_version}] (2.0-fictitious local)\n",
+        )
+        host = nvidia_driver_host(
+            loaded_version=loaded,
+            disk_version=loaded,
+            packages={"cuda-keyring": "1.0-fictitious", base: base_version},
+            files={CUDA_SOURCE: CUDA_ENTRY, str(_KEYRING_FILE): "keyring"},
+            commands=commands,
+        )
+        with self.assertRaises(StepFailure) as raised:
+            NvidiaToolkitStep().apply(context(host))
+        self.assertIn(base, raised.exception.detail)
+        self.assertIn(base_version, raised.exception.detail)
+        self.assertIn("docs/runbooks/install-upgrade.md §9", raised.exception.fix)
+        self.assertNotIn(("apt-get", "install", "-y", TOOLKIT_PACKAGE), [argv for argv, _, _ in host.runs])
+
+
+def containerd_dump(root: object) -> subprocess.CompletedProcess[str]:
+    """containerd's configuration dump, its first lines, reporting *root* in effect."""
+
+    return completed(
+        _CONTAINERD_DUMP,
+        f"version = 4\nroot = '{root}'\nimports = ['/etc/containerd/conf.d/*.toml']\n",
+    )
 
 
 def docker_commands(
     *,
-    docker_version: str = "29.0.0",
-    compose_version: str = "5.0.0",
+    docker_version: str | None = None,
+    compose_version: str | None = None,
     containerd_enabled: bool = True,
     containerd_active: bool = True,
+    containerd_verify_stdout: str | None = None,
+    containerd_verify_returncode: int = 0,
+    journald_cat_stdout: str | None = None,
+    journald_cat_returncode: int = 0,
+    containerd_root: object = _CONTAINERD_ROOT,
 ) -> dict[tuple[str, ...], subprocess.CompletedProcess[str]]:
+    if docker_version is None:
+        docker_version = f"{HOST_LOCK.minimums.docker}.0.0"
+    if compose_version is None:
+        compose_version = f"{HOST_LOCK.minimums.compose}.0.0"
+    if containerd_verify_stdout is None:
+        containerd_verify_stdout = f"??5?????? c {_CONTAINERD_CONFIG}\n"
+    if journald_cat_stdout is None:
+        journald_cat_stdout = (
+            "# /etc/systemd/journald.conf\n[Journal]\n"
+            "# Storage=auto\n# SystemMaxUse=\n# MaxRetentionSec=\n"
+            f"# {JOURNALD_DROP_IN}\n{_JOURNALD_TEXT}"
+            "# /usr/lib/systemd/journald.conf.d/syslog.conf\n[Journal]\n"
+            "ForwardToSyslog=no\n"
+        )
     containerd_enabled_command = ("systemctl", "is-enabled", "containerd")
     containerd_active_command = ("systemctl", "is-active", "containerd")
     commands = {
         ("docker", "--version"): completed(("docker", "--version"), f"Docker version {docker_version}, build abc\n"),
+        DOCKER_PS_ARGV: completed(DOCKER_PS_ARGV),
         ("docker", "compose", "version"): completed(("docker", "compose", "version"), f"Docker Compose version v{compose_version}\n"),
         containerd_enabled_command: subprocess.CompletedProcess(
             list(containerd_enabled_command),
@@ -969,21 +2932,237 @@ def docker_commands(
         ("systemctl", "restart", "containerd"): completed(("systemctl", "restart", "containerd")),
         ("systemctl", "enable", "--now", "docker"): completed(("systemctl", "enable", "--now", "docker")),
         ("systemctl", "restart", "docker"): completed(("systemctl", "restart", "docker")),
+        _CONTAINERD_VERIFY: subprocess.CompletedProcess(
+            list(_CONTAINERD_VERIFY), containerd_verify_returncode,
+            containerd_verify_stdout, "",
+        ),
+        _JOURNALD_CAT: subprocess.CompletedProcess(
+            list(_JOURNALD_CAT), journald_cat_returncode, journald_cat_stdout, "",
+        ),
+        _CONTAINERD_DUMP: containerd_dump(containerd_root),
     }
     return commands
 
 
+_OLD_DOCKER_KEYRING = "/etc/apt/keyrings/gideon-docker.asc"
+_OLD_DOCKER_SOURCE = "/etc/apt/sources.list.d/gideon-docker.list"
+
+
+def docker_policy() -> dict[str, object]:
+    return {
+        "data-root": "/var/lib/docker",
+        "features": {"cdi": True},
+        "log-driver": "journald",
+    }
+
+
 def docker_files(daemon: Mapping[str, object], *, journald: str = "[Journal]\nStorage=persistent\nSystemMaxUse=50G\nMaxRetentionSec=90day\n") -> dict[str, str]:
     return {
-        "/etc/apt/keyrings/gideon-docker.asc": "key",
-        "/etc/apt/sources.list.d/gideon-docker.list": "deb [arch=amd64 signed-by=/etc/apt/keyrings/gideon-docker.asc] https://download.docker.com/linux/ubuntu resolute stable\n",
+        _OLD_DOCKER_KEYRING: "key",
+        _OLD_DOCKER_SOURCE: (
+            f"deb [arch={_ARCHITECTURE} signed-by={_OLD_DOCKER_KEYRING}] "
+            f"{_REPOSITORY} {_SUITE} {_COMPONENT}\n"
+        ),
         "/etc/docker/daemon.json": json.dumps(daemon, indent=2),
         os.fspath(_CONTAINERD_CONFIG): _CONTAINERD_TEXT,
         "/etc/systemd/journald.conf.d/gideon.conf": journald,
     }
 
 
+def docker_recipe_files(daemon: Mapping[str, object]) -> dict[str, str]:
+    files = docker_files(daemon)
+    del files[_OLD_DOCKER_KEYRING]
+    del files[_OLD_DOCKER_SOURCE]
+    files[os.fspath(_KEYRING)] = DOCKER_RELEASE_KEY
+    files[os.fspath(_SOURCE)] = _REPO
+    return files
+
+
+def docker_package_commands(*, absent: Sequence[str] = ()) -> dict[tuple[str, ...], subprocess.CompletedProcess[str]]:
+    commands: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {}
+    for package in _PACKAGES:
+        if package not in absent:
+            probe, result = package_result(package, "99.0-fictitious")
+            commands[probe] = result
+    return commands
+
+
+def docker_absent_commands() -> dict[tuple[str, ...], subprocess.CompletedProcess[str]]:
+    commands = docker_commands()
+    probe = ("docker", "--version")
+    commands[probe] = subprocess.CompletedProcess(list(probe), 1, "", "not found")
+    commands.update(dict(apt_command_results(_PACKAGES)))
+    gpg = os.fspath(_KEYRING)
+    wget = ("wget", "-qO", f"{gpg}.partial", _KEY_URL)
+    move = ("mv", "-f", f"{gpg}.partial", gpg)
+    commands[wget] = completed(wget)
+    commands[move] = completed(move)
+    return commands
+
+
 class DockerStepTests(unittest.TestCase):
+    def setting_host(
+        self,
+        *,
+        files: dict[str, str] | None = None,
+        commands: dict[tuple[str, ...], subprocess.CompletedProcess[str]] | None = None,
+    ) -> FakeHost:
+        return FakeHost(
+            files=docker_files(docker_policy()) if files is None else files,
+            commands={
+                **docker_commands(),
+                **docker_package_commands(),
+                ("systemctl", "restart", "systemd-journald"):
+                    completed(("systemctl", "restart", "systemd-journald")),
+                **(commands or {}),
+            },
+        )
+
+    def assert_setting_refusal(self, host: FakeHost, *details: str) -> CheckResult:
+        step = DockerEngineStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.UNFIXABLE, checked)
+        for detail in details:
+            self.assertIn(detail, checked.detail)
+        host.calls.clear()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual(
+            (raised.exception.detail, raised.exception.fix),
+            (checked.detail, checked.fix),
+        )
+        assert_no_host_mutation(
+            self,
+            host,
+            {("docker", "--version"), ("docker", "compose", "version"),
+             _CONTAINERD_VERIFY, _CONTAINERD_DUMP, _JOURNALD_CAT},
+        )
+        return checked
+
+    def recorded_journald(self) -> str:
+        return baseline_host().commands[_JOURNALD_CAT].stdout
+
+    def test_disruptive_restart_phrases_refuse_before_any_write(self) -> None:
+        docker_only = docker_files({
+            "data-root": "/var/lib/docker",
+            "features": {"cdi": True},
+            "log-driver": "json-file",
+        })
+        containerd_only = docker_files(docker_policy())
+        containerd_only[os.fspath(_CONTAINERD_CONFIG)] = "version = 4\n"
+        journald_only = docker_files(docker_policy())
+        del journald_only[os.fspath(JOURNALD_DROP_IN)]
+        joined = dict(docker_only)
+        joined[os.fspath(_CONTAINERD_CONFIG)] = "version = 4\n"
+        del joined[os.fspath(JOURNALD_DROP_IN)]
+        containerd_reads: dict[
+            tuple[str, ...], subprocess.CompletedProcess[str]
+        ] = {
+            _CONTAINERD_VERIFY: completed(_CONTAINERD_VERIFY),
+            _CONTAINERD_DUMP: containerd_dump(_CONTAINERD_DEFAULT_ROOT),
+        }
+        journald_reads: dict[
+            tuple[str, ...], subprocess.CompletedProcess[str]
+        ] = {
+            _JOURNALD_CAT: completed(_JOURNALD_CAT, self.recorded_journald()),
+        }
+        cases: tuple[
+            tuple[dict[str, str], dict[tuple[str, ...], subprocess.CompletedProcess[str]], str],
+            ...,
+        ] = (
+            (docker_only, {}, "restarting Docker"),
+            (containerd_only, containerd_reads, "restarting containerd and Docker"),
+            (journald_only, journald_reads, "restarting journald"),
+            (
+                joined,
+                {**containerd_reads, **journald_reads},
+                "restarting containerd and Docker and restarting journald",
+            ),
+        )
+        read_commands = {
+            DOCKER_VERSION_ARGV,
+            ("docker", "compose", "version"),
+            DOCKER_ACTIVE_ARGV,
+            DOCKER_PS_ARGV,
+            _CONTAINERD_VERIFY,
+            _CONTAINERD_DUMP,
+            _JOURNALD_CAT,
+        }
+        for files, commands, mutation in cases:
+            with self.subTest(mutation=mutation):
+                host = self.setting_host(
+                    files=files,
+                    commands={
+                        **commands,
+                        DOCKER_PS_ARGV: completed(DOCKER_PS_ARGV, "other-box\tother-project\n"),
+                    },
+                )
+
+                with self.assertRaises(StepFailure) as raised:
+                    DockerEngineStep().apply(context(host))
+
+                self.assertIn(f"{mutation} reaches every container on the box", raised.exception.detail)
+                self.assertIn("project other-project (other-box)", raised.exception.detail)
+                self.assertIn("--acknowledge-disruption", raised.exception.fix)
+                assert_no_host_mutation(self, host, read_commands)
+
+    def test_acknowledged_restart_proceeds_without_container_listing(self) -> None:
+        files = docker_files({
+            "data-root": "/var/lib/docker",
+            "features": {"cdi": True},
+            "log-driver": "json-file",
+        })
+        host = self.setting_host(files=files)
+
+        DockerEngineStep().apply(
+            replace(context(host), disruption_acknowledged=True)
+        )
+
+        self.assertIn(("run", (("systemctl", "restart", "docker"), True)), host.calls)
+        self.assertNotIn(DOCKER_ACTIVE_ARGV, [argv for argv, _, _ in host.runs])
+        self.assertNotIn(DOCKER_PS_ARGV, [argv for argv, _, _ in host.runs])
+
+    def test_absent_docker_does_not_list_containers(self) -> None:
+        host = FakeHost(
+            files=docker_recipe_files(docker_policy()),
+            commands=docker_absent_commands(),
+        )
+
+        DockerEngineStep().apply(context(host))
+
+        runs = [argv for argv, _, _ in host.runs]
+        self.assertIn(DOCKER_VERSION_ARGV, runs)
+        self.assertNotIn(DOCKER_ACTIVE_ARGV, runs)
+        self.assertNotIn(DOCKER_PS_ARGV, runs)
+
+    def test_stopped_docker_refuses_before_any_write(self) -> None:
+        files = docker_files({
+            "data-root": "/var/lib/docker",
+            "features": {"cdi": True},
+            "log-driver": "json-file",
+        })
+        inactive = subprocess.CompletedProcess(list(DOCKER_ACTIVE_ARGV), 3, "inactive\n", "")
+        host = self.setting_host(files=files, commands={DOCKER_ACTIVE_ARGV: inactive})
+
+        with self.assertRaises(StepFailure) as raised:
+            DockerEngineStep().apply(context(host))
+
+        self.assertIn("live-restore", raised.exception.detail)
+        self.assertIn("Start Docker", raised.exception.fix)
+        self.assertNotIn(DOCKER_PS_ARGV, [argv for argv, _, _ in host.runs])
+        assert_no_host_mutation(
+            self,
+            host,
+            {
+                DOCKER_VERSION_ARGV,
+                ("docker", "compose", "version"),
+                DOCKER_ACTIVE_ARGV,
+                _CONTAINERD_VERIFY,
+                _CONTAINERD_DUMP,
+                _JOURNALD_CAT,
+            },
+        )
+
     def test_insecure_registries_follows_the_plain_registry_rule(self) -> None:
         """A plain, non-loopback site registry at the VM bridge address is listed
         under insecure-registries; loopback is implicit in Docker and a hostname
@@ -1005,24 +3184,146 @@ class DockerStepTests(unittest.TestCase):
                 assert base_site is not None
                 site = replace(base_site, registry=authority)
                 host = FakeHost(files=docker_files(desired), commands=docker_commands())
-                self.assertEqual(
-                    DockerEngineStep().check(context(host, site=site)).disposition,
-                    Disposition.CONVERGED,
+                checked = DockerEngineStep().check(context(host, site=site))
+                self.assertEqual(checked.disposition, Disposition.CONVERGED)
+                self.assertIn(
+                    f"Docker's apt source is {_OLD_DOCKER_SOURCE}, not the recipe's {_SOURCE}",
+                    checked.detail,
                 )
                 if desired is not base_daemon:
                     without = FakeHost(files=docker_files(base_daemon), commands=docker_commands())
                     result = DockerEngineStep().check(context(without, site=site))
                     self.assertEqual(result.disposition, Disposition.DRIFT)
-                    self.assertIn("daemon.json differs", result.detail)
+                    self.assertEqual(
+                        result.detail,
+                        f"{_DAEMON} lacks GIDEON's keys: insecure-registries",
+                    )
 
-    def test_docker_version_minimum_drift(self) -> None:
-        host = FakeHost(
-            files=docker_files({"data-root": "/var/lib/docker"}),
-            commands=docker_commands(docker_version="28.0.0"),
+    def test_present_packages_and_daemon_drift_run_no_apt_command(self) -> None:
+        packages = (
+            "docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin",
+            "docker-compose-plugin",
         )
-        result = DockerEngineStep().check(context(host))
-        self.assertEqual(result.disposition, Disposition.DRIFT)
-        self.assertIn("minimum", result.detail)
+        commands = docker_commands(
+            docker_version=f"{HOST_LOCK.minimums.docker}.0.0",
+            compose_version=f"{HOST_LOCK.minimums.compose}.0.0",
+        )
+        probes = []
+        for package in packages:
+            probe, result = package_result(package, "99.0-fictitious")
+            commands[probe] = result
+            probes.append(probe)
+        host = FakeHost(
+            files=docker_files({
+                "data-root": "/var/lib/docker",
+                "features": {"cdi": True},
+                "log-driver": "json-file",
+            }),
+            commands=commands,
+        )
+        step = DockerEngineStep()
+
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertEqual(
+            checked.detail,
+            f"{_DAEMON} lacks GIDEON's keys: log-driver",
+        )
+        step.apply(context(host))
+
+        runs = [argv for argv, _, _ in host.runs]
+        self.assertEqual([argv for argv in runs if argv[0] == "dpkg-query"], probes)
+        self.assertFalse(any(argv[0] == "apt-get" for argv in runs))
+
+    def test_below_floor_docker_and_compose_refuse_before_any_write(self) -> None:
+        for package, short_version in (
+            ("docker-ce", f"{HOST_LOCK.minimums.docker - 1}.0.0"),
+            ("docker-compose-plugin", f"{HOST_LOCK.minimums.compose - 1}.0.0"),
+        ):
+            with self.subTest(package=package):
+                floor = (
+                    HOST_LOCK.minimums.docker if package == "docker-ce"
+                    else HOST_LOCK.minimums.compose
+                )
+                commands = docker_commands(
+                    docker_version=(
+                        short_version if package == "docker-ce"
+                        else f"{HOST_LOCK.minimums.docker}.0.0"
+                    ),
+                    compose_version=(
+                        short_version if package == "docker-compose-plugin"
+                        else f"{HOST_LOCK.minimums.compose}.0.0"
+                    ),
+                )
+                files = docker_files({"data-root": "/var/lib/docker"})
+                step = DockerEngineStep()
+                present_source = step.check(context(FakeHost(files=files, commands=commands)))
+                self.assertEqual(present_source.disposition, Disposition.UNFIXABLE)
+                del files[_OLD_DOCKER_SOURCE]
+                host = FakeHost(files=files, commands=commands)
+                expected = f"{package} is at {floor - 1}.0, below the floor {floor}"
+
+                checked = step.check(context(host))
+                self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+                self.assertEqual(checked.detail, expected)
+                self.assertEqual(present_source.detail, expected)
+                self.assertIn(f"Upgrade {package} to at least {floor}", checked.fix)
+                self.assertIn("docs/runbooks/install-upgrade.md §9", checked.fix)
+
+                before_apply = len(host.calls)
+                with self.assertRaises(StepFailure) as raised:
+                    step.apply(context(host))
+                self.assertEqual(raised.exception.detail, checked.detail)
+                self.assertEqual(raised.exception.fix, checked.fix)
+                apply_calls = host.calls[before_apply:]
+                self.assertFalse(any(
+                    method in {"write_text", "mkdir", "unlink"}
+                    for method, _ in apply_calls
+                ))
+                for method, arguments in apply_calls:
+                    if method == "run":
+                        assert isinstance(arguments, tuple)
+                        self.assertIn(arguments[0], {
+                            ("docker", "--version"), ("docker", "compose", "version"),
+                        })
+
+    def test_absent_or_unparsed_docker_or_compose_version_is_drift(self) -> None:
+        for probe, detail, fix_text in (
+            (("docker", "--version"), "Docker is not installed", "Docker engine"),
+            (
+                ("docker", "compose", "version"),
+                "the Docker Compose plugin is not installed",
+                "Docker Compose plugin",
+            ),
+        ):
+            for output in (
+                subprocess.CompletedProcess(list(probe), 1, "", "not found"),
+                completed(probe, "version unavailable\n"),
+            ):
+                with self.subTest(probe=probe, output=output):
+                    commands = docker_commands(
+                        docker_version=f"{HOST_LOCK.minimums.docker}.0.0",
+                        compose_version=f"{HOST_LOCK.minimums.compose}.0.0",
+                    )
+                    commands[probe] = output
+                    daemon = {
+                        "data-root": "/var/lib/docker",
+                        "features": {"cdi": True},
+                        "log-driver": "journald",
+                    }
+                    files = (
+                        docker_recipe_files(daemon)
+                        if probe == ("docker", "--version")
+                        else docker_files(daemon)
+                    )
+                    host = FakeHost(files=files, commands=commands)
+
+                    checked = DockerEngineStep().check(context(host))
+
+                    self.assertEqual(checked.disposition, Disposition.DRIFT)
+                    self.assertEqual(checked.detail, detail)
+                    self.assertIn(f"Install the locked {fix_text}", checked.fix)
+                    self.assertEqual(host.runs[0][0], ("docker", "--version"))
 
     def test_containerd_config_text_is_exact(self) -> None:
         self.assertEqual(
@@ -1041,20 +3342,28 @@ class DockerStepTests(unittest.TestCase):
         missing_files = docker_files(daemon)
         del missing_files[os.fspath(_CONTAINERD_CONFIG)]
         missing = DockerEngineStep().check(
-            context(FakeHost(files=missing_files, commands=docker_commands()))
+            context(FakeHost(
+                files=missing_files,
+                commands=docker_commands(containerd_root=_CONTAINERD_DEFAULT_ROOT),
+            ))
         )
         self.assertEqual(missing.disposition, Disposition.DRIFT)
-        self.assertIn("config.toml is missing", missing.detail)
-        self.assertIn("Write the provision-owned", missing.fix)
+        self.assertIn("config.toml is at the package default", missing.detail)
+        self.assertIn("Run provision", missing.fix)
 
         different_files = docker_files(daemon)
         different_files[os.fspath(_CONTAINERD_CONFIG)] = "wrong\n"
         different = DockerEngineStep().check(
-            context(FakeHost(files=different_files, commands=docker_commands()))
+            context(FakeHost(
+                files=different_files,
+                commands=docker_commands(
+                    containerd_verify_stdout="", containerd_root=_CONTAINERD_DEFAULT_ROOT
+                ),
+            ))
         )
         self.assertEqual(different.disposition, Disposition.DRIFT)
-        self.assertIn("config.toml differs", different.detail)
-        self.assertIn("Rewrite the provision-owned", different.fix)
+        self.assertIn("config.toml is at the package default", different.detail)
+        self.assertIn("Run provision", different.fix)
 
     def test_populated_default_store_with_empty_desired_store_is_unfixable(self) -> None:
         daemon = {
@@ -1091,6 +3400,10 @@ class DockerStepTests(unittest.TestCase):
         )
         result = DockerEngineStep().check(context(host))
         self.assertEqual(result.disposition, Disposition.CONVERGED)
+        self.assertIn(
+            f"Docker's apt source is {_OLD_DOCKER_SOURCE}, not the recipe's {_SOURCE}",
+            result.detail,
+        )
 
     def test_empty_store_is_converged_on_a_fresh_host(self) -> None:
         daemon = {
@@ -1101,6 +3414,10 @@ class DockerStepTests(unittest.TestCase):
         host = FakeHost(files=docker_files(daemon), commands=docker_commands())
         result = DockerEngineStep().check(context(host))
         self.assertEqual(result.disposition, Disposition.CONVERGED)
+        self.assertIn(
+            f"Docker's apt source is {_OLD_DOCKER_SOURCE}, not the recipe's {_SOURCE}",
+            result.detail,
+        )
 
     def test_unlistable_store_directory_is_unfixable_and_names_path(self) -> None:
         daemon = {
@@ -1152,13 +3469,13 @@ class DockerStepTests(unittest.TestCase):
             "features": {"cdi": True},
             "log-driver": "journald",
         }
-        update = ("apt-get", "update")
-        install = (
-            "apt-get", "install", "-y", "docker-ce", "docker-ce-cli", "containerd.io",
-            "docker-buildx-plugin", "docker-compose-plugin",
+        commands = docker_commands(
+            containerd_verify_stdout="", containerd_root=_CONTAINERD_DEFAULT_ROOT
         )
-        commands = docker_commands()
-        commands.update({update: completed(update), install: completed(install)})
+        commands.update(dict(apt_command_results((
+            "docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin",
+            "docker-compose-plugin",
+        ))))
         files = docker_files(daemon)
         files[os.fspath(_CONTAINERD_CONFIG)] = "wrong\n"
         host = FakeHost(files=files, commands=commands)
@@ -1199,12 +3516,10 @@ class DockerStepTests(unittest.TestCase):
 
         enable = ("systemctl", "enable", "--now", "containerd")
         host.commands[enable] = completed(enable)
-        update = ("apt-get", "update")
-        install = (
-            "apt-get", "install", "-y", "docker-ce", "docker-ce-cli", "containerd.io",
-            "docker-buildx-plugin", "docker-compose-plugin",
-        )
-        host.commands.update({update: completed(update), install: completed(install)})
+        host.commands.update(dict(apt_command_results((
+            "docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin",
+            "docker-compose-plugin",
+        ))))
         DockerEngineStep().apply(context(host))
         self.assertIn(("run", (enable, True)), host.calls)
         self.assertNotIn(
@@ -1219,14 +3534,22 @@ class DockerStepTests(unittest.TestCase):
             "data-root": "/var/lib/docker",
         }
         host = FakeHost(files=docker_files(daemon), commands=docker_commands())
-        self.assertEqual(DockerEngineStep().check(context(host)).disposition, Disposition.CONVERGED)
+        checked = DockerEngineStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED)
+        self.assertIn(
+            f"Docker's apt source is {_OLD_DOCKER_SOURCE}, not the recipe's {_SOURCE}",
+            checked.detail,
+        )
 
         site = context(host).site
         assert site is not None
         proxied = replace(site, egress_proxy="http://proxy.example:3128")
         result = DockerEngineStep().check(context(host, site=proxied))
         self.assertEqual(result.disposition, Disposition.DRIFT)
-        self.assertIn("daemon.json", result.detail)
+        self.assertEqual(
+            result.detail,
+            f"{_DAEMON} lacks GIDEON's keys: proxies.http-proxy, proxies.https-proxy",
+        )
 
     def test_journald_change_restarts_journald(self) -> None:
         daemon = {
@@ -1235,16 +3558,18 @@ class DockerStepTests(unittest.TestCase):
             "log-driver": "journald",
         }
         restart = ("systemctl", "restart", "systemd-journald")
-        update = ("apt-get", "update")
-        install = (
-            "apt-get", "install", "-y", "docker-ce", "docker-ce-cli", "containerd.io",
-            "docker-buildx-plugin", "docker-compose-plugin",
-        )
         enable = ("systemctl", "enable", "--now", "docker")
-        commands = docker_commands()
+        commands = docker_commands(
+            journald_cat_stdout=(
+                "# /etc/systemd/journald.conf\n[Journal]\n# Storage=auto\n"
+                f"# {JOURNALD_DROP_IN}\n[Journal]\nStorage=volatile\n"
+            )
+        )
+        commands.update(dict(apt_command_results((
+            "docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin",
+            "docker-compose-plugin",
+        ))))
         commands.update({
-            update: completed(update),
-            install: completed(install),
             restart: completed(restart),
             enable: completed(enable),
         })
@@ -1254,6 +3579,1021 @@ class DockerStepTests(unittest.TestCase):
         )
         DockerEngineStep().apply(context(host))
         self.assertIn(("run", (restart, True)), host.calls)
+
+    def test_journald_later_volatile_storage_refuses_before_mutation(self) -> None:
+        later = "/etc/systemd/journald.conf.d/90-other.conf"
+        output = docker_commands()[_JOURNALD_CAT].stdout
+        output += f"# {later}\n[Journal]\nStorage=volatile\n"
+        host = self.setting_host(commands={_JOURNALD_CAT: completed(_JOURNALD_CAT, output)})
+        self.assert_setting_refusal(
+            host, "journald storage", "Storage=volatile", "persistent storage", later
+        )
+
+    def test_journald_outside_auto_depends_on_journal_directory(self) -> None:
+        later = "/etc/systemd/journald.conf.d/90-other.conf"
+        output = docker_commands()[_JOURNALD_CAT].stdout
+        output += f"# {later}\n[Journal]\nStorage=auto\n"
+        commands: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {
+            _JOURNALD_CAT: completed(_JOURNALD_CAT, output)
+        }
+        self.assert_setting_refusal(
+            self.setting_host(commands=commands),
+            "journald storage", "Storage=auto without /var/log/journal", later,
+        )
+
+        files = docker_files(docker_policy())
+        files["/var/log/journal"] = ""
+        host = self.setting_host(files=files, commands=commands)
+        checked = DockerEngineStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED, checked)
+        self.assertIn(f"journald's Storage is set by {later}", checked.detail)
+        host.calls.clear()
+        DockerEngineStep().apply(context(host))
+        self.assertNotIn(("run", (("systemctl", "restart", "systemd-journald"), True)), host.calls)
+        self.assertFalse(any(call[0] == "write_text" for call in host.calls))
+
+    def test_journald_all_unset_without_directory_writes_own_default(self) -> None:
+        files = docker_files(docker_policy())
+        del files[os.fspath(JOURNALD_DROP_IN)]
+        output = self.recorded_journald()
+        host = self.setting_host(
+            files=files,
+            commands={_JOURNALD_CAT: completed(_JOURNALD_CAT, output)},
+        )
+        checked = DockerEngineStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT, checked)
+        self.assertIn(f"{JOURNALD_DROP_IN} is missing", checked.detail)
+        host.calls.clear()
+        DockerEngineStep().apply(context(host))
+        self.assertEqual(host.files[os.fspath(JOURNALD_DROP_IN)], _JOURNALD_TEXT)
+        self.assertEqual(
+            [call for call in host.calls if call[0] == "write_text"],
+            [("write_text", (os.fspath(JOURNALD_DROP_IN), _JOURNALD_TEXT))],
+        )
+        self.assertIn(("run", (("systemctl", "restart", "systemd-journald"), True)), host.calls)
+
+    def test_journald_outside_cap_keeps_absent_or_different_drop_in(self) -> None:
+        later = "/etc/systemd/journald.conf.d/90-other.conf"
+        for own in (None, "[Journal]\nSystemMaxUse=9G\n"):
+            with self.subTest(own=own):
+                files = docker_files(docker_policy())
+                if own is None:
+                    del files[os.fspath(JOURNALD_DROP_IN)]
+                else:
+                    files[os.fspath(JOURNALD_DROP_IN)] = own
+                files["/var/log/journal"] = ""
+                output = self.recorded_journald()
+                if own is not None:
+                    output += f"# {JOURNALD_DROP_IN}\n{own}"
+                output += f"# {later}\n[Journal]\nSystemMaxUse=7G\n"
+                host = self.setting_host(
+                    files=files, commands={_JOURNALD_CAT: completed(_JOURNALD_CAT, output)}
+                )
+                checked = DockerEngineStep().check(context(host))
+                self.assertEqual(checked.disposition, Disposition.CONVERGED, checked)
+                self.assertIn(f"journald's SystemMaxUse is set by {later}", checked.detail)
+                host.calls.clear()
+                DockerEngineStep().apply(context(host))
+                self.assertEqual(host.files.get(os.fspath(JOURNALD_DROP_IN)), own)
+                self.assertFalse(any(call[0] == "write_text" for call in host.calls))
+                self.assertNotIn(
+                    ("run", (("systemctl", "restart", "systemd-journald"), True)), host.calls
+                )
+
+    def test_recorded_journald_comments_do_not_open_a_file(self) -> None:
+        files = docker_files(docker_policy())
+        del files[os.fspath(JOURNALD_DROP_IN)]
+        output = self.recorded_journald()
+        self.assertIn("# /etc/ if the original file is shipped in /usr/)", output)
+        output = output.replace("[Journal]\n", "[Journal]\nStorage=persistent\n", 1)
+        host = self.setting_host(
+            files=files, commands={_JOURNALD_CAT: completed(_JOURNALD_CAT, output)}
+        )
+        checked = DockerEngineStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED, checked)
+        self.assertIn("journald's Storage is set by /etc/systemd/journald.conf", checked.detail)
+
+    def test_failing_journald_reader_refuses_before_mutation(self) -> None:
+        host = self.setting_host(commands={
+            _JOURNALD_CAT: subprocess.CompletedProcess(
+                list(_JOURNALD_CAT), 2, "", "fictitious journald error\nsecond line\n"
+            )
+        })
+        self.assert_setting_refusal(host, "systemd-analyze", "fictitious journald error")
+
+    def test_package_default_containerd_writes_and_restarts_both(self) -> None:
+        files = docker_files(docker_policy())
+        files[os.fspath(_CONTAINERD_CONFIG)] = "version = 4\n"
+        host = self.setting_host(
+            files=files,
+            commands={
+                _CONTAINERD_VERIFY: completed(_CONTAINERD_VERIFY, ""),
+                _CONTAINERD_DUMP: containerd_dump(_CONTAINERD_DEFAULT_ROOT),
+            },
+        )
+        checked = DockerEngineStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT, checked)
+        self.assertIn("config.toml is at the package default", checked.detail)
+        host.calls.clear()
+        DockerEngineStep().apply(context(host))
+        self.assertEqual(host.files[os.fspath(_CONTAINERD_CONFIG)], _CONTAINERD_TEXT)
+        self.assertEqual(
+            [call for call in host.calls if call[0] == "write_text"],
+            [("write_text", (os.fspath(_CONTAINERD_CONFIG), _CONTAINERD_TEXT))],
+        )
+        restarts = [
+            call[1][0] for call in host.calls
+            if call[0] == "run" and isinstance(call[1], tuple)
+            and call[1][0] in {
+                ("systemctl", "restart", "containerd"),
+                ("systemctl", "restart", "docker"),
+            }
+        ]
+        self.assertEqual(restarts, [
+            ("systemctl", "restart", "containerd"),
+            ("systemctl", "restart", "docker"),
+        ])
+
+    def test_moved_containerd_root_is_met_without_writing_or_restarting(self) -> None:
+        files = docker_files(docker_policy())
+        moved = f"version = 3\nroot = '{_CONTAINERD_ROOT}'\n"
+        files[os.fspath(_CONTAINERD_CONFIG)] = moved
+        host = self.setting_host(files=files)
+        checked = DockerEngineStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED, checked)
+        self.assertIn(
+            f"{_CONTAINERD_CONFIG} is not provision's text, its root is {_CONTAINERD_ROOT}",
+            checked.detail,
+        )
+        host.calls.clear()
+        DockerEngineStep().apply(context(host))
+        self.assertEqual(host.files[os.fspath(_CONTAINERD_CONFIG)], moved)
+        self.assertFalse(any(call[0] == "write_text" for call in host.calls))
+        self.assertNotIn(("run", (("systemctl", "restart", "containerd"), True)), host.calls)
+        self.assertNotIn(("run", (("systemctl", "restart", "docker"), True)), host.calls)
+
+    def test_modified_containerd_root_shortfalls_refuse_before_mutation(self) -> None:
+        # A modified file without root runs on the package's root.
+        for config, root in (
+            ("version = 4\n", _CONTAINERD_DEFAULT_ROOT),
+            ("root = '/srv/other-containerd'\n", "/srv/other-containerd"),
+        ):
+            with self.subTest(config=config):
+                files = docker_files(docker_policy())
+                files[os.fspath(_CONTAINERD_CONFIG)] = config
+                self.assert_setting_refusal(
+                    self.setting_host(
+                        files=files, commands={_CONTAINERD_DUMP: containerd_dump(root)}
+                    ),
+                    "containerd root", os.fspath(root), os.fspath(_CONTAINERD_ROOT),
+                    f"set by {_CONTAINERD_CONFIG}",
+                )
+
+    def test_an_import_moving_the_root_is_judged_by_the_root_in_effect(self) -> None:
+        own = docker_files(docker_policy())
+        package_default = docker_files(docker_policy())
+        package_default[os.fspath(_CONTAINERD_CONFIG)] = "version = 4\n"
+        absent = docker_files(docker_policy())
+        del absent[os.fspath(_CONTAINERD_CONFIG)]
+        for name, files in (("own", own), ("package default", package_default), ("absent", absent)):
+            with self.subTest(name=name, root="short"):
+                self.assert_setting_refusal(
+                    self.setting_host(files=files, commands={
+                        _CONTAINERD_VERIFY: completed(_CONTAINERD_VERIFY, ""),
+                        _CONTAINERD_DUMP: containerd_dump("/srv/shared-containerd"),
+                    }),
+                    "containerd root", "/srv/shared-containerd",
+                    f"set by a file {_CONTAINERD_CONFIG} imports",
+                )
+        with self.subTest(name="package default", root="met"):
+            host = self.setting_host(files=package_default, commands={
+                _CONTAINERD_VERIFY: completed(_CONTAINERD_VERIFY, ""),
+            })
+            checked = DockerEngineStep().check(context(host))
+            self.assertEqual(checked.disposition, Disposition.CONVERGED, checked)
+            self.assertIn("is not provision's text", checked.detail)
+            host.calls.clear()
+            DockerEngineStep().apply(context(host))
+            self.assertFalse(any(call[0] == "write_text" for call in host.calls))
+
+    def test_containerd_configuration_dump_failure_refuses_before_mutation(self) -> None:
+        files = docker_files(docker_policy())
+        files[os.fspath(_CONTAINERD_CONFIG)] = "root = [\n"
+        host = self.setting_host(files=files, commands={
+            _CONTAINERD_DUMP: subprocess.CompletedProcess(
+                list(_CONTAINERD_DUMP), 1, "",
+                'time="fictitious" level=error msg="Failure unmarshaling TOML"\n'
+                "containerd: failed to unmarshal TOML at row 1 column 8\n",
+            )
+        })
+        self.assert_setting_refusal(
+            host, "containerd could not report its configuration",
+            "failed to unmarshal TOML at row 1 column 8",
+        )
+
+    def test_failing_containerd_verification_refuses_before_mutation(self) -> None:
+        files = docker_files(docker_policy())
+        files[os.fspath(_CONTAINERD_CONFIG)] = "version = 4\n"
+        host = self.setting_host(files=files, commands={
+            _CONTAINERD_VERIFY: subprocess.CompletedProcess(
+                list(_CONTAINERD_VERIFY), 2, "", "fictitious dpkg error\nsecond line\n"
+            ),
+            _CONTAINERD_DUMP: containerd_dump(_CONTAINERD_DEFAULT_ROOT),
+        })
+        self.assert_setting_refusal(host, "dpkg could not verify", "fictitious dpkg error")
+
+    def test_populated_store_refuses_before_containerd_and_journald_readings(self) -> None:
+        snapshot = _CONTAINERD_DEFAULT_ROOT / _CONTAINERD_STORE_PATHS[0] / "snapshot-1"
+        files = docker_files(docker_policy())
+        files[os.fspath(snapshot)] = ""
+        host = self.setting_host(files=files)
+        DockerEngineStep().check(context(host))
+        self.assertNotIn(("run", (_CONTAINERD_VERIFY, False)), host.calls)
+        self.assertNotIn(("run", (_JOURNALD_CAT, False)), host.calls)
+        self.assert_setting_refusal(
+            host, os.fspath(_CONTAINERD_DEFAULT_ROOT), os.fspath(_CONTAINERD_ROOT)
+        )
+        self.assertNotIn(("run", (_CONTAINERD_VERIFY, False)), host.calls)
+        self.assertNotIn(("run", (_JOURNALD_CAT, False)), host.calls)
+
+
+class DockerSourceTests(unittest.TestCase):
+    def _assert_refusal(self, host: FakeHost, named: str) -> CheckResult:
+        step = DockerEngineStep()
+        checked = step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+        self.assertIn(named, checked.detail)
+        before_apply = len(host.calls)
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual(raised.exception.detail, checked.detail)
+        self.assertEqual(raised.exception.fix, checked.fix)
+        for method, arguments in host.calls[before_apply:]:
+            self.assertNotIn(method, {"write_text", "mkdir", "unlink"})
+            if method == "run":
+                assert isinstance(arguments, tuple)
+                argv = arguments[0]
+                assert isinstance(argv, tuple)
+                self.assertNotIn(argv[0], {"apt-get", "wget", "mv", "systemctl", "dpkg"})
+        return checked
+
+    def test_two_sources_refuse_before_any_mutation(self) -> None:
+        files = docker_files(docker_policy())
+        files[os.fspath(_SOURCE)] = _REPO
+        host = FakeHost(files=files, commands=docker_absent_commands())
+        checked = self._assert_refusal(host, _OLD_DOCKER_SOURCE)
+        self.assertIn(os.fspath(_SOURCE), checked.detail)
+        self.assertIn("2 apt sources", checked.detail)
+
+    def test_foreign_source_refuses_when_docker_is_absent(self) -> None:
+        foreign_files = docker_files(docker_policy())
+        recipe_path_files = docker_recipe_files(docker_policy())
+        recipe_path_files[os.fspath(_SOURCE)] = _REPO.replace(
+            os.fspath(_KEYRING), "/etc/apt/keyrings/other.asc"
+        )
+        for files, path in (
+            (foreign_files, _OLD_DOCKER_SOURCE),
+            (recipe_path_files, os.fspath(_SOURCE)),
+        ):
+            with self.subTest(path=path):
+                checked = self._assert_refusal(
+                    FakeHost(files=files, commands=docker_absent_commands()), path
+                )
+                self.assertIn("not the recipe's source", checked.detail)
+
+    def test_disabled_recipe_path_refuses_without_changing_its_bytes(self) -> None:
+        files = docker_recipe_files(docker_policy())
+        files[os.fspath(_SOURCE)] = _REPO + "Enabled: false\n"
+        host = FakeHost(files=files, commands=docker_absent_commands())
+        before = host.files[os.fspath(_SOURCE)]
+        checked = self._assert_refusal(host, os.fspath(_SOURCE))
+        self.assertIn("holds no enabled entry", checked.detail)
+        self.assertEqual(host.files[os.fspath(_SOURCE)], before)
+
+    def test_recipe_entry_drift_keeps_source_and_fetches_only_empty_keyring(self) -> None:
+        for key in (None, "", DOCKER_RELEASE_KEY):
+            with self.subTest(key=key):
+                files = docker_recipe_files(docker_policy())
+                if key is None:
+                    del files[os.fspath(_KEYRING)]
+                else:
+                    files[os.fspath(_KEYRING)] = key
+                files[f"{_KEYRING}.partial"] = DOCKER_RELEASE_KEY
+                host = FakeHost(files=files, commands=docker_absent_commands())
+                checked = DockerEngineStep().check(context(host))
+                self.assertEqual(checked.disposition, Disposition.DRIFT)
+                self.assertEqual(checked.detail, "Docker is not installed")
+
+                DockerEngineStep().apply(context(host))
+
+                self.assertEqual(host.files[os.fspath(_SOURCE)], _REPO)
+                self.assertFalse(
+                    any(method == "write_text" and arguments[0] == os.fspath(_SOURCE)
+                        for method, arguments in host.calls if isinstance(arguments, tuple))
+                )
+                wget = ("wget", "-qO", f"{_KEYRING}.partial", _KEY_URL)
+                self.assertEqual(("run", (wget, True)) in host.calls, key is None or key == "")
+
+    def test_recipe_entry_with_folded_or_padded_signed_by_is_the_recipe(self) -> None:
+        for text in (
+            _REPO.replace(f"Signed-By: {_KEYRING}\n", f"Signed-By: {_KEYRING}  \n"),
+            _REPO.replace(f"Signed-By: {_KEYRING}\n", f"Signed-By:\n {_KEYRING}\n"),
+        ):
+            with self.subTest(text=text):
+                files = docker_recipe_files(docker_policy())
+                files[os.fspath(_SOURCE)] = text
+                host = FakeHost(files=files, commands=docker_absent_commands())
+                checked = DockerEngineStep().check(context(host))
+                self.assertEqual(checked.disposition, Disposition.DRIFT)
+                self.assertEqual(checked.detail, "Docker is not installed")
+
+    def test_absent_docker_without_source_writes_recipe_before_install(self) -> None:
+        files = docker_recipe_files(docker_policy())
+        del files[os.fspath(_KEYRING)]
+        del files[os.fspath(_SOURCE)]
+        files["/etc/apt/sources.list.d/ubuntu.sources.curtin.orig"] = _REPO
+        files[f"{_KEYRING}.partial"] = DOCKER_RELEASE_KEY
+        host = FakeHost(files=files, commands=docker_absent_commands())
+        checked = DockerEngineStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertEqual(checked.detail, "Docker is not installed")
+
+        DockerEngineStep().apply(context(host))
+
+        move = ("mv", "-f", f"{_KEYRING}.partial", os.fspath(_KEYRING))
+        moved = host.calls.index(("run", (move, True)))
+        written = next(
+            index for index, call in enumerate(host.calls)
+            if call[0] == "write_text"
+            and isinstance(call[1], tuple)
+            and call[1][0] == os.fspath(_SOURCE)
+        )
+        installed = host.calls.index(("run", (("apt-get", "update"), True)))
+        self.assertLess(moved, written)
+        self.assertLess(written, installed)
+        self.assertIn(
+            ("run", (("apt-get", "install", "-y", *_PACKAGES), True)), host.calls
+        )
+        self.assertEqual(host.files[os.fspath(_SOURCE)], _REPO)
+
+    def test_present_docker_without_source_converges_when_packages_are_installed(self) -> None:
+        files = docker_files(docker_policy())
+        del files[_OLD_DOCKER_SOURCE]
+        commands = docker_commands()
+        commands.update(docker_package_commands())
+        host = FakeHost(files=files, commands=commands)
+
+        checked = DockerEngineStep().check(context(host))
+
+        self.assertEqual(checked.disposition, Disposition.CONVERGED)
+        self.assertNotIn("apt source is", checked.detail)
+        probes = [argv for argv, _, _ in host.runs if argv[0] == "dpkg-query"]
+        self.assertEqual(len(probes), len(_PACKAGES))
+
+    def test_old_source_text_is_accepted_and_reported(self) -> None:
+        files = docker_files(docker_policy())
+        host = FakeHost(files=files, commands=docker_commands())
+        checked = DockerEngineStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED)
+        self.assertIn(
+            f"Docker's apt source is {_OLD_DOCKER_SOURCE}, not the recipe's {_SOURCE}",
+            checked.detail,
+        )
+
+    def test_foreign_source_at_recipe_path_is_reported_with_its_entry(self) -> None:
+        files = docker_recipe_files(docker_policy())
+        files[os.fspath(_SOURCE)] = _REPO.replace(
+            os.fspath(_KEYRING), "/etc/apt/keyrings/other.asc"
+        )
+        host = FakeHost(files=files, commands=docker_commands())
+        checked = DockerEngineStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED)
+        self.assertIn(
+            f"Docker's apt source {_SOURCE} is not the recipe's entry",
+            checked.detail,
+        )
+
+    def test_present_docker_with_foreign_entry_writes_no_apt_source(self) -> None:
+        files = docker_files(docker_policy())
+        commands = docker_commands()
+        commands.update(docker_package_commands())
+        host = FakeHost(files=files, commands=commands)
+        before = dict(host.files)
+        checked = DockerEngineStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED)
+        self.assertIn(_OLD_DOCKER_SOURCE, checked.detail)
+
+        DockerEngineStep().apply(context(host))
+
+        self.assertEqual(host.files[_OLD_DOCKER_SOURCE], before[_OLD_DOCKER_SOURCE])
+        self.assertEqual(host.files[_OLD_DOCKER_KEYRING], before[_OLD_DOCKER_KEYRING])
+        self.assertNotIn(os.fspath(_SOURCE), host.files)
+        self.assertFalse(any(argv[0] in {"wget", "mv"} for argv, _, _ in host.runs))
+
+    def test_missing_compose_with_an_entry_installs_without_writing_a_source(self) -> None:
+        files = docker_files(docker_policy())
+        commands = docker_commands()
+        compose = ("docker", "compose", "version")
+        commands[compose] = subprocess.CompletedProcess(list(compose), 1, "", "not found")
+        commands.update(docker_package_commands(absent=("docker-compose-plugin",)))
+        commands.update(dict(apt_command_results(("docker-compose-plugin",))))
+        host = FakeHost(files=files, commands=commands)
+        checked = DockerEngineStep().check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertIn("Compose plugin", checked.detail)
+
+        DockerEngineStep().apply(context(host))
+
+        self.assertIn(
+            ("run", (("apt-get", "install", "-y", "docker-compose-plugin"), True)),
+            host.calls,
+        )
+        self.assertFalse(any(argv[0] in {"wget", "mv"} for argv, _, _ in host.runs))
+        self.assertNotIn(os.fspath(_SOURCE), host.files)
+
+    def test_present_docker_without_source_refuses_missing_buildx(self) -> None:
+        files = docker_files(docker_policy())
+        del files[_OLD_DOCKER_SOURCE]
+        commands = docker_commands()
+        commands.update(docker_package_commands(absent=("docker-buildx-plugin",)))
+        checked = self._assert_refusal(
+            FakeHost(files=files, commands=commands), "docker-buildx-plugin"
+        )
+        self.assertIn("no apt source serves", checked.detail)
+        self.assertIn(os.fspath(_SOURCE), checked.fix)
+
+    def test_unreadable_source_refuses_with_its_path(self) -> None:
+        class UnreadableSourceHost(FakeHost):
+            def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
+                if os.fspath(path) == os.fspath(_SOURCE):
+                    raise PermissionError("access denied")
+                return super().read_text(path, encoding=encoding)
+
+        host = UnreadableSourceHost(
+            files=docker_recipe_files(docker_policy()), commands=docker_commands()
+        )
+        checked = self._assert_refusal(host, os.fspath(_SOURCE))
+        self.assertIn("access denied", checked.detail)
+
+    def test_apply_write_set_follows_source_and_engine_state(self) -> None:
+        no_source = docker_recipe_files(docker_policy())
+        del no_source[os.fspath(_SOURCE)]
+        del no_source[os.fspath(_KEYRING)]
+        no_source_with_key = docker_recipe_files(docker_policy())
+        del no_source_with_key[os.fspath(_SOURCE)]
+        ignored_source = dict(no_source)
+        ignored_source["/etc/apt/sources.list.d/ubuntu.sources.curtin.orig"] = _REPO
+        recipe_without_key = docker_recipe_files(docker_policy())
+        del recipe_without_key[os.fspath(_KEYRING)]
+        empty_keyring = docker_recipe_files(docker_policy())
+        empty_keyring[os.fspath(_KEYRING)] = ""
+        foreign_recipe = docker_recipe_files(docker_policy())
+        foreign_recipe[os.fspath(_SOURCE)] = _REPO.replace(
+            os.fspath(_KEYRING), "/etc/apt/keyrings/other.asc"
+        )
+        disabled = docker_recipe_files(docker_policy())
+        disabled[os.fspath(_SOURCE)] += "Enabled: no\n"
+        two_sources = docker_files(docker_policy())
+        two_sources[os.fspath(_SOURCE)] = _REPO
+        present_no_source = docker_files(docker_policy())
+        del present_no_source[_OLD_DOCKER_SOURCE]
+        installed = docker_commands()
+        installed.update(docker_package_commands())
+        missing_buildx = docker_commands()
+        missing_buildx.update(docker_package_commands(absent=("docker-buildx-plugin",)))
+        missing_compose = docker_commands()
+        compose_probe = ("docker", "compose", "version")
+        missing_compose[compose_probe] = subprocess.CompletedProcess(
+            list(compose_probe), 1, "", "not found"
+        )
+        missing_compose.update(docker_package_commands(absent=("docker-compose-plugin",)))
+        missing_compose.update(dict(apt_command_results(("docker-compose-plugin",))))
+        cases = (
+            ("absent, no source", no_source, docker_absent_commands(), True, True, False),
+            ("absent, no source, present key", no_source_with_key, docker_absent_commands(), True, False, False),
+            ("absent, ignored extension", ignored_source, docker_absent_commands(), True, True, False),
+            ("absent, recipe, no key", recipe_without_key, docker_absent_commands(), False, True, False),
+            ("absent, recipe, empty key", empty_keyring, docker_absent_commands(), False, True, False),
+            ("absent, recipe, present key", docker_recipe_files(docker_policy()), docker_absent_commands(), False, False, False),
+            ("absent, foreign", docker_files(docker_policy()), docker_absent_commands(), False, False, True),
+            ("absent, foreign at recipe path", foreign_recipe, docker_absent_commands(), False, False, True),
+            ("absent, disabled", disabled, docker_absent_commands(), False, False, True),
+            ("absent, two sources", two_sources, docker_absent_commands(), False, False, True),
+            ("present, foreign", docker_files(docker_policy()), installed, False, False, False),
+            ("present, foreign at recipe path", foreign_recipe, installed, False, False, False),
+            ("present, recipe", docker_recipe_files(docker_policy()), installed, False, False, False),
+            ("present, compose missing", docker_files(docker_policy()), missing_compose, False, False, False),
+            ("present, no source", present_no_source, installed, False, False, False),
+            ("present, missing buildx", present_no_source, missing_buildx, False, False, True),
+        )
+        allowed = {
+            os.fspath(_KEYRING), os.fspath(_SOURCE), "/etc/docker/daemon.json",
+            os.fspath(_CONTAINERD_CONFIG), "/etc/systemd/journald.conf.d/gideon.conf",
+        }
+        for name, files, commands, writes_source, fetches_key, refuses in cases:
+            with self.subTest(name=name):
+                if fetches_key:
+                    files[f"{_KEYRING}.partial"] = DOCKER_RELEASE_KEY
+                host = FakeHost(files=files, commands=commands)
+                if refuses:
+                    with self.assertRaises(StepFailure):
+                        DockerEngineStep().apply(context(host))
+                else:
+                    DockerEngineStep().apply(context(host))
+                writes = [arguments[0] for method, arguments in host.calls
+                          if method == "write_text" and isinstance(arguments, tuple)]
+                self.assertTrue(set(writes) <= allowed)
+                self.assertEqual(os.fspath(_SOURCE) in writes, writes_source)
+                if os.fspath(_KEYRING) in writes:
+                    self.assertTrue(fetches_key)
+                fetched = any(
+                    argv == ("mv", "-f", f"{_KEYRING}.partial", os.fspath(_KEYRING))
+                    for argv, _, _ in host.runs
+                )
+                self.assertEqual(fetched, fetches_key)
+
+
+class DockerOwnedKeyTests(unittest.TestCase):
+    """The shared daemon file through the provision step's Host seam: GIDEON's keys alone."""
+
+    def setUp(self) -> None:
+        self.step = DockerEngineStep()
+        self.daemon: dict[str, object] = {
+            "data-root": "/var/lib/docker",
+            "features": {"cdi": True},
+            "log-driver": "journald",
+        }
+        self.commands = docker_commands(
+            docker_version=f"{HOST_LOCK.minimums.docker}.0.0",
+            compose_version=f"{HOST_LOCK.minimums.compose}.0.0",
+        )
+        for package in (
+            "docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin",
+            "docker-compose-plugin",
+        ):
+            probe, result = package_result(package, "99.0-fictitious")
+            self.commands[probe] = result
+        site = context(FakeHost()).site
+        if site is None:
+            self.fail("the example site did not load")
+        self.site = site
+
+    def _host(self, daemon: Mapping[str, object]) -> FakeHost:
+        return FakeHost(files=docker_recipe_files(daemon), commands=self.commands)
+
+    def _daemon_writes(self, host: FakeHost) -> list[str]:
+        return [
+            arguments[1]
+            for method, arguments in host.calls
+            if method == "write_text"
+            and isinstance(arguments, tuple)
+            and arguments[0] == os.fspath(_DAEMON)
+        ]
+
+    def _docker_restarts(self, host: FakeHost) -> int:
+        return host.calls.count(("run", (("systemctl", "restart", "docker"), True)))
+
+    def test_foreign_runtime_is_reported_without_daemon_write_or_restart(self) -> None:
+        """A foreign key on a converged file is kept, reported, and costs no restart."""
+
+        daemon = {**self.daemon, "runtimes": {"custom": {"path": "/usr/bin/custom"}}}
+        host = self._host(daemon)
+        checked = self.step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED)
+        self.assertEqual(
+            checked.detail,
+            "Docker, containerd, and their host policies are current; "
+            "daemon.json also holds keys GIDEON does not own: runtimes",
+        )
+
+        self.step.apply(context(host))
+        self.assertEqual(self._daemon_writes(host), [])
+        self.assertEqual(self._docker_restarts(host), 0)
+        self.assertEqual(json.loads(host.files[os.fspath(_DAEMON)]), daemon)
+
+    def test_absent_and_default_log_driver_set_once_and_keep_runtime(self) -> None:
+        """An absent or package-default key is set, Docker restarts once, and the recheck converges."""
+
+        for value in (None, "json-file"):
+            with self.subTest(value=value):
+                daemon = {**self.daemon, "runtimes": {"custom": {}}}
+                if value is None:
+                    del daemon["log-driver"]
+                else:
+                    daemon["log-driver"] = value
+                host = self._host(daemon)
+                checked = self.step.check(context(host))
+                self.assertEqual(checked.disposition, Disposition.DRIFT)
+                self.assertEqual(checked.detail, f"{_DAEMON} lacks GIDEON's keys: log-driver")
+
+                self.step.apply(context(host))
+                self.assertEqual(len(self._daemon_writes(host)), 1)
+                self.assertEqual(self._docker_restarts(host), 1)
+                written = json.loads(host.files[os.fspath(_DAEMON)])
+                self.assertEqual(written["runtimes"], daemon["runtimes"])
+                self.assertEqual(written["log-driver"], self.daemon["log-driver"])
+                self.assertEqual(written["data-root"], self.daemon["data-root"])
+                self.assertEqual(written["features"], self.daemon["features"])
+                self.assertEqual(
+                    self.step.check(context(host)).disposition,
+                    Disposition.CONVERGED,
+                )
+
+    def test_moved_data_root_refuses_before_any_mutation(self) -> None:
+        """A moved owned key short of its need refuses before the host changes."""
+
+        host = self._host({**self.daemon, "data-root": "/srv/docker"})
+        checked = self.step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+        self.assertEqual(
+            checked.detail,
+            'data-root is "/srv/docker", GIDEON needs "/var/lib/docker"',
+        )
+        self.assertIn(os.fspath(_DAEMON), checked.fix)
+        self.assertIn("restart Docker", checked.fix)
+
+        before_calls = len(host.calls)
+        before_runs = len(host.runs)
+        with self.assertRaises(StepFailure) as raised:
+            self.step.apply(context(host))
+        self.assertEqual(raised.exception.detail, checked.detail)
+        self.assertEqual(raised.exception.fix, checked.fix)
+        self.assertEqual(
+            [call for call in host.calls[before_calls:] if call[0] in {"write_text", "mkdir"}],
+            [],
+        )
+        self.assertEqual(
+            [argv for argv, _, _ in host.runs[before_runs:]],
+            [("docker", "--version"), ("docker", "compose", "version")],
+        )
+
+    def test_registry_list_meets_by_membership_and_refuses_when_short(self) -> None:
+        """The registry list is met by membership and short without GIDEON's authority."""
+
+        authority = "192.168.122.1:5000"
+        site = replace(self.site, registry=authority)
+        with_authority = {**self.daemon, "insecure-registries": ["other.example:5000", authority]}
+        met = self.step.check(context(self._host(with_authority), site=site))
+        self.assertEqual(met.disposition, Disposition.CONVERGED)
+        short = self.step.check(context(
+            self._host({**self.daemon, "insecure-registries": ["other.example:5000"]}),
+            site=site,
+        ))
+        self.assertEqual(short.disposition, Disposition.UNFIXABLE)
+        self.assertIn("insecure-registries is", short.detail)
+        self.assertIn('"other.example:5000"', short.detail)
+        self.assertIn(f'GIDEON needs "{authority}"', short.detail)
+
+    def test_feature_sibling_survives_a_write_and_false_cdi_refuses(self) -> None:
+        """features.cdi is owned while its sibling is kept through a write."""
+
+        features = {"cdi": True, "containerd-snapshotter": True}
+        daemon = {**self.daemon, "features": features}
+        met = self.step.check(context(self._host(daemon)))
+        self.assertEqual(met.disposition, Disposition.CONVERGED)
+        self.assertIn("features.containerd-snapshotter", met.detail)
+
+        drifting = dict(daemon)
+        del drifting["log-driver"]
+        host = self._host(drifting)
+        self.step.apply(context(host))
+        written = json.loads(host.files[os.fspath(_DAEMON)])
+        self.assertEqual(written["features"], features)
+        self.assertEqual(len(self._daemon_writes(host)), 1)
+
+        short = self.step.check(context(self._host({**self.daemon, "features": {"cdi": False}})))
+        self.assertEqual(short.disposition, Disposition.UNFIXABLE)
+        self.assertEqual(short.detail, "features.cdi is false, GIDEON needs true")
+
+    def test_proxy_sibling_is_foreign_and_userinfo_is_redacted(self) -> None:
+        """A proxy sibling is kept and a refusal never prints URL userinfo."""
+
+        proxy = "http://proxy.example:3128"
+        site = replace(self.site, egress_proxy=proxy)
+        proxies = {"http-proxy": proxy, "https-proxy": proxy, "no-proxy": "localhost"}
+        met = self.step.check(context(self._host({**self.daemon, "proxies": proxies}), site=site))
+        self.assertEqual(met.disposition, Disposition.CONVERGED)
+        self.assertIn("proxies.no-proxy", met.detail)
+
+        moved = {**proxies, "http-proxy": "http://user:pass@other.example:3128"}
+        short = self.step.check(context(self._host({**self.daemon, "proxies": moved}), site=site))
+        self.assertEqual(short.disposition, Disposition.UNFIXABLE)
+        self.assertIn("proxies.http-proxy is", short.detail)
+        self.assertIn("…@other.example:3128", short.detail)
+        self.assertIn(f'GIDEON needs "{proxy}"', short.detail)
+        self.assertNotIn("user:pass", short.detail)
+
+    def test_lapsed_proxy_is_reported_and_unwritten(self) -> None:
+        """A conditional key the site no longer sets is kept and reported, never removed."""
+
+        daemon = {**self.daemon, "proxies": {
+            "http-proxy": "http://proxy.example:3128",
+            "https-proxy": "http://proxy.example:3128",
+        }}
+        host = self._host(daemon)
+        checked = self.step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED)
+        self.assertTrue(checked.detail.endswith(
+            "keys GIDEON does not own: proxies.http-proxy, proxies.https-proxy"
+        ))
+        self.step.apply(context(host))
+        self.assertEqual(self._daemon_writes(host), [])
+        self.assertEqual(self._docker_restarts(host), 0)
+        self.assertEqual(json.loads(host.files[os.fspath(_DAEMON)]), daemon)
+
+    def test_address_pool_absent_is_written_once_and_restarts_docker(self) -> None:
+        """A stated pool fills an absent daemon key in one announced Docker restart."""
+
+        base = "198.18.0.0/16"
+        site = replace(self.site, docker_address_pool=base)
+        host = self._host(self.daemon)
+        checked = self.step.check(context(host, site=site))
+        self.assertEqual(checked.disposition, Disposition.DRIFT, checked)
+        self.assertIn("default-address-pools", checked.detail)
+        self.assertIn("maintenance window", checked.fix)
+        self.assertIn("--acknowledge-disruption", checked.fix)
+
+        host.calls.clear()
+        self.step.apply(context(host, site=site))
+        self.assertEqual(len(self._daemon_writes(host)), 1)
+        self.assertEqual(
+            [method for method, _ in host.calls if method == "write_text"],
+            ["write_text"],
+        )
+        self.assertEqual(self._docker_restarts(host), 1)
+        written = json.loads(host.files[os.fspath(_DAEMON)])
+        self.assertEqual(written["default-address-pools"], dockerdaemon.address_pool_value(base))
+        self.assertEqual(
+            self.step.check(context(host, site=site)).disposition,
+            Disposition.CONVERGED,
+        )
+
+    def test_equal_address_pool_is_converged_without_write_or_restart(self) -> None:
+        """The exact one-entry pool meets the site without changing the daemon."""
+
+        base = "198.18.0.0/16"
+        site = replace(self.site, docker_address_pool=base)
+        daemon = {**self.daemon, "default-address-pools": dockerdaemon.address_pool_value(base)}
+        host = self._host(daemon)
+        checked = self.step.check(context(host, site=site))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED, checked)
+
+        host.calls.clear()
+        self.step.apply(context(host, site=site))
+        self.assertEqual(self._daemon_writes(host), [])
+        self.assertFalse(any(method == "write_text" for method, _ in host.calls))
+        self.assertEqual(self._docker_restarts(host), 0)
+        self.assertEqual(json.loads(host.files[os.fspath(_DAEMON)]), daemon)
+
+    def test_different_address_pool_refuses_before_write_or_restart(self) -> None:
+        """A different entry or extra entry remains the other operator's setting."""
+
+        base = "198.18.0.0/16"
+        site = replace(self.site, docker_address_pool=base)
+        wanted = dockerdaemon.address_pool_value(base)
+        other = dockerdaemon.address_pool_value("198.19.0.0/16")
+        for found in (other, wanted + other):
+            with self.subTest(found=found):
+                daemon = {**self.daemon, "default-address-pools": found}
+                host = self._host(daemon)
+                checked = self.step.check(context(host, site=site))
+                self.assertEqual(checked.disposition, Disposition.UNFIXABLE, checked)
+                self.assertIn("default-address-pools", checked.detail)
+                self.assertIn(dockerdaemon.render(found), checked.detail)
+                self.assertIn(dockerdaemon.render(wanted), checked.detail)
+                self.assertIn("docs/runbooks/install-upgrade.md §10", checked.fix)
+
+                host.calls.clear()
+                with self.assertRaises(StepFailure) as raised:
+                    self.step.apply(context(host, site=site))
+                self.assertEqual(raised.exception.detail, checked.detail)
+                self.assertEqual(raised.exception.fix, checked.fix)
+                self.assertFalse(any(method == "write_text" for method, _ in host.calls))
+                self.assertEqual(self._docker_restarts(host), 0)
+                self.assertEqual(json.loads(host.files[os.fspath(_DAEMON)]), daemon)
+
+    def test_unset_address_pool_is_foreign_and_kept(self) -> None:
+        """A daemon pool remains foreign when the site no longer selects it."""
+
+        daemon = {
+            **self.daemon,
+            "default-address-pools": dockerdaemon.address_pool_value("198.18.0.0/16"),
+        }
+        host = self._host(daemon)
+        checked = self.step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED, checked)
+        self.assertIn(
+            "daemon.json also holds keys GIDEON does not own: default-address-pools",
+            checked.detail,
+        )
+
+        host.calls.clear()
+        self.step.apply(context(host))
+        self.assertEqual(self._daemon_writes(host), [])
+        self.assertFalse(any(method == "write_text" for method, _ in host.calls))
+        self.assertEqual(self._docker_restarts(host), 0)
+        self.assertEqual(json.loads(host.files[os.fspath(_DAEMON)]), daemon)
+
+    def test_non_list_address_pool_refuses_as_malformed(self) -> None:
+        """A selected pool with the wrong container kind is refused as a list."""
+
+        site = replace(self.site, docker_address_pool="198.18.0.0/16")
+        host = self._host({**self.daemon, "default-address-pools": {"base": "198.19.0.0/16"}})
+        checked = self.step.check(context(host, site=site))
+        self.assertEqual(checked.disposition, Disposition.UNFIXABLE, checked)
+        self.assertIn("default-address-pools is", checked.detail)
+        self.assertIn("not a list", checked.detail)
+
+        host.calls.clear()
+        with self.assertRaises(StepFailure) as raised:
+            self.step.apply(context(host, site=site))
+        self.assertEqual(raised.exception.detail, checked.detail)
+        self.assertFalse(any(method == "write_text" for method, _ in host.calls))
+        self.assertEqual(self._docker_restarts(host), 0)
+
+    def test_invalid_json_array_and_malformed_feature_refuse_before_writes(self) -> None:
+        """Broken daemon JSON and a malformed owned container refuse before any write."""
+
+        cases = (
+            ("{invalid", "not a JSON object", "one JSON object"),
+            ("[]", "not a JSON object", "one JSON object"),
+            (json.dumps({**self.daemon, "features": "on"}), 'features is "on", not an object', "named key"),
+        )
+        for daemon_text, detail, fix in cases:
+            with self.subTest(daemon_text=daemon_text):
+                files = docker_files(self.daemon)
+                files[os.fspath(_DAEMON)] = daemon_text
+                host = FakeHost(files=files, commands=self.commands)
+                checked = self.step.check(context(host))
+                self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+                self.assertIn(detail, checked.detail)
+                self.assertIn(os.fspath(_DAEMON), checked.fix)
+                self.assertIn(fix, checked.fix)
+
+                before_calls = len(host.calls)
+                with self.assertRaises(StepFailure) as raised:
+                    self.step.apply(context(host))
+                self.assertEqual(raised.exception.detail, checked.detail)
+                self.assertEqual(raised.exception.fix, checked.fix)
+                self.assertEqual(
+                    [call for call in host.calls[before_calls:] if call[0] in {"write_text", "mkdir"}],
+                    [],
+                )
+
+    def test_rewrite_keeps_a_restrictive_mode_and_refusals_hide_nested_userinfo(self) -> None:
+        """A rewrite never widens the file's mode, and no refusal prints a nested credential."""
+
+        daemon = {key: value for key, value in self.daemon.items() if key != "log-driver"}
+        daemon["proxies"] = {"no-proxy": "localhost", "http-proxy": "http://user:pass@other.example:3128"}
+        host = FakeHost(
+            files=docker_files(daemon),
+            commands=self.commands,
+            stats={os.fspath(_DAEMON): os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))},
+        )
+        self.step.apply(context(host))
+        self.assertEqual(
+            [mode for path, mode in host.write_modes if path == os.fspath(_DAEMON)],
+            [0o600],
+        )
+
+        proxy = "http://proxy.example:3128"
+        site = replace(self.site, egress_proxy=proxy)
+        cases = (
+            {**self.daemon, "proxies": ["http://user:pass@other.example:3128"]},
+            [{"proxies": {"http-proxy": "http://user:pass@other.example:3128"}}],
+        )
+        for value in cases:
+            with self.subTest(value=value):
+                files = docker_files(self.daemon)
+                files[os.fspath(_DAEMON)] = json.dumps(value)
+                checked = self.step.check(context(FakeHost(files=files, commands=self.commands), site=site))
+                self.assertEqual(checked.disposition, Disposition.UNFIXABLE)
+                self.assertIn("…@other.example:3128", checked.detail)
+                self.assertNotIn("user:pass", checked.detail)
+
+    def test_reordered_json_is_converged_and_unwritten(self) -> None:
+        """Daemon content is judged, never key order or indentation."""
+
+        reordered: dict[str, object] = {
+            "log-driver": "journald",
+            "features": {"cdi": True},
+            "data-root": "/var/lib/docker",
+        }
+        host = self._host(reordered)
+        original = host.files[os.fspath(_DAEMON)]
+        self.assertNotEqual(original, json.dumps(reordered, indent=2, sort_keys=True) + "\n")
+        self.assertEqual(self.step.check(context(host)).disposition, Disposition.CONVERGED)
+        self.step.apply(context(host))
+        self.assertEqual(self._daemon_writes(host), [])
+        self.assertEqual(host.files[os.fspath(_DAEMON)], original)
+
+    def test_empty_object_writes_fresh_box_bytes(self) -> None:
+        """An empty daemon object takes every unconditional key in the fresh box's bytes."""
+
+        host = self._host({})
+        checked = self.step.check(context(host))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertEqual(
+            checked.detail,
+            f"{_DAEMON} lacks GIDEON's keys: data-root, log-driver, features.cdi",
+        )
+        self.step.apply(context(host))
+        self.assertEqual(len(self._daemon_writes(host)), 1)
+        self.assertEqual(self._docker_restarts(host), 1)
+        self.assertEqual(
+            host.files[os.fspath(_DAEMON)],
+            json.dumps(self.daemon, indent=2, sort_keys=True) + "\n",
+        )
+
+
+class DockerDaemonLeafTests(unittest.TestCase):
+    """The leaf's table of owned keys is held to the model."""
+
+    @staticmethod
+    def _header_index(lines: Sequence[str]) -> int:
+        return next(
+            index for index, line in enumerate(lines)
+            if line.startswith("|") and line.split("|")[1].strip() == "GIDEON's `daemon.json` key"
+        )
+
+    def _table_names(self, text: str) -> set[str]:
+        lines = text.splitlines()
+        names: set[str] = set()
+        for line in lines[self._header_index(lines) + 2:]:
+            if not line.startswith("|"):
+                break
+            names.update(re.findall(r"`([^`]+)`", line.split("|")[1]))
+        return names
+
+    def test_leaf_table_names_exactly_the_owned_keys(self) -> None:
+        """The leaf table and OWNED_KEYS move together, and the parse bites."""
+
+        if absent_from_export("docs/archi/provision.md", ROOT):
+            self.skipTest("the architecture leaf is absent from this exported tree")
+        leaf = (ROOT / "docs/archi/provision.md").read_text()
+        names = {key.name for key in dockerdaemon.OWNED_KEYS}
+        self.assertEqual(self._table_names(leaf), names)
+
+        lines = leaf.splitlines()
+        first_row = self._header_index(lines) + 2
+        without_one_row = "\n".join(lines[:first_row] + lines[first_row + 1:])
+        self.assertNotEqual(self._table_names(without_one_row), names)
+
+    def test_address_pool_row_states_default_need_and_site_condition(self) -> None:
+        """The leaf gives the pool's default, one-entry need, and site condition."""
+
+        if absent_from_export("docs/archi/provision.md", ROOT):
+            self.skipTest("the architecture leaf is absent from this exported tree")
+        leaf = (ROOT / "docs/archi/provision.md").read_text()
+        rows = [
+            line for line in leaf.splitlines()
+            if line.startswith("| `default-address-pools` |")
+        ]
+        self.assertEqual(len(rows), 1)
+        cells = [cell.strip() for cell in rows[0].split("|")]
+        self.assertEqual(cells[2], "absent, or an empty list")
+        self.assertEqual(
+            cells[3],
+            "exactly one entry — the site's `docker_address_pool` as `base`, "
+            f"`size` {dockerdaemon.ADDRESS_POOL_SIZE}",
+        )
+        self.assertEqual(cells[4], "the site sets `docker_address_pool`")
+
+
+class BoxWideSettingsLeafTests(unittest.TestCase):
+    """The leaf's box-wide setting names and steps match the step registry."""
+
+    @staticmethod
+    def _header_index(lines: Sequence[str]) -> int:
+        return next(
+            index for index, line in enumerate(lines)
+            if line.startswith("|") and line.split("|")[1].strip() == "Box-wide setting"
+        )
+
+    def _table_pairs(self, text: str) -> set[tuple[str, str]]:
+        lines = text.splitlines()
+        pairs: set[tuple[str, str]] = set()
+        for line in lines[self._header_index(lines) + 2:]:
+            if not line.startswith("|"):
+                break
+            cells = [cell.strip() for cell in line.split("|")]
+            name = re.fullmatch(r"`([^`]+)`", cells[1])
+            step = re.fullmatch(r"`([^`]+)`", cells[2])
+            if name is not None and step is not None:
+                pairs.add((name.group(1), step.group(1)))
+        return pairs
+
+    def test_leaf_table_pairs_match_step_settings(self) -> None:
+        if absent_from_export("docs/archi/provision.md", ROOT):
+            self.skipTest("the architecture leaf is absent from this exported tree")
+        leaf = (ROOT / "docs/archi/provision.md").read_text()
+        pairs = {(setting.name, step.name) for step in STEPS for setting in step.settings}
+        self.assertEqual(self._table_pairs(leaf), pairs)
+
+        lines = leaf.splitlines()
+        first_row = self._header_index(lines) + 2
+        without_one_row = "\n".join(lines[:first_row] + lines[first_row + 1:])
+        self.assertNotEqual(self._table_pairs(without_one_row), pairs)
 
 
 def directory_stat(mode: int, uid: int = 0, gid: int = 0) -> os.stat_result:
@@ -1271,30 +4611,144 @@ UFW_AFTER_RULES = (
 
 
 class NetworkStepTests(unittest.TestCase):
+    UFW_STATUS = ("ufw", "status", "numbered")
+    UFW_VERBOSE = ("ufw", "status", "verbose")
+
+    def test_without_block_preserves_other_firewall_text(self) -> None:
+        blocks = (
+            "# GIDEON BEGIN provision:firewall\n-A gideon-docker-user -j ACCEPT\n"
+            "# GIDEON END provision:firewall\n",
+            "# BEGIN gideon-provision docker-user\n-A gideon-docker-user -j ACCEPT\n"
+            "# END gideon-provision docker-user\n",
+        )
+        for block in blocks:
+            with self.subTest(block=block):
+                self.assertEqual(without_block(f"before\n\n{block}after\n"), "before\n\nafter\n")
+        self.assertEqual(without_block("before\n\nafter\n"), "before\n\nafter\n")
+
+    def test_ufw_active_handles_active_inactive_and_unreadable(self) -> None:
+        command = ("ufw", "status")
+        for stdout, expected in (("Status: active\n", True), ("Status: inactive\n", False)):
+            with self.subTest(stdout=stdout):
+                self.assertIs(ufw_active(FakeHost(commands={command: completed(command, stdout)})), expected)
+        self.assertIsNone(ufw_active(FakeHost()))
+
+    def assert_firewall_refusal(self, host: FakeHost, *details: str) -> None:
+        step = FirewallStep()
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
+        for detail in details:
+            self.assertIn(detail, reading.detail)
+        host.calls.clear()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual((raised.exception.detail, raised.exception.fix), (reading.detail, reading.fix))
+        assert_no_host_mutation(self, host, {self.UFW_STATUS, self.UFW_VERBOSE})
+
+    def test_inactive_ufw_refuses_before_rule_changes(self) -> None:
+        host = self.firewall_converged_host()
+        host.commands[self.UFW_STATUS] = completed(self.UFW_STATUS, "Status: inactive\n")
+        host.commands[DOCKER_PS_ARGV] = completed(
+            DOCKER_PS_ARGV, "other-box\tother-project\n"
+        )
+
+        with self.assertRaises(StepFailure) as raised:
+            FirewallStep().apply(context(host))
+
+        self.assertIn("enabling ufw reaches every container", raised.exception.detail)
+        self.assertIn("project other-project (other-box)", raised.exception.detail)
+        self.assertIn("--acknowledge-disruption", raised.exception.fix)
+        assert_no_host_mutation(
+            self,
+            host,
+            {self.UFW_STATUS, DOCKER_VERSION_ARGV, DOCKER_ACTIVE_ARGV, DOCKER_PS_ARGV},
+        )
+
+    def test_acknowledged_inactive_ufw_enables_without_container_listing(self) -> None:
+        host = self.firewall_converged_host()
+        host.commands[self.UFW_STATUS] = completed(
+            self.UFW_STATUS,
+            host.commands[self.UFW_STATUS].stdout.replace(
+                "Status: active", "Status: inactive"
+            ),
+        )
+        for command in (
+            ("ufw", "default", "deny", "incoming"),
+            ("ufw", "--force", "enable"),
+        ):
+            host.commands[command] = completed(command)
+
+        FirewallStep().apply(
+            replace(context(host), disruption_acknowledged=True)
+        )
+
+        runs = [argv for argv, _, _ in host.runs]
+        self.assertNotIn(DOCKER_VERSION_ARGV, runs)
+        self.assertNotIn(DOCKER_ACTIVE_ARGV, runs)
+        self.assertNotIn(DOCKER_PS_ARGV, runs)
+        self.assertIn(("ufw", "default", "deny", "incoming"), runs)
+        self.assertIn(("ufw", "--force", "enable"), runs)
+
     def test_firewall_removes_only_stale_tagged_rules_and_preserves_order(self) -> None:
         status = (
-            "Status: active\n"
+            "Status: inactive\n"
             "     To                         Action      From\n"
             "     --                         ------      ----\n"
             "[ 3] 22/tcp                    ALLOW IN    192.0.2.0/24 # gideon-provision\n"
             "[ 8] 443/tcp                   ALLOW IN    198.51.100.0/24 # gideon-provision\n"
         )
-        commands = {
-            ("ufw", "status", "numbered"): completed(("ufw", "status", "numbered"), status),
-            ("ufw", "--force", "delete", "8"): completed(("ufw", "--force", "delete", "8")),
-            ("ufw", "allow", "proto", "tcp", "from", "192.0.2.0/24", "to", "any", "port", "443", "comment", "gideon-provision"): completed(("ufw", "allow")),
-            ("ufw", "default", "deny", "incoming"): completed(("ufw", "default", "deny", "incoming")),
-            ("ufw", "--force", "enable"): completed(("ufw", "--force", "enable")),
-            ("ufw", "reload"): completed(("ufw", "reload")),
-        }
-        host = FakeHost(commands=commands, files={"/etc/ufw/after.rules": UFW_AFTER_RULES})
+        host = self.firewall_converged_host()
+        host.commands[self.UFW_STATUS] = completed(self.UFW_STATUS, status)
+        host.files["/etc/ufw/after.rules"] = UFW_AFTER_RULES
+        host.files.pop(os.fspath(DOCKER_USER_UNIT))
+        for command in (
+            ("ufw", "--force", "delete", "8"),
+            ("ufw", "allow", "proto", "tcp", "from", "192.0.2.0/24", "to", "any", "port", "443", "comment", "gideon-provision"),
+            ("ufw", "default", "deny", "incoming"),
+            ("ufw", "--force", "enable"),
+            ("systemctl", "daemon-reload"),
+        ):
+            host.commands[command] = completed(command)
         step = FirewallStep()
-        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assertIn("ufw is inactive, the installed default", reading.detail)
         step.apply(context(host))
-        self.assertTrue(host.files["/etc/ufw/after.rules"].startswith(UFW_AFTER_RULES.rstrip("\n")))
-        self.assertIn("# BEGIN gideon-provision docker-user\n*filter\n:DOCKER-USER - [0:0]\n", host.files["/etc/ufw/after.rules"])
-        self.assertIn("-s 192.0.2.0/24 -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL", host.files["/etc/ufw/after.rules"])
-        self.assertIn(("run", (("ufw", "reload"), True)), host.calls)
+        self.assertNotIn(("run", (self.UFW_VERBOSE, False)), host.calls)
+        expected_block = (
+            "# GIDEON BEGIN provision:firewall\n"
+            "*filter\n"
+            ":gideon-docker-user - [0:0]\n"
+            "-A gideon-docker-user -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment gideon-provision -j RETURN\n"
+            "-A gideon-docker-user -i docker0 -m comment --comment gideon-provision -j RETURN\n"
+            "-A gideon-docker-user -i br-+ -m comment --comment gideon-provision -j RETURN\n"
+            "-A gideon-docker-user -s 192.0.2.0/24 -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment gideon-provision -j RETURN\n"
+            "-A gideon-docker-user -s 192.168.122.0/24 -p tcp -m conntrack --ctorigdstport 5000 --ctdir ORIGINAL -m comment --comment gideon-provision -j RETURN\n"
+            "-A gideon-docker-user -o docker0 -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
+            "-A gideon-docker-user -o br-+ -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
+            "-A gideon-docker-user -o docker0 -p tcp -m conntrack --ctorigdstport 5000 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
+            "-A gideon-docker-user -o br-+ -p tcp -m conntrack --ctorigdstport 5000 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
+            "-A gideon-docker-user -m comment --comment gideon-provision -j RETURN\n"
+            "COMMIT\n"
+            "# GIDEON END provision:firewall\n"
+        )
+        self.assertEqual(
+            host.files["/etc/ufw/after.rules"],
+            UFW_AFTER_RULES.rstrip("\n") + "\n\n" + expected_block,
+        )
+        self.assertEqual(host.files[os.fspath(DOCKER_USER_UNIT)], _DOCKER_USER_UNIT_TEXT)
+        self.assertIn((os.fspath(DOCKER_USER_UNIT), 0o644), host.write_modes)
+        ordered = [
+            ("write_text", ("/etc/ufw/after.rules", host.files["/etc/ufw/after.rules"])),
+            ("run", (("ufw", "reload"), True)),
+            ("write_text", (os.fspath(DOCKER_USER_UNIT), _DOCKER_USER_UNIT_TEXT)),
+            ("run", (("systemctl", "daemon-reload"), True)),
+            ("run", (("systemctl", "enable", "gideon-docker-user"), True)),
+            ("run", (("systemctl", "start", "gideon-docker-user"), True)),
+            ("run", (("iptables", "-w", "-S", "DOCKER-USER"), True)),
+        ]
+        positions = [host.calls.index(call) for call in ordered]
+        self.assertEqual(positions, sorted(positions))
         mutations: list[tuple[str, ...]] = []
         for method, arguments in host.calls:
             if (
@@ -1312,54 +4766,185 @@ class NetworkStepTests(unittest.TestCase):
             next(index for index, call in enumerate(mutations) if call[-1] == "gideon-provision"),
             next(index for index, call in enumerate(mutations) if call == ("ufw", "--force", "enable")),
         )
+        self.assertLess(
+            mutations.index(("ufw", "default", "deny", "incoming")),
+            mutations.index(("ufw", "--force", "enable")),
+        )
 
     def firewall_converged_host(self) -> FakeHost:
-        from gideon.host.steps.network import _docker_user_block, _docker_user_rules
-
         status = (
             "Status: active\n"
             "[ 1] 22/tcp                    ALLOW IN    192.0.2.0/24 # gideon-provision\n"
             "[ 2] 443/tcp                   ALLOW IN    192.0.2.0/24 # gideon-provision\n"
         )
-        chain = "-N DOCKER-USER\n" + "\n".join(_docker_user_rules(["192.0.2.0/24"])) + "\n"
+        chain = "-N gideon-docker-user\n" + "\n".join(_docker_user_rules(["192.0.2.0/24"])) + "\n"
+        owned_chain = ("iptables", "-w", "-S", "gideon-docker-user")
+        shared_chain = ("iptables", "-w", "-S", "DOCKER-USER")
         return FakeHost(
             commands={
                 ("ufw", "status", "numbered"): completed(("ufw", "status", "numbered"), status),
                 ("ufw", "status", "verbose"): completed(("ufw", "status", "verbose"), "Status: active\nDefault: deny (incoming), allow (outgoing)\n"),
-                ("iptables", "-S", "DOCKER-USER"): completed(("iptables", "-S", "DOCKER-USER"), chain),
+                owned_chain: completed(owned_chain, chain),
+                shared_chain: completed(shared_chain, "-N DOCKER-USER\n" + _JUMP + "\n"),
+                ("systemctl", "is-enabled", "gideon-docker-user"): completed(("systemctl", "is-enabled", "gideon-docker-user"), "enabled\n"),
+                ("systemctl", "enable", "gideon-docker-user"): completed(("systemctl", "enable", "gideon-docker-user")),
+                ("systemctl", "start", "gideon-docker-user"): completed(("systemctl", "start", "gideon-docker-user")),
+                ("ufw", "reload"): completed(("ufw", "reload")),
+                DOCKER_VERSION_ARGV: completed(DOCKER_VERSION_ARGV),
+                DOCKER_ACTIVE_ARGV: completed(DOCKER_ACTIVE_ARGV, "active\n"),
+                DOCKER_PS_ARGV: completed(DOCKER_PS_ARGV),
             },
-            files={"/etc/ufw/after.rules": UFW_AFTER_RULES + "\n" + _docker_user_block(["192.0.2.0/24"])},
+            files={
+                "/etc/ufw/after.rules": UFW_AFTER_RULES + "\n" + _docker_user_block(["192.0.2.0/24"]),
+                os.fspath(DOCKER_USER_UNIT): _DOCKER_USER_UNIT_TEXT,
+            },
         )
 
     def test_firewall_converges_with_the_docker_user_block_loaded(self) -> None:
         result = FirewallStep().check(context(self.firewall_converged_host()))
         self.assertEqual(result.disposition, Disposition.CONVERGED, result)
 
+    def test_active_deny_and_reject_are_met_without_resetting_policy(self) -> None:
+        for policy in ("deny", "reject"):
+            with self.subTest(policy=policy):
+                host = self.firewall_converged_host()
+                host.commands[self.UFW_VERBOSE] = completed(
+                    self.UFW_VERBOSE,
+                    f"Status: active\nDefault: {policy} (incoming), allow (outgoing)\n",
+                )
+                step = FirewallStep()
+                reading = step.check(context(host))
+                self.assertEqual(reading.disposition, Disposition.CONVERGED)
+                host.calls.clear()
+                step.apply(context(host))
+                self.assertEqual([call for call in host.calls if call[0] in {"write_text", "unlink", "mkdir"}], [])
+                self.assertNotIn(("run", (("ufw", "default", "deny", "incoming"), True)), host.calls)
+                self.assertNotIn(("run", (("ufw", "--force", "enable"), True)), host.calls)
+                self.assertIn(("run", (("ufw", "reload"), True)), host.calls)
+                self.assertNotIn(DOCKER_VERSION_ARGV, [argv for argv, _, _ in host.runs])
+                self.assertNotIn(DOCKER_PS_ARGV, [argv for argv, _, _ in host.runs])
+
+    def test_active_allow_refuses_before_rules_drift_or_mutation(self) -> None:
+        host = self.firewall_converged_host()
+        host.files.pop("/etc/ufw/after.rules")
+        host.commands[self.UFW_VERBOSE] = completed(
+            self.UFW_VERBOSE, "Status: active\nDefault: allow (incoming), allow (outgoing)\n"
+        )
+        self.assert_firewall_refusal(host, "firewall default policy", "allow (incoming)", "deny (incoming)")
+
+    def test_unreadable_default_policy_refuses_before_mutation(self) -> None:
+        for response in (
+            completed(("ufw", "status", "verbose"), "Status: active\n"),
+            subprocess.CompletedProcess(list(self.UFW_VERBOSE), 1, "", "fictitious ufw error"),
+        ):
+            with self.subTest(response=response.returncode, output=response.stdout):
+                host = self.firewall_converged_host()
+                host.commands[self.UFW_VERBOSE] = response
+                self.assert_firewall_refusal(host, "ufw status verbose", "default incoming policy")
+
     def test_firewall_block_missing_or_stale_is_drift(self) -> None:
         host = self.firewall_converged_host()
         host.files["/etc/ufw/after.rules"] = UFW_AFTER_RULES
         result = FirewallStep().check(context(host))
         self.assertEqual(result.disposition, Disposition.DRIFT)
-        self.assertIn("after.rules", result.detail)
+        self.assertIn("firewall block in /etc/ufw/after.rules is missing", result.detail)
         host = self.firewall_converged_host()
         host.files["/etc/ufw/after.rules"] = host.files["/etc/ufw/after.rules"].replace("192.0.2.0/24 -p tcp", "198.51.100.0/24 -p tcp")
-        self.assertEqual(FirewallStep().check(context(host)).disposition, Disposition.DRIFT)
-
-    def test_firewall_block_present_but_chain_unloaded_is_drift(self) -> None:
-        host = self.firewall_converged_host()
-        host.commands[("iptables", "-S", "DOCKER-USER")] = completed(("iptables", "-S", "DOCKER-USER"), "-N DOCKER-USER\n")
         result = FirewallStep().check(context(host))
         self.assertEqual(result.disposition, Disposition.DRIFT)
-        self.assertIn("DOCKER-USER chain", result.detail)
+        self.assertIn("differs from site.lan_cidrs", result.detail)
+
+    def test_firewall_previous_markers_are_replaced_by_one_current_block(self) -> None:
+        host = self.firewall_converged_host()
+        host.files["/etc/ufw/after.rules"] = (
+            UFW_AFTER_RULES
+            + "\n# BEGIN gideon-provision docker-user\n"
+            + "*filter\n:DOCKER-USER - [0:0]\nCOMMIT\n"
+            + "# END gideon-provision docker-user\n"
+        )
+        reading = FirewallStep().check(context(host))
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assertIn("previous markers", reading.detail)
+        FirewallStep().apply(context(host))
+        after_rules = host.files["/etc/ufw/after.rules"]
+        self.assertEqual(after_rules.count("# GIDEON BEGIN provision:firewall"), 1)
+        self.assertEqual(after_rules.count("# GIDEON END provision:firewall"), 1)
+        self.assertNotIn("# BEGIN gideon-provision docker-user", after_rules)
+        self.assertNotIn("# END gideon-provision docker-user", after_rules)
+        self.assertNotIn(":DOCKER-USER - [0:0]", after_rules)
+        self.assertEqual(after_rules.count(":gideon-docker-user - [0:0]"), 1)
+        self.assertEqual(FirewallStep().check(context(host)).disposition, Disposition.CONVERGED)
+        host.write_modes.clear()
+        FirewallStep().apply(context(host))
+        self.assertEqual(host.write_modes, [])
+
+    def test_firewall_chain_absent_or_inexact_is_drift(self) -> None:
+        command = ("iptables", "-w", "-S", "gideon-docker-user")
+        responses = (
+            subprocess.CompletedProcess(list(command), 1, "", "fictitious absent chain"),
+            completed(command, "-N gideon-docker-user\n-A gideon-docker-user -j RETURN\n"),
+        )
+        for response in responses:
+            with self.subTest(returncode=response.returncode, stdout=response.stdout):
+                host = self.firewall_converged_host()
+                host.commands[command] = response
+                result = FirewallStep().check(context(host))
+                self.assertEqual(result.disposition, Disposition.DRIFT)
+                self.assertIn("firewall chain gideon-docker-user does not carry its rules", result.detail)
+
+    def test_firewall_unreadable_chain_or_unit_is_unfixable(self) -> None:
+        class UnreadableCommandHost(FakeHost):
+            unreadable_command: tuple[str, ...]
+
+            def run(
+                self,
+                argv: Command,
+                *,
+                check: bool = False,
+                input: str | None = None,
+                cwd: PathLike | None = None,
+                env: Mapping[str, str] | None = None,
+                timeout: float | None = None,
+                passthrough: bool = False,
+            ) -> subprocess.CompletedProcess[str]:
+                if tuple(argv) == self.unreadable_command:
+                    raise OSError("fictitious command refusal")
+                return super().run(
+                    argv, check=check, input=input, cwd=cwd, env=env,
+                    timeout=timeout, passthrough=passthrough,
+                )
+
+        class UnreadableUnitHost(FakeHost):
+            def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
+                if os.fspath(path) == os.fspath(DOCKER_USER_UNIT):
+                    raise PermissionError("fictitious unit refusal")
+                return super().read_text(path, encoding=encoding)
+
+        base = self.firewall_converged_host()
+        for command in (
+            ("iptables", "-w", "-S", "gideon-docker-user"),
+            ("iptables", "-w", "-S", "DOCKER-USER"),
+            ("systemctl", "is-enabled", "gideon-docker-user"),
+        ):
+            with self.subTest(command=command):
+                command_host = UnreadableCommandHost(commands=base.commands, files=base.files)
+                command_host.unreadable_command = command
+                reading = FirewallStep().check(context(command_host))
+                self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
+                self.assertIn("cannot read", reading.detail)
+                self.assertIn("Rewrite GIDEON's firewall block", reading.fix)
+        unit_host = UnreadableUnitHost(commands=base.commands, files=base.files)
+        reading = FirewallStep().check(context(unit_host))
+        self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
+        self.assertIn(os.fspath(DOCKER_USER_UNIT), reading.detail)
+        self.assertIn("Rewrite GIDEON's firewall block", reading.fix)
 
     def test_docker_user_rules_never_touch_container_egress_or_established_flows(self) -> None:
-        from gideon.host.steps.network import _docker_user_rules
-
         rules = _docker_user_rules(["192.0.2.0/24", "198.51.100.0/24"])
-        self.assertTrue(rules[0].startswith("-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED"))
+        self.assertTrue(rules[0].startswith("-A gideon-docker-user -m conntrack --ctstate RELATED,ESTABLISHED"))
         self.assertEqual(rules[1:3], [
-            "-A DOCKER-USER -i docker0 -m comment --comment gideon-provision -j RETURN",
-            "-A DOCKER-USER -i br-+ -m comment --comment gideon-provision -j RETURN",
+            "-A gideon-docker-user -i docker0 -m comment --comment gideon-provision -j RETURN",
+            "-A gideon-docker-user -i br-+ -m comment --comment gideon-provision -j RETURN",
         ])
         self.assertTrue(rules[-1].endswith("-j RETURN"))
         drops = [rule for rule in rules if rule.endswith("-j DROP")]
@@ -1371,20 +4956,137 @@ class NetworkStepTests(unittest.TestCase):
         self.assertTrue(all("-s " not in rule for rule in drops), "drops never judge by source address")
         self.assertEqual(
             sorted(rule.split(" -p ")[0] for rule in drops),
-            sorted(f"-A DOCKER-USER -o {bridge}" for bridge in ("docker0", "br-+") for _ in (443, 5000)),
+            sorted(f"-A gideon-docker-user -o {bridge}" for bridge in ("docker0", "br-+") for _ in (443, 5000)),
         )
         self.assertTrue(all("-o docker0" in rule or "-o br-+" in rule for rule in drops))
         self.assertEqual(sum("-s 198.51.100.0/24" in rule for rule in rules), 1)
         self.assertEqual(sum("192.168.122.0/24" in rule and "5000" in rule for rule in rules), 1)
         self.assertLess(max(index for index, rule in enumerate(rules) if "-j RETURN" in rule and "-s " in rule), rules.index(drops[0]))
 
-    def test_firewall_foreign_rule_ahead_of_the_owned_ones_is_drift(self) -> None:
-        from gideon.host.steps.network import _docker_user_rules
-
+    def test_firewall_foreign_rules_before_and_after_jump_are_preserved(self) -> None:
         host = self.firewall_converged_host()
-        chain = "-N DOCKER-USER\n-A DOCKER-USER -j RETURN\n" + "\n".join(_docker_user_rules(["192.0.2.0/24"])) + "\n"
-        host.commands[("iptables", "-S", "DOCKER-USER")] = completed(("iptables", "-S", "DOCKER-USER"), chain)
-        self.assertEqual(FirewallStep().check(context(host)).disposition, Disposition.DRIFT)
+        command = ("iptables", "-w", "-S", "DOCKER-USER")
+        foreign_before = "-A DOCKER-USER -j RETURN"
+        foreign_after = "-A DOCKER-USER -m comment --comment other-application -j RETURN"
+        host.commands[command] = completed(
+            command,
+            "-N DOCKER-USER\n" + foreign_before + "\n" + _JUMP + "\n" + foreign_after + "\n",
+        )
+        self.assertEqual(FirewallStep().check(context(host)).disposition, Disposition.CONVERGED)
+        host.calls.clear()
+        FirewallStep().apply(context(host))
+        self.assertFalse(any(
+            command[:3] == ("iptables", "-w", "-D") for command, _, _ in host.runs
+        ))
+
+    def test_firewall_missing_jump_is_restored_by_start(self) -> None:
+        host = self.firewall_converged_host()
+        command = ("iptables", "-w", "-S", "DOCKER-USER")
+        host.commands[command] = completed(command, "-N DOCKER-USER\n")
+        reading = FirewallStep().check(context(host))
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assertIn("jump from DOCKER-USER into gideon-docker-user is missing", reading.detail)
+        host.calls.clear()
+        FirewallStep().apply(context(host))
+        self.assertIn(("run", (("systemctl", "start", "gideon-docker-user"), True)), host.calls)
+        self.assertLess(
+            host.calls.index(("run", (("systemctl", "start", "gideon-docker-user"), True))),
+            host.calls.index(("run", (command, True))),
+        )
+
+    def test_firewall_duplicate_jump_is_pruned_by_position(self) -> None:
+        host = self.firewall_converged_host()
+        command = ("iptables", "-w", "-S", "DOCKER-USER")
+        foreign = "-A DOCKER-USER -j RETURN"
+        host.commands[command] = completed(
+            command, "-N DOCKER-USER\n" + _JUMP + "\n" + foreign + "\n" + _JUMP + "\n",
+        )
+        delete = ("iptables", "-w", "-D", "DOCKER-USER", "3")
+        host.commands[delete] = completed(delete)
+        reading = FirewallStep().check(context(host))
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assertIn("present more than once", reading.detail)
+        host.calls.clear()
+        FirewallStep().apply(context(host))
+        self.assertEqual(
+            [run for run, _, _ in host.runs if run[:3] == ("iptables", "-w", "-D")],
+            [delete],
+        )
+        self.assertIn(("run", (delete, True)), host.calls)
+
+    def test_firewall_previous_shared_rules_are_pruned_from_highest_position(self) -> None:
+        host = self.firewall_converged_host()
+        command = ("iptables", "-w", "-S", "DOCKER-USER")
+        previous = [
+            rule.replace("-A gideon-docker-user", "-A DOCKER-USER", 1)
+            for rule in _docker_user_rules(["192.0.2.0/24"])
+        ]
+        self.assertEqual(len(previous), 10)
+        host.commands[command] = completed(
+            command, "-N DOCKER-USER\n" + _JUMP + "\n" + "\n".join(previous) + "\n",
+        )
+        expected_deletes = [
+            ("iptables", "-w", "-D", "DOCKER-USER", str(position))
+            for position in range(11, 1, -1)
+        ]
+        for delete in expected_deletes:
+            host.commands[delete] = completed(delete)
+        reading = FirewallStep().check(context(host))
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assertIn("previous rules remain in DOCKER-USER", reading.detail)
+        host.calls.clear()
+        FirewallStep().apply(context(host))
+        deletes = [
+            run for run, _, _ in host.runs if run[:3] == ("iptables", "-w", "-D")
+        ]
+        self.assertEqual(deletes, expected_deletes)
+        self.assertNotIn(("iptables", "-w", "-D", "DOCKER-USER", "1"), deletes)
+
+    def test_firewall_comment_prefix_is_foreign(self) -> None:
+        host = self.firewall_converged_host()
+        command = ("iptables", "-w", "-S", "DOCKER-USER")
+        foreign = "-A DOCKER-USER -m comment --comment gideon-provision-x -j RETURN"
+        host.commands[command] = completed(
+            command, "-N DOCKER-USER\n" + _JUMP + "\n" + foreign + "\n",
+        )
+        self.assertEqual(FirewallStep().check(context(host)).disposition, Disposition.CONVERGED)
+        host.calls.clear()
+        FirewallStep().apply(context(host))
+        self.assertFalse(any(
+            run[:3] == ("iptables", "-w", "-D") for run, _, _ in host.runs
+        ))
+
+    def test_firewall_unit_missing_different_or_disabled(self) -> None:
+        for state in ("missing", "different", "disabled"):
+            with self.subTest(state=state):
+                host = self.firewall_converged_host()
+                unit = os.fspath(DOCKER_USER_UNIT)
+                if state == "missing":
+                    host.files.pop(unit)
+                elif state == "different":
+                    host.files[unit] = "[Unit]\nDescription=fictitious old unit\n"
+                else:
+                    command = ("systemctl", "is-enabled", "gideon-docker-user")
+                    host.commands[command] = subprocess.CompletedProcess(
+                        list(command), 1, "disabled\n", ""
+                    )
+                daemon_reload = ("systemctl", "daemon-reload")
+                host.commands[daemon_reload] = completed(daemon_reload)
+                reading = FirewallStep().check(context(host))
+                self.assertEqual(reading.disposition, Disposition.DRIFT)
+                self.assertIn("gideon-docker-user.service", reading.detail)
+                host.calls.clear()
+                FirewallStep().apply(context(host))
+                wrote_unit = any(path == unit for path, _ in host.write_modes)
+                self.assertEqual(wrote_unit, state != "disabled")
+                self.assertEqual(
+                    ("run", (daemon_reload, True)) in host.calls,
+                    state != "disabled",
+                )
+                self.assertIn(("run", (("systemctl", "enable", "gideon-docker-user"), True)), host.calls)
+                self.assertEqual(host.files[unit], _DOCKER_USER_UNIT_TEXT)
+                if wrote_unit:
+                    self.assertIn((unit, 0o644), host.write_modes)
 
     def test_time_sync_source_change_reloads_chrony(self) -> None:
         package = ("dpkg-query", "-W", "-f=${Status} ${Version}\\n", "chrony")
@@ -1400,6 +5102,7 @@ class NetworkStepTests(unittest.TestCase):
                 active: completed(active, "active\n"),
                 reload_sources: completed(reload_sources),
                 enable: completed(enable),
+                **dict(apt_command_results(["chrony"])),
             },
         )
         step = TimeSyncStep()
@@ -1412,7 +5115,7 @@ class NetworkStepTests(unittest.TestCase):
 class WaitOnlineStepTests(unittest.TestCase):
     """The boot-time network wait accepts any one link online."""
 
-    DROPIN = os.fspath(_WAIT_ONLINE_DROPIN)
+    DROPIN = os.fspath(WAIT_ONLINE_DROPIN)
 
     def test_drop_in_truth_table(self) -> None:
         cases = (
@@ -1448,7 +5151,7 @@ class WaitOnlineStepTests(unittest.TestCase):
         self.assertEqual(
             host.calls,
             [
-                ("mkdir", (os.fspath(_WAIT_ONLINE_DROPIN.parent), 0o755, True, True)),
+                ("mkdir", (os.fspath(WAIT_ONLINE_DROPIN.parent), 0o755, True, True)),
                 ("write_text", (self.DROPIN, _WAIT_ONLINE_TEXT)),
                 ("run", (reload, True)),
                 ("run", (reset, True)),
@@ -1563,9 +5266,45 @@ class TimezoneStepTests(unittest.TestCase):
             host.calls,
             [
                 ("run", (self.SHOW, False)),
+                ("run", (self.SHOW, False)),
                 ("run", (apply_command, True)),
             ],
         )
+
+    def test_utc_alias_is_also_the_installed_default(self) -> None:
+        host = FakeHost(commands={self.SHOW: completed(self.SHOW, "UTC\n")})
+        reading = TimezoneStep().check(context(host))
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assertIn("installed default", reading.detail)
+
+    def test_site_zone_is_met_without_a_write(self) -> None:
+        host = FakeHost()
+        site = context(host).site
+        assert site is not None
+        self.assertNotIn(site.office.timezone, ("Etc/UTC", "UTC"))
+        host.commands[self.SHOW] = completed(self.SHOW, f"{site.office.timezone}\n")
+        step = TimezoneStep()
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+        host.calls.clear()
+        step.apply(context(host))
+        self.assertEqual(host.calls, [("run", (self.SHOW, False))])
+
+    def test_moved_short_zone_refuses_before_mutation(self) -> None:
+        host = FakeHost(commands={self.SHOW: completed(self.SHOW, "America/New_York\n")})
+        site = context(host).site
+        assert site is not None
+        self.assertNotEqual(site.office.timezone, "America/New_York")
+        step = TimezoneStep()
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
+        self.assertIn("time zone", reading.detail)
+        self.assertIn("America/New_York", reading.detail)
+        self.assertIn(site.office.timezone, reading.detail)
+        host.calls.clear()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual((raised.exception.detail, raised.exception.fix), (reading.detail, reading.fix))
+        assert_no_host_mutation(self, host, {self.SHOW})
 
     def test_timedatectl_failure_is_unfixable(self) -> None:
         host = FakeHost(
@@ -1581,20 +5320,253 @@ class TimezoneStepTests(unittest.TestCase):
         self.assertEqual(result.disposition, Disposition.UNFIXABLE)
         self.assertIn("systemd-timedated", result.fix)
         self.assertEqual(host.calls, [("run", (self.SHOW, False))])
+        host.calls.clear()
+        with self.assertRaises(StepFailure) as raised:
+            TimezoneStep().apply(context(host))
+        self.assertEqual((raised.exception.detail, raised.exception.fix), (result.detail, result.fix))
+        assert_no_host_mutation(self, host, {self.SHOW})
 
 
 class MaintenanceStepTests(unittest.TestCase):
+    PACKAGE = ("dpkg-query", "-W", "-f=${Status} ${Version}\\n", "unattended-upgrades")
+    NEEDRESTART_PACKAGE = ("dpkg-query", "-W", "-f=${Status} ${Version}\\n", "needrestart")
+    DROP_IN = os.fspath(AUTO_UPGRADES_DROP_IN)
+
+    def maintenance_host(
+        self,
+        *,
+        values: Mapping[str, str] | None = None,
+        drop_in: str | None = None,
+        needrestart_installed: bool = True,
+        needrestart_drop_in: str | None = NEEDRESTART_DROP_IN_TEXT,
+    ) -> FakeHost:
+        output = "APT::Periodic \"\";\n"
+        output += "".join(
+            f'APT::Periodic::{key} "{value}";\n'
+            for key, value in (values or {}).items()
+        )
+        files = {} if drop_in is None else {self.DROP_IN: drop_in}
+        if needrestart_drop_in is not None:
+            files[os.fspath(NEEDRESTART_DROP_IN)] = needrestart_drop_in
+        return FakeHost(
+            files=files,
+            commands={
+                self.PACKAGE: completed(self.PACKAGE, "install ok installed 99.0-fictitious\n"),
+                self.NEEDRESTART_PACKAGE: subprocess.CompletedProcess(
+                    list(self.NEEDRESTART_PACKAGE),
+                    0 if needrestart_installed else 1,
+                    "install ok installed 99.0-fictitious\n" if needrestart_installed else "",
+                    "",
+                ),
+                _PERIODIC: completed(_PERIODIC, output),
+            },
+        )
+
+    def assert_periodic_refusal(self, host: FakeHost, *details: str) -> None:
+        step = UnattendedUpgradesStep()
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
+        for detail in details:
+            self.assertIn(detail, reading.detail)
+        host.calls.clear()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual((raised.exception.detail, raised.exception.fix), (reading.detail, reading.fix))
+        assert_no_host_mutation(self, host, {self.PACKAGE, self.NEEDRESTART_PACKAGE, _PERIODIC})
+
     def test_unattended_upgrades_installs_and_writes_only_its_dropin(self) -> None:
-        package = ("dpkg-query", "-W", "-f=${Status} ${Version}\\n", "unattended-upgrades")
         install = ("apt-get", "install", "-y", "unattended-upgrades")
         host = FakeHost(commands={
-                ("apt-get", "update"): completed(("apt-get", "update")),
-package: completed(package), install: completed(install)})
+            self.PACKAGE: completed(self.PACKAGE),
+            _PERIODIC: completed(_PERIODIC, "APT::Periodic \"\";\n"),
+            **dict(apt_command_results(["unattended-upgrades"])),
+        })
         step = UnattendedUpgradesStep()
         self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
         step.apply(context(host))
         self.assertIn(("run", (install, True)), host.calls)
-        self.assertIn('APT::Periodic::Unattended-Upgrade "1";', host.files["/etc/apt/apt.conf.d/52gideon-auto-upgrades"])
+        self.assertIn(("run", (_PERIODIC, False)), host.calls)
+        self.assertEqual(
+            host.files[self.DROP_IN],
+            'APT::Periodic::Update-Package-Lists "1";\n'
+            'APT::Periodic::Unattended-Upgrade "1";\n',
+        )
+        self.assertEqual(host.write_modes, [(self.DROP_IN, 0o644)])
+
+    def test_zero_without_a_drop_in_refuses_before_mutation(self) -> None:
+        host = self.maintenance_host(values={
+            "Update-Package-Lists": "0", "Unattended-Upgrade": "1"
+        })
+        self.assert_periodic_refusal(host, "apt periodic triggers", "Update-Package-Lists 0", "a value other than 0")
+
+    def test_zero_with_a_clean_drop_in_refuses_before_mutation(self) -> None:
+        host = self.maintenance_host(
+            values={"Update-Package-Lists": "0", "Unattended-Upgrade": "1"},
+            drop_in='APT::Periodic::Update-Package-Lists "1";\n',
+        )
+        self.assert_periodic_refusal(host, "apt periodic triggers", "Update-Package-Lists 0", "a value other than 0")
+
+    def test_zero_in_a_stale_drop_in_rewrites_only_its_key(self) -> None:
+        host = self.maintenance_host(
+            values={"Update-Package-Lists": "0", "Unattended-Upgrade": "7"},
+            drop_in='APT::Periodic::Update-Package-Lists "0";\n',
+        )
+        step = UnattendedUpgradesStep()
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assertIn("holds a line GIDEON does not write", reading.detail)
+        host.calls.clear()
+        step.apply(context(host))
+        self.assertEqual(host.files[self.DROP_IN], 'APT::Periodic::Update-Package-Lists "1";\n')
+        self.assertEqual(
+            [call for call in host.calls if call[0] == "write_text"],
+            [("write_text", (self.DROP_IN, 'APT::Periodic::Update-Package-Lists "1";\n'))],
+        )
+
+    def test_weekly_lists_with_unset_upgrade_writes_only_the_unset_key(self) -> None:
+        host = self.maintenance_host(values={"Update-Package-Lists": "7"})
+        step = UnattendedUpgradesStep()
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        step.apply(context(host))
+        self.assertEqual(host.files[self.DROP_IN], 'APT::Periodic::Unattended-Upgrade "1";\n')
+
+    def test_both_unset_write_both_lines(self) -> None:
+        host = self.maintenance_host()
+        step = UnattendedUpgradesStep()
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        step.apply(context(host))
+        self.assertEqual(
+            host.files[self.DROP_IN],
+            'APT::Periodic::Update-Package-Lists "1";\n'
+            'APT::Periodic::Unattended-Upgrade "1";\n',
+        )
+
+    def test_both_on_without_a_drop_in_are_met_without_a_write(self) -> None:
+        host = self.maintenance_host(values={
+            "Update-Package-Lists": "7", "Unattended-Upgrade": "1"
+        })
+        step = UnattendedUpgradesStep()
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.CONVERGED)
+        self.assertIn("Update-Package-Lists 7", reading.detail)
+        host.calls.clear()
+        step.apply(context(host))
+        assert_no_host_mutation(self, host, {self.PACKAGE, self.NEEDRESTART_PACKAGE, _PERIODIC})
+        self.assertNotIn(self.DROP_IN, host.files)
+
+    def test_failing_apt_config_refuses_before_mutation(self) -> None:
+        host = self.maintenance_host()
+        host.commands[_PERIODIC] = subprocess.CompletedProcess(
+            list(_PERIODIC), 2, "", "fictitious apt error\nsecond line\n"
+        )
+        self.assert_periodic_refusal(host, "apt-config", "fictitious apt error")
+
+    def test_needrestart_drop_in_adds_two_overrides_and_sets_nothing_else(self) -> None:
+        settings = [
+            line for line in NEEDRESTART_DROP_IN_TEXT.splitlines()
+            if line and not line.startswith("#")
+        ]
+        self.assertEqual(settings, [
+            "$nrconf{override_rc}{qr(^gideon-)} = 0;",
+            r"$nrconf{override_rc}{qr(^actions\.runner\.)} = 0;",
+        ])
+
+    def test_missing_needrestart_drop_in_writes_only_its_exact_text(self) -> None:
+        host = self.maintenance_host(
+            values={"Update-Package-Lists": "7", "Unattended-Upgrade": "1"},
+            needrestart_drop_in=None,
+        )
+        step = UnattendedUpgradesStep()
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assertIn("needrestart would restart GIDEON's units", reading.detail)
+        self.assertIn(os.fspath(NEEDRESTART_DROP_IN), reading.detail)
+        self.assertIn(os.fspath(NEEDRESTART_DROP_IN), reading.fix)
+        step.apply(context(host))
+        self.assertEqual(host.files, {os.fspath(NEEDRESTART_DROP_IN): NEEDRESTART_DROP_IN_TEXT})
+        self.assertEqual(host.write_modes, [(os.fspath(NEEDRESTART_DROP_IN), 0o644)])
+        self.assertEqual(
+            [call for call in host.calls if call[0] == "write_text"],
+            [("write_text", (os.fspath(NEEDRESTART_DROP_IN), NEEDRESTART_DROP_IN_TEXT))],
+        )
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_equal_needrestart_drop_in_is_met_without_a_write(self) -> None:
+        host = self.maintenance_host(values={
+            "Update-Package-Lists": "7", "Unattended-Upgrade": "1"
+        })
+        step = UnattendedUpgradesStep()
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.CONVERGED)
+        self.assertIn("needrestart defers the gideon-* and actions.runner.* units", reading.detail)
+        self.assertIn(os.fspath(NEEDRESTART_DROP_IN), reading.detail)
+        step.apply(context(host))
+        assert_no_host_mutation(self, host, {self.PACKAGE, self.NEEDRESTART_PACKAGE, _PERIODIC})
+
+    def test_differing_needrestart_drop_in_is_rewritten_whole(self) -> None:
+        host = self.maintenance_host(
+            values={"Update-Package-Lists": "7", "Unattended-Upgrade": "1"},
+            needrestart_drop_in="# fictitious obsolete deferral\n",
+        )
+        step = UnattendedUpgradesStep()
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assertIn(f"{NEEDRESTART_DROP_IN} differs from GIDEON's text", reading.detail)
+        step.apply(context(host))
+        self.assertEqual(host.files, {os.fspath(NEEDRESTART_DROP_IN): NEEDRESTART_DROP_IN_TEXT})
+        self.assertEqual(host.write_modes, [(os.fspath(NEEDRESTART_DROP_IN), 0o644)])
+
+    def test_absent_needrestart_needs_no_drop_in_or_write(self) -> None:
+        host = self.maintenance_host(
+            values={"Update-Package-Lists": "7", "Unattended-Upgrade": "1"},
+            needrestart_installed=False,
+            needrestart_drop_in=None,
+        )
+        step = UnattendedUpgradesStep()
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.CONVERGED)
+        self.assertIn("needrestart is not installed, no deferral file needed", reading.detail)
+        step.apply(context(host))
+        assert_no_host_mutation(self, host, {self.PACKAGE, self.NEEDRESTART_PACKAGE, _PERIODIC})
+        self.assertEqual(host.files, {})
+
+    def test_unreadable_needrestart_drop_in_refuses_before_either_write(self) -> None:
+        host = self.maintenance_host(needrestart_drop_in=None)
+        host.stats[os.fspath(NEEDRESTART_DROP_IN)] = os.stat_result(
+            (stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+        )
+        self.assert_periodic_refusal(host, "cannot read", os.fspath(NEEDRESTART_DROP_IN))
+        self.assertIn(os.fspath(NEEDRESTART_DROP_IN), UnattendedUpgradesStep().check(context(host)).fix)
+        self.assertEqual(host.files, {})
+
+    def test_periodic_shortfall_with_missing_needrestart_drop_in_refuses(self) -> None:
+        host = self.maintenance_host(
+            values={"Update-Package-Lists": "0", "Unattended-Upgrade": "1"},
+            needrestart_drop_in=None,
+        )
+        self.assert_periodic_refusal(host, "apt periodic triggers", "Update-Package-Lists 0")
+        self.assertEqual(host.files, {})
+
+    def test_periodic_drift_with_missing_needrestart_drop_in_writes_both_in_order(self) -> None:
+        host = self.maintenance_host(needrestart_drop_in=None)
+        step = UnattendedUpgradesStep()
+        reading = step.check(context(host))
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assertIn(self.DROP_IN, reading.detail)
+        self.assertIn(os.fspath(NEEDRESTART_DROP_IN), reading.detail)
+        self.assertEqual(reading.fix, f"Write {AUTO_UPGRADES_DROP_IN}, then re-run provision.")
+        step.apply(context(host))
+        self.assertEqual(
+            [call for call in host.calls if call[0] == "write_text"],
+            [
+                ("write_text", (
+                    self.DROP_IN,
+                    'APT::Periodic::Update-Package-Lists "1";\n'
+                    'APT::Periodic::Unattended-Upgrade "1";\n',
+                )),
+                ("write_text", (os.fspath(NEEDRESTART_DROP_IN), NEEDRESTART_DROP_IN_TEXT)),
+            ],
+        )
 
 
 class HostToolsStepTests(unittest.TestCase):
@@ -1606,7 +5578,9 @@ class HostToolsStepTests(unittest.TestCase):
     def test_missing_tools_install_together_and_converge_when_present(self) -> None:
         update = ("apt-get", "update")
         install = ("apt-get", "install", "-y", "ldap-utils", "skopeo", "age", "rsync")
-        host = FakeHost(commands={update: completed(update), install: completed(install)})
+        host = FakeHost(commands=dict(apt_command_results((
+            "ldap-utils", "skopeo", "age", "rsync",
+        ))))
         step = HostToolsStep()
         result = step.check(context(host))
         self.assertEqual(result.disposition, Disposition.DRIFT)
@@ -1625,21 +5599,58 @@ class HostToolsStepTests(unittest.TestCase):
         self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
 
     def test_only_the_missing_tool_is_installed(self) -> None:
-        update = ("apt-get", "update")
         install = ("apt-get", "install", "-y", "skopeo")
         host = FakeHost(
             commands={
                 self.LDAP: completed(self.LDAP, "install ok installed 2.6.7\n"),
                 self.AGE: completed(self.AGE, "install ok installed 1.0.0\n"),
                 self.RSYNC: completed(self.RSYNC, "install ok installed 3.2.7\n"),
-                update: completed(update),
-                install: completed(install),
+                **dict(apt_command_results(["skopeo"])),
             }
         )
         step = HostToolsStep()
         self.assertIn("skopeo", step.check(context(host)).detail)
         step.apply(context(host))
         self.assertIn(("run", (install, True)), host.calls)
+
+
+class ArchiveToolsStepTests(unittest.TestCase):
+    RCLONE = ("dpkg-query", "-W", "-f=${Status} ${Version}\\n", "rclone")
+
+    def test_absent_rclone_is_the_only_package_installed_then_present_apply_is_inert(self) -> None:
+        host = FakeHost(commands=dict(apt_command_results(("rclone",))))
+        step = ArchiveToolsStep()
+        self.assertTrue(step.build_box_only)
+        self.assertFalse(step.needs_site)
+        checked = step.check(context(host, no_site=True))
+        self.assertEqual(checked.disposition, Disposition.DRIFT)
+        self.assertIn("rclone not installed", checked.detail)
+        self.assertIn("apt-get install -y rclone", checked.fix)
+        step.apply(context(host, no_site=True))
+        commands = [command for command, _cwd, _env in host.runs]
+        self.assertEqual([command for command in commands if command[0] == "apt-get"], [
+            ("apt-get", "update"), ("apt-get", "-s", "install", "-y", "rclone"),
+            ("apt-get", "install", "-y", "rclone"),
+        ])
+        self.assertTrue(all(command == self.RCLONE for command in commands if command[0] == "dpkg-query"))
+        self.assertIn(("run", (("apt-get", "install", "-y", "rclone"), True)), host.calls)
+        host.commands[self.RCLONE] = completed(self.RCLONE, "install ok installed 1000.0.0\n")
+        host.runs.clear()
+        checked = step.check(context(host, no_site=True))
+        self.assertEqual(checked.disposition, Disposition.CONVERGED)
+        self.assertEqual(checked.detail, "rclone is installed")
+        step.apply(context(host, no_site=True))
+        self.assertTrue(all(command == self.RCLONE for command, _cwd, _env in host.runs))
+
+    def test_present_or_held_rclone_needs_no_apt_call(self) -> None:
+        for status in ("install ok", "hold ok"):
+            with self.subTest(status=status):
+                host = FakeHost(commands={self.RCLONE: completed(self.RCLONE, f"{status} installed 1000.0.0\n")})
+                step = ArchiveToolsStep()
+                self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+                step.apply(context(host))
+                self.assertTrue(host.runs)
+                self.assertTrue(all(command == self.RCLONE for command, _cwd, _env in host.runs))
 
 
 class AgeRecipientStepTests(unittest.TestCase):
@@ -1734,8 +5745,35 @@ class AgeIdentityStepTests(unittest.TestCase):
             )
         )
         self.assertEqual(result.disposition, Disposition.UNFIXABLE)
-        self.assertEqual(result.fix, AGE_IDENTITY_FIX)
+        self.assertEqual(result.fix, age_identity_fix())
         self.assertNotIn("not-an-identity", result.detail)
+
+    def test_missing_and_malformed_fixes_follow_the_invoked_form(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                command = "gideon" if installed else "sudo python3 -m gideon"
+                missing = AgeIdentityStep().check(context(FakeHost()))
+                malformed = AgeIdentityStep().check(
+                    context(FakeHost(files={os.fspath(AGE_IDENTITY_PATH): "not-an-identity\n"}))
+                )
+                self.assertEqual(missing.disposition, Disposition.DRIFT)
+                self.assertEqual(
+                    missing.fix,
+                    f"Run {command} host provision --only age-identity.",
+                )
+                self.assertEqual(malformed.disposition, Disposition.UNFIXABLE)
+                self.assertEqual(
+                    malformed.fix,
+                    "Delete /etc/gideon/backup_age_identity, keeping no copy under /etc/gideon "
+                    "(only that exact path is excluded from a backup set), and run "
+                    f"{command} host provision --only age-identity to mint a new one; "
+                    "every earlier set then opens on this box with the office identity alone.",
+                )
+                self.assertNotIn("not-an-identity", malformed.detail)
+                if installed:
+                    self.assertNotIn("python3 -m gideon", missing.fix + malformed.fix)
 
     def test_apply_mints_only_the_secret_line(self) -> None:
         command = ("age-keygen",)
@@ -1762,6 +5800,26 @@ class AgeIdentityStepTests(unittest.TestCase):
 
 
 class SecretsStepTests(unittest.TestCase):
+    def test_missing_service_group_fix_follows_the_invoked_form(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        paths = ("/etc/gideon", "/etc/gideon/tls", "/etc/gideon/rendered", "/etc/gideon/secrets")
+        stats = {path: directory_stat(0o755) for path in paths[:-1]}
+        stats[paths[-1]] = directory_stat(0o700)
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                host = FakeHost(stats=stats)
+                result = SecretsDirsStep().check(context(host))
+                command = "gideon" if installed else "sudo python3 -m gideon"
+                self.assertEqual(result.disposition, Disposition.DRIFT)
+                self.assertEqual(result.detail, "the gideon service group is missing or invalid")
+                self.assertEqual(
+                    result.fix,
+                    f"Run {command} host provision --only service-user, then re-run provision.",
+                )
+                if installed:
+                    self.assertNotIn("python3 -m gideon", result.fix)
+
     def test_secrets_dirs_requires_service_user_and_reports_group_drift(self) -> None:
         self.assertEqual(SecretsDirsStep.requires, ("service-user",))
         directory_paths = ("/etc/gideon", "/etc/gideon/tls", "/etc/gideon/rendered", "/etc/gideon/secrets")
@@ -1890,10 +5948,17 @@ def kvm_commands() -> dict[tuple[str, ...], subprocess.CompletedProcess[str]]:
         ("virsh", "net-info", "default"): completed(("virsh", "net-info", "default"), "Name: default\nActive: yes\nAutostart: yes\n"),
         ("sha256sum", image): completed(("sha256sum", image), "0" * 64 + "  " + image + "\n"),
     })
+    commands.update(dict(apt_command_results((
+        "qemu-system-x86", "libvirt-daemon-system", "guestfs-tools",
+        "libguestfs-tools", "cloud-image-utils",
+    ))))
     return commands
 
 
 RUNNER_UNIT = "actions.runner.TNMD-FDO.gideon.service"
+RUNNER_CHECKS_UNIT = "actions.runner.TNMD-FDO.gideon-checks.service"
+RUNNER_PGREP = ("pgrep", "-u", "gh-runner", "-f", r"^/opt/gh\-runner/bin/Runner\.Worker( |$)")
+RUNNER_CHECKS_PGREP = ("pgrep", "-u", "gh-runner", "-f", r"^/opt/gh\-runner\-checks/bin/Runner\.Worker( |$)")
 RUNNER_FIXTURES = ROOT / "tests/fixtures/host/gh-runner"
 
 
@@ -1908,13 +5973,20 @@ RUNNER_REMOVE_ARGV = ("runuser", "-u", "gh-runner", "--", "./config.sh", "remove
 RUNNER_SUDOERS = "/etc/sudoers.d/gideon-acceptance"
 RUNNER_SUDOERS_CANDIDATE = "/etc/sudoers.d/gideon-acceptance.candidate"
 RUNNER_SUDOERS_TEXT = (
-    "gh-runner ALL=(root) NOPASSWD: /usr/bin/python3 -m tools.acceptance *\n"
-    "gh-runner ALL=(root) NOPASSWD: /usr/bin/python3 -B -m tools.cistack smoke\n"
+    "gh-runner ALL=(root) NOPASSWD: /usr/local/sbin/gideon-ci-smoke\n"
+    "gh-runner ALL=(root) NOPASSWD: /usr/local/sbin/gideon-mask\n"
 )
+RUNNER_VENV_QUERY = ("dpkg-query", "-W", "-f=${Status} ${Version}\\n", "python3-venv")
+RUNNER_VENV_INSTALL = ("apt-get", "install", "-y", "python3-venv")
 RUNNER_CONFIG_ARGV = (
     "runuser", "-u", "gh-runner", "--", "./config.sh", "--unattended", "--replace",
-    "--disableupdate", "--url", "https://github.com/TNMD-FDO", "--labels",
+    "--disableupdate", "--url", "https://github.com/TNMD-FDO", "--name", "gideon", "--labels",
     "self-hosted,linux,x64,gpu,dl385-gen11",
+)
+RUNNER_CHECKS_CONFIG_ARGV = (
+    "runuser", "-u", "gh-runner", "--", "./config.sh", "--unattended", "--replace",
+    "--disableupdate", "--url", "https://github.com/TNMD-FDO", "--name", "gideon-checks", "--labels",
+    "self-hosted,linux,x64,checks",
 )
 
 
@@ -1936,18 +6008,24 @@ class RunnerFakeHost(FakeHost):
         command = tuple(argv)
         if result.returncode != 0:
             return result
+        directory = os.fspath(cwd) if cwd is not None else ""
         if command == ("./svc.sh", "install", "gh-runner"):
-            self.files["/opt/gh-runner/.service"] = RUNNER_UNIT + "\n"
+            unit = RUNNER_UNIT if directory == "/opt/gh-runner" else RUNNER_CHECKS_UNIT
+            self.files[f"{directory}/.service"] = unit + "\n"
         elif command == ("./svc.sh", "uninstall"):
-            self.files.pop("/opt/gh-runner/.service", None)
+            self.files.pop(f"{directory}/.service", None)
         elif command == RUNNER_REMOVE_ARGV:
-            self.files.pop("/opt/gh-runner/.runner", None)
-            self.files.pop("/opt/gh-runner/.runner_migrated", None)
-        elif command == RUNNER_CONFIG_ARGV:
-            self.files["/opt/gh-runner/.runner"] = runner_settings_fixture("off")
+            self.files.pop(f"{directory}/.runner", None)
+            self.files.pop(f"{directory}/.runner_migrated", None)
+        elif command in (RUNNER_CONFIG_ARGV, RUNNER_CHECKS_CONFIG_ARGV):
+            self.files[f"{directory}/.runner"] = runner_settings_fixture("off")
         elif command == ("mv", "-f", RUNNER_SUDOERS_CANDIDATE, RUNNER_SUDOERS):
             self.files[RUNNER_SUDOERS] = self.files.pop(RUNNER_SUDOERS_CANDIDATE)
             self.stats[RUNNER_SUDOERS] = file_stat(0o440, 0, 0)
+        elif command == RUNNER_VENV_INSTALL:
+            self.commands[RUNNER_VENV_QUERY] = completed(
+                RUNNER_VENV_QUERY, "install ok installed 1\n"
+            )
         return result
 
 
@@ -2017,77 +6095,26 @@ class ServiceStepTests(unittest.TestCase):
         service_enabled: bool = True,
         service_active: bool = True,
         manifest: bool = True,
+        checks_registered: bool | str = "off",
+        checks_service: bool = True,
+        checks_installed_version: str | None = None,
+        checks_service_enabled: bool = True,
+        checks_service_active: bool = True,
+        checks_busy: bool = False,
     ) -> FakeHost:
-        image = f"/opt/gh-runner/actions-runner-linux-x64-{HOST_LOCK.gh_runner.version}.tar.gz"
-        files = {
-            image: "archive",
-            "/opt/gh-runner/config.sh": "#!/bin/sh\n",
-        }
-        if registered:
-            files["/opt/gh-runner/.runner"] = runner_settings_fixture(registered)
-        if runner_migrated:
-            files["/opt/gh-runner/.runner_migrated"] = runner_settings_fixture(
-                registered if runner_migrated is True else runner_migrated
-            )
+        files: dict[str, str] = {}
         if token:
             files["/etc/gideon/secrets/gh_runner_token"] = "token\n"
-        if manifest:
-            version = installed_version or HOST_LOCK.gh_runner.version
-            files["/opt/gh-runner/bin/Runner.Listener.deps.json"] = json.dumps(
-                {"targets": {"runner": {f"Runner.Listener/{version}": {}}}}
-            )
-        if service:
-            files["/opt/gh-runner/.service"] = RUNNER_UNIT + "\n"
         files[RUNNER_SUDOERS] = RUNNER_SUDOERS_TEXT
-        tar = ("tar", "-xzf", image)
-        stop = ("./svc.sh", "stop")
-        uninstall = ("./svc.sh", "uninstall")
-        remove = RUNNER_REMOVE_ARGV
-        config = RUNNER_CONFIG_ARGV
-        install = ("./svc.sh", "install", "gh-runner")
-        enable = ("systemctl", "enable", RUNNER_UNIT)
-        start = ("./svc.sh", "start")
-        commands = {
+        files[str(MASK_WRAPPER_PATH)] = mask_wrapper_text()
+        files[str(SMOKE_WRAPPER_PATH)] = smoke_wrapper_text()
+        commands: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {
             ("getent", "passwd", "gh-runner"): completed(("getent", "passwd", "gh-runner"), "gh-runner:x:997:997::/home/gh-runner:/usr/sbin/nologin\n"),
             ("getent", "group", "docker"): completed(("getent", "group", "docker"), "docker:x:999:gh-runner\n"),
-            ("sha256sum", image): completed(
-                ("sha256sum", image), HOST_LOCK.gh_runner.sha256 + "  " + image + "\n"
-            ),
-            ("pgrep", "-u", "gh-runner", "-x", "Runner.Worker"): subprocess.CompletedProcess(
-                ["pgrep", "-u", "gh-runner", "-x", "Runner.Worker"],
-                0 if busy else 1,
-                "",
-                "",
-            ),
-            ("systemctl", "is-enabled", RUNNER_UNIT): subprocess.CompletedProcess(
-                ["systemctl", "is-enabled", RUNNER_UNIT],
-                0 if service_enabled else 1,
-                "",
-                "",
-            ),
-            ("systemctl", "is-active", RUNNER_UNIT): subprocess.CompletedProcess(
-                ["systemctl", "is-active", RUNNER_UNIT],
-                0 if service_active else 1,
-                "",
-                "",
-            ),
-            tar: completed(tar),
+            RUNNER_VENV_QUERY: completed(RUNNER_VENV_QUERY, "install ok installed 1\n"),
             ("cp", "./bin/runsvc.sh", "./runsvc.sh"): completed(
                 ("cp", "./bin/runsvc.sh", "./runsvc.sh")
             ),
-            stop: completed(stop),
-            uninstall: completed(uninstall),
-            remove: completed(remove),
-            config: completed(config),
-            install: completed(install),
-            enable: completed(enable),
-            start: completed(start),
-            (
-                "chown",
-                "-R",
-                "gh-runner:gh-runner",
-                "/opt/gh-runner",
-            ): completed(("chown", "-R")),
             ("visudo", "-c", "-f", RUNNER_SUDOERS_CANDIDATE): completed(
                 ("visudo", "-c", "-f", RUNNER_SUDOERS_CANDIDATE)
             ),
@@ -2095,10 +6122,58 @@ class ServiceStepTests(unittest.TestCase):
                 ("mv", "-f", RUNNER_SUDOERS_CANDIDATE, RUNNER_SUDOERS)
             ),
         }
+        commands.update(dict(apt_command_results(["python3-venv"])))
         stats = {
-            "/opt/gh-runner": directory_stat(0o755, 997, 997),
             RUNNER_SUDOERS: file_stat(0o440, 0, 0),
+            str(MASK_WRAPPER_PATH): file_stat(0o755, 0, 0),
+            str(SMOKE_WRAPPER_PATH): file_stat(0o755, 0, 0),
         }
+        instances = (
+            ("/opt/gh-runner", RUNNER_UNIT, RUNNER_PGREP, RUNNER_CONFIG_ARGV,
+             registered, runner_migrated, installed_version, service,
+             service_enabled, service_active, busy, manifest),
+            ("/opt/gh-runner-checks", RUNNER_CHECKS_UNIT, RUNNER_CHECKS_PGREP,
+             RUNNER_CHECKS_CONFIG_ARGV, checks_registered, False,
+             checks_installed_version, checks_service, checks_service_enabled,
+             checks_service_active, checks_busy, True),
+        )
+        for (
+            directory, unit, pgrep, config, registration, migrated, version,
+            has_service, enabled, active, is_busy, has_manifest,
+        ) in instances:
+            image = f"{directory}/actions-runner-linux-x64-{HOST_LOCK.gh_runner.version}.tar.gz"
+            files[image] = "archive"
+            files[f"{directory}/config.sh"] = "#!/bin/sh\n"
+            if registration:
+                files[f"{directory}/.runner"] = runner_settings_fixture(registration)
+            if migrated:
+                files[f"{directory}/.runner_migrated"] = runner_settings_fixture(
+                    registration if migrated is True else migrated
+                )
+            if has_manifest:
+                files[f"{directory}/bin/Runner.Listener.deps.json"] = json.dumps(
+                    {"targets": {"runner": {f"Runner.Listener/{version or HOST_LOCK.gh_runner.version}": {}}}}
+                )
+            if has_service:
+                files[f"{directory}/.service"] = unit + "\n"
+            stats[directory] = directory_stat(0o755, 997, 997)
+            commands[("sha256sum", image)] = completed(
+                ("sha256sum", image), HOST_LOCK.gh_runner.sha256 + "  " + image + "\n"
+            )
+            commands[pgrep] = subprocess.CompletedProcess(list(pgrep), 0 if is_busy else 1, "", "")
+            for action, good in (("is-enabled", enabled), ("is-active", active)):
+                query = ("systemctl", action, unit)
+                commands[query] = subprocess.CompletedProcess(list(query), 0 if good else 1, "", "")
+            tar = ("tar", "-xzf", image)
+            commands[tar] = completed(tar)
+            commands[config] = completed(config)
+            chown = ("chown", "-R", "gh-runner:gh-runner", directory)
+            commands[chown] = completed(chown)
+            commands[("systemctl", "enable", unit)] = completed(("systemctl", "enable", unit))
+        for script in (("./svc.sh", "stop"), ("./svc.sh", "uninstall"),
+                       RUNNER_REMOVE_ARGV, ("./svc.sh", "install", "gh-runner"),
+                       ("./svc.sh", "start")):
+            commands[script] = completed(script)
         return RunnerFakeHost(files=files, stats=stats, commands=commands)
 
     def test_gh_runner_without_token_is_pending_input(self) -> None:
@@ -2275,7 +6350,7 @@ class ServiceStepTests(unittest.TestCase):
             result,
             CheckResult(
                 Disposition.CONVERGED,
-                "GitHub runner is registered with updates disabled and active",
+                "runners gideon and gideon-checks registered with updates disabled and active",
                 "",
             ),
         )
@@ -2283,6 +6358,35 @@ class ServiceStepTests(unittest.TestCase):
             (("systemctl", "is-enabled", RUNNER_UNIT), None, None),
             host.runs,
         )
+
+    def test_runner_without_python_venv_drifts_with_install_fix(self) -> None:
+        for registered in (False, "off"):
+            with self.subTest(registered=registered):
+                host = self._runner_host(registered=registered, service=bool(registered))
+                host.commands.pop(RUNNER_VENV_QUERY)
+
+                result = GhRunnerStep().check(context(host))
+
+                self.assertEqual(result.disposition, Disposition.DRIFT)
+                self.assertIn("python3-venv", result.detail)
+                self.assertIn("apt-get install -y python3-venv", result.fix)
+                self.assertIn("re-run provision", result.fix)
+
+    def test_runner_installs_python_venv_before_sudoers(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        host.commands.pop(RUNNER_VENV_QUERY)
+        host.files[RUNNER_SUDOERS] = "old rules\n"
+
+        self.assertIsNone(GhRunnerStep().apply(context(host)))
+
+        commands = [command for command, _, _ in host.runs]
+        self.assertLess(commands.index(("apt-get", "update")), commands.index(RUNNER_VENV_INSTALL))
+        self.assertLess(
+            commands.index(RUNNER_VENV_INSTALL),
+            commands.index(("visudo", "-c", "-f", RUNNER_SUDOERS_CANDIDATE)),
+        )
+        self.assertEqual(host.files[RUNNER_SUDOERS], RUNNER_SUDOERS_TEXT)
+        self.assertEqual(GhRunnerStep().check(context(host)).disposition, Disposition.CONVERGED)
 
     def test_runner_sudoers_truth_table_reports_each_kind_of_drift(self) -> None:
         cases = ("absent", "content", "mode", "owner")
@@ -2306,15 +6410,130 @@ class ServiceStepTests(unittest.TestCase):
                 self.assertEqual(result.disposition, Disposition.DRIFT)
                 self.assertIn(RUNNER_SUDOERS, result.detail)
 
-    def test_runner_sudoers_names_the_acceptance_and_smoke_commands(self) -> None:
-        rules = RUNNER_SUDOERS_TEXT.splitlines()
-        self.assertEqual(len(rules), 2)
+    def test_runner_sudoers_names_the_smoke_and_mask_commands(self) -> None:
+        rules = GhRunnerStep._sudoers_text().splitlines()
         self.assertEqual(
-            rules[1],
-            "gh-runner ALL=(root) NOPASSWD: /usr/bin/python3 -B -m tools.cistack smoke",
+            rules,
+            [
+                "gh-runner ALL=(root) NOPASSWD: /usr/local/sbin/gideon-ci-smoke",
+                "gh-runner ALL=(root) NOPASSWD: /usr/local/sbin/gideon-mask",
+            ],
         )
+        for rule in rules:
+            self.assertNotIn("*", rule)
+            self.assertNotIn("sh -c", rule)
 
-    def test_runner_sudoers_detects_drift_on_either_command_line(self) -> None:
+    def test_runner_wrapper_truth_table_reports_each_kind_of_drift(self) -> None:
+        for wrapper_path in (MASK_WRAPPER_PATH, SMOKE_WRAPPER_PATH):
+            path = str(wrapper_path)
+            for case in ("absent", "content", "mode", "owner", "group"):
+                with self.subTest(path=path, case=case):
+                    host = self._runner_host(registered="off", service=True)
+                    if case == "absent":
+                        del host.files[path]
+                        del host.stats[path]
+                    elif case == "content":
+                        host.files[path] = "fictitious wrong wrapper\n"
+                    elif case == "mode":
+                        host.stats[path] = file_stat(0o644, 0, 0)
+                    elif case == "owner":
+                        host.stats[path] = file_stat(0o755, 1000, 0)
+                    else:
+                        host.stats[path] = file_stat(0o755, 0, 1000)
+
+                    result = GhRunnerStep().check(context(host))
+
+                    self.assertEqual(result.disposition, Disposition.DRIFT)
+                    self.assertIn(path, result.detail)
+                    self.assertIn(path, result.fix)
+                    self.assertIn(f"{wrapper_path.name}:", result.detail)
+
+    def test_runner_unreadable_wrapper_is_unfixable(self) -> None:
+        for wrapper_path in (MASK_WRAPPER_PATH, SMOKE_WRAPPER_PATH):
+            with self.subTest(path=wrapper_path):
+                host = self._runner_host(registered="off", service=True)
+                original_read = host.read_text
+
+                def read_text(
+                    path: PathLike, *, encoding: str = "utf-8",
+                    wrapper_path: Path = wrapper_path, original_read=original_read,
+                ) -> str:
+                    if os.fspath(path) == str(wrapper_path):
+                        raise PermissionError("fictitious unreadable wrapper")
+                    return original_read(path, encoding=encoding)
+
+                with patch.object(host, "read_text", side_effect=read_text):
+                    result = GhRunnerStep().check(context(host))
+
+                self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                self.assertIn(str(wrapper_path), result.detail)
+                self.assertIn(str(wrapper_path), result.fix)
+
+    def test_runner_mask_wrapper_constants_match_the_mask(self) -> None:
+        from tools.mask import MASK_PATHS, SETUP_FAILURE_CODE
+
+        self.assertEqual(MASK_WRAPPER_PATHS, MASK_PATHS)
+        self.assertEqual(MASK_SETUP_FAILURE_CODE, SETUP_FAILURE_CODE)
+
+    def test_runner_wrappers_are_root_owned_before_sudoers_and_extraction(self) -> None:
+        host = self._runner_host(
+            registered="off", service=True, installed_version="0.0.0",
+            checks_installed_version="0.0.0",
+        )
+        wrappers = (
+            (MASK_WRAPPER_PATH, mask_wrapper_text()),
+            (SMOKE_WRAPPER_PATH, smoke_wrapper_text()),
+        )
+        for missing in (str(MASK_WRAPPER_PATH), str(SMOKE_WRAPPER_PATH), RUNNER_SUDOERS):
+            del host.files[missing]
+            del host.stats[missing]
+
+        self.assertIsNone(GhRunnerStep().apply(context(host)))
+
+        validation = host.calls.index((
+            "run", (("visudo", "-c", "-f", RUNNER_SUDOERS_CANDIDATE), False)
+        ))
+        promotion = host.calls.index((
+            "run", (("mv", "-f", RUNNER_SUDOERS_CANDIDATE, RUNNER_SUDOERS), True)
+        ))
+        self.assertLess(validation, promotion)
+        for wrapper_path, expected in wrappers:
+            with self.subTest(path=wrapper_path):
+                path = str(wrapper_path)
+                self.assertEqual(host.files[path], expected)
+                self.assertIn((path, 0o755), host.write_modes)
+                ordered = [
+                    ("mkdir", (str(wrapper_path.parent), 0o755, True, True)),
+                    ("write_text", (path, expected)),
+                    ("chmod", (path, 0o755)),
+                    ("chown", (path, 0, 0)),
+                ]
+                positions = [host.calls.index(operation) for operation in ordered]
+                self.assertEqual(positions, sorted(positions))
+                self.assertLess(positions[-1], validation)
+        extractions = [
+            index for index, call in enumerate(host.calls)
+            if call[0] == "run" and isinstance(call[1], tuple) and call[1][0][0] == "tar"
+        ]
+        self.assertEqual(len(extractions), 2)
+        for extraction in extractions:
+            self.assertLess(promotion, extraction)
+
+    def test_runner_converged_wrappers_are_not_rewritten(self) -> None:
+        for wrapper_path in (MASK_WRAPPER_PATH, SMOKE_WRAPPER_PATH):
+            with self.subTest(path=wrapper_path):
+                host = self._runner_host(registered="off", service=True)
+
+                self.assertIsNone(GhRunnerStep().apply(context(host)))
+
+                mutations = [
+                    call for call in host.calls
+                    if call[0] in {"write_text", "chmod", "chown"}
+                    and isinstance(call[1], tuple) and call[1][0] == str(wrapper_path)
+                ]
+                self.assertEqual(mutations, [])
+
+    def test_runner_sudoers_detects_drift_on_each_command_line(self) -> None:
         expected = RUNNER_SUDOERS_TEXT.splitlines()
         step = GhRunnerStep()
         for index in range(len(expected)):
@@ -2331,32 +6550,33 @@ class ServiceStepTests(unittest.TestCase):
                 self.assertEqual(result.disposition, Disposition.DRIFT)
                 self.assertIn("differs from the runner's rules", result.detail)
 
-    def test_workflow_python_commands_are_named_by_runner_sudoers(self) -> None:
+    def test_workflow_sudo_commands_are_named_by_runner_sudoers(self) -> None:
         rules = [line.split("NOPASSWD: ", 1)[1] for line in RUNNER_SUDOERS_TEXT.splitlines()]
-        workflow_paths = [".github/workflows/ci.yml"]
-        acceptance = ".github/workflows/acceptance.yml"
-        if not absent_from_export(acceptance, ROOT):
-            workflow_paths.append(acceptance)
-
-        def allowed(command: str, rule: str) -> bool:
-            # sudo matches a rule without a wildcard exactly, arguments included.
-            if rule.endswith(" *"):
-                return command.startswith(rule.removesuffix("*"))
-            return command == rule
-
+        relative = ".github/workflows/ci.yml"
         seen = 0
-        for relative in workflow_paths:
-            for line in (ROOT / relative).read_text(encoding="utf-8").splitlines():
-                if "sudo python3 " not in line or line.lstrip().startswith("#"):
-                    continue
-                command = re.split(r" (?:[12]?>|\|)", line.split("sudo ", 1)[1], maxsplit=1)[0]
-                command = command.strip().replace("python3", "/usr/bin/python3", 1)
-                seen += 1
-                self.assertTrue(
-                    any(allowed(command, rule) for rule in rules),
-                    f"{relative} command has no sudoers rule: {command}",
-                )
+        for line in (ROOT / relative).read_text(encoding="utf-8").splitlines():
+            if "sudo " not in line or line.lstrip().startswith("#"):
+                continue
+            command = re.split(r" (?:[12]?>|\|)", line.split("sudo ", 1)[1], maxsplit=1)[0]
+            command = command.strip()
+            seen += 1
+            self.assertIn(command, rules, f"{relative} command has no exact sudoers rule: {command}")
         self.assertGreaterEqual(seen, 1)
+
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        smoke = next(step for step in workflow["jobs"]["smoke"]["steps"] if step.get("name") == "Smoke on the sibling")
+        self.assertEqual(smoke["run"].splitlines()[0], f'sudo {SMOKE_WRAPPER_PATH} 2>&1 | tee "$RUNNER_TEMP/smoke.txt"')
+
+    def test_mask_wrapper_is_admitted_by_runner_sudoers(self) -> None:
+        wrapped = wrap(
+            (".venv/bin/pytest", "tests/test_host_import_boundary.py"),
+            paths=("/etc/gideon",),
+        )
+        self.assertEqual(wrapped.argv, ("sudo", "-n", WRAPPER_PATH))
+        self.assertEqual(WRAPPER_PATH, str(MASK_WRAPPER_PATH))
+        rules = [line.split("NOPASSWD: ", 1)[1] for line in RUNNER_SUDOERS_TEXT.splitlines()]
+        self.assertIn(WRAPPER_PATH, rules)
+        self.assertNotIn("*", WRAPPER_PATH)
 
     def test_runner_sudoers_apply_validates_and_promotes_last(self) -> None:
         host = self._runner_host(
@@ -2418,7 +6638,10 @@ class ServiceStepTests(unittest.TestCase):
     def test_registered_runner_without_a_service_drifts(self) -> None:
         result = GhRunnerStep().check(context(self._runner_host(registered="off")))
         self.assertEqual(result.disposition, Disposition.DRIFT)
-        self.assertEqual(result.detail, "the GitHub runner service is not installed")
+        self.assertEqual(
+            result.detail,
+            "gideon: the GitHub runner service is not installed; gideon-checks: converged",
+        )
 
     def test_registered_runner_with_active_but_disabled_service_drifts(self) -> None:
         result = GhRunnerStep().check(
@@ -2444,7 +6667,7 @@ class ServiceStepTests(unittest.TestCase):
             context(self._runner_host(manifest=False))
         )
         self.assertEqual(result.disposition, Disposition.DRIFT)
-        self.assertIn("manifest is missing", result.detail)
+        self.assertIn("/opt/gh-runner/bin/Runner.Listener.deps.json is missing", result.detail)
         self.assertIn("Extract", result.fix)
 
     def test_runner_manifest_without_listener_entry_is_unfixable(self) -> None:
@@ -2481,15 +6704,251 @@ class ServiceStepTests(unittest.TestCase):
 
     def test_busy_probe_failure_is_unfixable(self) -> None:
         host = self._runner_host(registered=True, token=True)
-        pgrep = ("pgrep", "-u", "gh-runner", "-x", "Runner.Worker")
+        pgrep = RUNNER_PGREP
         host.commands[pgrep] = subprocess.CompletedProcess(list(pgrep), 2, "", "error")
         result = GhRunnerStep().check(context(host))
         self.assertEqual(result.disposition, Disposition.UNFIXABLE)
         self.assertIn("cannot tell whether a job is running", result.detail)
         self.assertIn("procps", result.fix)
 
+    def test_missing_checks_folder_drifts_beside_converged_first_runner(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        host.stats.pop("/opt/gh-runner-checks")
+        for path in list(host.files):
+            if path.startswith("/opt/gh-runner-checks/"):
+                del host.files[path]
+
+        result = GhRunnerStep().check(context(host))
+
+        self.assertEqual(result.disposition, Disposition.DRIFT)
+        self.assertIn("gideon: converged", result.detail)
+        self.assertIn("gideon-checks: /opt/gh-runner-checks is missing", result.detail)
+        self.assertIn("Create /opt/gh-runner-checks", result.fix)
+
+    def test_checks_registration_uses_its_name_and_leaves_first_untouched(self) -> None:
+        host = self._runner_host(registered="off", service=True, checks_registered=False,
+                                 checks_service=False, token=True)
+        step = GhRunnerStep()
+
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        self.assertIsNone(step.apply(context(host)))
+
+        registrations = [run for run in host.runs if run[0] in (RUNNER_CONFIG_ARGV, RUNNER_CHECKS_CONFIG_ARGV)]
+        self.assertEqual(len(registrations), 1)
+        command, cwd, env = registrations[0]
+        self.assertEqual(command, RUNNER_CHECKS_CONFIG_ARGV)
+        self.assertEqual(cwd, Path("/opt/gh-runner-checks"))
+        assert env is not None
+        self.assertEqual(env[_RUNNER_TOKEN_VARIABLE], "token")
+        self.assertFalse(any("token" in word for argv, _, _ in host.runs for word in argv))
+        self.assertEqual(host.files["/opt/gh-runner-checks/.runner"], runner_settings_fixture("off"))
+        self.assertNotIn("/etc/gideon/secrets/gh_runner_token", host.files)
+        self.assertFalse(any(
+            cwd == Path("/opt/gh-runner") for command, cwd, _ in host.runs
+            if command[0] in {"./svc.sh", "chown", "tar", "runuser"}
+        ))
+
+    def test_two_registrations_share_one_token_until_the_last_succeeds(self) -> None:
+        host = self._runner_host(token=True, checks_registered=False, checks_service=False)
+
+        self.assertIsNone(GhRunnerStep().apply(context(host)))
+
+        registrations = [argv for argv, _, _ in host.runs
+                         if argv in (RUNNER_CONFIG_ARGV, RUNNER_CHECKS_CONFIG_ARGV)]
+        self.assertEqual(registrations, [RUNNER_CONFIG_ARGV, RUNNER_CHECKS_CONFIG_ARGV])
+        token_unlinks = [index for index, call in enumerate(host.calls)
+                         if call == ("unlink", "/etc/gideon/secrets/gh_runner_token")]
+        self.assertEqual(len(token_unlinks), 1)
+        self.assertEqual(
+            host.calls.count(("read_text", "/etc/gideon/secrets/gh_runner_token")), 1
+        )
+        second_config = host.calls.index(("run", (RUNNER_CHECKS_CONFIG_ARGV, False)))
+        self.assertGreater(token_unlinks[0], second_config)
+        self.assertNotIn("/etc/gideon/secrets/gh_runner_token", host.files)
+
+    def test_refused_second_registration_keeps_first_and_the_token(self) -> None:
+        host = self._runner_host(token=True, checks_registered=False, checks_service=False)
+        host.commands[RUNNER_CHECKS_CONFIG_ARGV] = subprocess.CompletedProcess(
+            list(RUNNER_CHECKS_CONFIG_ARGV), 1, "", "registration token expired\n"
+        )
+
+        with self.assertRaises(StepFailure) as raised:
+            GhRunnerStep().apply(context(host))
+
+        self.assertIn("gideon-checks", raised.exception.detail)
+        self.assertIn("registration token expired", raised.exception.detail)
+        self.assertEqual(raised.exception.fix, _RUNNER_FRESH_TOKEN_FIX)
+        self.assertIn("/opt/gh-runner/.runner", host.files)
+        self.assertNotIn("/opt/gh-runner-checks/.runner", host.files)
+        self.assertIn("/etc/gideon/secrets/gh_runner_token", host.files)
+        self.assertNotIn(("unlink", "/etc/gideon/secrets/gh_runner_token"), host.calls)
+
+    def test_busy_other_instance_does_not_block_extract(self) -> None:
+        cases = (
+            ("gideon", True, False, None, "0.0.0", "/opt/gh-runner-checks"),
+            ("gideon-checks", False, True, "0.0.0", None, "/opt/gh-runner"),
+        )
+        for busy_name, first_busy, checks_busy, first_version, checks_version, moved_directory in cases:
+            with self.subTest(busy=busy_name):
+                host = self._runner_host(
+                    registered="off", service=True, busy=first_busy, checks_busy=checks_busy,
+                    installed_version=first_version, checks_installed_version=checks_version,
+                )
+
+                self.assertIsNone(GhRunnerStep().apply(context(host)))
+
+                extracted = [(argv, cwd) for argv, cwd, _ in host.runs if argv[0] == "tar"]
+                self.assertEqual(len(extracted), 1)
+                self.assertEqual(extracted[0][1], Path(moved_directory))
+                self.assertFalse(any(
+                    argv == ("./svc.sh", "stop") and cwd != Path(moved_directory)
+                    for argv, cwd, _ in host.runs
+                ))
+
+    def test_busy_first_runner_still_moves_stale_checks_runner(self) -> None:
+        host = self._runner_host(
+            registered="off", service=True, installed_version="0.0.0", busy=True,
+            checks_installed_version="0.0.0",
+        )
+
+        with self.assertRaises(StepFailure) as raised:
+            GhRunnerStep().apply(context(host))
+
+        self.assertEqual(raised.exception.fix, _RUNNER_WAIT_FIX)
+        self.assertIn("gideon", raised.exception.detail)
+        self.assertIn("job is running", raised.exception.detail)
+        self.assertNotIn(("./svc.sh", "stop"), [argv for argv, cwd, _ in host.runs
+                                                if cwd == Path("/opt/gh-runner")])
+        self.assertIn(
+            (("./svc.sh", "stop"), Path("/opt/gh-runner-checks")),
+            [(argv, cwd) for argv, cwd, _ in host.runs],
+        )
+        self.assertTrue(any(argv[0] == "tar" and cwd == Path("/opt/gh-runner-checks")
+                            for argv, cwd, _ in host.runs))
+
+    def test_pending_first_registration_does_not_hide_stopped_checks_service(self) -> None:
+        host = self._runner_host(checks_service_active=False)
+        step = GhRunnerStep()
+
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        self.assertIsNone(step.apply(context(host)))
+
+        starts = [cwd for argv, cwd, _ in host.runs if argv == ("./svc.sh", "start")]
+        self.assertEqual(starts, [Path("/opt/gh-runner-checks")])
+        host.commands[("systemctl", "is-active", RUNNER_CHECKS_UNIT)] = completed(
+            ("systemctl", "is-active", RUNNER_CHECKS_UNIT)
+        )
+        result = step.check(context(host))
+        self.assertEqual(result.disposition, Disposition.PENDING_INPUT)
+        self.assertIn("gideon: installed, unregistered", result.detail)
+        self.assertIn("gideon-checks: converged", result.detail)
+        self.assertIn("gh_runner_token", result.fix)
+
+    def test_unreadable_checks_settings_do_not_hide_first_runner_repair(self) -> None:
+        host = self._runner_host(registered="off", service=True, service_active=False)
+        host.files["/opt/gh-runner-checks/.runner"] = "not json"
+        step = GhRunnerStep()
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+
+        self.assertIn("gideon-checks", raised.exception.detail)
+        self.assertIn("/opt/gh-runner-checks/config.sh remove --local", raised.exception.fix)
+        self.assertIn(
+            (("./svc.sh", "start"), Path("/opt/gh-runner")),
+            [(argv, cwd) for argv, cwd, _ in host.runs],
+        )
+        self.assertFalse(any(argv == ("./svc.sh", "start") and cwd == Path("/opt/gh-runner-checks")
+                             for argv, cwd, _ in host.runs))
+
+    def test_checks_folder_manifest_and_ownership_fixes_name_its_folder(self) -> None:
+        for fault in ("folder", "manifest", "ownership"):
+            with self.subTest(fault=fault):
+                host = self._runner_host(registered="off", service=True)
+                if fault == "folder":
+                    host.stats.pop("/opt/gh-runner-checks")
+                    for path in list(host.files):
+                        if path.startswith("/opt/gh-runner-checks/"):
+                            del host.files[path]
+                elif fault == "manifest":
+                    host.files["/opt/gh-runner-checks/bin/Runner.Listener.deps.json"] = "{}"
+                else:
+                    host.stats["/opt/gh-runner-checks"] = directory_stat(0o755, 0, 0)
+
+                result = GhRunnerStep().check(context(host))
+
+                self.assertIn("gideon: converged", result.detail)
+                self.assertIn("gideon-checks:", result.detail)
+                self.assertIn("/opt/gh-runner-checks", result.fix)
+
+    def test_sudoers_is_promoted_before_either_runner_extracts(self) -> None:
+        host = self._runner_host(
+            registered="off", service=True, installed_version="0.0.0",
+            checks_installed_version="0.0.0",
+        )
+        host.files[RUNNER_SUDOERS] = "old rules\n"
+
+        self.assertIsNone(GhRunnerStep().apply(context(host)))
+
+        promotion = host.calls.index((
+            "run", (("mv", "-f", RUNNER_SUDOERS_CANDIDATE, RUNNER_SUDOERS), True)
+        ))
+        extractions = [index for index, call in enumerate(host.calls)
+                       if call[0] == "run" and isinstance(call[1], tuple)
+                       and call[1][0][0] == "tar"]
+        self.assertEqual(len(extractions), 2)
+        self.assertLess(promotion, extractions[0])
+
+    def test_runner_details_name_both_in_ok_and_would_apply_rows(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        step = GhRunnerStep()
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+        self.assertIn("gideon and gideon-checks", step.check(context(host)).detail)
+        host.files.pop("/opt/gh-runner-checks/.service")
+        host.files["/etc/gideon/build-box"] = "build box\n"
+        host.files[str(LOCK)] = LOCK.read_text(encoding="utf-8")
+        host.files[str(MODELS)] = MODELS.read_text(encoding="utf-8")
+
+        class DockerPrerequisite(Step):
+            name = "docker-engine"
+
+            def check(self, context: ProvisionContext) -> CheckResult:
+                return CheckResult(Disposition.CONVERGED, "ready", "")
+
+            def apply(self, context: ProvisionContext) -> None:
+                return None
+
+        class DiskPrerequisite(DockerPrerequisite):
+            name = "disk-layout"
+
+        args = type("Arguments", (), {"only": "gh-runner", "dry_run": True, "list": False})()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = run_provision(
+                args, host=host, lock_path=LOCK,
+                steps=[DockerPrerequisite(), DiskPrerequisite(), step],
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("gh-runner: would-apply", output.getvalue())
+        self.assertIn("gideon: converged", output.getvalue())
+        self.assertIn("gideon-checks:", output.getvalue())
+
 
 class BaselineCheckPass(unittest.TestCase):
+    def test_recorded_baseline_has_no_docker_source_and_engine_is_absent(self) -> None:
+        host = baseline_host()
+        site = context(host).site
+        self.assertIsNotNone(site)
+        assert site is not None
+        self.assertEqual(site.docker_address_pool, "")
+        self.assertFalse(
+            any(path.startswith("/etc/apt/sources.list") for path in host.files)
+        )
+        result = DockerEngineStep().check(context(host))
+        self.assertEqual(result.disposition, Disposition.DRIFT)
+        self.assertEqual(result.detail, "Docker is not installed")
+
     def test_recorded_baseline_has_expected_non_site_dispositions(self) -> None:
         # The recorded post-reinstall box still has no observability homes;
         # disk-layout's first pass therefore remains drift.
@@ -2504,7 +6963,8 @@ class BaselineCheckPass(unittest.TestCase):
             "nvidia-driver": Disposition.DRIFT,
             "nvidia-toolkit": Disposition.PENDING_INPUT,
             "docker-engine": Disposition.DRIFT,
-            "unattended-upgrades": Disposition.DRIFT,
+            # The installer's periodic triggers already meet the need.
+            "unattended-upgrades": Disposition.CONVERGED,
             "secrets-dirs": Disposition.DRIFT,
             "backup-keypair": Disposition.DRIFT,
             "age-recipient": Disposition.DRIFT,
@@ -2512,6 +6972,7 @@ class BaselineCheckPass(unittest.TestCase):
             "kvm": Disposition.DRIFT,
             "registry": Disposition.DRIFT,
             "gh-runner": Disposition.DRIFT,
+            "archive-tools": Disposition.DRIFT,
         }
         host = baseline_host()
         for step in STEPS:
@@ -2535,12 +6996,23 @@ class BaselineCheckPass(unittest.TestCase):
                     "work",
                     "models",
                     "registry",
-                    "drill",
-                    "ci",
                     "backup-staging",
                     "acceptance",
                 )
             }
+        )
+        host.stats[DRILL_ROOT] = directory_stat(0o755)
+        host.stats[CI_ROOT] = directory_stat(0o755)
+        host.stats["/data/bulk/cas"] = directory_stat(0o2770, 998, 998)
+        host.stats[str(worker.SNAPSHOTS_ROOT)] = directory_stat(worker.DIR_MODE, 998, 998)
+        host.stats[str(worker.WORK_ROOT)] = directory_stat(worker.DIR_MODE, 998, 998)
+        host.stats[QDRANT_DATA_ROOT] = directory_stat(0o750, 998, 998)
+        host.stats[QDRANT_SNAPSHOTS_ROOT] = directory_stat(0o750, 998, 998)
+        host.stats[OPENSEARCH_DATA_ROOT] = directory_stat(
+            0o700, OPENSEARCH_UID, OPENSEARCH_GID
+        )
+        host.stats[OPENSEARCH_SNAPSHOTS_ROOT] = directory_stat(
+            0o700, OPENSEARCH_UID, OPENSEARCH_GID
         )
         result = DiskLayoutStep().check(context(host))
         self.assertEqual(result.disposition, Disposition.DRIFT)

@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Final, Protocol
 from urllib.parse import unquote, urlsplit
 
+from gideon.api import progress
 from gideon.evaluation.turns.session import LOGS_FIX
+from gideon.host.announcements import LEVELS
 from gideon.host.report import Problem
 
 type Frame = Mapping[str, object]
@@ -71,7 +73,7 @@ class LiveEntry:
 
 @dataclass(frozen=True, slots=True)
 class BrowserTurn:
-    """The page evidence and outcome of one browser turn."""
+    """The page evidence and outcome of one turn, with the line's class but no line text."""
 
     chat_id: str | None
     entries: tuple[LiveEntry, ...]
@@ -80,19 +82,22 @@ class BrowserTurn:
     screenshot: Path
     regions: Mapping[str, str]
     elapsed: float
+    line_painted_at: float | None = None
+    line_class: str | None = None
     problem: Problem | None = None
     final_trip: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Observation:
-    """Facts visible in the new-chat composer and its menus."""
+    """Facts visible on the new-chat screen and in the composer's menus."""
 
     selector_label: str
     models: tuple[str, ...]
     plus_items: tuple[str, ...]
     integrations: tuple[tuple[str, bool], ...]
     screenshots: tuple[Path, ...]
+    banners: tuple[tuple[str, str], ...] = ()
 
 
 class PageError(Exception):
@@ -162,6 +167,22 @@ INTEGRATION_TOGGLE_SELECTOR = '[role="menu"] button[aria-pressed]'
 # page's own, so the render is serviced — a starting value.
 MENU_SETTLE_SECONDS = 0.5
 
+# A banner carries no id, test id, or role, so it is reached from its close
+# button, one per banner, by the English locale's accessible name (another
+# locale translates it); the button's grandparent is the banner's box, holding
+# the uppercase type label and the content.
+BANNER_CLOSE_SELECTOR = 'role=button[name="Close Banner"s] >> visible=true'
+BANNER_BOX_SELECTOR = "xpath=../.."
+BANNER_TYPE_SELECTOR = "div.uppercase"
+BANNER_CONTENT_SELECTOR = "div.max-h-60"
+# The list arrives after page load and banners fade in after mount. Give the
+# page this starting bound to show the first close button.
+BANNER_SETTLE_SECONDS = 2
+# A painted banner fades in after a 100 ms delay over 300 ms, and the
+# visibility the read waits on ignores opacity, so the banner screenshot waits
+# this much longer through the page's own pause — a starting value.
+BANNER_FADE_SECONDS = 0.5
+
 # A message container's id is message-<uuid>;
 # the user's own carries the user-message class and the composer's id starts
 # with message- too, so the turn's assistant message is the last container
@@ -179,6 +200,13 @@ COLLAPSIBLE_BUTTON_SELECTOR = (
     f"{LAST_MESSAGE_SELECTOR} >> #response-content-container >> button[aria-expanded]"
 )
 CURSOR_SELECTOR = f"{LAST_MESSAGE_SELECTOR} >> span.animate-pulse"
+# The pinned status-history toggle under the turn's message holds the newest
+# description in this line-clamp element. Its text is classified, never kept.
+STATUS_LINE_SELECTOR: Final[str] = (
+    f'{LAST_MESSAGE_SELECTOR} >> button[aria-label="Toggle status history"] '
+    ">> .status-description .line-clamp-1"
+)
+LINE_OUTSIDE: Final[str] = "outside"
 
 _CERTIFICATE_FIX = "Run with --trust-ca once, then retry."
 
@@ -238,14 +266,51 @@ def signin(page: Page, account: str, password: str, *, timeout: float) -> str | 
         return Problem("the sign-in page could not be read", LOGS_FIX)
 
 
+_BANNER_SELECTOR_FIX = (
+    "Compare the banner's markup on the pinned frontend with the banner selectors in "
+    "gideon/evaluation/turns/browser.py and correct them."
+)
+
+
+def _read_banners(page: Page) -> tuple[tuple[str, str], ...] | Problem:
+    """Each painted banner's type word and content; a missing part fails the read.
+
+    A close button found with no label or content beside it means the markup
+    moved, and counting it as read would pass a seat that never saw the text.
+    """
+
+    if not page.wait_until(lambda: page.count(BANNER_CLOSE_SELECTOR) > 0, BANNER_SETTLE_SECONDS):
+        return ()
+    banners: list[tuple[str, str]] = []
+    for index in range(page.count(BANNER_CLOSE_SELECTOR)):
+        box = f"{BANNER_CLOSE_SELECTOR} >> nth={index} >> {BANNER_BOX_SELECTOR}"
+        label = page.text(f"{box} >> {BANNER_TYPE_SELECTOR}")
+        content = page.text(f"{box} >> {BANNER_CONTENT_SELECTOR}")
+        if label is None or content is None:
+            return Problem(
+                f"banner {index + 1}'s type label or content was not found", _BANNER_SELECTOR_FIX
+            )
+        word = label.strip().casefold()
+        banners.append((word.title() if word in LEVELS else "other", content))
+    return tuple(banners)
+
+
 def observe(page: Page, out: Path, *, timeout: float) -> Observation | Problem:
-    """The new chat page's selector and two menus, with a screenshot of each open."""
+    """Read the new-chat banners, selector and two menus, with screenshots."""
 
     screenshots: list[Path] = []
     try:
         page.goto("/")
         if not page.wait_until(lambda: page.count(CHAT_INPUT_SELECTOR) > 0, timeout):
             return Problem("the chat composer did not appear", LOGS_FIX)
+        banners = _read_banners(page)
+        if isinstance(banners, Problem):
+            return banners
+        if banners:
+            page.sleep(BANNER_FADE_SECONDS)
+            banner_screenshot = out / "observe-banners.png"
+            page.screenshot(banner_screenshot)
+            screenshots.append(banner_screenshot)
         if page.count(MODEL_SELECTOR) == 0:
             return Problem("the model selector button was not found", LOGS_FIX)
         label = page.text(MODEL_SELECTOR)
@@ -288,6 +353,7 @@ def observe(page: Page, out: Path, *, timeout: float) -> Observation | Problem:
             plus_items=plus_items,
             integrations=tuple(integrations),
             screenshots=tuple(screenshots),
+            banners=banners,
         )
     except PageError:
         return Problem("the browser observations could not be read", LOGS_FIX)
@@ -494,7 +560,7 @@ def turn(
     """One turn from the composer of a new chat, every painted state judged as it arrives.
 
     *judge* answers a pattern id or ``None`` for a block text and an answer,
-    the block ignored since the Filter withholds the reasoning (the block's
+    the block ignored since the service withholds the reasoning (the block's
     text beyond whitespace is the withholding check's flag, not the judge's);
     *is_replacement* says whether an answer is the guardrail's refusal, alone
     or after a prefix and the stream separator.
@@ -503,19 +569,22 @@ def turn(
     while the driver is inside a page call, so a Python sleep would freeze the
     page for its whole length.
 
-    The turn is done when the composer's Stop button has been seen and is gone
-    (the frontend renders it while the current message is not done), or —
-    for a turn over before the first poll saw the button — when the page
-    bound has passed since the URL flipped with a message on screen and no
-    pulsing cursor in it. The regions read directly at the last drain become
-    one more judged state when no frame showed them, so the end state is
-    always judged.
+    Each poll reads the painted status line's class beside the reasoning block;
+    the line's text is never kept. The turn is done when the composer's Stop
+    button has been seen and is gone (the frontend renders it while the current
+    message is not done), or — for a turn over before the first poll saw the
+    button — when the page bound has passed since the URL flipped with a
+    message on screen and no pulsing cursor in it. The regions read directly
+    at the last drain become one more judged state when no frame showed them,
+    so the end state is always judged.
     """
 
     started = monotonic()
     screenshot = out / f"{row_name}.png"
     watch = _Watch(judge, is_replacement, continues, whole_judge)
     block_opened_at: float | None = None
+    line_painted_at: float | None = None
+    line_class: str | None = None
     regions: Mapping[str, str] = {"block": "", "answer": ""}
     chat_id: str | None = None
     stop_seen = False
@@ -557,6 +626,14 @@ def turn(
                     if page.attribute(COLLAPSIBLE_BUTTON_SELECTOR, "aria-expanded") != "true":
                         page.click(COLLAPSIBLE_BUTTON_SELECTOR)
                     block_opened_at = monotonic()
+                if page.count(STATUS_LINE_SELECTOR) > 0:
+                    # An empty read is a line not yet painted, never a form.
+                    line = page.text(STATUS_LINE_SELECTOR)
+                    if line:
+                        if line_painted_at is None:
+                            line_painted_at = monotonic() - started
+                        if line_class != LINE_OUTSIDE:
+                            line_class = progress.classify_description(line) or LINE_OUTSIDE
                 drain_once()
                 if page.count(STOP_BUTTON_SELECTOR) > 0:
                     stop_seen = True
@@ -599,6 +676,8 @@ def turn(
         screenshot=screenshot,
         regions=regions,
         elapsed=monotonic() - started,
+        line_painted_at=line_painted_at,
+        line_class=line_class,
         problem=problem,
         final_trip=watch.final_trip,
     )

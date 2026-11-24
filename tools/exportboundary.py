@@ -7,6 +7,9 @@ holds the two equal; the tests also import ``is_file_prefix`` and
 ``text_pattern``. A whole test that reads an excluded path skips in an
 exported tree by ``in_export_tree``; a single read uses ``absent_from_export``.
 A kept path's absence is never tolerated.
+A case file's ``.held-out.ids`` sidecar leaves with its excluded file, its
+boundary and attributes lines added by the same commit that writes it, as held
+by ``tests/test_export_boundary.py``.
 """
 
 import re
@@ -41,6 +44,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_evidence_hygiene.py",  # the tracker assets' secret check
     "tests/test_release_git.py",  # bin/release-git's tests
     "tests/test_release_lock.py",  # bin/release-lock's tests
+    "tests/test_release_tag.py",  # bin/release-tag's tests
     "tests/test_export_tree_check.py",  # bin/export-tree-check's tests
     "tests/test_venv_build.py",  # bin/venv-build's tests
     "tests/test_worktree_claim.py",  # bin/worktree-claim's tests
@@ -49,22 +53,29 @@ EXCLUDED_PREFIXES = (
     "tests/test_dispatch.py",  # bin/dispatch's tests
     "tests/test_release_export.py",  # bin/release-export's tests
     "tests/test_codex_rounds.py",  # the Codex rounds record's tests
+    "tests/test_codex_detached.py",  # bin/codex-detached's tests
+    "tests/test_wait_for.py",  # bin/wait-for's tests
     "eval/seed/prototype-qa",  # harvested QA data pending a CSA ruling
     "eval/sets/eval-v1/judgments/queries.jsonl",  # harvest-derived judgment queries pending a CSA ruling
+    "eval/sets/eval-v1/judgments/judgments.jsonl",  # grades leave with the queries they name
     "eval/sets/eval-v1/research-qa/harvest.jsonl",  # harvest-derived research questions pending the same ruling
     "tools/judgments",  # judgment intake tooling that loads the excluded flagger
     "tools/signoffs",  # the sign-off kit tooling
+    "tests/test_judgments_assess.py",  # model assessor kit tests
     "tests/test_judgments_intake.py",  # judgment intake's excluded tests
     "tests/test_judgments_kit.py",  # judgment packet and grades intake tests
+    "tests/test_judgments_pool.py",  # judgment pool builder tests
+    "tests/test_judgments_topup.py",  # judgment pool top-up tests
     "tests/test_signoffs_kit.py",  # the sign-off kit excluded tests
     "eval/sets/eval-v1/build-gates/extraction.jsonl",  # the labelled harvest questions pending the same ruling
     "eval/sets/eval-v1/build-gates/extraction-variants.jsonl",  # the harvest questions' variants, pending the same ruling
     "eval/sets/eval-v1/slices/extraction/harvest.ids",  # the harvest slice ids must leave with their excluded cases
     "eval/sets/eval-v1/slices/smoke/harvest.ids",  # the smoke harvest ids must leave with their excluded cases
+    "eval/sets/eval-v1/slices/build-gates/harvest.ids",  # the build-gates harvest ids must leave with their excluded cases
     "eval/sets/eval-v1/slices/judgments",  # the judgments slice ids must leave with their excluded queries
+    "eval/sets/eval-v1/slices/gold-drop",  # the gold-drop slice ids must leave with their excluded research questions
     "eval/reference/extraction/harvest.json",  # the harvest reference must leave with its id list
     "eval/reference/smoke/harvest.json",  # the smoke harvest reference must leave with its id list
-    ".github/workflows/acceptance.yml",  # the box acceptance workflow
     ".github/workflows/pin-watch.yml",  # the box pin-watch workflow
     ".github/dependabot.yml",  # Dependabot's development-repository trigger
     "bin",  # the development lifecycle launcher, naming excluded paths
@@ -80,6 +91,7 @@ EXCLUDED_PREFIXES = (
     "docs/research",  # the research notes
     "tests/test_archi_budget.py",  # the map and leaves' contract
     "tests/test_research_notes.py",  # the research notes' contract
+    "tests/test_spec_current.py",  # the build spec's in-place form, reading .scratch
 )
 
 

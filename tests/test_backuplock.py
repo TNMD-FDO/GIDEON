@@ -1,4 +1,4 @@
-"""Contracts for the lock shared by backup and restore."""
+"""Contracts for the named host command locks."""
 
 import json
 import os
@@ -11,7 +11,7 @@ from typing import cast
 
 from gideon.host import backuplock
 from gideon.host.report import Problem, StageResult
-from gideon.host.sysio import LockingHost, PathLike, RealHost
+from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
 NOW = datetime(2026, 9, 2, 12, 0, tzinfo=UTC)
 
@@ -21,8 +21,29 @@ class LockFake:
 
     def __init__(self) -> None:
         self.locks: dict[str, str] = {}
+        self.files: dict[str, str | OSError] = {}
+        self.stats: dict[str, os.stat_result | OSError] = {}
         self.mkdir_calls: list[tuple[str, int, bool, bool]] = []
+        self.take_calls: list[str] = []
         self.take_error: OSError | None = None
+
+    def stat(self, path: PathLike) -> os.stat_result:
+        key = os.fspath(path)
+        if key not in self.stats:
+            raise FileNotFoundError(key)
+        value = self.stats[key]
+        if isinstance(value, OSError):
+            raise value
+        return value
+
+    def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
+        key = os.fspath(path)
+        if key not in self.files:
+            raise FileNotFoundError(key)
+        value = self.files[key]
+        if isinstance(value, OSError):
+            raise value
+        return value
 
     def mkdir(
         self,
@@ -35,6 +56,7 @@ class LockFake:
         self.mkdir_calls.append((os.fspath(path), mode, parents, exist_ok))
 
     def take_lock(self, path: PathLike, record: str) -> str | None:
+        self.take_calls.append(os.fspath(path))
         if self.take_error is not None:
             raise self.take_error
         key = os.fspath(path)
@@ -73,6 +95,109 @@ class RecordContracts(unittest.TestCase):
         for text in cases:
             with self.subTest(text=text):
                 self.assertIsNone(backuplock.parse(text))
+
+
+class HoldingContracts(unittest.TestCase):
+    """The backup lock's holder read leaves every lock untaken."""
+
+    def setUp(self) -> None:
+        self.io = LockFake()
+        self.host = cast(Host, self.io)
+        self.info = os.stat_result(
+            (stat.S_IFREG | 0o600, 24680, os.makedev(0xAB, 0xCD), 1, 0, 0, 0, 0, 0, 0)
+        )
+        self.record = backuplock.Record("fixture restore", 12345, NOW)
+        self.io.stats[backuplock.BACKUP_LOCK.path] = self.info
+        self.io.files[backuplock.BACKUP_LOCK.path] = self.record.to_json()
+        self.io.files[backuplock.LOCK_TABLE] = ""
+        self.identity = (
+            f"{os.major(self.info.st_dev):02x}:{os.minor(self.info.st_dev):02x}:"
+            f"{self.info.st_ino}"
+        )
+        self.line = f"1: FLOCK ADVISORY WRITE {self.record.pid + 1} {self.identity} 0 EOF\n"
+
+    def tearDown(self) -> None:
+        self.assertEqual(self.io.take_calls, [])
+        self.assertEqual(self.io.mkdir_calls, [])
+        self.assertEqual(self.io.locks, {})
+
+    def test_absent_file_is_free_without_reading_the_table(self) -> None:
+        self.io.stats.clear()
+        self.io.files.clear()
+        self.assertEqual(backuplock.held_by(self.host), backuplock.Holding(False, None))
+
+    def test_no_matching_flock_is_free_without_reading_the_record(self) -> None:
+        del self.io.files[backuplock.BACKUP_LOCK.path]
+        identities = (
+            f"{os.major(self.info.st_dev) + 1:x}:{os.minor(self.info.st_dev):x}:{self.info.st_ino}",
+            f"{os.major(self.info.st_dev):x}:{os.minor(self.info.st_dev) + 1:x}:{self.info.st_ino}",
+            f"{os.major(self.info.st_dev):x}:{os.minor(self.info.st_dev):x}:{self.info.st_ino + 1}",
+        )
+        for text in ("", "\n".join(self.line.replace(self.identity, key) for key in identities)):
+            with self.subTest(text=text):
+                self.io.files[backuplock.LOCK_TABLE] = text
+                self.assertEqual(backuplock.held_by(self.host), backuplock.Holding(False, None))
+
+    def test_matching_flock_returns_the_record_without_pid_cross_check(self) -> None:
+        self.io.files[backuplock.LOCK_TABLE] = self.line
+        self.assertEqual(backuplock.held_by(self.host), backuplock.Holding(True, self.record))
+
+    def test_held_with_unreadable_record(self) -> None:
+        self.io.files[backuplock.LOCK_TABLE] = self.line
+        for text in ("", "not json", "{}"):
+            with self.subTest(text=text):
+                self.io.files[backuplock.BACKUP_LOCK.path] = text
+                self.assertEqual(backuplock.held_by(self.host), backuplock.Holding(True, None))
+
+    def test_waiters_posix_and_malformed_lines_are_ignored(self) -> None:
+        ignored = (
+            self.line.replace("FLOCK", "-> FLOCK"),
+            self.line.replace("FLOCK", "POSIX"),
+            "malformed fixture line\n",
+            self.line.replace(self.identity, "ab:cd"),
+            self.line.replace(self.identity, "gg:cd:24680"),
+            self.line.replace(self.identity, "ab:gg:24680"),
+            self.line.replace(self.identity, "ab:cd:unreadable"),
+            self.line.replace(self.identity, "-ab:cd:24680"),
+            self.line.replace(self.identity, "ab:-cd:24680"),
+            self.line.replace(self.identity, "ab:cd:-24680"),
+            self.line.replace(" EOF", ""),
+        )
+        for text in ignored:
+            with self.subTest(text=text):
+                self.io.files[backuplock.LOCK_TABLE] = text
+                self.assertEqual(backuplock.held_by(self.host), backuplock.Holding(False, None))
+        self.io.files[backuplock.LOCK_TABLE] = "".join(ignored) + self.line
+        self.assertEqual(backuplock.held_by(self.host), backuplock.Holding(True, self.record))
+
+    def test_stat_table_and_record_errors_propagate(self) -> None:
+        error = PermissionError("fixture access failure")
+        for source in ("stat", "table", "record"):
+            with self.subTest(source=source):
+                self.io.stats[backuplock.BACKUP_LOCK.path] = self.info
+                self.io.files[backuplock.LOCK_TABLE] = self.line
+                self.io.files[backuplock.BACKUP_LOCK.path] = self.record.to_json()
+                if source == "stat":
+                    self.io.stats[backuplock.BACKUP_LOCK.path] = error
+                elif source == "table":
+                    self.io.files[backuplock.LOCK_TABLE] = error
+                else:
+                    self.io.files[backuplock.BACKUP_LOCK.path] = error
+                with self.assertRaises(PermissionError) as raised:
+                    backuplock.held_by(self.host)
+                self.assertIs(raised.exception, error)
+
+    def test_requested_lock_supplies_the_file_identity_and_record(self) -> None:
+        for lock, filename in (
+            (backuplock.ENGINE_LOCK, "engine.lock"),
+            (backuplock.UNAVAILABLE_LOCK, "unavailable.lock"),
+            (backuplock.UNAVAILABLE_NESTED_LOCK, "unavailable-nested.lock"),
+        ):
+            with self.subTest(lock=lock):
+                self.assertEqual(lock.path, f"{backuplock.LOCK_DIR}/{filename}")
+                self.io.stats = {lock.path: self.info}
+                self.io.files = {backuplock.LOCK_TABLE: self.line, lock.path: self.record.to_json()}
+                self.assertEqual(backuplock.held_by(self.host, lock=lock), backuplock.Holding(True, self.record))
 
 
 class LockContracts(unittest.TestCase):
@@ -236,6 +361,14 @@ class LockContracts(unittest.TestCase):
                 "Wait for the running evaluation to finish, then retry.",
             ),
         )
+        self.assertEqual(
+            backuplock.CORPUS_LOCK,
+            backuplock.Lock(
+                "/run/gideon/corpus.lock",
+                "corpus",
+                "Wait for the running corpus cut or install to finish, then retry.",
+            ),
+        )
         io = LockFake()
         io.locks[backuplock.ENGINE_LOCK.path] = backuplock.Record(
             "eval run smoke", os.getpid() + 1, NOW
@@ -256,6 +389,58 @@ class LockContracts(unittest.TestCase):
                 "— then retry.",
             ),
         )
+
+    def test_archive_lock_names_its_path_holder_and_wait(self) -> None:
+        self.assertEqual(
+            backuplock.ARCHIVE_LOCK,
+            backuplock.Lock(
+                "/run/gideon/archive.lock", "archive push",
+                "Wait for the running archive push to finish, then retry.",
+            ),
+        )
+        io = LockFake()
+        host = cast(LockingHost, io)
+        taken = backuplock.claim(
+            host, command="gideon archive push", now=NOW, lock=backuplock.ARCHIVE_LOCK,
+        )
+        self.assertTrue(taken.taken)
+        self.assertIn(backuplock.ARCHIVE_LOCK.path, io.locks)
+        backuplock.release_claim(host, taken, lock=backuplock.ARCHIVE_LOCK)
+        self.assertNotIn(backuplock.ARCHIVE_LOCK.path, io.locks)
+        holder = backuplock.Record("gideon archive push", os.getpid() + 1, NOW)
+        io.locks[backuplock.ARCHIVE_LOCK.path] = holder.to_json()
+        refused = backuplock.claim(
+            host, command="gideon archive push", now=NOW, lock=backuplock.ARCHIVE_LOCK,
+        )
+        self.assertEqual(refused.holder, holder)
+        assert refused.refusal is not None
+        self.assertIn("archive push lock", refused.refusal.detail)
+        self.assertIn(holder.command, refused.refusal.detail)
+        self.assertIn(f"ps -p {holder.pid}", refused.refusal.fix)
+        backuplock.release_claim(host, refused, lock=backuplock.ARCHIVE_LOCK)
+        self.assertIn(backuplock.ARCHIVE_LOCK.path, io.locks)
+
+    def test_corpus_claim_names_holder_and_releases(self) -> None:
+        io = LockFake()
+        host = cast(LockingHost, io)
+        taken = backuplock.claim(
+            host, command="gideon corpus cut", now=NOW, lock=backuplock.CORPUS_LOCK,
+        )
+        self.assertTrue(taken.taken)
+        self.assertIn(backuplock.CORPUS_LOCK.path, io.locks)
+        backuplock.release_claim(host, taken, lock=backuplock.CORPUS_LOCK)
+        self.assertNotIn(backuplock.CORPUS_LOCK.path, io.locks)
+
+        holder = backuplock.Record("gideon corpus cut", os.getpid() + 1, NOW)
+        io.locks[backuplock.CORPUS_LOCK.path] = holder.to_json()
+        refused = backuplock.claim(
+            host, command="gideon corpus cut", now=NOW, lock=backuplock.CORPUS_LOCK,
+        )
+        self.assertFalse(refused.taken)
+        self.assertEqual(refused.holder, holder)
+        assert refused.refusal is not None
+        self.assertIn("corpus lock", refused.refusal.detail)
+        self.assertIn(holder.command, refused.refusal.detail)
 
 
 class RealLockContracts(unittest.TestCase):

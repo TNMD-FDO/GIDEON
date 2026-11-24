@@ -10,18 +10,23 @@ from typing import Any, Final
 import yaml  # type: ignore[import-untyped]
 
 from gideon.host import audit as audit_module
-from gideon.host import grafana, secrets, site, stack, tls
-from gideon.host.render.grafana import GRAFANA_ADMIN_USER
-from gideon.host.report import StageResult, print_stage
+from gideon.host import grafana, report, site, stack
+from gideon.host.report import Problem, StageResult, print_stage
 from gideon.host.sysio import Host, PathLike, RealHost
 
 _SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
 _READY_ATTEMPTS: Final[int] = 12
-_ROOT_FIX: Final[str] = "Run sudo python3 -m gideon alerts test."
-_APPLY_FIX: Final[str] = "Run sudo python3 -m gideon apply, then retry."
 _AUDIT_FIX: Final[str] = stack.logs_fix(_RENDERED_DIR, "postgres")
 _GRAFANA_FIX: Final[str] = stack.logs_fix(_RENDERED_DIR, "grafana")
+
+
+def _root_fix() -> str:
+    return f"Run {report.command('alerts test')}."
+
+
+def _apply_fix() -> str:
+    return f"Run {report.command('apply')}, then retry."
 
 
 def _failed(name: str, detail: str, fix: str) -> StageResult:
@@ -87,7 +92,7 @@ def run_alerts_test(
     audit_api = audit if audit is not None else audit_module
 
     if io.geteuid() != 0:
-        print_stage(_failed("preconditions", "root privileges are required.", _ROOT_FIX))
+        print_stage(_failed("preconditions", "root privileges are required.", _root_fix()))
         return 1
 
     site_result = site.load_site(Path(site_path), host=io)
@@ -105,18 +110,12 @@ def run_alerts_test(
     rendered = _rendered_has_grafana(io, rendered_dir)
     if rendered is not True:
         detail = rendered if isinstance(rendered, str) else "rendered Compose has no grafana service."
-        print_stage(_failed("preconditions", detail, _APPLY_FIX))
+        print_stage(_failed("preconditions", detail, _apply_fix()))
         return 1
 
-    admin_secret = secrets.read_secret(io, "grafana_admin_password")
-    if not admin_secret.ok or admin_secret.value is None:
-        print_stage(
-            _failed(
-                "preconditions",
-                admin_secret.problem or "Grafana administrator secret is unavailable.",
-                _APPLY_FIX,
-            )
-        )
+    admin = grafana.administrator(io, config.hostname, client_factory=client_factory)
+    if isinstance(admin, Problem):
+        print_stage(_failed("preconditions", admin.problem, admin.fix))
         return 1
 
     audit_problem = audit_api.probe(io, rendered_dir)
@@ -139,12 +138,9 @@ def run_alerts_test(
         )
     )
 
-    make_client = client_factory or grafana.ingress_client_factory(
-        config.hostname, ca_path=tls.CA_PATH
-    )
     try:
         ready = grafana.wait_ready(
-            make_client(), attempts=_READY_ATTEMPTS, sleep=sleep
+            admin.factory(), attempts=_READY_ATTEMPTS, sleep=sleep
         )
     except (grafana.GrafanaError, OSError):
         ready = grafana.ReadyResult(False, "Grafana readiness request failed.", _GRAFANA_FIX)
@@ -157,16 +153,14 @@ def run_alerts_test(
     relay = f"{config.alerts.smtp.host}:{config.alerts.smtp.port}"
     send_result: grafana.TestResult
     try:
-        client = make_client(
-            credential=(GRAFANA_ADMIN_USER, admin_secret.value)
-        )
+        client = admin.client()
         receiver = client.get_receiver("page")
         if receiver is None:
             send_result = grafana.TestResult(
                 False,
                 0,
                 "Grafana contact point 'page' is missing.",
-                _APPLY_FIX,
+                _apply_fix(),
             )
         else:
             email_integrations = tuple(
@@ -179,7 +173,7 @@ def run_alerts_test(
                     False,
                     0,
                     "Grafana contact point 'page' does not have exactly one email integration.",
-                    _APPLY_FIX,
+                    _apply_fix(),
                 )
             elif not _integration_matches_site(
                 email_integrations[0], config.alerts.recipients
@@ -188,7 +182,7 @@ def run_alerts_test(
                     False,
                     0,
                     "Grafana's page contact point does not match the site file.",
-                    _APPLY_FIX,
+                    _apply_fix(),
                 )
             else:
                 stored_recipients = _integration_recipients(email_integrations[0])

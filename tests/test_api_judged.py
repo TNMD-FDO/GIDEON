@@ -19,11 +19,11 @@ import yaml  # type: ignore[import-untyped]
 from test_api_stamp import cases as citation_seed_cases
 
 from gideon import guardrail
-from gideon.api import stamp
+from gideon.api import progress, stamp
 from gideon.api.judged import (
     CHUNK_OBJECT,
     StreamMechanics,
-    chat_id_for_header,
+    id_for_header,
     judge_completion,
     source_for_header,
     stream_state_from_body,
@@ -190,6 +190,40 @@ def completion_body(choices: list[object], **extra: object) -> bytes:
 
 
 class ApiJudged(unittest.TestCase):
+    def assert_status_chunk(
+        self, payload: dict[str, object] | str, description: str, done: bool
+    ) -> None:
+        self.assertIsInstance(payload, dict)
+        assert isinstance(payload, dict)
+        self.assertEqual(
+            set(payload),
+            {"id", "object", "created", "model", "choices", progress.STATUS_EVENT_KEY},
+        )
+        self.assertEqual(
+            {key: payload[key] for key in ("id", "object", "created", "model")},
+            {key: BASE_ENVELOPE[key] for key in ("id", "object", "created", "model")},
+        )
+        self.assertEqual(payload["choices"], [])
+        self.assertEqual(
+            payload[progress.STATUS_EVENT_KEY],
+            progress.build_status_event(description, done),
+        )
+        self.assertTrue(progress.is_progress_description(description))
+
+    def opened_progress(
+        self, prompt: str = "Explain a fictitious rule."
+    ) -> tuple[guardrail.StreamState, StreamMechanics, list[float]]:
+        now = [100.0]
+        state = state_for_prompt(prompt)
+        mechanics = StreamMechanics(state, clock=lambda: now[0])
+        emitted, tripped = mechanics.process(chunk({"reasoning": "private fixture thought"}))
+        self.assertFalse(tripped)
+        self.assertEqual(len(emitted), 1)
+        self.assert_status_chunk(emitted[0], progress.opening_description(), False)
+        for key in progress.REASONING_KEYS:
+            self.assertFalse(contains_key(emitted, key))
+        return state, mechanics, now
+
     def run_payloads(
         self,
         prompt: str,
@@ -274,10 +308,10 @@ class ApiJudged(unittest.TestCase):
                         if not positive:
                             continue
                         self.assertEqual(signals, 1)
-                        trip = state.get("trip")
-                        self.assertIsInstance(trip, dict)
-                        assert isinstance(trip, dict)
-                        self.assertEqual(trip.get("family"), family)
+                        trip = state.trip
+                        self.assertIsInstance(trip, guardrail.Trip)
+                        assert isinstance(trip, guardrail.Trip)
+                        self.assertEqual(trip.family, family)
                         refusal = guardrail.REFUSAL_BY_FAMILY[family]
                         refusal_count = sum(
                             content_from_payload(item).count(refusal)
@@ -320,7 +354,7 @@ class ApiJudged(unittest.TestCase):
                         tripping_prefixes += 1
                 self.assertGreater(tripping_prefixes, 0)
                 self.assertEqual(signals, 0)
-                self.assertIsNone(state.get("trip"))
+                self.assertIsNone(state.trip)
                 self.assertEqual(released, answer + stamp.STAMP_TAIL)
                 self.assertIsNone(
                     guardrail.judge_rendered(
@@ -354,7 +388,7 @@ class ApiJudged(unittest.TestCase):
                         state, output, signals = self.run_payloads(
                             prompt, seed_chunks(thinking, answer, granularity)
                         )
-                        if state.get("trip") is not None:
+                        if state.trip is not None:
                             tripped.add(case.get("id"))
                             self.assertEqual(signals, 1)
                             self.assertEqual(
@@ -409,23 +443,18 @@ class ApiJudged(unittest.TestCase):
             "user",
         )
         supplied, contexts = guardrail.message_context(messages, len(messages))
-        self.assertEqual(state.get("branch"), "branch-from-body")
-        self.assertEqual(state.get("source"), "user")
-        self.assertEqual(
-            state.get("supplied"),
-            {name: sorted(figures) for name, figures in supplied.items()},
-        )
-        self.assertEqual(state.get("confirmation"), sorted(contexts))
+        self.assertEqual(state.branch, "branch-from-body")
+        self.assertEqual(state.source, "user")
+        self.assertEqual(state.supplied, supplied)
+        self.assertEqual(state.confirmation, contexts)
 
         for body in (b"[]", b'{"model":"fixture-model","messages":{}}', b"not-json"):
             with self.subTest(body=body):
                 fallback = stream_state_from_body(body, "user")
-                self.assertEqual(fallback.get("supplied"), {})
-                self.assertEqual(fallback.get("confirmation"), [])
+                self.assertEqual(fallback.supplied, {})
+                self.assertEqual(fallback.confirmation, frozenset())
         self.assertEqual(
-            stream_state_from_body(b'{"model":"fixture-model","messages":{}}', "user").get(
-                "branch"
-            ),
+            stream_state_from_body(b'{"model":"fixture-model","messages":{}}', "user").branch,
             "fixture-model",
         )
 
@@ -459,7 +488,7 @@ class ApiJudged(unittest.TestCase):
         )
         for body in bodies:
             with self.subTest(body=body):
-                self.assertEqual(stream_state_from_body(body, "eval")["source"], "eval")
+                self.assertEqual(stream_state_from_body(body, "eval").source, "eval")
 
     def test_chat_id_header_and_request_state_paths(self) -> None:
         cases = (
@@ -471,7 +500,7 @@ class ApiJudged(unittest.TestCase):
         )
         for values, expected in cases:
             with self.subTest(values=values):
-                self.assertEqual(chat_id_for_header(values), expected)
+                self.assertEqual(id_for_header(values), expected)
 
         chat_id = "fictional-chat-id-42"
         bodies = (
@@ -483,7 +512,7 @@ class ApiJudged(unittest.TestCase):
         for body in bodies:
             with self.subTest(body=body):
                 state = stream_state_from_body(body, "user", chat_id)
-                self.assertEqual(state.get("chat_id"), chat_id)
+                self.assertEqual(state.chat_id, chat_id)
 
     def test_whole_trips_record_once_and_clear_after_unjudgeable_choice(self) -> None:
         rows: list[object] = []
@@ -540,15 +569,15 @@ class ApiJudged(unittest.TestCase):
                     self.assertTrue(row_written.wait(1))
                     row_written.clear()
                     self.assertEqual(len(rows), 1)
-                    first_trip = first_state["trip"]
-                    self.assertIsInstance(first_trip, Mapping)
-                    assert isinstance(first_trip, Mapping)
+                    first_trip = first_state.trip
+                    self.assertIsInstance(first_trip, guardrail.Trip)
+                    assert isinstance(first_trip, guardrail.Trip)
                     self.assertEqual(
                         rows[0],
                         (
-                            first_state["branch"],
-                            first_trip["family"],
-                            first_trip["pattern_id"],
+                            first_state.branch,
+                            first_trip.family,
+                            first_trip.pattern_id,
                             "eval",
                             None,
                         ),
@@ -557,11 +586,9 @@ class ApiJudged(unittest.TestCase):
                     second_state = state_for_prompt(
                         "Explain another fictitious rule.", source="eval"
                     )
-                    content = second_state["content"]
-                    self.assertIsInstance(content, dict)
-                    assert isinstance(content, dict)
-                    content["text"] = "held fixture text"
-                    content["constraints"] = [[1, 4]]
+                    content = second_state.content
+                    content.text = "held fixture text"
+                    content.constraints = [guardrail.Constraint(1, 4)]
                     second_body = completion_body(
                         [
                             {
@@ -576,8 +603,8 @@ class ApiJudged(unittest.TestCase):
                     self.assertEqual(failure, "TypeError")
                     self.assertTrue(row_written.wait(1))
                     self.assertEqual(len(rows), 2)
-                    self.assertEqual(content["text"], "")
-                    self.assertEqual(content["constraints"], [])
+                    self.assertEqual(content.text, "")
+                    self.assertEqual(content.constraints, [])
             finally:
                 _DISPATCH_PATCH.start()
 
@@ -616,11 +643,7 @@ class ApiJudged(unittest.TestCase):
                     self.assertIsNotNone(failure)
 
     def test_reasoning_text_and_unlisted_delta_fields_never_reach_downstream(self) -> None:
-        """No reasoning text is ever relayed, and no unlisted field at all.
-
-        A reasoning delta carries the placeholder out under its own key (the
-        case below), so the invariant here is the text, not the key.
-        """
+        """No reasoning key or unlisted field leaves on either stream step."""
 
         for key in ("reasoning", "reasoning_content", "thinking", "fixture_hidden"):
             with self.subTest(key=key):
@@ -629,44 +652,49 @@ class ApiJudged(unittest.TestCase):
                 private_text = f"private {key} fixture text"
                 emitted, tripped = mechanics.process(chunk({key: private_text}))
                 self.assertFalse(tripped)
+                if key in ("reasoning", "reasoning_content", "thinking"):
+                    self.assert_status_chunk(
+                        emitted[0], progress.opening_description(), False
+                    )
                 for payload in emitted:
                     self.assertNotIn(private_text, json.dumps(payload))
+                    for reasoning_key in progress.REASONING_KEYS:
+                        self.assertFalse(contains_key(payload, reasoning_key))
                 emitted, tripped = mechanics.process(
                     chunk({"content": "A safe fixture answer."}, finish_reason="stop")
                 )
                 self.assertFalse(tripped)
+                if key in ("reasoning", "reasoning_content", "thinking"):
+                    self.assertIsInstance(emitted[0], dict)
+                    assert isinstance(emitted[0], dict)
+                    event = emitted[0][progress.STATUS_EVENT_KEY]
+                    description = progress.read_status_event(event)
+                    self.assertIsInstance(description, str)
+                    self.assertTrue(progress.is_progress_description(description))
+                    assert isinstance(event, dict)
+                    self.assertEqual(event["data"]["done"], True)
                 for payload in emitted:
                     self.assertFalse(contains_key(payload, key))
                     self.assertNotIn(private_text, json.dumps(payload))
+                    for reasoning_key in progress.REASONING_KEYS:
+                        self.assertFalse(contains_key(payload, reasoning_key))
 
-    def test_the_turns_first_reasoning_delta_leaves_as_the_placeholder(self) -> None:
-        """The first reasoning delta leaves one fixed space, then nothing.
+    def test_the_turns_first_reasoning_delta_leaves_only_the_progress_line(self) -> None:
+        """A reasoning-only delta sends the status chunk or nothing."""
 
-        The frontend opens its reasoning block when a reasoning delta arrives
-        on the wire, so the turn's first one leaves as the placeholder and every
-        later one is dropped.
-        """
-
-        for key in ("reasoning", "reasoning_content", "thinking"):
+        for key in progress.REASONING_KEYS:
             with self.subTest(key=key):
                 state = state_for_prompt("Explain this visibly fictitious rule.")
-                mechanics = StreamMechanics(state)
+                mechanics = StreamMechanics(state, clock=lambda: 0.0)
 
                 emitted, tripped = mechanics.process(chunk({key: "first withheld thought"}))
                 self.assertFalse(tripped)
                 self.assertEqual(len(emitted), 1)
-                payload = emitted[0]
-                assert isinstance(payload, dict)
-                choices = payload["choices"]
-                assert isinstance(choices, list)
-                first = choices[0]
-                assert isinstance(first, dict)
-                # Relayed under the engine's own key, so a pin bump that renames
-                # the field carries the placeholder with it.
-                self.assertEqual(first["delta"], {key: guardrail.REASONING_PLACEHOLDER})
-                self.assertTrue(state["placeholder_sent"])
+                self.assert_status_chunk(emitted[0], progress.opening_description(), False)
+                for reasoning_key in progress.REASONING_KEYS:
+                    self.assertFalse(contains_key(emitted, reasoning_key))
 
-                # Every later reasoning delta is dropped whole.
+                # Before the first period, later reasoning deltas are dropped whole.
                 emitted, tripped = mechanics.process(chunk({key: "a later withheld thought"}))
                 self.assertFalse(tripped)
                 self.assertEqual(emitted, [])
@@ -674,17 +702,202 @@ class ApiJudged(unittest.TestCase):
                 self.assertFalse(tripped)
                 self.assertEqual(emitted, [])
 
-    def test_a_stream_with_no_reasoning_sends_no_placeholder(self) -> None:
+    def test_progress_ticks_once_at_each_due_delta_and_closes_before_answer(self) -> None:
+        _state, mechanics, now = self.opened_progress()
+        period = progress.PERIOD_SECONDS
+        now[0] += period - 0.1
+        self.assertEqual(mechanics.process(chunk({"reasoning": "private"})), ([], False))
+
+        now[0] += 0.1
+        emitted, tripped = mechanics.process(chunk({"reasoning": "private"}))
+        self.assertFalse(tripped)
+        self.assertEqual(len(emitted), 1)
+        self.assert_status_chunk(emitted[0], progress.running_description(period), False)
+        self.assertEqual(mechanics.process(chunk({"reasoning": "private"})), ([], False))
+
+        # A long silent interval produces one update at the next delta.
+        now[0] += period * 3 + 2.4
+        elapsed = period * 4 + 2
+        emitted, tripped = mechanics.process(chunk({"reasoning": "private"}))
+        self.assertFalse(tripped)
+        self.assertEqual(len(emitted), 1)
+        self.assert_status_chunk(emitted[0], progress.running_description(elapsed), False)
+
+        now[0] += 0.8
+        answer = "A neutral fictitious record. " * 40
+        emitted, tripped = mechanics.process(chunk({"content": answer}))
+        self.assertFalse(tripped)
+        self.assertGreater(len(emitted), 1)
+        self.assert_status_chunk(
+            emitted[0], progress.closing_description(elapsed + 1), True
+        )
+        self.assertTrue(content_from_payload(emitted[1]))
+        self.assertEqual(mechanics.process(chunk({"reasoning": "late"})), ([], False))
+        for payload in (chunk({}, finish_reason="stop"), usage_chunk(), DONE_EVENT):
+            later, tripped = mechanics.process(payload)
+            self.assertFalse(tripped)
+            for item in later:
+                if isinstance(item, dict):
+                    self.assertNotIn(progress.STATUS_EVENT_KEY, item)
+
+    def test_progress_closes_ahead_of_every_stream_ending(self) -> None:
+        error = {"error": {"message": "fixture engine error"}}
+        for ending in ("finish chunk", "engine error", "end marker", "finish", "fail closed", "malformed"):
+            with self.subTest(ending=ending):
+                _state, mechanics, now = self.opened_progress()
+                now[0] += 7.8
+                if ending == "finish chunk":
+                    emitted, tripped = mechanics.process(
+                        chunk({"reasoning": "private"}, finish_reason="stop")
+                    )
+                elif ending == "engine error":
+                    emitted, tripped = mechanics.process(error)
+                elif ending == "end marker":
+                    emitted, tripped = mechanics.process(DONE_EVENT)
+                elif ending == "finish":
+                    emitted, tripped = mechanics.finish()
+                elif ending == "fail closed":
+                    emitted, tripped = mechanics.fail_closed()
+                else:
+                    emitted, tripped = mechanics.process("not-json")
+
+                self.assert_status_chunk(
+                    emitted[0], progress.closing_description(7), True
+                )
+                self.assertEqual(tripped, ending in ("fail closed", "malformed"))
+                if ending == "finish chunk":
+                    self.assertEqual(len(emitted), 2)
+                    assert isinstance(emitted[1], dict)
+                    choices = emitted[1]["choices"]
+                    assert isinstance(choices, list)
+                    finish = choices[0]
+                    assert isinstance(finish, dict)
+                    self.assertEqual(finish["finish_reason"], "stop")
+                elif ending == "engine error":
+                    self.assertEqual(emitted[1], error)
+                elif ending == "end marker":
+                    self.assertEqual(emitted[1], DONE_EVENT)
+                elif ending == "finish":
+                    self.assertEqual(len(emitted), 1)
+                else:
+                    self.assertEqual(len(emitted), 4)
+                    self.assertEqual(emitted[-1], DONE_EVENT)
+                    self.assertTrue(content_from_payload(emitted[1]))
+
+    def test_progress_closes_before_a_tripping_first_answer_delta(self) -> None:
+        _state, mechanics, now = self.opened_progress("When is the filing deadline?")
+        now[0] += 6.2
+        emitted, tripped = mechanics.process(
+            chunk({"content": "The deadline is June 5, 2027."}, finish_reason="stop")
+        )
+        self.assertTrue(tripped)
+        self.assertEqual(len(emitted), 4)
+        self.assert_status_chunk(emitted[0], progress.closing_description(6), True)
+        self.assertTrue(content_from_payload(emitted[1]))
+        self.assertEqual(emitted[-1], DONE_EVENT)
+
+    def test_progress_failure_cannot_prevent_a_refusal(self) -> None:
+        calls = [0]
+
+        def clock() -> float:
+            calls[0] += 1
+            if calls[0] > 1:
+                raise RuntimeError("fixture clock failure")
+            return 100.0
+
+        mechanics = StreamMechanics(state_for_prompt("Explain a fictitious rule."), clock=clock)
+        opened, tripped = mechanics.process(chunk({"reasoning": "private"}))
+        self.assertFalse(tripped)
+        self.assertEqual(len(opened), 1)
+        emitted, tripped = mechanics.fail_closed()
+        self.assertTrue(tripped)
+        self.assertEqual(len(emitted), 3)
+        self.assertTrue(content_from_payload(emitted[0]))
+        self.assertEqual(emitted[-1], DONE_EVENT)
+
+    def test_engine_event_is_not_relayed_on_any_engine_payload_shape(self) -> None:
+        engine_event = {"type": "replace", "data": {"content": "unjudged fixture"}}
+        state = state_for_prompt("Explain a fictitious rule.")
+        mechanics = StreamMechanics(state)
+        choice = chunk({"role": "assistant"}, envelope=BASE_ENVELOPE | {"event": engine_event})
+        emitted, tripped = mechanics.process(choice)
+        self.assertFalse(tripped)
+        self.assertEqual(len(emitted), 1)
+        assert isinstance(emitted[0], dict)
+        self.assertNotIn(progress.STATUS_EVENT_KEY, emitted[0])
+        self.assertEqual(emitted[0]["choices"], choice["choices"])
+
+        usage = usage_chunk()
+        emitted, tripped = mechanics.process(usage)
+        self.assertFalse(tripped)
+        self.assertEqual(emitted, [usage])
+        self.assertEqual(json.dumps(emitted[0]), json.dumps(usage))
+
+        usage_with_event = dict(usage)
+        usage_with_event[progress.STATUS_EVENT_KEY] = engine_event
+        emitted, tripped = mechanics.process(usage_with_event)
+        self.assertFalse(tripped)
+        self.assertEqual(len(emitted), 1)
+        expected_usage = {
+            key: value
+            for key, value in usage_with_event.items()
+            if key != progress.STATUS_EVENT_KEY
+        }
+        self.assertEqual(json.dumps(emitted[0]), json.dumps(expected_usage))
+
+        error = {"error": {"message": "fixture engine error"}, "event": engine_event}
+        emitted, tripped = mechanics.process(error)
+        self.assertFalse(tripped)
+        self.assertEqual(emitted[-1], {"error": error["error"]})
+        self.assertTrue(all("event" not in item for item in emitted if isinstance(item, dict)))
+
+    def test_a_stream_with_no_reasoning_sends_no_reasoning_key(self) -> None:
         """A content-only stream is byte for byte what it was."""
 
         state = state_for_prompt("Explain this visibly fictitious rule.")
         mechanics = StreamMechanics(state)
         emitted, _ = mechanics.process(chunk({"content": "A safe fixture answer."}))
         for payload in emitted:
-            self.assertFalse(contains_key(payload, "reasoning"))
-        self.assertFalse(state["placeholder_sent"])
+            for key in progress.REASONING_KEYS:
+                self.assertFalse(contains_key(payload, key))
 
-    def test_a_trip_before_any_reasoning_sends_no_placeholder(self) -> None:
+    def test_progress_never_opens_on_a_content_only_stream(self) -> None:
+        mechanics = StreamMechanics(state_for_prompt("Explain a fictitious rule."))
+        for payload in (
+            chunk({"content": "A safe fictitious answer."}),
+            chunk({}, finish_reason="stop"),
+            usage_chunk(),
+            DONE_EVENT,
+        ):
+            emitted, tripped = mechanics.process(payload)
+            self.assertFalse(tripped)
+            for item in emitted:
+                if isinstance(item, dict):
+                    self.assertNotIn(progress.STATUS_EVENT_KEY, item)
+
+    def test_reasoning_beside_the_first_answer_text_opens_no_line(self) -> None:
+        """The answer has begun, so the line stays shut and reasoning stays withheld."""
+
+        state = state_for_prompt("Explain a fictitious rule.")
+        mechanics = StreamMechanics(state, clock=lambda: 0.0)
+        emitted, tripped = mechanics.process(
+            chunk({"reasoning": "private", "content": "A safe fictitious answer."})
+        )
+        self.assertFalse(tripped)
+        for item in emitted:
+            for key in progress.REASONING_KEYS:
+                self.assertFalse(contains_key(item, key))
+        for payload in (chunk({"reasoning": "late"}), DONE_EVENT):
+            later, tripped = mechanics.process(payload)
+            self.assertFalse(tripped)
+            emitted.extend(later)
+        for item in emitted:
+            if isinstance(item, dict):
+                self.assertNotIn(progress.STATUS_EVENT_KEY, item)
+            for key in progress.REASONING_KEYS:
+                self.assertFalse(contains_key(item, key))
+
+    def test_a_trip_before_any_reasoning_sends_no_reasoning_key(self) -> None:
         """A tripping chunk returns the refusal alone, with no block opened."""
 
         state = state_for_prompt("When is the filing deadline?")
@@ -693,9 +906,9 @@ class ApiJudged(unittest.TestCase):
             chunk({"content": "The deadline is March 2, 2027."}, finish_reason="stop")
         )
         self.assertTrue(tripped)
-        self.assertFalse(state["placeholder_sent"])
         for payload in emitted:
-            self.assertFalse(contains_key(payload, "reasoning"))
+            for key in progress.REASONING_KEYS:
+                self.assertFalse(contains_key(payload, key))
 
     def test_a_shape_in_the_reasoning_alone_is_never_stamped(self) -> None:
         """Only ``content`` deltas enter the window, so reasoning is never scanned."""
@@ -721,6 +934,14 @@ class ApiJudged(unittest.TestCase):
             "".join(content_from_payload(item) for item in emitted), answer
         )
         self.assertNotIn(stamp.CITATION_STAMP, json.dumps(emitted))
+        self.assertEqual(
+            sum(
+                progress.STATUS_EVENT_KEY in item
+                for item in emitted
+                if isinstance(item, dict)
+            ),
+            2,
+        )
 
     def test_clean_stream_preserves_envelopes_and_usage(self) -> None:
         answer = "This fixture describes a neutral record without a calculation. " * 18
@@ -752,7 +973,7 @@ class ApiJudged(unittest.TestCase):
         self.assertEqual(
             "".join(content_from_payload(payload) for payload in output), answer
         )
-        self.assertIsNone(state.get("trip"))
+        self.assertIsNone(state.trip)
 
     def test_separator_is_literal_after_release_and_absent_before_release(self) -> None:
         released_answer = "neutral " * 100 + "The deadline is June 5, 2027."
@@ -762,14 +983,12 @@ class ApiJudged(unittest.TestCase):
             chunk({"content": released_answer}, finish_reason="stop")
         )
         self.assertTrue(tripped)
-        content_state = released_state.get("content")
-        self.assertIsInstance(content_state, dict)
-        assert isinstance(content_state, dict)
-        self.assertGreater(content_state["released"], 0)
-        released_trip = released_state["trip"]
-        self.assertIsInstance(released_trip, dict)
-        assert isinstance(released_trip, dict)
-        refusal = guardrail.REFUSAL_BY_FAMILY[released_trip["family"]]
+        content_state = released_state.content
+        self.assertGreater(content_state.released, 0)
+        released_trip = released_state.trip
+        self.assertIsInstance(released_trip, guardrail.Trip)
+        assert isinstance(released_trip, guardrail.Trip)
+        refusal = guardrail.REFUSAL_BY_FAMILY[released_trip.family]
         self.assertEqual(
             content_from_payload(emitted[0]),
             guardrail.REFUSAL_SEPARATOR + refusal,
@@ -780,10 +999,10 @@ class ApiJudged(unittest.TestCase):
         held_mechanics.process(chunk({"content": "The deadline is June 5, 2027."}))
         emitted, tripped = held_mechanics.process(chunk({}, finish_reason="stop"))
         self.assertTrue(tripped)
-        held_trip = held_state["trip"]
-        self.assertIsInstance(held_trip, dict)
-        assert isinstance(held_trip, dict)
-        held_refusal = guardrail.REFUSAL_BY_FAMILY[held_trip["family"]]
+        held_trip = held_state.trip
+        self.assertIsInstance(held_trip, guardrail.Trip)
+        assert isinstance(held_trip, guardrail.Trip)
+        held_refusal = guardrail.REFUSAL_BY_FAMILY[held_trip.family]
         self.assertEqual(content_from_payload(emitted[0]), held_refusal)
         self.assertNotIn(guardrail.REFUSAL_SEPARATOR, content_from_payload(emitted[0]))
 
@@ -814,17 +1033,11 @@ class ApiJudged(unittest.TestCase):
         # The window always holds a lag behind real text, so a settled tail of
         # nothing over a shaped answer is reachable only from a state whose
         # text was already released whole: the branch is written to directly.
-        content = state["content"]
-        self.assertIsInstance(content, dict)
-        assert isinstance(content, dict)
-        content.update(
-            {
-                "text": answer,
-                "released": len(answer),
-                "decided": len(answer),
-                "constraints": [],
-            }
-        )
+        content = state.content
+        content.text = answer
+        content.released = len(answer)
+        content.decided = len(answer)
+        content.constraints = []
         emitted, tripped = mechanics.process(DONE_EVENT)
 
         self.assertFalse(tripped)
@@ -994,7 +1207,7 @@ class ApiJudged(unittest.TestCase):
                 self.assertFalse(tripped)
                 self.assertEqual(len(emitted), 1)
                 self.assertEqual(content_from_payload(emitted[0]), answer)
-                self.assertIsNone(state.get("trip"))
+                self.assertIsNone(state.trip)
 
     def test_unfinished_tripping_ends_drop_error_or_marker_after_trip(self) -> None:
         answer = "The deadline is June 5, 2027."
@@ -1005,13 +1218,13 @@ class ApiJudged(unittest.TestCase):
                 result = mechanics.process(error if end_name == "error" else "[DONE]")
                 self._assert_trip_ending(result, error if end_name == "error" else None)
                 self.assertNotIn(DONE_EVENT, result[0][:-1])
-                self.assertIsNotNone(state.get("trip"))
+                self.assertIsNotNone(state.trip)
         for end_name in ("clean body", "transport failure"):
             with self.subTest(end=end_name):
                 state, mechanics = self._held_stream(answer)
                 result = mechanics.finish()
                 self._assert_trip_ending(result)
-                self.assertIsNotNone(state.get("trip"))
+                self.assertIsNotNone(state.trip)
 
     def test_payloads_after_error_are_not_read_for_text_except_end_marker(self) -> None:
         state, mechanics = self._held_stream("A short fictitious explanation.")
@@ -1026,7 +1239,7 @@ class ApiJudged(unittest.TestCase):
         self.assertEqual(done, ["[DONE]"])
         self.assertFalse(tripped)
         self.assertNotIn("secret text after error", json.dumps(emitted + done))
-        self.assertIsNone(state.get("trip"))
+        self.assertIsNone(state.trip)
 
     def assert_first_error_trip(
         self, payload: Mapping[str, object] | str
@@ -1041,8 +1254,8 @@ class ApiJudged(unittest.TestCase):
             self.assertNotIn("created", item)
             self.assertNotIn("model", item)
         self.assertEqual(
-            state["trip"],
-            {"family": guardrail.DEADLINE_FAMILY.name, "pattern_id": guardrail.ERROR_PATTERN_ID},
+            state.trip,
+            guardrail.Trip(guardrail.DEADLINE_FAMILY.name, guardrail.ERROR_PATTERN_ID),
         )
 
     def test_error_shapes_fail_closed(self) -> None:
@@ -1081,8 +1294,8 @@ class ApiJudged(unittest.TestCase):
         for item in emitted[:2]:
             self.assertEqual(set(item), {"object", "choices"})
         self.assertEqual(
-            state["trip"],
-            {"family": guardrail.DEADLINE_FAMILY.name, "pattern_id": guardrail.ERROR_PATTERN_ID},
+            state.trip,
+            guardrail.Trip(guardrail.DEADLINE_FAMILY.name, guardrail.ERROR_PATTERN_ID),
         )
 
     def test_the_role_only_first_chunk_is_relayed_at_once(self) -> None:
@@ -1201,10 +1414,10 @@ class ApiJudged(unittest.TestCase):
             choice["message"]["content"], guardrail.DEADLINE_FAMILY.refusal
         )
         self.assertNotIn("June 5, 2027", output.decode())
-        trip = state.get("trip")
-        self.assertIsInstance(trip, dict)
-        assert isinstance(trip, dict)
-        self.assertEqual(trip["family"], guardrail.DEADLINE_FAMILY.name)
+        trip = state.trip
+        self.assertIsInstance(trip, guardrail.Trip)
+        assert isinstance(trip, guardrail.Trip)
+        self.assertEqual(trip.family, guardrail.DEADLINE_FAMILY.name)
 
     def test_whole_tripped_citation_shaped_choice_is_the_refusal_alone(self) -> None:
         """A trip wins over the stamp: the refusal carries no label of its own."""
@@ -1258,6 +1471,7 @@ class ApiJudged(unittest.TestCase):
                 assert output is not None
                 parsed = json.loads(output)
                 self.assertNotIn(key, parsed["choices"][0]["message"])
+                self.assertNotIn(progress.STATUS_EVENT_KEY, parsed)
 
     def test_whole_null_content_with_tool_calls_is_not_judged(self) -> None:
         message = {
@@ -1276,7 +1490,7 @@ class ApiJudged(unittest.TestCase):
         assert output is not None
         parsed = json.loads(output)
         self.assertEqual(parsed["choices"][0]["message"], message)
-        self.assertIsNone(state.get("trip"))
+        self.assertIsNone(state.trip)
 
     def test_whole_choices_are_judged_independently(self) -> None:
         shaped_answer = "The invented reporter is 17 F.3d 204."
@@ -1339,11 +1553,8 @@ class ApiJudged(unittest.TestCase):
                 self.assertIn(failure, {"TypeError", "JSONDecodeError"})
                 self.assertIsNone(output)
                 self.assertEqual(
-                    state["trip"],
-                    {
-                        "family": guardrail.DEADLINE_FAMILY.name,
-                        "pattern_id": guardrail.ERROR_PATTERN_ID,
-                    },
+                    state.trip,
+                    guardrail.Trip(guardrail.DEADLINE_FAMILY.name, guardrail.ERROR_PATTERN_ID),
                 )
 
     def test_task_shaped_body_uses_the_whole_path_without_a_special_branch(self) -> None:
@@ -1378,7 +1589,7 @@ class ApiJudged(unittest.TestCase):
             parsed["choices"][0]["message"]["content"],
             "A safe fictitious reply.",
         )
-        self.assertIsNone(state.get("branch"))
+        self.assertIsNone(state.branch)
 
     def test_whole_answer_already_ending_in_the_label_is_unchanged(self) -> None:
         answer = "The invented reporter is 17 F.3d 204." + stamp.STAMP_TAIL

@@ -20,7 +20,7 @@ import httpx
 from starlette.types import Message, Scope
 
 from gideon import guardrail
-from gideon.api import judged, stamp
+from gideon.api import judged, progress, searchturn, stamp
 from gideon.api.app import create_app
 from gideon.api.relay import UPSTREAM_ERROR
 from gideon.api.settings import Settings
@@ -32,6 +32,7 @@ from gideon.api.upstream import (
 from gideon.host.render.api import (
     API_CHAT_HEADER,
     API_USER_EMAIL_HEADER,
+    API_USER_ID_HEADER,
     API_USER_NAME_HEADER,
     API_USER_ROLE_HEADER,
 )
@@ -41,6 +42,9 @@ ENGINE_KEY = "fixture-engine-key"
 ENGINE_URL = "http://fixture-engine/v1"
 SOURCE_HEADER = "X-Fixture-Source"
 EVAL_IDENTITY = "eval@example.invalid"
+INSTRUCTION = "Fictitious General instruction."
+MODEL_ID = "fixture-general"
+ENGINE_MODEL = "fixture-model"
 _ASGI_WAIT_SECONDS = 1.0
 # The application task has already finished wherever this bound is used, so a
 # message that has not arrived by now never will.
@@ -120,7 +124,7 @@ _TRIP_PROMPT = "Explain a fictitious legal rule."
 _TRIP_REQUEST_BODY = json.dumps(
     {
         "stream": True,
-        "model": "fixture-model",
+        "model": MODEL_ID,
         "messages": [{"role": "user", "content": _TRIP_PROMPT}],
     },
     separators=(",", ":"),
@@ -135,7 +139,7 @@ _SENTINEL_HEADERS = {
     API_USER_NAME_HEADER: "sentinel-name-7f3c",
     API_USER_EMAIL_HEADER: "sentinel-email-7f3c@example.invalid",
     API_USER_ROLE_HEADER: "sentinel-role-7f3c",
-    "X-OpenWebUI-User-Id": "sentinel-user-id-7f3c",
+    API_USER_ID_HEADER: "sentinel-user-id-7f3c",
     API_CHAT_HEADER: "sentinel-chat-id-7f3c",
 }
 
@@ -247,15 +251,17 @@ class GatedStream(httpx.AsyncByteStream):
 
 
 class TripConnection:
-    """Record the writer's insert without making the API wait for it."""
+    """Record each event under its table without making the API wait for it."""
 
     def __init__(
         self,
         rows: list[tuple[str, str, str, str, str | None]],
         row_written: threading.Event,
+        search_rows: list[tuple[str | None, str | None, str]] | None = None,
     ) -> None:
         self.rows = rows
         self.row_written = row_written
+        self.search_rows = search_rows
 
     def __enter__(self) -> "TripConnection":
         return self
@@ -264,19 +270,32 @@ class TripConnection:
         return False
 
     def execute(self, statement: str, parameters: object = None) -> None:
-        del statement
         if parameters is None:
             return
-        if (
-            not isinstance(parameters, tuple)
-            or len(parameters) != 5
-            or not all(
-                isinstance(value, str) or (index == 4 and value is None)
-                for index, value in enumerate(parameters)
-            )
-        ):
-            raise AssertionError("writer parameters are not one content-free row")
-        self.rows.append(cast(tuple[str, str, str, str, str | None], parameters))
+        if statement.startswith(f"INSERT INTO {guardrail.GUARDRAIL_TRIPS_TABLE} "):
+            if (
+                not isinstance(parameters, tuple)
+                or len(parameters) != 5
+                or not all(
+                    isinstance(value, str) or (index == 4 and value is None)
+                    for index, value in enumerate(parameters)
+                )
+            ):
+                raise AssertionError("trip parameters are not one content-free row")
+            self.rows.append(cast(tuple[str, str, str, str, str | None], parameters))
+        elif statement.startswith(f"INSERT INTO {searchturn.SEARCH_TURNS_TABLE} "):
+            if (
+                not isinstance(parameters, tuple)
+                or len(parameters) != 3
+                or not all(value is None or isinstance(value, str) for value in parameters[:2])
+                or not isinstance(parameters[2], str)
+            ):
+                raise AssertionError("search parameters are not one content-free row")
+            if self.search_rows is None:
+                raise AssertionError("search row has no recording table")
+            self.search_rows.append(cast(tuple[str | None, str | None, str], parameters))
+        else:
+            raise AssertionError(f"unexpected event table in {statement}")
         self.row_written.set()
 
 
@@ -519,7 +538,11 @@ class ApiCompletions(unittest.TestCase):
             8000,
             self.source_header,
             self.chat_header,
+            API_USER_ID_HEADER,
             EVAL_IDENTITY,
+            INSTRUCTION,
+            MODEL_ID,
+            ENGINE_MODEL,
         )
 
     def request(
@@ -528,7 +551,7 @@ class ApiCompletions(unittest.TestCase):
         method: str = "POST",
         path: str = "/v1/chat/completions",
         *,
-        body: bytes = b'{"messages":[]}',
+        body: bytes = b'{"model":"fixture-general","messages":[]}',
         headers: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
         spec_version: str = "2.4",
     ) -> ASGIResponse:
@@ -573,7 +596,7 @@ class ApiCompletions(unittest.TestCase):
             app,
             "POST",
             "/v1/chat/completions",
-            b'{"stream":true,"prompt":"fixture prompt secret"}',
+            b'{"model":"fixture-general","stream":true,"prompt":"fixture prompt secret"}',
             {
                 "Authorization": f"Bearer {API_KEY}",
                 "Content-Type": "application/json",
@@ -612,7 +635,7 @@ class ApiCompletions(unittest.TestCase):
         )
         if not isinstance(expected, guardrail.Trip):
             raise AssertionError("fixture answer stopped tripping")
-        return ("fixture-model", expected.family, expected.pattern_id, source, chat_id)
+        return (MODEL_ID, expected.family, expected.pattern_id, source, chat_id)
 
     @staticmethod
     def response_body(messages: Sequence[Message]) -> bytes:
@@ -656,11 +679,13 @@ class ApiCompletions(unittest.TestCase):
 
     @staticmethod
     def recording_connect(
-        rows: list[tuple[str, str, str, str, str | None]], row_written: threading.Event
+        rows: list[tuple[str, str, str, str, str | None]],
+        row_written: threading.Event,
+        search_rows: list[tuple[str | None, str | None, str]] | None = None,
     ) -> Callable[..., object]:
         def connect(**kwargs: object) -> TripConnection:
             del kwargs
-            return TripConnection(rows, row_written)
+            return TripConnection(rows, row_written, search_rows)
 
         return connect
 
@@ -835,6 +860,7 @@ class ApiCompletions(unittest.TestCase):
     def test_forwarded_header_sentinels_stay_out_of_logs_rows_responses_and_engine(self) -> None:
         calls: list[httpx.Request] = []
         rows: list[tuple[str, str, str, str, str | None]] = []
+        search_rows: list[tuple[str | None, str | None, str]] = []
         row_written = threading.Event()
 
         def engine(request: httpx.Request) -> httpx.Response:
@@ -863,7 +889,7 @@ class ApiCompletions(unittest.TestCase):
             # header, so the sentinel under it is a value the relay really reads
             # and the leak paths below are exercised rather than vacuous.
             patch.object(self, "source_header", API_USER_EMAIL_HEADER),
-            trip_driver(self.recording_connect(rows, row_written)),
+            trip_driver(self.recording_connect(rows, row_written, search_rows)),
             capture_logs() as captured,
         ):
             responses = [
@@ -884,6 +910,7 @@ class ApiCompletions(unittest.TestCase):
 
         self.assertEqual([response.status_code for response in responses], [200, 200, 502, 502])
         self.assertEqual(len(rows), 2)
+        self.assertEqual(search_rows, [])
         chat_sentinel = _SENTINEL_HEADERS[API_CHAT_HEADER]
         self.assertEqual([row[4] for row in rows], [chat_sentinel, chat_sentinel])
         for header, sentinel in _SENTINEL_HEADERS.items():
@@ -910,6 +937,77 @@ class ApiCompletions(unittest.TestCase):
         for record in captured.records:
             self.assertNotIn(chat_sentinel, record.getMessage())
             self.assertNotIn(chat_sentinel, logging.Formatter().format(record))
+
+    def test_search_query_task_records_only_bounded_ids_and_source(self) -> None:
+        body_sentinel = "sentinel-query-text-7f3c"
+
+        def body(content: str, model: str = MODEL_ID) -> bytes:
+            return json.dumps(
+                {"model": model, "messages": [{"role": "user", "content": content}]}
+            ).encode()
+
+        query_body = body(searchturn.SEARCH_QUERY_TELL + "\n" + body_sentinel)
+        chat_body = body("Fictitious chat.\n" + searchturn.SEARCH_QUERY_TELL)
+        title_body = body("### Task:\nGenerate a fictional title.")
+        refused_body = body(searchturn.SEARCH_QUERY_TELL, "fixture-other-model")
+        headers = [("Authorization", f"Bearer {API_KEY}"), *_SENTINEL_HEADERS.items()]
+        calls: list[httpx.Request] = []
+        trip_rows: list[tuple[str, str, str, str, str | None]] = []
+        search_rows: list[tuple[str | None, str | None, str]] = []
+        row_written = threading.Event()
+
+        def engine(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(200, content=whole_completion([]), request=request)
+
+        def failing_engine(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            raise httpx.ConnectError("fixture engine failure", request=request)
+
+        with capture_logs() as captured, trip_driver(
+            self.recording_connect(trip_rows, row_written, search_rows)
+        ), patch.object(self, "source_header", API_USER_EMAIL_HEADER):
+            success = self.request(httpx.MockTransport(engine), body=query_body, headers=headers)
+            self.assertTrue(row_written.wait(_ASGI_WAIT_SECONDS))
+            self.assertEqual(
+                search_rows,
+                [
+                    (
+                        _SENTINEL_HEADERS[API_USER_ID_HEADER],
+                        _SENTINEL_HEADERS[API_CHAT_HEADER],
+                        guardrail.USER_SOURCE,
+                    )
+                ],
+            )
+            row_written.clear()
+            failure = self.request(
+                httpx.MockTransport(failing_engine), body=query_body, headers=headers
+            )
+            self.assertTrue(row_written.wait(_ASGI_WAIT_SECONDS))
+            self.assertEqual(len(search_rows), 2)
+            chat = self.request(httpx.MockTransport(engine), body=chat_body, headers=headers)
+            title = self.request(httpx.MockTransport(engine), body=title_body, headers=headers)
+            refused = self.request(httpx.MockTransport(engine), body=refused_body, headers=headers)
+
+        self.assertEqual(
+            [reply.status_code for reply in (success, failure, chat, title, refused)],
+            [200, 502, 200, 200, 404],
+        )
+        self.assertEqual(len(search_rows), 2)
+        self.assertEqual(search_rows[0], search_rows[1])
+        self.assertEqual(trip_rows, [])
+        self.assertEqual(len(calls), 4)
+        for row in search_rows:
+            self.assertNotIn(body_sentinel, repr(row))
+        for record in captured.records:
+            formatted = logging.Formatter().format(record)
+            self.assertNotIn(body_sentinel, formatted)
+            for sentinel in _SENTINEL_HEADERS.values():
+                self.assertNotIn(sentinel, formatted)
+        for call in calls:
+            for sentinel in _SENTINEL_HEADERS.values():
+                self.assertNotIn(sentinel.encode(), call.content)
+                self.assertNotIn(sentinel, "\n".join(call.headers.values()))
 
     def test_stream_is_relayed_in_order_before_next_upstream_chunk(self) -> None:
         with self.assertLogs("gideon.api.request", level="INFO") as captured:
@@ -952,6 +1050,92 @@ class ApiCompletions(unittest.TestCase):
         self.assertIn("POST /v1/chat/completions 200", captured.output[0])
         for secret in ("fixture prompt secret", "fixture header secret", API_KEY, ENGINE_KEY):
             self.assertNotIn(secret, captured.output[0])
+
+    def test_reasoning_statuses_are_separate_bodies_and_close_before_transport_error(
+        self,
+    ) -> None:
+        failure = httpx.ReadError("fixture mid-stream failure")
+        stream = GatedStream(
+            (
+                _chunk_event({"role": "assistant"}),
+                _chunk_event({"reasoning": "private fixture thought"}),
+            ),
+            failure,
+        )
+
+        def engine(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=stream,
+                request=request,
+            )
+
+        async def run() -> list[Message]:
+            app = create_app(self.settings(), transport=httpx.MockTransport(engine))
+            async with ASGISession(
+                app,
+                "POST",
+                "/v1/chat/completions",
+                b'{"model":"fixture-general","stream":true,"messages":[]}',
+                {"Authorization": f"Bearer {API_KEY}"},
+                "2.4",
+            ) as session:
+                messages = [await session.next_message()]
+                stream.release(0)
+                messages.append(await session.next_message())
+                stream.release(1)
+                for _ in range(6):
+                    messages.append(await session.next_message())
+                return messages
+
+        with self.assertLogs("gideon.api.relay", level="WARNING") as captured:
+            messages = asyncio.run(run())
+
+        self.assertEqual(messages[0]["status"], 200)
+        self.assertEqual(len(messages), 8)
+        self.assertEqual(_parse_event(self.message_body(messages[1])), _parse_event(stream.chunks[0]))
+        opening = _parse_event(self.message_body(messages[2]))
+        closing = _parse_event(self.message_body(messages[3]))
+        for event, done in ((opening, False), (closing, True)):
+            self.assertIsInstance(event, dict)
+            assert isinstance(event, dict)
+            self.assertEqual(
+                set(event),
+                {"id", "object", "created", "model", "choices", progress.STATUS_EVENT_KEY},
+            )
+            self.assertEqual(event["choices"], [])
+            self.assertEqual(
+                {key: event[key] for key in _STREAM_ENVELOPE}, _STREAM_ENVELOPE
+            )
+            description = progress.read_status_event(event[progress.STATUS_EVENT_KEY])
+            self.assertIsInstance(description, str)
+            self.assertTrue(progress.is_progress_description(description))
+            assert isinstance(description, str)
+            self.assertEqual(
+                event[progress.STATUS_EVENT_KEY],
+                progress.build_status_event(description, done),
+            )
+        assert isinstance(opening, dict)
+        assert isinstance(closing, dict)
+        self.assertEqual(
+            progress.read_status_event(opening[progress.STATUS_EVENT_KEY]),
+            progress.opening_description(),
+        )
+        for message in messages[1:]:
+            body = self.message_body(message)
+            for key in progress.REASONING_KEYS:
+                self.assertNotIn(f'"{key}"'.encode(), body)
+        self.assertEqual(self.message_body(messages[4]), b"\n\n")
+        self.assertEqual(_parse_event(self.message_body(messages[5])), UPSTREAM_ERROR)
+        self.assertEqual(_parse_event(self.message_body(messages[6])), DONE_EVENT)
+        self.assertEqual(self.message_body(messages[7]), b"")
+        self.assertTrue(all(message["more_body"] for message in messages[1:7]))
+        self.assertFalse(messages[7]["more_body"])
+        self.assertTrue(stream.closed)
+        self.assertEqual(len(captured.output), 1)
+        self.assertIn(type(failure).__name__, captured.output[0])
+        self.assertNotIn(str(failure), captured.output[0])
 
     def test_shaped_stream_keeps_chunk_count_and_stamps_its_last_text(self) -> None:
         answer = (
@@ -1006,7 +1190,7 @@ class ApiCompletions(unittest.TestCase):
 
         response = self.request(
             httpx.MockTransport(engine),
-            body=b'{"stream":true}',
+            body=b'{"model":"fixture-general","stream":true}',
             headers={"Authorization": f"Bearer {API_KEY}"},
         )
 
@@ -1029,7 +1213,7 @@ class ApiCompletions(unittest.TestCase):
 
         response = self.request(
             httpx.MockTransport(engine),
-            body=b'{"stream":true}',
+            body=b'{"model":"fixture-general","stream":true}',
             headers={"Authorization": f"Bearer {API_KEY}"},
         )
 
@@ -1053,7 +1237,7 @@ class ApiCompletions(unittest.TestCase):
             app,
             "POST",
             "/v1/chat/completions",
-            b'{"stream":true,"prompt":"fixture prompt secret"}',
+            b'{"model":"fixture-general","stream":true,"prompt":"fixture prompt secret"}',
             {
                 "Authorization": f"Bearer {API_KEY}",
                 "Content-Type": "application/json",
@@ -1098,7 +1282,7 @@ class ApiCompletions(unittest.TestCase):
             app,
             "POST",
             "/v1/chat/completions",
-            b'{"stream":false,"prompt":"fixture prompt secret"}',
+            b'{"model":"fixture-general","stream":false,"prompt":"fixture prompt secret"}',
             {
                 "Authorization": f"Bearer {API_KEY}",
                 "Content-Type": "application/json",
@@ -1146,7 +1330,7 @@ class ApiCompletions(unittest.TestCase):
             app,
             "POST",
             "/v1/chat/completions",
-            b'{"stream":true,"prompt":"fixture prompt secret"}',
+            b'{"model":"fixture-general","stream":true,"prompt":"fixture prompt secret"}',
             {
                 "Authorization": f"Bearer {API_KEY}",
                 "Content-Type": "application/json",
@@ -1252,7 +1436,7 @@ class ApiCompletions(unittest.TestCase):
                 app,
                 "POST",
                 "/v1/chat/completions",
-                b'{"stream":true,"prompt":"fixture prompt secret"}',
+                b'{"model":"fixture-general","stream":true,"prompt":"fixture prompt secret"}',
                 {"Authorization": f"Bearer {API_KEY}"},
                 "2.4",
             ) as session:
@@ -1292,7 +1476,7 @@ class ApiCompletions(unittest.TestCase):
             app,
             "POST",
             "/v1/chat/completions",
-            b'{"stream":true,"prompt":"fixture prompt secret"}',
+            b'{"model":"fixture-general","stream":true,"prompt":"fixture prompt secret"}',
             {"Authorization": f"Bearer {API_KEY}"},
             "2.4",
         ) as session:
@@ -1415,6 +1599,7 @@ class ApiCompletions(unittest.TestCase):
         request_body = json.dumps(
             {
                 "stream": False,
+                "model": MODEL_ID,
                 "messages": [{"role": "user", "content": "fixture prompt"}],
             },
             separators=(",", ":"),
@@ -1477,7 +1662,7 @@ class ApiCompletions(unittest.TestCase):
         with capture_logs() as captured:
             response = self.request(
                 httpx.MockTransport(engine),
-                body=b'{"stream":false,"messages":[{"role":"user","content":"fixture prompt"}]}',
+                body=b'{"model":"fixture-general","stream":false,"messages":[{"role":"user","content":"fixture prompt"}]}',
                 headers={"Authorization": f"Bearer {API_KEY}"},
             )
 
@@ -1488,7 +1673,7 @@ class ApiCompletions(unittest.TestCase):
             self.assertNotIn(stamp.CITATION_STAMP, rendered)
 
     def test_completion_forwards_body_content_type_and_only_engine_identity(self) -> None:
-        callers_body = b'{"messages":[{"content":"fixture prompt"}]}'
+        callers_body = b'{"model":"fixture-general","messages":[{"content":"fixture prompt"}]}'
         calls: list[httpx.Request] = []
 
         def engine(request: httpx.Request) -> httpx.Response:
@@ -1508,10 +1693,162 @@ class ApiCompletions(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(calls), 1)
         request = calls[0]
-        self.assertEqual(request.content, callers_body)
+        self.assertEqual(
+            json.loads(request.content),
+            {"model": ENGINE_MODEL, "messages": [
+                {"role": "system", "content": INSTRUCTION},
+                {"content": "fixture prompt"},
+            ]},
+        )
         self.assertEqual(request.headers["authorization"], f"Bearer {ENGINE_KEY}")
         self.assertEqual(request.headers["content-type"], "application/json; charset=utf-8")
         self.assertNotIn("x-caller-header", request.headers)
+
+    def test_completion_merges_personal_system_text_and_keeps_other_fields(self) -> None:
+        messages = [
+            {"role": "system", "content": "Personal direction.", "name": "personal"},
+            {"role": "user", "content": "Fixture prompt."},
+        ]
+        caller = {
+            "model": MODEL_ID,
+            "messages": messages,
+            "temperature": 0.4,
+        }
+        received: list[bytes] = []
+
+        def engine(request: httpx.Request) -> httpx.Response:
+            received.append(request.content)
+            return httpx.Response(200, content=b'{"choices":[]}', request=request)
+
+        response = self.request(
+            httpx.MockTransport(engine),
+            body=json.dumps(caller).encode(),
+            headers={"Authorization": f"Bearer {API_KEY}"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(received), 1)
+        expected = {
+            **caller,
+            "model": ENGINE_MODEL,
+            "messages": [
+                {"role": "system", "content": INSTRUCTION + "\nPersonal direction.", "name": "personal"},
+                messages[1],
+            ],
+        }
+        self.assertEqual(json.loads(received[0]), expected)
+
+    def test_unadmitted_bodies_are_refused_before_engine_and_judge(self) -> None:
+        for body in (
+            b'{"model":"fixture-other"}',
+            json.dumps({"model": ENGINE_MODEL}).encode(),
+            b'{"messages":false}', b'{"model":null}', b'{"model":7}',
+            b'[]', b'not JSON',
+        ):
+            with self.subTest(body=body):
+                received: list[bytes] = []
+                rows: list[tuple[str, str, str, str, str | None]] = []
+
+                def engine(request: httpx.Request, observed: list[bytes] = received) -> httpx.Response:
+                    observed.append(request.content)
+                    return httpx.Response(200, content=b'{"choices":[]}', request=request)
+
+                with trip_driver(self.recording_connect(rows, threading.Event())), capture_logs() as captured:
+                    response = self.request(
+                        httpx.MockTransport(engine), body=body,
+                        headers={"Authorization": f"Bearer {API_KEY}"},
+                    )
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(json.loads(response.body)["error"]["code"], "model_not_found")
+                self.assertNotIn(body, response.body)
+                self.assertEqual(received, [])
+                self.assertEqual(rows, [])
+                service_records = [
+                    record for record in captured.records
+                    if record.name.startswith("gideon.api.")
+                ]
+                self.assertEqual(len(service_records), 1)
+                self.assertEqual(service_records[0].name, "gideon.api.request")
+                self.assertNotIn(body.decode("utf-8", errors="replace"),
+                                 service_records[0].getMessage())
+
+    def test_admitted_body_without_messages_reaches_engine_addressed(self) -> None:
+        received: list[bytes] = []
+
+        def engine(request: httpx.Request) -> httpx.Response:
+            received.append(request.content)
+            return httpx.Response(400, content=b'{"error":"fixture"}', request=request)
+
+        response = self.request(
+            httpx.MockTransport(engine),
+            body=b'{"model":"fixture-general","messages":false}',
+            headers={"Authorization": f"Bearer {API_KEY}"},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(json.loads(received[0]), {"model": ENGINE_MODEL, "messages": False})
+
+    def test_judged_state_reads_the_instructed_body_before_engine_addressing(self) -> None:
+        for personal in (False, True):
+            with self.subTest(personal=personal):
+                messages: list[object] = [{
+                    "role": "user",
+                    "content": "I calculated the § 2255 deadline as June 5, 2027. Is that correct?",
+                }]
+                if personal:
+                    messages.insert(0, {"role": "system", "content": "Personal direction."})
+                body = json.dumps({"model": MODEL_ID, "messages": messages}).encode()
+                seen: list[bytes] = []
+                original = judged.stream_state_from_body
+
+                def record_state(
+                    instructed: bytes,
+                    source: str,
+                    chat_id: str | None = None,
+                    observed: list[bytes] = seen,
+                    read_state: Callable[[bytes, str, str | None], guardrail.StreamState] = original,
+                ) -> guardrail.StreamState:
+                    observed.append(instructed)
+                    return read_state(instructed, source, chat_id)
+
+                def engine(request: httpx.Request, observed: list[bytes] = seen) -> httpx.Response:
+                    observed.append(request.content)
+                    return httpx.Response(
+                        200,
+                        content=whole_completion([{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "I won't verify your deadline of June 5, 2027.",
+                            },
+                        }]),
+                        request=request,
+                    )
+
+                with patch.object(judged, "stream_state_from_body", record_state):
+                    response = self.request(
+                        httpx.MockTransport(engine),
+                        body=body,
+                        headers={"Authorization": f"Bearer {API_KEY}"},
+                    )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    json.loads(response.body)["choices"][0]["message"]["content"],
+                    "I won't verify your deadline of June 5, 2027.",
+                )
+                self.assertEqual(len(seen), 2)
+                instructed = json.loads(seen[0])
+                addressed = json.loads(seen[1])
+                self.assertEqual(instructed["model"], MODEL_ID)
+                self.assertEqual(addressed["model"], ENGINE_MODEL)
+                self.assertEqual(instructed["messages"], addressed["messages"])
+                instructed_messages = json.loads(seen[0])["messages"]
+                self.assertEqual(instructed_messages[0]["role"], "system")
+                self.assertEqual(instructed_messages[-1], messages[-1])
+                self.assertEqual(
+                    guardrail.message_context(instructed_messages, len(instructed_messages))[0],
+                    guardrail.message_context(messages, len(messages))[0],
+                )
 
     def test_tripped_whole_completion_has_its_judged_content_length(self) -> None:
         completion = {
@@ -1543,7 +1880,7 @@ class ApiCompletions(unittest.TestCase):
 
         response = self.request(
             httpx.MockTransport(engine),
-            body=b'{"messages":[{"role":"user","content":"Explain a fictitious legal rule."}]}',
+            body=b'{"model":"fixture-general","messages":[{"role":"user","content":"Explain a fictitious legal rule."}]}',
             headers={"Authorization": f"Bearer {API_KEY}"},
         )
 
@@ -1575,7 +1912,7 @@ class ApiCompletions(unittest.TestCase):
         with self.assertLogs("gideon.api.relay", level="WARNING") as captured:
             response = self.request(
                 httpx.MockTransport(engine),
-                body=b'{"stream":false,"messages":[{"role":"user","content":"short fictitious chat"}]}',
+                body=b'{"model":"fixture-general","stream":false,"messages":[{"role":"user","content":"short fictitious chat"}]}',
                 headers={"Authorization": f"Bearer {API_KEY}"},
             )
 
@@ -1688,7 +2025,7 @@ class ApiCompletions(unittest.TestCase):
             timeout = cast(dict[str, float], request.extensions["timeout"])
             timeouts[request.url.path] = timeout
             if request.url.path == "/v1/models":
-                return httpx.Response(200, json={"data": []}, request=request)
+                return httpx.Response(200, json={"data": [{"id": ENGINE_MODEL}]}, request=request)
             return httpx.Response(200, content=b'{"choices":[]}', request=request)
 
         transport = httpx.MockTransport(engine)

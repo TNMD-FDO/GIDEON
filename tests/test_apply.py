@@ -12,30 +12,69 @@ import unittest
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 from urllib.parse import unquote
+from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
+from test_announcements import window_query_argv
+from test_imagestore import image_listing
+from test_render import artifact_source_files, declared_source_files, inputs
+from test_secrets import answer_pair_command
+from test_windowrecord import END, EVENT, KEY, START, reply
 
-from gideon.host import backuplock, grafana, nogpu, owui, pgbackrest, weights
+from gideon.host import (
+    announcements,
+    announcesync,
+    backuplock,
+    grafana,
+    imagestore,
+    nogpu,
+    owui,
+    pgbackrest,
+    report,
+    stack,
+    weights,
+)
+from gideon.host import apply as apply_module
 from gideon.host.apply import (
     _VERIFY_ATTEMPTS,
     _VERIFY_SLEEP_SECONDS,
     PRINT_ONCE_LINE,
+    STORE_TIER_WAIT_SECONDS,
+    PullModels,
+    preconditions,
     run_apply,
+    wait_for_store_tier,
 )
+from gideon.host.cotenants import network_ps_argv
 from gideon.host.egress import EgressAllowlist, load_egress_allowlist
-from gideon.host.images import load_image_lock
-from gideon.host.models import HardwareProfile, load_models_lock
-from gideon.host.owui import Response
-from gideon.host.render import ARTIFACTS
-from gideon.host.render.api import API_SERVICE_NAME
-from gideon.host.render.command import run_render
-from gideon.host.render.compose import ENGINE_READY_SECONDS
-from gideon.host.render.engine import ENGINE_SERVICE_NAME
-from gideon.host.render.grafana import GRAFANA_ADMIN_USER
-from gideon.host.render.owui import (
-    BRANCH_GATE_ID,
+from gideon.host.images import BuiltImagePin, load_image_lock, parse_registry
+from gideon.host.models import (
+    CandidatePin,
+    HardwareProfile,
+    load_models_lock,
+    load_models_lock_text,
 )
+from gideon.host.owui import Response
+from gideon.host.render import ARTIFACTS, RenderInputs
+from gideon.host.render.command import run_render
+from gideon.host.render.compose import (
+    NETWORK_NAME,
+    TURN_PATH_SERVICES,
+    network_name,
+    service_blocks,
+    service_names,
+)
+from gideon.host.render.engine import (
+    ENGINE_READY_SECONDS,
+    ENGINE_SERVICE_NAME,
+    INTEGRATION_NETWORK_NAME,
+)
+from gideon.host.render.grafana import GRAFANA_ADMIN_USER
+from gideon.host.render.owui import BANNER_TIMESTAMP, BANNERS_ROUTE, GENERAL_MODEL_ID
+from gideon.host.render.services import all_service_names, store_services
 from gideon.host.site import SiteConfig, load_site
 from gideon.host.stack import compose_argv, exec_argv
 from gideon.host.sysio import Command, Host, PathLike
@@ -44,6 +83,7 @@ from gideon.host.tls import CA_PATH, CERT_PATH
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
 SECOND = ROOT / "tests/fixtures/site/second-office.yaml"
+_EXAMPLE_INPUTS = inputs(EXAMPLE)
 # Every template the artifact registry declares, so a new artifact never
 # leaves this module's fake checkout behind.
 TEMPLATE_PATHS = tuple(
@@ -68,14 +108,25 @@ PULL = tuple(compose_argv(RENDERED, "pull"))
 RECREATE_CADDY = tuple(compose_argv(RENDERED, "up", "-d", "--no-deps", "--force-recreate", "caddy"))
 RECREATE_POSTGRES = tuple(compose_argv(RENDERED, "up", "-d", "--no-deps", "--force-recreate", "postgres"))
 RECREATE_OPEN_WEBUI = tuple(compose_argv(RENDERED, "up", "-d", "--no-deps", "--force-recreate", "open-webui"))
-STORE_UP = tuple(compose_argv(RENDERED, "up", "-d", "postgres"))
+STORE_UP = tuple(compose_argv(RENDERED, "up", "-d", *store_services()))
 UP = tuple(compose_argv(RENDERED, "up", "-d", "--remove-orphans"))
 PS = tuple(compose_argv(RENDERED, "ps", "--all", "--format", "json"))
+INTEGRATION_READ = network_ps_argv(network_name(INTEGRATION_NETWORK_NAME))
+PROJECT_READ = network_ps_argv(network_name(NETWORK_NAME))
+INTEGRATION_STOP = tuple(compose_argv(RENDERED, "stop", ENGINE_SERVICE_NAME))
+PROJECT_MEMBERS = (
+    "caddy", "prometheus", "node-exporter", "grafana", "postgres", "qdrant",
+    "opensearch", "open-webui", "gideon-generator", "gideon-embed", "gideon-api",
+    "gideon-egress", "searxng", "dcgm-exporter", "postgres-exporter", "cadvisor",
+    "blackbox-exporter",
+)
+PROJECT_STOP = tuple(compose_argv(RENDERED, "stop", *PROJECT_MEMBERS))
 PSQL_POSTGRES_QUERY = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "postgres", "-tA", "-f", "-"))
 PSQL_POSTGRES_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f", "-"))
 PSQL_GIDEON_QUERY = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-tA", "-f", "-"))
 PSQL_GIDEON_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "-f", "-"))
 PSQL_MIGRATION = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-"))
+PSQL_WINDOW_QUERY = window_query_argv(RENDERED)
 PG_UID = tuple(exec_argv(RENDERED, "postgres", "id", "-u", "postgres"))
 PG_GID = tuple(exec_argv(RENDERED, "postgres", "id", "-g", "postgres"))
 PG_STANZA_CREATE = tuple(pgbackrest.exec_argv(RENDERED, "stanza-create"))
@@ -99,6 +150,32 @@ SYSTEMCTL_ACTIVE_NIGHTLY = ("systemctl", "is-active", "gideon-eval-nightly.timer
 SYSTEMCTL_LINK_PROPOSALS = ("systemctl", "link", f"{RENDERED}/systemd/gideon-proposals-tally.service")
 SYSTEMCTL_ENABLE_PROPOSALS = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-proposals-tally.timer")
 SYSTEMCTL_ACTIVE_PROPOSALS = ("systemctl", "is-active", "gideon-proposals-tally.timer")
+SYSTEMCTL_LINK_UPSTREAM_WATCH = ("systemctl", "link", f"{RENDERED}/systemd/gideon-upstream-watch.service")
+SYSTEMCTL_ENABLE_UPSTREAM_WATCH = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-upstream-watch.timer")
+SYSTEMCTL_ACTIVE_UPSTREAM_WATCH = ("systemctl", "is-active", "gideon-upstream-watch.timer")
+SYSTEMCTL_LINK_RETENTION_SWEEP = ("systemctl", "link", f"{RENDERED}/systemd/gideon-retention-sweep.service")
+SYSTEMCTL_ENABLE_RETENTION_SWEEP = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-retention-sweep.timer")
+SYSTEMCTL_ACTIVE_RETENTION_SWEEP = ("systemctl", "is-active", "gideon-retention-sweep.timer")
+SYSTEMCTL_LINK_ANNOUNCEMENTS_SYNC = ("systemctl", "link", f"{RENDERED}/systemd/gideon-announcements-sync.service")
+SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-announcements-sync.timer")
+SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC = ("systemctl", "is-active", "gideon-announcements-sync.timer")
+TIMER_STARTS = (
+    (SYSTEMCTL_ENABLE, SYSTEMCTL_ACTIVE),
+    (SYSTEMCTL_ENABLE_BACKUP, SYSTEMCTL_ACTIVE_BACKUP),
+    (SYSTEMCTL_ENABLE_DRILL, SYSTEMCTL_ACTIVE_DRILL),
+    (SYSTEMCTL_ENABLE_VERIFY, SYSTEMCTL_ACTIVE_VERIFY),
+    (SYSTEMCTL_ENABLE_NIGHTLY, SYSTEMCTL_ACTIVE_NIGHTLY),
+    (SYSTEMCTL_ENABLE_PROPOSALS, SYSTEMCTL_ACTIVE_PROPOSALS),
+    (SYSTEMCTL_ENABLE_UPSTREAM_WATCH, SYSTEMCTL_ACTIVE_UPSTREAM_WATCH),
+    (SYSTEMCTL_ENABLE_RETENTION_SWEEP, SYSTEMCTL_ACTIVE_RETENTION_SWEEP),
+    (SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC, SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC),
+)
+
+
+def timer_show(unit: str) -> tuple[str, ...]:
+    return ("systemctl", "show", "--property=ActiveState,UnitFileState,InactiveEnterTimestamp", unit)
+
+
 CERT = CERT_PATH
 HANDSHAKE = ("openssl", "s_client", "-connect", "127.0.0.1:443", "-servername", "gideon.example.org", "-verify_hostname", "gideon.example.org", "-CAfile", CA_PATH, "-verify_return_error")
 SERVED_FP = ("openssl", "x509", "-noout", "-fingerprint", "-sha256")
@@ -133,41 +210,23 @@ def ps_rows(*rows: Mapping[str, str]) -> str:
     return "\n".join(json.dumps(row) for row in rows) + "\n"
 
 
-# The rendered project's services, from the example fixture: verify demands
-# every one running, so the fake `compose ps` derives its rows here rather
-# than naming services (a new service moves the fixture, never this table).
-_FIXTURE_SERVICES: tuple[str, ...] = tuple(
-    yaml.safe_load((ROOT / "tests/fixtures/render/example/compose.yaml").read_text())["services"]
-)
-_HEALTHCHECKED = frozenset({"postgres", "open-webui", ENGINE_SERVICE_NAME, API_SERVICE_NAME})
-
-
 def running_rows(
     *,
-    include_dcgm: bool = True,
-    include_engine: bool = True,
-    include_api: bool = True,
-    include_searxng: bool = True,
+    render_inputs: RenderInputs = _EXAMPLE_INPUTS,
     omit: frozenset[str] = frozenset(),
     states: Mapping[str, str] | None = None,
 ) -> str:
-    """Every service running (healthchecked ones healthy); *states* overrides a service's State."""
+    """Every service the host renders running, healthy where its block has a healthcheck; *states* overrides a service's State."""
 
     states = states or {}
     rows = []
-    services = tuple(
-        service
-        for service in _FIXTURE_SERVICES
-        if (include_dcgm or service != "dcgm-exporter")
-        and (include_engine or service != ENGINE_SERVICE_NAME)
-        and (include_api or service != API_SERVICE_NAME)
-        and (include_searxng or service != "searxng")
-        and service not in omit
-    )
-    for service in services:
-        health = "healthy" if service in _HEALTHCHECKED else ""
+    for service, block in service_blocks(render_inputs).items():
+        if service in omit:
+            continue
+        assert isinstance(block, Mapping)
         state = states.get(service, "running")
-        rows.append({"Service": service, "State": state, "Health": health if state == "running" else ""})
+        health = "healthy" if state == "running" and "healthcheck" in block else ""
+        rows.append({"Service": service, "State": state, "Health": health})
     return ps_rows(*rows)
 
 
@@ -179,6 +238,7 @@ class FakeFrontend:
         self.next_user = 1
         self.functions: list[dict[str, object]] = []
         self.models: list[dict[str, object]] = []
+        self.banners: list[dict[str, object]] = []
 
     def _group(self, value: Mapping[str, object]) -> dict[str, object]:
         return {
@@ -280,6 +340,13 @@ class FakeFrontend:
             assert isinstance(value, list)
             self.models = [dict(item) for item in value if isinstance(item, Mapping)]
             return Response(200, [])
+        if route == BANNERS_ROUTE and method == "GET":
+            return Response(200, self.banners)
+        if route == BANNERS_ROUTE and method == "POST":
+            value = payload["banners"]
+            assert isinstance(value, list)
+            self.banners = list(value)
+            return Response(200, self.banners)
         if route == "/api/models":
             # The live listing bootstrap reads after the models sync: the
             # record under `info` without its params.
@@ -328,6 +395,19 @@ class FakeGrafanaClient(grafana.Client):
         return grafana.Response(self.status, {"database": "ok"})
 
 
+def lock_stat(locks: Mapping[str, str], path: str) -> os.stat_result:
+    """Supply the same lock inode as the fake kernel lock table."""
+
+    inode = tuple(locks).index(path) + 1
+    return os.stat_result((stat_module.S_IFREG | 0o600, inode, 0, 1, 0, 0, 0, 0, 0, 0))
+
+
+def lock_table(locks: Mapping[str, str]) -> str:
+    """List the flocks the fake host currently holds."""
+
+    return "\n".join(f"{inode}: FLOCK ADVISORY WRITE 1 00:00:{inode} 0 EOF" for inode, _ in enumerate(locks, 1))
+
+
 class ApplyHost:
     """Commands map argv → outcome (or a queue); files is the rendered filesystem plus inputs."""
 
@@ -344,13 +424,16 @@ class ApplyHost:
         self.files = dict(files)
         self.euid = euid
         self.calls: list[tuple[tuple[str, ...], Mapping[str, str] | None]] = []
+        self.run_errors: set[tuple[str, ...]] = set()
         self.inputs: list[tuple[tuple[str, ...], str | None]] = []
+        self.timeouts: list[tuple[tuple[str, ...], float | None]] = []
         self.writes: list[str] = []
         self.write_modes: dict[str, int] = {}
         self.mkdir_calls: list[tuple[str, int, bool, bool]] = []
         self.chmod_calls: list[tuple[str, int]] = []
         self.chown_calls: list[tuple[str, int, int]] = []
         self.pull_calls: list[tuple[SiteConfig, HardwareProfile, EgressAllowlist]] = []
+        self.public_keys: dict[str, str] = {}
         self.lock_holder = lock_holder
         self.lock_error = lock_error
         self.locks: dict[str, str] = {}
@@ -360,10 +443,17 @@ class ApplyHost:
         self.grafana = FakeGrafanaClient()
 
     def run(self, argv: Command, *, check: bool = False, input: str | None = None, cwd: PathLike | None = None, env: Mapping[str, str] | None = None, timeout: float | None = None, passthrough: bool = False) -> subprocess.CompletedProcess[str]:
-        del check, cwd, timeout
+        del check, cwd
         command = tuple(argv)
         self.calls.append((command, env))
         self.inputs.append((command, input))
+        self.timeouts.append((command, timeout))
+        if command in self.run_errors:
+            raise OSError("fixture Docker read failure")
+        if command and command[0] in {"openssl", "mv"}:
+            answered = answer_pair_command(command, self.files, self.public_keys)
+            if answered is not None:
+                return answered
         outcome = self.commands.get(command)
         if isinstance(outcome, list):
             return outcome.pop(0) if len(outcome) > 1 else outcome[0]
@@ -376,6 +466,10 @@ class ApplyHost:
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         key = os.fspath(path)
+        if key == backuplock.LOCK_TABLE:
+            return lock_table(self.locks)
+        if key in self.locks:
+            return self.locks[key]
         if key not in self.files:
             raise FileNotFoundError(key)
         return self.files[key]
@@ -401,6 +495,8 @@ class ApplyHost:
 
     def stat(self, path: PathLike) -> os.stat_result:
         key = os.fspath(path)
+        if key in self.locks:
+            return lock_stat(self.locks, key)
         if key in self.files:
             mode = stat_module.S_IFREG | 0o644
         elif self._is_dir(key):
@@ -450,10 +546,10 @@ def base_files(site: Path = EXAMPLE) -> dict[str, str]:
             str(ROOT / "compose" / path): (ROOT / "compose" / path).read_text()
             for path in TEMPLATE_PATHS
         },
+        **artifact_source_files(),
         str(ROOT / "migrations" / "0001_audit_log.sql"): (ROOT / "migrations" / "0001_audit_log.sql").read_text(),
         SITE: site.read_text(),
-        str(ROOT / "gideon/api/__init__.py"): (ROOT / "gideon/api/__init__.py").read_text(),
-        str(ROOT / "gideon/guardrail/__init__.py"): (ROOT / "gideon/guardrail/__init__.py").read_text(),
+        **declared_source_files(),
         CERT: "cert",
         "/etc/gideon/secrets/tls_key": "<never read>",
         "/etc/gideon/secrets/ldap_bind_password": "bind-password",
@@ -473,7 +569,7 @@ def healthy_commands(
     ref: str = PUBLIC_REF,
     *,
     insecure: bool = False,
-    include_searxng: bool = True,
+    render_inputs: RenderInputs = _EXAMPLE_INPUTS,
 ) -> dict[tuple[str, ...], Outcome]:
     smi = "GPU 0: X (UUID: GPU-aaaa)\nGPU 1: X (UUID: GPU-bbbb)\n"
     commands: dict[tuple[str, ...], Outcome] = {
@@ -491,6 +587,7 @@ def healthy_commands(
         PSQL_GIDEON_QUERY: done(PSQL_GIDEON_QUERY, stdout=""),
         PSQL_GIDEON_STATEMENT: done(PSQL_GIDEON_STATEMENT),
         PSQL_MIGRATION: done(PSQL_MIGRATION),
+        PSQL_WINDOW_QUERY: done(PSQL_WINDOW_QUERY),
         SYSTEMCTL_RELOAD: done(SYSTEMCTL_RELOAD),
         SYSTEMCTL_LINK_SERVICE: done(SYSTEMCTL_LINK_SERVICE),
         SYSTEMCTL_ENABLE: done(SYSTEMCTL_ENABLE),
@@ -514,12 +611,30 @@ def healthy_commands(
         SYSTEMCTL_LINK_PROPOSALS: done(SYSTEMCTL_LINK_PROPOSALS),
         SYSTEMCTL_ENABLE_PROPOSALS: done(SYSTEMCTL_ENABLE_PROPOSALS),
         SYSTEMCTL_ACTIVE_PROPOSALS: done(SYSTEMCTL_ACTIVE_PROPOSALS, stdout="active\n"),
-        PS: done(PS, stdout=running_rows(include_searxng=include_searxng)),
+        SYSTEMCTL_LINK_UPSTREAM_WATCH: done(SYSTEMCTL_LINK_UPSTREAM_WATCH),
+        SYSTEMCTL_ENABLE_UPSTREAM_WATCH: done(SYSTEMCTL_ENABLE_UPSTREAM_WATCH),
+        SYSTEMCTL_ACTIVE_UPSTREAM_WATCH: done(SYSTEMCTL_ACTIVE_UPSTREAM_WATCH, stdout="active\n"),
+        SYSTEMCTL_LINK_RETENTION_SWEEP: done(SYSTEMCTL_LINK_RETENTION_SWEEP),
+        SYSTEMCTL_ENABLE_RETENTION_SWEEP: done(SYSTEMCTL_ENABLE_RETENTION_SWEEP),
+        SYSTEMCTL_ACTIVE_RETENTION_SWEEP: done(SYSTEMCTL_ACTIVE_RETENTION_SWEEP, stdout="active\n"),
+        SYSTEMCTL_LINK_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_LINK_ANNOUNCEMENTS_SYNC),
+        SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC),
+        SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC, stdout="active\n"),
+        PS: done(PS, stdout=running_rows(render_inputs=render_inputs)),
+        INTEGRATION_READ: done(INTEGRATION_READ),
+        PROJECT_READ: done(PROJECT_READ),
+        INTEGRATION_STOP: done(INTEGRATION_STOP),
+        PROJECT_STOP: done(PROJECT_STOP),
         **healthy_ingress(),
     }
-    # The start stage recreates every changed owner outside the store tier on
-    # a first apply: one answer per rendered service, derived like the rows.
-    for service in _FIXTURE_SERVICES:
+    for _, active in TIMER_STARTS:
+        show = timer_show(active[-1])
+        commands[show] = done(
+            show, stdout="ActiveState=active\nUnitFileState=enabled\nInactiveEnterTimestamp=\n"
+        )
+    # Both tiers' force-recreate commands need answers on every host, so the
+    # fake covers every definition, including ones that do not apply here.
+    for service in all_service_names():
         recreate = tuple(compose_argv(RENDERED, "up", "-d", "--no-deps", "--force-recreate", service))
         commands.setdefault(recreate, done(recreate))
     # Every committed pin answers the registry and pull stages — derived from
@@ -533,17 +648,27 @@ def healthy_commands(
         commands[manifest] = done(manifest, stdout="{}")
         inspect = image_inspect(image_reference)
         commands[inspect] = done(inspect, stdout=json.dumps([image_reference]) + "\n")
+        repository, digest = image_reference.rsplit("@", 1)
+        listing = (
+            "docker", "image", "ls", "--digests", "--format", "{{json .}}",
+            "--filter", f"reference={repository}",
+        )
+        commands[listing] = done(listing, stdout=json.dumps({
+            "Repository": repository,
+            "Tag": "<none>",
+            "Digest": digest,
+            "ID": digest.removeprefix("sha256:")[:12],
+            "Size": "1GB",
+        }) + "\n")
     return commands
 
 
 def apply(
     host: ApplyHost,
-    pull_models: Callable[
-        [Host, SiteConfig, HardwareProfile, EgressAllowlist], weights.PullOutcome
-    ]
-    | None = None,
+    pull_models: PullModels | None = None,
     *,
     egress_path: PathLike | None = None,
+    models_path: PathLike | None = None,
     sleep_calls: list[float] | None = None,
     clock: Callable[[], float] | None = None,
     now: datetime | None = None,
@@ -556,7 +681,11 @@ def apply(
         site: SiteConfig,
         profile: HardwareProfile,
         allowlist: EgressAllowlist,
+        *,
+        candidates: tuple[CandidatePin, ...],
+        candidate: CandidatePin | None = None,
     ) -> weights.PullOutcome:
+        del candidates, candidate
         host.pull_calls.append((site, profile, allowlist))
         models = tuple(
             weights.ModelOutcome(
@@ -591,6 +720,7 @@ def apply(
             host=host,
             root=ROOT,
             egress_path=egress_path,
+            models_path=models_path,
             pull_models=pull_models or fake_pull,
             sleep=fake_sleep,
             clock=clock or (lambda: 0.0),
@@ -624,7 +754,12 @@ class HappyPath(unittest.TestCase):
         )
         self.assertEqual(
             host.lock_log,
-            [("take", backuplock.ENGINE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path)],
+            [
+                ("take", backuplock.ENGINE_LOCK.path),
+                ("take", backuplock.UNAVAILABLE_LOCK.path),
+                ("release", backuplock.UNAVAILABLE_LOCK.path),
+                ("release", backuplock.ENGINE_LOCK.path),
+            ],
         )
         self.assertEqual(host.locks, {})
 
@@ -658,7 +793,11 @@ class HappyPath(unittest.TestCase):
 
         self.assertEqual((code, err), (0, ""), out)
         self.assertIn("preconditions: ok — Docker Compose is available; engine lock held by this process", out)
-        self.assertEqual(host.lock_log, [("take", backuplock.ENGINE_LOCK.path)])
+        self.assertEqual(host.lock_log, [
+            ("take", backuplock.ENGINE_LOCK.path),
+            ("take", backuplock.UNAVAILABLE_LOCK.path),
+            ("release", backuplock.UNAVAILABLE_LOCK.path),
+        ])
         self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
 
     def test_apply_releases_after_a_later_stage_refusal(self) -> None:
@@ -669,14 +808,21 @@ class HappyPath(unittest.TestCase):
             _site: SiteConfig,
             _profile: HardwareProfile,
             _allowlist: EgressAllowlist,
+            *,
+            candidates: tuple[CandidatePin, ...],
+            candidate: CandidatePin | None = None,
         ) -> weights.PullOutcome:
+            del candidates, candidate
             return weights.PullOutcome((), (), False, "fixture pull failure", "fixture fix")
 
         code, out, err = apply(host, failed_pull)
 
         self.assertEqual((code, err), (1, ""))
         self.assertIn("models: refuse — fixture pull failure", out)
-        self.assertEqual(host.lock_log[-1], ("release", backuplock.ENGINE_LOCK.path))
+        self.assertEqual(stages(out)[-2:], ["models", "clear"])
+        self.assertEqual(host.lock_log[-2:], [
+            ("release", backuplock.UNAVAILABLE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path),
+        ])
         self.assertEqual(host.locks, {})
 
     def test_first_apply_runs_every_stage_and_records_the_applied_manifest(self) -> None:
@@ -689,6 +835,8 @@ class HappyPath(unittest.TestCase):
                 "preconditions",
                 "secrets",
                 "render",
+                "announce",
+                "network",
                 "registry",
                 "pull",
                 "models",
@@ -699,14 +847,31 @@ class HappyPath(unittest.TestCase):
                 "verify",
                 "timers",
                 "record",
+                "prune",
+                "clear",
             ],
         )
-        self.assertIn("recreate: ok — recreated postgres: first apply", out)
+        self.assertIn("network: ok — no network definition moved", out)
+        self.assertNotIn(INTEGRATION_READ, argv_calls(host))
+        self.assertNotIn(PROJECT_READ, argv_calls(host))
+        self.assertIn(
+            f"recreate: ok — recreated {', '.join(store_services())}: first apply", out
+        )
         self.assertIn("engine_api_key", out)
         self.assertIn(SYSTEMCTL_LINK_PROPOSALS, argv_calls(host))
         self.assertIn(SYSTEMCTL_ENABLE_PROPOSALS, argv_calls(host))
         self.assertIn(SYSTEMCTL_ACTIVE_PROPOSALS, argv_calls(host))
-        started = ", ".join(service for service in _FIXTURE_SERVICES if service != "postgres")
+        self.assertIn(SYSTEMCTL_LINK_UPSTREAM_WATCH, argv_calls(host))
+        self.assertIn(SYSTEMCTL_ENABLE_UPSTREAM_WATCH, argv_calls(host))
+        self.assertIn(SYSTEMCTL_ACTIVE_UPSTREAM_WATCH, argv_calls(host))
+        calls = argv_calls(host)
+        self.assertLess(calls.index(SYSTEMCTL_LINK_UPSTREAM_WATCH), calls.index(SYSTEMCTL_LINK_RETENTION_SWEEP))
+        self.assertLess(calls.index(SYSTEMCTL_LINK_RETENTION_SWEEP), calls.index(SYSTEMCTL_ENABLE_RETENTION_SWEEP))
+        self.assertLess(calls.index(SYSTEMCTL_ENABLE_RETENTION_SWEEP), calls.index(SYSTEMCTL_ACTIVE_RETENTION_SWEEP))
+        started = ", ".join(
+            service for service in service_names(_EXAMPLE_INPUTS)
+            if service not in store_services()
+        )
         self.assertIn(f"start: ok — recreated {started}: first apply", out)
         self.assertIn(RECREATE_CADDY, argv_calls(host))
         site_result = load_site(EXAMPLE)
@@ -801,19 +966,48 @@ class HappyPath(unittest.TestCase):
         )
         host.calls.clear()
         started = ", ".join(
-            service for service in _FIXTURE_SERVICES if service != "postgres"
+            service for service in service_names(_EXAMPLE_INPUTS)
+            if service not in store_services()
         )
 
         code, out, err = apply(host)
 
         self.assertEqual((code, err), (0, ""), out)
-        self.assertIn("recreate: ok — recreated postgres: changed compose block", out)
+        self.assertIn(
+            f"recreate: ok — recreated {', '.join(store_services())}: changed compose block",
+            out,
+        )
         self.assertIn(f"start: ok — recreated {started}: changed compose block", out)
-        for service in _FIXTURE_SERVICES:
+        for service in service_names(_EXAMPLE_INPUTS):
             recreate = tuple(
                 compose_argv(RENDERED, "up", "-d", "--no-deps", "--force-recreate", service)
             )
             self.assertIn(recreate, argv_calls(host))
+
+    def test_secret_entry_and_block_change_recreate_only_the_mounter(self) -> None:
+        """A service selected twice is force recreated once with both reasons."""
+
+        host = ApplyHost(healthy_commands(), base_files())
+        self.assertEqual(apply(host)[0], 0)
+        applied = yaml.safe_load(host.files[f"{RENDERED}/applied.yaml"])
+        applied["services"]["grafana"] = "0" * 64
+        applied["top_level"] = "0" * 64
+        applied["top_level_parts"]["secrets"]["grafana_admin_password"]["sha256"] = "0" * 64
+        host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(applied, sort_keys=False)
+        host.calls.clear()
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(
+            "start: ok — recreated grafana: changed compose block (grafana); "
+            "changed compose secrets (grafana)",
+            out,
+        )
+        self.assertEqual(
+            [call for call in argv_calls(host) if "--force-recreate" in call],
+            [tuple(compose_argv(RENDERED, "up", "-d", "--no-deps", "--force-recreate", "grafana"))],
+        )
 
     def test_mixed_recreate_reasons_are_grouped_in_fixed_order(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
@@ -827,7 +1021,8 @@ class HappyPath(unittest.TestCase):
         )
         host.calls.clear()
         started_services = tuple(
-            service for service in _FIXTURE_SERVICES if service != "postgres"
+            service for service in service_names(_EXAMPLE_INPUTS)
+            if service not in store_services()
         )
         started = ", ".join(started_services)
 
@@ -842,7 +1037,7 @@ class HappyPath(unittest.TestCase):
 
     def test_loopback_registry_uses_insecure_manifest_inspect_and_proxy_env(self) -> None:
         host = ApplyHost(
-            healthy_commands(LOOPBACK_REF, insecure=True, include_searxng=False),
+            healthy_commands(LOOPBACK_REF, insecure=True, render_inputs=inputs(SECOND)),
             base_files(SECOND),
         )
         handshake2 = tuple("gideon.exd.example.internal" if part == "gideon.example.org" else part for part in HANDSHAKE)
@@ -862,7 +1057,7 @@ class HappyPath(unittest.TestCase):
             "registry: 127.0.0.1:5000", "registry: 192.168.122.1:5000"
         )
         host = ApplyHost(
-            healthy_commands(bridge_ref, insecure=True, include_searxng=False), files
+            healthy_commands(bridge_ref, insecure=True, render_inputs=inputs(SECOND)), files
         )
         handshake2 = tuple(
             "gideon.exd.example.internal"
@@ -881,7 +1076,7 @@ class HappyPath(unittest.TestCase):
         files[SITE] = files[SITE].replace(
             "registry: 127.0.0.1:5000", "registry: registry.example:5000"
         )
-        host = ApplyHost(healthy_commands(hostname_ref, include_searxng=False), files)
+        host = ApplyHost(healthy_commands(hostname_ref, render_inputs=inputs(SECOND)), files)
         handshake2 = tuple(
             "gideon.exd.example.internal"
             if part == "gideon.example.org"
@@ -894,7 +1089,572 @@ class HappyPath(unittest.TestCase):
         self.assertIn(manifest_inspect(hostname_ref, insecure=False), argv_calls(host))
 
 
+class PruneStage(unittest.TestCase):
+    """Apply prunes only superseded, unused lock references, after the record."""
+
+    def setUp(self) -> None:
+        target = parse_registry(_EXAMPLE_INPUTS.site.registry)
+        assert target is not None
+        self.target = target
+        self.old_digest = "sha256:" + "e" * 64
+
+    def row(self, name: str, digest: str) -> imagestore.ImageRow:
+        return imagestore.ImageRow(
+            imagestore.repository(self.target, name), None, digest, "b" * 12, "7.16GB"
+        )
+
+    def listing(
+        self, host: ApplyHost, name: str, *rows: imagestore.ImageRow,
+    ) -> tuple[str, ...]:
+        argv = imagestore.list_argv(self.target, name)
+        host.commands[argv] = done(argv, stdout=image_listing(*rows))
+        return argv
+
+    def test_two_digests_remove_only_the_unnamed_one_with_its_size(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        old = self.row("caddy", self.old_digest)
+        self.listing(host, "caddy", self.row("caddy", _DIGESTS["caddy"]), old)
+        containers = imagestore.containers_argv()
+        remove = imagestore.remove_argv(f"{old.repository}@{old.digest}")
+        host.commands[containers] = done(containers)
+        host.commands[remove] = done(remove)
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        prune_line = next(line for line in out.splitlines() if line.startswith("prune:"))
+        self.assertEqual(prune_line, f"prune: ok — removed {remove[-1]} ({old.size})")
+        self.assertNotIn(_DIGESTS["caddy"], prune_line)
+        self.assertEqual([call for call in argv_calls(host) if call[:3] == ("docker", "image", "rm")], [remove])
+
+    def test_built_pin_base_is_kept_and_unnamed(self) -> None:
+        assert _COMMITTED_LOCK is not None
+        pin = next(pin for pin in _COMMITTED_LOCK.images if isinstance(pin, BuiltImagePin))
+        host = ApplyHost(healthy_commands(), base_files())
+        self.listing(host, pin.name, self.row(pin.name, pin.digest), self.row(pin.name, pin.base_digest))
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        prune_line = next(line for line in out.splitlines() if line.startswith("prune:"))
+        self.assertEqual(prune_line, "prune: ok — nothing to remove")
+        self.assertNotIn(pin.base_digest, prune_line)
+        self.assertNotIn(imagestore.containers_argv(), argv_calls(host))
+        self.assertFalse(any(call[:3] == ("docker", "image", "rm") for call in argv_calls(host)))
+
+    def test_in_use_image_is_kept_and_named_after_one_container_read(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        old = self.row("caddy", self.old_digest)
+        self.listing(host, "caddy", self.row("caddy", _DIGESTS["caddy"]), old)
+        reference = f"{old.repository}@{old.digest}"
+        containers = imagestore.containers_argv()
+        host.commands[containers] = done(containers, stdout=json.dumps({
+            "Names": "gideon-ci-caddy", "Image": reference,
+        }) + "\n")
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"prune: ok — kept in use {reference} by gideon-ci-caddy", out)
+        self.assertEqual(argv_calls(host).count(containers), 1)
+        self.assertFalse(any(call[:3] == ("docker", "image", "rm") for call in argv_calls(host)))
+
+    def test_every_listing_and_removal_stays_in_the_prefixed_lock_repositories(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        old = self.row("caddy", self.old_digest)
+        foreign = imagestore.ImageRow(
+            old.repository + "-other", None, self.old_digest, old.id, old.size,
+        )
+        self.listing(host, "caddy", self.row("caddy", _DIGESTS["caddy"]), old, foreign)
+        containers = imagestore.containers_argv()
+        remove = imagestore.remove_argv(f"{old.repository}@{old.digest}")
+        host.commands[containers] = done(containers)
+        host.commands[remove] = done(remove)
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertTrue(self.target.prefix)
+        allowed = {
+            f"{self.target.authority}/{self.target.prefix}{name}" for name in _DIGESTS
+        }
+        listings = [call for call in argv_calls(host) if call[:3] == ("docker", "image", "ls")]
+        self.assertEqual(len(listings), len(_DIGESTS))
+        self.assertEqual({call[-1] for call in listings}, {f"reference={name}" for name in allowed})
+        for call in listings:
+            self.assertEqual(call[-2], "--filter")
+            self.assertTrue(call[-1].startswith(f"reference={self.target.authority}/{self.target.prefix}"))
+        removals = [call for call in argv_calls(host) if call[:3] == ("docker", "image", "rm")]
+        self.assertEqual(removals, [remove])
+        for call in removals:
+            self.assertEqual(len(call), 4)
+            self.assertIn(call[-1].split("@", 1)[0], allowed)
+
+    def test_removal_refusal_reports_daemon_message_after_manifest_is_written(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        old = self.row("caddy", self.old_digest)
+        self.listing(host, "caddy", old)
+        containers = imagestore.containers_argv()
+        remove = imagestore.remove_argv(f"{old.repository}@{old.digest}")
+        host.commands[containers] = done(containers)
+        host.commands[remove] = done(remove, 1, stderr="fixture image is still in use")
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("prune: refuse", out)
+        self.assertIn("fixture image is still in use", out)
+        self.assertIn(report.command("apply"), out.split("prune: refuse", 1)[1])
+        self.assertIn("record: ok — applied manifest recorded", out)
+        self.assertIn(f"{RENDERED}/applied.yaml", host.writes)
+        self.assertEqual(host.files[f"{RENDERED}/applied.yaml"], host.files[f"{RENDERED}/manifest.yaml"])
+
+    def test_malformed_listing_refuses_before_any_container_read_or_removal(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        listing = imagestore.list_argv(self.target, "caddy")
+        host.commands[listing] = done(listing, stdout="not a JSON row\n")
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("prune: refuse", out)
+        self.assertIn("malformed image row", out)
+        self.assertIn("Fix:", out.split("prune: refuse", 1)[1])
+        self.assertIn(f"{RENDERED}/applied.yaml", host.files)
+        self.assertNotIn(imagestore.containers_argv(), argv_calls(host))
+        self.assertFalse(any(call[:3] == ("docker", "image", "rm") for call in argv_calls(host)))
+
+    def test_prune_follows_record_before_clear(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        rows = stages(out)
+        self.assertEqual(rows[-3:], ["record", "prune", "clear"])
+        self.assertEqual(rows.count("prune"), 1)
+        self.assertIn("prune: ok — nothing to remove", out)
+
+
+class CommandAnnouncements(unittest.TestCase):
+    def test_disruption_counts_only_rendered_turn_path_services_recreated_or_down(self) -> None:
+        applied = ApplyHost(healthy_commands(), base_files())
+        self.assertEqual(apply(applied)[0], 0)
+        unreadable = (
+            done(PS, 1, stdout=running_rows()),
+            done(PS, stdout="fictitious non-JSON output"),
+        )
+        for recreated, stopped, initial_read, expected in (
+            (("caddy",), {}, done(PS, stdout=running_rows()), ("caddy",)),
+            ((), {"open-webui": "exited"}, None, ("open-webui",)),
+            (("caddy", "grafana"), {"caddy": "exited", "open-webui": "exited"}, None, ("caddy", "open-webui")),
+            (("grafana",), {"grafana": "exited"}, None, ()),
+            ((), {}, unreadable[0], TURN_PATH_SERVICES),
+            ((), {}, unreadable[1], TURN_PATH_SERVICES),
+        ):
+            with self.subTest(recreated=recreated, stopped=stopped, initial_read=initial_read):
+                host = ApplyHost(healthy_commands(), applied.files)
+                manifest = yaml.safe_load(host.files[f"{RENDERED}/applied.yaml"])
+                for service in recreated:
+                    manifest["services"][service] = "0" * 64
+                host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(manifest, sort_keys=False)
+                host.commands[PS] = [
+                    initial_read if initial_read is not None else done(PS, stdout=running_rows(states=stopped)),
+                    done(PS, stdout=running_rows()),
+                ]
+
+                with patch.object(stack, "running_services", wraps=stack.running_services) as running:
+                    code, out, err = apply(host, now=START)
+
+                self.assertEqual((code, err), (0, ""), out)
+                running.assert_called_once_with(host, RENDERED, timeout=apply_module.ANNOUNCE_PS_TIMEOUT_SECONDS)
+                self.assertLess(argv_calls(host).index(PS), argv_calls(host).index(PULL))
+                self.assertEqual(stages(out)[2:5], ["render", "announce", "network"])
+                if expected:
+                    record = backuplock.parse(host.lock_records[1])
+                    assert record is not None
+                    identifier = announcements.command_announcement(record, None, START, UTC).id
+                    self.assertIn(f"announce: ok — raised {identifier} (disrupted services: {', '.join(expected)})", out)
+                    self.assertTrue(out.endswith(f"clear: ok — cleared {identifier}\n"), out)
+                else:
+                    self.assertIn(
+                        "announce: ok — nothing raised (no service a turn passes through is recreated or down)", out,
+                    )
+                    self.assertNotIn("clear", stages(out))
+                    self.assertEqual(host.lock_log, [
+                        ("take", backuplock.ENGINE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path),
+                    ])
+                self.assertEqual(host.frontend.banners, [])
+
+    def test_a_stalled_compose_read_expires_and_counts_every_turn_path_service_down(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        self.assertEqual(apply(host)[0], 0)
+        host.timeouts.clear()
+        run = host.run
+        stalled = False
+
+        def stall_first_read(argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal stalled
+            if tuple(argv) == PS and not stalled:
+                stalled = True
+                host.timeouts.append((PS, kwargs.get("timeout")))
+                raise subprocess.TimeoutExpired(list(argv), kwargs.get("timeout") or 0)
+            return run(argv, **kwargs)
+
+        with patch.object(host, "run", side_effect=stall_first_read):
+            code, out, err = apply(host, now=START)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(next(entry for entry in host.timeouts if entry[0] == PS), (PS, apply_module.ANNOUNCE_PS_TIMEOUT_SECONDS))
+        self.assertIn(f"(disrupted services: {', '.join(TURN_PATH_SERVICES)})", out)
+
+    def test_nested_apply_leaves_parents_announcement_standing(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        self.assertEqual(apply(host)[0], 0)
+        host.lock_log.clear()
+        parent = backuplock.Record("fixture upgrade", os.getpid() + 1, EVENT.at)
+        host.locks[backuplock.UNAVAILABLE_LOCK.path] = parent.to_json()
+        host.commands[PS] = [
+            done(PS, stdout=running_rows(states={"caddy": "exited"})), done(PS, stdout=running_rows()),
+        ]
+
+        code, out, err = apply(host, now=START)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"announce: ok — announcement stands under {parent.command} (disrupted services: caddy)", out)
+        self.assertTrue(out.endswith(f"clear: ok — announcement still stands under {parent.command}\n"), out)
+        self.assertEqual(host.lock_log, [
+            ("take", backuplock.ENGINE_LOCK.path),
+            ("take", backuplock.UNAVAILABLE_LOCK.path),
+            ("take", backuplock.UNAVAILABLE_NESTED_LOCK.path),
+            ("release", backuplock.UNAVAILABLE_NESTED_LOCK.path),
+            ("release", backuplock.ENGINE_LOCK.path),
+        ])
+        identifier = announcements.command_announcement(parent, None, START, UTC).id
+        self.assertEqual([item["id"] for item in host.frontend.banners], [identifier])
+
+    def test_interrupt_after_announce_clears_before_releasing_engine(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        self.assertEqual(apply(host)[0], 0)
+        host.lock_log.clear()
+        host.commands[PS] = done(PS, stdout=running_rows(states={"caddy": "exited"}))
+
+        def interrupt(_io: Host, _context: object) -> None:
+            self.assertEqual(len(host.frontend.banners), 1)
+            raise KeyboardInterrupt
+
+        with (
+            patch.object(apply_module, "_network_stage", side_effect=interrupt),
+            patch.object(apply_module, "print_stage", wraps=apply_module.print_stage) as printed,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            apply(host, now=START)
+
+        self.assertEqual([call.args[0].name for call in printed.call_args_list][-2:], ["announce", "clear"])
+        self.assertEqual(host.lock_log[-2:], [
+            ("release", backuplock.UNAVAILABLE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path),
+        ])
+        self.assertEqual(host.locks, {})
+        self.assertEqual(host.frontend.banners, [])
+
+    def test_clear_failure_does_not_change_a_successful_apply_exit(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        request = host.frontend.request
+
+        def refuse_clear(method: str, path: str, body: object | None = None) -> Response:
+            if path == BANNERS_ROUTE and backuplock.UNAVAILABLE_LOCK.path not in host.locks:
+                return Response(503, {})
+            return request(method, path, body)
+
+        with patch.object(host.frontend, "request", side_effect=refuse_clear):
+            code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("clear: ok — lock released, banner left to the next announcements sync firing", out)
+        self.assertEqual(host.lock_log[-2:], [
+            ("release", backuplock.UNAVAILABLE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path),
+        ])
+
+
+class NetworkChanges(unittest.TestCase):
+    def moved_host(self, key: str) -> ApplyHost:
+        host = ApplyHost(healthy_commands(), base_files())
+        self.assertEqual(apply(host)[0], 0)
+        applied = yaml.safe_load(host.files[f"{RENDERED}/applied.yaml"])
+        applied["top_level"] = "0" * 64
+        applied["top_level_parts"]["networks"][key] = "0" * 64
+        host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(applied, sort_keys=False)
+        host.calls.clear()
+        host.pull_calls.clear()
+        return host
+
+    def test_unmarked_container_refuses_before_preparation_or_recreate(self) -> None:
+        host = self.moved_host(INTEGRATION_NETWORK_NAME)
+        host.commands[INTEGRATION_READ] = done(
+            INTEGRATION_READ, stdout="outside-client\t\n"
+        )
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(stages(out), ["preconditions", "secrets", "render", "announce", "network", "clear"])
+        self.assertIn("no Compose project (outside-client)", out)
+        self.assertIn("Announce the change", out)
+        self.assertIn("wait until they have left gideon_integration", out)
+        self.assertIn(f"re-run {report.command('apply')}", out)
+        self.assertEqual(argv_calls(host)[-2:], [INTEGRATION_READ, PSQL_WINDOW_QUERY])
+        self.assertFalse(any(call[:2] == ("docker", "manifest") for call in argv_calls(host)))
+        self.assertNotIn(PULL, argv_calls(host))
+        self.assertNotIn(INTEGRATION_STOP, argv_calls(host))
+        self.assertFalse(any("--force-recreate" in call for call in argv_calls(host)))
+        self.assertNotIn(UP, argv_calls(host))
+
+    def test_ci_project_container_refuses_with_the_sibling_down_fix(self) -> None:
+        host = self.moved_host(INTEGRATION_NETWORK_NAME)
+        host.commands[INTEGRATION_READ] = done(
+            INTEGRATION_READ, stdout="relay\tgideon-ci\n"
+        )
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(stages(out)[-2:], ["network", "clear"])
+        self.assertIn("project gideon-ci (relay)", out)
+        self.assertIn("sudo python3 -m tools.cistack down", out)
+        self.assertNotIn(PULL, argv_calls(host))
+
+    def test_unlabelled_marked_container_is_a_sibling_in_first_seen_groups(self) -> None:
+        host = self.moved_host(INTEGRATION_NETWORK_NAME)
+        host.commands[INTEGRATION_READ] = done(
+            INTEGRATION_READ,
+            stdout="relay-one\tgideon-ci\ngideon-registry\t\nrelay-two\tgideon-ci\n",
+        )
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(stages(out)[-2:], ["network", "clear"])
+        self.assertIn(
+            "project gideon-ci (relay-one, relay-two); no Compose project (gideon-registry)",
+            out,
+        )
+        self.assertIn("tools.cistack down", out)
+        self.assertNotIn(PULL, argv_calls(host))
+
+    def test_unreadable_attached_read_refuses_with_the_network_name(self) -> None:
+        for failure in ("nonzero", "oserror"):
+            with self.subTest(failure=failure):
+                host = self.moved_host(INTEGRATION_NETWORK_NAME)
+                if failure == "nonzero":
+                    host.commands[INTEGRATION_READ] = done(INTEGRATION_READ, 1, stderr="unavailable")
+                else:
+                    host.run_errors.add(INTEGRATION_READ)
+
+                code, out, err = apply(host)
+
+                self.assertEqual((code, err), (1, ""))
+                self.assertEqual(stages(out)[-2:], ["network", "clear"])
+                self.assertIn("cannot read what is attached to gideon_integration", out)
+                self.assertIn("docker-engine", out)
+                self.assertNotIn(PULL, argv_calls(host))
+                self.assertNotIn(INTEGRATION_STOP, argv_calls(host))
+
+    def test_generator_alone_passes_and_is_stopped_before_recreate(self) -> None:
+        host = self.moved_host(INTEGRATION_NETWORK_NAME)
+        host.commands[INTEGRATION_READ] = done(
+            INTEGRATION_READ, stdout=f"{ENGINE_SERVICE_NAME}\tgideon\n"
+        )
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(
+            f"network: ok — network gideon_integration moved; {ENGINE_SERVICE_NAME} stops for its recreate",
+            out,
+        )
+        self.assertIn(
+            f"recreate: ok — stopped network members before recreate: {ENGINE_SERVICE_NAME}; recreated {', '.join(store_services())}: changed compose top-level",
+            out,
+        )
+        self.assertEqual(argv_calls(host).count(INTEGRATION_STOP), 1)
+        self.assertLess(argv_calls(host).index(INTEGRATION_READ), argv_calls(host).index(PULL))
+        self.assertLess(argv_calls(host).index(PULL), argv_calls(host).index(INTEGRATION_STOP))
+        self.assertLess(argv_calls(host).index(INTEGRATION_STOP), argv_calls(host).index(RECREATE_POSTGRES))
+        self.assertLess(stages(out).index("models"), stages(out).index("recreate"))
+        self.assertEqual(len(host.pull_calls), 1)
+
+    def test_unjudged_member_of_a_moved_network_is_force_recreated(self) -> None:
+        """A stopped member left to ``up -d`` would point at the removed network."""
+
+        host = self.moved_host(INTEGRATION_NETWORK_NAME)
+        applied = yaml.safe_load(host.files[f"{RENDERED}/applied.yaml"])
+        manifest = yaml.safe_load(host.files[f"{RENDERED}/manifest.yaml"])
+        applied["top_level"] = manifest["top_level"]
+        host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(applied, sort_keys=False)
+        host.commands[INTEGRATION_READ] = done(
+            INTEGRATION_READ, stdout=f"{ENGINE_SERVICE_NAME}\tgideon\n"
+        )
+        recreate_generator = tuple(
+            compose_argv(RENDERED, "up", "-d", "--no-deps", "--force-recreate", ENGINE_SERVICE_NAME)
+        )
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(
+            f"start: ok — recreated {ENGINE_SERVICE_NAME}: moved network member", out
+        )
+        calls = argv_calls(host)
+        self.assertNotIn(RECREATE_POSTGRES, calls)
+        self.assertLess(calls.index(INTEGRATION_STOP), calls.index(recreate_generator))
+        self.assertLess(calls.index(recreate_generator), calls.index(UP))
+
+    def test_preparation_refusals_never_stop_a_moved_network(self) -> None:
+        for failure in ("registry", "pull", "models"):
+            with self.subTest(failure=failure):
+                host = self.moved_host(INTEGRATION_NETWORK_NAME)
+                egress_path: str | None = None
+                if failure == "registry":
+                    inspect = manifest_inspect(PUBLIC_REF, insecure=False)
+                    host.commands[inspect] = done(inspect, 1, stderr="unavailable")
+                elif failure == "pull":
+                    host.commands[PULL] = done(PULL, 1, stderr="unavailable")
+                else:
+                    egress_path = "/fixture/missing-egress.yaml"
+
+                code, out, err = apply(host, egress_path=egress_path)
+
+                self.assertEqual((code, err), (1, ""))
+                self.assertEqual(stages(out)[-2:], [failure, "clear"])
+                self.assertIn(INTEGRATION_READ, argv_calls(host))
+                self.assertNotIn(INTEGRATION_STOP, argv_calls(host))
+                self.assertFalse(any("--force-recreate" in call for call in argv_calls(host)))
+
+    def test_old_record_without_network_parts_reads_and_stops_nothing(self) -> None:
+        host = self.moved_host(INTEGRATION_NETWORK_NAME)
+        applied = yaml.safe_load(host.files[f"{RENDERED}/applied.yaml"])
+        del applied["top_level_parts"]["networks"]
+        host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(applied, sort_keys=False)
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("network: ok — no network definition moved", out)
+        self.assertNotIn(INTEGRATION_READ, argv_calls(host))
+        self.assertNotIn(PROJECT_READ, argv_calls(host))
+        self.assertNotIn(INTEGRATION_STOP, argv_calls(host))
+
+    def test_project_network_stops_all_its_members_once_in_document_order(self) -> None:
+        host = self.moved_host(NETWORK_NAME)
+        host.commands[PROJECT_READ] = done(
+            PROJECT_READ,
+            stdout="".join(f"{service}-1\tgideon\n" for service in PROJECT_MEMBERS),
+        )
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("network: ok — network gideon_gideon moved", out)
+        self.assertIn(f"stopped network members before recreate: {', '.join(PROJECT_MEMBERS)}", out)
+        self.assertEqual(argv_calls(host).count(PROJECT_STOP), 1)
+        self.assertLess(argv_calls(host).index(PROJECT_STOP), argv_calls(host).index(RECREATE_POSTGRES))
+        self.assertLess(argv_calls(host).index(RECREATE_POSTGRES), argv_calls(host).index(UP))
+
+    def test_failed_stop_refuses_recreate_with_first_members_logs_fix(self) -> None:
+        for failure in ("nonzero", "oserror"):
+            with self.subTest(failure=failure):
+                host = self.moved_host(NETWORK_NAME)
+                if failure == "nonzero":
+                    host.commands[PROJECT_STOP] = done(PROJECT_STOP, 1, stderr="stop failed")
+                else:
+                    host.run_errors.add(PROJECT_STOP)
+
+                code, out, err = apply(host)
+
+                self.assertEqual((code, err), (1, ""))
+                self.assertEqual(stages(out)[-2:], ["recreate", "clear"])
+                self.assertIn("Compose stop failed", out)
+                self.assertIn("logs caddy", out)
+                self.assertNotIn(RECREATE_POSTGRES, argv_calls(host))
+                self.assertNotIn(UP, argv_calls(host))
+
+    def test_unmoved_integration_attachment_does_not_block_project_recreate(self) -> None:
+        host = self.moved_host(NETWORK_NAME)
+        host.commands[INTEGRATION_READ] = done(
+            INTEGRATION_READ, stdout="outside-client\t\n"
+        )
+        blocks = service_blocks(_EXAMPLE_INPUTS)
+        generator = blocks[ENGINE_SERVICE_NAME]
+        assert isinstance(generator, Mapping)
+        self.assertEqual(generator["networks"], [NETWORK_NAME, INTEGRATION_NETWORK_NAME])
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("network: ok — network gideon_gideon moved", out)
+        self.assertNotIn(INTEGRATION_READ, argv_calls(host))
+        self.assertEqual(argv_calls(host).count(PROJECT_READ), 1)
+        self.assertEqual(argv_calls(host).count(PROJECT_STOP), 1)
+        recreated = [call[-1] for call in argv_calls(host) if "--force-recreate" in call]
+        self.assertEqual(len(recreated), len(service_names(_EXAMPLE_INPUTS)))
+        self.assertEqual(set(recreated), set(service_names(_EXAMPLE_INPUTS)))
+        self.assertEqual(recreated[0], "postgres")
+        self.assertLess(argv_calls(host).index(PROJECT_STOP), argv_calls(host).index(RECREATE_POSTGRES))
+
+
 class Refusals(unittest.TestCase):
+    def test_fixes_follow_the_run_form_and_lock_keeps_its_name(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                prefix = "gideon" if installed else "sudo python3 -m gideon"
+                root_prefix = "gideon" if installed else "python3 -m gideon"
+
+                code, _, err = apply(ApplyHost(healthy_commands(), base_files(), euid=1000))
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    f"Fix: Run {root_prefix} apply as root, for example with sudo.", err
+                )
+
+                for returncode in (127, 9):
+                    with self.subTest(returncode=returncode):
+                        commands = healthy_commands()
+                        commands[VERSION] = done(VERSION, returncode)
+                        result = preconditions(ApplyHost(commands, base_files()))
+                        self.assertFalse(result.ok)
+                        self.assertEqual(
+                            result.fix,
+                            f"Run {prefix} host provision --only docker-engine, then re-run apply.",
+                        )
+                host = ApplyHost(healthy_commands(), base_files())
+                with patch.object(host, "run", side_effect=OSError("compose absent")):
+                    result = preconditions(host)
+                self.assertFalse(result.ok)
+                self.assertEqual(
+                    result.fix,
+                    f"Run {prefix} host provision --only docker-engine, then re-run apply.",
+                )
+
+                commands = healthy_commands()
+                commands[manifest_inspect(PUBLIC_REF, insecure=False)] = done(
+                    manifest_inspect(PUBLIC_REF, insecure=False), 1
+                )
+                code, out, _ = apply(ApplyHost(commands, base_files()))
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    f"Fix: Run {root_prefix} registry mirror on the box, then re-run apply.",
+                    out,
+                )
+
+                host = ApplyHost(healthy_commands(), base_files())
+                code, _, err = apply(host)
+                self.assertEqual((code, err), (0, ""))
+                record = backuplock.parse(host.lock_records[0])
+                self.assertIsNotNone(record)
+                assert record is not None
+                self.assertEqual(record.command, "gideon apply")
+
     def test_root_required(self) -> None:
         host = ApplyHost(healthy_commands(), base_files(), euid=1000)
         code, _, err = apply(host)
@@ -962,7 +1722,7 @@ class Refusals(unittest.TestCase):
         code, out, _ = apply(host)
         self.assertEqual(code, 1)
         self.assertIn("stores: refuse", out)
-        self.assertIn("missing service(s): postgres", out)
+        self.assertIn(f"missing service(s): {', '.join(sorted(store_services()))}", out)
         self.assertNotIn(f"{RENDERED}/applied.yaml", host.files)
 
     def test_stopped_service_names_it_with_the_logs_fix(self) -> None:
@@ -978,6 +1738,7 @@ class Refusals(unittest.TestCase):
         starting = running_rows(states={ENGINE_SERVICE_NAME: "starting"})
         commands[PS] = [
             done(PS, stdout=running_rows()),
+            done(PS, stdout=running_rows()),
             *(done(PS, stdout=starting) for _ in range(32)),
             done(PS, stdout=running_rows()),
         ]
@@ -986,11 +1747,12 @@ class Refusals(unittest.TestCase):
         code, out, _ = apply(host, sleep_calls=sleeps)
         self.assertEqual(code, 0, out)
         self.assertGreater(sum(sleeps), _VERIFY_ATTEMPTS * _VERIFY_SLEEP_SECONDS)
-        self.assertIn("engine healthy", out)
+        self.assertIn("model servers healthy", out)
 
     def test_engine_failure_after_exhausted_budget_names_engine_logs(self) -> None:
         commands = healthy_commands()
         commands[PS] = [
+            done(PS, stdout=running_rows()),
             done(PS, stdout=running_rows()),
             done(PS, stdout=running_rows()),
             done(PS, stdout=running_rows(states={ENGINE_SERVICE_NAME: "starting"})),
@@ -1003,7 +1765,7 @@ class Refusals(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("verify: refuse", out)
         self.assertIn(f"logs {ENGINE_SERVICE_NAME}", out)
-        self.assertEqual(argv_calls(host).count(PS), 3)
+        self.assertEqual(argv_calls(host).count(PS), 4)
 
     def test_engine_attempts_shrink_after_time_since_start(self) -> None:
         commands = healthy_commands()
@@ -1014,6 +1776,7 @@ class Refusals(unittest.TestCase):
             ),
         )
         commands[PS] = [
+            done(PS, stdout=running_rows()),
             done(PS, stdout=running_rows()),
             done(PS, stdout=running_rows()),
             *(
@@ -1028,12 +1791,13 @@ class Refusals(unittest.TestCase):
             clock=iter((100.0, 950.0, 962.0)).__next__,
         )
         self.assertEqual(code, 0, out)
-        self.assertEqual(argv_calls(host).count(PS), expected_attempts + 3)
-        self.assertIn("engine healthy 862 s after start", out)
+        self.assertEqual(argv_calls(host).count(PS), expected_attempts + 4)
+        self.assertIn("model servers healthy 862 s after start", out)
 
     def test_non_engine_failure_is_reported_before_engine_wait(self) -> None:
         commands = healthy_commands()
         commands[PS] = [
+            done(PS, stdout=running_rows()),
             done(PS, stdout=running_rows()),
             done(
                 PS,
@@ -1048,13 +1812,14 @@ class Refusals(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("missing service(s): caddy", out)
         self.assertIn("logs caddy", out)
-        self.assertEqual(argv_calls(host).count(PS), _VERIFY_ATTEMPTS + 1)
+        self.assertEqual(argv_calls(host).count(PS), _VERIFY_ATTEMPTS + 2)
 
     def test_unexpected_service_fails_the_final_exact_read(self) -> None:
         rows = [json.loads(line) for line in running_rows().splitlines()]
         rows.append({"Service": "unexpected", "State": "running", "Health": ""})
         commands = healthy_commands()
         commands[PS] = [
+            done(PS, stdout=running_rows()),
             done(PS, stdout=running_rows()),
             done(PS, stdout=running_rows()),
             done(PS, stdout=running_rows()),
@@ -1069,6 +1834,7 @@ class Refusals(unittest.TestCase):
     def test_slow_start_is_polled_then_passes(self) -> None:
         commands = healthy_commands()
         commands[PS] = [
+            done(PS, stdout=running_rows()),
             done(PS, stdout=""),
             done(PS, stdout=running_rows()),
         ]
@@ -1086,9 +1852,15 @@ class Refusals(unittest.TestCase):
     def test_corrupt_applied_manifest_refuses(self) -> None:
         files = base_files()
         files[f"{RENDERED}/applied.yaml"] = "files: [nope]\n"
-        code, out, _ = apply(ApplyHost(healthy_commands(), files))
+        host = ApplyHost(healthy_commands(), files)
+        code, out, _ = apply(host)
         self.assertEqual(code, 1)
         self.assertIn("render: refuse", out)
+        self.assertEqual(stages(out), ["preconditions", "secrets", "render"])
+        self.assertNotIn(PS, argv_calls(host))
+        self.assertEqual(host.lock_log, [
+            ("take", backuplock.ENGINE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path),
+        ])
 
     def test_foreign_file_refuses_before_any_docker_call(self) -> None:
         files = base_files()
@@ -1101,6 +1873,64 @@ class Refusals(unittest.TestCase):
 
 
 class ModelsStage(unittest.TestCase):
+    def test_passes_candidates_from_the_selected_lock_without_changing_the_row(self) -> None:
+        files = base_files()
+        lock_path = "/fixture/models.lock"
+        committed = load_models_lock(ROOT / "models.lock").lock
+        assert committed is not None
+        profile = committed.profile(committed.reference)
+        assert profile is not None
+        role = profile.models[0].role
+        candidate_text = yaml.safe_dump(
+            {
+                "candidates": {
+                    "alternate-model": {
+                        "role": role,
+                        "repo": "example-org/alternate-model",
+                        "revision": "a" * 40,
+                        "serve": {
+                            "served_name": "fictitious-alternate",
+                            "env": {},
+                            "flags": {},
+                        },
+                        "files": {
+                            "config.json": {
+                                "sha256": "sha256:" + "b" * 64,
+                                "size": 1,
+                            }
+                        },
+                    }
+                }
+            },
+            sort_keys=False,
+        )
+        files[lock_path] = files[str(ROOT / "models.lock")] + candidate_text
+        loaded = load_models_lock_text(files[lock_path]).lock
+        assert loaded is not None
+        host = ApplyHost(healthy_commands(), files)
+        received: list[tuple[CandidatePin, ...]] = []
+
+        def capture_pull(
+            _io: Host,
+            _site: SiteConfig,
+            profile: HardwareProfile,
+            _allowlist: EgressAllowlist,
+            *,
+            candidates: tuple[CandidatePin, ...],
+            candidate: CandidatePin | None = None,
+        ) -> weights.PullOutcome:
+            self.assertIsNone(candidate)
+            received.append(candidates)
+            rows = tuple(weights.ModelOutcome(model.role, "present", ()) for model in profile.models)
+            return weights.PullOutcome(rows, (), True)
+
+        code, out, err = apply(host, capture_pull, models_path=lock_path)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(received, [loaded.candidates])
+        self.assertEqual(len(loaded.candidates), 1)
+        self.assertIn(f"models: ok — {len(profile.models)} model(s) present", out.splitlines())
+
     def test_present_and_fetched_details(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
         code, out, _ = apply(host)
@@ -1113,7 +1943,11 @@ class ModelsStage(unittest.TestCase):
             site: SiteConfig,
             received_profile: HardwareProfile,
             allowlist: EgressAllowlist,
+            *,
+            candidates: tuple[CandidatePin, ...],
+            candidate: CandidatePin | None = None,
         ) -> weights.PullOutcome:
+            del candidates, candidate
             host.pull_calls.append((site, received_profile, allowlist))
             outcomes = tuple(
                 weights.ModelOutcome(model.role, "fetched", ())
@@ -1138,7 +1972,11 @@ class ModelsStage(unittest.TestCase):
             _site: SiteConfig,
             profile: HardwareProfile,
             _allowlist: EgressAllowlist,
+            *,
+            candidates: tuple[CandidatePin, ...],
+            candidate: CandidatePin | None = None,
         ) -> weights.PullOutcome:
+            del candidates, candidate
             model = profile.models[0]
             return weights.PullOutcome(
                 (
@@ -1162,8 +2000,15 @@ class ModelsStage(unittest.TestCase):
         host = ApplyHost(healthy_commands(), base_files())
 
         def raising(
-            _io: Host, _site: SiteConfig, _profile: HardwareProfile, _allowlist: EgressAllowlist
+            _io: Host,
+            _site: SiteConfig,
+            _profile: HardwareProfile,
+            _allowlist: EgressAllowlist,
+            *,
+            candidates: tuple[CandidatePin, ...],
+            candidate: CandidatePin | None = None,
         ) -> weights.PullOutcome:
+            del candidates, candidate
             raise OSError(30, "Read-only file system", "/data/models/gideon")
 
         code, out, err = apply(host, raising)
@@ -1196,17 +2041,18 @@ class NoGpuModeSwitch(unittest.TestCase):
     def test_no_gpu_verify_keeps_the_single_default_wait(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
         host.files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
+        rendered = inputs(EXAMPLE, no_gpu=True)
         host.commands[PS] = done(
             PS,
-            stdout=running_rows(
-                include_dcgm=False, include_engine=False, include_api=False
-            ),
+            stdout=running_rows(render_inputs=rendered),
         )
         sleeps: list[float] = []
         code, out, _ = apply(host, sleep_calls=sleeps)
         self.assertEqual(code, 0, out)
-        self.assertEqual(argv_calls(host).count(PS), 2)
-        self.assertNotIn("engine healthy", out)
+        self.assertEqual(argv_calls(host).count(PS), 3)
+        disrupted = ", ".join(name for name in service_names(rendered) if name in TURN_PATH_SERVICES)
+        self.assertIn(f"(disrupted services: {disrupted})", out)
+        self.assertNotIn("model servers healthy", out)
         self.assertLessEqual(len(sleeps), _VERIFY_ATTEMPTS - 1)
 
     def test_switching_mode_removes_and_restores_gpu_rendered_files(self) -> None:
@@ -1217,9 +2063,7 @@ class NoGpuModeSwitch(unittest.TestCase):
         host.files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
         host.commands[PS] = done(
             PS,
-            stdout=running_rows(
-                include_dcgm=False, include_engine=False, include_api=False
-            ),
+            stdout=running_rows(render_inputs=inputs(EXAMPLE, no_gpu=True)),
         )
         nightly_disables = (
             ("systemctl", "disable", "--now", "gideon-eval-nightly.timer"),
@@ -1346,7 +2190,7 @@ class NewStages(unittest.TestCase):
         host.frontend.request = failing  # type: ignore[method-assign]
         code, out, _ = apply(host)
         self.assertEqual(code, 1)
-        self.assertIn("apply-manifest: refuse", out)
+        self.assertRegex(out, r"apply-manifest: refuse — group [^\n]+HTTP 500")
         self.assertIn("HTTP 500", out)
         self.assertIn("logs open-webui", out)
         self.assertNotIn(HANDSHAKE, argv_calls(host))
@@ -1356,17 +2200,123 @@ class NewStages(unittest.TestCase):
     def test_manifest_stage_reports_removals_and_minting(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
         host.frontend.functions.append({"id": "hand_added"})
-        code, out, _ = apply(host)
+        host.frontend.functions.append({"id": "gideon-branch-gate"})
+        site = load_site(EXAMPLE).config
+        models = load_models_lock(ROOT / "models.lock").lock
+        assert site is not None and models is not None
+        profile = models.profile(site.hardware_profile)
+        assert profile is not None
+        generator = profile.model("generator")
+        assert generator is not None
+        served_name = generator.serve.served_name
+        host.frontend.models.append({"id": served_name, "base_model_id": None})
+        banner_id = "moon-library"
+        banner_text = "The moon library has moved to a new crater."
+        host.frontend.banners.append({
+            "id": banner_id,
+            "type": "info",
+            "content": banner_text,
+            "dismissible": True,
+            "timestamp": BANNER_TIMESTAMP,
+        })
+        code, out, err = apply(host)
         self.assertEqual(code, 0, out)
-        self.assertIn("removed functions: hand_added", out)
+        self.assertIn("removed functions: hand_added, gideon-branch-gate", out)
+        manifest_row = next(line for line in out.splitlines() if line.startswith("apply-manifest: ok"))
+        self.assertIn(f"removed models: {served_name}", manifest_row)
+        self.assertIn(f"removed banners: {banner_id}", manifest_row)
         self.assertIn("minted secrets: gideon_admin_api_key, gideon_eval_api_key", out)
+        self.assertNotIn(banner_text, out + err)
         self.assertEqual(host.write_modes["/etc/gideon/secrets/gideon_admin_api_key"], 0o440)
         self.assertEqual(
             [item["id"] for item in host.frontend.functions],
-            [BRANCH_GATE_ID],
+            [],
         )
+        self.assertEqual([item["id"] for item in host.frontend.models], [GENERAL_MODEL_ID])
+        self.assertEqual(host.frontend.banners, [])
         code, out, _ = apply(host)
+        self.assertEqual(code, 0, out)
         self.assertIn("apply-manifest: ok — frontend state matches the manifest", out)
+
+    def test_manifest_stage_applies_the_standing_window_in_the_site_timezone(self) -> None:
+        commands = healthy_commands()
+        commands[PSQL_WINDOW_QUERY] = done(PSQL_WINDOW_QUERY, stdout=reply())
+        host = ApplyHost(commands, base_files())
+        code, out, err = apply(host, now=EVENT.at)
+        banner_id = f"window-{KEY}-ahead"
+        self.assertEqual((code, err), (0, ""), out)
+        manifest_row = next(line for line in out.splitlines() if line.startswith("apply-manifest: ok"))
+        zone = ZoneInfo(_EXAMPLE_INPUTS.site.office.timezone)
+        holder = backuplock.parse(host.lock_records[1])
+        assert holder is not None
+        command_id = announcements.command_announcement(holder, None, EVENT.at, zone).id
+        self.assertIn(f"added banners: {command_id}, {banner_id}", manifest_row)
+        start, end = announcements.office_time(START, zone), announcements.office_time(END, zone)
+        text = f"GIDEON will be unavailable for maintenance from {start} until {end}."
+        self.assertEqual(host.frontend.banners, [{
+            "id": banner_id, "type": "info", "content": text, "dismissible": True, "timestamp": BANNER_TIMESTAMP,
+        }])
+        self.assertNotIn(text, out + err)
+        calls = argv_calls(host)
+        announce_read, manifest_read, clear_read = [
+            index for index, call in enumerate(calls) if call == PSQL_WINDOW_QUERY
+        ]
+        self.assertLess(announce_read, calls.index(PSQL_MIGRATION))
+        self.assertLess(calls.index(PSQL_MIGRATION), manifest_read)
+        self.assertLess(manifest_read, clear_read)
+        self.assertEqual(
+            [timeout for command, timeout in host.timeouts if command == PSQL_WINDOW_QUERY],
+            [announcesync._HOOK_TIMEOUT, None, announcesync._HOOK_TIMEOUT],
+        )
+
+    def test_manifest_retries_a_timer_post_between_its_post_and_read_back(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        self.assertEqual(apply(host)[0], 0)
+        host.calls.clear()
+        host.timeouts.clear()
+        host.commands[PSQL_WINDOW_QUERY] = done(PSQL_WINDOW_QUERY, stdout=reply())
+        request = host.frontend.request
+        posts = 0
+
+        def timer_post(method: str, path: str, body: object | None = None) -> Response:
+            nonlocal posts
+            response = request(method, path, body)
+            if method == "POST" and path == BANNERS_ROUTE:
+                posts += 1
+                if posts == 1:
+                    host.frontend.banners = []
+            return response
+
+        with (
+            patch.object(host.frontend, "request", side_effect=timer_post),
+            patch.object(owui, "bootstrap", wraps=owui.bootstrap) as bootstrap,
+        ):
+            code, out, err = apply(host, now=EVENT.at)
+
+        self.assertEqual((code, err), (0, ""), out)
+        bootstrap.assert_called_once()
+        self.assertIsNone(bootstrap.call_args.kwargs.get("announcements"))
+        self.assertEqual(posts, 2)
+        identifier = f"window-{KEY}-ahead"
+        self.assertIn(f"apply-manifest: ok — added banners: {identifier}", out)
+        self.assertEqual([item["id"] for item in host.frontend.banners], [identifier])
+        self.assertEqual([t for command, t in host.timeouts if command == PSQL_WINDOW_QUERY], [None, None])
+
+    def test_manifest_stage_refuses_an_unreadable_record_without_touching_banners(self) -> None:
+        commands = healthy_commands()
+        commands[PSQL_WINDOW_QUERY] = done(PSQL_WINDOW_QUERY, stdout="fictitious unreadable reply")
+        host = ApplyHost(commands, base_files())
+        banner: dict[str, object] = {"id": "moon-library", "content": "The moon library has moved to a new crater."}
+        host.frontend.banners.append(banner)
+        code, out, err = apply(host)
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn(
+            "apply-manifest: refuse — maintenance window reader returned an unreadable event. "
+            f"Fix: Run {report.command('apply')}, then retry.", out,
+        )
+        self.assertNotIn("verify:", out)
+        self.assertNotIn("fictitious unreadable reply", out)
+        self.assertEqual(host.frontend.banners, [banner])
 
     def _restored_onto_a_no_gpu_host(self, disable_stderr: str, load_state: str) -> ApplyHost:
         # A set restored from a GPU host carries an applied record naming the
@@ -1376,7 +2326,7 @@ class NewStages(unittest.TestCase):
         self.assertEqual(code, 0, out)
         host.files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
         host.commands[PS] = done(
-            PS, stdout=running_rows(include_dcgm=False, include_engine=False, include_api=False)
+            PS, stdout=running_rows(render_inputs=inputs(EXAMPLE, no_gpu=True))
         )
         for unit in ("gideon-eval-nightly.timer", "gideon-eval-nightly.service"):
             disable = ("systemctl", "disable", "--now", unit)
@@ -1418,6 +2368,73 @@ class NewStages(unittest.TestCase):
         self.assertLess(calls.index(SYSTEMCTL_RELOAD), calls.index(SYSTEMCTL_LINK_SERVICE))
         self.assertLess(calls.index(SYSTEMCTL_LINK_SERVICE), calls.index(SYSTEMCTL_ENABLE))
 
+    def test_person_stopped_timer_stays_stopped_and_is_reported(self) -> None:
+        commands = healthy_commands()
+        show = timer_show("gideon-eval-nightly.timer")
+        commands[show] = done(
+            show,
+            stdout=(
+                "ActiveState=inactive\nUnitFileState=enabled\n"
+                "InactiveEnterTimestamp=Tue 2026-10-06 20:49:17 CDT\n"
+            ),
+        )
+        enable = ("systemctl", "enable", f"{RENDERED}/systemd/gideon-eval-nightly.timer")
+        commands[enable] = done(enable)
+        host = ApplyHost(commands, base_files())
+        code, out, _ = apply(host)
+        self.assertEqual(code, 0, out)
+        calls = argv_calls(host)
+        self.assertIn(show, calls)
+        self.assertIn(enable, calls)
+        self.assertNotIn(SYSTEMCTL_ENABLE_NIGHTLY, calls)
+        self.assertNotIn(SYSTEMCTL_ACTIVE_NIGHTLY, calls)
+        self.assertIn(
+            "left stopped: gideon-eval-nightly.timer (stopped 2026-10-06 20:49; "
+            "resume: sudo systemctl start gideon-eval-nightly.timer)", out,
+        )
+        self.assertEqual(host.files[f"{RENDERED}/applied.yaml"], host.files[f"{RENDERED}/manifest.yaml"])
+        for enabled, active in TIMER_STARTS:
+            if enabled == SYSTEMCTL_ENABLE_NIGHTLY:
+                continue
+            self.assertIn(timer_show(active[-1]), calls)
+            self.assertIn(enabled, calls)
+            self.assertIn(active, calls)
+
+    def test_person_stopped_timer_without_timestamp_reports_unknown_time(self) -> None:
+        commands = healthy_commands()
+        show = timer_show("gideon-eval-nightly.timer")
+        commands[show] = done(
+            show, stdout="ActiveState=inactive\nUnitFileState=enabled\nInactiveEnterTimestamp=\n"
+        )
+        enable = ("systemctl", "enable", f"{RENDERED}/systemd/gideon-eval-nightly.timer")
+        commands[enable] = done(enable)
+        host = ApplyHost(commands, base_files())
+        code, out, _ = apply(host)
+        self.assertEqual(code, 0, out)
+        self.assertIn("left stopped: gideon-eval-nightly.timer (stopped time unknown;", out)
+        self.assertNotIn(SYSTEMCTL_ACTIVE_NIGHTLY, argv_calls(host))
+
+    def test_unreadable_timer_show_uses_existing_start_path(self) -> None:
+        commands = healthy_commands()
+        show = timer_show("gideon-eval-nightly.timer")
+        commands[show] = done(show, 127)
+        host = ApplyHost(commands, base_files())
+        code, out, _ = apply(host)
+        self.assertEqual(code, 0, out)
+        calls = argv_calls(host)
+        self.assertLess(calls.index(show), calls.index(SYSTEMCTL_ENABLE_NIGHTLY))
+        self.assertIn(SYSTEMCTL_ACTIVE_NIGHTLY, calls)
+        self.assertNotIn("left stopped:", out)
+
+    def test_active_timers_keep_their_enable_and_is_active_calls(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        code, out, _ = apply(host)
+        self.assertEqual(code, 0, out)
+        calls = argv_calls(host)
+        for enabled, active in TIMER_STARTS:
+            self.assertLess(calls.index(timer_show(active[-1])), calls.index(enabled))
+            self.assertLess(calls.index(enabled), calls.index(active))
+
     def test_verify_requires_the_frontend_to_report_ready(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
         original = host.frontend.request
@@ -1453,6 +2470,7 @@ class NewStages(unittest.TestCase):
     def test_stores_stage_waits_for_a_healthy_store_tier_only(self) -> None:
         commands = healthy_commands()
         commands[PS] = [
+            done(PS, stdout=running_rows()),
             done(PS, stdout=ps_rows({"Service": "postgres", "State": "running", "Health": "starting"})),
             done(PS, stdout=ps_rows({"Service": "postgres", "State": "running", "Health": "healthy"})),
             done(PS, stdout=running_rows()),
@@ -1460,4 +2478,21 @@ class NewStages(unittest.TestCase):
         host = ApplyHost(commands, base_files())
         code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
-        self.assertIn("stores: ok — created roles: openwebui, gideon, gideon_audit, gideon_ro_metrics, gideon_eval; created databases: openwebui, gideon; applied migrations: 0001_audit_log", out)
+        self.assertIn("stores: ok — created roles: openwebui, gideon, gideon_audit, gideon_ro_metrics, gideon_eval, gideon_worker; created databases: openwebui, gideon; applied migrations: 0001_audit_log", out)
+
+    def test_store_tier_wait_uses_the_release_bound(self) -> None:
+        rows = [json.loads(line) for line in running_rows().splitlines()]
+        for row in rows:
+            if row["Service"] == "qdrant":
+                row["Health"] = "starting"
+        host = ApplyHost({PS: done(PS, stdout=ps_rows(*rows))}, base_files())
+        sleeps: list[float] = []
+
+        ready, detail, service = wait_for_store_tier(host, RENDERED, sleeps.append)
+
+        attempts = math.ceil(STORE_TIER_WAIT_SECONDS / _VERIFY_SLEEP_SECONDS)
+        self.assertFalse(ready)
+        self.assertIn("qdrant", detail)
+        self.assertEqual(service, "qdrant")
+        self.assertEqual(argv_calls(host).count(PS), attempts)
+        self.assertEqual(sleeps, [_VERIFY_SLEEP_SECONDS] * (attempts - 1))

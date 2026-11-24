@@ -16,7 +16,11 @@ ENGINE_KEY = "fixture-engine-key"
 ENGINE_URL = "http://fixture-engine/v1"
 SOURCE_HEADER = "X-Fixture-Source"
 CHAT_HEADER = "X-Fixture-Chat"
+USER_HEADER = "X-Fixture-User"
 EVAL_IDENTITY = "eval@example.invalid"
+INSTRUCTION = "Fictitious General instruction."
+MODEL_ID = "fixture-general"
+ENGINE_MODEL = "fixture-model"
 
 
 def response_body(response: httpx.Response) -> dict[str, Any]:
@@ -34,8 +38,30 @@ class ApiService(unittest.TestCase):
             8000,
             SOURCE_HEADER,
             CHAT_HEADER,
+            USER_HEADER,
             EVAL_IDENTITY,
+            INSTRUCTION,
+            MODEL_ID,
+            ENGINE_MODEL,
         )
+
+    def loaded_settings_environment(self, root: Path) -> dict[str, str]:
+        (root / "engine-key").write_text(ENGINE_KEY, encoding="utf-8")
+        (root / "api-key").write_text(API_KEY, encoding="utf-8")
+        (root / "instruction.txt").write_text(f" \n{INSTRUCTION}\n ", encoding="utf-8")
+        return {
+            "GIDEON_ENGINE_URL": ENGINE_URL,
+            "GIDEON_ENGINE_API_KEY_FILE": str(root / "engine-key"),
+            "GIDEON_API_KEY_FILE": str(root / "api-key"),
+            "GIDEON_API_PORT": "8000",
+            "GIDEON_SOURCE_HEADER": SOURCE_HEADER,
+            "GIDEON_CHAT_HEADER": CHAT_HEADER,
+            "GIDEON_USER_HEADER": USER_HEADER,
+            "GIDEON_EVAL_IDENTITY": EVAL_IDENTITY,
+            "GIDEON_INSTRUCTION_FILE": str(root / "instruction.txt"),
+            "GIDEON_MODEL_ID": MODEL_ID,
+            "GIDEON_ENGINE_MODEL": ENGINE_MODEL,
+        }
 
     def request(
         self,
@@ -118,10 +144,11 @@ class ApiService(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(calls, [])
 
-    def test_models_passes_the_engine_list_and_error_status_through(self) -> None:
+    def test_models_lists_general_and_passes_engine_error_through(self) -> None:
         replies = iter(
             (
-                (200, {"object": "list", "data": [{"id": "fixture-model"}]}),
+                (200, {"object": "list", "data": [{"id": ENGINE_MODEL, "created": 42,
+                     "owned_by": "engine-secret", "extra": "secret"}]}),
                 (429, {"error": {"message": "fixture refusal"}}),
             )
         )
@@ -147,10 +174,31 @@ class ApiService(unittest.TestCase):
         )
 
         self.assertEqual(first.status_code, 200)
-        self.assertEqual(response_body(first)["data"][0]["id"], "fixture-model")
+        self.assertEqual(response_body(first), {"object": "list", "data": [{
+            "id": MODEL_ID, "object": "model", "created": 42, "owned_by": "gideon",
+        }]})
+        self.assertNotIn(ENGINE_MODEL, first.text)
+        self.assertNotIn("engine-secret", first.text)
         self.assertEqual(second.status_code, 429)
         self.assertEqual(response_body(second)["error"]["message"], "fixture refusal")
         self.assertEqual([request.url.path for request in calls], ["/v1/models", "/v1/models"])
+
+    def test_engine_listing_without_served_name_is_fixed_502_and_content_free_log(self) -> None:
+        for body in ({"data": [{"id": "engine-secret"}]}, {"data": "unreadable"}):
+            with self.subTest(body=body):
+                def engine(request: httpx.Request, listing: dict[str, Any] = body) -> httpx.Response:
+                    return httpx.Response(200, json=listing, request=request)
+
+                with self.assertLogs("gideon.api.app", level="WARNING") as captured:
+                    response = self.request(
+                        httpx.MockTransport(engine), "GET", "/v1/models",
+                        headers={"Authorization": f"Bearer {API_KEY}"},
+                    )
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response_body(response)["error"]["code"], "upstream_unavailable")
+                self.assertEqual(len(captured.records), 1)
+                self.assertNotIn("engine-secret", captured.output[0])
+                self.assertNotIn(ENGINE_MODEL, captured.output[0])
 
     def test_unreachable_engine_is_a_fixed_502_error(self) -> None:
         def engine(request: httpx.Request) -> httpx.Response:
@@ -194,7 +242,10 @@ class ApiService(unittest.TestCase):
                 "GIDEON_API_PORT": "8000",
                 "GIDEON_SOURCE_HEADER": SOURCE_HEADER,
                 "GIDEON_CHAT_HEADER": CHAT_HEADER,
+                "GIDEON_USER_HEADER": USER_HEADER,
                 "GIDEON_EVAL_IDENTITY": EVAL_IDENTITY,
+                "GIDEON_MODEL_ID": MODEL_ID,
+                "GIDEON_ENGINE_MODEL": ENGINE_MODEL,
             }
             (root / "engine-key").write_text(ENGINE_KEY, encoding="utf-8")
             for path in (missing, empty):
@@ -206,30 +257,62 @@ class ApiService(unittest.TestCase):
 
     def test_source_settings_are_loaded_from_required_environment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "engine-key").write_text(ENGINE_KEY, encoding="utf-8")
-            (root / "api-key").write_text(API_KEY, encoding="utf-8")
-            settings = load_settings(
-                {
-                    "GIDEON_ENGINE_URL": ENGINE_URL,
-                    "GIDEON_ENGINE_API_KEY_FILE": str(root / "engine-key"),
-                    "GIDEON_API_KEY_FILE": str(root / "api-key"),
-                    "GIDEON_API_PORT": "8000",
-                    "GIDEON_SOURCE_HEADER": SOURCE_HEADER,
-                    "GIDEON_CHAT_HEADER": CHAT_HEADER,
-                    "GIDEON_EVAL_IDENTITY": EVAL_IDENTITY,
-                }
-            )
+            settings = load_settings(self.loaded_settings_environment(Path(directory)))
 
         self.assertEqual(settings.source_header, SOURCE_HEADER)
         self.assertEqual(settings.chat_header, CHAT_HEADER)
+        self.assertEqual(settings.user_header, USER_HEADER)
         self.assertEqual(settings.eval_identity, EVAL_IDENTITY)
+        self.assertEqual(settings.instruction, INSTRUCTION)
+        self.assertEqual(settings.model_id, MODEL_ID)
+        self.assertEqual(settings.engine_model, ENGINE_MODEL)
+
+    def test_loaded_settings_repr_and_str_withhold_both_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            environment = self.loaded_settings_environment(Path(directory))
+            settings = load_settings(environment)
+
+        settings_repr = repr(settings)
+        settings_str = str(settings)
+        for text in (settings_repr, settings_str):
+            self.assertNotIn(ENGINE_KEY, text)
+            self.assertNotIn(API_KEY, text)
+        self.assertIn(f"port={environment['GIDEON_API_PORT']}", settings_repr)
+        self.assertIn(MODEL_ID, settings_repr)
+
+    def test_instruction_file_refuses_missing_variable_missing_file_and_empty_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "engine-key").write_text(ENGINE_KEY, encoding="utf-8")
+            (root / "api-key").write_text(API_KEY, encoding="utf-8")
+            empty = root / "empty-instruction"
+            empty.write_text(" \n\t", encoding="utf-8")
+            environment = {
+                "GIDEON_ENGINE_URL": ENGINE_URL,
+                "GIDEON_ENGINE_API_KEY_FILE": str(root / "engine-key"),
+                "GIDEON_API_KEY_FILE": str(root / "api-key"),
+                "GIDEON_API_PORT": "8000",
+                "GIDEON_SOURCE_HEADER": SOURCE_HEADER,
+                "GIDEON_CHAT_HEADER": CHAT_HEADER,
+                "GIDEON_USER_HEADER": USER_HEADER,
+                "GIDEON_EVAL_IDENTITY": EVAL_IDENTITY,
+                "GIDEON_MODEL_ID": MODEL_ID,
+                "GIDEON_ENGINE_MODEL": ENGINE_MODEL,
+            }
+            with self.assertRaisesRegex(ValueError, "GIDEON_INSTRUCTION_FILE"):
+                load_settings(environment)
+            for path in (root / "missing-instruction", empty):
+                with self.subTest(path=path), self.assertRaisesRegex(
+                    ValueError, f"Instruction file {path} is missing or empty"
+                ):
+                    load_settings({**environment, "GIDEON_INSTRUCTION_FILE": str(path)})
 
     def test_missing_or_empty_source_settings_refuse(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "engine-key").write_text(ENGINE_KEY, encoding="utf-8")
             (root / "api-key").write_text(API_KEY, encoding="utf-8")
+            (root / "instruction.txt").write_text(INSTRUCTION, encoding="utf-8")
             common = {
                 "GIDEON_ENGINE_URL": ENGINE_URL,
                 "GIDEON_ENGINE_API_KEY_FILE": str(root / "engine-key"),
@@ -237,12 +320,19 @@ class ApiService(unittest.TestCase):
                 "GIDEON_API_PORT": "8000",
                 "GIDEON_SOURCE_HEADER": SOURCE_HEADER,
                 "GIDEON_CHAT_HEADER": CHAT_HEADER,
+                "GIDEON_USER_HEADER": USER_HEADER,
                 "GIDEON_EVAL_IDENTITY": EVAL_IDENTITY,
+                "GIDEON_MODEL_ID": MODEL_ID,
+                "GIDEON_ENGINE_MODEL": ENGINE_MODEL,
+                "GIDEON_INSTRUCTION_FILE": str(root / "instruction.txt"),
             }
             for variable in (
                 "GIDEON_SOURCE_HEADER",
                 "GIDEON_CHAT_HEADER",
+                "GIDEON_USER_HEADER",
                 "GIDEON_EVAL_IDENTITY",
+                "GIDEON_MODEL_ID",
+                "GIDEON_ENGINE_MODEL",
             ):
                 for value in (None, " \t"):
                     with self.subTest(variable=variable, value=value):
@@ -256,7 +346,7 @@ class ApiService(unittest.TestCase):
 
     def test_request_log_has_no_query_header_or_body_values(self) -> None:
         def engine(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json={"data": []}, request=request)
+            return httpx.Response(200, json={"data": [{"id": ENGINE_MODEL}]}, request=request)
 
         with self.assertLogs("gideon.api.request", level="INFO") as captured:
             response = self.request(

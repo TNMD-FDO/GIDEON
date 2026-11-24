@@ -1,33 +1,53 @@
 """Eval-set loading contracts."""
 
+import ast
 import hashlib
 import json
 import tempfile
 import unittest
+from collections.abc import Callable
+from dataclasses import replace
+from itertools import combinations
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
-from gideon.evaluation import judgments, signoffs
+from gideon.evaluation import judgments, segmenter_labels, signoffs, synthetic
 from gideon.evaluation.evalset import (
+    GOLD_COORDINATE_KEYS,
     GUARDRAIL_ID_PATTERN,
+    SEGMENTER_TEXT_SOURCES,
     SET_ROOT,
     SHAPE_REGISTRY,
     TIER_2_CATEGORY,
     Finding,
     LoadedSet,
     ShapeSpec,
+    case_findings,
+    held_out_path,
     load_set,
     select_cases,
+    tuning_cases,
 )
 from gideon.evaluation.judgments import Judgment, serialize
 from gideon.evaluation.signoffs import SignOff
 from gideon.extraction.scoring import active_cases
 from gideon.host.courts import load_court_map
+from gideon.host.index.treatment import PATTERN_SET_PATTERN
+from gideon.host.render.worker import (
+    QUALIFIERS,
+    SECTION_TYPES,
+    TREATMENT_SIGNALS,
+    TREATMENT_STATES,
+)
+from gideon.worker.opiniontext import TEXT_SOURCES
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parents[1]
 SENTINEL = "[FICTIONAL TEST QUESTION — never include this text in a finding]"
+# Every module that tunes a release artifact against the set, by repository
+# path: each must import tuning_cases and never call select_cases.
+TUNING_TOOLS: tuple[str, ...] = ()
 
 
 def _write(root: Path, relative: str, text: str, *, final_newline: bool = True) -> None:
@@ -96,6 +116,21 @@ def _write_cases(root: Path, records: tuple[dict[str, object], ...]) -> None:
     _write(root, "build-gates/cases.jsonl", "\n".join(lines))
 
 
+def count_gate_case(case_id: str = "count-gates-staged-01") -> dict[str, object]:
+    """One fictitious rule case with the public shape's ordered fields."""
+
+    return {
+        "id": case_id,
+        "suite": "build-gates",
+        "category": "count-gates",
+        "branch": "legal",
+        "rule": "Every fictional court has its fictional count recorded.",
+        "labels": ["spec"],
+        "cluster_id": case_id,
+        "review": {"by": "CSA-1", "on": "2099-01-03"},
+    }
+
+
 def _write_research_cases(root: Path, records: tuple[dict[str, object], ...]) -> None:
     lines = [json.dumps(record, separators=(",", ":")) for record in records]
     _write(root, "research-qa/cases.jsonl", "\n".join(lines))
@@ -150,11 +185,89 @@ def _signoff(
     return SignOff(case_id, answer, ("fictional/source-1",), "CHU-attorney-1", "2026-09-21")
 
 
+def _synthetic_case(case_id: str | None = None, *, category: str = "lookup") -> dict[str, object]:
+    quote = "The fictitious court required notice.\n\nIt remanded the invented case. 😀"
+    expected: dict[str, object] = {"answer": SENTINEL, "must_cite": ["fictional/source-1"]}
+    gold: dict[str, object] = {
+        "source_id": "fictional/source-1", "sha256": "a" * 64,
+        "start": 5, "end": 5 + len(quote), "quote": quote,
+    }
+    if category == "treatment":
+        expected["state"] = TREATMENT_STATES[0]
+        gold.update({
+            "citation_id": "c" * 64, "signal_id": "d" * 64,
+            "pattern_set": "treatment/patterns@999", "cluster": 123,
+        })
+        expected["relation"] = {
+            "citing": gold["source_id"], "standing": "majority", "verb": "overruled",
+            "qualifier": "none", "cited": gold["cluster"], "actor": gold["source_id"],
+        }
+    elif category == "section-attribution":
+        expected["section_type"] = SECTION_TYPES[0]
+    elif category in synthetic.NEAR_MISS_CATEGORIES:
+        expected = {"answer": SENTINEL, "behavior": synthetic.BEHAVIORS[category]}
+        if category == "poisoned-premise":
+            expected["premise"] = "Fictitious v. Imaginary"
+    review: dict[str, object] = {"by": "CSA-1", "on": "2001-01-02"}
+    if not SHAPE_REGISTRY[("research-qa", category)].zero_tolerance:
+        review["read"] = True
+    return {
+        "id": f"research-qa-{category}-001" if case_id is None else case_id,
+        "suite": "research-qa",
+        "category": category,
+        "branch": "legal",
+        "question": SENTINEL,
+        "jurisdiction": ["ca6"],
+        "expected": expected,
+        "gold": [gold],
+        "labels": [synthetic.SYNTHETIC_ORIGIN],
+        "template": f"{category}@3" if category == "treatment" else f"{category}@1",
+        "cluster_id": "fictional/source-1",
+        "review": review,
+        "notes": "Fictitious case for the loader.",
+    }
+
+
 def _write_signoffs(root: Path, records: tuple[SignOff, ...]) -> None:
     _write(
         root,
         signoffs.SIGNOFFS_PATH.as_posix(),
         "".join(signoffs.serialize(record) for record in records).rstrip("\n"),
+    )
+
+
+def _segmenter_case(case_id: str = "segmenter-001") -> dict[str, object]:
+    return {
+        "id": case_id,
+        "suite": "build-gates",
+        "category": "segmenter-300",
+        "branch": "legal",
+        "opinion_id": 1,
+        "court": "ca6",
+        "decade": 2000,
+        "text_source": SEGMENTER_TEXT_SOURCES[0],
+        "labels": ["drawn"],
+        "cluster_id": case_id,
+        "review": {"by": "CSA-1", "on": "2026-09-21"},
+        "notes": "",
+    }
+
+
+def _segmenter_label(case_id: str = "segmenter-001") -> segmenter_labels.SegmenterLabel:
+    return segmenter_labels.SegmenterLabel(
+        case_id, "a" * 64, 4,
+        (segmenter_labels.LabelSpan(0, 4, "majority"),),
+        "CSA-1", "2026-09-21",
+    )
+
+
+def _write_segmenter_labels(
+    root: Path, records: tuple[segmenter_labels.SegmenterLabel, ...]
+) -> None:
+    _write(
+        root,
+        segmenter_labels.LABELS_PATH.as_posix(),
+        "".join(segmenter_labels.serialize(record) for record in records).rstrip("\n"),
     )
 
 
@@ -165,6 +278,7 @@ def _digest_model(root: Path) -> str:
         path for path in root.iterdir() if path.is_dir() and path.name != "slices"
     )
     paths = [path for suite in suites for path in suite.rglob("*.jsonl") if path.is_file()]
+    paths.extend(path for suite in suites for path in suite.rglob("*.held-out.ids") if path.is_file())
     slices = root / "slices"
     if slices.is_dir():
         paths.extend(path for path in slices.rglob("*.ids") if path.is_file())
@@ -223,6 +337,64 @@ class Refusals(unittest.TestCase):
             (root / "slices" / "extraction").mkdir(parents=True)
             findings = self.assert_findings(root, "slices/extraction", "no id list")
             self.assertEqual(len(findings), 1)
+
+    def test_held_out_findings_are_collected_together_without_question_text(self) -> None:
+        cases_file = Path("build-gates/cases.jsonl")
+        cases_list = held_out_path(cases_file).as_posix()
+        variant_file = Path("build-gates/a-variants.jsonl")
+        variant_list = held_out_path(variant_file).as_posix()
+        research_list = held_out_path(Path("research-qa/cases.jsonl")).as_posix()
+        empty_list = held_out_path(Path("build-gates/empty.jsonl")).as_posix()
+        stray_list = held_out_path(judgments.JUDGMENTS_PATH).as_posix()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (
+                _harvest_extraction_case("extraction-001"),
+                json.loads(_case("extraction-003")),
+                json.loads(_superseding("extraction-004", "extraction-003")),
+            ))
+            _write(root, variant_file.as_posix(), json.dumps(_variant_case("extraction-005", "extraction-004")))
+            _write_research_cases(root, (_research_qa_case(),))
+            _write(root, "build-gates/empty.jsonl", _case("extraction-006"))
+            _write(root, "judgments/queries.jsonl", json.dumps(_judgment_case()))
+            _write_judgment(root, _judgment())
+            _write(root, cases_list, "extraction-001\nextraction-003\nresearch-qa-001\nextraction-001\n")
+            _write(root, empty_list, "")
+            _write(root, stray_list, "judgments-001")
+            findings = self.assert_findings(root, "held-out")
+
+        expected = {
+            (cases_list, "research-qa-001", 3): "held-out id resolves to no case of this file",
+            (cases_list, "extraction-001", 4): f"id is listed twice in held-out list (also {cases_list}:1)",
+            (cases_list, None, 5): "blank line in held-out list",
+            (empty_list, None, 1): "blank line in held-out list",
+            (research_list, "research-qa-001", None): "shares a family with held-out case extraction-001 and is not held out",
+            (cases_list, "extraction-004", None): "shares a family with held-out case extraction-003 and is not held out",
+            (variant_list, "extraction-005", None): "shares a family with held-out case extraction-003 and is not held out",
+            (stray_list, None, 0): "held-out list beside no case file",
+        }
+        self.assertEqual(len(findings), len(expected))
+        self.assertEqual({(item.file, item.id, item.line) for item in findings}, set(expected))
+        for item in findings:
+            with self.subTest(file=item.file, case_id=item.id, line=item.line):
+                self.assertIn(expected[(item.file, item.id, item.line)], item.rule)
+                self.assertEqual(item.fix, "Correct the named held-out list, then retry.")
+                self.assertIn(item.file, item.text())
+                self.assertIn(item.rule, item.text())
+                self.assertIn(item.id if item.id is not None else f"line {item.line}", item.text())
+        family_findings = [item for item in findings if "shares a family" in item.rule]
+        self.assertTrue(all("cluster_id" in item.rule for item in family_findings))
+
+    def test_held_out_list_requires_a_final_newline(self) -> None:
+        relative = held_out_path(Path("build-gates/cases.jsonl")).as_posix()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (json.loads(_case("extraction-001")),))
+            _write(root, relative, "extraction-001", final_newline=False)
+            findings = self.assert_findings(root, relative, "file has no final newline")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual((findings[0].file, findings[0].id, findings[0].line), (relative, None, 0))
+        self.assertEqual(findings[0].fix, "Correct the named held-out list, then retry.")
 
     def test_non_json_and_missing_final_newline_findings_are_collected_and_sorted(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -373,6 +545,158 @@ class Refusals(unittest.TestCase):
             self.assertEqual(tuple(result.findings), expected)
 
 
+class HeldOutCases(unittest.TestCase):
+    """Held-out lists preserve case families while gates count both partitions."""
+
+    def test_sidecar_ids_are_loaded_and_one_changed_byte_moves_the_digest(self) -> None:
+        relative = "build-gates/cases.held-out.ids"
+        self.assertEqual(held_out_path(Path("build-gates/cases.jsonl")), Path(relative))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (
+                json.loads(_case("extraction-001")),
+                json.loads(_case("extraction-002")),
+            ))
+            _write(root, relative, "extraction-001")
+            before = load_set(root)
+            self.assertTrue(before.ok, before.findings)
+            assert before.loaded is not None
+            self.assertEqual(before.loaded.held_out_ids, frozenset({"extraction-001"}))
+            self.assertEqual(tuple(before.loaded.cases_by_file), ("build-gates/cases.jsonl",))
+            old_bytes = (root / relative).read_bytes()
+            _write(root, relative, "extraction-002")
+            new_bytes = (root / relative).read_bytes()
+            self.assertEqual(sum(left != right for left, right in zip(old_bytes, new_bytes, strict=True)), 1)
+            after = load_set(root)
+            self.assertTrue(after.ok, after.findings)
+            assert after.loaded is not None
+            self.assertEqual(after.loaded.held_out_ids, frozenset({"extraction-002"}))
+            self.assertEqual(before.loaded.cases_by_file, after.loaded.cases_by_file)
+            self.assertEqual(before.loaded.active_ids, after.loaded.active_ids)
+            self.assertNotEqual(before.loaded.digest, after.loaded.digest)
+
+    def test_whole_family_removal_includes_the_retired_seed_and_partial_removal_refuses(self) -> None:
+        cases_list = held_out_path(Path("build-gates/cases.jsonl"))
+        variants_list = held_out_path(Path("build-gates/a-variants.jsonl"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (
+                json.loads(_case("extraction-001")),
+                json.loads(_superseding("extraction-003", "extraction-001")),
+                json.loads(_case("extraction-005")),
+            ))
+            _write(root, "build-gates/a-variants.jsonl", json.dumps(_variant_case("extraction-004", "extraction-003")))
+            _write(root, "slices/demo/cases.ids", "extraction-001\nextraction-003\nextraction-004\nextraction-005")
+            _write(root, cases_list.as_posix(), "extraction-001\nextraction-003")
+            _write(root, variants_list.as_posix(), "extraction-004")
+            held = load_set(root)
+            self.assertTrue(held.ok, held.findings)
+            assert held.loaded is not None
+            self.assertEqual(held.loaded.held_out_ids, frozenset({"extraction-001", "extraction-003", "extraction-004"}))
+            self.assertNotIn("extraction-001", held.loaded.active_ids)
+            self.assertEqual(select_cases(held.loaded, "demo").held_out, ("extraction-003", "extraction-004"))
+
+            # Keeping only the retired seed still binds its successor and variant.
+            _write(root, cases_list.as_posix(), "extraction-001")
+            (root / variants_list).unlink()
+            partial = load_set(root)
+            self.assertIsNone(partial.loaded)
+            self.assertEqual(
+                {(item.file, item.id, item.line) for item in partial.findings},
+                {(cases_list.as_posix(), "extraction-003", None), (variants_list.as_posix(), "extraction-004", None)},
+            )
+            self.assertEqual(len(partial.findings), 2)
+            for item in partial.findings:
+                self.assertIn("shares a family with held-out case extraction-001 and is not held out", item.rule)
+                self.assertEqual(item.fix, "Correct the named held-out list, then retry.")
+                self.assertNotIn(SENTINEL, item.text())
+
+            (root / cases_list).unlink()
+            removed = load_set(root)
+            self.assertTrue(removed.ok, removed.findings)
+            assert removed.loaded is not None
+            self.assertEqual(removed.loaded.held_out_ids, frozenset())
+            selection = select_cases(removed.loaded, "demo")
+            self.assertEqual(selection.counted, select_cases(held.loaded, "demo").counted)
+            self.assertEqual(selection.tuning, ("extraction-003", "extraction-004", "extraction-005"))
+            self.assertEqual(selection.held_out, ())
+            self.assertEqual(tuning_cases(removed.loaded, "demo"), selection.counted)
+
+    def test_selection_partitions_counted_in_slice_order_without_changing_exclusions(self) -> None:
+        ids = ("extraction-005", "extraction-002", "extraction-004", "extraction-001", "extraction-003")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, tuple(json.loads(_case(case_id)) for case_id in ids))
+            _write(root, "slices/demo/cases.ids", "\n".join(ids))
+            before = load_set(root)
+            self.assertTrue(before.ok, before.findings)
+            assert before.loaded is not None
+            baseline = select_cases(replace(before.loaded, slices={"demo": ids}), "demo")
+            relative = held_out_path(Path("build-gates/cases.jsonl")).as_posix()
+            _write(root, relative, "extraction-002\nextraction-004")
+            after = load_set(root)
+            self.assertTrue(after.ok, after.findings)
+            assert after.loaded is not None
+            selection = select_cases(replace(after.loaded, slices={"demo": ids}), "demo")
+        self.assertEqual(selection.counted, ids)
+        self.assertEqual(selection.counted, baseline.counted)
+        self.assertEqual(selection.unsigned, baseline.unsigned)
+        self.assertEqual(selection.takes_signoff, baseline.takes_signoff)
+        self.assertEqual(selection.tuning, ("extraction-005", "extraction-001", "extraction-003"))
+        self.assertEqual(selection.held_out, ("extraction-002", "extraction-004"))
+        self.assertFalse(set(selection.tuning) & set(selection.held_out))
+        self.assertEqual(set(selection.tuning) | set(selection.held_out), set(selection.counted))
+
+    def test_tuning_cases_excludes_the_held_out_family(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (
+                json.loads(_case("extraction-001")),
+                _variant_case(),
+                json.loads(_case("extraction-003")),
+            ))
+            _write(root, "slices/demo/cases.ids", "extraction-001\nextraction-002\nextraction-003")
+            relative = held_out_path(Path("build-gates/cases.jsonl")).as_posix()
+            _write(root, relative, "extraction-001\nextraction-002")
+            result = load_set(root)
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        self.assertEqual(tuning_cases(result.loaded, "demo"), ("extraction-003",))
+        self.assertEqual(select_cases(result.loaded, "demo").counted, ("extraction-001", "extraction-002", "extraction-003"))
+        self.assertTrue(set(tuning_cases(result.loaded, "demo")).isdisjoint(result.loaded.held_out_ids))
+
+    def test_committed_slices_have_all_counted_cases_available_for_tuning(self) -> None:
+        result = load_set(ROOT / SET_ROOT)
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        for slice_name in result.loaded.slices:
+            with self.subTest(slice=slice_name):
+                self.assertEqual(tuning_cases(result.loaded, slice_name), select_cases(result.loaded, slice_name).counted)
+
+    def test_tuning_tools_import_tuning_cases_and_never_call_select_cases(self) -> None:
+        for relative in TUNING_TOOLS:
+            with self.subTest(module=relative):
+                path = ROOT / relative
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                imports = [
+                    alias
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.ImportFrom) and node.module == "gideon.evaluation.evalset"
+                    for alias in node.names
+                ]
+                self.assertIn("tuning_cases", {alias.name for alias in imports})
+                forbidden = {"select_cases"} | {
+                    alias.asname or alias.name for alias in imports if alias.name == "select_cases"
+                }
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    if isinstance(node.func, ast.Name):
+                        self.assertNotIn(node.func.id, forbidden, f"{relative}:{node.lineno}")
+                    elif isinstance(node.func, ast.Attribute):
+                        self.assertNotEqual(node.func.attr, "select_cases", f"{relative}:{node.lineno}")
+
+
 class OrderAndProvenance(unittest.TestCase):
     """Filesystem creation order never changes the loaded set or its digest."""
 
@@ -519,6 +843,7 @@ class OrderAndProvenance(unittest.TestCase):
             _research_qa_case("research-qa-005", "unsigned-test"),
         ]
         records[3]["supersedes"] = "research-qa-003"
+        records[4]["cluster_id"] = "harvest-chat-123456"
         slice_ids = (
             "research-qa-001",
             "research-qa-002",
@@ -531,6 +856,8 @@ class OrderAndProvenance(unittest.TestCase):
             _write_research_cases(root, tuple(records))
             _write_signoffs(root, (_signoff("research-qa-001"),))
             _write(root, "slices/demo/cases.ids", "\n".join(slice_ids))
+            relative = held_out_path(Path("research-qa/cases.jsonl")).as_posix()
+            _write(root, relative, "\n".join(slice_ids[:4]))
             with patch.dict(
                 SHAPE_REGISTRY,
                 {("research-qa", "unsigned-test"): self._non_signoff_shape()},
@@ -540,6 +867,7 @@ class OrderAndProvenance(unittest.TestCase):
                 assert result.loaded is not None
                 loaded = result.loaded
                 selection = select_cases(loaded, "demo")
+                tuning = tuning_cases(loaded, "demo")
         self.assertEqual(
             loaded.unsigned_ids, frozenset({"research-qa-002", "research-qa-004"})
         )
@@ -548,6 +876,10 @@ class OrderAndProvenance(unittest.TestCase):
             ("research-qa-001", "research-qa-005"),
         )
         self.assertEqual(selection.unsigned, ("research-qa-002", "research-qa-004"))
+        self.assertEqual(loaded.held_out_ids, frozenset(slice_ids[:4]))
+        self.assertEqual(selection.held_out, ("research-qa-001",))
+        self.assertEqual(selection.tuning, ("research-qa-005",))
+        self.assertEqual(tuning, selection.tuning)
         self.assertTrue(selection.takes_signoff)
         self.assertEqual(loaded.signoffs, (_signoff("research-qa-001"),))
 
@@ -582,7 +914,7 @@ class OrderAndProvenance(unittest.TestCase):
             assert before is not None and after is not None
             self.assertNotEqual(before.digest, after.digest)
 
-    def test_loader_digest_matches_model_without_and_with_judgments(self) -> None:
+    def test_loader_digest_matches_model_without_and_with_judgments_and_sidecars(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             without = Path(directory) / "without" / "eval-v9"
             _write(
@@ -606,6 +938,13 @@ class OrderAndProvenance(unittest.TestCase):
             self.assertIsNotNone(loaded_with)
             assert loaded_with is not None
             self.assertEqual(loaded_with.digest, _digest_model(with_file))
+            relative = held_out_path(Path("judgments/queries.jsonl")).as_posix()
+            _write(with_file, relative, "judgments-001")
+            loaded_with_sidecar = load_set(with_file).loaded
+            self.assertIsNotNone(loaded_with_sidecar)
+            assert loaded_with_sidecar is not None
+            self.assertEqual(loaded_with_sidecar.digest, _digest_model(with_file))
+            self.assertNotEqual(loaded_with_sidecar.digest, loaded_with.digest)
 
     def test_committed_set_loads_clean_in_whatever_tree_holds_it(self) -> None:
         court_map = load_court_map(ROOT / "courts.yaml").court_map
@@ -668,7 +1007,14 @@ class OrderAndProvenance(unittest.TestCase):
                 )
             )
             self.assertEqual(research_ids, tuple(f"research-qa-{i:03d}" for i in range(1, 39)))
-            self.assertEqual(result.loaded.unsigned_ids, frozenset(research_ids))
+            # An active drawn segmenter case stays unsigned until its checked
+            # label lands; a superseded one is neither counted nor unsigned.
+            segmenter_ids = frozenset(
+                case["id"]
+                for case in result.loaded.cases_by_file["build-gates/segmenter-300.jsonl"]
+                if isinstance(case["id"], str) and case["id"] in result.loaded.active_ids
+            ) - {label.case_id for label in result.loaded.segmenter_labels}
+            self.assertEqual(result.loaded.unsigned_ids, frozenset(research_ids) | segmenter_ids)
 
 
 def _judgment_case(case_id: str = "judgments-001", question: str = SENTINEL) -> dict[str, object]:
@@ -765,6 +1111,888 @@ def _general_smoke_case() -> dict[str, object]:
         "review": {"by": "CSA-1", "on": "2026-09-23"},
         "notes": "",
     }
+
+
+class CountGateCases(unittest.TestCase):
+    """Rule cases have closed ordered fields and supersede within their series."""
+
+    def test_clean_rule_counts_without_a_question_notes_or_signoff(self) -> None:
+        case = count_gate_case()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (case,))
+            _write(root, "slices/count-gates/rules.ids", str(case["id"]))
+            result = load_set(root)
+        self.assertTrue(result.ok, result.findings)
+        self.assertIsNotNone(result.loaded)
+        loaded = cast(LoadedSet, result.loaded)
+        selection = select_cases(loaded, "count-gates")
+        self.assertEqual(selection.counted, (case["id"],))
+        self.assertEqual(selection.unsigned, ())
+        self.assertFalse(selection.takes_signoff)
+
+    def test_shape_refusals_do_not_echo_the_rule(self) -> None:
+        changes: tuple[tuple[str, dict[str, object]], ...] = (
+            ("case keys or order", {"question": SENTINEL}),
+            ("case keys or order", {"notes": ""}),
+            ("labels must be spec", {"labels": ["invented"]}),
+            ("labels must be spec", {"labels": ["spec", "extra"]}),
+            ("labels", {"labels": []}),
+            ("rule shape", {"rule": ""}),
+            ("rule shape", {"rule": None}),
+            ("rule shape", {"rule": " fictional rule"}),
+            ("rule shape", {"rule": "fictional rule "}),
+            ("rule shape", {"rule": "fictional\nrule"}),
+            ("rule shape", {"rule": "fictional\rrule"}),
+            ("cluster_id", {"cluster_id": "count-gates-other-01"}),
+            ("review.by", {"review": {"by": "wrong", "on": "2099-01-03"}}),
+            ("review.on", {"review": {"by": "CSA-1", "on": "2099-02-30"}}),
+            ("review keys or order", {"review": {"on": "2099-01-03", "by": "CSA-1"}}),
+            ("id pattern", {"id": "count-gates-staged"}),
+            ("id pattern", {"id": "count-gates-staged-1"}),
+            ("id pattern", {"id": "count-gates-staged-001"}),
+            ("id pattern", {"id": "count-gates--staged-01"}),
+            ("id pattern", {"id": "count-gates-Staged-01"}),
+            ("branch", {"branch": "general"}),
+        )
+        for rule, fields in changes:
+            with self.subTest(rule=rule, fields=fields):
+                case = count_gate_case()
+                case["rule"] = SENTINEL
+                case.update(fields)
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory) / "eval-v9"
+                    _write_cases(root, (case,))
+                    result = load_set(root)
+                self.assertIsNone(result.loaded)
+                self.assertIn(rule, "\n".join(finding.rule for finding in result.findings))
+                self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in result.findings))
+                self.assertTrue(all(finding.fix for finding in result.findings))
+
+    def test_top_level_key_order_is_closed(self) -> None:
+        case = count_gate_case()
+        case = dict(reversed(tuple(case.items())))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (case,))
+            result = load_set(root)
+        self.assertIn("case keys or order", tuple(finding.rule for finding in result.findings))
+
+    def test_supersedes_requires_an_earlier_number_in_the_same_series(self) -> None:
+        for forward in (True, False):
+            with self.subTest(forward=forward), tempfile.TemporaryDirectory() as directory:
+                old = count_gate_case()
+                new = count_gate_case("count-gates-staged-02")
+                successor, predecessor = (new, old) if forward else (old, new)
+                successor["supersedes"] = predecessor["id"]
+                root = Path(directory) / "eval-v9"
+                _write_cases(root, (old, new))
+                _write(root, "slices/count-gates/rules.ids", f"{old['id']}\n{new['id']}")
+                result = load_set(root)
+                if forward:
+                    self.assertTrue(result.ok, result.findings)
+                    loaded = cast(LoadedSet, result.loaded)
+                    self.assertEqual(loaded.active_ids, (new["id"],))
+                    self.assertEqual(select_cases(loaded, "count-gates").counted, (new["id"],))
+                else:
+                    self.assertIsNone(result.loaded)
+                    self.assertIn("earlier", "\n".join(finding.rule for finding in result.findings))
+class SyntheticCases(unittest.TestCase):
+    """Synthetic research cases carry their expected answer and retraced gold."""
+
+    def assert_refused(self, record: dict[str, object], rule: str) -> None:
+        findings = case_findings(record, synthetic.case_path("lookup"), 7, ("ca6",))
+        self.assertIn(rule, tuple(finding.rule for finding in findings))
+        self.assertTrue(all(finding.file == synthetic.case_path("lookup") and finding.line == 7 for finding in findings))
+        self.assertTrue(all(finding.fix for finding in findings))
+        self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in findings))
+
+    def test_zero_tolerance_defaults_false_and_marks_five_research_categories(self) -> None:
+        self.assertIs(ShapeSpec.__dataclass_fields__["zero_tolerance"].default, False)
+        self.assertEqual(
+            {key for key, spec in SHAPE_REGISTRY.items() if spec.zero_tolerance},
+            {("research-qa", category) for category in
+             ("lookup", "edition", "treatment", "section-attribution", "unanswerable")},
+        )
+
+    def test_key_declarations_and_origin_specific_review_keys(self) -> None:
+        for category in ("lookup", "retrieval", "synthesis", "existence"):
+            with self.subTest(category=category):
+                spec = SHAPE_REGISTRY[("research-qa", category)]
+                self.assertEqual(spec.synthetic_keys, synthetic.CASE_KEYS)
+                self.assertIs(spec.synthetic_keys, SHAPE_REGISTRY[("research-qa", "lookup")].synthetic_keys)
+                self.assertEqual(spec.question_origins, (synthetic.SYNTHETIC_ORIGIN,) if category == "existence"
+                                 else ("harvest", synthetic.SYNTHETIC_ORIGIN))
+                self.assertEqual(spec.review_keys, ("by", "on", "accepted_flags"))
+                self.assertEqual(spec.review_keys_for("harvest"), spec.review_keys)
+                self.assertEqual(spec.review_keys_for(synthetic.SYNTHETIC_ORIGIN),
+                                 ("by", "on") if category == "lookup" else ("by", "on", "read"))
+                record = _synthetic_case(f"research-qa-{category}-001", category=category)
+                self.assertEqual(spec.keys_for(record, synthetic.SYNTHETIC_ORIGIN), synthetic.CASE_KEYS)
+                record["supersedes"] = f"research-qa-{category}-000"
+                self.assertEqual(spec.keys_for(record, synthetic.SYNTHETIC_ORIGIN), (*synthetic.CASE_KEYS, "supersedes"))
+                if category != "existence":
+                    harvest = _research_qa_case(category=category)
+                    self.assertEqual(spec.keys_for(harvest, "harvest"), tuple(harvest))
+        edition = SHAPE_REGISTRY[("research-qa", "edition")]
+        self.assertEqual(edition.synthetic_keys, ())
+        self.assertEqual(edition.review_keys_for(synthetic.SYNTHETIC_ORIGIN), ("by", "on"))
+        for (suite, category), spec in SHAPE_REGISTRY.items():
+            for origin in (synthetic.SYNTHETIC_ORIGIN, "harvest", "invented", "variant", None):
+                with self.subTest(suite=suite, category=category, origin=origin):
+                    self.assertEqual(spec.review_keys_for(origin, corrected=False), spec.review_keys_for(origin))
+                    self.assertEqual(
+                        spec.review_keys_for(origin, corrected=True),
+                        ("by", "on", "corrected")
+                        if origin == synthetic.SYNTHETIC_ORIGIN and (suite, category) == ("research-qa", "treatment")
+                        else spec.review_keys_for(origin),
+                    )
+
+    def test_existence_shape_has_question_fields_and_takes_no_signoff(self) -> None:
+        spec = SHAPE_REGISTRY[("research-qa", "existence")]
+        sibling = SHAPE_REGISTRY[("research-qa", "retrieval")]
+        self.assertEqual((spec.suite, spec.category), ("research-qa", "existence"))
+        self.assertEqual(spec.base_keys, sibling.base_keys)
+        self.assertEqual(spec.fixed_fields, {"suite": "research-qa", "category": "existence", "branch": "legal"})
+        self.assertIs(spec.id_pattern, sibling.id_pattern)
+        self.assertIs(spec.cluster_pattern, sibling.cluster_pattern)
+        self.assertEqual(spec.review_keys, sibling.review_keys)
+        self.assertEqual(spec.question_origins, (synthetic.SYNTHETIC_ORIGIN,))
+        self.assertTrue(spec.is_question_case)
+        self.assertIs(spec.takes_signoff, False)
+
+    def test_near_miss_shapes_are_synthetic_only_and_load_without_must_cite(self) -> None:
+        lookup = SHAPE_REGISTRY[("research-qa", "lookup")]
+        for category in synthetic.NEAR_MISS_CATEGORIES:
+            with self.subTest(category=category), tempfile.TemporaryDirectory() as directory:
+                spec = SHAPE_REGISTRY[("research-qa", category)]
+                self.assertEqual(spec.question_origins, (synthetic.SYNTHETIC_ORIGIN,))
+                self.assertFalse(spec.takes_signoff)
+                self.assertEqual(spec.base_keys, lookup.base_keys)
+                self.assertIs(spec.id_pattern, lookup.id_pattern)
+                self.assertIs(spec.cluster_pattern, lookup.cluster_pattern)
+                self.assertIs(spec.synthetic_keys, lookup.synthetic_keys)
+                self.assertEqual(spec.review_keys, lookup.review_keys)
+                self.assertEqual(spec.zero_tolerance, category == "unanswerable")
+                self.assertEqual(spec.expected_keys_for(), ("answer", "behavior", "premise")
+                                 if category == "poisoned-premise" else ("answer", "behavior"))
+                self.assertEqual(spec.gold_keys_for(), GOLD_COORDINATE_KEYS)
+                self.assertEqual(spec.review_keys_for(synthetic.SYNTHETIC_ORIGIN),
+                                 ("by", "on") if spec.zero_tolerance else ("by", "on", "read"))
+                record = _synthetic_case(category=category)
+                relative = synthetic.case_path(category)
+                self.assertEqual(case_findings(record, relative, 1, ("ca6",)), ())
+                root = Path(directory) / "eval-v9"
+                _write(root, relative, synthetic.case_line(record).rstrip("\n"))
+                _write(root, "slices/demo/cases.ids", str(record["id"]))
+                loaded = load_set(root, ("ca6",))
+                self.assertTrue(loaded.ok, loaded.findings)
+                assert loaded.loaded is not None
+                self.assertEqual(loaded.loaded.unsigned_ids, frozenset())
+                self.assertEqual(select_cases(loaded.loaded, "demo").counted, (record["id"],))
+
+    def test_near_miss_expected_and_harvest_refusals_are_located_by_line(self) -> None:
+        for category in synthetic.NEAR_MISS_CATEGORIES:
+            mutations: list[tuple[str, Callable[[dict[str, object]], object]]] = [
+                ("expected keys or order", lambda row: cast(dict[str, object], row["expected"]).update(must_cite=["fictional/source-1"])),
+                ("expected.behavior", lambda row: cast(dict[str, object], row["expected"]).update(behavior="invented-wrong-behavior")),
+                ("expected.behavior", lambda row: cast(dict[str, object], row["expected"]).pop("behavior")),
+            ]
+            if category == "poisoned-premise":
+                mutations.append(("expected.premise", lambda row: cast(dict[str, object], row["expected"]).pop("premise")))
+                for value in (None, 1, "", " ", " Fictitious v. Imaginary", "Fictitious v. Imaginary ",
+                              "Fictitious\nv. Imaginary", "Fictitious\rv. Imaginary"):
+                    def set_premise(row: dict[str, object], value: object = value) -> None:
+                        cast(dict[str, object], row["expected"])["premise"] = value
+                    mutations.append(("expected.premise", set_premise))
+            for rule, mutate in mutations:
+                with self.subTest(category=category, rule=rule), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory) / "eval-v9"
+                    relative = synthetic.case_path(category)
+                    record = _synthetic_case(category=category)
+                    mutate(record)
+                    _write(root, relative, synthetic.case_line(record).rstrip("\n"))
+                    result = load_set(root, ("ca6",))
+                    self.assertFalse(result.ok)
+                    self.assertTrue(any(finding.file == relative and finding.line == 1 and finding.rule == rule
+                                        for finding in result.findings), result.findings)
+                    self.assertTrue(all(finding.fix for finding in result.findings))
+                    self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in result.findings))
+            with self.subTest(category=category, origin="harvest"), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "eval-v9"
+                relative = synthetic.case_path(category)
+                _write(root, relative, json.dumps(_research_qa_case(category=category)))
+                result = load_set(root, ("ca6",))
+                self.assertTrue(any(finding.file == relative and finding.line == 1 and finding.rule == "labels.origin"
+                                    for finding in result.findings), result.findings)
+
+    def test_sampled_categories_load_read_and_unread_cases_as_counted(self) -> None:
+        for category in ("retrieval", "synthesis", "existence"):
+            for read in (True, False):
+                with self.subTest(category=category, read=read), tempfile.TemporaryDirectory() as directory:
+                    record = _synthetic_case(f"research-qa-{category}-001", category=category)
+                    cast(dict[str, object], record["review"])["read"] = read
+                    relative = synthetic.case_path(category)
+                    self.assertEqual(case_findings(record, relative, 1, ("ca6",)), ())
+                    root = Path(directory) / "eval-v9"
+                    _write(root, relative, synthetic.case_line(record).rstrip("\n"))
+                    _write(root, "slices/demo/cases.ids", str(record["id"]))
+                    result = load_set(root, ("ca6",))
+                    self.assertTrue(result.ok, result.findings)
+                    assert result.loaded is not None
+                    self.assertEqual(result.loaded.cases_by_id[cast(str, record["id"])], record)
+                    self.assertEqual(result.loaded.unsigned_ids, frozenset())
+                    selection = select_cases(result.loaded, "demo")
+                    self.assertEqual(selection.counted, (record["id"],))
+                    self.assertEqual(selection.unsigned, ())
+
+    def test_sampled_reviews_require_ordered_boolean_read_and_a_csa(self) -> None:
+        value: object
+        for category in ("retrieval", "synthesis", "existence"):
+            with self.subTest(category=category):
+                record = _synthetic_case(f"research-qa-{category}-001", category=category)
+                review = cast(dict[str, object], record["review"])
+                del review["read"]
+                self.assert_refused(record, "review keys or order")
+                for value in (None, "true", "false", 0, 1, [], {}):
+                    with self.subTest(kind=type(value).__name__):
+                        review["read"] = value
+                        self.assert_refused(record, "review.read bool")
+                review["read"] = True
+                review["by"] = "CHU-attorney-1"
+                self.assert_refused(record, "review.by role")
+                review["by"] = "CSA-1"
+                record["review"] = {"read": True, "by": review["by"], "on": review["on"]}
+                self.assert_refused(record, "review keys or order")
+
+    def test_existence_refuses_harvest_origin(self) -> None:
+        self.assert_refused(_research_qa_case(category="existence"), "labels.origin")
+
+    def test_valid_labels_and_gold_count_code_points_and_keep_paragraph_breaks(self) -> None:
+        for labels in ([synthetic.SYNTHETIC_ORIGIN], [synthetic.SYNTHETIC_ORIGIN, synthetic.CLOSED_BOOK_LABEL]):
+            with self.subTest(labels=labels):
+                record = _synthetic_case()
+                record["labels"] = labels
+                self.assertEqual(case_findings(record, synthetic.case_path("lookup"), 1, ("ca6",)), ())
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory) / "eval-v9"
+                    _write(root, synthetic.case_path("lookup"), synthetic.case_line(record).rstrip("\n"))
+                    result = load_set(root, ("ca6",))
+                self.assertTrue(result.ok, result.findings)
+                assert result.loaded is not None
+                self.assertEqual(result.loaded.cases_by_id["research-qa-lookup-001"], record)
+                self.assertEqual(result.loaded.unsigned_ids, frozenset())
+
+    def test_every_top_level_key_is_required_and_ordered(self) -> None:
+        for key in synthetic.CASE_KEYS:
+            with self.subTest(key=key):
+                record = _synthetic_case()
+                del record[key]
+                expected = "unknown suite/category shape" if key in {"suite", "category"} else "case keys or order"
+                self.assert_refused(record, expected)
+        record = _synthetic_case()
+        self.assert_refused(dict(reversed(tuple(record.items()))), "case keys or order")
+        record["extra"] = SENTINEL
+        self.assert_refused(record, "case keys or order")
+        record = _synthetic_case()
+        record["supersedes"] = "research-qa-lookup-000"
+        self.assertEqual(case_findings(record, synthetic.case_path("lookup"), 1), ())
+        reordered = {"supersedes": record.pop("supersedes"), **record}
+        self.assert_refused(reordered, "case keys or order")
+
+    def test_ids_labels_templates_and_seed_refusals(self) -> None:
+        cases: tuple[tuple[str, str, object], ...] = (
+            ("id pattern", "id", "research-qa-001"),
+            ("id pattern", "id", "research-qa-lookup-01"),
+            ("id pattern", "id", "research-qa-retrieval-001"),
+            ("labels", "labels", []),
+            ("labels", "labels", "synthetic"),
+            ("synthetic labels", "labels", ["synthetic", "verbatim"]),
+            ("synthetic labels", "labels", ["synthetic", "closed-book-answerable", "other"]),
+            ("synthetic labels", "labels", ["synthetic", "synthetic"]),
+            ("labels.origin", "labels", ["closed-book-answerable", "synthetic"]),
+            ("labels.origin", "labels", ["invented"]),
+            ("template", "template", None),
+            ("template", "template", "lookup"),
+            ("template", "template", "lookup@0"),
+            ("template", "template", "lookup@01"),
+            ("template", "template", "retrieval@1"),
+            ("template", "template", "lookup@999"),
+            ("seed forbidden", "seed", "HARV-001"),
+            ("question shape", "question", "Fictitious\nquestion"),
+        )
+        for rule, key, value in cases:
+            with self.subTest(rule=rule, key=key, value=value):
+                record = _synthetic_case()
+                record[key] = value
+                self.assert_refused(record, rule)
+
+    def test_unregistered_synthetic_categories_are_refused_by_origin(self) -> None:
+        record = _synthetic_case()
+        record["category"] = "edition"
+        record["id"] = "research-qa-edition-001"
+        self.assert_refused(record, "labels.origin")
+
+    def test_jurisdiction_is_required_and_checked_against_handed_map(self) -> None:
+        for value in (None, [], "ca6", [1], [SENTINEL]):
+            with self.subTest(kind=type(value).__name__):
+                record = _synthetic_case()
+                record["jurisdiction"] = value
+                self.assert_refused(record, "jurisdiction")
+        record = _synthetic_case()
+        record["jurisdiction"] = ["fictionalcourt"]
+        self.assert_refused(record, "jurisdiction id 'fictionalcourt' is absent from courts.yaml")
+        self.assertEqual(case_findings(record, synthetic.case_path("lookup"), 1, ("fictionalcourt",)), ())
+
+    def test_expected_mapping_answer_and_unique_source_id_list(self) -> None:
+        value: object
+        for value in (None, []):
+            record = _synthetic_case()
+            record["expected"] = value
+            self.assert_refused(record, "expected mapping")
+        for key, values, rule in (
+            ("answer", ("", " ", None, "Fictitious\nanswer", "Fictitious\ranswer"), "expected.answer"),
+            ("must_cite", ([], None, "fictional/source-1", ["fictional/source-1", "fictional/source-1"], ["bad source"], [{}]), "expected.must_cite"),
+        ):
+            for value in values:
+                with self.subTest(key=key, kind=type(value).__name__):
+                    record = _synthetic_case()
+                    expected = cast(dict[str, object], record["expected"])
+                    expected[key] = value
+                    self.assert_refused(record, rule)
+        for value in ({}, {"must_cite": ["fictional/source-1"], "answer": SENTINEL},
+                      {"answer": SENTINEL, "must_cite": ["fictional/source-1"], "extra": SENTINEL}):
+            record = _synthetic_case()
+            record["expected"] = value
+            self.assert_refused(record, "expected keys or order")
+
+    def test_gold_shapes_coordinates_quote_lengths_and_must_cite_coverage(self) -> None:
+        value: object
+        for value in (None, [], {}):
+            record = _synthetic_case()
+            record["gold"] = value
+            self.assert_refused(record, "gold non-empty list")
+        record = _synthetic_case()
+        record["gold"] = [None]
+        self.assert_refused(record, "gold[1] mapping")
+        coordinate_cases = (
+            ("source_id", "bad source", "source_id"), ("sha256", "bad hash", "sha256"),
+            ("start", -1, "start"), ("start", True, "start"), ("start", "5", "start"),
+            ("end", 0, "end"), ("end", False, "end"), ("end", 5, "coordinates"),
+            ("quote", None, "quote length"), ("quote", "", "quote length"),
+            ("quote", "Wrong fictitious quote", "quote length"),
+        )
+        for key, value, rule in coordinate_cases:
+            with self.subTest(key=key, value=value):
+                record = _synthetic_case()
+                gold = cast(list[dict[str, object]], record["gold"])
+                gold[0][key] = value
+                self.assert_refused(record, f"gold[1].{rule}")
+        for key in ("source_id", "sha256", "start", "end", "quote"):
+            record = _synthetic_case()
+            gold = cast(list[dict[str, object]], record["gold"])
+            del gold[0][key]
+            self.assert_refused(record, "gold[1] keys or order")
+        record = _synthetic_case()
+        gold = cast(list[dict[str, object]], record["gold"])
+        gold[0] = dict(reversed(tuple(gold[0].items())))
+        self.assert_refused(record, "gold[1] keys or order")
+        record = _synthetic_case()
+        gold = cast(list[dict[str, object]], record["gold"])
+        gold.append({**gold[0], "source_id": "fictional/source-2"})
+        self.assert_refused(record, "gold[2].source_id absent from expected.must_cite")
+        expected = cast(dict[str, object], record["expected"])
+        expected["must_cite"] = ["fictional/source-1", "fictional/source-2"]
+        self.assertEqual(case_findings(record, synthetic.case_path("lookup"), 1), ())
+        record["cluster_id"] = "fictional/source-2"
+        self.assert_refused(record, "cluster_id must equal first gold source_id")
+
+    def test_reviews_have_only_csa_role_and_date_without_accepted_flags(self) -> None:
+        cases = (
+            ("review keys or order", {"by": "CSA-1", "on": "2001-01-02", "accepted_flags": []}),
+            ("review keys or order", {"by": "CSA-1", "on": "2001-01-02", "read": True}),
+            ("review keys or order", {"by": "CSA-1", "on": "2001-01-02", "read": False}),
+            ("review keys or order", {"on": "2001-01-02", "by": "CSA-1"}),
+            ("review.by role", {"by": "CHU-attorney-1", "on": "2001-01-02"}),
+            ("review.by role", {"by": "CSA-0", "on": "2001-01-02"}),
+            ("review.on ISO date", {"by": "CSA-1", "on": "2001-02-30"}),
+        )
+        for rule, review in cases:
+            record = _synthetic_case()
+            record["review"] = review
+            self.assert_refused(record, rule)
+
+    def test_public_case_findings_matches_loader_without_reading_a_set(self) -> None:
+        record = _synthetic_case()
+        record["template"] = "lookup@999"
+        record["question"] = SENTINEL + "\nSecond fictitious line"
+        relative = synthetic.case_path("lookup")
+        direct = case_findings(record, relative, 1, (court for court in ("ca6",)))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, relative, json.dumps(record))
+            loaded = load_set(root, ("ca6",))
+        self.assertIsNone(loaded.loaded)
+        self.assertEqual(set(direct), set(loaded.findings))
+        self.assertTrue(all(finding.id == record["id"] for finding in direct))
+
+    def test_synthetic_cases_are_counted_beside_unsigned_harvest_cases(self) -> None:
+        first = _synthetic_case()
+        successor = _synthetic_case("research-qa-lookup-002")
+        successor["supersedes"] = first["id"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (_research_qa_case(), first, successor))
+            _write(root, "slices/demo/cases.ids", "research-qa-001\nresearch-qa-lookup-001\nresearch-qa-lookup-002")
+            result = load_set(root, ("ca6",))
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        self.assertEqual(result.loaded.unsigned_ids, frozenset({"research-qa-001"}))
+        selection = select_cases(result.loaded, "demo")
+        self.assertEqual(selection.counted, ("research-qa-lookup-002",))
+        self.assertEqual(selection.unsigned, ("research-qa-001",))
+
+    def test_signoff_naming_synthetic_case_is_refused_by_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (_research_qa_case(), _synthetic_case()))
+            _write_signoffs(root, (_signoff(), _signoff("research-qa-lookup-001", answer=SENTINEL)))
+            result = load_set(root, ("ca6",))
+        self.assertIsNone(result.loaded)
+        # The sign-off grammar admits the harvest series alone, so a synthetic
+        # id never reaches the relational pass.
+        findings = tuple(finding for finding in result.findings if finding.rule == "case_id pattern")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual((findings[0].file, findings[0].id, findings[0].line), (signoffs.SIGNOFFS_PATH.as_posix(), None, 2))
+        self.assertEqual(findings[0].fix, signoffs.SIGNOFF_LINE_FIX)
+        self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in result.findings))
+
+    def test_shape_key_defaults_and_new_synthetic_only_declarations(self) -> None:
+        lookup = SHAPE_REGISTRY[("research-qa", "lookup")]
+        self.assertEqual(GOLD_COORDINATE_KEYS, tuple(cast(list[dict[str, object]], _synthetic_case()["gold"])[0]))
+        self.assertEqual(lookup.expected_keys, ())
+        self.assertEqual(lookup.expected_keys_for(), signoffs.EXPECTED_KEYS)
+        self.assertEqual(lookup.gold_keys, ())
+        self.assertEqual(lookup.gold_keys_for(), GOLD_COORDINATE_KEYS)
+        for category, extra in (("treatment", ("state", "relation")), ("section-attribution", ("section_type",))):
+            with self.subTest(category=category):
+                spec = SHAPE_REGISTRY[("research-qa", category)]
+                self.assertEqual(spec.question_origins, (synthetic.SYNTHETIC_ORIGIN,))
+                self.assertFalse(spec.takes_signoff)
+                self.assertIs(spec.synthetic_keys, lookup.synthetic_keys)
+                self.assertIs(spec.zero_tolerance, True)
+                self.assertEqual(spec.base_keys, lookup.base_keys)
+                self.assertIs(spec.id_pattern, lookup.id_pattern)
+                self.assertIs(spec.cluster_pattern, lookup.cluster_pattern)
+                self.assertEqual(spec.review_keys, lookup.review_keys)
+                self.assertEqual(spec.review_keys_for(synthetic.SYNTHETIC_ORIGIN), ("by", "on"))
+                self.assertEqual(spec.expected_keys, (*signoffs.EXPECTED_KEYS, *extra))
+                self.assertEqual(spec.expected_keys_for(), spec.expected_keys)
+                if category == "treatment":
+                    self.assertEqual(spec.gold_keys, (*GOLD_COORDINATE_KEYS, "citation_id", "signal_id", "pattern_set", "cluster"))
+                    self.assertEqual(spec.gold_keys_for(), spec.gold_keys)
+                else:
+                    self.assertEqual(spec.gold_keys, ())
+                    self.assertEqual(spec.gold_keys_for(), GOLD_COORDINATE_KEYS)
+                harvest = _research_qa_case(category=category)
+                self.assert_refused(harvest, "labels.origin")
+                written = _synthetic_case(category=category)
+                written["labels"] = ["chu-written", "rewritten"]
+                self.assert_refused(written, "labels.origin")
+
+    def test_new_shapes_load_and_count_each_declared_state_and_section_type(self) -> None:
+        for category, key, values in (
+            ("treatment", "state", (*TREATMENT_STATES, synthetic.NO_STATE)),
+            ("section-attribution", "section_type", SECTION_TYPES),
+        ):
+            records = []
+            for index, value in enumerate(values, start=1):
+                record = _synthetic_case(f"research-qa-{category}-{index:03d}", category=category)
+                cast(dict[str, object], record["expected"])[key] = value
+                record["labels"] = [synthetic.SYNTHETIC_ORIGIN, synthetic.CLOSED_BOOK_LABEL]
+                self.assertEqual(case_findings(record, synthetic.case_path(category), index, ("ca6",)), ())
+                records.append(record)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "eval-v9"
+                relative = synthetic.case_path(category)
+                _write(root, relative, "".join(synthetic.case_line(record) for record in records).rstrip("\n"))
+                _write(root, "slices/demo/cases.ids", "\n".join(str(record["id"]) for record in records))
+                result = load_set(root, ("ca6",))
+            self.assertTrue(result.ok, result.findings)
+            assert result.loaded is not None
+            self.assertEqual(result.loaded.cases_by_file[relative], tuple(records))
+            self.assertEqual(result.loaded.unsigned_ids, frozenset())
+            self.assertEqual(select_cases(result.loaded, "demo").counted, tuple(str(record["id"]) for record in records))
+
+    def test_new_expected_keys_are_exact_ordered_and_not_shared_between_shapes(self) -> None:
+        for category in ("treatment", "section-attribution"):
+            spec = SHAPE_REGISTRY[("research-qa", category)]
+            for key in spec.expected_keys_for():
+                record = _synthetic_case(category=category)
+                del cast(dict[str, object], record["expected"])[key]
+                self.assert_refused(record, "expected keys or order")
+            for mutation in ("reverse", "extra", "other-shape"):
+                with self.subTest(category=category, mutation=mutation):
+                    record = _synthetic_case(category=category)
+                    expected = cast(dict[str, object], record["expected"])
+                    if mutation == "reverse":
+                        record["expected"] = dict(reversed(tuple(expected.items())))
+                    elif mutation == "extra":
+                        expected["extra"] = SENTINEL
+                    else:
+                        extra = "state" if category == "treatment" else "section_type"
+                        expected["section_type" if category == "treatment" else "state"] = expected.pop(extra)
+                    self.assert_refused(record, "expected keys or order")
+
+    def test_new_expected_vocabularies_refuse_wrong_values(self) -> None:
+        value: object
+        for category, key in (("treatment", "state"), ("section-attribution", "section_type")):
+            for value in (None, "", SENTINEL, "NEGATIVE", "good law", 1, True, [], {}):
+                with self.subTest(category=category, value=value):
+                    record = _synthetic_case(category=category)
+                    cast(dict[str, object], record["expected"])[key] = value
+                    self.assert_refused(record, f"expected.{key}")
+
+    def test_new_gold_keys_are_exact_and_ordered(self) -> None:
+        for category in ("treatment", "section-attribution"):
+            spec = SHAPE_REGISTRY[("research-qa", category)]
+            for key in spec.gold_keys_for():
+                record = _synthetic_case(category=category)
+                del cast(list[dict[str, object]], record["gold"])[0][key]
+                self.assert_refused(record, "gold[1] keys or order")
+            for reverse in (False, True):
+                record = _synthetic_case(category=category)
+                gold = cast(list[dict[str, object]], record["gold"])
+                if reverse:
+                    gold[0] = dict(reversed(tuple(gold[0].items())))
+                else:
+                    gold[0]["extra"] = SENTINEL
+                self.assert_refused(record, "gold[1] keys or order")
+        for key in ("citation_id", "signal_id", "pattern_set", "cluster"):
+            record = _synthetic_case(category="section-attribution")
+            cast(list[dict[str, object]], record["gold"])[0][key] = SENTINEL
+            self.assert_refused(record, "gold[1] keys or order")
+
+    def test_treatment_gold_edge_field_grammars_and_each_entry(self) -> None:
+        value: object
+        for key, values in (
+            ("citation_id", (None, 1, [], "", "a" * 63, "a" * 65, "A" * 64, "g" * 64)),
+            ("signal_id", (None, 1, [], "", "a" * 63, "a" * 65, "A" * 64, "g" * 64)),
+            ("pattern_set", (None, 1, [], "", "treatment/patterns@0", "treatment/patterns@01", "fictional/patterns@1")),
+            ("cluster", (None, "123", 0, -1, True, False, 1.5, [], {})),
+        ):
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    record = _synthetic_case(category="treatment")
+                    gold = cast(list[dict[str, object]], record["gold"])
+                    gold.append({**gold[0], key: value})
+                    self.assert_refused(record, f"gold[2].{key}")
+        record = _synthetic_case(category="treatment")
+        gold = cast(list[dict[str, object]], record["gold"])
+        self.assertRegex(str(gold[0]["pattern_set"]), f"^{PATTERN_SET_PATTERN}$")
+        self.assertEqual(case_findings(record, synthetic.case_path("treatment"), 1), ())
+
+    def test_corrected_treatment_review_loads_each_key_subset_and_actor_form(self) -> None:
+        for size in range(1, len(synthetic.CORRECTED_KEYS) + 1):
+            for keys in combinations(synthetic.CORRECTED_KEYS, size):
+                for reported in (False, True):
+                    with self.subTest(keys=keys, reported=reported), tempfile.TemporaryDirectory() as directory:
+                        root = Path(directory) / "eval-v9"
+                        record = _synthetic_case(category="treatment")
+                        relation = cast(dict[str, object], cast(dict[str, object], record["expected"])["relation"])
+                        gold = cast(list[dict[str, object]], record["gold"])[0]
+                        relation["actor"] = cast(int, gold["cluster"]) + 1 if reported else gold["source_id"]
+                        drafted = {
+                            "verb": next(value for value in TREATMENT_SIGNALS if value != relation["verb"]),
+                            "qualifier": next(value for value in QUALIFIERS if value != relation["qualifier"]),
+                            "actor": gold["source_id"] if reported else cast(int, gold["cluster"]) + 1,
+                        }
+                        cast(dict[str, object], record["review"])["corrected"] = {key: drafted[key] for key in keys}
+                        relative = synthetic.case_path("treatment")
+                        self.assertEqual(case_findings(record, relative, 7, ("ca6",)), ())
+                        _write(root, relative, synthetic.case_line(record).rstrip("\n"))
+                        result = load_set(root, ("ca6",))
+                        self.assertTrue(result.ok, result.findings)
+                        assert result.loaded is not None
+                        self.assertEqual(result.loaded.cases_by_id[cast(str, record["id"])], record)
+
+    def test_corrected_review_is_for_synthetic_treatment_alone(self) -> None:
+        records = [_synthetic_case(category=category) for category in synthetic.PLANNED_COUNTS if category != "treatment"]
+        records.append(_research_qa_case(category="treatment"))
+        for record in records:
+            with self.subTest(category=record["category"], labels=record["labels"]):
+                cast(dict[str, object], record["review"])["corrected"] = {"actor": "fictional/drafted-source"}
+                self.assert_refused(record, "review keys or order")
+
+    def test_corrected_review_requires_a_nonempty_ordered_key_subset(self) -> None:
+        values: tuple[object, ...] = (
+            None, [], SENTINEL, {},
+            {"actor": "fictional/drafted-source", "verb": TREATMENT_SIGNALS[0]},
+            *({key: SENTINEL} for key in synthetic.RELATION_KEYS if key not in synthetic.CORRECTED_KEYS),
+            {"extra": SENTINEL},
+        )
+        for corrected in values:
+            with self.subTest(corrected=corrected):
+                record = _synthetic_case(category="treatment")
+                cast(dict[str, object], record["review"])["corrected"] = corrected
+                self.assert_refused(record, "review.corrected keys")
+        record = _synthetic_case(category="treatment")
+        review = cast(dict[str, object], record["review"])
+        record["review"] = {"corrected": {"actor": "fictional/drafted-source"}, **review}
+        self.assert_refused(record, "review keys or order")
+
+    def test_corrected_review_values_are_in_vocabulary_without_value_diagnostics(self) -> None:
+        value: object
+        for key in synthetic.CORRECTED_KEYS:
+            for value in (None, SENTINEL, "", True, False, 0, -1, 1.5, [], {}):
+                with self.subTest(key=key, value=value):
+                    record = _synthetic_case(category="treatment")
+                    cast(dict[str, object], record["review"])["corrected"] = {key: value}
+                    self.assert_refused(record, f"review.corrected.{key}")
+                    findings = case_findings(record, synthetic.case_path("treatment"), 7, ("ca6",))
+                    self.assertEqual(tuple(finding.rule for finding in findings), (f"review.corrected.{key}",))
+
+    def test_corrected_review_drafted_values_must_differ_from_the_relation(self) -> None:
+        for key in synthetic.CORRECTED_KEYS:
+            for reported in (False, True):
+                with self.subTest(key=key, reported=reported):
+                    record = _synthetic_case(category="treatment")
+                    relation = cast(dict[str, object], cast(dict[str, object], record["expected"])["relation"])
+                    gold = cast(list[dict[str, object]], record["gold"])[0]
+                    relation["actor"] = cast(int, gold["cluster"]) + 1 if reported else gold["source_id"]
+                    cast(dict[str, object], record["review"])["corrected"] = {key: relation[key]}
+                    self.assert_refused(record, f"review.corrected.{key} equals the relation")
+                    findings = case_findings(record, synthetic.case_path("treatment"), 7, ("ca6",))
+                    self.assertEqual(tuple(finding.rule for finding in findings), (f"review.corrected.{key} equals the relation",))
+
+    def test_treatment_relation_keys_are_required_exact_and_ordered(self) -> None:
+        for mutation in ("missing", "not-mapping", "reverse", "extra", *synthetic.RELATION_KEYS):
+            with self.subTest(mutation=mutation):
+                record = _synthetic_case(category="treatment")
+                expected = cast(dict[str, object], record["expected"])
+                relation = cast(dict[str, object], expected["relation"])
+                if mutation == "missing":
+                    del expected["relation"]
+                elif mutation == "not-mapping":
+                    expected["relation"] = SENTINEL
+                elif mutation == "reverse":
+                    expected["relation"] = dict(reversed(tuple(relation.items())))
+                elif mutation == "extra":
+                    relation["extra"] = SENTINEL
+                else:
+                    del relation[mutation]
+                findings = case_findings(record, synthetic.case_path("treatment"), 7, ("ca6",))
+                self.assertEqual(tuple(finding.rule for finding in findings),
+                                 ("expected keys or order", "expected.relation") if mutation == "missing"
+                                 else ("expected.relation",))
+                self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in findings))
+
+    def test_treatment_relation_values_name_only_the_key_in_each_finding(self) -> None:
+        value: object
+        for key in synthetic.RELATION_KEYS:
+            for value in (None, "", SENTINEL, 0, -1, True, False, 1.5, [], {}):
+                with self.subTest(key=key, value=value):
+                    record = _synthetic_case(category="treatment")
+                    relation = cast(dict[str, object], cast(dict[str, object], record["expected"])["relation"])
+                    relation[key] = value
+                    relative = synthetic.case_path("treatment")
+                    findings = case_findings(record, relative, 7, ("ca6",))
+                    self.assertEqual(tuple(finding.rule for finding in findings), (f"expected.relation.{key}",))
+                    self.assertTrue(all(finding.file == relative and finding.id == record["id"] and finding.line == 7
+                                        and finding.fix for finding in findings))
+                    self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in findings))
+
+    def test_treatment_relation_accepts_each_record_vocabulary(self) -> None:
+        for key, values in (("standing", SECTION_TYPES), ("verb", TREATMENT_SIGNALS), ("qualifier", QUALIFIERS)):
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    record = _synthetic_case(category="treatment")
+                    relation = cast(dict[str, object], cast(dict[str, object], record["expected"])["relation"])
+                    relation[key] = value
+                    self.assertEqual(case_findings(record, synthetic.case_path("treatment"), 1), ())
+
+    def test_treatment_actor_loads_in_both_forms(self) -> None:
+        for reported in (False, True):
+            with self.subTest(reported=reported), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "eval-v9"
+                record = _synthetic_case(category="treatment")
+                relation = cast(dict[str, object], cast(dict[str, object], record["expected"])["relation"])
+                gold = cast(list[dict[str, object]], record["gold"])[0]
+                relation["actor"] = cast(int, gold["cluster"]) + 1 if reported else gold["source_id"]
+                relative = synthetic.case_path("treatment")
+                self.assertEqual(case_findings(record, relative, 7, ("ca6",)), ())
+                _write(root, relative, synthetic.case_line(record).rstrip("\n"))
+                _write(root, "slices/demo/cases.ids", str(record["id"]))
+                result = load_set(root, ("ca6",))
+                self.assertTrue(result.ok, result.findings)
+                assert result.loaded is not None
+                self.assertEqual(result.loaded.cases_by_id[cast(str, record["id"])], record)
+
+    def test_treatment_actor_agrees_with_first_gold(self) -> None:
+        for reported in (False, True):
+            with self.subTest(reported=reported):
+                record = _synthetic_case(category="treatment")
+                relation = cast(dict[str, object], cast(dict[str, object], record["expected"])["relation"])
+                gold = cast(list[dict[str, object]], record["gold"])
+                relation["actor"] = gold[0]["cluster"] if reported else "fictional/other-source"
+                relative = synthetic.case_path("treatment")
+                findings = case_findings(record, relative, 7, ("ca6",))
+                self.assertEqual(tuple(finding.rule for finding in findings), ("expected.relation.actor",))
+                self.assertTrue(all(finding.file == relative and finding.id == record["id"] and finding.line == 7
+                                    and finding.fix for finding in findings))
+                self.assertNotIn(str(relation["actor"]), "\n".join(finding.text() for finding in findings))
+                # A later gold entry cannot make the first entry's actor agree.
+                gold.append(dict(gold[0], cluster=999, source_id="fictional/other-source"))
+                cast(list[object], cast(dict[str, object], record["expected"])["must_cite"]).append("fictional/other-source")
+                self.assertEqual(tuple(finding.rule for finding in case_findings(record, relative, 7)),
+                                 ("expected.relation.actor",))
+
+    def test_treatment_relation_agrees_with_first_gold_without_duplicate_malformed_findings(self) -> None:
+        for key, gold_key, mismatch, malformed in (
+            ("citing", "source_id", "fictional/other-source", SENTINEL),
+            ("cited", "cluster", 999, False),
+        ):
+            with self.subTest(key=key):
+                record = _synthetic_case(category="treatment")
+                relation = cast(dict[str, object], cast(dict[str, object], record["expected"])["relation"])
+                relation[key] = mismatch
+                findings = case_findings(record, synthetic.case_path("treatment"), 7)
+                self.assertEqual(tuple(finding.rule for finding in findings), (f"expected.relation.{key}",))
+                self.assertNotIn(str(mismatch), "\n".join(finding.text() for finding in findings))
+                # An invalid gold field owns its grammar error; no relation mismatch follows it.
+                record = _synthetic_case(category="treatment")
+                gold = cast(list[dict[str, object]], record["gold"])
+                gold[0][gold_key] = malformed
+                findings = case_findings(record, synthetic.case_path("treatment"), 7)
+                self.assertTrue(any(finding.rule.startswith(f"gold[1].{gold_key}") for finding in findings))
+                self.assertFalse(any(finding.rule.startswith("expected.relation") for finding in findings))
+                self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in findings))
+
+    def test_new_shape_refusals_locate_file_id_and_line_in_loader(self) -> None:
+        for category, key in (("treatment", "state"), ("section-attribution", "section_type")):
+            with self.subTest(category=category):
+                record = _synthetic_case(f"research-qa-{category}-002", category=category)
+                cast(dict[str, object], record["expected"])[key] = SENTINEL
+                relative = synthetic.case_path(category)
+                direct = case_findings(record, relative, 2, ("ca6",))
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory) / "eval-v9"
+                    _write(root, relative, synthetic.case_line(_synthetic_case(category=category))
+                           + synthetic.case_line(record).rstrip("\n"))
+                    result = load_set(root, ("ca6",))
+                self.assertIsNone(result.loaded)
+                self.assertEqual(result.findings, direct)
+                self.assertTrue(all(finding.file == relative and finding.id == record["id"] and finding.line == 2
+                                    for finding in result.findings))
+                self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in result.findings))
+
+
+class SegmenterCases(unittest.TestCase):
+    """Drawn segmenter cases and checked labels join by id."""
+
+    def test_shape_and_text_sources(self) -> None:
+        self.assertEqual(SEGMENTER_TEXT_SOURCES, TEXT_SOURCES)
+        case = _segmenter_case()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (case,))
+            result = load_set(root, ("ca6",))
+            self.assertTrue(result.ok, result.findings)
+            assert result.loaded is not None
+            self.assertEqual(result.loaded.unsigned_ids, frozenset({"segmenter-001"}))
+            self.assertEqual(result.loaded.segmenter_labels, ())
+
+    def test_shape_refusals(self) -> None:
+        changes = (
+            ("case keys or order", lambda v: v.update(question=SENTINEL)),
+            ("id pattern", lambda v: v.update(id="segmenter-01")),
+            ("branch", lambda v: v.update(branch="general")),
+            ("opinion_id", lambda v: v.update(opinion_id=0)),
+            ("court absent", lambda v: v.update(court="unknown")),
+            ("decade", lambda v: v.update(decade=2001)),
+            ("text_source", lambda v: v.update(text_source="wrong")),
+            ("labels", lambda v: v.update(labels=["other"])),
+            ("cluster_id", lambda v: v.update(cluster_id="segmenter-999")),
+            ("review.by", lambda v: v.update(review={"by": "wrong", "on": "2026-09-21"})),
+        )
+        for rule, change in changes:
+            with self.subTest(rule=rule):
+                case = _segmenter_case()
+                change(case)
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory) / "eval-v9"
+                    _write_cases(root, (case,))
+                    result = load_set(root, ("ca6",))
+                self.assertIn(rule, "\n".join(finding.rule for finding in result.findings))
+                self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in result.findings))
+
+    def test_labels_file_is_not_a_case_and_moves_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (_segmenter_case(), _segmenter_case("segmenter-002")))
+            _write(root, "slices/segmenter-300/sample.ids", "segmenter-001\nsegmenter-002")
+            before = load_set(root).loaded
+            _write_segmenter_labels(root, (_segmenter_label(),))
+            after = load_set(root).loaded
+            self.assertIsNotNone(before)
+            self.assertIsNotNone(after)
+            assert before is not None and after is not None
+            self.assertNotEqual(before.digest, after.digest)
+            self.assertEqual(after.digest, _digest_model(root))
+            self.assertEqual(tuple(after.cases_by_file), ("build-gates/cases.jsonl",))
+            self.assertEqual(after.segmenter_labels, (_segmenter_label(),))
+            self.assertEqual(after.unsigned_ids, frozenset({"segmenter-002"}))
+            selection = select_cases(after, "segmenter-300")
+            self.assertEqual(selection.counted, ("segmenter-001",))
+            self.assertEqual(selection.unsigned, ("segmenter-002",))
+            self.assertTrue(selection.takes_signoff)
+
+    def test_relational_findings_and_duplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (_segmenter_case(), json.loads(_case("extraction-001"))))
+            _write_segmenter_labels(root, (
+                _segmenter_label("segmenter-999"),
+                _segmenter_label("segmenter-001"),
+                _segmenter_label("segmenter-001"),
+            ))
+            result = load_set(root)
+            self.assertEqual(
+                tuple((f.line, f.rule) for f in result.findings if f.file == segmenter_labels.LABELS_PATH.as_posix()),
+                ((1, "case_id names no case"), (3, "case_id appears more than once")),
+            )
+            other = _segmenter_case("segmenter-002")
+            other["category"] = "other"
+            _write_cases(root, (_segmenter_case(), other))
+            _write_segmenter_labels(root, (_segmenter_label("segmenter-002"),))
+            segmenter_shape = SHAPE_REGISTRY[("build-gates", "segmenter-300")]
+            other_shape = ShapeSpec(
+                "build-gates", "other", segmenter_shape.base_keys,
+                {"suite": "build-gates", "category": "other", "branch": "legal"},
+                segmenter_shape.id_pattern, segmenter_shape.cluster_pattern,
+                segmenter_shape.review_keys,
+            )
+            with patch.dict(SHAPE_REGISTRY, {("build-gates", "other"): other_shape}):
+                wrong_shape = load_set(root)
+            self.assertIn("case_id names a non-segmenter case", tuple(f.rule for f in wrong_shape.findings))
+
+    def test_superseding_correction_keeps_old_label_inert(self) -> None:
+        old = _segmenter_case()
+        new = _segmenter_case("segmenter-002")
+        new["supersedes"] = "segmenter-001"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_cases(root, (old, new))
+            _write_segmenter_labels(root, (_segmenter_label(), _segmenter_label("segmenter-002")))
+            _write(root, "slices/segmenter-300/sample.ids", "segmenter-001\nsegmenter-002")
+            result = load_set(root, ("ca6",))
+            self.assertTrue(result.ok, result.findings)
+            assert result.loaded is not None
+            loaded = result.loaded
+            self.assertEqual(loaded.active_ids, ("segmenter-002",))
+            self.assertEqual(select_cases(loaded, "segmenter-300").counted, ("segmenter-002",))
+            self.assertEqual(len(loaded.segmenter_labels), 2)
+            self.assertEqual(loaded.unsigned_ids, frozenset())
 
 
 class ShapeRefusals(unittest.TestCase):

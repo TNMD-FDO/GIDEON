@@ -34,7 +34,9 @@ Two records yield no query: `HARV-014`, a prompt-writing request, and `HARV-017`
 
 ## Where grades come from
 
-Grades come through the **grading kit**: a **pool** of candidate passages goes in, one **packet** per query per grader comes out, the graders return small **grades files**, and the intake appends the **judgments file** beside this page. The pools come from slice 3's sample index; until it exists the kit is exercised over an invented fixture. Packets, their manifest, and returned grades files are built **outside any checkout** and are never committed — the one committed product is the judgments file.
+Grades come through the **grading kit**: a **pool** of candidate passages goes in, one **packet** per query per grader comes out, the graders return small **grades files**, and the intake appends the **judgments file** beside this page. The pools come from a generation of either stack through the pool builder below; the kit's own tests run over an invented fixture. Packets, their manifest, and returned grades files are built **outside any checkout** and are never committed — the one committed product is the judgments file.
+
+The export omits the committed judgments file along with the queries it names. A public tree keeps this page and omits both files.
 
 A passage is identified by its **gold-evidence coordinates** — source id,
 canonical-text SHA-256, and a code-point offset range — and never by a chunk id,
@@ -42,7 +44,23 @@ because the corpus is later re-chunked and a grade must survive that change.
 
 ### The pool file
 
-The contract slice 3's pool builder writes to: UTF-8 JSONL kept outside the checkout, one line per query, keys `query_id` and `passages` and no others. Each passage carries `source_id`, `sha256`, `start`, `end`, `caption`, `text`, and an optional `provenance` object. `provenance` is where a pool may keep a passage's legs, ranks, and scores; the builder checks only that it is an object and never reads into it, which is the mechanism behind "no packet shows a score, a rank, or which leg found a passage".
+The contract the pool builder writes to: UTF-8 JSONL kept outside the checkout, one line per query, keys `query_id` and `passages` and no others. Each passage carries `source_id`, `sha256`, `start`, `end`, `caption`, `text`, and an optional `provenance` object. `provenance` is where a pool may keep a passage's legs, ranks, and scores; the packet builder checks only that it is an object and never reads into it, which is the mechanism behind "no packet shows a score, a rank, or which leg found a passage".
+
+The pool builder runs on the box, as root, from a checkout — under the default `--stack ci` one the CI sibling's worker mounts; under `--stack production` production's worker must be healthy and able to import the pool leg:
+
+```
+sudo python3 -B -m tools.judgments.pool <generation> [--stack production] --out <dir>
+```
+
+It reads the named generation in the chosen stack's record and queries it three ways for every active query: a dense query with the release's retrieval instruction, a lexical query, and the controlling leg, the dense query filtered to the site's home courts and the Supreme Court. A query's stated jurisdiction narrows every leg to its courts, a state's high court widened to that state's appellate courts, and the Supreme Court always kept. The pool is the top ten dense, the top ten lexical, and the top five controlling passages, deduplicated by coordinates, each passage's `provenance` naming every leg that found it with that leg's rank and score. Into the empty output directory it writes `pool.jsonl`, the three ranked lists below, and a content-free `summary.json`; a query no leg answers is left out of the pool and written to the ranked lists with an empty list.
+
+A grader who already graded a query against one pool takes the rest of a fuller pool as a top-up, run from a checkout without root:
+
+```
+python3 -m tools.judgments.topup <full pool> <seen pool> --query <id> [--query <id> …] --out <file>
+```
+
+For each named query, active and present in both pools, it writes the full pool's passages whose coordinates the seen pool lacks, in the full pool's order with their `provenance`, as one pool-file line; a query with nothing new gets no line. The output is an absent file outside the checkout, and the packet builder reads it as any pool file. A top-up's packets are built with an `--assign` per query, naming the grader who graded it before, so the deal never hands it to someone else.
 
 The file is checked whole, every finding reported at once, each located by
 line, query id, and passage ordinal alone: the query id is a known active id
@@ -74,6 +92,8 @@ What comes back is `grades-<query id>-<role id>.txt`: a first line `packet: <que
 
 A (query, coordinates, grader) triple appears once, and there is at most one `primary` and one `second` line per (query, coordinates). A line carries nothing of a passage, a question, or a person. A grade is never edited: the supersede rule governs, and the first correction needed opens a ticket that adds a superseding form.
 
+`tests/test_judgments_file.py` pins every committed line by prefix. `PINNED_PREFIXES` holds one pair per successful intake run with the file's line count and the SHA-256 of that many leading lines.
+
 Agreement is Cohen's κ, unweighted over the four grades and again with grades collapsed at relevant = grade ≥ 2 (recall@50's line), primary against second, pooled over every passage both graded. It is computed from the file's own lines, so it is recomputable at any time.
 
 ### Building packets, for a CSA
@@ -92,6 +112,18 @@ split evenly, `chu-written` queries dealt first to the CHU attorneys, and
 then the queries with and without a pool, the packets per grader, and the
 double-graded query ids — ids and counts only, never a question or a passage.
 
+Three optional, repeatable flags shape the deal:
+
+- `--skip <query id>` leaves a pooled query out of every packet and the manifest, for a query already graded elsewhere.
+- `--assign <query id>=<role id>` gives a query to a named grader, outside the even split and the second-reader draw.
+- `--second <query id>=<role id>` names a second reader for an assigned query; the second reader must be someone other than the assigned grader.
+
+When any of them is given, the summary adds the skipped ids and the assigned primaries and seconds. A top-up run names every query and its grader, for example:
+
+```text
+python3 -m tools.judgments.packets <top-up file> --out <dir> --grader CHU-attorney-1 --grader CHU-attorney-2 --grader TRAD-attorney-1 --grader TRAD-attorney-2 --assign judgments-008=CHU-attorney-1 --second judgments-008=TRAD-attorney-1
+```
+
 The refusals, each printed with its fix:
 
 - **the pool file is inside the checkout**, **cannot be read**, or **is not UTF-8** — move it outside and save it as UTF-8.
@@ -99,6 +131,8 @@ The refusals, each printed with its fix:
 - **a grader role id is malformed**, **repeated**, or **not an attorney role id** — give unique CHU and TRAD attorney role ids.
 - **the grader roster lacks a CHU attorney** or **lacks a TRAD attorney** — add one of the missing unit.
 - **the pool has findings** — every finding is printed above the refusal with its line, query id, and passage ordinal; correct the pool file and run again.
+- **a `--skip`, `--assign`, or `--second` is malformed, repeated, names a grader not in the roster, or conflicts with another** (a skipped query assigned, a second without an assignment, a second the same as the primary) — give each query at most one skip, one assignment, and one other second reader.
+- **a named query has no pool line**, or **no pooled query remains after `--skip`** — name only queries the pool holds, and leave at least one to build.
 
 Give each grader their own folder and the instruction page with it. Keep the manifest: the intake cannot join grades without it.
 
@@ -124,11 +158,15 @@ The refusals, each naming the packet by query id and role id and carrying ordina
 
 A successful run appends lines ordered by query id, grader, then coordinates, and prints the count appended, the file's line count and SHA-256, and both κ lines with their pair count, query count, and the role ids that contributed pairs. Where there is no pair, or no variation, the line says so in words and prints no number.
 
+Append the summary's file line count and SHA-256 as a pair in `PINNED_PREFIXES` in `tests/test_judgments_file.py`, after the earlier pairs and in the same commit as the appended grades. Then refill the CI sibling's sample with `index build caselaw --sample` so it holds the judged documents as gold. Check the `gold` row for the number present, any missing documents, and any changed hashes.
+
 ## What the grades measure
 
 ### The ranked list
 
-The contract slice 3's retrieval driver writes to, and the door this suite is
+The contract the pool builder writes to, one file per leg — `ranked-dense.jsonl`,
+`ranked-lexical.jsonl`, and `ranked-controlling.jsonl`, each the leg's top fifty —
+and the door this suite is
 scored through until `/turn` with `stop_after: retrieve` arrives (slice 4). It
 mirrors the pool file less everything a packet needed: UTF-8 JSONL kept outside
 the checkout and never committed, one line per query, keys `query_id` and
@@ -145,7 +183,18 @@ query. A list may be empty. Length is never bounded — the metrics read the fir
 fifty — and the run reports the file's SHA-256, which the run row keeps beside
 the definition id.
 
-Run it with `gideon eval run --slice judgments --ranked <file>`.
+Run it with `gideon eval run --slice judgments --ranked <file> --generation <name>`,
+once per leg's file, adding `--stack ci` when the file was drawn from the CI
+sibling. The run needs root and the record, because it scores the file against
+the generation it was drawn from: it reads that generation's manifest, and an
+entry the manifest does not hold fails the run. The file names no generation,
+so the pairing is kept by procedure. The pool builder writes a `summary.json`
+beside the ranked files naming the stack, the generation, and each file's
+SHA-256; take `--stack` and `--generation` from it, and compare the SHA-256 the
+run's `ranked` row prints with the summary's entry for the leg. The check
+against the manifest cannot do this alone, since two generations holding the
+same documents under the same hashes, such as two arms built over one sample,
+pass each other's files.
 
 ### The metrics, `judgments@1`
 
@@ -196,19 +245,117 @@ defined and prints that count, so the three populations differ at those edges.
 **Below twenty-five judged queries** the set detects regressions and ranks
 nothing, which the run's summary says whenever it applies.
 
-**Two known limits, stated and not solved.** A chunk that swallows two graded
+**Three known limits under `judgments@1`.** A chunk that swallows two graded
 passages earns the higher grade alone, so a large-chunk arm cannot reach 1.0 on
 such a query; the gold-span crossing rate is the companion figure to read beside
 it. And a judged passage whose canonical text the index under test does not hold
 reads as not retrieved, since a ranked list states nothing about what that index
 holds: it deflates recall@50 and nDCG@10 without a word. That bites at a corpus
 bump or a canonicalizer change, not at Phase A, whose pools are drawn from the
-very index its arms are scored on. The drop rule arrives with the input that
-can prove absence, as this definition's next `@N`.
+very index its arms are scored on; `judgments@2` removes it. And a chunk wholly
+inside a graded passage meets it at the passage's grade even when the chunk
+omits the sentence that earned it, so a small-target arm can be paid for
+geometry rather than evidence; a sample of such hits is read by hand before the
+target is decided (the grilling session of 2026-10-16).
+
+### The metrics, `judgments@2`
+
+The current definition, and the one every run computes. Its one home is the
+docstring of `gideon/evaluation/rankmetrics2.py`. It is `judgments@1` with the
+generation's manifest as a second input, the manifest mapping each source id to
+the one canonical-text SHA-256 the generation holds for it. Meets, crediting,
+the three figures, and their depths and thresholds are `@1`'s, so with nothing
+dropped every figure equals `@1`'s. A run recorded under one definition is
+never compared with a run under the other.
+
+**Held and dropped.** A judged passage is held when the manifest maps its
+`source_id` to its own `sha256`, and dropped otherwise: *absent* when the
+manifest has no row for the id, *changed* when it holds the id under another
+hash. Both kinds drop, and each is reported. The unit is the passage, so two
+spans of one changed document are two drops, and a document judged under two
+hashes keeps the passages whose hash the manifest carries. The `gold-drop`
+slice counts such a document dropped once, because it asks whether the
+generation holds the set's gold documents, while this slice asks what each
+query can still be scored on.
+
+**The figures over held passages.** A query's three figures are computed over
+its held passages alone, so the ideal ranking and recall's denominator count
+held passages and a passage no retriever over that generation could return
+does not count against it. A judged query with no held passage is a
+**dropped query**: null on all three figures, in no mean, and listed. The floor
+of twenty-five counts judged queries with at least one held passage.
+
+**The report.** After the means, one line gives the dropped-passage count, its
+absent and changed split, and the number of queries touched; one line per
+touched query gives its id and each dropped passage as
+`<source id>@<sha256>:<start>-<end>`; one line lists the dropped queries. Each
+result row carries `dropped_passages`, the `dropped` list of those strings, and
+`foreign_ranked`, and its `relevant_passages` counts held passages. Drops are
+reported and never gated.
+
+**A foreign entry.** A ranked entry whose `source_id` and `sha256` the manifest
+does not carry, at any rank, proves the file was not drawn from that
+generation. Its query is not scored, its row fails, and so does the run, as an
+input error and never a metric; the report lists the query ids with the count.
+
+**The limit that remains** is `@1`'s first and third: a chunk that swallows two
+graded passages, and a chunk inside a passage paid at its grade.
 
 The figures are reported and compared paired, and **never gated**. The slice's
-own verdict is coverage alone: it passes when every judged query was scored,
-and fails when one has no ranked list.
+own verdict is coverage and input validity: it passes when every judged query
+has a ranked list and every ranked entry is held by the generation, a dropped
+query passing with its null figures, and fails when a judged query has no
+ranked list or a list holds a foreign entry.
+
+### The model assessor
+
+The model assessor supplements the Hole@10 report with relevance grades for
+unjudged passages. It also grades passages attorneys already judged so the run
+can measure disagreement on exact matches. Model grades stay in a separate
+assessments file, and the judgments file holds attorney grades. Grading packets,
+including supplementary packets, draw from a pool file alone, so attorneys
+receive the passages without the model's grades.
+
+On the server, run the assessor from a checkout with the grading kit. Give it
+one or more pool files and an empty output directory, all outside the checkout.
+
+```text
+sudo python3 -B -m tools.judgments.assess <pool file> … --out <dir> [--prior <dir>] [--seed <int>]
+```
+
+The output directory holds `journal.jsonl` with the grades and reasons, readable
+by its owner alone, `assessments.jsonl` with the grades and coordinates, and
+`summary.json` with counts, costs, and digests. The assessments file is written
+when the journal holds a grade. Use `--prior` with a previous output directory
+to carry forward its journal into a new run; a passage it holds is not graded
+again.
+
+A grade whose first reply runs out its token reserve unfinished is asked once
+more, sampled at the generator's thinking-mode settings under a seed: `0` by
+default, or the one `--seed` names. Before grading, the assessor checks those
+settings against the running snapshot's `generation_config.json`. A retried
+grade's journal line ends with its `retry_seed`, and `summary.json` counts the
+retried grades. A grade still unfinished after its retry fails, and the
+printed fix names `--seed <another integer>` for the next run.
+
+The human core is graded once, from the pool files the attorneys' packets were
+built from, into a directory of its own. Every later arm starts from that core
+and never from another arm's directory, so each arm's disagreement is over the
+same attorney grades. An arm is then its pool file over the core, grading its
+holes alone, and its ranked list scored with the assessments file that run
+wrote:
+
+```text
+sudo python3 -B -m tools.judgments.assess <arm pool file> --out <arm dir> --prior <core dir> --holes-only
+sudo python3 -B -m gideon eval run --slice judgments --ranked <arm ranked file> --assessed <arm dir>/assessments.jsonl --generation <arm generation>
+```
+
+The `--assessed` flag adds to the ranked-list run above. The two
+lines below Hole@10 report assessed and unassessed hole counts, the distribution
+of grades among assessed holes, and the disagreement rate and Cohen's κ against
+attorney grades on the four-grade and relevant-or-irrelevant scales. The run
+computes its metrics and verdict from the ranked list, attorney grades, and
+generation manifest.
 
 ## The intake, for a CSA
 

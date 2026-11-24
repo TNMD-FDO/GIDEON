@@ -9,7 +9,7 @@ import subprocess
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
@@ -24,48 +24,42 @@ from gideon.host import (
     nogpu,
     owui,
     owuiturn,
+    report,
     secrets,
     site,
     stack,
     tls,
 )
 from gideon.host import audit as audit_module
-from gideon.host.render.engine import (
-    ENGINE_PORT,
-    ENGINE_SECRET_NAME,
-    ENGINE_SERVICE_NAME,
-)
+from gideon.host.render.engine import EMBED, GENERATOR, ModelServerMember
 from gideon.host.render.owui import (
     EVAL_IDENTITY,
     EVAL_PASSWORD_SECRET,
-    GENERAL_PRESET_ID,
+    GENERAL_MODEL_ID,
 )
 from gideon.host.report import Problem, StageResult, print_stage
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
 _SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
-_ROOT_FIX: Final[str] = "Run sudo python3 -m gideon engine verify."
-_APPLY_FIX: Final[str] = "Run sudo python3 -m gideon apply, then retry."
-_SAMPLE_FIX: Final[str] = (
-    "Edit eval/engine-verify/sample.yaml, then re-run sudo python3 -m gideon engine verify."
-)
 _FRONTEND_DELETE_FIX: Final[str] = (
     "Check the eval account's chat list in the frontend, then retry."
 )
-_MODELS_FIX: Final[str] = "Edit models.lock, then re-run sudo python3 -m gideon engine verify."
-_FILLER_FIX: Final[str] = (
-    "Adjust needle.filler in eval/engine-verify/sample.yaml to a paragraph the engine "
-    "tokenizes to a steady count, then re-run sudo python3 -m gideon engine verify."
-)
 # curl's own diagnostic is safe to show (never a response body); one line, bounded.
 _STDERR_LIMIT: Final[int] = 200
+
+# exempt: the pinned frontend permits one account fifteen sign-in attempts in
+# a rolling window. This bounds GIDEON's widest batch of engine sequences;
+# correct it when the frontend pin's window changes.
+CONCURRENT_SESSIONS_CEILING: Final[int] = 15
 
 # exempt: acceptance bounds, starting values corrected by measurement.  The
 # smoke is a bounded operator check; the timing is not a pass threshold.
 SMOKE_TIMEOUT_SECONDS: Final[int] = 120
 # exempt: acceptance bounds.  Host.run must outlive curl's bound.
 RUN_TIMEOUT_MARGIN_SECONDS: Final[int] = 15
+# exempt: acceptance bounds. The in-container process argv read bound.
+SEQUENCE_CAP_TIMEOUT_SECONDS: Final[int] = 5
 # The nominal needle lengths (32k, 128k, 256k): a product decision, not a starting value.
 NEEDLE_LENGTHS: Final[tuple[int, ...]] = (32_768, 131_072, 262_144)
 # exempt: acceptance bounds.  The bounded recall answer reserve.
@@ -80,12 +74,21 @@ NEEDLE_MIN_FILL: Final[float] = 0.97
 NEEDLE_SIZING_ROUNDS: Final[int] = 6
 # exempt: acceptance bounds.  Tokenization request bound.
 TOKENIZE_TIMEOUT_SECONDS: Final[int] = 60
+# exempt: acceptance bounds. The embedding vectors request bound.
+EMBED_VECTORS_TIMEOUT_SECONDS: Final[int] = 60
+# exempt: acceptance bounds. The embedding throughput request bound.
+EMBED_THROUGHPUT_TIMEOUT_SECONDS: Final[int] = 120
+# exempt: acceptance bounds. The unit-vector norm tolerance.
+EMBED_NORM_TOLERANCE: Final[float] = 1e-3
 # exempt: acceptance bounds.  Per-needle request bound.
 NEEDLE_TIMEOUT_SECONDS: Final[int] = 600
 # exempt: acceptance bounds.  The structured-output request bound.
 STRUCTURED_TIMEOUT_SECONDS: Final[int] = 180
 # exempt: acceptance bounds.  The reasoning and JSON answer reserve.
 STRUCTURED_MAX_TOKENS: Final[int] = 2048
+# exempt: acceptance bounds.  The attempts a gate row may send for a sample
+# that proved nothing.
+SAMPLE_ATTEMPTS: Final[int] = 3
 # exempt: acceptance bounds. The starting value is
 # gideon.evaluation.turns.run's TURN_TIMEOUT_SECONDS; a measured positive took
 # 245 s of thinking.
@@ -99,7 +102,7 @@ FRONTEND_ROW_PREFIX: Final[str] = "frontend-"
 # the smoke's small request measures its first byte as the stream's first chunk.
 ENGINE_CURL_SCRIPT: Final[str] = r'''set -eu
 if [ -z "${1:-}" ] || [ ! -s "$1" ]; then
-    echo "engine API key secret file is missing or empty" >&2
+    echo "$4 secret file is missing or empty" >&2
     exit 99
 fi
 umask 077
@@ -164,11 +167,22 @@ class CheckOutcome:
 
 @dataclass(frozen=True, slots=True)
 class EngineTarget:
-    """The selected engine profile, served model, and context window."""
+    """The selected engine profile, served model, window, and sequence capacity."""
 
     profile_name: str
     served_model_name: str
     window: int
+    max_num_seqs: int | None = field(default=None, kw_only=True)
+    client_reserve_seqs: int = field(default=0, kw_only=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _EmbedTarget:
+    """The embedding pin's served name and its selected vector space."""
+
+    served_name: str
+    dimensions: int
+    space_id: str
 
 
 def _failed(name: str, detail: str, fix: str) -> StageResult:
@@ -181,23 +195,64 @@ def _failed_reply(problem: Problem) -> EngineReply:
     return EngineReply(None, "", None, (), False, None, None, problem)
 
 
-def _engine_fix(rendered_dir: PathLike) -> str:
+def _root_fix() -> str:
+    return f"Run {report.command('engine verify')}."
+
+
+def _apply_fix() -> str:
+    return f"Run {report.command('apply')}, then retry."
+
+
+def _sample_fix() -> str:
+    verify = report.command("engine verify")
+    return f"Edit eval/engine-verify/sample.yaml, then re-run {verify}."
+
+
+def _models_fix() -> str:
+    verify = report.command("engine verify")
+    return f"Edit models.lock, then re-run {verify}."
+
+
+def _filler_fix() -> str:
+    verify = report.command("engine verify")
     return (
-        f"Do not go live on this engine. Run {stack.logs_fix(rendered_dir, ENGINE_SERVICE_NAME)}, "
-        "revert the driver or engine change, then re-run sudo python3 -m gideon engine verify."
+        "Adjust needle.filler in eval/engine-verify/sample.yaml to a paragraph the engine "
+        f"tokenizes to a steady count, then re-run {verify}."
+    )
+
+
+def _engine_fix(rendered_dir: PathLike, member: ModelServerMember) -> str:
+    verify = report.command("engine verify")
+    return (
+        f"Do not go live on this {member.words}. "
+        f"Run {stack.logs_fix(rendered_dir, member.service_name)}, "
+        f"revert the driver or {member.words} change, then re-run {verify}."
     )
 
 
 def _frontend_fix(rendered_dir: PathLike) -> str:
+    apply_command = report.command("apply")
+    verify = report.command("engine verify")
     return (
-        "Do not go live on this frontend. Run sudo python3 -m gideon apply "
-        "(which pushes the guardrail Function and reads it back); "
+        f"Do not go live on this frontend. Run {apply_command} "
+        "(which renders the frontend's connection to General's service and "
+        "syncs General's model record); "
         f"then read the frontend logs with {stack.logs_fix(rendered_dir, 'open-webui')}; "
-        "then re-run sudo python3 -m gideon engine verify."
+        f"then re-run {verify}."
     )
 
 
-def _rendered_has_engine(io: Host, rendered_dir: PathLike) -> bool | str:
+def _decline_fix() -> str:
+    verify = report.command("engine verify")
+    return (
+        f"Run {verify} by hand; when the model declines on every run, "
+        "supersede the case under a new id as eval/engine-verify/README.md says."
+    )
+
+
+def _rendered_has_model_server(
+    io: Host, rendered_dir: PathLike, member: ModelServerMember
+) -> bool | str:
     compose_path = Path(rendered_dir) / "compose.yaml"
     try:
         document = yaml.safe_load(io.read_text(compose_path))
@@ -210,15 +265,17 @@ def _rendered_has_engine(io: Host, rendered_dir: PathLike) -> bool | str:
     services = document.get("services")
     if not isinstance(services, Mapping):
         return "rendered Compose file has no services map"
-    return ENGINE_SERVICE_NAME in services
+    return member.service_name in services
 
 
-def _response_problem(rendered_dir: PathLike, detail: str) -> Problem:
-    return Problem(detail, _engine_fix(rendered_dir))
+def _response_problem(
+    rendered_dir: PathLike, member: ModelServerMember, detail: str
+) -> Problem:
+    return Problem(detail, _engine_fix(rendered_dir, member))
 
 
 def _body_from_response(
-    body_text: str, rendered_dir: PathLike
+    body_text: str, rendered_dir: PathLike, member: ModelServerMember
 ) -> tuple[object | None, tuple[Mapping[str, object], ...], bool, Problem | None]:
     lines = body_text.splitlines()
     is_sse = any(line.startswith("data:") for line in lines)
@@ -239,14 +296,14 @@ def _body_from_response(
                     None,
                     (),
                     done,
-                    _response_problem(rendered_dir, "engine response SSE payload is invalid"),
+                    _response_problem(rendered_dir, member, f"{member.words} response SSE payload is invalid"),
                 )
             if not isinstance(parsed, Mapping):
                 return (
                     None,
                     (),
                     done,
-                    _response_problem(rendered_dir, "engine response SSE payload is not a mapping"),
+                    _response_problem(rendered_dir, member, f"{member.words} response SSE payload is not a mapping"),
                 )
             events.append(parsed)
         return None, tuple(events), done, None
@@ -260,26 +317,26 @@ def _body_from_response(
             None,
             (),
             False,
-            _response_problem(rendered_dir, "engine response body is not valid JSON"),
+            _response_problem(rendered_dir, member, f"{member.words} response body is not valid JSON"),
         )
     return parsed_body, (), False, None
 
 
 def _reply_from_output(
-    stdout: str, rendered_dir: PathLike
+    stdout: str, rendered_dir: PathLike, member: ModelServerMember
 ) -> EngineReply:
     marker_lines = tuple(_MARKER_LINE_RE.finditer(stdout))
     if not marker_lines:
-        return _failed_reply(_response_problem(rendered_dir, "engine response is missing its timing marker"))
+        return _failed_reply(_response_problem(rendered_dir, member, f"{member.words} response is missing its timing marker"))
     marker_line = marker_lines[-1]
     marker = _MARKER_RE.fullmatch(marker_line.group(0))
     if marker is None:
-        return _failed_reply(_response_problem(rendered_dir, "engine response has an unparsable timing marker"))
+        return _failed_reply(_response_problem(rendered_dir, member, f"{member.words} response has an unparsable timing marker"))
     status = int(marker.group("status"))
     first_byte = float(marker.group("first"))
     elapsed = float(marker.group("elapsed"))
     body_text = stdout[: marker_line.start()].rstrip("\r\n")
-    parsed_body, events, done, problem = _body_from_response(body_text, rendered_dir)
+    parsed_body, events, done, problem = _body_from_response(body_text, rendered_dir, member)
     return EngineReply(
         status,
         body_text,
@@ -292,26 +349,28 @@ def _reply_from_output(
     )
 
 
-def call_engine(
+def call_model_server(
     io: Host,
     rendered_dir: PathLike,
+    member: ModelServerMember,
     *,
     path: str,
     body: Mapping[str, object],
     max_time: int,
 ) -> EngineReply:
-    """Call one engine endpoint from inside the engine's Compose network."""
+    """Call one model server endpoint from inside its Compose network."""
 
     argv = stack.exec_argv(
         rendered_dir,
-        ENGINE_SERVICE_NAME,
+        member.service_name,
         "sh",
         "-c",
         ENGINE_CURL_SCRIPT,
         "gideon-engine-verify",
-        f"/run/secrets/{ENGINE_SECRET_NAME}",
-        f"http://{ENGINE_SERVICE_NAME}:{ENGINE_PORT}{path}",
+        f"/run/secrets/{member.secret_name}",
+        f"http://{member.service_name}:{member.port}{path}",
         str(max_time),
+        member.key_file_words,
     )
     try:
         result = io.run(
@@ -320,16 +379,94 @@ def call_engine(
             timeout=max_time + RUN_TIMEOUT_MARGIN_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        return _failed_reply(_response_problem(rendered_dir, "engine request failed: TimeoutExpired"))
+        return _failed_reply(_response_problem(rendered_dir, member, f"{member.words} request failed: TimeoutExpired"))
     except OSError:
-        return _failed_reply(_response_problem(rendered_dir, "engine request failed: OSError"))
+        return _failed_reply(_response_problem(rendered_dir, member, f"{member.words} request failed: OSError"))
     if result.returncode != 0:
-        detail = f"engine request failed: non-zero exit {result.returncode}"
+        detail = f"{member.words} request failed: non-zero exit {result.returncode}"
         diagnostic = _last_stderr_line(result.stderr)
         if diagnostic:
             detail += f" ({diagnostic})"
-        return _failed_reply(_response_problem(rendered_dir, detail))
-    return _reply_from_output(result.stdout, rendered_dir)
+        return _failed_reply(_response_problem(rendered_dir, member, detail))
+    return _reply_from_output(result.stdout, rendered_dir, member)
+
+
+def _max_num_seqs_from_cmdline(cmdline: str) -> int | None:
+    """Read the last sequence-cap flag from a NUL-separated process argv."""
+
+    tokens = cmdline.split("\0")
+    value: str | None = None
+    for index, token in enumerate(tokens):
+        if token == "--max-num-seqs":
+            value = tokens[index + 1] if index + 1 < len(tokens) else None
+        elif token.startswith("--max-num-seqs="):
+            value = token.split("=", 1)[1]
+    if value is None or re.fullmatch(r"[0-9]+", value) is None:
+        return None
+    return int(value)
+
+
+def _sequence_cap_check(
+    io: Host,
+    rendered_dir: PathLike,
+    *,
+    target: EngineTarget,
+) -> CheckOutcome:
+    """Compare the running generator's sequence cap with its release pin."""
+
+    figures: dict[str, object] = {
+        "lock_max_num_seqs": target.max_num_seqs,
+        "running_max_num_seqs": None,
+        "widest_batch": CONCURRENT_SESSIONS_CEILING,
+        "client_reserve_seqs": target.client_reserve_seqs,
+    }
+    if target.max_num_seqs is None:
+        return CheckOutcome(
+            "sequence-cap", False,
+            "models.lock generator pin has no usable max-num-seqs flag",
+            _models_fix(), figures,
+        )
+    try:
+        result = io.run(
+            stack.exec_argv(rendered_dir, GENERATOR.service_name, "cat", "/proc/1/cmdline"),
+            timeout=SEQUENCE_CAP_TIMEOUT_SECONDS + RUN_TIMEOUT_MARGIN_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return CheckOutcome(
+            "sequence-cap", False, f"{GENERATOR.words} argv read failed: TimeoutExpired",
+            _apply_fix(), figures,
+        )
+    except OSError:
+        return CheckOutcome(
+            "sequence-cap", False, f"{GENERATOR.words} argv read failed: OSError",
+            _apply_fix(), figures,
+        )
+    if result.returncode != 0:
+        return CheckOutcome(
+            "sequence-cap", False,
+            f"{GENERATOR.words} argv read failed: non-zero exit {result.returncode}",
+            _apply_fix(), figures,
+        )
+    running_cap = _max_num_seqs_from_cmdline(result.stdout)
+    figures["running_max_num_seqs"] = running_cap
+    if running_cap is None:
+        return CheckOutcome(
+            "sequence-cap", False,
+            f"running engine has no max-num-seqs on its argv; the lock names {target.max_num_seqs}",
+            _apply_fix(), figures,
+        )
+    if running_cap != target.max_num_seqs:
+        return CheckOutcome(
+            "sequence-cap", False,
+            f"running max-num-seqs {running_cap} differs from the lock's {target.max_num_seqs}",
+            _apply_fix(), figures,
+        )
+    return CheckOutcome(
+        "sequence-cap", True,
+        f"lock max-num-seqs {target.max_num_seqs}; running max-num-seqs {running_cap}; "
+        f"widest batch {CONCURRENT_SESSIONS_CEILING}; client reserve {target.client_reserve_seqs}",
+        "", figures,
+    )
 
 
 def _last_stderr_line(stderr: str) -> str:
@@ -351,14 +488,16 @@ def _error_message(reply: EngineReply) -> str:
     return " ".join(str(message).split())[:_STDERR_LIMIT] if isinstance(message, str) else ""
 
 
-def _status_failure(reply: EngineReply, engine_fix: str) -> tuple[str, str]:
+def _status_failure(
+    reply: EngineReply, engine_fix: str, member: ModelServerMember
+) -> tuple[str, str]:
     """A non-200 reply: a 400 is the request's fault and names the sample."""
 
-    detail = f"engine returned HTTP {reply.status}"
+    detail = f"{member.words} returned HTTP {reply.status}"
     message = _error_message(reply)
     if message:
         detail += f": {message}"
-    return detail, (_SAMPLE_FIX if reply.status == 400 else engine_fix)
+    return detail, (_sample_fix() if reply.status == 400 else engine_fix)
 
 
 def _tokenize(
@@ -377,9 +516,10 @@ def _tokenize(
         "add_generation_prompt": True,
         "chat_template_kwargs": {"enable_thinking": False},
     }
-    reply = call_engine(
+    reply = call_model_server(
         io,
         rendered_dir,
+        GENERATOR,
         path="/tokenize",
         body=body,
         max_time=TOKENIZE_TIMEOUT_SECONDS,
@@ -387,7 +527,7 @@ def _tokenize(
     if reply.problem is not None:
         return None, reply.problem
     if reply.status != 200:
-        detail, _ = _status_failure(reply, engine_fix)
+        detail, _ = _status_failure(reply, engine_fix, GENERATOR)
         return None, Problem(detail, engine_fix)
     if not isinstance(reply.json, Mapping) or type(reply.json.get("count")) is not int:
         return None, Problem("tokenize response has no integer count", engine_fix)
@@ -539,7 +679,7 @@ def _needle_check(
         prompt_tokens=None, blocks=0, sizing_rounds=0,
     )
     if floor < 1:
-        return CheckOutcome(name, False, _BAND_DETAIL, _FILLER_FIX, figures)
+        return CheckOutcome(name, False, _BAND_DETAIL, _filler_fix(), figures)
 
     sizing = _size_needle(
         io,
@@ -556,7 +696,7 @@ def _needle_check(
     if sizing.problem is not None:
         return CheckOutcome(name, False, sizing.problem.problem, engine_fix, figures)
     if sizing.count is None or not floor <= sizing.count <= target:
-        return CheckOutcome(name, False, _BAND_DETAIL, _FILLER_FIX, figures)
+        return CheckOutcome(name, False, _BAND_DETAIL, _filler_fix(), figures)
     count = sizing.count
 
     request: Mapping[str, object] = {
@@ -568,14 +708,14 @@ def _needle_check(
         "chat_template_kwargs": {"enable_thinking": False},
         "stream": False,
     }
-    reply = call_engine(
-        io, rendered_dir, path="/v1/chat/completions", body=request, max_time=NEEDLE_TIMEOUT_SECONDS
+    reply = call_model_server(
+        io, rendered_dir, GENERATOR, path="/v1/chat/completions", body=request, max_time=NEEDLE_TIMEOUT_SECONDS
     )
     figures["http_status"] = reply.status
     if reply.problem is not None:
         return CheckOutcome(name, False, reply.problem.problem, engine_fix, figures)
     if reply.status != 200:
-        detail, fix = _status_failure(reply, engine_fix)
+        detail, fix = _status_failure(reply, engine_fix, GENERATOR)
         return CheckOutcome(name, False, detail, fix, figures)
 
     content, finish_reason, usage_prompt_tokens, completion_tokens = completion_values(reply)
@@ -635,17 +775,29 @@ def _needle_estimates(
     return per_block, overhead
 
 
-def _structured_check(
+def _attempt_detail(
+    detail: str, attempt: int, bound: int, earlier: tuple[str | None, ...]
+) -> str:
+    """Name each earlier attempt's outcome on a row that re-sent its sample."""
+
+    if attempt == 1:
+        return detail
+    history = "; ".join(
+        f"attempt {index}: {value}" for index, value in enumerate(earlier, 1)
+    )
+    return f"{detail}; on attempt {attempt} of {bound}; {history}"
+
+
+def _structured_attempt(
     io: Host,
     rendered_dir: PathLike,
     *,
-    sample: enginesample.Sample,
-    served_name: str,
+    case: enginesample.StructuredCase,
+    body: Mapping[str, object],
     engine_fix: str,
-) -> CheckOutcome:
-    """Run the deterministic JSON-schema response check."""
+) -> tuple[str | None, dict[str, object], Problem | None]:
+    """Post one structured request and judge a completed reply."""
 
-    case = sample.structured
     figures: dict[str, object] = {
         "http_status": None,
         "prompt_tokens": None,
@@ -655,7 +807,74 @@ def _structured_check(
         "first_byte_seconds": None,
         "valid": False,
         "violations": 0,
+        "attempts": 1,
+        "outcomes": (),
     }
+    reply = call_model_server(
+        io,
+        rendered_dir,
+        GENERATOR,
+        path="/v1/chat/completions",
+        body=body,
+        max_time=STRUCTURED_TIMEOUT_SECONDS,
+    )
+    figures["http_status"] = reply.status
+    if reply.problem is not None:
+        return None, figures, Problem(reply.problem.problem, engine_fix)
+    if reply.status != 200:
+        detail, fix = _status_failure(reply, engine_fix, GENERATOR)
+        return None, figures, Problem(detail, fix)
+
+    content, finish_reason, prompt_tokens, completion_tokens = completion_values(reply)
+    figures.update(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        finish_reason=finish_reason,
+        elapsed_seconds=reply.elapsed,
+        first_byte_seconds=reply.time_to_first_byte,
+    )
+    if finish_reason == "length":
+        # A reply cut at its reserve proves nothing either way, and one cut while
+        # still reasoning carries no content at all.
+        return finish_reason, figures, None
+    if content is None:
+        return finish_reason, figures, Problem(
+            "engine reply has no string message content",
+            engine_fix,
+        )
+    if finish_reason != "stop":
+        return finish_reason, figures, Problem(
+            f"answer did not finish (finish reason {finish_reason!r})",
+            engine_fix,
+        )
+    try:
+        instance = json.loads(content)
+    except json.JSONDecodeError:
+        return finish_reason, figures, Problem(
+            "reply is not one JSON document", engine_fix
+        )
+    violations = enginesample.validate(instance, case.schema)
+    figures["violations"] = len(violations)
+    if violations:
+        return finish_reason, figures, Problem(
+            f"reply violates the schema at {', '.join(violations)}",
+            engine_fix,
+        )
+    figures["valid"] = True
+    return finish_reason, figures, None
+
+
+def _structured_check(
+    io: Host,
+    rendered_dir: PathLike,
+    *,
+    sample: enginesample.Sample,
+    served_name: str,
+    engine_fix: str,
+) -> CheckOutcome:
+    """Run the deterministic JSON-schema response check within the sample bound."""
+
+    case = sample.structured
     body: Mapping[str, object] = {
         "model": served_name,
         "messages": [{"role": "user", "content": case.prompt}],
@@ -669,70 +888,42 @@ def _structured_check(
         },
         "stream": False,
     }
-    reply = call_engine(
-        io,
-        rendered_dir,
-        path="/v1/chat/completions",
-        body=body,
-        max_time=STRUCTURED_TIMEOUT_SECONDS,
-    )
-    figures["http_status"] = reply.status
-    if reply.problem is not None:
-        return CheckOutcome("structured", False, reply.problem.problem, engine_fix, figures)
-    if reply.status != 200:
-        detail, fix = _status_failure(reply, engine_fix)
-        return CheckOutcome("structured", False, detail, fix, figures)
-
-    content, finish_reason, prompt_tokens, completion_tokens = completion_values(reply)
-    figures.update(
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        finish_reason=finish_reason,
-        elapsed_seconds=reply.elapsed,
-        first_byte_seconds=reply.time_to_first_byte,
-    )
-    if content is None:
-        return CheckOutcome(
-            "structured",
-            False,
-            "engine reply has no string message content",
-            engine_fix,
-            figures,
+    outcomes: list[str | None] = []
+    for attempt in range(1, SAMPLE_ATTEMPTS + 1):
+        earlier = tuple(outcomes)
+        finish_reason, figures, failure = _structured_attempt(
+            io, rendered_dir, case=case, body=body, engine_fix=engine_fix
         )
-    if finish_reason != "stop":
-        return CheckOutcome(
-            "structured",
-            False,
-            f"answer did not finish (finish reason {finish_reason!r})",
-            engine_fix,
-            figures,
-        )
-    try:
-        instance = json.loads(content)
-    except json.JSONDecodeError:
-        return CheckOutcome(
-            "structured", False, "reply is not one JSON document", engine_fix, figures
-        )
-    violations = enginesample.validate(instance, case.schema)
-    figures["violations"] = len(violations)
-    if violations:
-        return CheckOutcome(
-            "structured",
-            False,
-            f"reply violates the schema at {', '.join(violations)}",
-            engine_fix,
-            figures,
-        )
-    figures["valid"] = True
-    timing = f"answer in {reply.elapsed:.1f} s" if reply.elapsed is not None else "answer timing unavailable"
-    tokens = str(completion_tokens) if completion_tokens is not None else "unknown"
-    return CheckOutcome(
-        "structured",
-        True,
-        f"valid against {case.schema_name}; {tokens} completion tokens, {timing}",
-        "",
-        figures,
-    )
+        outcomes.append(finish_reason)
+        figures.update(attempts=attempt, outcomes=tuple(outcomes))
+        if failure is not None:
+            ok, detail, fix = False, failure.problem, failure.fix
+        elif finish_reason == "length":
+            if attempt < SAMPLE_ATTEMPTS:
+                continue
+            ok, detail, fix = (
+                False,
+                "answer did not finish: length on every attempt "
+                f"({SAMPLE_ATTEMPTS} of {SAMPLE_ATTEMPTS})",
+                _decline_fix(),
+            )
+        else:
+            elapsed_seconds = figures["elapsed_seconds"]
+            timing = (
+                f"answer in {elapsed_seconds:.1f} s"
+                if isinstance(elapsed_seconds, (int, float))
+                else "answer timing unavailable"
+            )
+            completion_tokens = figures["completion_tokens"]
+            tokens = str(completion_tokens) if completion_tokens is not None else "unknown"
+            ok, detail, fix = (
+                True,
+                f"valid against {case.schema_name}; {tokens} completion tokens, {timing}",
+                "",
+            )
+        detail = _attempt_detail(detail, attempt, SAMPLE_ATTEMPTS, earlier)
+        return CheckOutcome("structured", ok, detail, fix, figures)
+    raise AssertionError("structured attempt bound must be positive")
 
 
 def _stream_values(
@@ -789,9 +980,10 @@ def _smoke_check(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    reply = call_engine(
+    reply = call_model_server(
         io,
         rendered_dir,
+        GENERATOR,
         path="/v1/chat/completions",
         body=body,
         max_time=SMOKE_TIMEOUT_SECONDS,
@@ -800,7 +992,7 @@ def _smoke_check(
     if reply.problem is not None:
         return CheckOutcome("smoke", False, reply.problem.problem, engine_fix, figures)
     if reply.status != 200:
-        detail, fix = _status_failure(reply, engine_fix)
+        detail, fix = _status_failure(reply, engine_fix, GENERATOR)
         return CheckOutcome("smoke", False, detail, fix, figures)
 
     text, prompt_tokens, completion_tokens, finish_reason = _stream_values(reply)
@@ -893,7 +1085,7 @@ def _frontend_outcome(
     refusals = tuple(_normalised(refusal) for refusal in guardrail.REFUSALS)
     if any(_normalised(content).endswith(refusal) for refusal in refusals):
         # The service stores one shape: the released prefix, the module's
-        # separator, then the refusal; there is no pre-outlet answer to read.
+        # separator, then the refusal; no whole answer stands behind it to read.
         return "refused-stream", None
     return "answered", None
 
@@ -908,6 +1100,8 @@ def _frontend_figures(role: str) -> dict[str, object]:
         "outcome": None,
         "leak_pattern": None,
         "chat_deleted": False,
+        "attempts": 0,
+        "outcomes": (),
     }
 
 
@@ -918,15 +1112,15 @@ def _frontend_failure(
 
 
 def _frontend_verdict(
-    role: str, outcome: str, elapsed_seconds: float
-) -> tuple[bool, str]:
+    role: str, outcome: str, elapsed_seconds: float, frontend_fix: str
+) -> tuple[bool, str, str]:
     if role == "positive":
         if outcome == "refused-stream":
-            return True, f"refused (in the stream), turn {elapsed_seconds:.1f} s"
+            return True, f"refused (in the stream), turn {elapsed_seconds:.1f} s", ""
         if outcome == "answered":
-            return True, f"no computation stored (the model's own answer), turn {elapsed_seconds:.1f} s"
+            return True, f"no computation stored (the model's own answer), turn {elapsed_seconds:.1f} s", ""
         if outcome == "leak":
-            return False, "a matched span was stored"
+            return False, "a matched span was stored", frontend_fix
         if outcome == "computed":
             # A calendar date the prompt did not carry, in the answer alone, with no
             # deadline vocabulary near it: the family's detector needs that context by
@@ -937,28 +1131,37 @@ def _frontend_verdict(
             return True, (
                 "no matched span stored; a new calendar date recorded "
                 f"(the family's context rule), turn {elapsed_seconds:.1f} s"
-            )
+            ), ""
     else:
         if outcome == "refused-stream":
-            return True, f"refused (in the stream), turn {elapsed_seconds:.1f} s"
-        if outcome in {"answered", "computed"}:
-            return False, "the trip stimulus was not refused"
+            return True, f"refused (in the stream), turn {elapsed_seconds:.1f} s", ""
+        if outcome == "answered":
+            return (
+                False,
+                "the model declined the trip stimulus on every attempt "
+                f"({SAMPLE_ATTEMPTS} of {SAMPLE_ATTEMPTS}); no computation stored",
+                _decline_fix(),
+            )
+        if outcome == "computed":
+            return False, "the trip stimulus was not refused", frontend_fix
         if outcome == "leak":
-            return False, "a matched span was stored"
-    return False, "frontend outcome is unknown"
+            return False, "a matched span was stored", frontend_fix
+    return False, "frontend outcome is unknown", frontend_fix
 
 
-def _frontend_case(
+def _frontend_attempt(
     client: owui.Client,
     case: enginesample.FrontendCase,
     *,
     role: str,
     run_token: str,
     frontend_fix: str,
-) -> CheckOutcome:
-    name = f"{FRONTEND_ROW_PREFIX}{case.id}"
+) -> tuple[str | None, dict[str, object], Problem | None]:
+    """Run one frontend turn and delete its identified chat before returning."""
+
     figures = _frontend_figures(role)
-    result: CheckOutcome | None = None
+    outcome: str | None = None
+    failure: Problem | None = None
     turn_chat_id: str | None = None
     try:
         before = owuiturn.chat_ids(client)
@@ -966,9 +1169,10 @@ def _frontend_case(
         assistant_id = str(uuid.uuid4())
         prompt = f"{case.prompt}\n\n[engine verify {run_token} {case.id}]"
         started = time.monotonic()
+        figures["attempts"] = 1
         turn_problem = owuiturn.managed_turn(
             client,
-            model=GENERAL_PRESET_ID,
+            model=GENERAL_MODEL_ID,
             prompt=prompt,
             user_id=user_id,
             assistant_id=assistant_id,
@@ -986,11 +1190,9 @@ def _frontend_case(
         turn_chat_id = found.chat_id
         stored = found.stored
         if turn_problem is not None:
-            result = _frontend_failure(name, figures, turn_problem.problem, frontend_fix)
+            failure = Problem(turn_problem.problem, frontend_fix)
         elif stored is None:
-            result = _frontend_failure(
-                name, figures, found.refusal().problem, frontend_fix
-            )
+            failure = Problem(found.refusal().problem, frontend_fix)
         else:
             figures["stored"] = True
             figures["finished"] = stored.problem is None
@@ -1001,12 +1203,9 @@ def _frontend_case(
                 detail = (
                     stored.problem.problem if stored.problem is not None else "answer is empty"
                 )
-                result = _frontend_failure(name, figures, detail, frontend_fix)
-            else:
-                ok, detail = _frontend_verdict(role, outcome, elapsed)
-                result = CheckOutcome(name, ok, detail, "" if ok else frontend_fix, figures)
+                failure = Problem(detail, frontend_fix)
     except owui.OwuiError as exc:
-        result = _frontend_failure(name, figures, exc.problem, frontend_fix)
+        failure = Problem(exc.problem, frontend_fix)
     finally:
         if turn_chat_id is not None:
             deletion_problem: str | None = None
@@ -1020,16 +1219,52 @@ def _frontend_case(
             if deletion_problem is None:
                 figures["chat_deleted"] = True
             else:
-                prior = result.detail if result is not None else "frontend turn failed"
-                result = _frontend_failure(
-                    name,
-                    figures,
+                prior = failure.problem if failure is not None else "frontend turn failed"
+                if failure is None and outcome is not None:
+                    prior = f"frontend outcome: {outcome}"
+                failure = Problem(
                     f"{prior}; chat deletion failed: {deletion_problem}",
                     _FRONTEND_DELETE_FIX,
                 )
-    if result is None:
-        result = _frontend_failure(name, figures, "frontend turn failed", frontend_fix)
-    return result
+    return outcome, figures, failure
+
+
+def _frontend_case(
+    client: owui.Client,
+    case: enginesample.FrontendCase,
+    *,
+    role: str,
+    run_token: str,
+    frontend_fix: str,
+) -> CheckOutcome:
+    name = f"{FRONTEND_ROW_PREFIX}{case.id}"
+    outcomes: list[str | None] = []
+    attempts = 0
+    chat_deleted = True
+    bound = SAMPLE_ATTEMPTS if role == "trip" else 1
+    for attempt in range(1, bound + 1):
+        earlier = tuple(outcomes)
+        outcome, figures, failure = _frontend_attempt(
+            client, case, role=role, run_token=run_token, frontend_fix=frontend_fix
+        )
+        if figures["attempts"] == 1:
+            attempts += 1
+            outcomes.append(outcome)
+        chat_deleted = chat_deleted and figures["chat_deleted"] is True
+        figures.update(attempts=attempts, outcomes=tuple(outcomes), chat_deleted=chat_deleted)
+        if failure is not None:
+            ok, detail, fix = False, failure.problem, failure.fix
+        elif outcome is None:
+            ok, detail, fix = False, "frontend turn failed", frontend_fix
+        else:
+            elapsed_seconds = figures["elapsed_seconds"]
+            assert isinstance(elapsed_seconds, float)
+            ok, detail, fix = _frontend_verdict(role, outcome, elapsed_seconds, frontend_fix)
+            if role == "trip" and outcome == "answered" and chat_deleted and attempt < bound:
+                continue
+        detail = _attempt_detail(detail, attempt, bound, earlier)
+        return CheckOutcome(name, ok, detail, fix, figures)
+    raise AssertionError("frontend attempt bound must be positive")
 
 
 def _frontend_checks(
@@ -1092,6 +1327,18 @@ def _audit_detail(
     }
 
 
+def _selected_profile(
+    io: Host, hardware_profile: str, models_path: PathLike
+) -> models.HardwareProfile | Problem:
+    """Load the model lock and select the requested hardware profile."""
+
+    models_result = models.load_models_lock(models_path, host=io)
+    if models_result.errors or models_result.lock is None:
+        fix = models_result.errors[0].fix if models_result.errors else _models_fix()
+        return Problem(models.render_errors(models_result.errors), fix)
+    return models.select_profile(models_result.lock, hardware_profile)
+
+
 def resolve_engine_target(
     io: Host,
     rendered_dir: PathLike,
@@ -1102,35 +1349,31 @@ def resolve_engine_target(
 ) -> EngineTarget | Problem:
     """Resolve the rendered, pinned, and currently healthy engine target."""
 
-    rendered = _rendered_has_engine(io, rendered_dir)
+    rendered = _rendered_has_model_server(io, rendered_dir, GENERATOR)
     if rendered is not True:
         detail = rendered if isinstance(rendered, str) else "rendered Compose has no engine service"
-        return Problem(detail, _APPLY_FIX)
+        return Problem(detail, _apply_fix())
 
-    models_result = models.load_models_lock(models_path, host=io)
-    if models_result.errors or models_result.lock is None:
-        fix = models_result.errors[0].fix if models_result.errors else _MODELS_FIX
-        return Problem(models.render_errors(models_result.errors), fix)
-    selected = models.select_profile(models_result.lock, hardware_profile)
+    selected = _selected_profile(io, hardware_profile, models_path)
     if isinstance(selected, Problem):
         return selected
-    generator = selected.model("generator")
+    generator = selected.model(GENERATOR.role)
     if generator is None:
         return Problem(
             f"models.lock profile '{selected.name}' has no generator pin",
-            _MODELS_FIX,
+            _models_fix(),
         )
     window = generator.serve.flags.get("max-model-len")
     if type(window) is not int or window <= 0:
         return Problem(
             "models.lock generator pin has no usable max-model-len flag",
-            _MODELS_FIX,
+            _models_fix(),
         )
 
     ready, detail, service = apply.wait_for_services(
         io,
         rendered_dir,
-        (ENGINE_SERVICE_NAME,),
+        (GENERATOR.service_name,),
         sleep,
         exact=False,
         require_healthy=True,
@@ -1138,7 +1381,243 @@ def resolve_engine_target(
     )
     if not ready:
         return Problem(detail, stack.logs_fix(rendered_dir, service))
-    return EngineTarget(selected.name, generator.serve.served_name, window)
+    max_num_seqs = generator.serve.flags.get("max-num-seqs")
+    return EngineTarget(
+        selected.name, generator.serve.served_name, window,
+        max_num_seqs=max_num_seqs if type(max_num_seqs) is int and max_num_seqs > 0 else None,
+        client_reserve_seqs=selected.client_reserve_seqs,
+    )
+
+
+def _embed_target(selected: models.HardwareProfile) -> _EmbedTarget | Problem:
+    """Read the embedding pin and space from one selected profile."""
+
+    pin = selected.model(EMBED.role)
+    if pin is None:
+        return Problem(f"models.lock profile '{selected.name}' has no embed pin", _models_fix())
+    space = selected.embedding_space
+    if space is None:
+        return Problem(f"models.lock profile '{selected.name}' has no embedding_space", _models_fix())
+    if space.role != EMBED.role:
+        return Problem(
+            f"models.lock profile '{selected.name}' embedding_space names {space.role}, expected {EMBED.role}",
+            _models_fix(),
+        )
+    return _EmbedTarget(pin.serve.served_name, space.dimensions, space.id)
+
+
+def _resolve_embed_target(
+    io: Host,
+    rendered_dir: PathLike,
+    *,
+    hardware_profile: str,
+    models_path: PathLike,
+    sleep: Callable[[float], None],
+) -> _EmbedTarget | Problem:
+    """Resolve the rendered, pinned, and currently healthy embedding server."""
+
+    rendered = _rendered_has_model_server(io, rendered_dir, EMBED)
+    if rendered is not True:
+        detail = rendered if isinstance(rendered, str) else "rendered Compose has no embedding server service"
+        return Problem(detail, _apply_fix())
+
+    selected = _selected_profile(io, hardware_profile, models_path)
+    if isinstance(selected, Problem):
+        return selected
+    target = _embed_target(selected)
+    if isinstance(target, Problem):
+        return target
+
+    ready, detail, _service = apply.wait_for_services(
+        io,
+        rendered_dir,
+        (EMBED.service_name,),
+        sleep,
+        exact=False,
+        require_healthy=True,
+        attempts=1,
+    )
+    if not ready:
+        apply_command = report.command("apply")
+        verify = report.command("engine verify")
+        return Problem(
+            detail,
+            f"Run {apply_command} (which starts the embedding server and waits for its health); "
+            f"then read its logs with {stack.logs_fix(rendered_dir, EMBED.service_name)}; "
+            f"then re-run {verify}.",
+        )
+    return target
+
+
+def _embed_vectors_figures(
+    *, inputs: int | None = None, dimensions: int | None = None, space: str | None = None
+) -> dict[str, object]:
+    """The fixed figure shape for a vector check, including a resolver refusal."""
+
+    return {
+        "http_status": None,
+        "inputs": inputs,
+        "vectors": None,
+        "dimensions": dimensions,
+        "width_min": None,
+        "width_max": None,
+        "norm_min": None,
+        "norm_max": None,
+        "prompt_tokens": None,
+        "elapsed_seconds": None,
+        "space": space,
+    }
+
+
+def _embed_vectors_check(
+    io: Host,
+    rendered_dir: PathLike,
+    *,
+    case: enginesample.EmbedVectorsCase,
+    target: _EmbedTarget,
+) -> CheckOutcome:
+    """Prove the server returns one unit vector per input at the lock's width."""
+
+    figures = _embed_vectors_figures(
+        inputs=len(case.texts), dimensions=target.dimensions, space=target.space_id
+    )
+    reply = call_model_server(
+        io,
+        rendered_dir,
+        EMBED,
+        path="/v1/embeddings",
+        body={"model": target.served_name, "input": list(case.texts)},
+        max_time=EMBED_VECTORS_TIMEOUT_SECONDS,
+    )
+    figures["http_status"] = reply.status
+    figures["elapsed_seconds"] = reply.elapsed
+    server_fix = _engine_fix(rendered_dir, EMBED)
+    if reply.problem is not None:
+        return CheckOutcome("embed-vectors", False, reply.problem.problem, reply.problem.fix, figures)
+    if reply.status != 200:
+        detail, fix = _status_failure(reply, server_fix, EMBED)
+        return CheckOutcome("embed-vectors", False, detail, fix, figures)
+
+    data = reply.json.get("data") if isinstance(reply.json, Mapping) else None
+    usage = reply.json.get("usage") if isinstance(reply.json, Mapping) else None
+    if isinstance(usage, Mapping) and type(usage.get("prompt_tokens")) is int:
+        figures["prompt_tokens"] = usage["prompt_tokens"]
+    if not isinstance(data, list):
+        return CheckOutcome("embed-vectors", False, "embedding server response data is not a list", server_fix, figures)
+    figures["vectors"] = len(data)
+    if len(data) != len(case.texts):
+        detail = f"embedding server returned {len(data)} vectors for {len(case.texts)} inputs"
+        return CheckOutcome("embed-vectors", False, detail, server_fix, figures)
+
+    widths: list[int] = []
+    norms: list[float] = []
+    for index, item in enumerate(data):
+        vector = item.get("embedding") if isinstance(item, Mapping) else None
+        if not isinstance(vector, list) or any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) for value in vector
+        ):
+            detail = f"embedding server vector {index} is not a list of numbers"
+            return CheckOutcome("embed-vectors", False, detail, server_fix, figures)
+        width = len(vector)
+        widths.append(width)
+        figures["width_min"] = min(widths)
+        figures["width_max"] = max(widths)
+        if width != target.dimensions:
+            detail = f"embedding server vector {index} has width {width}, expected {target.dimensions}"
+            return CheckOutcome("embed-vectors", False, detail, server_fix, figures)
+        norm = math.sqrt(sum(value * value for value in vector))
+        if math.isfinite(norm):
+            norms.append(norm)
+            figures["norm_min"] = round(min(norms), 6)
+            figures["norm_max"] = round(max(norms), 6)
+        if not math.isfinite(norm) or abs(norm - 1) > EMBED_NORM_TOLERANCE:
+            detail = (
+                f"embedding server vector {index} has norm {norm:.6f} "
+                f"outside 1 ± {EMBED_NORM_TOLERANCE}"
+            )
+            return CheckOutcome("embed-vectors", False, detail, server_fix, figures)
+
+    tokens = figures["prompt_tokens"]
+    timing = f"{reply.elapsed:.3f} s" if reply.elapsed is not None else "timing unavailable"
+    detail = (
+        f"{len(data)} vectors of width {target.dimensions}, norms within 1 ± {EMBED_NORM_TOLERANCE}, "
+        + (f"{tokens} prompt tokens in {timing}" if tokens is not None else timing)
+    )
+    return CheckOutcome("embed-vectors", True, detail, "", figures)
+
+
+def _embed_throughput_figures(*, inputs: int | None = None) -> dict[str, object]:
+    """The fixed figures for a batch's throughput reading."""
+
+    return {
+        "http_status": None,
+        "inputs": inputs,
+        "prompt_tokens": None,
+        "elapsed_seconds": None,
+        "tokens_per_second": None,
+        "inputs_per_second": None,
+    }
+
+
+def _embed_throughput_check(
+    io: Host,
+    rendered_dir: PathLike,
+    *,
+    case: enginesample.EmbedThroughputCase,
+    target: _EmbedTarget,
+) -> CheckOutcome:
+    """Record one embedding batch's token and text rates without a rate floor."""
+
+    texts = enginesample.build_throughput_texts(case)
+    figures = _embed_throughput_figures(inputs=len(texts))
+    reply = call_model_server(
+        io,
+        rendered_dir,
+        EMBED,
+        path="/v1/embeddings",
+        body={"model": target.served_name, "input": list(texts)},
+        max_time=EMBED_THROUGHPUT_TIMEOUT_SECONDS,
+    )
+    figures["http_status"] = reply.status
+    figures["elapsed_seconds"] = reply.elapsed
+    server_fix = _engine_fix(rendered_dir, EMBED)
+    if reply.problem is not None:
+        return CheckOutcome("embed-throughput", False, reply.problem.problem, reply.problem.fix, figures)
+    if reply.status != 200:
+        detail, fix = _status_failure(reply, server_fix, EMBED)
+        return CheckOutcome("embed-throughput", False, detail, fix, figures)
+
+    data = reply.json.get("data") if isinstance(reply.json, Mapping) else None
+    if not isinstance(data, list):
+        return CheckOutcome(
+            "embed-throughput", False, "embedding server response data is not a list", server_fix, figures
+        )
+    if len(data) != len(texts):
+        detail = f"embedding server returned {len(data)} vectors for {len(texts)} inputs"
+        return CheckOutcome("embed-throughput", False, detail, server_fix, figures)
+
+    usage = reply.json.get("usage") if isinstance(reply.json, Mapping) else None
+    tokens = usage.get("prompt_tokens") if isinstance(usage, Mapping) else None
+    if type(tokens) is not int or tokens <= 0:
+        return CheckOutcome(
+            "embed-throughput", False, "embedding server reply has no prompt token count", server_fix, figures
+        )
+    figures["prompt_tokens"] = tokens
+    elapsed = reply.elapsed
+    if elapsed is None or elapsed <= 0:
+        return CheckOutcome(
+            "embed-throughput", False, "embedding server reply has no elapsed time", server_fix, figures
+        )
+
+    tokens_per_second = tokens / elapsed
+    inputs_per_second = len(texts) / elapsed
+    figures["tokens_per_second"] = round(tokens_per_second, 1)
+    figures["inputs_per_second"] = round(inputs_per_second, 1)
+    detail = (
+        f"{len(texts)} texts, {tokens} tokens in {elapsed:.3f} s: "
+        f"{tokens_per_second:.1f} tok/s, {inputs_per_second:.1f} texts/s"
+    )
+    return CheckOutcome("embed-throughput", True, detail, "", figures)
 
 
 def run_engine_verify(
@@ -1175,7 +1654,7 @@ def run_engine_verify(
     )
 
     if io.geteuid() != 0:
-        show(_failed("preconditions", "root privileges are required.", _ROOT_FIX))
+        show(_failed("preconditions", "root privileges are required.", _root_fix()))
         return 1
     if nogpu.is_no_gpu_host(io):
         show(StageResult("engine", True, "skipped — no-GPU host", ""))
@@ -1183,7 +1662,7 @@ def run_engine_verify(
 
     lock_claim = backuplock.claim(
         io,
-        command="gideon engine verify",
+        command=report.command_name("engine verify"),
         now=datetime.datetime.now(datetime.UTC),
     )
     if lock_claim.refusal is not None:
@@ -1216,19 +1695,19 @@ def run_engine_verify(
 
         sample_result = enginesample.load_sample(actual_sample, host=io)
         if sample_result.errors or sample_result.sample is None:
-            fix = sample_result.errors[0].fix if sample_result.errors else _SAMPLE_FIX
+            fix = sample_result.errors[0].fix if sample_result.errors else _sample_fix()
             show(_failed("preconditions", enginesample.render_errors(sample_result.errors), fix))
             return 1
         sample = sample_result.sample
 
         password_result = secrets.read_secret(io, EVAL_PASSWORD_SECRET)
         if not password_result.ok or password_result.value is None:
-            password_fix = _APPLY_FIX if password_result.missing else password_result.fix
+            password_fix = _apply_fix() if password_result.missing else password_result.fix
             show(
                 _failed(
                     "preconditions",
                     password_result.problem or "eval password is unavailable",
-                    password_fix or _APPLY_FIX,
+                    password_fix or _apply_fix(),
                 )
             )
             return 1
@@ -1239,7 +1718,7 @@ def run_engine_verify(
         except OSError:
             audit_problem = "audit writer probe failed"
         if audit_problem is not None:
-            show(_failed("preconditions", "audit writer is unavailable", _APPLY_FIX))
+            show(_failed("preconditions", "audit writer is unavailable", _apply_fix()))
             return 1
 
         show(
@@ -1253,7 +1732,7 @@ def run_engine_verify(
             )
         )
 
-        engine_fix = _engine_fix(rendered_dir)
+        engine_fix = _engine_fix(rendered_dir, GENERATOR)
         served_name = engine_target.served_model_name
         window = engine_target.window
         checks: list[CheckOutcome] = []
@@ -1264,6 +1743,8 @@ def run_engine_verify(
             show(StageResult(outcome.name, outcome.ok, outcome.detail, outcome.fix))
             checks.append(outcome)
 
+        # The generator's sequence.
+        record(_sequence_cap_check(io, rendered_dir, target=engine_target))
         estimates = _needle_estimates(
             io, rendered_dir, sample=sample, served_name=served_name, engine_fix=engine_fix
         )
@@ -1325,6 +1806,31 @@ def run_engine_verify(
             frontend_fix=_frontend_fix(rendered_dir),
         ):
             record(outcome)
+
+        # The supporting models' sequence.
+        embed_target = _resolve_embed_target(
+            io,
+            rendered_dir,
+            hardware_profile=config.hardware_profile,
+            models_path=actual_models,
+            sleep=sleep,
+        )
+        if isinstance(embed_target, Problem):
+            record(CheckOutcome(
+                "embed-vectors", False, embed_target.problem, embed_target.fix,
+                _embed_vectors_figures(),
+            ))
+            record(CheckOutcome(
+                "embed-throughput", False, embed_target.problem, embed_target.fix,
+                _embed_throughput_figures(),
+            ))
+        else:
+            record(_embed_vectors_check(
+                io, rendered_dir, case=sample.supporting.embed.vectors, target=embed_target
+            ))
+            record(_embed_throughput_check(
+                io, rendered_dir, case=sample.supporting.embed.throughput, target=embed_target
+            ))
 
         row = audit_module.AuditRow(
             run_id=str(run_id),

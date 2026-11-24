@@ -1,5 +1,6 @@
 """The clean-VM full-restore stages that run inside the acceptance VM."""
 
+import re
 import shlex
 import subprocess
 from collections.abc import Mapping
@@ -8,9 +9,24 @@ from typing import Final
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import backupset, nogpu, restore, stack, stages
+from gideon.host import (
+    backuproots,
+    backupset,
+    cas,
+    derivedstores,
+    nogpu,
+    restore,
+    stack,
+    stages,
+)
 from gideon.host.backup import parse_rsync_stats
-from gideon.host.render.engine import ENGINE_SERVICE_NAME
+from gideon.host.index import level
+from gideon.host.render.engine import MODEL_SERVERS
+from gideon.host.render.opensearch import (
+    OPENSEARCH_SERVICE_NAME,
+    OPENSEARCH_SNAPSHOTS_ROOT,
+)
+from gideon.host.render.qdrant import QDRANT_SERVICE_NAME, QDRANT_SNAPSHOTS_ROOT
 from gideon.host.report import Problem, StageResult, command_detail
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
 from gideon.host.sysio import Host
@@ -28,7 +44,39 @@ FULL_RESTORE_FIX: Final = (
 # its loopback registry; the restore's one-off and store-tier containers pull
 # them there, so the VM's loopback port reaches the same registry (the one
 # the VM's own site names on the bridge) over the restore's SSH session.
-REGISTRY_FORWARD: Final = "127.0.0.1:5000:127.0.0.1:5000"
+REGISTRY_LOOPBACK: Final = "127.0.0.1:5000"
+REGISTRY_FORWARD: Final = f"{REGISTRY_LOOPBACK}:{REGISTRY_LOOPBACK}"
+# Docker 29.10 trusts a loopback registry over plain HTTP only while
+# `insecure-registries` is unset, and the VM's provision sets it to the bridge
+# registry, so before the restore the forward's authority joins that list and
+# Docker reloads (a SIGHUP: no container restarts). The program travels on
+# stdin; it reads Docker's own answer back and fails unless the authority is
+# plain.
+DAEMON_FILE: Final = "/etc/docker/daemon.json"
+TRUST_FORWARD_SCRIPT: Final = f"sudo python3 - {DAEMON_FILE} {REGISTRY_LOOPBACK}"
+TRUST_FORWARD_PROGRAM: Final = """\
+import json, os, pathlib, subprocess, sys, tempfile, time
+path, authority = pathlib.Path(sys.argv[1]), sys.argv[2]
+settings = json.loads(path.read_text())
+registries = settings.setdefault("insecure-registries", [])
+if authority not in registries:
+    registries.append(authority)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        stream.write(json.dumps(settings, indent=2, sort_keys=True) + "\\n")
+    os.chmod(stream.name, 0o644)
+    os.replace(stream.name, path)
+    subprocess.run(["systemctl", "reload", "docker"], check=True)
+for _ in range(30):
+    probe = subprocess.run(
+        ["docker", "info", "--format", "{{json .RegistryConfig.IndexConfigs}}"],
+        capture_output=True, text=True,
+    )
+    if probe.returncode == 0 and json.loads(probe.stdout).get(authority, {}).get("Secure") is False:
+        print(f"Docker names {authority} plain")
+        sys.exit(0)
+    time.sleep(1)
+sys.exit(f"Docker does not name {authority} plain after the reload")
+"""
 COPY_TIMEOUT_SECONDS: Final = 3600
 RESTORE_TIMEOUT_SECONDS: Final = 3600
 APPLY_TIMEOUT_SECONDS: Final = 3600
@@ -52,7 +100,29 @@ def _set_size(ref: backupset.SetRef) -> int:
     manifest = ref.manifest
     if manifest is None:
         return 0
-    return sum(entry.size for entries in manifest.inventory.values() for entry in entries)
+    return (
+        sum(entry.size for entries in manifest.inventory.values() for entry in entries)
+        + sum(pin.bytes for pin in manifest.listings.values())
+    )
+
+
+def _pinned_store(
+    manifest: backupset.Manifest,
+) -> tuple[backupset.InventoryRoot, backupset.ListingPin] | None:
+    for root in backupset.inventory_roots(manifest.checkout):
+        if root.kind is backupset.RootKind.STORE and (pin := manifest.listings.get(root.name)) is not None:
+            return root, pin
+    return None
+
+
+def _staged_store(manifest: backupset.Manifest) -> tuple[str, ...]:
+    """Name the shared store copy a set pins in staging, beside its set directory."""
+
+    pinned = _pinned_store(manifest)
+    if pinned is None or not manifest.store_in_staging:
+        return ()
+    root, _ = pinned
+    return (f"{backupset.STAGING}/./{root.name}",)
 
 
 def _available(host: Host) -> tuple[int | None, str | None]:
@@ -236,6 +306,7 @@ def snapshot(ctx: HarnessContext) -> StageResult:
         "sudo rsync",
         f"{backupset.STAGING}/./sets/{ref.label}",
         f"{backupset.STAGING}/./pgbackrest",
+        *_staged_store(manifest),
         destination,
     ]
     try:
@@ -298,7 +369,14 @@ def restore_target(ctx: HarnessContext) -> StageResult:
     selected = _selected_manifest(ctx)
     if selected is None or ctx.snapshot_label is None:
         return _restore_failure(ctx, "snapshot or selected set is missing")
-    ref, _manifest = selected
+    ref, manifest = selected
+    trusted = vm.ssh(ctx, TRUST_FORWARD_SCRIPT, input=TRUST_FORWARD_PROGRAM)
+    if trusted.returncode != 0:
+        return _stage_failure(
+            "restore",
+            f"could not name the registry forward {REGISTRY_LOOPBACK} plain in the VM's "
+            f"{DAEMON_FILE}: {command_detail(trusted)}",
+        )
     result, text = vm.run_product(
         ctx,
         "restore",
@@ -328,6 +406,38 @@ def restore_target(ctx: HarnessContext) -> StageResult:
     files = details.get("files")
     if files is None or restore.REOWN_MAPPED_DETAIL not in files[1]:
         return _restore_failure(ctx, "files row does not carry the mapped ownership detail")
+    store = _pinned_store(manifest)
+    if store is not None:
+        root, _pin = store
+        clause = re.compile(
+            rf"{re.escape(root.name)}: added [0-9]+ object\(s\), "
+            rf"{re.escape(backuproots.NOTHING_LEFT_OUT_DETAIL)}"
+        )
+        if not any(clause.fullmatch(part) for part in files[1].split("; ")):
+            return _restore_failure(ctx, "files row does not carry the store clause with nothing left out")
+    recovered = details.get("stores")
+    clauses = () if recovered is None else tuple(recovered[1].split("; "))
+    patterns = derivedstores.recovery_clause_patterns()
+    store_clauses = {
+        QDRANT_SNAPSHOTS_ROOT: (QDRANT_SERVICE_NAME, patterns[0]),
+        OPENSEARCH_SNAPSHOTS_ROOT: (OPENSEARCH_SERVICE_NAME, patterns[1]),
+    }
+    for root in backupset.inventory_roots(manifest.checkout):
+        if not root.set_may_predate or root.name not in manifest.inventory:
+            continue
+        store_name, pattern = store_clauses[root.source]
+        if not any(
+            pattern.fullmatch(clause) or clause == derivedstores.no_snapshot_clause(store_name)
+            for clause in clauses
+        ):
+            return _restore_failure(ctx, f"stores row does not carry the {store_name} recovery clause")
+    level_clauses = tuple(clause for clause in clauses if clause.startswith("level"))
+    if not level_clauses:
+        return _restore_failure(ctx, "stores row does not carry a level clause")
+    level_patterns = level.level_clause_patterns()
+    for part in level_clauses:
+        if not any(pattern.fullmatch(part) for pattern in level_patterns):
+            return _restore_failure(ctx, f"stores row has an invalid level clause: {part}")
     next_row = details.get("next")
     if next_row is None or next_row[0] != "ok":
         return _restore_failure(ctx, "next row is not ok")
@@ -373,6 +483,14 @@ def _counts_detail(
         values = observed.get(database, {})
         tables = ", ".join(f"{name}={values[name]}" for name in sorted(values))
         databases.append(f"{database}: {tables or '-'}")
+    wanted, found = expected.get(QUEUE_DATABASE, {}), observed.get(QUEUE_DATABASE, {})
+    short = [
+        f"{QUEUE_DATABASE}.{name} {wanted[name]} -> {found[name]}"
+        for name in QUEUE_TABLES
+        if name in wanted and name in found and found[name] < wanted[name]
+    ]
+    if short:
+        databases.append(f"queue short of the manifest, the worker's rows after the copy: {', '.join(short)}")
     if not mismatches:
         return "; ".join(databases)
     differences: list[str] = []
@@ -436,8 +554,66 @@ def counts(ctx: HarnessContext) -> StageResult:
     )
 
 
+def store(ctx: HarnessContext) -> StageResult:
+    """Check the restored content-addressed store's count, owners, and modes in the VM."""
+
+    selected = _selected_manifest(ctx)
+    if selected is None:
+        return _stage_failure("store", "the set stage did not select a manifest")
+    _ref, manifest = selected
+    pinned = _pinned_store(manifest)
+    if pinned is None:
+        return StageResult("store", True, "skipped (set has no content-addressed store listing)", "")
+    root, pin = pinned
+    group = vm.run_as_root(ctx, "getent group gideon")
+    if group.returncode != 0:
+        return _stage_failure("store", f"could not read the gideon group: {command_detail(group)}")
+    fields = group.stdout.strip().split(":")
+    if len(fields) < 3 or fields[0] != "gideon" or not fields[2].isdecimal():
+        return _stage_failure("store", "the gideon group record is malformed")
+    gid = int(fields[2], 10)
+    listing_format = r"%p\0%y\0%U\0%G\0%m\0"
+    command = shlex.join(["find", root.source, "-mindepth", "1", "-printf", listing_format])
+    walked = vm.run_as_root(ctx, command)
+    if walked.returncode != 0:
+        return _stage_failure("store", f"could not inspect {root.source}: {command_detail(walked)}")
+    values = walked.stdout.split("\0")
+    if values[-1] != "" or (len(values) - 1) % 5:
+        return _stage_failure("store", f"the listing of {root.source} is malformed")
+    objects = 0
+    for index in range(0, len(values) - 1, 5):
+        path, kind, uid_text, gid_text, mode_text = values[index : index + 5]
+        try:
+            uid, actual_gid, mode = int(uid_text, 10), int(gid_text, 10), int(mode_text, 8)
+        except ValueError:
+            return _stage_failure("store", f"{path}: metadata is malformed")
+        if kind not in ("d", "f"):
+            return _stage_failure("store", f"{path}: unexpected entry kind {kind}")
+        expected_mode = cas.DIRECTORY_MODE if kind == "d" else cas.OBJECT_MODE
+        if uid != 0 or actual_gid != gid or mode != expected_mode:
+            return _stage_failure(
+                "store",
+                f"{path}: uid:gid {uid}:{actual_gid}, mode {mode:04o}; "
+                f"expected 0:{gid}, mode {expected_mode:04o}",
+            )
+        if kind == "f":
+            objects += 1
+    if objects != pin.objects:
+        return _stage_failure("store", f"{root.source} holds {objects} object(s), set pins {pin.objects}")
+    return StageResult("store", True, f"{objects} object(s) at root:gideon and store modes", "")
+
+
 _AUDIT_TABLE: Final = "public.audit_log"
 _AUDIT_PARTITION_PREFIX: Final = f"{_AUDIT_TABLE}_"
+# `backup run` takes its Postgres copy and then counts the live tables while
+# the box's worker runs, and an immediate restore stops at the copy's
+# consistency point, before those counts (the drill's writer drift). The queue
+# is that writer, Procrastinate's `retry_stalled_jobs` deferring a job and its
+# three events every minute, so its two tables may come back short of the
+# manifest and never above it (the developer's ruling at v0.4.0); every other
+# table is exact.
+QUEUE_DATABASE: Final = "gideon"
+QUEUE_TABLES: Final = ("public.procrastinate_events", "public.procrastinate_jobs")
 
 
 def _audit_partition(name: str) -> bool:
@@ -468,6 +644,11 @@ def _count_mismatches(
     for name in sorted(names):
         if name == _AUDIT_TABLE or _audit_partition(name):
             continue
+        if database == QUEUE_DATABASE and name in QUEUE_TABLES:
+            wanted, found = expected.get(name), observed.get(name)
+            if wanted is None or found is None or found > wanted:
+                mismatches.append(f"{database}.{name}")
+            continue
         if expected.get(name) != observed.get(name):
             mismatches.append(f"{database}.{name}")
 
@@ -494,7 +675,7 @@ def compare_counts(
     expected: Mapping[str, Mapping[str, int]],
     observed: Mapping[str, Mapping[str, int]],
 ) -> tuple[str, ...]:
-    """Return table names whose restored counts violate the audit-row rule."""
+    """Return table names whose restored counts violate the audit-row or queue rule."""
 
     mismatches: list[str] = []
     for database in sorted(set(expected) | set(observed)):
@@ -564,6 +745,53 @@ def _expected_release(ctx: HarnessContext) -> tuple[str | None, StageResult | No
     return version, None
 
 
+def services_health(
+    ctx: HarnessContext,
+    stage: str,
+    document: Mapping[str, object] | None = None,
+) -> StageResult:
+    """Check every declared Compose service recorded in applied.yaml."""
+
+    if document is None:
+        applied = vm.run_as_root(ctx, f"cat {shlex.quote(rehearsal.APPLIED_RECORD)}")
+        if applied.returncode != 0:
+            return _stage_failure(stage, f"could not read {rehearsal.APPLIED_RECORD}: {command_detail(applied)}")
+        try:
+            loaded = yaml.safe_load(applied.stdout)
+        except yaml.YAMLError as exc:
+            return _stage_failure(stage, f"could not parse {rehearsal.APPLIED_RECORD}: {exc}")
+        if not isinstance(loaded, Mapping):
+            return _stage_failure(stage, f"{rehearsal.APPLIED_RECORD} is not a mapping")
+        document = loaded
+    declared = document.get("services")
+    if not isinstance(declared, Mapping) or not all(isinstance(name, str) for name in declared):
+        return _stage_failure(stage, f"{rehearsal.APPLIED_RECORD} has no service mapping")
+    listing = vm.run_as_root(
+        ctx,
+        shlex.join(stack.compose_argv("/etc/gideon/rendered", "ps", "--all", "--format", "json")),
+    )
+    if listing.returncode != 0:
+        return _stage_failure(stage, f"Compose service check failed: {command_detail(listing)}")
+    rows = stack.parse_ps(listing.stdout)
+    if rows is None:
+        return _stage_failure(stage, "Compose service check returned invalid JSON")
+    missing: list[str] = []
+    for name in declared:
+        healthy = any(
+            row.get("Service") == name
+            and row.get("State") == "running"
+            and (not row.get("Health") or row.get("Health") == "healthy")
+            for row in rows
+        )
+        if not healthy:
+            missing.append(name)
+    if missing:
+        return _stage_failure(stage, f"services are not running and healthy: {', '.join(missing)}")
+    ctx.services_listing = listing.stdout
+    ctx.applied_record = document
+    return StageResult(stage, True, f"{len(declared)} services healthy", "")
+
+
 def health(ctx: HarnessContext) -> StageResult:
     """Check the applied release and every declared Compose service."""
 
@@ -584,33 +812,10 @@ def health(ctx: HarnessContext) -> StageResult:
             "health",
             f"applied release {document.get('release', '-')!r} does not match {expected}",
         )
-    declared = document.get("services")
-    if not isinstance(declared, Mapping) or not all(isinstance(name, str) for name in declared):
-        return _stage_failure("health", f"{rehearsal.APPLIED_RECORD} has no service mapping")
-    listing = vm.run_as_root(
-        ctx,
-        shlex.join(stack.compose_argv("/etc/gideon/rendered", "ps", "--all", "--format", "json")),
-    )
-    if listing.returncode != 0:
-        return _stage_failure("health", f"Compose service check failed: {command_detail(listing)}")
-    rows = stack.parse_ps(listing.stdout)
-    if rows is None:
-        return _stage_failure("health", "Compose service check returned invalid JSON")
-    missing: list[str] = []
-    for name in declared:
-        healthy = any(
-            row.get("Service") == name
-            and row.get("State") == "running"
-            and (not row.get("Health") or row.get("Health") == "healthy")
-            for row in rows
-        )
-        if not healthy:
-            missing.append(name)
-    if missing:
-        return _stage_failure("health", f"services are not running and healthy: {', '.join(missing)}")
-    ctx.services_listing = listing.stdout
-    ctx.applied_record = document
-    return StageResult("health", True, f"{len(declared)} services healthy at release {expected}", "")
+    result = services_health(ctx, "health", document)
+    if not result.ok:
+        return result
+    return StageResult("health", True, f"{result.detail} at release {expected}", "")
 
 
 def mode(ctx: HarnessContext) -> StageResult:
@@ -626,15 +831,19 @@ def mode(ctx: HarnessContext) -> StageResult:
     declared = applied.get("services")
     if not isinstance(inputs, Mapping) or inputs.get("no_gpu") is not True:
         return _stage_failure("mode", "the applied record does not declare no-GPU mode")
-    if not isinstance(declared, Mapping) or ENGINE_SERVICE_NAME in declared:
-        return _stage_failure("mode", f"the applied record declares {ENGINE_SERVICE_NAME}")
+    if not isinstance(declared, Mapping):
+        return _stage_failure("mode", "the applied record's services are not a mapping")
+    for member in MODEL_SERVERS:
+        if member.service_name in declared:
+            return _stage_failure("mode", f"the applied record declares {member.service_name}")
     if ctx.services_listing is None:
         return _stage_failure("mode", "the health stage did not retain the service listing")
     rows = stack.parse_ps(ctx.services_listing)
     if rows is None:
         return _stage_failure("mode", "the retained Compose service listing is invalid")
-    if any(row.get("Service") == ENGINE_SERVICE_NAME for row in rows):
-        return _stage_failure("mode", f"the running project contains {ENGINE_SERVICE_NAME}")
+    for member in MODEL_SERVERS:
+        if any(row.get("Service") == member.service_name for row in rows):
+            return _stage_failure("mode", f"the running project contains {member.service_name}")
     return StageResult("mode", True, "no-GPU mode is active", "")
 
 

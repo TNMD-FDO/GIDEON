@@ -1,7 +1,46 @@
 """Operator-facing report and refusal text shared by the host commands."""
 
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
+
+GIDEON_INSTALLED_COMMAND = "GIDEON_INSTALLED_COMMAND"
+_installed_form = False
+
+
+def set_installed_form(installed: bool) -> None:
+    """Set the command form used for fixes in this run."""
+
+    global _installed_form
+    _installed_form = installed
+
+
+def set_form_from_environment(environment: Mapping[str, str]) -> None:
+    """Read whether the installed command started this run."""
+
+    set_installed_form(GIDEON_INSTALLED_COMMAND in environment)
+
+
+def command(path: str, *, sudo: bool = True) -> str:
+    """Render a command path as the run's command form.
+
+    ``sudo=False`` is for a line whose own words say how to gain root: its
+    long form drops ``sudo``.  The installed form needs no ``sudo`` either way.
+    """
+
+    if _installed_form:
+        return f"gideon {path}"
+    prefix = "sudo python3 -m gideon" if sudo else "python3 -m gideon"
+    return f"{prefix} {path}"
+
+
+def command_name(path: str) -> str:
+    """Name a command alike in both forms, for a refusal's prefix or a lock's holder label.
+
+    A name says what is running; a fix says what to type, through command().
+    """
+
+    return f"gideon {path}"
 
 
 def one_line(value: object) -> str:
@@ -13,7 +52,15 @@ def one_line(value: object) -> str:
 def refusal(command: str, problem: object, fix: str) -> str:
     """The one refusal shape: the command, what is wrong, and the fix last."""
 
-    return f"gideon {command}: {one_line(problem)} Fix: {fix}"
+    return f"{command_name(command)}: {one_line(problem)} Fix: {fix}"
+
+
+def failure_lines(fix: str, problem: str | None = None) -> tuple[str, ...]:
+    """Return a report's problem line when present, then its fix line."""
+
+    if problem is None:
+        return (f"Fix: {fix}",)
+    return (problem, f"Fix: {fix}")
 
 
 def command_detail(result: subprocess.CompletedProcess[str]) -> str:

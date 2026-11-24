@@ -4,11 +4,11 @@ import json
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Final
 from uuid import UUID
 
-from gideon.host import stack
+from gideon.host import report, stack
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 
@@ -56,6 +56,9 @@ class RunRow:
     forced: bool
     partial: bool
     decision: Mapping[str, object] | None
+    engine_in_flight_max: int | None = None
+    engine_preemptions: int | None = None
+    gated_cases: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +100,7 @@ class RecordedRun:
     run_id: str
     product_version: str
     corpus_lockfile: str | None
+    generation_id: str | None
     eval_set_version: str
     hardware_profile: str
     slice: str | None
@@ -124,6 +128,19 @@ class ComparandRun:
     kind: str
     partial: bool
     results: tuple[tuple[str, int, Mapping[str, object]], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NewestRun:
+    """The identity and outcome of the most recently started evaluation run."""
+
+    run_id: str
+    slice: str | None
+    kind: str
+    stack: str
+    verdict: str
+    partial: bool
+    finished_at: datetime
 
 
 def _contains_forbidden_text(value: object) -> bool:
@@ -222,12 +239,22 @@ def _run_sql(row: RunRow, lines: list[str]) -> str:
         "NULL"
         if row.decision is None
         else _json_variable("decision", row.decision, lines) + "::jsonb",
+        "NULL"
+        if row.engine_in_flight_max is None
+        else _number_variable("engine_in_flight_max", row.engine_in_flight_max, lines, "::integer"),
+        "NULL"
+        if row.engine_preemptions is None
+        else _number_variable("engine_preemptions", row.engine_preemptions, lines, "::integer"),
+        "NULL"
+        if row.gated_cases is None
+        else _number_variable("gated_cases", row.gated_cases, lines, "::integer"),
     ]
     return (
         "INSERT INTO eval_runs ("
         "run_id, started_at, finished_at, product_version, corpus_lockfile, "
         "eval_set_version, hardware_profile, stack, generation_id, kind, slice, "
-        "overrides, repeats, git_sha, git_dirty, set_digest, verdict, forced, partial, decision) VALUES ("
+        "overrides, repeats, git_sha, git_dirty, set_digest, verdict, forced, partial, decision, "
+        "engine_in_flight_max, engine_preemptions, gated_cases) VALUES ("
         + ", ".join(values)
         + ");"
     )
@@ -271,7 +298,9 @@ def _argv(rendered_dir: PathLike) -> list[str]:
     )
 
 
-def _reader_argv(rendered_dir: PathLike) -> list[str]:
+def reader_argv(rendered_dir: PathLike) -> list[str]:
+    """Build the metrics-role psql argv for eval and segmenter record readers."""
+
     return stack.exec_argv(
         rendered_dir,
         POSTGRES_SERVICE,
@@ -285,10 +314,8 @@ def _reader_argv(rendered_dir: PathLike) -> list[str]:
 
 
 def _reader_fix(run_id: str) -> str:
-    return (
-        f"Run sudo python3 -m gideon eval reference --run {run_id} "
-        "as root with the stack up, then retry."
-    )
+    reference_command = report.command(f"eval reference --run {run_id}")
+    return f"Run {reference_command} as root with the stack up, then retry."
 
 
 def _read_sql(run_id: str) -> str:
@@ -301,6 +328,7 @@ def _read_sql(run_id: str) -> str:
         started_at,
         product_version,
         corpus_lockfile,
+        generation_id,
         eval_set_version,
         hardware_profile,
         slice,
@@ -324,6 +352,7 @@ SELECT json_build_object(
             'run_id', run_id::text,
             'product_version', product_version,
             'corpus_lockfile', corpus_lockfile,
+            'generation_id', generation_id,
             'eval_set_version', eval_set_version,
             'hardware_profile', hardware_profile,
             'slice', slice,
@@ -469,6 +498,7 @@ def _decoded_run(stdout: str, run_id: str) -> RecordedRun:
         run_id=_text_field(run.get("run_id"), "run id", fix),
         product_version=_text_field(run.get("product_version"), "product version", fix),
         corpus_lockfile=_optional_text_field(run.get("corpus_lockfile"), "corpus lockfile", fix),
+        generation_id=_optional_text_field(run.get("generation_id"), "generation id", fix),
         eval_set_version=_text_field(run.get("eval_set_version"), "eval-set version", fix),
         hardware_profile=_text_field(run.get("hardware_profile"), "hardware profile", fix),
         slice=_optional_text_field(run.get("slice"), "slice", fix),
@@ -538,6 +568,26 @@ SELECT json_build_object(
     return "\n".join(lines) + "\n"
 
 
+def _newest_run_sql() -> str:
+    return """SELECT COALESCE((
+    SELECT json_build_object(
+        'run_id', run_id::text,
+        'slice', slice,
+        'kind', kind,
+        'stack', stack,
+        'verdict', verdict,
+        'partial', partial,
+        'finished_at', to_char(
+            finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+        )
+    )
+    FROM eval_runs
+    ORDER BY started_at DESC
+    LIMIT 1
+), 'null'::json);
+"""
+
+
 def _decoded_comparand(stdout: str, run_id: str, fix: str) -> ComparandRun:
     run, rows = _reader_payload(stdout, run_id, fix)
     return ComparandRun(
@@ -559,11 +609,38 @@ def _decoded_comparand(stdout: str, run_id: str, fix: str) -> ComparandRun:
     )
 
 
-def _read_document(
-    io: Host, rendered_dir: PathLike, run_id: str, sql: str, fix: str
-) -> str | Problem:
-    """Run one reader statement as the metrics role and return its stdout."""
+def _decoded_newest(stdout: str, fix: str) -> NewestRun | None:
+    try:
+        document = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise _ReadRefusal(Problem("eval reader returned invalid JSON", fix)) from exc
+    if document is None:
+        return None
+    if not isinstance(document, Mapping):
+        raise _ReadRefusal(Problem("eval reader returned an invalid document", fix))
+    if "slice" not in document:
+        raise _invalid("slice", fix)
 
+    timestamp = _text_field(document.get("finished_at"), "finished at", fix)
+    try:
+        finished_at = datetime.fromisoformat(timestamp)
+    except ValueError as exc:
+        raise _invalid("finished at", fix) from exc
+    if finished_at.tzinfo is None or finished_at.utcoffset() is None:
+        raise _invalid("finished at", fix)
+
+    return NewestRun(
+        run_id=_text_field(document.get("run_id"), "run id", fix),
+        slice=_optional_text_field(document.get("slice"), "slice", fix),
+        kind=_text_field(document.get("kind"), "kind", fix),
+        stack=_text_field(document.get("stack"), "stack", fix),
+        verdict=_text_field(document.get("verdict"), "verdict", fix),
+        partial=_bool_field(document.get("partial"), "partial state", fix),
+        finished_at=finished_at.astimezone(UTC),
+    )
+
+
+def _malformed_id(run_id: str) -> Problem | None:
     try:
         UUID(run_id)
     except (AttributeError, TypeError, ValueError):
@@ -571,8 +648,16 @@ def _read_document(
             f"run id is not a UUID: {run_id!r}",
             "Supply the id of a recorded evaluation run, then retry.",
         )
+    return None
+
+
+def _read_document(
+    io: Host, rendered_dir: PathLike, sql: str, fix: str
+) -> str | Problem:
+    """Run one reader statement as the metrics role and return its stdout."""
+
     try:
-        result = io.run(_reader_argv(rendered_dir), input=sql)
+        result = io.run(reader_argv(rendered_dir), input=sql)
     except (OSError, subprocess.SubprocessError):
         return Problem("eval reader failed: command could not run", fix)
     if result.returncode != 0:
@@ -585,7 +670,10 @@ def read_run(
 ) -> tuple[RecordedRun | None, Problem | None]:
     """Read one recorded run and its content-free verdicts, or return a refusal."""
 
-    stdout = _read_document(io, rendered_dir, run_id, _read_sql(run_id), _reader_fix(run_id))
+    malformed = _malformed_id(run_id)
+    if malformed is not None:
+        return None, malformed
+    stdout = _read_document(io, rendered_dir, _read_sql(run_id), _reader_fix(run_id))
     if isinstance(stdout, Problem):
         return None, stdout
     try:
@@ -605,12 +693,30 @@ def read_run_metrics(
     database's logs, since the id itself was well formed.
     """
 
+    malformed = _malformed_id(run_id)
+    if malformed is not None:
+        return None, malformed
     fix = stack.logs_fix(rendered_dir, POSTGRES_SERVICE)
-    stdout = _read_document(io, rendered_dir, run_id, _metrics_read_sql(run_id), fix)
+    stdout = _read_document(io, rendered_dir, _metrics_read_sql(run_id), fix)
     if isinstance(stdout, Problem):
         return None, stdout
     try:
         return _decoded_comparand(stdout, run_id, fix), None
+    except _ReadRefusal as refused:
+        return None, refused.problem
+
+
+def read_newest_run(
+    io: Host, rendered_dir: PathLike
+) -> tuple[NewestRun | None, Problem | None]:
+    """Read the most recently started evaluation run, if one exists."""
+
+    fix = stack.logs_fix(rendered_dir, POSTGRES_SERVICE)
+    stdout = _read_document(io, rendered_dir, _newest_run_sql(), fix)
+    if isinstance(stdout, Problem):
+        return None, stdout
+    try:
+        return _decoded_newest(stdout, fix), None
     except _ReadRefusal as refused:
         return None, refused.problem
 

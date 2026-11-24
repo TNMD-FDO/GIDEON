@@ -12,10 +12,12 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
-from gideon.host import audit, backuplock, backupset, install, nogpu
+from test_apply import SITE, ApplyHost, apply, base_files, healthy_commands
+
+from gideon.host import audit, backuplock, backupset, install, nogpu, report
 from gideon.host.report import StageResult
 from gideon.host.site import load_site
-from gideon.host.sysio import LockingHost, PathLike
+from gideon.host.sysio import PathLike
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
@@ -85,6 +87,12 @@ class FakeHost:
             return self.files[os.fspath(path)]
         except KeyError as exc:
             raise FileNotFoundError(os.fspath(path)) from exc
+
+    def read_bytes(self, path: PathLike) -> bytes:
+        return self.read_text(path).encode("utf-8")
+
+    def stat(self, path: PathLike) -> os.stat_result:
+        raise FileNotFoundError(os.fspath(path))
 
     def listdir(self, path: PathLike) -> list[str]:
         if os.fspath(path) == backupset.SETS_DIR and self.sets:
@@ -182,12 +190,77 @@ def row_names(text: str) -> list[str]:
 
 
 class InstallTests(unittest.TestCase):
+    def test_nested_apply_prints_its_announce_and_clear_rows(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        output = io.StringIO()
+        runners = FakeRunners().mapping()
+
+        def nested_apply(_args: argparse.Namespace) -> int:
+            code, out, err = apply(host, now=NOW)
+            self.assertEqual(err, "")
+            print(out, end="")
+            return code
+
+        runners["apply"] = nested_apply
+        with contextlib.redirect_stdout(output):
+            code = install.run_install(
+                argparse.Namespace(), host=cast(install.InstallHost, host), site_path=SITE,
+                rendered_dir=RENDERED, runners=runners, audit=FakeAudit(),
+            )
+
+        out = output.getvalue()
+        self.assertEqual(code, 0, out)
+        self.assertLess(out.index("render: ok"), out.index("announce: ok — lock held, announcement not shown yet"))
+        self.assertLess(out.index("announce: ok"), out.index("network: ok"))
+        self.assertLess(out.index("clear: ok — cleared "), out.index("apply: ok — apply completed"))
+
+    def test_fixes_follow_the_run_form(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        observed = (StageResult("smoke", False, "smoke failed", "fixture fix"),)
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                prefix = "gideon" if installed else "sudo python3 -m gideon"
+                cases = (
+                    (
+                        FakeHost(),
+                        FakeRunners(failing="preflight"),
+                        FakeAudit(),
+                        f"Fix: Run {prefix} preflight, correct its refusal, then re-run install.",
+                    ),
+                    (
+                        FakeHost(),
+                        FakeRunners(failing="engine-verify", engine_rows=observed),
+                        FakeAudit(),
+                        f"Fix: Do not go live. Run {prefix} engine verify, correct its refusal, then re-run install.",
+                    ),
+                    (
+                        FakeHost(),
+                        FakeRunners(),
+                        FakeAudit(fail_from=0),
+                        f"Fix: Run {prefix} apply, then retry install.",
+                    ),
+                )
+                for host, runners, backend, fix in cases:
+                    with self.subTest(fix=fix):
+                        code, out, _, _, _ = self.run_install(host, runners, backend)
+                        self.assertEqual(code, 1)
+                        self.assertIn(fix, out)
+                        if installed:
+                            self.assertNotIn("python3 -m gideon", out)
+                code, out, err, _, _ = self.run_install(FakeHost(euid=1000))
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn(f"Fix: Run {prefix} install, then retry.", err)
+                if installed:
+                    self.assertNotIn("python3 -m gideon", err)
+
     def test_default_preflight_runner_keeps_the_refusing_reading(self) -> None:
         host = FakeHost()
         child = argparse.Namespace(command_path="preflight")
         with patch.object(install.preflight, "run_preflight", return_value=0) as run:
             code = install._default_runners(
-                cast(LockingHost, host), site_path=EXAMPLE, rendered_dir=RENDERED
+                cast(install.InstallHost, host), site_path=EXAMPLE, rendered_dir=RENDERED
             )["preflight"](child)
         self.assertEqual(code, 0)
         run.assert_called_once_with(child, host=host, site_path=EXAMPLE)
@@ -251,7 +324,7 @@ class InstallTests(unittest.TestCase):
         def apply_standin(
             _args: object, *, host: FakeHost, **_kwargs: object
         ) -> int:
-            locking_host = cast(LockingHost, host)
+            locking_host = cast(install.InstallHost, host)
             claim = backuplock.claim(
                 locking_host, command="gideon apply", now=instant
             )
@@ -262,7 +335,7 @@ class InstallTests(unittest.TestCase):
         def engine_standin(
             _args: object, *, host: FakeHost, **_kwargs: object
         ) -> int:
-            locking_host = cast(LockingHost, host)
+            locking_host = cast(install.InstallHost, host)
             claim = backuplock.claim(
                 locking_host, command="gideon engine verify", now=instant
             )
@@ -291,7 +364,7 @@ class InstallTests(unittest.TestCase):
         ):
             code = install.run_install(
                 argparse.Namespace(command_path="install"),
-                host=cast(LockingHost, host),
+                host=cast(install.InstallHost, host),
                 site_path=EXAMPLE,
                 rendered_dir=RENDERED,
                 audit=backend,
@@ -323,7 +396,7 @@ class InstallTests(unittest.TestCase):
         def refused_apply(
             _args: object, *, host: FakeHost, **_kwargs: object
         ) -> int:
-            locking_host = cast(LockingHost, host)
+            locking_host = cast(install.InstallHost, host)
             claim = backuplock.claim(
                 locking_host, command="gideon apply", now=NOW
             )
@@ -338,7 +411,7 @@ class InstallTests(unittest.TestCase):
         ):
             code = install.run_install(
                 argparse.Namespace(command_path="install"),
-                host=cast(LockingHost, host),
+                host=cast(install.InstallHost, host),
                 site_path=EXAMPLE,
                 rendered_dir=RENDERED,
                 audit=backend,

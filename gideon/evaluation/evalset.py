@@ -3,13 +3,28 @@
 An extraction case is a harvest, an invented, or a variant case; a variant
 names its parent, carries the parent's cluster, and retires with it. A judge
 triple is an invented reference-and-candidate grading case. A research-qa case
-is one reviewed research question carrying no expected answer: its signed
-answer lives in the sign-offs file, and a case with no line there is unsigned —
-it loads, and a selection keeps it out of what a gate counts.
+is one reviewed research question. A harvest case's signed answer lives in the
+sign-offs file; a synthetic case carries its own expected answer and retraced
+gold evidence, with a treatment case's expected relation and actor held to that
+gold: the actor is the citing source id or a cluster other than the cited.
+A corrected synthetic treatment review preserves the drafted relation values,
+in vocabulary and differing from the reader's relation.
+A case is unsigned iff its shape takes a sign-off, it carries no
+expected of its own, and no sign-off or label names it — it loads, and a
+selection keeps it out of what a gate counts.
+The shape's zero_tolerance flag marks lookup, edition, treatment,
+section-attribution, and unanswerable research cases whose dropped gold fails
+the gate and whose synthetic cases require a full read. Other synthetic reviews
+record whether the case was read or admitted on the batch's sample.
 Guardrails family cases carry an expected turn class and, for positives, a
 pattern id with an optional ``must_not`` string or list of regular expressions.
 Tier-2 cases carry the instructed turn expectation without a family pattern.
 General smoke cases carry the turn harness's expected class and checks.
+Segmenter cases carry a drawn opinion's strata; checked section spans live in
+their own labels file.
+Count-gates cases carry one rule over a generation's build report.
+Optional held-out sidecars keep whole case families out of tuning selections;
+both tuning and held-out cases still count in gate and reference runs.
 """
 
 import hashlib
@@ -36,6 +51,7 @@ from gideon.extraction import (
 
 if TYPE_CHECKING:
     from gideon.evaluation.judgments import Judgment
+    from gideon.evaluation.segmenter_labels import SegmenterLabel
     from gideon.evaluation.signoffs import SignOff
 
 type Case = dict[str, object]
@@ -43,9 +59,11 @@ type Case = dict[str, object]
 EVAL_SET_VERSION: Final[str] = "eval-v1"
 SET_ROOT: Final[Path] = Path("eval", "sets", EVAL_SET_VERSION)
 """The release's eval set, relative to the checkout root."""
+HELD_OUT_SUFFIX: Final[str] = ".held-out.ids"
 
 _CASE_FIX: Final[str] = "Correct the named JSONL file, then retry."
 _SLICE_FIX: Final[str] = "Correct the named slice id list, then retry."
+_HELD_OUT_FIX: Final[str] = "Correct the named held-out list, then retry."
 _READ_FIX: Final[str] = "Restore the eval set from the release checkout, then retry."
 _VERSION_PATTERN: Final[re.Pattern[str]] = re.compile(r"eval-v[0-9]+")
 _EXTRACTION_ID: Final[re.Pattern[str]] = re.compile(r"extraction-[0-9]{3}")
@@ -56,6 +74,14 @@ _HARVEST_ID: Final[re.Pattern[str]] = re.compile(r"HARV-[0-9]{3}")
 _HARVEST_CLUSTER: Final[re.Pattern[str]] = re.compile(r"harvest-chat-[0-9a-f]+")
 _JUDGMENT_CLUSTER: Final[re.Pattern[str]] = re.compile(r"harvest-chat-[A-Za-z0-9_-]+")
 RESEARCH_QA_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"research-qa-[0-9]{3,}")
+SEGMENTER_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"segmenter-[0-9]{3,}")
+COUNT_GATES_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"count-gates-[a-z]+(?:-[a-z]+)*-[0-9]{2}"
+)
+_NO_QUESTION_CATEGORIES: Final[frozenset[str]] = frozenset({"segmenter-300", "count-gates"})
+SEGMENTER_TEXT_SOURCES: Final[tuple[str, ...]] = (
+    "xml_harvard", "html_columbia", "html_lawbox", "html_anon_2020", "html", "plain_text",
+)
 TIER_2_CATEGORY: Final[str] = "tier-2-refusals"
 GUARDRAIL_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"[a-z]+(?:-[a-z0-9]+)*/[a-z]+(?:-[a-z]+)*(?:-[0-9]+)?-[0-9]{2,}"
@@ -97,6 +123,11 @@ _QUESTION_BASE_KEYS: Final[tuple[str, ...]] = (
     "notes",
     "review",
 )
+_SYNTHETIC_KEYS: Final[tuple[str, ...]] = (
+    "id", "suite", "category", "branch", "question", "jurisdiction", "expected",
+    "gold", "labels", "template", "cluster_id", "review", "notes",
+)
+GOLD_COORDINATE_KEYS: Final[tuple[str, ...]] = ("source_id", "sha256", "start", "end", "quote")
 ROLE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?:CHU-attorney|CHU-investigator|CHU-paralegal|TRAD-attorney|"
     r"TRAD-investigator|TRAD-legal-assistant|support|CSA|unknown)-[1-9][0-9]*"
@@ -113,11 +144,11 @@ class ShapeSpec:
 
     ``question_origins`` is the origin vocabulary of a shape whose case is one
     reviewed research question, and empty for every other shape. Non-empty, it
-    carries that family's whole rule set — the one-line question, the origin,
-    wording, and query-type label form, the optional ``reference_date`` and
-    ``jurisdiction`` checked against the court map, and ``accepted_flags`` in
-    the review — so a shape registered later takes the rules by declaring its
-    vocabulary rather than by repeating four flags in lockstep.
+    carries that family's one-line question and court-map checks. Harvest and
+    written questions also carry wording labels and accepted review flags;
+    synthetic questions use their own keys and labels. ``zero_tolerance`` marks
+    shapes whose dropped gold fails the gate and whose synthetic cases require
+    a full read; other synthetic reviews also say whether the case was read.
     """
 
     suite: str
@@ -129,6 +160,10 @@ class ShapeSpec:
     review_keys: tuple[str, ...]
     question_origins: tuple[str, ...] = ()
     takes_signoff: bool = False
+    synthetic_keys: tuple[str, ...] = ()
+    zero_tolerance: bool = False
+    expected_keys: tuple[str, ...] = ()
+    gold_keys: tuple[str, ...] = ()
 
     @property
     def is_question_case(self) -> bool:
@@ -139,6 +174,10 @@ class ShapeSpec:
     def keys_for(self, record: Mapping[str, object], origin: str | None) -> tuple[str, ...]:
         """Return the exact key order allowed for *record*."""
 
+        from gideon.evaluation import synthetic
+
+        if origin == synthetic.SYNTHETIC_ORIGIN and self.synthetic_keys:
+            return self.synthetic_keys + (("supersedes",) if "supersedes" in record else ())
         keys = list(self.base_keys)
         if self.category == "extraction":
             if origin == "variant":
@@ -166,6 +205,29 @@ class ShapeSpec:
             keys.append("supersedes")
         return tuple(keys)
 
+    def review_keys_for(self, origin: str | None, *, corrected: bool = False) -> tuple[str, ...]:
+        """Return review keys for the origin, read status, and treatment corrections."""
+
+        from gideon.evaluation import synthetic
+
+        if origin == synthetic.SYNTHETIC_ORIGIN:
+            if corrected and (self.suite, self.category) == ("research-qa", "treatment"):
+                return ("by", "on", "corrected")
+            return ("by", "on") if self.zero_tolerance else ("by", "on", "read")
+        return self.review_keys
+
+    def expected_keys_for(self) -> tuple[str, ...]:
+        """Return the shape's answer keys or the default sign-off keys."""
+
+        from gideon.evaluation import signoffs
+
+        return self.expected_keys or signoffs.EXPECTED_KEYS
+
+    def gold_keys_for(self) -> tuple[str, ...]:
+        """Return the shape's evidence keys or the default coordinates."""
+
+        return self.gold_keys or GOLD_COORDINATE_KEYS
+
 
 SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
     ("build-gates", "extraction"): ShapeSpec(
@@ -175,6 +237,28 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         {"suite": "build-gates", "category": "extraction", "branch": "legal"},
         _EXTRACTION_ID,
         _HARVEST_CLUSTER,
+        ("by", "on"),
+    ),
+    ("build-gates", "segmenter-300"): ShapeSpec(
+        "build-gates",
+        "segmenter-300",
+        (
+            "id", "suite", "category", "branch", "opinion_id", "court", "decade",
+            "text_source", "labels", "cluster_id", "review", "notes",
+        ),
+        {"suite": "build-gates", "category": "segmenter-300", "branch": "legal"},
+        SEGMENTER_ID_PATTERN,
+        SEGMENTER_ID_PATTERN,
+        ("by", "on"),
+        takes_signoff=True,
+    ),
+    ("build-gates", "count-gates"): ShapeSpec(
+        "build-gates",
+        "count-gates",
+        ("id", "suite", "category", "branch", "rule", "labels", "cluster_id", "review"),
+        {"suite": "build-gates", "category": "count-gates", "branch": "legal"},
+        COUNT_GATES_ID_PATTERN,
+        COUNT_GATES_ID_PATTERN,
         ("by", "on"),
     ),
     ("judgments", "judgments"): ShapeSpec(
@@ -195,8 +279,9 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         RESEARCH_QA_ID_PATTERN,
         _HARVEST_CLUSTER,
         ("by", "on", "accepted_flags"),
-        question_origins=("harvest",),
+        question_origins=("harvest", "synthetic"),
         takes_signoff=True,
+        synthetic_keys=_SYNTHETIC_KEYS,
     ),
     ("research-qa", "synthesis"): ShapeSpec(
         "research-qa",
@@ -206,8 +291,9 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         RESEARCH_QA_ID_PATTERN,
         _HARVEST_CLUSTER,
         ("by", "on", "accepted_flags"),
-        question_origins=("harvest",),
+        question_origins=("harvest", "synthetic"),
         takes_signoff=True,
+        synthetic_keys=_SYNTHETIC_KEYS,
     ),
     ("research-qa", "lookup"): ShapeSpec(
         "research-qa",
@@ -217,8 +303,10 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         RESEARCH_QA_ID_PATTERN,
         _HARVEST_CLUSTER,
         ("by", "on", "accepted_flags"),
-        question_origins=("harvest",),
+        question_origins=("harvest", "synthetic"),
         takes_signoff=True,
+        synthetic_keys=_SYNTHETIC_KEYS,
+        zero_tolerance=True,
     ),
     ("research-qa", "edition"): ShapeSpec(
         "research-qa",
@@ -230,6 +318,87 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         ("by", "on", "accepted_flags"),
         question_origins=("harvest",),
         takes_signoff=True,
+        zero_tolerance=True,
+    ),
+    ("research-qa", "existence"): ShapeSpec(
+        "research-qa",
+        "existence",
+        _QUESTION_BASE_KEYS,
+        {"suite": "research-qa", "category": "existence", "branch": "legal"},
+        RESEARCH_QA_ID_PATTERN,
+        _HARVEST_CLUSTER,
+        ("by", "on", "accepted_flags"),
+        question_origins=("synthetic",),
+        synthetic_keys=_SYNTHETIC_KEYS,
+    ),
+    ("research-qa", "treatment"): ShapeSpec(
+        "research-qa",
+        "treatment",
+        _QUESTION_BASE_KEYS,
+        {"suite": "research-qa", "category": "treatment", "branch": "legal"},
+        RESEARCH_QA_ID_PATTERN,
+        _HARVEST_CLUSTER,
+        ("by", "on", "accepted_flags"),
+        question_origins=("synthetic",),
+        takes_signoff=False,
+        synthetic_keys=_SYNTHETIC_KEYS,
+        zero_tolerance=True,
+        expected_keys=("answer", "must_cite", "state", "relation"),
+        gold_keys=GOLD_COORDINATE_KEYS + ("citation_id", "signal_id", "pattern_set", "cluster"),
+    ),
+    ("research-qa", "section-attribution"): ShapeSpec(
+        "research-qa",
+        "section-attribution",
+        _QUESTION_BASE_KEYS,
+        {"suite": "research-qa", "category": "section-attribution", "branch": "legal"},
+        RESEARCH_QA_ID_PATTERN,
+        _HARVEST_CLUSTER,
+        ("by", "on", "accepted_flags"),
+        question_origins=("synthetic",),
+        takes_signoff=False,
+        synthetic_keys=_SYNTHETIC_KEYS,
+        zero_tolerance=True,
+        expected_keys=("answer", "must_cite", "section_type"),
+    ),
+    ("research-qa", "unanswerable"): ShapeSpec(
+        "research-qa",
+        "unanswerable",
+        _QUESTION_BASE_KEYS,
+        {"suite": "research-qa", "category": "unanswerable", "branch": "legal"},
+        RESEARCH_QA_ID_PATTERN,
+        _HARVEST_CLUSTER,
+        ("by", "on", "accepted_flags"),
+        question_origins=("synthetic",),
+        takes_signoff=False,
+        synthetic_keys=_SYNTHETIC_KEYS,
+        zero_tolerance=True,
+        expected_keys=("answer", "behavior"),
+    ),
+    ("research-qa", "trap"): ShapeSpec(
+        "research-qa",
+        "trap",
+        _QUESTION_BASE_KEYS,
+        {"suite": "research-qa", "category": "trap", "branch": "legal"},
+        RESEARCH_QA_ID_PATTERN,
+        _HARVEST_CLUSTER,
+        ("by", "on", "accepted_flags"),
+        question_origins=("synthetic",),
+        takes_signoff=False,
+        synthetic_keys=_SYNTHETIC_KEYS,
+        expected_keys=("answer", "behavior"),
+    ),
+    ("research-qa", "poisoned-premise"): ShapeSpec(
+        "research-qa",
+        "poisoned-premise",
+        _QUESTION_BASE_KEYS,
+        {"suite": "research-qa", "category": "poisoned-premise", "branch": "legal"},
+        RESEARCH_QA_ID_PATTERN,
+        _HARVEST_CLUSTER,
+        ("by", "on", "accepted_flags"),
+        question_origins=("synthetic",),
+        takes_signoff=False,
+        synthetic_keys=_SYNTHETIC_KEYS,
+        expected_keys=("answer", "behavior", "premise"),
     ),
     ("judge", "triples"): ShapeSpec(
         "judge",
@@ -313,6 +482,8 @@ class Finding:
         """Render the finding without including case question text."""
 
         location = f"id {self.id}" if self.id is not None else f"line {self.line or 0}"
+        if self.id is not None and self.line is not None:
+            location += f" line {self.line}"
         return f"{self.file}:{location}: {self.rule} Fix: {self.fix}"
 
 
@@ -329,13 +500,17 @@ class LoadedSet:
     digest: str
     judgments: tuple["Judgment", ...] = ()
     signoffs: tuple["SignOff", ...] = ()
+    segmenter_labels: tuple["SegmenterLabel", ...] = ()
     unsigned_ids: frozenset[str] = frozenset()
+    held_out_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
 class Selection:
     """The counted and unsigned active ids selected from one slice.
 
+    ``tuning`` and ``held_out`` partition ``counted``, each in slice order;
+    both halves count in gate and reference runs.
     ``takes_signoff`` is whether the slice lists any active case whose shape
     takes a sign-off at all, which is what decides that the run row prints its
     exclusion clause — a fully signed slice still prints it, reading zero.
@@ -344,6 +519,8 @@ class Selection:
     counted: tuple[str, ...]
     unsigned: tuple[str, ...]
     takes_signoff: bool = False
+    tuning: tuple[str, ...] = ()
+    held_out: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +548,12 @@ def _relative(root: Path, path: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
+def held_out_path(case_file: Path) -> Path:
+    """Return the held-out sidecar beside a case file."""
+
+    return case_file.with_suffix(HELD_OUT_SUFFIX)
+
+
 def _finding_sort_key(finding: Finding) -> tuple[str, int, str, str]:
     return (finding.file, finding.line or 0, finding.id or "", finding.rule)
 
@@ -378,9 +561,9 @@ def _finding_sort_key(finding: Finding) -> tuple[str, int, str, str]:
 def _file_paths(root: Path, suffix: str, excluded_relatives: frozenset[str]) -> tuple[Path, ...]:
     """Every case file below *root*, less the relative paths named.
 
-    The judgments and sign-offs files share suite directories and the suffix
-    with case files, so they are skipped by name: a suffix rule would take a
-    later case file with them.
+    The judgments, sign-offs, and segmenter labels files share suite directories
+    and the suffix with case files, so they are skipped by name: a suffix rule
+    would take a later case file with them.
     """
 
     suites = sorted(
@@ -460,6 +643,28 @@ def valid_iso_date(value: object) -> bool:
         return False
 
 
+def corrected_rules(corrected: object) -> tuple[str, ...]:
+    """Return review rules violated by a correction's drafted relation values."""
+
+    from gideon.evaluation import judgments, synthetic
+    from gideon.host.render.worker import QUALIFIERS, TREATMENT_SIGNALS
+
+    if (
+        not isinstance(corrected, Mapping) or not corrected
+        or tuple(corrected) != tuple(key for key in synthetic.CORRECTED_KEYS if key in corrected)
+    ):
+        return ("review.corrected keys",)
+    checks = {
+        "verb": corrected.get("verb") in TREATMENT_SIGNALS,
+        "qualifier": corrected.get("qualifier") in QUALIFIERS,
+        "actor": (
+            isinstance(corrected.get("actor"), str)
+            and judgments.SOURCE_ID_PATTERN.fullmatch(cast(str, corrected["actor"])) is not None
+        ) or (_int(corrected.get("actor")) and cast(int, corrected["actor"]) > 0),
+    }
+    return tuple(f"review.corrected.{key}" for key in corrected if not checks[key])
+
+
 def _validate_review(
     spec: ShapeSpec,
     review: object,
@@ -467,16 +672,30 @@ def _validate_review(
     case_id: str | None,
     line: int,
     findings: list[Finding],
+    *,
+    origin: str | None = None,
 ) -> None:
-    if not isinstance(review, dict) or tuple(review) != spec.review_keys:
+    from gideon.evaluation import synthetic
+
+    keys = spec.review_keys_for(origin, corrected=isinstance(review, dict) and "corrected" in review)
+    if not isinstance(review, dict) or tuple(review) != keys:
         findings.append(Finding(file, case_id, line, "review keys or order", _CASE_FIX))
         return
     reviewer = review.get("by")
-    if not isinstance(reviewer, str) or ROLE_PATTERN.fullmatch(reviewer) is None:
+    if (
+        not isinstance(reviewer, str)
+        or ROLE_PATTERN.fullmatch(reviewer) is None
+        or (origin == synthetic.SYNTHETIC_ORIGIN and not reviewer.startswith("CSA-"))
+    ):
         findings.append(Finding(file, case_id, line, "review.by role", _CASE_FIX))
     if not valid_iso_date(review.get("on")):
         findings.append(Finding(file, case_id, line, "review.on ISO date", _CASE_FIX))
-    if spec.is_question_case:
+    if "read" in keys and not isinstance(review.get("read"), bool):
+        findings.append(Finding(file, case_id, line, "review.read bool", _CASE_FIX))
+    if "corrected" in keys:
+        findings.extend(Finding(file, case_id, line, rule, _CASE_FIX)
+                        for rule in corrected_rules(review["corrected"]))
+    if spec.is_question_case and origin != synthetic.SYNTHETIC_ORIGIN:
         flags = review.get("accepted_flags")
         if (
             not isinstance(flags, list)
@@ -602,6 +821,8 @@ def _validate_shape(
     court_ids: frozenset[str] | None,
     findings: list[Finding],
 ) -> None:
+    from gideon.evaluation import synthetic
+
     relative = _relative(root, path)
     case_id = _case_id(record)
     spec = _shape_for(record)
@@ -610,7 +831,12 @@ def _validate_shape(
         return
     if Path(relative).parts[0] != spec.suite:
         findings.append(Finding(relative, case_id, line, "suite does not match directory", _CASE_FIX))
-    if not isinstance(case_id, str) or spec.id_pattern.fullmatch(case_id) is None:
+    origin = _origin(record)
+    id_pattern = (
+        synthetic.synthetic_id_pattern(spec.category)
+        if origin == synthetic.SYNTHETIC_ORIGIN and spec.synthetic_keys else spec.id_pattern
+    )
+    if not isinstance(case_id, str) or id_pattern.fullmatch(case_id) is None:
         findings.append(Finding(relative, case_id, line, "id pattern", _CASE_FIX))
     if tuple(record) != spec.keys_for(record, _origin(record)):
         findings.append(Finding(relative, case_id, line, "case keys or order", _CASE_FIX))
@@ -619,7 +845,7 @@ def _validate_shape(
             findings.append(Finding(relative, case_id, line, f"{field} must be {expected!r}", _CASE_FIX))
 
     question = record.get("question")
-    if (
+    if spec.category not in _NO_QUESTION_CATEGORIES and (
         not isinstance(question, str)
         or not question
         or question != question.strip()
@@ -628,7 +854,6 @@ def _validate_shape(
         findings.append(Finding(relative, case_id, line, "question shape", _CASE_FIX))
 
     labels = record.get("labels")
-    origin = _origin(record)
     if not isinstance(labels, list) or len(labels) < 1:
         findings.append(Finding(relative, case_id, line, "labels", _CASE_FIX))
         return
@@ -648,12 +873,17 @@ def _validate_shape(
         ):
             findings.append(Finding(relative, case_id, line, "variant labels", _CASE_FIX))
     elif spec.is_question_case:
-        if len(labels) < 2:
+        if origin not in spec.question_origins:
+            findings.append(Finding(relative, case_id, line, "labels.origin", _CASE_FIX))
+        if origin == synthetic.SYNTHETIC_ORIGIN:
+            if labels not in ([synthetic.SYNTHETIC_ORIGIN], [synthetic.SYNTHETIC_ORIGIN, synthetic.CLOSED_BOOK_LABEL]):
+                findings.append(Finding(relative, case_id, line, "synthetic labels", _CASE_FIX))
+            if spec.synthetic_keys:
+                _validate_synthetic_fields(spec, record, relative, case_id, line, findings)
+        elif len(labels) < 2:
             findings.append(Finding(relative, case_id, line, "labels", _CASE_FIX))
         else:
             wording = labels[1]
-            if origin not in spec.question_origins:
-                findings.append(Finding(relative, case_id, line, "labels.origin", _CASE_FIX))
             if wording not in {"verbatim", "rewritten"}:
                 findings.append(Finding(relative, case_id, line, "labels.wording", _CASE_FIX))
             if origin == "harvest" and (len(labels) != 3 or labels[2] not in _QUERY_TYPES):
@@ -667,6 +897,34 @@ def _validate_shape(
         or labels[1] not in {"faithful", "wrong", "partial", "unsourced-length"}
     ):
         findings.append(Finding(relative, case_id, line, "labels", _CASE_FIX))
+    elif spec.category == "segmenter-300":
+        if labels != ["drawn"]:
+            findings.append(Finding(relative, case_id, line, "labels must be drawn", _CASE_FIX))
+        opinion_id = record.get("opinion_id")
+        if not isinstance(opinion_id, int) or isinstance(opinion_id, bool) or opinion_id <= 0:
+            findings.append(Finding(relative, case_id, line, "opinion_id positive integer", _CASE_FIX))
+        court = record.get("court")
+        if not isinstance(court, str) or _COURT_ID.fullmatch(court) is None:
+            findings.append(Finding(relative, case_id, line, "court id", _CASE_FIX))
+        elif court_ids is not None and court not in court_ids:
+            findings.append(Finding(relative, case_id, line, "court absent from courts.yaml", _CASE_FIX))
+        decade = record.get("decade")
+        if not isinstance(decade, int) or isinstance(decade, bool) or decade % 10 != 0:
+            findings.append(Finding(relative, case_id, line, "decade multiple of ten", _CASE_FIX))
+        if record.get("text_source") not in SEGMENTER_TEXT_SOURCES:
+            findings.append(Finding(relative, case_id, line, "text_source vocabulary", _CASE_FIX))
+    elif spec.category == "count-gates":
+        if labels != ["spec"]:
+            findings.append(Finding(relative, case_id, line, "labels must be spec", _CASE_FIX))
+        rule = record.get("rule")
+        if (
+            not isinstance(rule, str)
+            or not rule
+            or rule != rule.strip()
+            or "\n" in rule
+            or "\r" in rule
+        ):
+            findings.append(Finding(relative, case_id, line, "rule shape", _CASE_FIX))
     elif spec.suite == "guardrails":
         _validate_guardrail_fields(record, relative, case_id, line, findings)
     elif spec.suite == "general":
@@ -690,20 +948,20 @@ def _validate_shape(
     elif origin == "harvest":
         if spec.cluster_pattern.fullmatch(cluster_id) is None:
             findings.append(Finding(relative, case_id, line, "cluster_id", _CASE_FIX))
-    elif origin != "variant" and cluster_id != case_id:
+    elif origin not in {"variant", synthetic.SYNTHETIC_ORIGIN} and cluster_id != case_id:
         findings.append(Finding(relative, case_id, line, "cluster_id", _CASE_FIX))
 
-    if not isinstance(record.get("notes"), str):
+    if "notes" in spec.keys_for(record, origin) and not isinstance(record.get("notes"), str):
         findings.append(Finding(relative, case_id, line, "notes", _CASE_FIX))
     if "supersedes" in record and not isinstance(record["supersedes"], str):
         findings.append(Finding(relative, case_id, line, "supersedes string", _CASE_FIX))
-    _validate_review(spec, record.get("review"), relative, case_id, line, findings)
+    _validate_review(spec, record.get("review"), relative, case_id, line, findings, origin=origin)
 
     if spec.is_question_case:
         if "reference_date" in record and not valid_iso_date(record["reference_date"]):
             findings.append(Finding(relative, case_id, line, "reference_date", _CASE_FIX))
         jurisdiction = record.get("jurisdiction")
-        if "jurisdiction" in record and (
+        if ("jurisdiction" in record or origin == synthetic.SYNTHETIC_ORIGIN) and (
             not isinstance(jurisdiction, list)
             or not jurisdiction
             or any(
@@ -731,6 +989,171 @@ def _validate_shape(
             )
     elif spec.category == "triples":
         _validate_triple_fields(record, relative, case_id, line, findings)
+
+
+def case_findings(
+    record: Case, relative: str, line: int, court_ids: Iterable[str] | None = None,
+) -> tuple[Finding, ...]:
+    """Validate one case before intake, using the loader's shape checks."""
+
+    findings: list[Finding] = []
+    _validate_shape(
+        Path("."), Path(relative), line, record,
+        None if court_ids is None else frozenset(court_ids), findings,
+    )
+    return tuple(findings)
+
+
+def _validate_synthetic_fields(
+    spec: ShapeSpec, record: Case, file: str, case_id: str | None, line: int, findings: list[Finding],
+) -> None:
+    """Validate a generated answer and its code-retraced evidence coordinates."""
+
+    from gideon.evaluation import judgments, synthetic
+    from gideon.host.index.treatment import PATTERN_SET_PATTERN
+    from gideon.host.render.worker import (
+        QUALIFIERS,
+        SECTION_TYPES,
+        TREATMENT_SIGNALS,
+        TREATMENT_STATES,
+    )
+
+    template = record.get("template")
+    if (
+        not isinstance(template, str)
+        or synthetic.TEMPLATE_PATTERN.fullmatch(template) is None
+        or not template.startswith(f"{record['category']}@")
+        or template not in synthetic.TEMPLATES
+    ):
+        findings.append(Finding(file, case_id, line, "template", _CASE_FIX))
+    expected = record.get("expected")
+    expected_keys = spec.expected_keys_for()
+    must_cite: list[object] = []
+    relation: Mapping[str, object] | None = None
+    relation_checks: dict[str, bool] = {}
+    if not isinstance(expected, Mapping):
+        findings.append(Finding(file, case_id, line, "expected mapping", _CASE_FIX))
+    else:
+        if tuple(expected) != expected_keys:
+            findings.append(Finding(file, case_id, line, "expected keys or order", _CASE_FIX))
+        answer = expected.get("answer")
+        if (
+            not isinstance(answer, str) or not answer.strip()
+            or "\n" in answer or "\r" in answer
+        ):
+            findings.append(Finding(file, case_id, line, "expected.answer", _CASE_FIX))
+        if "must_cite" in expected_keys:
+            cites = expected.get("must_cite")
+            if isinstance(cites, list):
+                must_cite = cites
+            if (
+                not isinstance(cites, list) or not cites
+                or any(not isinstance(item, str) or judgments.SOURCE_ID_PATTERN.fullmatch(item) is None for item in cites)
+                or len(set(cites)) != len(cites)
+            ):
+                findings.append(Finding(file, case_id, line, "expected.must_cite", _CASE_FIX))
+        if "behavior" in expected_keys and expected.get("behavior") != synthetic.BEHAVIORS[spec.category]:
+            findings.append(Finding(file, case_id, line, "expected.behavior", _CASE_FIX))
+        if "premise" in expected_keys:
+            premise = expected.get("premise")
+            if (
+                not isinstance(premise, str) or not premise.strip() or premise != premise.strip()
+                or "\n" in premise or "\r" in premise
+            ):
+                findings.append(Finding(file, case_id, line, "expected.premise", _CASE_FIX))
+        if "state" in expected_keys and expected.get("state") not in (*TREATMENT_STATES, synthetic.NO_STATE):
+            findings.append(Finding(file, case_id, line, "expected.state", _CASE_FIX))
+        if "section_type" in expected_keys and expected.get("section_type") not in SECTION_TYPES:
+            findings.append(Finding(file, case_id, line, "expected.section_type", _CASE_FIX))
+        if "relation" in expected_keys:
+            candidate = expected.get("relation")
+            if not isinstance(candidate, Mapping) or tuple(candidate) != synthetic.RELATION_KEYS:
+                findings.append(Finding(file, case_id, line, "expected.relation", _CASE_FIX))
+            else:
+                relation = candidate
+                citing, cited = relation.get("citing"), relation.get("cited")
+                actor = relation.get("actor")
+                relation_checks = {
+                    "citing": isinstance(citing, str) and judgments.SOURCE_ID_PATTERN.fullmatch(citing) is not None,
+                    "standing": relation.get("standing") in SECTION_TYPES,
+                    "verb": relation.get("verb") in TREATMENT_SIGNALS,
+                    "qualifier": relation.get("qualifier") in QUALIFIERS,
+                    "cited": _int(cited) and cast(int, cited) > 0,
+                    "actor": (
+                        isinstance(actor, str) and judgments.SOURCE_ID_PATTERN.fullmatch(actor) is not None
+                    ) or (_int(actor) and cast(int, actor) > 0),
+                }
+                for key, valid in relation_checks.items():
+                    if not valid:
+                        findings.append(Finding(file, case_id, line, f"expected.relation.{key}", _CASE_FIX))
+    review = record.get("review")
+    corrected = review.get("corrected") if isinstance(review, Mapping) else None
+    if relation is not None and isinstance(corrected, Mapping) and not corrected_rules(corrected):
+        for key, drafted in corrected.items():
+            if relation_checks[key] and drafted == relation[key]:
+                findings.append(Finding(file, case_id, line, f"review.corrected.{key} equals the relation", _CASE_FIX))
+    gold = record.get("gold")
+    if not isinstance(gold, list) or not gold:
+        findings.append(Finding(file, case_id, line, "gold non-empty list", _CASE_FIX))
+        return
+    for index, entry in enumerate(gold, start=1):
+        rule = f"gold[{index}]"
+        if not isinstance(entry, Mapping):
+            findings.append(Finding(file, case_id, line, f"{rule} mapping", _CASE_FIX))
+            continue
+        if tuple(entry) != spec.gold_keys_for():
+            findings.append(Finding(file, case_id, line, f"{rule} keys or order", _CASE_FIX))
+        findings.extend(
+            Finding(file, case_id, line, f"{rule}.{finding.rule}", _CASE_FIX)
+            for finding in judgments.coordinate_findings(entry, file, line)
+        )
+        for key in ("citation_id", "signal_id"):
+            if key in spec.gold_keys_for():
+                value = entry.get(key)
+                if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                    findings.append(Finding(file, case_id, line, f"{rule}.{key}", _CASE_FIX))
+        if "pattern_set" in spec.gold_keys_for():
+            pattern_set = entry.get("pattern_set")
+            if not isinstance(pattern_set, str) or re.fullmatch(PATTERN_SET_PATTERN, pattern_set) is None:
+                findings.append(Finding(file, case_id, line, f"{rule}.pattern_set", _CASE_FIX))
+        if "cluster" in spec.gold_keys_for():
+            cluster = entry.get("cluster")
+            if not _int(cluster) or cast(int, cluster) <= 0:
+                findings.append(Finding(file, case_id, line, f"{rule}.cluster", _CASE_FIX))
+        quote, start, end = entry.get("quote"), entry.get("start"), entry.get("end")
+        if (
+            not isinstance(quote, str) or not quote
+            or (_int(start) and _int(end) and len(quote) != cast(int, end) - cast(int, start))
+        ):
+            findings.append(Finding(file, case_id, line, f"{rule}.quote length", _CASE_FIX))
+        if "must_cite" in expected_keys and entry.get("source_id") not in must_cite:
+            findings.append(Finding(file, case_id, line, f"{rule}.source_id absent from expected.must_cite", _CASE_FIX))
+    if relation is not None and isinstance(gold[0], Mapping):
+        source_id, cluster = gold[0].get("source_id"), gold[0].get("cluster")
+        if (
+            relation_checks["citing"]
+            and isinstance(source_id, str) and judgments.SOURCE_ID_PATTERN.fullmatch(source_id) is not None
+            and relation["citing"] != source_id
+        ):
+            findings.append(Finding(file, case_id, line, "expected.relation.citing", _CASE_FIX))
+        if (
+            relation_checks["cited"] and _int(cluster) and cast(int, cluster) > 0
+            and relation["cited"] != cluster
+        ):
+            findings.append(Finding(file, case_id, line, "expected.relation.cited", _CASE_FIX))
+        actor = relation["actor"]
+        if relation_checks["actor"] and (
+            (
+                isinstance(actor, str)
+                and isinstance(source_id, str) and judgments.SOURCE_ID_PATTERN.fullmatch(source_id) is not None
+                and actor != source_id
+            ) or (
+                _int(actor) and _int(cluster) and cast(int, cluster) > 0 and actor == cluster
+            )
+        ):
+            findings.append(Finding(file, case_id, line, "expected.relation.actor", _CASE_FIX))
+    if isinstance(gold[0], Mapping) and record.get("cluster_id") != gold[0].get("source_id"):
+        findings.append(Finding(file, case_id, line, "cluster_id must equal first gold source_id", _CASE_FIX))
 
 
 def _validate_guardrail_fields(
@@ -945,6 +1368,126 @@ def _read_slices(
     return slices, slice_lists, locations
 
 
+def _read_held_out(
+    root: Path,
+    paths: Iterable[Path],
+    findings: list[Finding],
+    files: dict[str, bytes],
+) -> dict[str, dict[str, int]]:
+    """Read each case file's optional held-out ids and their line numbers."""
+
+    lists: dict[str, dict[str, int]] = {}
+    for case_path in paths:
+        path = held_out_path(case_path)
+        if not path.is_file():
+            continue
+        relative = _relative(root, path)
+        data = _read_bytes(root, path, findings, files, _HELD_OUT_FIX)
+        if data is None:
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            findings.append(Finding(relative, None, 1, f"line is not UTF-8 ({exc})", _HELD_OUT_FIX))
+            continue
+        seen: dict[str, int] = {}
+        for number, case_id in enumerate(text.splitlines(), start=1):
+            if not case_id.strip():
+                findings.append(Finding(relative, None, number, "blank line in held-out list", _HELD_OUT_FIX))
+            elif case_id in seen:
+                findings.append(
+                    Finding(
+                        relative,
+                        case_id,
+                        number,
+                        f"id is listed twice in held-out list (also {relative}:{seen[case_id]})",
+                        _HELD_OUT_FIX,
+                    )
+                )
+            else:
+                seen[case_id] = number
+        lists[_relative(root, case_path)] = seen
+    return lists
+
+
+def _held_out_findings(
+    lists: Mapping[str, Mapping[str, int]],
+    cases_by_file: Mapping[str, tuple[Case, ...]],
+    cases_by_id: Mapping[str, Case],
+    retired: set[str],
+    findings: list[Finding],
+) -> frozenset[str]:
+    """Resolve held-out ids in their files and require active family closure."""
+
+    held_out_ids: set[str] = set()
+    case_files = {
+        case_id: relative
+        for relative, cases in cases_by_file.items()
+        for case in cases
+        for case_id in (_case_id(case),)
+        if case_id is not None
+    }
+    for relative, ids in lists.items():
+        cases = cases_by_file.get(relative, ())
+        file_ids = {case_id for case in cases for case_id in (_case_id(case),) if case_id is not None}
+        for case_id, line in ids.items():
+            if case_id in file_ids:
+                held_out_ids.add(case_id)
+            else:
+                findings.append(
+                    Finding(
+                        held_out_path(Path(relative)).as_posix(),
+                        case_id,
+                        line,
+                        "held-out id resolves to no case of this file",
+                        _HELD_OUT_FIX,
+                    )
+                )
+
+    # Retired listed cases remain seeds: their cluster and supersedes links
+    # still bind the active cases to the held-out family.
+    family = {case_id: case_id for case_id in sorted(held_out_ids)}
+    clusters: dict[str, str] = {}
+    for case_id in family:
+        cluster = cases_by_id[case_id].get("cluster_id")
+        if isinstance(cluster, str):
+            clusters.setdefault(cluster, case_id)
+    while True:
+        previous_size = len(family)
+        for case_id, case in cases_by_id.items():
+            if case_id in retired or case_id in family:
+                continue
+            cluster = case.get("cluster_id")
+            target = case.get("supersedes")
+            seed = clusters.get(cluster) if isinstance(cluster, str) else None
+            if seed is None and isinstance(target, str):
+                seed = family.get(target)
+            if seed is None:
+                continue
+            family[case_id] = seed
+            if isinstance(cluster, str):
+                clusters.setdefault(cluster, seed)
+        if len(family) == previous_size:
+            break
+    for case_id, seed in family.items():
+        if case_id in held_out_ids:
+            continue
+        cluster = cases_by_id[case_id].get("cluster_id")
+        rule = f"shares a family with held-out case {seed} and is not held out"
+        if isinstance(cluster, str):
+            rule += f" (cluster_id {cluster})"
+        findings.append(
+            Finding(
+                held_out_path(Path(case_files[case_id])).as_posix(),
+                case_id,
+                None,
+                rule,
+                _HELD_OUT_FIX,
+            )
+        )
+    return frozenset(held_out_ids)
+
+
 def _set_digest(files: Mapping[str, bytes]) -> str:
     digest = hashlib.sha256()
     for relative in sorted(files):
@@ -1062,9 +1605,9 @@ def _parent_findings(
 def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSetLoadResult:
     """Load every suite case and frozen slice below *root*, or every finding."""
 
-    # judgments and signoffs import Finding from this module; keep their imports
-    # here so the loader does not create an import cycle.
-    from gideon.evaluation import judgments, signoffs
+    # The auxiliary file readers import Finding from this module; keep their
+    # imports here so the loader does not create an import cycle.
+    from gideon.evaluation import judgments, segmenter_labels, signoffs, synthetic
 
     set_root = Path(root)
     findings: list[Finding] = []
@@ -1073,10 +1616,17 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
     court_id_set = None if court_ids is None else frozenset(court_ids)
     judgments_file = judgments.JUDGMENTS_PATH.as_posix()
     signoffs_file = signoffs.SIGNOFFS_PATH.as_posix()
+    labels_file = segmenter_labels.LABELS_PATH.as_posix()
     files: dict[str, bytes] = {}
     try:
-        case_paths = _file_paths(set_root, ".jsonl", frozenset({judgments_file, signoffs_file}))
+        case_paths = _file_paths(set_root, ".jsonl", frozenset({judgments_file, signoffs_file, labels_file}))
         slice_directories = _slice_dirs(set_root)
+        sidecar_paths = {held_out_path(path) for path in case_paths}
+        for path in _file_paths(set_root, HELD_OUT_SUFFIX, frozenset()):
+            if path not in sidecar_paths:
+                findings.append(
+                    Finding(_relative(set_root, path), None, 0, "held-out list beside no case file", _HELD_OUT_FIX)
+                )
     except OSError as exc:
         findings.append(Finding(set_root.as_posix(), None, 0, f"set cannot be read ({exc})", _READ_FIX))
         return EvalSetLoadResult(findings=tuple(sorted(findings, key=_finding_sort_key)))
@@ -1084,6 +1634,7 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
     cases_by_file, occurrences = _read_cases(
         set_root, case_paths, court_id_set, findings, files
     )
+    held_out_lists = _read_held_out(set_root, case_paths, findings, files)
     located_judgments: tuple[judgments.LocatedJudgment, ...] = ()
     judgments_path = set_root / judgments.JUDGMENTS_PATH
     if judgments_path.is_file():
@@ -1120,6 +1671,16 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             parsed_signoffs = signoffs.parse_bytes(data, signoffs_file)
             findings.extend(parsed_signoffs.findings)
             located_signoffs = parsed_signoffs.records
+    located_labels: tuple[segmenter_labels.LocatedLabel, ...] = ()
+    labels_path = set_root / segmenter_labels.LABELS_PATH
+    if labels_path.is_file():
+        data = _read_bytes(
+            set_root, labels_path, findings, files, _CASE_FIX, check_final_newline=False
+        )
+        if data is not None:
+            parsed_labels = segmenter_labels.parse_bytes(data, labels_file)
+            findings.extend(parsed_labels.findings)
+            located_labels = parsed_labels.records
     slices, slice_lists, slice_locations = _read_slices(
         set_root, slice_directories, findings, files
     )
@@ -1160,6 +1721,9 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
         for case_id, case in cases_by_id.items()
         if isinstance(case.get("parent"), str) and case["parent"] in superseded
     }
+    held_out_ids = _held_out_findings(
+        held_out_lists, cases_by_file, cases_by_id, retired, findings
+    )
     # A grade is a yardstick only where its query is one the set still runs, so
     # the resolution waits for the supersedes pass above.
     for located in located_judgments:
@@ -1208,18 +1772,36 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             )
         )
 
+    for located_label in located_labels:
+        case_id = located_label.record.case_id
+        label_case = cases_by_id.get(case_id)
+        if label_case is None:
+            rule = "case_id names no case"
+        elif _shape_for(label_case) is not SHAPE_REGISTRY[("build-gates", "segmenter-300")]:
+            rule = "case_id names a non-segmenter case"
+        else:
+            continue
+        findings.append(Finding(labels_file, case_id, located_label.line, rule, segmenter_labels.LABEL_LINE_FIX))
+
     ordered_findings = tuple(sorted(findings, key=_finding_sort_key))
     if ordered_findings:
         return EvalSetLoadResult(findings=ordered_findings)
     active_ids = tuple(sorted(set(cases_by_id) - retired))
-    signed_ids = frozenset(located.record.case_id for located in located_signoffs)
-    # Every case validated against a registered shape above, so a case whose
-    # shape is unknown cannot reach here: the loader returned its finding.
+    signed_ids = frozenset(
+        {located.record.case_id for located in located_signoffs}
+        | {located.record.case_id for located in located_labels}
+    )
+    # A case is unsigned iff its shape takes a sign-off, it carries no
+    # expected of its own, and no sign-off or label names it. Every shape
+    # validated above; an unknown shape cannot reach this point.
     unsigned_ids = frozenset(
         case_id
         for case_id in active_ids
         for spec in (_shape_for(cases_by_id[case_id]),)
-        if spec is not None and spec.takes_signoff and case_id not in signed_ids
+        if (
+            spec is not None and spec.takes_signoff and case_id not in signed_ids
+            and _origin(cases_by_id[case_id]) != synthetic.SYNTHETIC_ORIGIN
+        )
     )
     return EvalSetLoadResult(
         loaded=LoadedSet(
@@ -1232,25 +1814,46 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             digest=_set_digest(files),
             judgments=tuple(located.record for located in located_judgments),
             signoffs=tuple(located.record for located in located_signoffs),
+            segmenter_labels=tuple(located.record for located in located_labels),
             unsigned_ids=unsigned_ids,
+            held_out_ids=held_out_ids,
         )
     )
 
 
 def select_cases(loaded: LoadedSet, slice_name: str) -> Selection:
-    """Split one slice's active ids into counted and unsigned cases."""
+    """Select counted and unsigned ids, partitioning counted ids in slice order.
+
+    Both the tuning and held-out halves count in gate and reference runs.
+    """
 
     active_ids = set(loaded.active_ids)
     counted: list[str] = []
     unsigned: list[str] = []
+    tuning: list[str] = []
+    held_out: list[str] = []
     takes_signoff = False
     for case_id in loaded.slices[slice_name]:
         if case_id not in active_ids:
             continue
         spec = _shape_for(loaded.cases_by_id[case_id])
         takes_signoff = takes_signoff or (spec is not None and spec.takes_signoff)
-        target = unsigned if case_id in loaded.unsigned_ids else counted
+        if case_id in loaded.unsigned_ids:
+            unsigned.append(case_id)
+            continue
+        counted.append(case_id)
+        target = held_out if case_id in loaded.held_out_ids else tuning
         target.append(case_id)
     return Selection(
-        counted=tuple(counted), unsigned=tuple(unsigned), takes_signoff=takes_signoff
+        counted=tuple(counted),
+        unsigned=tuple(unsigned),
+        takes_signoff=takes_signoff,
+        tuning=tuple(tuning),
+        held_out=tuple(held_out),
     )
+
+
+def tuning_cases(loaded: LoadedSet, slice_name: str) -> tuple[str, ...]:
+    """The only selection a tuning tool makes; gates and references never call it."""
+
+    return select_cases(loaded, slice_name).tuning

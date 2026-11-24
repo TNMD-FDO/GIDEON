@@ -1,21 +1,25 @@
 # Rendered by gideon render — never hand-edit. Re-run gideon apply after editing /etc/gideon/site.yaml.
 release: "fixture"
 inputs:
-  site_sha256: "d93d52b657d04c39b3e3842c029b77eca898f457d021d01a13682e67bdac0f85"
-  host_lock_sha256: "c487a5a60259c393ac20649336ff45b24747e8155aa0e4d5afe84e51e8424680"
-  models_lock_sha256: "72a69dae539cc3df989c8bea78a2f4dc131742ecc31419283fc35b41f3569ea7"
+  site_sha256: "13541215f4769fd486db56ad34afeb167fd60cce1af8b9b058a28413cfa396a2"
+  host_lock_sha256: "56b34abc306f9fbaf92b8b48f9beaa6a942c481573f06c6edc8d9b890b69d1bd"
+  models_lock_sha256: "028c6b4a7c170cc88deedd30ae89027f0a9f2f4421413e7fbf24fe4b1bfa8068"
+  egress_sha256: "e22abee0f29547aedd38bb2ca9ca9f0d2cd3dc4b28c9d6df72ae4fad53d0d3af"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
-  api_sources_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  source_digests:
+    gideon-api: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    gideon-worker: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    gideon-egress: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
   no_gpu: false
   build_box: true
 files:
   compose.yaml:
-    sha256: "4b93ace2891c4f7de93dfefa8112cc73487243c47d7a394a4f90c5913ce74755"
+    sha256: "a9b2e02c8d1b20132f6280f05329956882466a21970120656eb754006084e3e6"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
-    sha256: "16c8349d94a401051f7d6bc1a0a0690970f7f48c4785a835f925236b5ba28a8e"
+    sha256: "14378e588838b371d0ffbe0384e0b79cd45c5b12cf1184c7903f121bf8553d3f"
     mode: "0644"
     owners:
       - "prometheus"
@@ -30,7 +34,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/datasources/datasources.yaml":
-    sha256: "7855cc9ec1b9cc6bd185998472e31aa8c22bcf4a342b5afa773260de6643bf3b"
+    sha256: "ad19505c716c1ea8a30c2db5dbb72721767c82a83d11f2d3aec9a2c9e8a9210b"
     mode: "0644"
     owners:
       - "grafana"
@@ -40,12 +44,12 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/contact-points.yaml":
-    sha256: "1901ccb51c48669b3dec5296c179b5e1005373be4ee3013c7839841303afae7d"
+    sha256: "b73f83fd157345db595125c0e57b6fd79da0787315dd55da19c77826d4e4a381"
     mode: "0644"
     owners:
       - "grafana"
   "grafana/provisioning/alerting/policies.yaml":
-    sha256: "5409debf513dcd2ce2ba9ac39f114a50dde8d28e338b2d157d209fbd0064302d"
+    sha256: "0de079e61fa2b0d35a952f9526921aa674c111db36005b57e40a6e75755c4749"
     mode: "0644"
     owners:
       - "grafana"
@@ -55,27 +59,37 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "bd4bec494e19aa63512b5c8c90c275dcd4e0cf0947e61dc27f46ba7f6bbe3ade"
+    sha256: "94f97d296be2c2f7cb3245b73a99f5921bd872854fd50307e0e28ce494031949"
+    mode: "0644"
+    owners:
+      - "grafana"
+  "grafana/provisioning/plugins/plugins.yaml":
+    sha256: "70a515a57ba3448737279e98a341322d5982752fa1ef68b1db858a48e8fd3057"
     mode: "0644"
     owners:
       - "grafana"
   "grafana/dashboards/overview.json":
-    sha256: "41efae11138354b110e48788743ed7af7cb149415f32716e2d9bcbb13882b0e8"
+    sha256: "caf5f706258367fe2d36f6071397d1c1e80e8512a8854c83a0c8cfd203c5453d"
     mode: "0644"
     owners:
       - "grafana"
   "grafana/dashboards/backup.json":
-    sha256: "2781357cf95ee5b1be07c1bda5783810372ea3014f263f69b08a858094660f7a"
+    sha256: "a912d5510dc6638897cbdf08f0fd953cfcd11cd261a38d4cc121fa480d6f5eed"
     mode: "0644"
     owners:
       - "grafana"
   "grafana/dashboards/gpu.json":
-    sha256: "ffef85f3b9e16bf1f1f39fd20977c05b5a7bcfb8d669eec8a666d7dbbeca792d"
+    sha256: "0927491d557ee3b17ace2a36e6863607591315c18db0143b7a89377018a72c8f"
     mode: "0644"
     owners:
       - "grafana"
   "grafana/dashboards/evaluation.json":
-    sha256: "aebedbfe48b5ff89d90682f8243118162e96b74a586f1eed349462bcc01e1f81"
+    sha256: "e02775fbd7dcd7f08cc7979db63f5d93fb5788776ca9f1d2b9e38a37abc282ca"
+    mode: "0644"
+    owners:
+      - "grafana"
+  "grafana/dashboards/corpus.json":
+    sha256: "4eeca3e3c0ccdcceb53fe3d313a7c19f0db56c88bf947e08efb747e1df059dda"
     mode: "0644"
     owners:
       - "grafana"
@@ -90,16 +104,27 @@ files:
     owners:
       - "caddy"
   "open-webui/env":
-    sha256: "96bc11c50cf219484d865c65bb8df0c66ffebbc9e3980a32e0deaa4586909775"
+    sha256: "40f0ede7061e8792b3a6194ff71087adb027f39da75942ea41c5e8c528baf911"
     mode: "0600"
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "c3b1c625a5dad604c6fca2af5ee73d090493cda6a1842bfaa8e0b02177bde5cc"
+    sha256: "e98e66a8126ddc22ef67f5b6ca06d4b356d7b9656116e740f494e3f36c9a7075"
     mode: "0644"
     owners: []
+  "gideon-api/instruction.txt":
+    sha256: "8e73279a89e03ca5967772e743f8ec9105344b0638ac93bb239cf729d57d5f55"
+    mode: "0644"
+    owners:
+      - "gideon-api"
+  "model-servers/gideon_route_guard.py":
+    sha256: "a963d5fcfbea6d118f01a79c79e7722cbbb1f41ab120cc7105bd5ea364bdf6c0"
+    mode: "0644"
+    owners:
+      - "gideon-generator"
+      - "gideon-embed"
   "searxng/settings.yml":
-    sha256: "ae506e34c5ba6b3d89b9eeb1b3041962892c3f51fe8e46473705403d1eb02080"
+    sha256: "624972a709f4facb06cf8e183d498749d35a8b1ce1b646931239c4173f594ea3"
     mode: "0644"
     owners:
       - "searxng"
@@ -109,10 +134,45 @@ files:
     owners:
       - "searxng"
   "searxng/logging.json":
-    sha256: "e301b9bd3e875fd6d3d69d1ca0066ae95efb3df78ae54b63db3c5e131c5215f4"
+    sha256: "f1c634f19733c19dd92892459abedabeeb9a6f1cb8a1ff058429b12a79c0fef9"
     mode: "0644"
     owners:
       - "searxng"
+  "opensearch/opensearch.yml":
+    sha256: "ff57e954789640c0d34468802f4daa7a16b40057dfd92e34077c0508dcc3ca2a"
+    mode: "0644"
+    owners:
+      - "opensearch"
+  "opensearch/security/config.yml":
+    sha256: "d3a9b2b164dcaf0de60841b1ac19b1ea2f8091e976da005eba19fe745da6e003"
+    mode: "0644"
+    owners:
+      - "opensearch"
+  "opensearch/security/internal_users.yml":
+    sha256: "ed3ca6d06a9d9211aad9a180b2f6dc6f570d209c79f6a95c6ac6c2e13a77f434"
+    mode: "0644"
+    owners:
+      - "opensearch"
+  "opensearch/security/roles_mapping.yml":
+    sha256: "1819e1f0df25f1ad1854c9c26b7ff42fd9d2fac8b82ac8ed02fb528475d64a0a"
+    mode: "0644"
+    owners:
+      - "opensearch"
+  "opensearch/security/roles.yml":
+    sha256: "cf3de09aa3f280348267b883b6845440739ac8ada6c97da9ef90927c97926a82"
+    mode: "0644"
+    owners:
+      - "opensearch"
+  "opensearch/security/action_groups.yml":
+    sha256: "24c908327a1d4f75b4d16b8336944385ec9c73c02bf9c684c882217c70bf6285"
+    mode: "0644"
+    owners:
+      - "opensearch"
+  "opensearch/security/tenants.yml":
+    sha256: "49e8c21829083cc2751c5681cd062c68a0bebdc82bcfa1be98fef0eaa8a4f1c6"
+    mode: "0644"
+    owners:
+      - "opensearch"
   "systemd/gideon-users-reconcile.service":
     sha256: "10a219009a102f03eb5d5772cc3c5d1d1dafaef8bf8ca3cbaaa9ab314f35398c"
     mode: "0644"
@@ -146,7 +206,7 @@ files:
     mode: "0644"
     owners: []
   "systemd/gideon-eval-nightly.service":
-    sha256: "e445df0bc7920bdadf2c64d9b5371c0ed90fc88a4d4c8239085d75acd71b6336"
+    sha256: "eaa5ebe55cc70023740f39ed02953d16beef604ec47c26934865b234616c947b"
     mode: "0644"
     owners: []
   "systemd/gideon-eval-nightly.timer":
@@ -161,18 +221,141 @@ files:
     sha256: "146f6d4265909219848cf81833e9a839fa54e1fb111014bb838a7883aaf76bc4"
     mode: "0644"
     owners: []
+  "systemd/gideon-upstream-watch.service":
+    sha256: "24ec95fbad1d0c37a09e0b63e4cf58b6ae2670e78f418cfa240956eaee2dbe4d"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-upstream-watch.timer":
+    sha256: "0db0a8ee6fb0840167a07e04773b4180507b67e99392442d0269e8e5c4068b67"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-archive-push.service":
+    sha256: "1a5b8551f8c82dfc8c68f2997b712394249a7ce52a23bbb962494c7dabc235a1"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-archive-push.timer":
+    sha256: "6b0e67d9e03f3a07d74644244351e49d99583367e6900325ad2fa81d38f2e631"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-retention-sweep.service":
+    sha256: "71497e83729ccc6c7badb2e8db3d208daf927497d5ff03bc738eec91c64b5fe7"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-retention-sweep.timer":
+    sha256: "56b6320b414afe18f65e280874ca4e0f150fce417e96b57d66dee422526564d6"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-announcements-sync.service":
+    sha256: "b16c7e233a94ad38e8177132073b1db479c68be196ed44aa9f15a490d4f202e3"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-announcements-sync.timer":
+    sha256: "7c30dfab9ad2d30ad7ca2672e6f0fed4cb31a601a722aee48f1543efac35aa98"
+    mode: "0644"
+    owners: []
+  "dcgm-exporter/counters.csv":
+    sha256: "891c9519e8fe8aa8603d0cae763afc3bdfbf19832589d1c7019abf81afc9c4ac"
+    mode: "0644"
+    owners:
+      - "dcgm-exporter"
 services:
-  caddy: "86b607a02fc284aad98149418e2c5dca70fb57282377143a35ceb8ad09ae3cc8"
-  prometheus: "1590c12e98d56b195818d759cbaf4614e8b9d768816bca9efbfae27a7ae0f4bd"
+  caddy: "6606f766a269b0415f3f007f0fc39de61f21334193854ce6cfdc9c843032c1b6"
+  prometheus: "ad513d0a933033e5af963ef5de8fde81c1440b83502b7c05144961812f75173f"
   node-exporter: "372e640d7a5bc260c18cbd0a7cb48c5fd16fea5fc2f76ff1c0fa7b8eeb531134"
-  grafana: "86e24511cbb77a0b1bec1a2a8f1355c9b7af147143937b88441071b959f3c7f3"
-  postgres: "c646e6eec08c7266e7eb67be874e9dc4d5193cfaeb89f7125f67156bb5924f87"
-  open-webui: "67cfe5c71559f1d8e0ad6d30c6761275e41a09db39579c7ecad9837d1ed3c585"
-  gideon-generator: "4769d4dcc7e4e3de52094a84573d13c76bc57eaaafc7c39cbec954fe93b5efa9"
-  gideon-api: "338611d998929d077611c8b22337900c218221e6e1b7b8c8899832b2a077b3fa"
-  searxng: "790f3d23c5a48d8b2e3c02d12c6615884bb4073095bdf7faa51ccee49aa51c2c"
-  dcgm-exporter: "ccec4f31a87a5bc79b6a0f4ed8954b3e995d2f704b8189de0a69025e368634fd"
+  grafana: "d960c1ceaa6a77defd2669c758bfc3e67f1be3b94a959adf04daaa72985c0cb2"
+  postgres: "22a8e8b30a6d9eaabbee5c36f326b8860b0a06ee3d5ee1d6c95d9aca13fb059f"
+  qdrant: "30030653744c6091cd90a6481d358924b2c1eb8e76f86d54f1f6c1d633b61b83"
+  opensearch: "5e566c66fd1232f7aa18d184184fd5680bc9be63896810da914b763f9c387742"
+  open-webui: "f88eb45cf0e11080dfb94d23261581ac5cb2a37d12de4d6054d93476dca49895"
+  gideon-generator: "5568bee6e672194e56c419842484b9039c037e7902e04191e944c23e7d55fd1e"
+  gideon-embed: "9d97e4fac9021e9e397b98608972b30f723bd6bed9a75828002f02d1b3bb2979"
+  gideon-api: "e0df6d9b49ad47f718ab5b41bfa7d95265798e400425745556002d9ce0ea98a5"
+  gideon-worker: "01a50e5fb2088fdf111a7982ea30fc0582be559a4263ad2314187ee582d026f3"
+  gideon-egress: "d961fa13530a157ee903e72d7e505dc032d5fa0e658054b6e698cbf11d35bae8"
+  searxng: "a4f26a7f67d7b3093a5544861716df0768127e22091bf4c84c7b2bccb99644bf"
+  dcgm-exporter: "8048bb2be7cfd75a6498d527c36fb75243296a47a1a64580158506e56e86002c"
   postgres-exporter: "71024e25f248a0a94b2ea92c4f48813f8b4f95e3d17d41522f300fa9f1407291"
   cadvisor: "6e4def0c2cc0e80a5357574ad6a8e81286c1f29140a78422632c6e860d14d83e"
-  blackbox-exporter: "959ff7e850d35c00a0a178fca5cf671d37dffa6ea5db86790b9166f5182999d3"
-top_level: "fdb7fba569cac2ca7c8a03841e51301847b66e9cd2e745fb1c0f10cfe674c8ca"
+  blackbox-exporter: "6a9e5f772574462e4ca56c265d56cc298a58bfedcafed60bd16d3ac3caf2f2fe"
+top_level: "b29fc820675d577bb5e7d8db11e9269e18e9ffbd29027648520589dad4df38c6"
+top_level_parts:
+  static: "9d8f1896c9ac3c179131b112cf67afcceeee7672c19635149ea32c986c4dcb6a"
+  secrets:
+    tls_key:
+      sha256: "7f0573b4c1802e8ff8b41a7577595a36ff897f93a664cbda3c291a1da8cd17cf"
+      mounts:
+        - "caddy"
+    opensearch_metrics_password:
+      sha256: "210367e66a8a9056cffa4f9061667ed242c900ee61c6e9a2ff99fc1f0f319027"
+      mounts:
+        - "prometheus"
+        - "opensearch"
+    grafana_admin_password:
+      sha256: "a391a06547292cae5d49086bdf79ba483da0b0cb0f7b3bf0e767b17f0ed1f8dd"
+      mounts:
+        - "grafana"
+    ldap_bind_password:
+      sha256: "4846da086aafafb7753cf184b212dad76c80579723b1fe60b0ebffeb44cef478"
+      mounts:
+        - "grafana"
+    postgres_gideon_ro_metrics_password:
+      sha256: "0c10c5ef6e7295d4020d9375ab656dbc55906a64fc24941d394f18430f69d26d"
+      mounts:
+        - "grafana"
+        - "postgres-exporter"
+    postgres_superuser_password:
+      sha256: "1e5f8715568749fcabbf9434f6388683eb72421e22d36edf980a9dae5f57d652"
+      mounts:
+        - "postgres"
+    qdrant_api_key:
+      sha256: "b7213797520b30b98c6799cb95411028c2c742fc7891eda331d101c84ab34ae8"
+      mounts:
+        - "qdrant"
+        - "gideon-worker"
+    qdrant_read_only_api_key:
+      sha256: "759aa71ff9c8b4c635fdfeedd268d42f56dada1c1ad4ed9f0a6ff5d5a5f60665"
+      mounts:
+        - "qdrant"
+    opensearch_password:
+      sha256: "da45d7dad49988d789346923aa2c20ae72406e8861979cbc7ad6a9fbe41a35d6"
+      mounts:
+        - "opensearch"
+        - "gideon-worker"
+    opensearch_transport_key:
+      sha256: "93e5d65205b136354e07af07cafa33348d1f90ee6ad52a048f2aba8508267c1a"
+      mounts:
+        - "opensearch"
+    opensearch_transport_cert:
+      sha256: "09a8a25fba626f8bd6c1c778fa0c7e6102e7b0cf7120c61a14f2f505cd2ab988"
+      mounts:
+        - "opensearch"
+    webui_secret_key:
+      sha256: "ea4ab28e0ad8e72131740833ac2759dafd6de5b2bdb599e4b633ada952650441"
+      mounts:
+        - "open-webui"
+    engine_api_key:
+      sha256: "74d16b21e3eade386e3290d3b792af76ffb736c880b8b542525217d3e5bf8c9d"
+      mounts:
+        - "gideon-generator"
+        - "gideon-api"
+    embed_api_key:
+      sha256: "8403adda24d578a06322a2c9aa7b8553cc621d89b00cc47e620d5b94f7f9cf40"
+      mounts:
+        - "gideon-embed"
+        - "gideon-worker"
+    gideon_api_key:
+      sha256: "b1f5f536032e9f7587130ee2adafafabe82444e7e53b3d3421a2440dcc3382c7"
+      mounts:
+        - "gideon-api"
+    postgres_gideon_audit_password:
+      sha256: "7c04d633f705cafaa051c26b01ee3b2bffd595ff1ff778172fe54343fdcb9ecb"
+      mounts:
+        - "gideon-api"
+    postgres_gideon_worker_password:
+      sha256: "a89f49fbb102aa419c38007e9f09d713bde51256f25062db22689378542dfab1"
+      mounts:
+        - "gideon-worker"
+  networks:
+    gideon: "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356"
+    internal: "cb59b295bf6f3c8c9ef5c9eb85c7281c911ece8f10d06b4274d03561e28f4aa8"
+    integration: "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356"

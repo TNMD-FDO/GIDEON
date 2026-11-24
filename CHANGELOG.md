@@ -9,6 +9,194 @@ Releases before `v0.2.0` are listed without a link. A hotfix tag has a line
 like any tag. The ten hotfix tags up to `v0.1.1` that had a table row instead
 are in the repository's history at commit f06e83f.
 
+- [v0.4.0](docs/release-notes/v0.4.0.md) — 2026-11-23 — corpus machinery and tranche 1; slice 3 closes
+- [v0.3.202](docs/release-notes/v0.3.202.md) — 2026-11-23 — tranche 1 of the case-law index promoted, E10 a loss, a stopped restore naming kept staging, seeded eval retries
+- [v0.3.201](docs/release-notes/v0.3.201.md) — 2026-11-20 — the embedding server held inside its GPU share, tranche 1 of the case-law index built, a cycle yielding the box
+- [v0.3.200](docs/release-notes/v0.3.200.md) — 2026-11-19 — Mojeek in web search, banners GIDEON sets itself, a maintenance window recorded once, the E1 and E11 decisions
+- [v0.3.199](docs/release-notes/v0.3.199.md) — 2026-11-18 — Notes and Calendar off, SearXNG with no plugin, a list of admitted cards per hardware profile, judgments@2's drop rule
+- [v0.3.198](docs/release-notes/v0.3.198.md) — 2026-11-16 — SearXNG 2026.11.15 on Bing and Wikipedia, dcgm-exporter 4.9's counter names, the 1x32v-120d trial profile
+- [v0.3.197](docs/release-notes/v0.3.197.md) — 2026-11-12 — the install runbook's second half in the natural voice, the hosted PR gate on the pin selection
+- [v0.3.196](docs/release-notes/v0.3.196.md) — 2026-11-11 — the README, guides, command reference, and exported runbooks in the natural voice
+- [v0.3.195](docs/release-notes/v0.3.195.md) — 2026-11-10 — trap@4 meets trap's 25, a command reference, the README rewritten, a natural voice for public prose
+- [v0.3.194](docs/release-notes/v0.3.194.md) — 2026-11-09 — a points-first Sentencing Table run passes, patterns@3 drops pre-verb procedural objects, one public prose guide
+- [v0.3.193](docs/release-notes/v0.3.193.md) — 2026-11-08 — engine on vLLM v0.33.0 with prefix caching off, ceiling cases leave regressed and gained, a reader corrects a relation
+- [v0.3.192](docs/release-notes/v0.3.192.md) — 2026-11-07 — General's method answer derives no figure, false refusal capped per family, a profile names its corpus line
+- [v0.3.191](docs/release-notes/v0.3.191.md) — 2026-10-31 — treatment gold carries its relation and actor
+- [v0.3.190](docs/release-notes/v0.3.190.md) — 2026-10-30 — Restore to a moment follows the backup history, needrestart defers GIDEON's units, segmenter workbook round trip
+- [v0.3.189](docs/release-notes/v0.3.189.md) — 2026-10-28 — Source-archive push, superseded pins pruned, own memory cards, drill from definitions, empty Blocked-by finding
+- [v0.3.188](docs/release-notes/v0.3.188.md) — 2026-10-25 — Bounded off-box prune, legible case lists, six frozen cases retired, sign-in alert text, imagebuild cache prune
+- [v0.3.187](docs/release-notes/v0.3.187.md) — 2026-10-23 — Eval board fits its cards, embed in-flight series, level-figure keys, a stopped run deletes its chat, per-ticket brief
+- [v0.3.186](docs/release-notes/v0.3.186.md) — 2026-10-23 — index retire for a never-promoted generation, push smoke skips a held box, ledger agreed
+- [v0.3.185](docs/release-notes/v0.3.185.md) — 2026-10-23 — GPU memory in GiB, one-court corpus cut, sibling teardown lock
+- [v0.3.184](docs/release-notes/v0.3.184.md) — 2026-10-23 — WAL-end restore, one staged store, Backup charts
+- [v0.3.183](docs/release-notes/v0.3.183.md) — 2026-10-22 — doctrine answered, chats swept nightly, shm at 1 GiB
+- [v0.3.182](docs/release-notes/v0.3.182.md) — 2026-10-21 — levelled restores, memory summed, recovery targets
+- [v0.3.181](docs/release-notes/v0.3.181.md) — 2026-10-21 — pipeline 1.1.0, illegible ciphers, one current spec
+- [v0.3.180](docs/release-notes/v0.3.180.md) — 2026-10-21 — index gc, segmenter grammar, grading packets built
+- [v0.3.179](docs/release-notes/v0.3.179.md) — 2026-10-19 — index promote, stage counts kept, code catches apart
+- [v0.3.178](docs/release-notes/v0.3.178.md) — 2026-10-19 — signed tags, the Docker key pinned, bylines
+- [v0.3.177](docs/release-notes/v0.3.177.md) — 2026-10-18 — refusal-shaped cases, a held-out split, the build-gates composite
+- [v0.3.176](docs/release-notes/v0.3.176.md) — 2026-10-18 — readable boards, a smoke-gated build, the 3/n bounds
+- [v0.3.175](docs/release-notes/v0.3.175.md) — 2026-10-15 — the case-name column, the count and gold-drop gates
+- [v0.3.174](docs/release-notes/v0.3.174.md) — 2026-10-15 — the eval record's engine conditions
+- [v0.3.173](docs/release-notes/v0.3.173.md) — 2026-10-15 — the land and the batch release, corpus install builds what changed, the reserve rule, the sibling's eval sample
+- [v0.3.172](docs/release-notes/v0.3.172.md) — 2026-10-14 — preflight's card count is a minimum
+- [v0.3.171](docs/release-notes/v0.3.171.md) — 2026-10-14 — a moved embed pin moves the space id
+- [v0.3.170](docs/release-notes/v0.3.170.md) — 2026-10-14 — the Corpus board
+- [v0.3.169](docs/release-notes/v0.3.169.md) — 2026-10-14 — index report, the corpus inventory
+- [v0.3.168](docs/release-notes/v0.3.168.md) — 2026-10-14 — the risk state per generation
+- [v0.3.166](docs/release-notes/v0.3.166.md) — 2026-10-14 — dedupe and boilerplate in the build
+- [v0.3.165](docs/release-notes/v0.3.165.md) — 2026-10-14 — a reference-free checkout in the segmenter test
+- [v0.3.164](docs/release-notes/v0.3.164.md) — 2026-10-14 — the build report
+- [v0.3.163](docs/release-notes/v0.3.163.md) — 2026-10-14 — segmenter-300 labelled and checked
+- [v0.3.162](docs/release-notes/v0.3.162.md) — 2026-10-14 — the host's memory and card count paged against the selected profile's floors
+- [v0.3.161](docs/release-notes/v0.3.161.md) — 2026-10-14 — the known-overruled list
+- [v0.3.160](docs/release-notes/v0.3.160.md) — 2026-10-13 — index build embeds into Qdrant
+- [v0.3.159](docs/release-notes/v0.3.159.md) — 2026-10-13 — the engine's client reserve
+- [v0.3.158](docs/release-notes/v0.3.158.md) — 2026-10-13 — a general-smoke decline is re-sent
+- [v0.3.157](docs/release-notes/v0.3.157.md) — 2026-10-13 — the segmenter's page-locator bound
+- [v0.3.156](docs/release-notes/v0.3.156.md) — 2026-10-14 — the install-upgrade runbook gains a section for a box that loses a DIMM or a GPU card
+- [v0.3.155](docs/release-notes/v0.3.155.md) — 2026-10-13 — a worktree removal hands root bytecode caches back
+- [v0.3.154](docs/release-notes/v0.3.154.md) — 2026-10-14 — engine verify re-sends a sample that proved nothing, and an exhausted row asks for a re-run, never a rollback
+- [v0.3.153](docs/release-notes/v0.3.153.md) — 2026-10-14 — the treatment table, a captured source
+- [v0.3.152](docs/release-notes/v0.3.152.md) — 2026-10-13 — index build writes a lexical generation
+- [v0.3.151](docs/release-notes/v0.3.151.md) — 2026-10-13 — the drill's two inert stages go live
+- [v0.3.150](docs/release-notes/v0.3.150.md) — 2026-10-13 — card layouts in 24 GB units costed
+- [v0.3.149](docs/release-notes/v0.3.149.md) — 2026-10-13 — backup run's duration covers prune
+- [v0.3.148](docs/release-notes/v0.3.148.md) — 2026-10-13 — the chunker packs sections by tokens
+- [v0.3.147](docs/release-notes/v0.3.147.md) — 2026-10-12 — Grafana's admin password rotated
+- [v0.3.146](docs/release-notes/v0.3.146.md) — 2026-10-12 — back to development on a wiped box
+- [v0.3.144](docs/release-notes/v0.3.144.md) — 2026-10-12 — the scheduler arbitrates the engine
+- [v0.3.143](docs/release-notes/v0.3.143.md) — 2026-10-12 — preflight matches the card, any edition
+- [v0.3.142](docs/release-notes/v0.3.142.md) — 2026-10-12 — the segmenter gate, the frozen 300
+- [v0.3.141](docs/release-notes/v0.3.141.md) — 2026-10-12 — the pair proof with Gideon Transcribe
+- [v0.3.140](docs/release-notes/v0.3.140.md) — 2026-10-12 — the page email's runbook link on its own line
+- [v0.3.139](docs/release-notes/v0.3.139.md) — 2026-10-12 — the model servers' routes take the key
+- [v0.3.138](docs/release-notes/v0.3.138.md) — 2026-10-12 — the store's metrics reach Prometheus
+- [v0.3.137](docs/release-notes/v0.3.137.md) — 2026-10-12 — the runbooks say gideon
+- [v0.3.136](docs/release-notes/v0.3.136.md) — 2026-10-12 — the chat frontend loads no embedding model, reaches no model hub, and offers no microphone
+- [v0.3.135](docs/release-notes/v0.3.135.md) — 2026-10-12 — ten directions to Gideon Transcribe
+- [v0.3.134](docs/release-notes/v0.3.134.md) — 2026-10-12 — tranche 1 installed and ingested
+- [v0.3.133](docs/release-notes/v0.3.133.md) — 2026-10-12 — render --diff before a minted secret
+- [v0.3.132](docs/release-notes/v0.3.132.md) — 2026-10-12 — an ADR's number derived at landing
+- [v0.3.131](docs/release-notes/v0.3.131.md) — 2026-10-11 — a stopped timer stays stopped
+- [v0.3.130](docs/release-notes/v0.3.130.md) — 2026-10-11 — a worktree's provision holds the box
+- [v0.3.129](docs/release-notes/v0.3.129.md) — 2026-10-11 — an index loss recovers in hours
+- [v0.3.128](docs/release-notes/v0.3.128.md) — 2026-10-11 — preflight names a Docker network that covers an office host
+- [v0.3.127](docs/release-notes/v0.3.127.md) — 2026-10-11 — the upgrade's fetch follows a moved tag
+- [v0.3.126](docs/release-notes/v0.3.126.md) — 2026-10-11 — box jobs carry no concurrency group
+- [v0.3.125](docs/release-notes/v0.3.125.md) — 2026-10-11 — the next-listing test reads git once
+- [v0.3.124](docs/release-notes/v0.3.124.md) — 2026-10-11 — turning search on is recorded
+- [v0.3.123](docs/release-notes/v0.3.123.md) — 2026-10-11 — the release-files runbook lists what the hardware profile sizes and how each value moves on a smaller box
+- [v0.3.122](docs/release-notes/v0.3.122.md) — 2026-10-10 — the pin watch reads python-dateutil's index
+- [v0.3.121](docs/release-notes/v0.3.121.md) — 2026-10-10 — the push-time gate runs on a second runner instance of its own, never holding the previous run's box jobs
+- [v0.3.120](docs/release-notes/v0.3.120.md) — 2026-10-10 — the gate runs its tests across worker processes, in about a fifth of the time
+- [v0.3.119](docs/release-notes/v0.3.119.md) — 2026-10-10 — the acceptance run beside a synthetic co-tenant, in either order
+- [v0.3.118](docs/release-notes/v0.3.118.md) — 2026-10-10 — the board check's sign-in fix names no refused rotate
+- [v0.3.117](docs/release-notes/v0.3.117.md) — 2026-10-10 — tracker commits under the release lock
+- [v0.3.116](docs/release-notes/v0.3.116.md) — 2026-10-09 — a footnote's parent section written first
+- [v0.3.115](docs/release-notes/v0.3.115.md) — 2026-10-09 — E32, the pattern set against CaseHOLD
+- [v0.3.114](docs/release-notes/v0.3.114.md) — 2026-10-09 — gideon uninstall
+- [v0.3.113](docs/release-notes/v0.3.113.md) — 2026-10-09 — the agreement check of citation edges against CourtListener's map
+- [v0.3.112](docs/release-notes/v0.3.112.md) — 2026-10-09 — treatment patterns
+- [v0.3.111](docs/release-notes/v0.3.111.md) — 2026-10-09 — the engine's integration network
+- [v0.3.110](docs/release-notes/v0.3.110.md) — 2026-10-09 — the window's state typed
+- [v0.3.109](docs/release-notes/v0.3.109.md) — 2026-10-08 — two long checks skipped when moot
+- [v0.3.108](docs/release-notes/v0.3.108.md) — 2026-10-08 — citation edges at ingest
+- [v0.3.107](docs/release-notes/v0.3.107.md) — 2026-10-08 — fixes name the invoked command
+- [v0.3.106](docs/release-notes/v0.3.106.md) — 2026-10-08 — anchors: reporter pages
+- [v0.3.105](docs/release-notes/v0.3.105.md) — 2026-10-08 — the service's settings repr withholds its keys
+- [v0.3.103](docs/release-notes/v0.3.103.md) — 2026-10-08 — text the cutover left behind
+- [v0.3.102](docs/release-notes/v0.3.102.md) — 2026-10-08 — Docker's address pool from the site
+- [v0.3.101](docs/release-notes/v0.3.101.md) — 2026-10-08 — the derived corpus cut
+- [v0.3.100](docs/release-notes/v0.3.100.md) — 2026-10-08 — a document's text gains typed sections
+- [v0.3.99](docs/release-notes/v0.3.99.md) — 2026-10-08 — the close-of-slice review
+- [v0.3.98](docs/release-notes/v0.3.98.md) — 2026-10-08 — the runbook names each rule's title
+- [v0.3.97](docs/release-notes/v0.3.97.md) — 2026-10-08 — no git auto-maintenance under the test suite
+- [v0.3.96](docs/release-notes/v0.3.96.md) — 2026-10-08 — the release lock is held for the landing alone
+- [v0.3.95](docs/release-notes/v0.3.95.md) — 2026-10-08 — the lister names a pull and an unrecorded converge
+- [v0.3.94](docs/release-notes/v0.3.94.md) — 2026-10-08 — an opinion becomes a document
+- [v0.3.93](docs/release-notes/v0.3.93.md) — 2026-10-08 — free GPU memory checked before start
+- [v0.3.92](docs/release-notes/v0.3.92.md) — 2026-10-08 — the ports preflight judges by mark
+- [v0.3.90](docs/release-notes/v0.3.90.md) — 2026-10-08 — a runbook named the way it is opened
+- [v0.3.88](docs/release-notes/v0.3.88.md) — 2026-10-07 — one way to open Grafana as the break-glass administrator
+- [v0.3.87](docs/release-notes/v0.3.87.md) — 2026-10-07 — the heartbeat is its own email
+- [v0.3.84](docs/release-notes/v0.3.84.md) — 2026-10-07 — the CDI spec kept current
+- [v0.3.83](docs/release-notes/v0.3.83.md) — 2026-10-07 — corpus install stages each court's rows
+- [v0.3.82](docs/release-notes/v0.3.82.md) — 2026-10-07 — model servers' cards bound by GPU ID
+- [v0.3.81](docs/release-notes/v0.3.81.md) — 2026-10-07 — provision stops before a box-wide restart while a co-tenant runs, unless acknowledged
+- [v0.3.80](docs/release-notes/v0.3.80.md) — 2026-10-07 — disk-layout accepts an existing /data
+- [v0.3.77](docs/release-notes/v0.3.77.md) — 2026-10-07 — RAM warning below the memory floor
+- [v0.3.76](docs/release-notes/v0.3.76.md) — 2026-10-07 — firewall rules in their own chain
+- [v0.3.75](docs/release-notes/v0.3.75.md) — 2026-10-07 — corpus install fetches and verifies
+- [v0.3.74](docs/release-notes/v0.3.74.md) — 2026-10-07 — a weekly watch says when a cut is due
+- [v0.3.73](docs/release-notes/v0.3.73.md) — 2026-10-07 — a sufficient driver and toolkit kept
+- [v0.3.72](docs/release-notes/v0.3.72.md) — 2026-10-07 — preflight reads the lockfile's courts
+- [v0.3.71](docs/release-notes/v0.3.71.md) — 2026-10-07 — the uploads root is completed after the archive boundary and overlaid at a point-in-time restore
+- [v0.3.70](docs/release-notes/v0.3.70.md) — 2026-10-07 — box-wide settings change only at the operating system's default
+- [v0.3.68](docs/release-notes/v0.3.68.md) — 2026-10-07 — corpus cut writes the tranche-1 lockfile
+- [v0.3.67](docs/release-notes/v0.3.67.md) — 2026-10-06 — GIDEON owns its daemon.json keys only
+- [v0.3.66](docs/release-notes/v0.3.66.md) — 2026-10-06 — a second Docker apt source refuses
+- [v0.3.65](docs/release-notes/v0.3.65.md) — 2026-10-06 — provision installs only what is absent
+- [v0.3.64](docs/release-notes/v0.3.64.md) — 2026-10-06 — the shared box's rules, agreed
+- [v0.3.63](docs/release-notes/v0.3.63.md) — 2026-10-06 — the worker's queue depth, scraped by Prometheus and tiled on the Overview
+- [v0.3.62](docs/release-notes/v0.3.62.md) — 2026-10-06 — disk-layout refuses an occupied /data
+- [v0.3.61](docs/release-notes/v0.3.61.md) — 2026-10-06 — main's push gated on the box's runner
+- [v0.3.60](docs/release-notes/v0.3.60.md) — 2026-10-06 — the corpus fetch, resumable and hashed
+- [v0.3.58](docs/release-notes/v0.3.58.md) — 2026-10-06 — install and upgrade fixes as invoked
+- [v0.3.57](docs/release-notes/v0.3.57.md) — 2026-10-06 — backup and restore fixes as invoked
+- [v0.3.56](docs/release-notes/v0.3.56.md) — 2026-10-06 — engine and eval fixes name the command as it was invoked
+- [v0.3.55](docs/release-notes/v0.3.55.md) — 2026-10-06 — the tracker's lint names a standing ticket whose awaited tag is reached
+- [v0.3.54](docs/release-notes/v0.3.54.md) — 2026-10-06 — the worker confined to the corpus group
+- [v0.3.53](docs/release-notes/v0.3.53.md) — 2026-10-06 — the Grafana tests split by subject
+- [v0.3.52](docs/release-notes/v0.3.52.md) — 2026-10-06 — the leaf check holds a Tests entry
+- [v0.3.50](docs/release-notes/v0.3.50.md) — 2026-10-06 — models pull takes a candidate
+- [v0.3.49](docs/release-notes/v0.3.49.md) — 2026-10-05 — the top-level help labels the groups holding only stubs
+- [v0.3.46](docs/release-notes/v0.3.46.md) — 2026-10-05 — eyecite behind the extraction contract
+- [v0.3.45](docs/release-notes/v0.3.45.md) — 2026-10-05 — a fix names the command as invoked
+- [v0.3.44](docs/release-notes/v0.3.44.md) — 2026-10-05 — the CI sibling's own stores
+- [v0.3.43](docs/release-notes/v0.3.43.md) — 2026-10-05 — engine verify checks gideon-embed
+- [v0.3.42](docs/release-notes/v0.3.42.md) — 2026-10-05 — the worker: one job from CLI to a row
+- [v0.3.41](docs/release-notes/v0.3.41.md) — 2026-10-05 — gideon-embed and the model-server family
+- [v0.3.40](docs/release-notes/v0.3.40.md) — 2026-10-05 — the content-addressed store joins the backup set
+- [v0.3.39](docs/release-notes/v0.3.39.md) — 2026-10-05 — each service declares its own sources
+- [v0.3.38](docs/release-notes/v0.3.38.md) — 2026-10-05 — the frontend's vectors point at Qdrant
+- [v0.3.37](docs/release-notes/v0.3.37.md) — 2026-10-05 — OpenSearch runs in the stack
+- [v0.3.36](docs/release-notes/v0.3.36.md) — 2026-10-05 — smoke routes through the registry
+- [v0.3.35](docs/release-notes/v0.3.35.md) — 2026-10-04 — the vector store joins the stack
+- [v0.3.34](docs/release-notes/v0.3.34.md) — 2026-10-04 — an eval slice names its call surfaces, one preparation resolving them
+- [v0.3.33](docs/release-notes/v0.3.33.md) — 2026-10-04 — the ledger's v0.4.0 RAM and GPU 1 lines
+- [v0.3.32](docs/release-notes/v0.3.32.md) — 2026-10-04 — a new secret recreates its mounters alone
+- [v0.3.31](docs/release-notes/v0.3.31.md) — 2026-10-04 — top-level secrets derived from the blocks
+- [v0.3.30](docs/release-notes/v0.3.30.md) — 2026-10-04 — the site example's backup-target comments read true for a plain SSH host
+- [v0.3.28](docs/release-notes/v0.3.28.md) — 2026-10-04 — the eval run's request travels as one value
+- [v0.3.27](docs/release-notes/v0.3.27.md) — 2026-10-04 — the content-addressed store
+- [v0.3.26](docs/release-notes/v0.3.26.md) — 2026-10-04 — the tests read services from the registry
+- [v0.3.25](docs/release-notes/v0.3.25.md) — 2026-10-04 — a turn row read once by both suites
+- [v0.3.24](docs/release-notes/v0.3.24.md) — 2026-10-04 — each backup root behind its kind
+- [v0.3.23](docs/release-notes/v0.3.23.md) — 2026-10-04 — the guardrails seed follows the run's checkout
+- [v0.3.22](docs/release-notes/v0.3.22.md) — 2026-10-04 — each service one definition, the move
+- [v0.3.21](docs/release-notes/v0.3.21.md) — 2026-10-03 — the office-services runbook reads as any office's checklist
+- [v0.3.20](docs/release-notes/v0.3.20.md) — 2026-10-03 — the Install section's prerequisites
+- [v0.3.19](docs/release-notes/v0.3.19.md) — 2026-10-03 — the runbook's tile table held
+- [v0.3.18](docs/release-notes/v0.3.18.md) — 2026-10-03 — a GPU drawn once across a recreate
+- [v0.3.17](docs/release-notes/v0.3.17.md) — 2026-10-03 — the lister's box row names who applies
+- [v0.3.16](docs/release-notes/v0.3.16.md) — 2026-10-03 — Backup and Eval boards, tables whole
+- [v0.3.15](docs/release-notes/v0.3.15.md) — 2026-10-03 — the GPU board's speed, memory, and limit
+- [v0.3.14](docs/release-notes/v0.3.14.md) — 2026-10-03 — the Overview is the page rules' board
+- [v0.3.13](docs/release-notes/v0.3.13.md) — 2026-10-03 — Grafana's Gravatar, external snapshots, plugin install, and news feed off
+- [v0.3.12](docs/release-notes/v0.3.12.md) — 2026-10-03 — the progress line alone while General thinks, no Thinking block beneath it
+- [v0.3.11](docs/release-notes/v0.3.11.md) — 2026-10-03 — the Overview shows the passing drill's age and links the silences page
+- [v0.3.10](docs/release-notes/v0.3.10.md) — 2026-10-02 — General is the connection's own row
+- [v0.3.9](docs/release-notes/v0.3.9.md) — 2026-10-02 — Grafana fetches nothing at start
+- [v0.3.8](docs/release-notes/v0.3.8.md) — 2026-10-02 — a board is proven in the browser
+- [v0.3.7](docs/release-notes/v0.3.7.md) — 2026-10-02 — a progress line shows how long General has been thinking
+- [v0.3.6](docs/release-notes/v0.3.6.md) — 2026-10-02 — eval run prints every slice's verdict
+- [v0.3.5](docs/release-notes/v0.3.5.md) — 2026-10-02 — the service owns General's instruction
+- [v0.3.4](docs/release-notes/v0.3.4.md) — 2026-10-02 — the Grafana front door
+- [v0.3.3](docs/release-notes/v0.3.3.md) — 2026-10-02 — every set's boundary carries a commit
+- [v0.3.2](docs/release-notes/v0.3.2.md) — 2026-10-01 — the start-here card
+- [v0.3.1](docs/release-notes/v0.3.1.md) — 2026-10-01 — the box status's developer block
 - [v0.3.0](docs/release-notes/v0.3.0.md) — 2026-09-30 — the eval harness; slice 2 closes
 - [v0.2.98](docs/release-notes/v0.2.98.md) — 2026-09-30 — the build box's nightly runs the challenger's pair and `gideon proposals` reads it
 - [v0.2.97](docs/release-notes/v0.2.97.md) — 2026-09-30 — a replacement's prefix judged as stored

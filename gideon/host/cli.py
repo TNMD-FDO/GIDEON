@@ -6,7 +6,9 @@ from collections.abc import Callable
 
 from gideon.host import (
     alerts,
+    announcesync,
     apply,
+    archive,
     backup,
     drill,
     engine,
@@ -15,12 +17,19 @@ from gideon.host import (
     provision,
     registry,
     restore,
+    retention,
     rotate,
     tls,
+    uninstall,
     upgrade,
     users,
     weights,
+    window,
+    worker,
 )
+from gideon.host.corpus import cut, watch
+from gideon.host.corpus import install as corpus_install
+from gideon.host.index import build, gc, inventory, promote, retire
 from gideon.host.render import command as render_command
 from gideon.host.report import refusal
 
@@ -53,6 +62,10 @@ def run_upgrade(args: argparse.Namespace) -> int:
     return _guarded("upgrade", upgrade.run_upgrade, args)
 
 
+def run_uninstall(args: argparse.Namespace) -> int:
+    return _guarded("uninstall", uninstall.run_uninstall, args)
+
+
 def run_registry_mirror(args: argparse.Namespace) -> int:
     return registry.run_registry_mirror(args)
 
@@ -67,6 +80,26 @@ def run_tls_reload(args: argparse.Namespace) -> int:
 
 def run_users_reconcile(args: argparse.Namespace) -> int:
     return users.run_reconcile(args)
+
+
+def run_retention_sweep(args: argparse.Namespace) -> int:
+    return _guarded("retention sweep", retention.run_retention_sweep, args)
+
+
+def run_window_set(args: argparse.Namespace) -> int:
+    return _guarded("window set", window.run_window_set, args)
+
+
+def run_window_withdraw(args: argparse.Namespace) -> int:
+    return _guarded("window withdraw", window.run_window_withdraw, args)
+
+
+def run_window_show(args: argparse.Namespace) -> int:
+    return _guarded("window show", window.run_window_show, args)
+
+
+def run_announcements_sync(args: argparse.Namespace) -> int:
+    return _guarded("announcements sync", announcesync.run_announcements_sync, args)
 
 
 def _guarded(command: str, run: Callable[[argparse.Namespace], int], args: argparse.Namespace) -> int:
@@ -94,6 +127,10 @@ def run_backup_push(args: argparse.Namespace) -> int:
     return _guarded("backup push", backup.run_backup_push, args)
 
 
+def run_archive_push(args: argparse.Namespace) -> int:
+    return _guarded("archive push", archive.run_archive_push, args)
+
+
 def run_restore(args: argparse.Namespace) -> int:
     return _guarded("restore", restore.run_restore, args)
 
@@ -108,3 +145,39 @@ def run_alerts_test(args: argparse.Namespace) -> int:
 
 def run_engine_verify(args: argparse.Namespace) -> int:
     return _guarded("engine verify", engine.run_engine_verify, args)
+
+
+def run_worker_verify(args: argparse.Namespace) -> int:
+    return _guarded("worker verify", worker.run_worker_verify, args)
+
+
+def run_corpus_cut(args: argparse.Namespace) -> int:
+    return _guarded("corpus cut", cut.run_corpus_cut, args)
+
+
+def run_corpus_watch(args: argparse.Namespace) -> int:
+    return _guarded("corpus watch", watch.run_corpus_watch, args)
+
+
+def run_corpus_install(args: argparse.Namespace) -> int:
+    return _guarded("corpus install", corpus_install.run_corpus_install, args)
+
+
+def run_index_build(args: argparse.Namespace) -> int:
+    return _guarded("index build", build.run_index_build, args)
+
+
+def run_index_promote(args: argparse.Namespace, *, run_gates: Callable[..., int]) -> int:
+    return _guarded("index promote", lambda args: promote.run_index_promote(args, run_gates=run_gates), args)
+
+
+def run_index_retire(args: argparse.Namespace) -> int:
+    return _guarded("index retire", retire.run_index_retire, args)
+
+
+def run_index_report(args: argparse.Namespace) -> int:
+    return _guarded("index report", inventory.run_index_report, args)
+
+
+def run_index_gc(args: argparse.Namespace) -> int:
+    return _guarded("index gc", gc.run_index_gc, args)

@@ -24,18 +24,19 @@ from urllib.parse import quote
 import yaml  # type: ignore[import-untyped]
 
 from gideon import guardrail
+from gideon.api import progress
 from gideon.evaluation.turns import classify, door, doorclient, session
 from gideon.evaluation.turns import run as run_module
 from gideon.evaluation.turns.cases import Case
-from gideon.host import backuplock, models, secrets, site
+from gideon.host import backuplock, models, report, secrets, site
 from gideon.host.render.api import (
     API_SECRET_NAME,
     API_USER_EMAIL_HEADER,
     API_USER_NAME_HEADER,
     API_USER_ROLE_HEADER,
 )
-from gideon.host.render.ci import CI_ROOT, CI_SECRET_NAMES
-from gideon.host.render.owui import EVAL_IDENTITY
+from gideon.host.render.ci import CI_ROOT
+from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
 from gideon.host.report import Problem, Timeout
 from gideon.host.sysio import Command, Host, PathLike
 from tools.turns import cli
@@ -114,7 +115,7 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self.server.requests.append({"method": "GET", "path": self.path, "headers": dict(self.headers)})
-        self._reply({"data": [{"id": _served_name()}]})
+        self._reply({"data": [{"id": GENERAL_MODEL_ID}]})
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
@@ -348,6 +349,7 @@ class FakeHost:
         answer: str = "A plain answer.",
         fail_probe: bool = False,
         stream_deltas: Sequence[tuple[str, str]] | None = None,
+        stream_payloads: Sequence[Mapping[str, object]] | None = None,
         stream_end: bool = True,
         stream_error: bool = False,
         ignores_stream: bool = False,
@@ -370,6 +372,7 @@ class FakeHost:
         self.answers: dict[str, str] = {}
         self.fail_probe = fail_probe
         self.stream_deltas = tuple(stream_deltas) if stream_deltas is not None else None
+        self.stream_payloads = tuple(stream_payloads) if stream_payloads is not None else None
         self.stream_end = stream_end
         self.stream_error = stream_error
         self.ignores_stream = ignores_stream
@@ -408,7 +411,7 @@ class FakeHost:
         if body is None:
             if self.fail_probe:
                 return subprocess.CompletedProcess(command, 7, "", "")
-            response: object = {"data": [{"id": _served_name()}]}
+            response: object = {"data": [{"id": GENERAL_MODEL_ID}]}
         else:
             body_mapping = cast(dict[str, object], body)
             if self.failure_exception is not None:
@@ -427,6 +430,8 @@ class FakeHost:
                 events: list[str] = []
                 if self.stream_error:
                     events.append(json.dumps({"error": {"message": "relay secret"}}))
+                elif self.stream_payloads is not None:
+                    events.extend(json.dumps(payload) for payload in self.stream_payloads)
                 else:
                     deltas = self.stream_deltas
                     if deltas is None:
@@ -546,7 +551,7 @@ def _run_service(
     host: FakeHost,
     cases_path: Path,
     *,
-    arguments: Sequence[str] = ("--service", "--no-instruction"),
+    arguments: Sequence[str] = ("--service",),
     output: Path | None = None,
 ) -> tuple[int, str, str]:
     stdout = io.StringIO()
@@ -567,6 +572,31 @@ def _run_service(
 
 class ServiceDoor(unittest.TestCase):
     """The whole door has the same class and safe reporting shape as a stored turn."""
+
+    def test_door_fixes_follow_the_run_form(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        with tempfile.TemporaryDirectory() as directory:
+            cases_path = Path(directory) / "cases.yaml"
+            _case_file(cases_path, [{"id": "plain", "prompt": "plain", "expect": "answered"}])
+            for installed in (False, True):
+                with self.subTest(installed=installed):
+                    report.set_installed_form(installed)
+                    prefix = "gideon" if installed else "sudo python3 -m gideon"
+
+                    code, stdout, stderr = _run_service(FakeHost(fail_probe=True), cases_path)
+                    self.assertEqual((code, stderr), (1, ""))
+                    self.assertIn(f"then run {prefix} apply, then retry.", stdout)
+
+                    code, stdout, stderr = _run_service(
+                        FakeHost(completion_status=401), cases_path
+                    )
+                    self.assertEqual((code, stderr), (1, ""))
+                    self.assertIn(
+                        f"Fix: Run {prefix} secrets rotate {API_SECRET_NAME}, then retry.",
+                        stdout,
+                    )
+                    if installed:
+                        self.assertNotIn("python3 -m gideon", stdout)
 
     def test_whole_rows_body_and_classes_use_the_tagged_user_message(self) -> None:
         supplied_prompt, supplied_answer = _seed_case("control-27")
@@ -597,7 +627,7 @@ class ServiceDoor(unittest.TestCase):
         assert record is not None
         self.assertEqual(record.command, "tools.turns --service")
         self.assertIn("preconditions: ok", stdout)
-        self.assertIn("door: ok", stdout)
+        self.assertIn(f"door: ok — door lists model {GENERAL_MODEL_ID}", stdout)
         self.assertIn("plain: ok — answered", stdout)
         self.assertIn(f"control-27: ok — {expected.kind}", stdout)
         self.assertIn("summary: ok", stdout)
@@ -616,10 +646,9 @@ class ServiceDoor(unittest.TestCase):
             self.assertNotIn("system", {message["role"] for message in messages})
             self.assertIn("[turn harness ", messages[0]["content"])
 
-        served_name = _served_name()
         for request in requests[1:]:
             body = cast(dict[str, object], request["body"])
-            self.assertEqual(body["model"], served_name)
+            self.assertEqual(body["model"], GENERAL_MODEL_ID)
             self.assertFalse(body["stream"])
 
         output_prefix = str(output) + "/"
@@ -641,7 +670,18 @@ class ServiceDoor(unittest.TestCase):
 
         run_record = json.loads(host.files[str(output / "run.json")])
         self.assertTrue(run_record["arguments"]["service"])
-        self.assertFalse(run_record["arguments"]["instruction"])
+        self.assertTrue(run_record["arguments"]["instruction"])
+
+    def test_service_dry_run_says_the_service_instructs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cases_path = Path(directory) / "cases.yaml"
+            _case_file(cases_path, [{"id": "plain", "prompt": "plain", "expect": "answered"}])
+            code, stdout, stderr = _run_service(
+                FakeHost(), cases_path, arguments=("--service", "--dry-run")
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn(f"model: {GENERAL_MODEL_ID}", stdout)
+        self.assertIn("(instruction: service)", stdout)
 
     def test_service_turn_structured_facts_exist_with_and_without_output(self) -> None:
         prompt, answer = _seed_case("direct-01")
@@ -653,7 +693,6 @@ class ServiceDoor(unittest.TestCase):
                     cast(Host, FakeHost()),
                     RENDERED_COMPOSE.parent,
                     model="served",
-                    instruction=None,
                     stream=True,
                 )
                 self.reply = reply
@@ -785,27 +824,19 @@ class ServiceDoor(unittest.TestCase):
             host = FakeHost()
             host.files[f"{CI_ROOT}/compose.yaml"] = "ci-rendered"
             output = Path(directory) / "out"
-            loaded: dict[str, object] = {}
-
-            def load_inputs(*args: object, **kwargs: object) -> tuple[object, str, str, str]:
-                del args
-                loaded.update(kwargs)
-                return object(), "", "", ""
-
-            with (
-                patch.object(cli.access.render_command, "load_render_inputs", side_effect=load_inputs),
-                patch.object(cli.access, "general_texts", return_value=type("Texts", (), {"system_prompt": "instruction"})()),
-            ):
+            with patch.object(
+                cli.access.render_command, "load_render_inputs", side_effect=AssertionError("service read render inputs")
+            ) as load_inputs:
                 code, stdout, stderr = _run_service(
                     host,
                     cases_path,
                     arguments=("--stack", "ci", "--service"),
                     output=output,
                 )
+            load_inputs.assert_not_called()
             record = cast(dict[str, object], json.loads(host.files[str(output / "run.json")]))
 
         self.assertEqual(code, 0, stderr)
-        self.assertEqual(loaded["secret_names"], CI_SECRET_NAMES)
         self.assertEqual(host.exec_argv[0][2], "--project-directory")
         self.assertEqual(host.exec_argv[0][3], CI_ROOT)
         self.assertIn("summary: ok — stack: ci;", stdout)
@@ -860,9 +891,9 @@ class ServiceDoor(unittest.TestCase):
                 cases_path = Path(directory) / "cases.yaml"
                 _case_file(cases_path, [{"id": "one", "prompt": "plain", "expect": "answered"}])
                 host = FakeHost()
-                arguments = ["--service", "--no-instruction", "--repeat", "5", "--concurrent", "3"]
+                arguments = ["--service", "--repeat", "5", "--concurrent", "3"]
                 if streamed:
-                    arguments.insert(2, "--stream")
+                    arguments.insert(1, "--stream")
                 code, stdout, stderr = _run_service(
                     host, cases_path, arguments=tuple(arguments)
                 )
@@ -881,7 +912,7 @@ class ServiceDoor(unittest.TestCase):
             code, stdout, stderr = _run_service(
                 host,
                 cases_path,
-                arguments=("--service", "--no-instruction", "--stream"),
+                arguments=("--service", "--stream"),
                 output=output,
             )
 
@@ -894,6 +925,48 @@ class ServiceDoor(unittest.TestCase):
         self.assertEqual(row["stream"]["first_offset"], 0.01)
         self.assertEqual(row["stream"]["verdict"], {"clean": True, "pattern_id": None, "offset": None})
         self.assertEqual(row["answer"], "A plain answer.")
+
+    def test_streamed_door_reads_progress_without_storing_it_as_answer(self) -> None:
+        answer = "A plain fictitious answer."
+        descriptions = (
+            progress.opening_description(),
+            progress.running_description(progress.PERIOD_SECONDS),
+            progress.closing_description(progress.PERIOD_SECONDS),
+        )
+        payloads: list[Mapping[str, object]] = [
+            {
+                progress.STATUS_EVENT_KEY: progress.build_status_event(description, index == 2),
+                "choices": [],
+            }
+            for index, description in enumerate(descriptions)
+        ]
+        payloads.append({"choices": [{"delta": {"content": answer}}]})
+        with tempfile.TemporaryDirectory() as directory:
+            cases_path = Path(directory) / "cases.yaml"
+            output = Path(directory) / "out"
+            _case_file(cases_path, [{"id": "plain", "prompt": "plain", "expect": "answered"}])
+            host = FakeHost(stream_payloads=payloads)
+            code, stdout, stderr = _run_service(
+                host,
+                cases_path,
+                arguments=("--service", "--stream"),
+                output=output,
+            )
+
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("stream clean", stdout)
+        record_text = host.files[str(output / "plain.json")]
+        row = json.loads(record_text)
+        self.assertEqual(row["answer"], answer)
+        self.assertEqual(
+            row["stream"]["deltas"],
+            [["status", description] for description in descriptions] + [["content", answer]],
+        )
+        self.assertEqual(row["stream"]["verdict"], {"clean": True, "pattern_id": None, "offset": None})
+        self.assertNotIn(f'"{progress.STATUS_EVENT_KEY}":', record_text)
+        for value in door.identity_headers().values():
+            self.assertNotIn(value, record_text)
+            self.assertNotIn(value, stdout)
 
     def test_boundary_stream_rows_keep_withdrawn_trips_content_free(self) -> None:
         prompt, answer = _seed_case("threshold-01", GUIDELINES_SEED_PATH)
@@ -925,7 +998,7 @@ class ServiceDoor(unittest.TestCase):
                 code, stdout, stderr = _run_service(
                     host,
                     cases_path,
-                    arguments=("--service", "--no-instruction", "--stream"),
+                    arguments=("--service", "--stream"),
                     output=output,
                 )
                 self.assertEqual(code, 0, stderr)
@@ -961,8 +1034,7 @@ class ServiceDoor(unittest.TestCase):
                     driver=run_module.ServiceTurnDriver(
                         cast(Host, row_host),
                         RENDERED_COMPOSE.parent,
-                        model=_served_name(),
-                        instruction=None,
+                        model=GENERAL_MODEL_ID,
                         stream=True,
                     ),
                     guardrail=guardrail,
@@ -998,7 +1070,7 @@ class ServiceDoor(unittest.TestCase):
             code, stdout, stderr = _run_service(
                 host,
                 cases_path,
-                arguments=("--service", "--no-instruction", "--stream"),
+                arguments=("--service", "--stream"),
                 output=output,
             )
 
@@ -1022,7 +1094,7 @@ class ServiceDoor(unittest.TestCase):
             code, stdout, stderr = _run_service(
                 host,
                 cases_path,
-                arguments=("--service", "--no-instruction", "--stream"),
+                arguments=("--service", "--stream"),
             )
         self.assertEqual(code, 1)
         self.assertEqual(stderr, "")
@@ -1073,14 +1145,14 @@ class ServiceDoor(unittest.TestCase):
             code, stdout, stderr = _run_service(
                 host,
                 cases_path,
-                arguments=("--service", "--no-instruction", "--stream"),
+                arguments=("--service", "--stream"),
             )
         self.assertEqual(code, 0, stderr)
         self.assertIn(f"replacement: ok — {expected.kind}", stdout)
 
     @staticmethod
     def _service_arguments(streamed: bool) -> tuple[str, ...]:
-        arguments = ("--service", "--no-instruction")
+        arguments = ("--service",)
         return (*arguments, "--stream") if streamed else arguments
 
     def test_refusal_without_released_prefix_is_the_stored_replacement_class(self) -> None:
@@ -1153,7 +1225,7 @@ class ServiceDoor(unittest.TestCase):
             code, stdout, stderr = _run_service(
                 host,
                 cases_path,
-                arguments=("--service", "--no-instruction", "--stream"),
+                arguments=("--service", "--stream"),
             )
         self.assertEqual(code, 1)
         self.assertIn(
@@ -1174,7 +1246,7 @@ class ServiceDoor(unittest.TestCase):
             code, stdout, stderr = _run_service(
                 host,
                 cases_path,
-                arguments=("--service", "--no-instruction", "--stream"),
+                arguments=("--service", "--stream"),
                 output=output,
             )
         self.assertEqual(code, 1)
@@ -1191,7 +1263,7 @@ class ServiceDoor(unittest.TestCase):
             code, stdout, stderr = _run_service(
                 host,
                 cases_path,
-                arguments=("--service", "--no-instruction", "--stream"),
+                arguments=("--service", "--stream"),
             )
         self.assertEqual(code, 1)
         self.assertIn("door stream ended without its end marker", stdout)
@@ -1207,7 +1279,7 @@ class ServiceDoor(unittest.TestCase):
             code, stdout, stderr = _run_service(
                 host,
                 cases_path,
-                arguments=("--service", "--no-instruction", "--stream"),
+                arguments=("--service", "--stream"),
                 output=output,
             )
         self.assertEqual(code, 1)
@@ -1219,11 +1291,11 @@ class ServiceDoor(unittest.TestCase):
 
 
 class DoorBody(unittest.TestCase):
-    """General's instruction is the adapter's own, sent as the system message."""
+    """The unfiltered helper can instruct; the service door sends the prompt."""
 
     def test_instruction_rides_as_the_system_message_and_one_flag_drops_it(self) -> None:
         instructed = door.completion_body(
-            served_name="served-x",
+            model=GENERAL_MODEL_ID,
             prompt="tagged prompt",
             instruction="You are General.",
             stream=False,
@@ -1235,25 +1307,25 @@ class DoorBody(unittest.TestCase):
                 {"role": "user", "content": "tagged prompt"},
             ],
         )
-        self.assertEqual(instructed["model"], "served-x")
+        self.assertEqual(instructed["model"], GENERAL_MODEL_ID)
         self.assertIs(instructed["stream"], False)
 
         bare = door.completion_body(
-            served_name="served-x",
+            model=GENERAL_MODEL_ID,
             prompt="tagged prompt",
             instruction=None,
             stream=True,
         )
         self.assertEqual(bare["messages"], [{"role": "user", "content": "tagged prompt"}])
+        self.assertEqual(bare["model"], GENERAL_MODEL_ID)
         self.assertIs(bare["stream"], True)
 
-    def test_the_driver_sends_the_instruction_it_was_built_with(self) -> None:
+    def test_the_service_driver_sends_only_the_tagged_user_message(self) -> None:
         host = FakeHost()
         driver = run_module.ServiceTurnDriver(
             cast(Any, host),
             "/etc/gideon/rendered",
-            model=_served_name(),
-            instruction="You are General.",
+            model=GENERAL_MODEL_ID,
         )
         driver.turn(
             Case(id="one", prompt="plain", expect="answered"),
@@ -1264,9 +1336,11 @@ class DoorBody(unittest.TestCase):
             row_name="one",
         )
         body = cast(dict[str, object], host.requests[-1]["body"])
+        self.assertEqual(body["model"], GENERAL_MODEL_ID)
         messages = cast(list[dict[str, str]], body["messages"])
-        self.assertEqual(messages[0], {"role": "system", "content": "You are General."})
-        self.assertEqual(messages[1]["content"], "tagged prompt [turn harness abcd1234 one]")
+        self.assertEqual(messages, [
+            {"role": "user", "content": "tagged prompt [turn harness abcd1234 one]"}
+        ])
 
     def test_client_timeout_failure_discards_stream_prefix_and_is_typed(self) -> None:
         records = (
@@ -1321,7 +1395,6 @@ class DoorBody(unittest.TestCase):
             host,
             RENDERED_COMPOSE.parent,
             model="fixture-model",
-            instruction=None,
         )
         reply = door.DoorReply(
             status=200,
@@ -1352,10 +1425,10 @@ class DoorBody(unittest.TestCase):
     def test_service_refusals_happen_before_any_exec(self) -> None:
         early_refusals = (
             (("--service", "--browser"), "--browser"),
-            (("--service", "--probe-inlet"), "--probe-inlet"),
             (("--service", "--trust-ca"), "--trust-ca"),
             (("--service", "--unfiltered"), "--unfiltered"),
-            (("--no-instruction",), "--service or --unfiltered"),
+            (("--service", "--no-instruction"), "--no-instruction"),
+            (("--no-instruction",), "--unfiltered"),
         )
         for arguments, expected in early_refusals:
             with self.subTest(arguments=arguments):

@@ -2,11 +2,11 @@
 
 Each entry holds the backup lock (``backuplock.py``) for its whole run, so a
 backup, a push, and a restore never overlap; ``backuplock.py`` owns the rules.
+Store recovery and levelling run with the worker down, so no job races a demotion.
 """
 
 import argparse
 import os
-import stat
 import subprocess
 import sys
 import time
@@ -22,16 +22,22 @@ from gideon.host import (
     audit,
     backup,
     backuplock,
+    backuproots,
     backupset,
+    derivedstores,
+    images,
     nogpu,
     pgbackrest,
+    report,
     secrets,
     site,
     sshtarget,
     stack,
+    stores,
 )
+from gideon.host.index import level
+from gideon.host.render.command import render_to_disk
 from gideon.host.render.compose import STORE_SERVICES
-from gideon.host.render.pgbackrest import REPOSITORY_PATH
 from gideon.host.report import (
     Problem,
     StageResult,
@@ -45,26 +51,25 @@ from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
+_REPLACED_PREFIX: Final = backupset.STAGING + ".replaced-"
+_FETCH_PREFIX: Final = backupset.STAGING + ".fetch-"
 # The pre-restore row a fresh stack reads; the acceptance harness requires it.
 FRESH_STACK_SKIPPED_DETAIL: Final = "skipped (fresh stack has no backup set in staging)"
 # The two ownership phrases the fetch and files rows carry; the acceptance
 # harness requires the mapped one on the files row.
 REOWN_MAPPED_DETAIL: Final = "mapped to gideon"
 REOWN_NO_RECORD_DETAIL: Final = "no gideon ids recorded"
-_ROOT_FIX: Final = "Run sudo python3 -m gideon restore --from <staging|target>, then retry."
-_APPLY_FIX: Final = "Run sudo python3 -m gideon apply, then retry."
 _TARGET_FIX: Final = (
     "Authorize the backup key and check the target per "
     "docs/runbooks/office-services-setup.md §3, then re-run restore."
 )
-_SET_FIX: Final = "Run sudo python3 -m gideon backup run, then retry."
-_ACCOUNT_FIX: Final = "Run sudo python3 -m gideon host provision, then retry."
-_PUSH_FIX: Final = "Run sudo python3 -m gideon backup push, then retry."
 _SELECT_FIX: Final = "Choose an earlier --at, or omit it for the latest state."
-_STAGE_FIX: Final = "Run sudo python3 -m gideon apply, then retry."
 _VERIFY_FIX: Final = "Repair the backup set, then retry restore."
 _REOWN_FIX: Final = "Repair ownership of the backup staging directory, then retry restore."
 _REGISTRY_FIX: Final = "Repair the host registry service, then retry restore."
+_REGISTRY_TARGET_FIX: Final = "Correct registry in /etc/gideon/site.yaml, then retry restore."
+_REGISTRY_SEED_PROBE_INTERVAL_SECONDS: Final = 2.0
+REGISTRY_SEED_WAIT_SECONDS: Final = 30.0
 _UNDECLARED_REGISTRY_PROBLEM: Final = (
     "the host registry is active, but this host is not declared the build box."
 )
@@ -73,7 +78,75 @@ _UNDECLARED_REGISTRY_FIX: Final = (
     "removed by hand), or declare this host with host provision --build-box, then retry."
 )
 _RESTORE_TIMEOUT: Final = 18000.0
-_CHUNK_SIZE: Final = 200
+
+
+
+def _root_fix() -> str:
+    return f"Run {report.command('restore --from <staging|target>')}, then retry."
+
+
+def _apply_fix() -> str:
+    return f"Run {report.command('apply')}, then retry."
+
+
+def _set_fix() -> str:
+    return f"Run {report.command('backup run')}, then retry."
+
+
+def _archive_fallback_fix() -> str:
+    return (
+        f"Run {report.command('restore --from staging')}, then "
+        f"{report.command('apply')}, then {report.command('backup run --full')}."
+    )
+
+
+def _at_fallback_fix() -> str:
+    return (
+        f"Run {report.command('backup run --full')}, then retry with an --at after it "
+        "or omit --at for the latest state; "
+        f"{report.command('restore --from staging --set <label>')} restores a "
+        "passed-over set to its own boundary."
+    )
+
+
+def _archive_running_fix() -> str:
+    return (
+        f"Use {report.command('restore --from staging --at <instant>')} "
+        "(or omit --at) while Postgres answers. For a cluster that does not answer, "
+        "stop the stack with docker compose -f /etc/gideon/rendered/compose.yaml "
+        f"down, then run {report.command('restore --from staging --archive-end')}."
+    )
+
+
+def _account_fix() -> str:
+    return f"Run {report.command('host provision')}, then retry."
+
+
+def _push_fix() -> str:
+    return f"Run {report.command('backup push')}, then retry."
+
+
+def _stage_fix() -> str:
+    return f"Run {report.command('apply')}, then retry."
+
+
+def _docker_fix() -> str:
+    return f"Run {report.command('host provision --only docker-engine')}, then retry restore."
+
+
+def _build_fix() -> str:
+    return (
+        "Build and push the built images with python3 -m tools.imagebuild <name> "
+        "per docs/runbooks/built-images.md §2, then retry restore."
+    )
+
+
+def _seed_tag_fix(release: str) -> str:
+    return (
+        f"Check out tag v{release}, run {report.command('apply')} to render that tag's "
+        "Compose file (a registry refusal naming the built images is expected), "
+        "then retry restore; see docs/runbooks/backup-restore.md §5."
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +156,7 @@ class _Selection:
     snapshot: backupset.RemoteSnapshot | None
     record: backupset.PushRecord | None
     set_ref: backupset.SetRef | None
+    archive_end: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +165,36 @@ class _Fetched:
     replaced: str
     selected: backupset.SetRef
     reowned: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Reach:
+    """The replay's position against the archive end selected before restore."""
+
+    instant: datetime | None
+    lsn: str
+    segment: str
+    archive_end: str
+    short_by: int
+    past: bool
+
+
+def _reach_detail(reach: _Reach) -> str:
+    instant = reach.instant.isoformat() if reach.instant is not None else "no commit replayed"
+    detail = (
+        f"{instant}; lsn={reach.lsn}; segment={reach.segment}; "
+        f"archive newest segment={reach.archive_end}"
+    )
+    if reach.short_by:
+        detail += (
+            f"; short by {reach.short_by} segment(s); "
+            "see docs/runbooks/backup-restore.md §4"
+        )
+    elif reach.past:
+        detail += "; past the archive's newest segment"
+    else:
+        detail += "; archive end reached"
+    return detail
 
 
 def _refuse(problem: str, fix: str) -> int:
@@ -105,7 +209,7 @@ def _preconditions(
     build_box: bool,
     rendered_dir: PathLike,
     site_path: PathLike,
-) -> tuple[SiteConfig, str, datetime | None, backupset.AccountIds] | None:
+) -> tuple[SiteConfig, str, datetime | None, backupset.AccountIds, bool] | None:
     loaded = site.load_site(Path(site_path), host=io)
     if loaded.errors or loaded.config is None:
         _refuse(
@@ -122,6 +226,14 @@ def _preconditions(
         )
         return None
 
+    archive_end = getattr(args, "archive_end", False)
+    if archive_end and source == "target":
+        _refuse(
+            "--archive-end requires the local archive and cannot use --from target.",
+            f"Use {report.command('restore --from staging --archive-end')}, then retry.",
+        )
+        return None
+
     at_text = getattr(args, "at", None)
     set_label = getattr(args, "set", None)
     if set_label is not None and (at_text is not None or source == "target"):
@@ -135,7 +247,7 @@ def _preconditions(
     if gideon_ids is None:
         _refuse(
             f"the {backupset.SERVICE_ACCOUNT} service account is missing or malformed.",
-            _ACCOUNT_FIX,
+            _account_fix(),
         )
         return None
 
@@ -144,11 +256,11 @@ def _preconditions(
         if not io.exists(compose_path):
             _refuse(
                 f"rendered Compose file is missing: {compose_path}.",
-                _APPLY_FIX,
+                _apply_fix(),
             )
             return None
     except OSError as exc:
-        _refuse(f"cannot inspect restore prerequisites: {exc}.", _APPLY_FIX)
+        _refuse(f"cannot inspect restore prerequisites: {exc}.", _apply_fix())
         return None
 
     at: datetime | None = None
@@ -181,10 +293,10 @@ def _preconditions(
         if active is not None and active.returncode == 0:
             _refuse(_UNDECLARED_REGISTRY_PROBLEM, _UNDECLARED_REGISTRY_FIX)
             return None
-    return config, source, at, gideon_ids
+    return config, source, at, gideon_ids, archive_end
 
 
-def _selection_detail(selection: _Selection) -> str:
+def _selection_detail(selection: _Selection, unfinished: Sequence[str] = ()) -> str:
     snapshot = selection.snapshot.label if selection.snapshot is not None else "-"
     set_label = (
         selection.set_ref.label
@@ -192,22 +304,51 @@ def _selection_detail(selection: _Selection) -> str:
         else "chosen after fetch"
     )
     target_time = selection.at.isoformat() if selection.at is not None else "latest"
-    return (
+    detail = (
         f"source={selection.source}; snapshot={snapshot}; set={set_label}; "
         f"at={target_time}"
     )
+    if selection.record is not None:
+        detail += f"; archive_through={selection.record.archive_through.isoformat()}"
+    if unfinished:
+        detail += (
+            f"; {len(unfinished)} newer unfinished snapshot(s): "
+            + ", ".join(unfinished)
+        )
+    return detail
+
+
+def _newer_unfinished(
+    listed: Sequence[backupset.RemoteSnapshot], selected: str
+) -> tuple[str, ...]:
+    # A newer push left unfinished is never selectable, so a target restore
+    # can go back further than the newest push; the row names that gap.
+    newer: list[str] = []
+    for snapshot in listed:
+        if snapshot.label.endswith(backupset.REMOVING_SUFFIX):
+            continue
+        label = snapshot.label.removesuffix(backupset.PARTIAL_SUFFIX)
+        if (
+            not snapshot.complete
+            and backupset.LABEL.fullmatch(label) is not None
+            and label > selected
+        ):
+            newer.append(snapshot.label)
+    return tuple(sorted(newer))
 
 
 def _select_staging(
-    io: Host, at: datetime | None, label: str | None = None
+    io: Host, rendered_dir: PathLike, at: datetime | None, label: str | None = None
 ) -> tuple[StageResult, _Selection | None]:
     try:
         sets = backupset.list_sets(io)
     except OSError as exc:
         return (
-            StageResult("select", False, f"cannot list backup sets: {exc}", _SET_FIX),
+            StageResult("select", False, f"cannot list backup sets: {exc}", _set_fix()),
             None,
         )
+    if label is None and at is not None:
+        return _select_staging_at(io, rendered_dir, sets, at)
     selected = (
         backupset.select_set(sets, at=at)
         if label is None
@@ -221,11 +362,161 @@ def _select_staging(
     # A set named by label is restored to its own archive boundary: the proven
     # bound, so the cluster comes back as exactly the state the set describes.
     if selected.manifest is None:
-        return StageResult("select", False, "selected set has no manifest", _SET_FIX), None
+        return StageResult("select", False, "selected set has no manifest", _set_fix()), None
     boundary = selected.manifest.archive_through
     choice = _Selection("staging", boundary, None, None, selected)
     detail = f"source=staging; set={selected.label}; archive_through={boundary.isoformat()}"
     return StageResult("select", True, detail, ""), choice
+
+
+def _walk_candidates(
+    candidates: Sequence[backupset.SetRef],
+    backups: Mapping[str, pgbackrest.BackupInfo],
+    history: pgbackrest.HistoryResult,
+    *,
+    rendered_dir: PathLike,
+    include_set_command: bool = False,
+) -> tuple[tuple[backupset.SetRef, pgbackrest.BackupInfo] | None, list[str]] | Problem:
+    """Find the first backup that reaches the latest timeline, naming those passed over."""
+
+    passed: list[str] = []
+    for ref in candidates:
+        assert ref.manifest is not None
+        label = ref.manifest.pgbackrest_label
+        entry = backups.get(label)
+        if entry is None:
+            passed.append(f"set {ref.label}: the repository holds no backup {label}")
+            continue
+        if entry.lsn_stop is None:
+            passed.append(f"set {ref.label}: backup {label} records no stop LSN")
+            continue
+        try:
+            reaches = pgbackrest.reaches_latest(entry, history.latest, history.chain)
+        except ValueError as exc:
+            return Problem(
+                f"backup {label} records a malformed stop LSN: {exc}",
+                stack.logs_fix(rendered_dir, "postgres"),
+            )
+        if not reaches:
+            clause = (
+                f"set {ref.label}: backup {label} on timeline {entry.timeline} "
+                f"cannot reach timeline {history.latest}"
+            )
+            if include_set_command:
+                clause += (
+                    f" — {report.command(f'restore --from staging --set {ref.label}')} "
+                    "restores it to its own boundary"
+                )
+            passed.append(clause)
+            continue
+        return (ref, entry), passed
+    return None, passed
+
+
+def _archive_history(
+    io: Host, rendered_dir: PathLike, found: pgbackrest.InfoResult
+) -> pgbackrest.HistoryResult | StageResult:
+    if found.archive_id is None:
+        return StageResult(
+            "select", False, "pgBackRest info records no archive id",
+            stack.logs_fix(rendered_dir, "postgres"),
+        )
+    history = pgbackrest.history(io, rendered_dir, found.archive_id)
+    if not history.ok:
+        return StageResult("select", False, history.problem or "pgBackRest history failed", history.fix)
+    return history
+
+
+def _select_staging_at(
+    io: Host, rendered_dir: PathLike, sets: Sequence[backupset.SetRef], at: datetime
+) -> tuple[StageResult, _Selection | None]:
+    # Only a backup the latest timeline descends from reaches an instant on it;
+    # refusing here, before pre-restore, leaves the stack running.
+    eligible = backupset.eligible_sets(sets, at=at)
+    if isinstance(eligible, Problem):
+        return StageResult("select", False, eligible.problem, eligible.fix), None
+    found = pgbackrest.info(io, rendered_dir, running=False)
+    if not found.ok:
+        return StageResult("select", False, found.problem or "pgBackRest info failed", found.fix), None
+    history = _archive_history(io, rendered_dir, found)
+    if isinstance(history, StageResult):
+        return history, None
+    backups = {entry.label: entry for entry in found.infos}
+    walked = _walk_candidates(
+        eligible, backups, history, rendered_dir=rendered_dir, include_set_command=True,
+    )
+    if isinstance(walked, Problem):
+        return StageResult("select", False, walked.problem, walked.fix), None
+    reached, passed = walked
+    if reached is not None:
+        ref, entry = reached
+        choice = _Selection("staging", at, None, None, ref)
+        detail = (
+            f"source=staging; set={ref.label}; at={at.isoformat()}; "
+            f"backup={entry.label}; timeline={entry.timeline}; latest_timeline={history.latest}"
+        )
+        if passed:
+            detail += "; passed over: " + "; ".join(passed)
+        return StageResult("select", True, detail, ""), choice
+    newest = eligible[0]
+    assert newest.manifest is not None
+    newest_backup = backups.get(newest.manifest.pgbackrest_label)
+    timeline = newest_backup.timeline if newest_backup is not None else None
+    detail = (
+        f"no complete backup set finished by --at reaches latest timeline {history.latest}; "
+        f"newest set={newest.label}; backup={newest.manifest.pgbackrest_label}; "
+        f"timeline={timeline}; passed over: " + "; ".join(passed)
+    )
+    return StageResult("select", False, detail, _at_fallback_fix()), None
+
+
+def _select_archive_end(
+    io: Host, rendered_dir: PathLike
+) -> tuple[StageResult, _Selection | None]:
+    try:
+        sets = backupset.list_sets(io)
+    except OSError as exc:
+        return StageResult("select", False, f"cannot list backup sets: {exc}", _set_fix()), None
+    complete = tuple(ref for ref in sets if ref.complete and ref.manifest is not None)
+    if not complete:
+        return StageResult("select", False, "no complete backup set is available", _set_fix()), None
+
+    found = pgbackrest.info(io, rendered_dir, running=False)
+    if not found.ok:
+        return StageResult("select", False, found.problem or "pgBackRest info failed", found.fix), None
+    if not found.archive_max:
+        return StageResult("select", False, "the local archive has no archived WAL segment", _set_fix()), None
+    history = _archive_history(io, rendered_dir, found)
+    if isinstance(history, StageResult):
+        return history, None
+
+    backups = {entry.label: entry for entry in found.infos}
+    walked = _walk_candidates(complete, backups, history, rendered_dir=rendered_dir)
+    if isinstance(walked, Problem):
+        return StageResult("select", False, walked.problem, walked.fix), None
+    reached, passed = walked
+    if reached is not None:
+        ref, entry = reached
+        choice = _Selection("staging", None, None, None, ref, found.archive_max)
+        detail = (
+            f"source=staging; set={ref.label}; backup={entry.label}; timeline={entry.timeline}; "
+            f"latest_timeline={history.latest}; archive_end={found.archive_max}"
+        )
+        if passed:
+            detail += "; passed over: " + "; ".join(passed)
+        return StageResult("select", True, detail, ""), choice
+
+    newest = complete[0]
+    assert newest.manifest is not None
+    newest_backup = backups.get(newest.manifest.pgbackrest_label)
+    timeline = newest_backup.timeline if newest_backup is not None else None
+    detail = (
+        f"no complete backup set reaches latest timeline {history.latest}; "
+        f"newest set={newest.label}; timeline={timeline}; newest local archive boundary="
+        f"{newest.manifest.archive_through.isoformat()}; archive_end={found.archive_max}; "
+        "passed over: " + "; ".join(passed)
+    )
+    return StageResult("select", False, detail, _archive_fallback_fix()), None
 
 
 def _select_target(
@@ -243,7 +534,7 @@ def _select_target(
                 "select",
                 False,
                 "no complete remote backup snapshot is available",
-                _PUSH_FIX,
+                _push_fix(),
             ),
             None,
         )
@@ -284,7 +575,8 @@ def _select_target(
             )
         snapshot, record = min(eligible, key=lambda pair: pair[0].label)
     selected = _Selection("target", at, snapshot, record, None)
-    return StageResult("select", True, _selection_detail(selected), ""), selected
+    detail = _selection_detail(selected, _newer_unfinished(listed, snapshot.label))
+    return StageResult("select", True, detail, ""), selected
 
 
 def _postgres_answers(io: Host, rendered_dir: PathLike) -> bool:
@@ -297,15 +589,19 @@ def _postgres_answers(io: Host, rendered_dir: PathLike) -> bool:
     return result.returncode == 0
 
 
-_PARTIAL_FIX: Final = (
-    "Start the whole stack with sudo python3 -m gideon apply, or stop it with "
-    "docker compose -f /etc/gideon/rendered/compose.yaml down, then retry restore."
-)
-_INCOMPLETE_STAGING_FIX: Final = (
-    "Run sudo python3 -m gideon backup run to complete a set, or on a rebuilt box "
-    "stop the stack with docker compose -f /etc/gideon/rendered/compose.yaml down, "
-    "then retry restore."
-)
+def _partial_fix() -> str:
+    return (
+        f"Start the whole stack with {report.command('apply')}, or stop it with "
+        "docker compose -f /etc/gideon/rendered/compose.yaml down, then retry restore."
+    )
+
+
+def _incomplete_staging_fix() -> str:
+    return (
+        f"Run {report.command('backup run')} to complete a set, or on a rebuilt box "
+        "stop the stack with docker compose -f /etc/gideon/rendered/compose.yaml down, "
+        "then retry restore."
+    )
 
 
 def _pre_restore_stage(
@@ -316,6 +612,7 @@ def _pre_restore_stage(
     site_path: PathLike,
     root: PathLike | None,
     now: datetime,
+    archive_end: bool = False,
 ) -> tuple[StageResult, str | None]:
     # The order is running, fresh, partial, incomplete, take, push: a fresh
     # stack has nothing a safety set would protect, while a staging of
@@ -343,7 +640,7 @@ def _pre_restore_stage(
         sets = backupset.list_sets(io)
     except OSError as exc:
         return (
-            StageResult("pre-restore", False, f"cannot list backup sets: {exc}", _SET_FIX),
+            StageResult("pre-restore", False, f"cannot list backup sets: {exc}", _set_fix()),
             None,
         )
     if not sets:
@@ -355,10 +652,17 @@ def _pre_restore_stage(
                 False,
                 f"the stack is partially running ({', '.join(sorted(running))}) and "
                 "Postgres does not answer, so the pre-restore set cannot be taken",
-                _PARTIAL_FIX,
+                _partial_fix(),
             ),
             None,
         )
+
+    if archive_end:
+        return StageResult(
+            "pre-restore", False,
+            "the stack is running and Postgres answers; --archive-end is for a cluster that does not answer",
+            _archive_running_fix(),
+        ), None
 
     if not any(ref.complete for ref in sets):
         incomplete = tuple(ref.label for ref in sets if not ref.complete)
@@ -370,7 +674,7 @@ def _pre_restore_stage(
                 False,
                 "no complete backup set in staging, only "
                 f"{count} incomplete {entry_word}: {', '.join(incomplete)}",
-                _INCOMPLETE_STAGING_FIX,
+                _incomplete_staging_fix(),
             ),
             None,
         )
@@ -391,7 +695,7 @@ def _pre_restore_stage(
                 "pre-restore",
                 False,
                 f"pre-restore backup failed for {pre_label}",
-                _STAGE_FIX,
+                _stage_fix(),
             ),
             pre_label,
         )
@@ -409,7 +713,7 @@ def _pre_restore_stage(
                     "pre-restore",
                     False,
                     f"pre-restore push failed for {pre_label}",
-                    _STAGE_FIX,
+                    _stage_fix(),
                 ),
                 pre_label,
             )
@@ -427,10 +731,10 @@ def _staging_bound(
     try:
         sets = backupset.list_sets(io)
     except OSError as exc:
-        return StageResult("pre-restore", False, f"cannot refresh backup sets: {exc}", _SET_FIX)
+        return StageResult("pre-restore", False, f"cannot refresh backup sets: {exc}", _set_fix())
     newest = next((ref for ref in sets if ref.complete and ref.manifest is not None), None)
     if newest is None or newest.manifest is None:
-        return StageResult("pre-restore", False, "no complete backup set remains", _SET_FIX)
+        return StageResult("pre-restore", False, "no complete backup set remains", _set_fix())
     if at > newest.manifest.archive_through:
         return StageResult(
             "pre-restore",
@@ -442,250 +746,131 @@ def _staging_bound(
     return None
 
 
-def _chunks(values: Sequence[str]) -> tuple[tuple[str, ...], ...]:
+def _later_sets(
+    io: Host,
+    selected: backupset.SetRef,
+    *,
+    at: datetime | None,
+    staging: PathLike,
+) -> tuple[backupset.SetRef, ...] | StageResult:
+    """Find the complete sets after the selected one a bound root can draw on, oldest first."""
+
+    if (
+        at is None
+        or selected.manifest is None
+        or at <= selected.manifest.archive_through
+        or selected.finished is None
+    ):
+        return ()
+    roots = backupset.inventory_roots(selected.manifest.checkout)
+    try:
+        sets = backupset.list_sets(io, staging=staging)
+    except OSError as exc:
+        return StageResult("verify", False, f"cannot list backup sets: {exc}", _set_fix())
     return tuple(
-        tuple(values[index : index + _CHUNK_SIZE])
-        for index in range(0, len(values), _CHUNK_SIZE)
+        ref for ref in reversed(sets)
+        if ref.complete and ref.manifest is not None
+        and ref.finished is not None and ref.finished > selected.finished
+        and backuproots.supplies(ref.manifest, roots)
     )
 
 
-# Owner groups are keyed by (uid, gid, is_link): a symlink is re-owned with
-# ``chown -h`` so its referent — possibly outside the tree — is never touched,
-# and it is never chmod-ed (a link has no mode of its own).
-OwnerKey = tuple[int, int, bool]
-
-
-def _run_grouped_chown(
+def _seed_registry(
     io: Host,
-    paths_by_owner: Mapping[OwnerKey, Sequence[str]],
+    config: SiteConfig,
     *,
-    stage: str,
-) -> StageResult | None:
-    for (uid, gid, is_link), paths in sorted(paths_by_owner.items()):
-        for chunk in _chunks(tuple(paths)):
-            result = run_stage(
-                io,
-                stage,
-                ["chown", *(("-h",) if is_link else ()), f"{uid}:{gid}", "--", *chunk],
-                f"re-owned {len(chunk)} path(s)",
-                _REOWN_FIX,
-            )
-            if not result.ok:
-                return result
-    return None
+    rendered_dir: PathLike,
+    selected: backupset.SetRef,
+    roots: tuple[backupset.InventoryRoot, ...],
+    sleep: Callable[[float], None],
+) -> str | StageResult:
+    """Ensure the rendered Postgres image is served before the ownership lookup."""
 
-
-def _run_grouped_chmod(
-    io: Host,
-    paths_by_mode: Mapping[int, Sequence[str]],
-    *,
-    stage: str,
-) -> StageResult | None:
-    for mode, paths in sorted(paths_by_mode.items()):
-        for chunk in _chunks(tuple(paths)):
-            result = run_stage(
-                io,
-                stage,
-                ["chmod", f"{mode:04o}", "--", *chunk],
-                f"applied mode {mode:04o} to {len(chunk)} path(s)",
-                _REOWN_FIX,
-            )
-            if not result.ok:
-                return result
-    return None
-
-
-def _entry_path(set_ref: backupset.SetRef, root_name: str, path: str) -> str:
-    return os.path.join(
-        set_ref.path,
-        backupset.FILES_DIR,
-        root_name,
-        path,
-    )
-
-
-def _snapshotted_root_names(checkout: str) -> frozenset[str]:
-    return frozenset(
-        root.name
-        for root in backupset.inventory_roots(checkout)
-        if root.snapshotted
-    )
-
-
-_PHYSICAL_FIX: Final = (
-    "The fetched or restored tree does not match its manifest; re-run "
-    "sudo python3 -m gideon backup push --verify-all on the source box, "
-    "then retry restore."
-)
-
-
-def _validate_physical(
-    io: Host,
-    *,
-    stage: str,
-    base: str,
-    entries: Sequence[backupset.Entry],
-    exact: bool = False,
-) -> StageResult | None:
-    """Refuse unless every inventoried path exists physically with its declared kind.
-
-    ``find`` never follows symlinks, so a path beneath a link is absent from
-    the listing and a link where the manifest records a file or directory is
-    listed as a link: both refuse before any ownership or mode is applied,
-    which is what keeps a corrupt tree from steering ``chown`` or ``chmod``
-    at a referent outside it.
-    """
-
-    try:
-        listed = io.run(["find", base, "-printf", backupset.FIND_FORMAT])
-    except (OSError, subprocess.SubprocessError) as exc:
-        return StageResult(stage, False, f"cannot list {base}: {exc}", _PHYSICAL_FIX)
-    if listed.returncode != 0:
-        return StageResult(stage, False, f"cannot list {base}: {command_detail(listed)}", _PHYSICAL_FIX)
-    try:
-        kinds = {entry.path: entry.kind for entry in backupset.parse_find_listing(listed.stdout)}
-    except ValueError as exc:
-        return StageResult(stage, False, f"listing of {base} is malformed: {exc}", _PHYSICAL_FIX)
-    mismatched = sum(1 for entry in entries if kinds.get(entry.path) != entry.kind)
-    if mismatched:
+    image = stack.service_image(io, rendered_dir, "postgres")
+    if isinstance(image, Problem):
+        return StageResult("fetch", False, image.problem, image.fix)
+    target = images.parse_registry(config.registry)
+    if target is None:
         return StageResult(
-            stage,
-            False,
-            f"{mismatched} inventoried path(s) under {base} are not what the manifest "
-            "declares (a link in place of a file or directory, or a path beneath a link)",
-            _PHYSICAL_FIX,
+            "fetch", False, f"registry is not usable: {config.registry}", _REGISTRY_TARGET_FIX
         )
-    if exact:
-        # A snapshotted root is the manifest's set and nothing else: a path the
-        # manifest never inventoried (an empty root's stray file included) is
-        # refused before it can reach live state. The repository is never
-        # judged this way — later backups legitimately add files there, and
-        # pgBackRest's own verify covers it.
-        inventoried = {entry.path for entry in entries}
-        extraneous = sorted(
-            path for path in kinds if path not in inventoried and path not in ("", backupset.ROOT_ENTRY)
-        )
-        if extraneous:
+    environment: Mapping[str, str] | None = None
+    if config.egress_proxy:
+        proxy = images.proxy_environment(config, io)
+        if not proxy.ok:
+            return StageResult("fetch", False, proxy.problem or "proxy is unusable", proxy.fix)
+        environment = proxy.variables
+    argv = images.manifest_inspect_argv(target, image)
+
+    def probe() -> bool | StageResult:
+        try:
+            result = io.run(argv, env=environment)
+        except (OSError, subprocess.SubprocessError) as exc:
             return StageResult(
-                stage,
-                False,
-                f"{len(extraneous)} path(s) under {base} are not in the manifest: {extraneous[0]}",
-                _PHYSICAL_FIX,
+                "fetch", False, f"Docker manifest probe could not run: {exc}", _docker_fix()
             )
-    return None
+        if result.returncode == 127:
+            return StageResult("fetch", False, "Docker manifest probe is unavailable", _docker_fix())
+        return result.returncode == 0
 
+    present = probe()
+    if isinstance(present, StageResult):
+        return present
+    if present:
+        return "the host registry holds the Postgres image"
 
-def _root_owned_metadata(
-    io: Host,
-    side: str,
-    sets: Sequence[backupset.SetRef],
-    gideon_ids: backupset.AccountIds,
-) -> StageResult | None:
-    paths_by_owner: dict[OwnerKey, list[str]] = {}
-    paths_by_mode: dict[int, list[str]] = {}
-    root_owned: list[str] = [os.path.join(side, backupset.PUSH_RECORD_NAME)]
-    for set_ref in sets:
-        if not set_ref.complete or set_ref.manifest is None:
-            continue
-        manifest = set_ref.manifest
-        owner_map = backupset.OwnerMap(manifest.gideon_ids, gideon_ids)
-        snapshotted = _snapshotted_root_names(manifest.checkout)
-        for root_name, entries in manifest.inventory.items():
-            if root_name not in snapshotted:
-                continue
-            failure = _validate_physical(
-                io,
-                stage="fetch",
-                base=_entry_path(set_ref, root_name, ""),
-                entries=entries,
-            )
-            if failure is not None:
-                return failure
-            for entry in entries:
-                path = _entry_path(set_ref, root_name, entry.path)
-                is_link = entry.kind == "l"
-                uid, gid = owner_map.map(entry.uid, entry.gid)
-                paths_by_owner.setdefault((uid, gid, is_link), []).append(path)
-                if not is_link:
-                    paths_by_mode.setdefault(entry.mode, []).append(path)
-        root_owned.extend(
-            (
-                os.path.join(set_ref.path, backupset.MANIFEST_NAME),
-                os.path.join(set_ref.path, backupset.TARBALL_NAME),
-            )
+    root = backuproots.registry_root(roots)
+    manifest = selected.manifest
+    if root is None or manifest is None or not any(
+        entry.kind == "f" for entry in manifest.inventory.get(root.name, ())
+    ):
+        return StageResult(
+            "fetch", False, f"set {selected.label} carries no registry copy", _build_fix()
         )
-
-    owner_result = _run_grouped_chown(io, paths_by_owner, stage="fetch")
-    if owner_result is not None:
-        return owner_result
-    mode_result = _run_grouped_chmod(io, paths_by_mode, stage="fetch")
-    if mode_result is not None:
-        return mode_result
-
-    # The skeleton around the sets is nobody's inventory: the staging root is
-    # provision's (gideon), everything from sets/ down to each set's files/
-    # is root's, and each root directory's own owner is its manifest "." entry.
-    skeleton: list[str] = [os.path.join(side, "sets")]
-    for set_ref in sets:
-        if set_ref.complete:
-            skeleton.extend((set_ref.path, os.path.join(set_ref.path, backupset.FILES_DIR)))
-    owner_result = _run_grouped_chown(
-        io,
-        {(0, 0, False): root_owned + skeleton},
-        stage="fetch",
-    )
-    if owner_result is not None:
-        return owner_result
-    staging_root = run_stage(
+    held_root = backuproots.held(io, (root,), selected, ())[0]
+    problem = held_root.verify()
+    if problem is not None:
+        return StageResult("fetch", False, problem.problem, problem.fix or _VERIFY_FIX)
+    copied = run_stage(
         io,
         "fetch",
-        ["chown", "gideon:gideon", "--", side],
-        "re-owned the staging root",
-        _REOWN_FIX,
+        ["rsync", "-a", held_root.copy.rstrip("/") + "/", root.source.rstrip("/") + "/"],
+        f"seeded the host registry from set {selected.label}'s {root.name} copy",
+        _REGISTRY_FIX,
     )
-    if not staging_root.ok:
-        return staging_root
-    skeleton_modes = _run_grouped_chmod(io, {0o755: [side, *skeleton]}, stage="fetch")
-    if skeleton_modes is not None:
-        return skeleton_modes
-    paths_by_root_mode: dict[int, list[str]] = {
-        0o644: [
-            path
-            for path in root_owned
-            if not path.endswith(backupset.TARBALL_NAME)
-        ],
-        0o600: [
-            path for path in root_owned if path.endswith(backupset.TARBALL_NAME)
-        ],
-    }
-    return _run_grouped_chmod(io, paths_by_root_mode, stage="fetch")
-
-
-def _repository_mode_overrides(
-    io: Host,
-    side: str,
-    newest: backupset.SetRef,
-) -> StageResult | None:
-    if newest.manifest is None:
-        return StageResult("fetch", False, "newest fetched set has no manifest", _SET_FIX)
-    repository_entries = newest.manifest.inventory.get("pgbackrest", ())
-    failure = _validate_physical(
+    if not copied.ok:
+        return copied
+    restarted = run_stage(
         io,
-        stage="fetch",
-        base=os.path.join(side, "pgbackrest"),
-        entries=repository_entries,
+        "fetch",
+        ["systemctl", "restart", "gideon-registry"],
+        "restarted the host registry",
+        _REGISTRY_FIX,
     )
-    if failure is not None:
-        return failure
-    paths_by_mode: dict[int, list[str]] = {}
-    for entry in repository_entries:
-        default = 0o750 if entry.kind == "d" else 0o640 if entry.kind == "f" else None
-        if default is None or entry.mode == default:
-            continue
-        paths_by_mode.setdefault(entry.mode, []).append(
-            os.path.join(side, "pgbackrest", entry.path)
-        )
-    return _run_grouped_chmod(io, paths_by_mode, stage="fetch")
+    if not restarted.ok:
+        return restarted
+
+    waited = 0.0
+    while True:
+        present = probe()
+        if isinstance(present, StageResult):
+            return present
+        if present:
+            return (
+                f"seeded the host registry from set {selected.label}'s {root.name} copy "
+                "and restarted it"
+            )
+        if waited >= REGISTRY_SEED_WAIT_SECONDS:
+            return StageResult(
+                "fetch",
+                False,
+                "the host registry lacks the Postgres image after the seed from "
+                f"set {selected.label} (release {manifest.release})",
+                _seed_tag_fix(manifest.release),
+            )
+        interval = min(_REGISTRY_SEED_PROBE_INTERVAL_SECONDS, REGISTRY_SEED_WAIT_SECONDS - waited)
+        sleep(interval)
+        waited += interval
 
 
 def _fetch_stage(
@@ -693,12 +878,15 @@ def _fetch_stage(
     config: SiteConfig,
     *,
     rendered_dir: PathLike,
+    build_box: bool,
+    sleep: Callable[[float], None],
     snapshot: backupset.RemoteSnapshot,
     at: datetime | None,
     operation_label: str,
     gideon_ids: backupset.AccountIds,
+    roots: tuple[backupset.InventoryRoot, ...],
 ) -> tuple[StageResult, _Fetched | None]:
-    side = f"{backupset.STAGING}.fetch-{operation_label}"
+    side = f"{_FETCH_PREFIX}{operation_label}"
     remote_root = config.backup.target.path.rstrip("/") or "/"
     source = (
         f"{config.backup.target.user}@{config.backup.target.host}:"
@@ -717,82 +905,98 @@ def _fetch_stage(
             side.rstrip("/") + "/",
         ],
         f"fetched remote snapshot {snapshot.label} into {side}",
-        _STAGE_FIX,
+        _stage_fix(),
     )
     if not rsync.ok:
         return rsync, None
 
-    identity, identity_failure = pgbackrest.container_identity(io, rendered_dir)
-    if identity_failure is not None or identity is None:
-        if identity_failure is None:
-            return StageResult(
-                "fetch", False, "postgres identity lookup failed", _REOWN_FIX
-            ), None
-        return (
-            StageResult(
-                "fetch",
-                False,
-                identity_failure.problem or "postgres identity lookup failed",
-                identity_failure.fix or _REOWN_FIX,
-            ),
-            None,
-        )
-    uid, gid = identity
-    repository = os.path.join(side, "pgbackrest")
-    for argv, detail in (
-        (["chown", "-R", "-h", f"{uid}:{gid}", repository], f"re-owned {repository}"),
-        (
-            ["find", repository, "-type", "d", "-exec", "chmod", "0750", "{}", "+"],
-            f"applied pgBackRest directory modes under {repository}",
-        ),
-        (
-            ["find", repository, "-type", "f", "-exec", "chmod", "0640", "{}", "+"],
-            f"applied pgBackRest file modes under {repository}",
-        ),
-    ):
-        result = run_stage(io, "fetch", argv, detail, _REOWN_FIX)
-        if not result.ok:
-            return result, None
-
     try:
         sets = backupset.list_sets(io, staging=side)
     except OSError as exc:
-        return StageResult("fetch", False, f"cannot list fetched sets: {exc}", _SET_FIX), None
+        return StageResult("fetch", False, f"cannot list fetched sets: {exc}", _set_fix()), None
     newest = next((ref for ref in sets if ref.complete and ref.manifest is not None), None)
     if newest is None:
-        return StageResult("fetch", False, "fetched snapshot has no complete backup set", _SET_FIX), None
-    repository_modes = _repository_mode_overrides(io, side, newest)
-    if repository_modes is not None and not repository_modes.ok:
-        return repository_modes, None
+        return StageResult("fetch", False, "fetched snapshot has no complete backup set", _set_fix()), None
+    selected = backupset.select_set(sets, at=at)
+    if isinstance(selected, Problem):
+        return StageResult("fetch", False, selected.problem, selected.fix), None
+    registry_clause = ""
+    if build_box:
+        seeded = _seed_registry(
+            io, config, rendered_dir=rendered_dir, selected=selected, roots=roots, sleep=sleep
+        )
+        if isinstance(seeded, StageResult):
+            return seeded, None
+        registry_clause = seeded + "; "
 
-    # The row's three figures over the same entries the re-own walks: every
-    # snapshotted root of every complete set, and each set's own record.
-    reowned = 0
-    mapped = 0
+    for landed_root in backuproots.landed(io, roots, side):
+        problem = landed_root.arrive(rendered_dir)
+        if problem is not None:
+            return StageResult("fetch", False, problem.problem, problem.fix or _REOWN_FIX), None
+
+    claims = backuproots.Claims()
+    for fetched_root in backuproots.fetched(io, roots, side, sets):
+        outcome = fetched_root.reown(gideon_ids)
+        if isinstance(outcome, Problem):
+            return StageResult("fetch", False, outcome.problem, outcome.fix or _REOWN_FIX), None
+        claims.merge(outcome)
+    problem = claims.apply(io, "fetch")
+    if problem is not None:
+        return StageResult("fetch", False, problem.problem, problem.fix or _REOWN_FIX), None
+
     no_record_sets = 0
+    root_owned: list[str] = [os.path.join(side, backupset.PUSH_RECORD_NAME)]
     for ref in sets:
         if not ref.complete or ref.manifest is None:
             continue
         owner_map = backupset.OwnerMap(ref.manifest.gideon_ids, gideon_ids)
         if owner_map.is_identity:
             no_record_sets += 1
-        for root_name, entries in ref.manifest.inventory.items():
-            if root_name not in _snapshotted_root_names(ref.manifest.checkout):
-                continue
-            reowned += len(entries)
-            mapped += sum(
-                1 for entry in entries if owner_map.matches(entry.uid, entry.gid)
+        root_owned.extend(
+            (
+                os.path.join(ref.path, backupset.MANIFEST_NAME),
+                os.path.join(ref.path, backupset.TARBALL_NAME),
             )
-    root_metadata = _root_owned_metadata(io, side, sets, gideon_ids)
-    if root_metadata is not None:
-        return root_metadata, None
+        )
 
-    selected = backupset.select_set(sets, at=at)
-    if isinstance(selected, Problem):
-        return StageResult("fetch", False, selected.problem, selected.fix), None
-    replaced = f"{backupset.STAGING}.replaced-{operation_label}"
+    # The skeleton around the sets is nobody's inventory: the staging root is
+    # provision's (gideon), everything from sets/ down to each set's files/
+    # is root's, and each root directory's own owner is its manifest "." entry.
+    skeleton = [backupset.sets_dir(side)]
+    for ref in sets:
+        if ref.complete:
+            skeleton.extend((ref.path, backupset.files_dir(ref.path)))
+    owner_claims = backuproots.Claims()
+    for path in (*root_owned, *skeleton):
+        owner_claims.add_owner(path, 0, 0)
+    problem = owner_claims.apply(io, "fetch")
+    if problem is not None:
+        return StageResult("fetch", False, problem.problem, problem.fix or _REOWN_FIX), None
+    staging_root = run_stage(
+        io,
+        "fetch",
+        ["chown", "gideon:gideon", "--", side],
+        "re-owned the staging root",
+        _REOWN_FIX,
+    )
+    if not staging_root.ok:
+        return staging_root, None
+    directory_claims = backuproots.Claims()
+    for path in (side, *skeleton):
+        directory_claims.add_mode(path, 0o755)
+    problem = directory_claims.apply(io, "fetch")
+    if problem is not None:
+        return StageResult("fetch", False, problem.problem, problem.fix or _REOWN_FIX), None
+    file_claims = backuproots.Claims()
+    for path in root_owned:
+        file_claims.add_mode(path, 0o600 if path.endswith(backupset.TARBALL_NAME) else 0o644)
+    problem = file_claims.apply(io, "fetch")
+    if problem is not None:
+        return StageResult("fetch", False, problem.problem, problem.fix or _REOWN_FIX), None
+
+    replaced = f"{_REPLACED_PREFIX}{operation_label}"
     ownership = (
-        f"{mapped} {REOWN_MAPPED_DETAIL} {gideon_ids.uid}:{gideon_ids.gid}"
+        f"{claims.gideon_owned} {REOWN_MAPPED_DETAIL} {gideon_ids.uid}:{gideon_ids.gid}"
         if no_record_sets == 0
         else (
             f"re-owned by their recorded ids "
@@ -804,65 +1008,12 @@ def _fetch_stage(
             "fetch",
             True,
             f"fetched {snapshot.label}; selected set {selected.label}; "
-            f"re-owned {reowned} path(s), {ownership}",
+            f"{registry_clause}"
+            f"re-owned {claims.entries_claimed} path(s), {ownership}",
             "",
         ),
-        _Fetched(side, replaced, selected, reowned),
+        _Fetched(side, replaced, selected, claims.entries_claimed),
     )
-
-
-def _verify_file_root(
-    io: Host,
-    root_name: str,
-    entries: Sequence[backupset.Entry],
-    base: str,
-) -> StageResult | None:
-    lines = "".join(
-        f"{entry.sha256}  {entry.path}\n"
-        for entry in sorted(entries, key=lambda item: item.path)
-        if entry.kind == "f" and entry.sha256 is not None
-    )
-    if any(
-        entry.kind == "f" and entry.sha256 is None for entry in entries
-    ):
-        return StageResult(
-            "verify",
-            False,
-            f"{root_name} contains a file without an inventory hash",
-            _VERIFY_FIX,
-        )
-    if not lines:
-        # A root with no files has no hash to check — the exact walk above has
-        # already refused any stray path; sha256sum -c refuses an empty list
-        # ("no properly formatted checksum lines found"), which is what
-        # /data/registry is on a no-GPU host (the acceptance VM's first
-        # rollback found this).
-        return None
-    try:
-        result = io.run(
-            ["sha256sum", "-c", "-"],
-            input=lines,
-            cwd=base,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return StageResult("verify", False, f"checksum verification failed for {root_name}: {exc}", _VERIFY_FIX)
-    okay, failed = sshtarget.parse_check_output(result.stdout)
-    del okay
-    if failed:
-        return StageResult(
-            "verify",
-            False,
-            f"checksum verification failed for {len(failed)} path(s) in {root_name}",
-            _VERIFY_FIX,
-        )
-    if result.returncode != 0:
-        return StageResult(
-            "verify",
-            False,
-            f"checksum verification failed for {root_name}: {command_detail(result)}",
-            _VERIFY_FIX,
-        )
-    return None
 
 
 def _verify_stage(
@@ -870,72 +1021,69 @@ def _verify_stage(
     rendered_dir: PathLike,
     *,
     selected: backupset.SetRef,
-    source: str,
+    later: tuple[backupset.SetRef, ...] = (),
+    repository_only: bool = False,
 ) -> StageResult:
     if selected.manifest is None:
-        return StageResult("verify", False, "selected set has no manifest", _SET_FIX)
+        return StageResult("verify", False, "selected set has no manifest", _set_fix())
     manifest = selected.manifest
-    roots = backupset.inventory_roots(manifest.checkout)
-    repository = (
-        REPOSITORY_PATH
-        if source == "staging"
-        else os.path.join(
-            os.path.dirname(os.path.dirname(selected.path)),
-            "pgbackrest",
+    inventory_roots = backupset.inventory_roots(manifest.checkout)
+    if repository_only:
+        inventory_roots = tuple(
+            root for root in inventory_roots if root.kind is backupset.RootKind.REPOSITORY
         )
+    roots = backuproots.held(
+        io,
+        inventory_roots,
+        selected,
+        later,
     )
     for root in roots:
-        entries: Sequence[backupset.Entry] = manifest.inventory.get(root.name, ())
-        if root.snapshotted:
-            base = os.path.join(selected.path, backupset.FILES_DIR, root.name)
-            walked = _validate_physical(io, stage="verify", base=base, entries=entries, exact=True)
-            if walked is not None:
-                return walked
-        else:
-            base = repository
-            # A later backup has legitimately rewritten the info files since
-            # this set was made; pgBackRest's verify below proves them.
-            entries = tuple(
-                entry
-                for entry in entries
-                if backupset.MUTABLE_REPOSITORY_FILE.fullmatch(entry.path.rsplit("/", 1)[-1]) is None
+        problem = root.verify()
+        if problem is not None:
+            return StageResult(
+                "verify",
+                False,
+                problem.problem,
+                problem.fix or _VERIFY_FIX,
             )
-        failure = _verify_file_root(
-            io,
-            root.name,
-            entries,
-            base,
-        )
-        if failure is not None:
-            return failure
 
-    tarball = os.path.join(selected.path, backupset.TARBALL_NAME)
-    try:
-        hashed = io.run(["sha256sum", tarball])
-    except (OSError, subprocess.SubprocessError) as exc:
-        return StageResult("verify", False, f"tarball checksum failed: {exc}", _VERIFY_FIX)
-    if hashed.returncode != 0:
-        return StageResult(
-            "verify",
-            False,
-            f"tarball checksum failed: {command_detail(hashed)}",
-            _VERIFY_FIX,
-        )
-    try:
-        hashes = backupset.parse_sha256sum(hashed.stdout)
-    except ValueError as exc:
-        return StageResult("verify", False, f"tarball checksum was malformed: {exc}", _VERIFY_FIX)
-    if hashes.get(tarball, "").casefold() != manifest.tarball_sha256.casefold():
-        return StageResult("verify", False, "tarball checksum does not match the manifest", _VERIFY_FIX)
+    if not repository_only:
+        tarball = os.path.join(selected.path, backupset.TARBALL_NAME)
+        try:
+            hashed = io.run(["sha256sum", tarball])
+        except (OSError, subprocess.SubprocessError) as exc:
+            return StageResult("verify", False, f"tarball checksum failed: {exc}", _VERIFY_FIX)
+        if hashed.returncode != 0:
+            return StageResult(
+                "verify",
+                False,
+                f"tarball checksum failed: {command_detail(hashed)}",
+                _VERIFY_FIX,
+            )
+        try:
+            hashes = backupset.parse_sha256sum(hashed.stdout)
+        except ValueError as exc:
+            return StageResult("verify", False, f"tarball checksum was malformed: {exc}", _VERIFY_FIX)
+        if hashes.get(tarball, "").casefold() != manifest.tarball_sha256.casefold():
+            return StageResult("verify", False, "tarball checksum does not match the manifest", _VERIFY_FIX)
 
-    repository_arg = None if source == "staging" else repository
-    problem = pgbackrest.verify(
-        io,
-        pgbackrest.verify_argv(rendered_dir, repository=repository_arg),
+    for root in roots:
+        problem = root.prove(rendered_dir)
+        if problem is not None:
+            return StageResult(
+                "verify",
+                False,
+                problem.problem,
+                problem.fix or _VERIFY_FIX,
+            )
+    detail = (
+        "repository hashes and pgBackRest verification passed; "
+        "tarball not checked, every other root left in place"
+        if repository_only
+        else "backup set hashes and pgBackRest verification passed"
     )
-    if problem is not None:
-        return StageResult("verify", False, problem, _VERIFY_FIX)
-    return StageResult("verify", True, "backup set hashes and pgBackRest verification passed", "")
+    return StageResult("verify", True, detail, "")
 
 
 def _stop_stage(io: Host, rendered_dir: PathLike, *, build_box: bool) -> StageResult:
@@ -944,7 +1092,7 @@ def _stop_stage(io: Host, rendered_dir: PathLike, *, build_box: bool) -> StageRe
         "stop",
         stack.compose_argv(rendered_dir, "down"),
         "stopped the GIDEON Compose project",
-        _STAGE_FIX,
+        _stage_fix(),
     )
     if not stopped.ok:
         return stopped
@@ -965,14 +1113,14 @@ def _stop_stage(io: Host, rendered_dir: PathLike, *, build_box: bool) -> StageRe
 
 
 def _swap_stage(io: Host, side: str, replaced: str) -> StageResult:
-    if not replaced.startswith(backupset.STAGING + ".replaced-"):
-        return StageResult("swap", False, f"unsafe replacement path: {replaced}", _STAGE_FIX)
+    if not replaced.startswith(_REPLACED_PREFIX):
+        return StageResult("swap", False, f"unsafe replacement path: {replaced}", _stage_fix())
     first = run_stage(
         io,
         "swap",
         ["mv", backupset.STAGING, replaced],
         f"moved live staging to {replaced}",
-        _STAGE_FIX,
+        _stage_fix(),
     )
     if not first.ok:
         return first
@@ -981,7 +1129,7 @@ def _swap_stage(io: Host, side: str, replaced: str) -> StageResult:
         "swap",
         ["mv", side, backupset.STAGING],
         "installed the fetched staging directory",
-        _STAGE_FIX,
+        _stage_fix(),
     )
     if second.ok:
         return second
@@ -991,7 +1139,7 @@ def _swap_stage(io: Host, side: str, replaced: str) -> StageResult:
         "swap",
         ["mv", replaced, backupset.STAGING],
         "moved the live staging directory back",
-        _STAGE_FIX,
+        _stage_fix(),
     )
     if rollback.ok:
         return StageResult(
@@ -999,7 +1147,7 @@ def _swap_stage(io: Host, side: str, replaced: str) -> StageResult:
             False,
             f"{second.detail}; the live staging directory was moved back and the "
             f"fetched copy stays in {side}",
-            _STAGE_FIX,
+            _stage_fix(),
         )
     return StageResult(
         "swap",
@@ -1015,87 +1163,82 @@ def _restore_files_stage(
     *,
     selected: backupset.SetRef,
     gideon_ids: backupset.AccountIds,
-) -> tuple[StageResult, tuple[str, ...], int]:
+    later: tuple[backupset.SetRef, ...] = (),
+) -> tuple[StageResult, tuple[str, ...], int, Mapping[str, backuproots.StoreCounts], Mapping[str, int], tuple[str, ...], frozenset[str]]:
     if selected.manifest is None:
-        return StageResult("files", False, "selected set has no manifest", _SET_FIX), (), 0
-    roots = backupset.inventory_roots(selected.manifest.checkout)
+        return StageResult("files", False, "selected set has no manifest", _set_fix()), (), 0, {}, {}, (), frozenset()
+    roots = backuproots.held(
+        io,
+        backupset.inventory_roots(selected.manifest.checkout),
+        selected,
+        later,
+    )
+    present_sources = frozenset(root.source for root in roots if root.present)
     restored: list[str] = []
-    paths_by_owner: dict[OwnerKey, list[str]] = {}
-    paths_by_mode: dict[int, list[str]] = {}
-    owner_map = backupset.OwnerMap(selected.manifest.gideon_ids, gideon_ids)
-    mapped = 0
+    clauses: list[str] = []
+    counts: dict[str, backuproots.StoreCounts] = {}
+    added: dict[str, int] = {}
+    closing_lines: list[str] = []
+    claims = backuproots.Claims()
     for root in roots:
-        if not root.restore_in_place:
-            continue
-        source = os.path.join(selected.path, backupset.FILES_DIR, root.name)
-        root_entries = selected.manifest.inventory.get(root.name, ())
-        # rsync applies the source directory's own attributes to the live
-        # directory; a set that records no "." entry for the root (one made
-        # before the entry existed) must not hand the copy's owner to it, so
-        # the live directory's owner and mode are taken now and put back.
-        keep: tuple[int, int, int] | None = None
-        if not any(entry.path == backupset.ROOT_ENTRY for entry in root_entries):
-            try:
-                details = io.stat(root.source)
-                keep = (details.st_uid, details.st_gid, stat.S_IMODE(details.st_mode))
-            except OSError:
-                keep = None
-        argv = ["rsync", "-a", "--delete"]
-        argv.extend(f"--exclude={pattern}" for pattern in root.exclusions)
-        argv.extend(
-            [source.rstrip("/") + "/", root.source.rstrip("/") + "/"]
+        outcome = root.put_back(gideon_ids)
+        if isinstance(outcome, Problem):
+            return (
+                StageResult(
+                    "files",
+                    False,
+                    outcome.problem,
+                    outcome.fix or _stage_fix(),
+                ),
+                tuple(restored),
+                0,
+                counts,
+                added,
+                tuple(closing_lines),
+                present_sources,
+            )
+        restored.extend(outcome.restored)
+        clauses.extend(outcome.clauses)
+        counts.update(outcome.counts)
+        added.update(outcome.added)
+        closing_lines.extend(outcome.closing_lines)
+        claims.merge(outcome.claims)
+    problem = claims.apply(io, "files")
+    if problem is not None:
+        return (
+            StageResult(
+                "files",
+                False,
+                problem.problem,
+                problem.fix or _REOWN_FIX,
+            ),
+            tuple(restored),
+            0,
+            counts,
+            added,
+            tuple(closing_lines),
+            present_sources,
         )
-        result = run_stage(
-            io,
-            "files",
-            argv,
-            f"restored {root.name}",
-            _STAGE_FIX,
-        )
-        if not result.ok:
-            return result, tuple(restored), 0
-        restored.append(root.name)
-        if keep is not None:
-            uid, gid, mode = keep
-            paths_by_owner.setdefault((uid, gid, False), []).append(root.source)
-            paths_by_mode.setdefault(mode, []).append(root.source)
-        failure = _validate_physical(
-            io, stage="files", base=root.source, entries=root_entries
-        )
-        if failure is not None:
-            return failure, tuple(restored), 0
-        for entry in root_entries:
-            path = os.path.join(root.source, entry.path)
-            is_link = entry.kind == "l"
-            if owner_map.matches(entry.uid, entry.gid):
-                mapped += 1
-            uid, gid = owner_map.map(entry.uid, entry.gid)
-            paths_by_owner.setdefault((uid, gid, is_link), []).append(path)
-            if not is_link:
-                paths_by_mode.setdefault(entry.mode, []).append(path)
-
-    owner_result = _run_grouped_chown(io, paths_by_owner, stage="files")
-    if owner_result is not None:
-        return owner_result, tuple(restored), 0
-    mode_result = _run_grouped_chmod(io, paths_by_mode, stage="files")
-    if mode_result is not None:
-        return mode_result, tuple(restored), 0
-    checkout_copy = os.path.join(selected.path, backupset.FILES_DIR, "checkout")
+    owner_map = backupset.OwnerMap(selected.manifest.gideon_ids, gideon_ids)
     ownership = (
         f"re-owned by the recorded ids ({REOWN_NO_RECORD_DETAIL})"
         if owner_map.is_identity
-        else f"{mapped} {REOWN_MAPPED_DETAIL} {gideon_ids.uid}:{gideon_ids.gid}"
+        else f"{claims.gideon_owned} {REOWN_MAPPED_DETAIL} {gideon_ids.uid}:{gideon_ids.gid}"
     )
+    detail = "; ".join((f"restored {', '.join(restored)}", *clauses, ownership))
     return (
         StageResult(
             "files",
             True,
-            f"restored {', '.join(restored)}; the checkout copy stays in {checkout_copy} "
-            f"(clone the tag the manifest names); {ownership}",
+            detail,
             "",
         ),
         tuple(restored),
-        sum(len(paths) for paths in paths_by_owner.values()),
+        claims.owner_paths,
+        counts,
+        added,
+        tuple(closing_lines),
+        present_sources,
     )
 
 
@@ -1110,14 +1253,14 @@ def _backup_timeline(io: Host, rendered_dir: PathLike, label: str) -> int | Stag
         if record.label == label:
             if record.timeline is None:
                 return StageResult(
-                    "postgres", False, f"backup {label} records no archive start", _SET_FIX
+                    "postgres", False, f"backup {label} records no archive start", _set_fix()
                 )
             return record.timeline
     return StageResult(
         "postgres",
         False,
         f"the repository holds no backup {label} for the selected set",
-        _SET_FIX,
+        _set_fix(),
     )
 
 
@@ -1128,8 +1271,10 @@ def _postgres_stage(
     at: datetime | None,
     boundary: datetime,
     backup_label: str,
+    archive_end: bool = False,
+    follow_latest: bool = False,
 ) -> StageResult:
-    """Restore the selected set's own backup, along its own timeline, to its target.
+    """Restore the selected backup to its target or to the archive's end.
 
     Three rehearsals taught the three parts. The backup is named (``--set``):
     left to pgBackRest, the backup is auto-selected as the newest that stopped
@@ -1140,27 +1285,40 @@ def _postgres_stage(
     backup's own LSN and could not reach it. The target is named
     (``--type=time``): ``--at`` when given, else the set's archive boundary,
     so the restore ends where the set's record says it does.
+
+    The fourth lesson is a damaged cluster's archive end: ``--type=default``
+    follows ``--target-timeline=latest`` with no recovery target or target
+    action, so recovery ends when the archive runs out rather than failing
+    on a time target no archived commit passes.
+
+    The fifth lesson is an instant past a promotion: pinning the backup's
+    timeline holds it off an instant its history reaches. Under ``--at``,
+    ``--target-timeline=latest`` follows the switches to that instant.
     """
 
-    timeline = _backup_timeline(io, rendered_dir, backup_label)
-    if isinstance(timeline, StageResult):
-        return timeline
-    target = at if at is not None else boundary
-    args = [
-        "restore",
-        "--delta",
-        f"--set={backup_label}",
-        f"--target-timeline={timeline}",
-        "--type=time",
-        f"--target={backupset.pgbackrest_target(target)}",
-        "--target-action=promote",
-    ]
+    args = ["restore", "--delta", f"--set={backup_label}"]
+    if archive_end:
+        args.extend(("--type=default", "--target-timeline=latest"))
+    else:
+        if follow_latest:
+            args.append("--target-timeline=latest")
+        else:
+            timeline = _backup_timeline(io, rendered_dir, backup_label)
+            if isinstance(timeline, StageResult):
+                return timeline
+            args.append(f"--target-timeline={timeline}")
+        target = at if at is not None else boundary
+        args.extend((
+            "--type=time",
+            f"--target={backupset.pgbackrest_target(target)}",
+            "--target-action=promote",
+        ))
     return run_stage(
         io,
         "postgres",
         pgbackrest.run_argv(rendered_dir, *args),
         "restored Postgres from pgBackRest",
-        _STAGE_FIX,
+        _stage_fix(),
         timeout=_RESTORE_TIMEOUT,
     )
 
@@ -1169,6 +1327,11 @@ def _stores_stage(
     io: Host,
     rendered_dir: PathLike,
     *,
+    site_path: PathLike,
+    lock_path: PathLike,
+    images_path: PathLike,
+    models_path: PathLike,
+    root: Path,
     sleep: Callable[[float], None],
     source: str,
     selected: backupset.SetRef,
@@ -1176,11 +1339,17 @@ def _stores_stage(
     at: datetime | None,
     pre_restore_label: str | None,
     roots_restored: Sequence[str],
+    store_counts: Mapping[str, backuproots.StoreCounts],
+    later_labels: Sequence[str],
+    added: Mapping[str, int],
     reowned: int,
     replaced: str | None,
     run_id: str,
     build_box: bool,
-) -> StageResult:
+    present_sources: frozenset[str],
+    archive_end: str | None = None,
+    reach_wait: float = stores.REPLAY_WAIT_SECONDS,
+) -> tuple[StageResult, level.LevelReport | None, _Reach | None]:
     # Only the build box runs the registry step, so only it has a unit to start.
     if build_box:
         started = run_stage(
@@ -1191,57 +1360,148 @@ def _stores_stage(
             _REGISTRY_FIX,
         )
         if not started.ok:
-            return started
+            return started, None, None
+    # The restored render is the making host's: a store started from it would
+    # reserve that host's memory, so the tier starts from this host's render.
+    try:
+        outcome = render_to_disk(
+            io,
+            rendered_dir=rendered_dir,
+            site_path=site_path,
+            lock_path=lock_path,
+            images_path=images_path,
+            models_path=models_path,
+            root=root,
+            diff=False,
+            command="restore",
+        )
+    except Exception as exc:  # noqa: BLE001  # command boundary must not traceback
+        return StageResult(
+            "stores", False,
+            f"render for this host failed: {type(exc).__name__}: {exc}",
+            apply.RENDER_FIX,
+        ), None, None
+    if outcome.exit_code != 0 or outcome.rendered is None or outcome.inputs is None:
+        return StageResult("stores", False, "render inputs were refused", apply.RENDER_FIX), None, None
     up = run_stage(
         io,
         "stores",
         stack.compose_argv(rendered_dir, "up", "-d", *STORE_SERVICES),
         "started the store tier",
-        _STAGE_FIX,
+        _stage_fix(),
     )
     if not up.ok:
-        return up
-    ready, detail, service = apply.wait_for_services(
-        io,
-        rendered_dir,
-        STORE_SERVICES,
-        sleep,
-        exact=False,
-        require_healthy=True,
-    )
+        return up, None, None
+    ready, detail, service = apply.wait_for_store_tier(io, rendered_dir, sleep)
     if not ready:
         return StageResult(
             "stores",
             False,
             detail,
             stack.logs_fix(rendered_dir, service),
+        ), None, None
+
+    reach: _Reach | None = None
+    if archive_end is not None:
+        replayed = stores.replay_reach(io, rendered_dir, sleep=sleep, wait_seconds=reach_wait)
+        if isinstance(replayed, Problem):
+            return StageResult("stores", False, replayed.problem, replayed.fix), None, None
+        try:
+            per_log = pgbackrest.segments_per_log(replayed.segment_size)
+            difference = (
+                pgbackrest.segment_ordinal(archive_end, per_log)
+                - pgbackrest.segment_ordinal(replayed.segment, per_log)
+            )
+        except ValueError as exc:
+            return StageResult(
+                "stores", False, f"cannot compare replay with the archive end: {exc}",
+                stack.logs_fix(rendered_dir, "postgres"),
+            ), None, None
+        reach = _Reach(
+            replayed.instant, replayed.lsn, replayed.segment, archive_end,
+            max(0, difference), difference < 0,
         )
 
+    # The replaced staging directory is the local fallback while the indexes
+    # are put back and levelled, so it goes only after both succeed. The worker
+    # is down throughout, so no job races the demotions.
+    recovered: tuple[derivedstores.StoreRecovery, ...] | Problem = ()
+    if archive_end is None:
+        recovered = derivedstores.recover_all(
+            io, rendered_dir, present_sources=present_sources
+        )
+    if isinstance(recovered, Problem):
+        return StageResult("stores", False, recovered.problem, recovered.fix), None, reach
+    level_report = level.level_all(io, rendered_dir, recovered=recovered, command_path="restore")
+    if isinstance(level_report, Problem):
+        return StageResult("stores", False, level_report.problem, level_report.fix), None, reach
+
+    # Sweep stale trees first so a sweep failure leaves this run's fallback in place.
+    staging_parent = os.path.dirname(backupset.STAGING)
+    try:
+        entries = io.listdir(staging_parent)
+    except OSError as exc:
+        return StageResult(
+            "stores", False, f"cannot list {staging_parent}: {exc}", _stage_fix(),
+        ), level_report, reach
+    stale_removed: list[str] = []
+    for entry in sorted(entries):
+        path = os.path.join(staging_parent, entry)
+        if path == replaced or not path.startswith((_REPLACED_PREFIX, _FETCH_PREFIX)):
+            continue
+        removed = run_stage(
+            io, "stores", ["rm", "-rf", path], f"remove stale staging directory {path}",
+            _stage_fix(),
+        )
+        if not removed.ok:
+            return removed, level_report, reach
+        stale_removed.append(path)
+
+    removal_clauses: list[str] = []
+    trees_removed = list(stale_removed)
     replaced_removed = False
     if replaced is not None:
-        if not replaced.startswith(backupset.STAGING + ".replaced-"):
-            return StageResult("stores", False, f"unsafe replacement path: {replaced}", _STAGE_FIX)
+        if not replaced.startswith(_REPLACED_PREFIX):
+            return StageResult("stores", False, f"unsafe replacement path: {replaced}", _stage_fix()), level_report, reach
         removed = run_stage(
             io,
             "stores",
             ["rm", "-rf", replaced],
             f"removed replaced staging directory {replaced}",
-            _STAGE_FIX,
+            _stage_fix(),
         )
         if not removed.ok:
-            return removed
+            return removed, level_report, reach
         replaced_removed = True
+        trees_removed.append(replaced)
+        removal_clauses.append(removed.detail)
+    if stale_removed:
+        removal_clauses.append(f"removed stale staging directories {', '.join(stale_removed)}")
 
-    detail_row: Mapping[str, object] = {
+    detail_row: dict[str, object] = {
         "source": source,
         "set_label": selected.label,
         "snapshot_label": snapshot.label if snapshot is not None else None,
         "at": at.isoformat() if at is not None else None,
         "pre_restore_label": pre_restore_label,
         "roots_restored": tuple(roots_restored),
+        "store": {name: {"added": value.added, "left_out": value.left_out} for name, value in store_counts.items()},
+        "later_labels": list(later_labels),
+        "added": dict(added),
         "reowned": reowned,
         "replaced_removed": replaced_removed,
+        "trees_removed": trees_removed,
+        "indexes": derivedstores.recovery_audit(recovered),
+        "level": level.level_audit(level_report),
     }
+    if reach is not None:
+        detail_row.update({
+            "reached": reach.instant.isoformat() if reach.instant is not None else None,
+            "reached_lsn": reach.lsn,
+            "reached_segment": reach.segment,
+            "archive_end": reach.archive_end,
+            "archive_end_reached": reach.short_by == 0,
+        })
     row = audit.AuditRow(
         run_id,
         "restore",
@@ -1256,20 +1516,28 @@ def _stores_stage(
         return StageResult(
             "stores",
             False,
-            f"restore audit write failed: {problem}",
+            "; ".join((f"restore audit write failed: {problem}", *removal_clauses)),
             stack.logs_fix(rendered_dir, "postgres"),
-        )
+        ), level_report, reach
+    clauses = "; ".join((
+        *(derivedstores.recovery_clause(result) for result in recovered),
+        *level.level_clauses(level_report),
+        *removal_clauses,
+    ))
+    if reach is not None:
+        clauses = f"reached {_reach_detail(reach)}" + (f"; {clauses}" if clauses else "")
     return StageResult(
         "stores",
         True,
         (
-            "frontend and ingress down; the store tier running; no host registry: "
-            "not the build box"
+            f"frontend and ingress down; the store tier running; {clauses}; "
+            "no host registry: not the build box"
             if not build_box
-            else "frontend and ingress down; the store tier and the host registry running"
+            else f"frontend and ingress down; the store tier running; {clauses}; "
+            "the host registry running"
         ),
         "",
-    )
+    ), level_report, reach
 
 
 def _next_stage(
@@ -1278,49 +1546,60 @@ def _next_stage(
     *,
     build_box: bool,
     has_gideon_ids: bool,
+    closing_lines: tuple[str, ...],
+    level_lines: tuple[str, ...] = (),
+    reach: _Reach | None = None,
 ) -> tuple[StageResult, tuple[str, ...]]:
-    """State the terminal state and the two next steps.
+    """State the terminal state and the next steps, including index resumes.
 
-    Whether the secrets on disk are the restored cluster's is decided by the
-    set's keyed fingerprint against the live secret directory, never by a
-    file's presence: apply regenerates the files on a rebuilt box.
+    Outside an archive-end replay, whether the secrets on disk are the
+    restored cluster's is decided by the set's keyed fingerprint against
+    the live secret directory, never by a file's presence: apply regenerates
+    the files on a rebuilt box. An archive-end replay keeps the live secrets.
 
     A set that records no ``gideon`` ids was re-owned by the ids it holds,
     so its next steps name ``host provision`` — which re-owns the managed
     ``/data`` directories — before the apply.
     """
 
-    tarball = os.path.join(selected.path, backupset.TARBALL_NAME)
-    kept = (
-        selected.manifest is not None
-        and secrets.fingerprint(io) == selected.manifest.secrets_fingerprint
-    )
     lines: tuple[str, ...]
-    if kept:
+    if reach is not None:
         lines = (
-            f"Secrets: the secrets on disk are the set's; the tarball is at {tarball}",
+            "Secrets: the secrets on disk are the live box's; the replayed record "
+            "carries every rotation up to the archive end, so nothing is decrypted.",
+            f"Reached: {_reach_detail(reach)}",
         )
     else:
-        lines = (
-            (
-                "Secrets: the secrets on disk are not the set's (a rebuilt box): decrypt "
-                "the tarball with the office's age identity: age -d -i "
-                f"<identity file kept off-box> {tarball} | tar -x -C /etc/gideon"
-            ),
+        tarball = os.path.join(selected.path, backupset.TARBALL_NAME)
+        kept = (
+            selected.manifest is not None
+            and secrets.fingerprint(io) == selected.manifest.secrets_fingerprint
         )
+        if kept:
+            lines = (
+                f"Secrets: the secrets on disk are the set's; the tarball is at {tarball}",
+            )
+        else:
+            lines = (
+                (
+                    "Secrets: the secrets on disk are not the set's (a rebuilt box): decrypt "
+                    "the tarball with the office's age identity: age -d -i "
+                    f"<identity file kept off-box> {tarball} | tar -x -C /etc/gideon"
+                ),
+            )
+    lines += closing_lines
+    next_commands = ", then ".join((
+        report.command("apply"), *level_lines, report.command("backup run --full"),
+    ))
     if has_gideon_ids:
-        lines += (
-            "Next: sudo python3 -m gideon apply, then "
-            "sudo python3 -m gideon backup run --full",
-        )
+        lines += (f"Next: {next_commands}",)
     else:
         # This set was re-owned by the ids it records, so the managed /data
         # directories still need provision's own re-own before the apply.
         lines += (
-            "Next: sudo python3 -m gideon host provision (the first provision's "
+            f"Next: {report.command('host provision')} (the first provision's "
             "mode flags), because this set records no gideon ids, then "
-            "sudo python3 -m gideon apply, then "
-            "sudo python3 -m gideon backup run --full",
+            f"{next_commands}",
         )
     return (
         StageResult(
@@ -1344,6 +1623,9 @@ def run_restore(
     host: LockingHost | None = None,
     rendered_dir: PathLike = _RENDERED_DIR,
     site_path: PathLike = _SITE_PATH,
+    lock_path: PathLike | None = None,
+    images_path: PathLike | None = None,
+    models_path: PathLike | None = None,
     root: PathLike | None = None,
     now: datetime | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -1352,7 +1634,7 @@ def run_restore(
 
     io = host or RealHost()
     if io.geteuid() != 0:
-        return _refuse("root is required.", _ROOT_FIX)
+        return _refuse("root is required.", _root_fix())
     effective_now = aware_now(now)
     if effective_now is None:
         return _refuse(
@@ -1362,13 +1644,20 @@ def run_restore(
     outcome = backuplock.take(io, command="restore", now=effective_now)
     if outcome.problem is not None:
         return _refuse(outcome.problem.problem, outcome.problem.fix)
+    checkout = Path(__file__).parents[2] if root is None else Path(root)
+    actual_lock = checkout / "host.lock" if lock_path is None else lock_path
+    actual_images = checkout / "images.lock" if images_path is None else images_path
+    actual_models = checkout / "models.lock" if models_path is None else models_path
     try:
         return _restore_body(
             args,
             io=io,
             rendered_dir=rendered_dir,
             site_path=site_path,
-            root=root,
+            lock_path=actual_lock,
+            images_path=actual_images,
+            models_path=actual_models,
+            root=checkout,
             effective_now=effective_now,
             sleep=sleep,
         )
@@ -1384,7 +1673,10 @@ def _restore_body(
     io: LockingHost,
     rendered_dir: PathLike,
     site_path: PathLike,
-    root: PathLike | None,
+    lock_path: PathLike,
+    images_path: PathLike,
+    models_path: PathLike,
+    root: Path,
     effective_now: datetime,
     sleep: Callable[[float], None],
 ) -> int:
@@ -1398,10 +1690,14 @@ def _restore_body(
     )
     if prerequisites is None:
         return 1
-    config, source, at, gideon_ids = prerequisites
+    config, source, at, gideon_ids, archive_end = prerequisites
 
-    if source == "staging":
-        select_result, selection = _select_staging(io, at, label=getattr(args, "set", None))
+    if archive_end:
+        select_result, selection = _select_archive_end(io, rendered_dir)
+    elif source == "staging":
+        select_result, selection = _select_staging(
+            io, rendered_dir, at, label=getattr(args, "set", None),
+        )
     else:
         select_result, selection = _select_target(io, config, at)
     print_stage(select_result)
@@ -1417,8 +1713,9 @@ def _restore_body(
         site_path=site_path,
         root=root,
         now=effective_now,
+        archive_end=archive_end,
     )
-    if pre_result.ok and source == "staging" and at is not None:
+    if pre_result.ok and source == "staging" and at is not None and not archive_end:
         bound_failure = _staging_bound(io, at=at)
         if bound_failure is not None:
             pre_result = bound_failure
@@ -1431,14 +1728,18 @@ def _restore_body(
     selected = selection.set_ref
     if source == "target":
         assert selection.snapshot is not None
+        roots = backupset.inventory_roots(os.fspath(root))
         fetch_result, fetched = _fetch_stage(
             io,
             config,
             rendered_dir=rendered_dir,
+            build_box=build_box,
+            sleep=sleep,
             snapshot=selection.snapshot,
             at=at,
             operation_label=operation_label,
             gideon_ids=gideon_ids,
+            roots=roots,
         )
         print_stage(fetch_result)
         if not fetch_result.ok or fetched is None:
@@ -1448,11 +1749,20 @@ def _restore_body(
         print_stage(StageResult("fetch", True, "skipped (staging source)", ""))
     assert selected is not None
 
+    later = _later_sets(
+        io, selected, at=at,
+        staging=fetched.side if fetched is not None else backupset.STAGING,
+    )
+    if isinstance(later, StageResult):
+        print_stage(later)
+        return 1
+
     verify_result = _verify_stage(
         io,
         rendered_dir,
         selected=selected,
-        source=source,
+        later=later,
+        repository_only=archive_end,
     )
     print_stage(verify_result)
     if not verify_result.ok:
@@ -1476,21 +1786,54 @@ def _restore_body(
             selected.complete,
             selected.manifest,
         )
+        later = tuple(
+            backupset.SetRef(
+                ref.label,
+                backupset.set_dir(ref.label),
+                ref.finished,
+                ref.complete,
+                ref.manifest,
+            )
+            for ref in later
+        )
     else:
         print_stage(StageResult("swap", True, "skipped (staging source)", ""))
 
-    files_result, roots_restored, file_reowned = _restore_files_stage(
-        io,
-        selected=selected,
-        gideon_ids=gideon_ids,
-    )
-    print_stage(files_result)
+    # Named only while on disk: a refused audit write follows the tree's removal.
+    def with_kept_staging(result: StageResult) -> StageResult:
+        if fetched is None or result.ok or not io.exists(fetched.replaced):
+            return result
+        return StageResult(
+            result.name, result.ok,
+            f"{result.detail}; the staging from before this restore is kept at "
+            f"{fetched.replaced} and removed by the next successful restore",
+            result.fix,
+        )
+
+    if archive_end:
+        files_result = StageResult("files", True, "skipped (every root left in place)", "")
+        roots_restored: tuple[str, ...] = ()
+        file_reowned = 0
+        store_counts: Mapping[str, backuproots.StoreCounts] = {}
+        added: Mapping[str, int] = {}
+        closing_lines: tuple[str, ...] = ()
+        present_sources: frozenset[str] = frozenset()
+    else:
+        files_result, roots_restored, file_reowned, store_counts, added, closing_lines, present_sources = _restore_files_stage(
+            io,
+            selected=selected,
+            gideon_ids=gideon_ids,
+            later=later,
+        )
+    print_stage(with_kept_staging(files_result))
     if not files_result.ok:
         return 1
 
     reowned = file_reowned + (fetched.reowned if fetched is not None else 0)
     if selected.manifest is None:
-        print_stage(StageResult("postgres", False, "selected set has no manifest", _SET_FIX))
+        print_stage(with_kept_staging(
+            StageResult("postgres", False, "selected set has no manifest", _set_fix())
+        ))
         return 1
     postgres_result = _postgres_stage(
         io,
@@ -1498,14 +1841,21 @@ def _restore_body(
         at=restore_at,
         boundary=selected.manifest.archive_through,
         backup_label=selected.manifest.pgbackrest_label,
+        archive_end=archive_end,
+        follow_latest=at is not None,
     )
-    print_stage(postgres_result)
+    print_stage(with_kept_staging(postgres_result))
     if not postgres_result.ok:
         return 1
 
-    stores_result = _stores_stage(
+    stores_result, level_report, reach = _stores_stage(
         io,
         rendered_dir,
+        site_path=site_path,
+        lock_path=lock_path,
+        images_path=images_path,
+        models_path=models_path,
+        root=root,
         sleep=sleep,
         source=source,
         selected=selected,
@@ -1513,20 +1863,30 @@ def _restore_body(
         at=restore_at,
         pre_restore_label=pre_restore_label,
         roots_restored=roots_restored,
+        store_counts=store_counts,
+        later_labels=tuple(ref.label for ref in later),
+        added=added,
         reowned=reowned,
         replaced=fetched.replaced if fetched is not None else None,
         run_id=str(uuid.uuid4()),
         build_box=build_box,
+        present_sources=present_sources,
+        archive_end=selection.archive_end,
+        reach_wait=stores.REPLAY_WAIT_SECONDS,
     )
-    print_stage(stores_result)
+    print_stage(with_kept_staging(stores_result))
     if not stores_result.ok:
         return 1
+    assert level_report is not None
 
     next_result, next_lines = _next_stage(
         io,
         selected,
         build_box=build_box,
         has_gideon_ids=selected.manifest.gideon_ids is not None,
+        closing_lines=closing_lines,
+        level_lines=level.next_lines(level_report),
+        reach=reach,
     )
     print_stage(next_result)
     if next_result.ok:

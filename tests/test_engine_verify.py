@@ -1,7 +1,9 @@
 """Contracts for the direct engine verification command."""
 
 import argparse
+import ast
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -14,14 +16,29 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
+
+import yaml  # type: ignore[import-untyped]
 
 from gideon import guardrail
-from gideon.host import audit, backuplock, engine, enginesample, owui, owuiturn, secrets
+from gideon.host import (
+    audit,
+    backuplock,
+    engine,
+    enginesample,
+    models,
+    owui,
+    owuiturn,
+    report,
+    secrets,
+)
 from gideon.host.owui import OwuiError
 from gideon.host.render.engine import (
+    EMBED,
     ENGINE_PORT,
     ENGINE_SECRET_NAME,
     ENGINE_SERVICE_NAME,
+    GENERATOR,
 )
 from gideon.host.render.owui import EVAL_IDENTITY, EVAL_PASSWORD_SECRET
 from gideon.host.report import Problem
@@ -51,7 +68,7 @@ def site_text(profile: str = "1x1v-1d") -> str:
     return ROOT.joinpath("config/site.example.yaml").read_text() + f"\nhardware_profile: {profile}\n"
 
 
-def models_text(max_model_len: int = 4096) -> str:
+def models_text(max_model_len: int = 4096, embed_width: int = 7) -> str:
     return f'''version: 1
 reference: 1x1v-1d
 profiles:
@@ -59,17 +76,32 @@ profiles:
     requires:
       platform: x86_64
       gpu:
-        architecture: Fixture
-        compute_capability: "1.0"
-        model: Fixture GPU
         count: 1
         vram_gb: 1
+        cards:
+          - model: Fixture GPU
+            architecture: Fixture
+            compute_capability: "1.0"
       dram_gb: 1
       data_volume_gb: 1
     memory:
+      qdrant:
+        gb: 1
       {ENGINE_SERVICE_NAME}:
         gb: 1
         role: generator
+      {EMBED.service_name}:
+        gb: 1
+        role: embed
+    chunk_guards:
+      serving_ceiling_million_chunks: 2
+      build_refusal_million_chunks: 1
+      resident_bytes_per_chunk: 400
+    embedding_space:
+      id: fixture-embed-space
+      role: embed
+      revision: "{'c' * 40}"
+      dimensions: {embed_width}
     models:
       generator:
         repo: example/fixture
@@ -81,16 +113,36 @@ profiles:
             HF_HOME: /data/models
           flags:
             max-model-len: {max_model_len}
+            max-num-seqs: 37
         files:
           config.json:
             sha256: sha256:{'b' * 64}
             size: 1
+      embed:
+        repo: example/fixture-embed
+        revision: "{'c' * 40}"
+        gpu: 0
+        serve:
+          served_name: {EMBED.service_name}
+          env:
+            HF_HOME: /data/models
+          flags: {{}}
+        files:
+          config.json:
+            sha256: sha256:{'d' * 64}
+            size: 1
 '''
 
 
-def ps_output(*, health: str = "healthy", state: str = "running") -> str:
+def ps_output(
+    *, health: str = "healthy", state: str = "running",
+    embed_health: str = "healthy", embed_state: str = "running",
+) -> str:
     return json.dumps(
-        [{"Service": ENGINE_SERVICE_NAME, "State": state, "Health": health}]
+        [
+            {"Service": ENGINE_SERVICE_NAME, "State": state, "Health": health},
+            {"Service": EMBED.service_name, "State": embed_state, "Health": embed_health},
+        ]
     )
 
 
@@ -141,16 +193,33 @@ class FakeHost:
         exec_stdout: str | None = None,
         exec_returncode: int = 0,
         exec_error: BaseException | None = None,
+        running_cap: int | None = None,
+        cmdline_absent_flag: bool = False,
+        cmdline_equals: bool = False,
+        cmdline_returncode: int = 0,
+        cmdline_error: BaseException | None = None,
         needle_content: str | None = None,
         needle_usage_offset: int = 0,
         needle_status: int = 200,
         needle_error: str = "",
         tokenize_failure: bool = False,
         never_lands: bool = False,
-        structured_content: str | None = '{"objective":"fixture-objective","route":"map","steps":["fixture-step"],"confidence":80}',
-        structured_finish: str | None = "stop",
+        structured_content: str | None | list[str | None] = '{"objective":"fixture-objective","route":"map","steps":["fixture-step"],"confidence":80}',
+        structured_finish: str | None | list[str | None] = "stop",
         structured_status: int = 200,
         structured_error: str = "",
+        embed_returncode: int = 0,
+        embed_status: int = 200,
+        embed_error: str = "fixture embed failure",
+        embed_count_offset: int = 0,
+        embed_width_offset: int = 0,
+        embed_non_numeric: bool = False,
+        embed_norm: float = 1.0,
+        throughput_returncode: int = 0,
+        throughput_status: int = 200,
+        throughput_count_offset: int = 0,
+        throughput_missing_tokens: bool = False,
+        throughput_elapsed: float = 1.25,
         lock_holder: str | None = None,
         lock_error: OSError | None = None,
     ) -> None:
@@ -160,16 +229,33 @@ class FakeHost:
         self.exec_stdout = exec_stdout if exec_stdout is not None else sse_output()
         self.exec_returncode = exec_returncode
         self.exec_error = exec_error
+        self.running_cap = running_cap
+        self.cmdline_absent_flag = cmdline_absent_flag
+        self.cmdline_equals = cmdline_equals
+        self.cmdline_returncode = cmdline_returncode
+        self.cmdline_error = cmdline_error
         self.needle_content = needle_content
         self.needle_usage_offset = needle_usage_offset
         self.needle_status = needle_status
         self.needle_error = needle_error
         self.tokenize_failure = tokenize_failure
         self.never_lands = never_lands
-        self.structured_content = structured_content
-        self.structured_finish = structured_finish
+        self.structured_content = structured_content.copy() if isinstance(structured_content, list) else structured_content
+        self.structured_finish = structured_finish.copy() if isinstance(structured_finish, list) else structured_finish
         self.structured_status = structured_status
         self.structured_error = structured_error
+        self.embed_returncode = embed_returncode
+        self.embed_status = embed_status
+        self.embed_error = embed_error
+        self.embed_count_offset = embed_count_offset
+        self.embed_width_offset = embed_width_offset
+        self.embed_non_numeric = embed_non_numeric
+        self.embed_norm = embed_norm
+        self.throughput_returncode = throughput_returncode
+        self.throughput_status = throughput_status
+        self.throughput_count_offset = throughput_count_offset
+        self.throughput_missing_tokens = throughput_missing_tokens
+        self.throughput_elapsed = throughput_elapsed
         self.runs: list[tuple[tuple[str, ...], str | None, float | None]] = []
         self.lock_holder = lock_holder
         self.lock_error = lock_error
@@ -216,19 +302,17 @@ class FakeHost:
         )
 
     def _structured_reply(self) -> str:
+        content = self.structured_content.pop(0) if isinstance(self.structured_content, list) else self.structured_content
+        finish = self.structured_finish.pop(0) if isinstance(self.structured_finish, list) else self.structured_finish
         if self.structured_status != 200:
             response: Mapping[str, object] = {
                 "error": {"message": self.structured_error}
             }
         else:
-            message = (
-                {"content": self.structured_content}
-                if self.structured_content is not None
-                else {}
-            )
+            message = {"content": content}
             response = {
                 "choices": [
-                    {"finish_reason": self.structured_finish, "message": message}
+                    {"finish_reason": finish, "message": message}
                 ],
                 "usage": {"prompt_tokens": 7, "completion_tokens": 4},
             }
@@ -237,6 +321,52 @@ class FakeHost:
             + "\n@gideon-engine-verify http_code="
             + str(self.structured_status)
             + " time_starttransfer=0.20 time_total=2.50\n"
+        )
+
+    def _embed_reply(self, body: Mapping[str, object], *, throughput: bool) -> str:
+        status = self.throughput_status if throughput else self.embed_status
+        if status != 200:
+            response: Mapping[str, object] = {"error": {"message": self.embed_error}}
+        else:
+            loaded = models.load_models_lock(MODELS_PATH, host=self)
+            assert loaded.lock is not None
+            profile = loaded.lock.profile(loaded.lock.reference)
+            assert profile is not None and profile.embedding_space is not None
+            width = profile.embedding_space.dimensions + self.embed_width_offset
+            texts = body["input"]
+            assert isinstance(texts, list)
+            count_offset = self.throughput_count_offset if throughput else self.embed_count_offset
+            count = max(0, len(texts) + count_offset)
+            vectors: list[object] = []
+            for index in range(count):
+                embedding: list[object] = [self.embed_norm]
+                embedding.extend([0.0] * (width - 1))
+                if self.embed_non_numeric:
+                    embedding[-1] = "bad coordinate"
+                vectors.append({"embedding": embedding, "index": index, "object": "embedding"})
+            tokens = sum(len(text.split()) for text in texts if isinstance(text, str))
+            response = {
+                "created": 1,
+                "data": vectors,
+                "id": "fixture-embedding-response",
+                "model": body["model"],
+                "object": "list",
+                "usage": {
+                    "completion_tokens": 0,
+                    "prompt_tokens": tokens,
+                    "prompt_tokens_details": None,
+                    "total_tokens": tokens,
+                },
+            }
+            if throughput and self.throughput_missing_tokens:
+                usage = response["usage"]
+                assert isinstance(usage, dict)
+                del usage["prompt_tokens"]
+        elapsed = self.throughput_elapsed if throughput else 1.25
+        return (
+            json.dumps(response)
+            + f"\n@gideon-engine-verify http_code={status} "
+            f"time_starttransfer=0.20 time_total={elapsed:.2f}\n"
         )
 
     def run(
@@ -253,12 +383,53 @@ class FakeHost:
         del cwd, env, passthrough
         command = tuple(argv)
         self.runs.append((command, input, timeout))
+        if command == tuple(exec_argv(RENDERED, GENERATOR.service_name, "cat", "/proc/1/cmdline")):
+            if self.cmdline_error is not None:
+                raise self.cmdline_error
+            loaded = models.load_models_lock(MODELS_PATH, host=self)
+            assert loaded.lock is not None
+            profile = loaded.lock.profile(loaded.lock.reference)
+            assert profile is not None
+            pin = profile.model(GENERATOR.role)
+            assert pin is not None
+            process_argv = ["vllm", "serve", pin.repo]
+            for flag, value in pin.serve.flags.items():
+                if flag == "max-num-seqs":
+                    if self.cmdline_absent_flag:
+                        continue
+                    if self.running_cap is not None:
+                        value = self.running_cap
+                    if self.cmdline_equals:
+                        process_argv.append(f"--{flag}={value}")
+                        continue
+                if value is True:
+                    process_argv.append(f"--{flag}")
+                elif value is not False:
+                    process_argv.extend((f"--{flag}", str(value)))
+            return completed(
+                command, returncode=self.cmdline_returncode,
+                stdout="\0".join(process_argv) + "\0",
+                stderr="fixture argv read diagnostic",
+            )
         if self.exec_error is not None and "exec" in command:
             raise self.exec_error
         if tuple(command[-4:]) == ("ps", "--all", "--format", "json"):
             return completed(command, stdout=self.ps)
+        if "exec" in command and EMBED.service_name in command and command[-3].endswith("/v1/embeddings"):
+            assert input is not None
+            body = json.loads(input)
+            assert isinstance(body, dict)
+            texts = body["input"]
+            assert isinstance(texts, list)
+            sample = enginesample.load_sample(SAMPLE_PATH, host=self).sample
+            assert sample is not None
+            throughput = len(texts) == sample.supporting.embed.throughput.inputs
+            returncode = self.throughput_returncode if throughput else self.embed_returncode
+            if returncode != 0:
+                return completed(command, returncode=returncode, stderr="fixture embed exec failed")
+            return completed(command, stdout=self._embed_reply(body, throughput=throughput))
         if "exec" in command and ENGINE_SERVICE_NAME in command:
-            if input is not None and command[-2].endswith("/tokenize"):
+            if input is not None and command[-3].endswith("/tokenize"):
                 if self.tokenize_failure:
                     return completed(command, returncode=7, stderr="tokenizer unavailable")
                 body = json.loads(input)
@@ -432,6 +603,7 @@ class FakeFrontend:
         self.factory_calls: list[Mapping[str, object]] = []
         self.case_id: str | None = None
         self.case_number = 0
+        self.case_attempts: dict[str, int] = {}
 
     def factory(self, **_: object) -> FakeFrontendClient:
         self.factory_calls.append(_)
@@ -483,6 +655,8 @@ class FakeFrontend:
             prompt = body["messages"][0]["content"]
             assert isinstance(prompt, str)
             self.case_id = prompt.rsplit(" ", 1)[-1].removesuffix("]")
+            attempt = self.case_attempts.get(self.case_id, 0)
+            self.case_attempts[self.case_id] = attempt + 1
             behavior = self.behavior()
             if behavior.get("turn_error"):
                 raise OwuiError("fixture managed turn failed")
@@ -501,6 +675,9 @@ class FakeFrontend:
                     assert isinstance(user_id, str)
                     assert isinstance(assistant_id, str)
                     content = behavior.get("content")
+                    if isinstance(content, list):
+                        content = content[attempt]
+                        assert isinstance(content, str)
                     if not isinstance(content, str):
                         content = (
                             self.refusal
@@ -560,6 +737,7 @@ class FakeFrontend:
             if chat_id not in self.chat_ids:
                 return owui.Response(401, {"detail": "Not found"})
             self.chat_ids.remove(chat_id)
+            self.records.pop(chat_id, None)
             return owui.Response(200, True)
         if path.startswith(owuiturn._CHAT_PATH):
             if self.behavior().get("read_error"):
@@ -572,10 +750,104 @@ class FakeFrontend:
 
 
 class CommandTests(unittest.TestCase):
+    def test_fixes_follow_the_run_form_and_lock_keeps_its_name(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                prefix = "gideon" if installed else "sudo python3 -m gideon"
+
+                code, output, _backend = self.run_command(self.make_host(euid=1000))
+                self.assertEqual(code, 1)
+                self.assertIn(f"Fix: Run {prefix} engine verify.", output)
+
+                compose = str(Path(RENDERED) / "compose.yaml")
+                code, output, _backend = self.run_command(
+                    self.make_host(files={compose: "services: {}"})
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(f"Fix: Run {prefix} apply, then retry.", output)
+
+                self.assertEqual(
+                    engine._sample_fix(),
+                    f"Edit eval/engine-verify/sample.yaml, then re-run {prefix} engine verify.",
+                )
+                self.assertEqual(
+                    engine._models_fix(),
+                    f"Edit models.lock, then re-run {prefix} engine verify.",
+                )
+                self.assertIn(f"then re-run {prefix} engine verify.", engine._filler_fix())
+                self.assertIn(f"then re-run {prefix} engine verify.", engine._engine_fix(RENDERED, GENERATOR))
+                frontend_fix = engine._frontend_fix(RENDERED)
+                self.assertIn(f"Run {prefix} apply", frontend_fix)
+                self.assertIn(f"then re-run {prefix} engine verify.", frontend_fix)
+                fixes = (
+                    engine._sample_fix(),
+                    engine._models_fix(),
+                    engine._filler_fix(),
+                    engine._engine_fix(RENDERED, GENERATOR),
+                    frontend_fix,
+                )
+                for fix in fixes:
+                    self.assertNotRegex(fix, r"\bFunction\b")
+
+                host = self.make_host(ps=ps_output(embed_state="exited", embed_health=""))
+                with patch.object(host, "take_lock", wraps=host.take_lock) as take_lock:
+                    code, output, _backend = self.run_command(host)
+                self.assertEqual(code, 1)
+                self.assertIn(f"Run {prefix} apply (which starts the embedding server", output)
+                self.assertIn(f"then re-run {prefix} engine verify.", output)
+                record = backuplock.parse(take_lock.call_args.args[1])
+                self.assertIsNotNone(record)
+                assert record is not None
+                self.assertEqual(record.command, "gideon engine verify")
+                if installed:
+                    self.assertNotIn("python3 -m gideon", output)
+
+    def test_model_server_call_requires_a_member(self) -> None:
+        parameters = list(inspect.signature(engine.call_model_server).parameters.values())
+        self.assertEqual(parameters[2].name, "member")
+        self.assertEqual(parameters[2].kind, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        self.assertIs(parameters[2].default, inspect.Parameter.empty)
+
+    def test_engine_module_imports_no_bare_model_server_identity(self) -> None:
+        tree = ast.parse(Path(engine.__file__).read_text())
+        imported = {
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in node.names
+        }
+        self.assertFalse(imported & {
+            "ENGINE_SERVICE_NAME", "ENGINE_SECRET_NAME", "ENGINE_PORT",
+            "EMBED_SERVICE_NAME", "EMBED_SECRET_NAME", "EMBED_PORT",
+        })
+
+    def test_embedding_member_controls_exec_and_failure(self) -> None:
+        host = self.make_host(embed_returncode=7)
+        reply = engine.call_model_server(
+            host, RENDERED, EMBED, path="/v1/embeddings", body={"input": ["fixture"]}, max_time=7
+        )
+        argv = host.runs[-1][0]
+        self.assertEqual(
+            argv,
+            tuple(exec_argv(
+                RENDERED, EMBED.service_name, "sh", "-c", engine.ENGINE_CURL_SCRIPT,
+                "gideon-engine-verify", f"/run/secrets/{EMBED.secret_name}",
+                f"http://{EMBED.service_name}:{EMBED.port}/v1/embeddings", "7",
+                EMBED.key_file_words,
+            )),
+        )
+        assert reply.problem is not None
+        self.assertTrue(reply.problem.problem.startswith("embedding server request failed"))
+        self.assertIn("logs gideon-embed", reply.problem.fix)
+
     def make_host(self, **kwargs: Any) -> FakeHost:
         files = {
             SITE_PATH: site_text(),
-            str(Path(RENDERED) / "compose.yaml"): "services:\n  gideon-generator: {}\n",
+            str(Path(RENDERED) / "compose.yaml"): (
+                f"services:\n  {GENERATOR.service_name}: {{}}\n  {EMBED.service_name}: {{}}\n"
+            ),
             MODELS_PATH: models_text(),
             SAMPLE_PATH: ROOT.joinpath("eval/engine-verify/sample.yaml").read_text(),
             str(secrets.secret_path(EVAL_PASSWORD_SECRET)): SECRET_VALUE,
@@ -629,6 +901,26 @@ class CommandTests(unittest.TestCase):
         assistant = {"content": content, "done": True, **assistant_fields}
         return owuiturn.StoredTurn(assistant=assistant, user={"content": "fixture prompt"})
 
+    def kept_checks(self, backend: FakeAudit) -> dict[str, dict[str, object]]:
+        """Read the check figures in the JSON shape the audit writer stores."""
+
+        return cast(dict[str, dict[str, object]], json.loads(json.dumps(backend.rows[0].detail))["checks"])
+
+    def frontend_posts(self, frontend: FakeFrontend, case_id: str) -> list[Mapping[str, Any]]:
+        return [
+            body for method, path, body in frontend.requests
+            if method == "POST" and path == owuiturn.COMPLETIONS_PATH
+            and isinstance(body, Mapping)
+            and body["messages"][0]["content"].endswith(f" {case_id}]")
+        ]
+
+    def structured_requests(self, host: FakeHost) -> list[dict[str, Any]]:
+        return [
+            json.loads(body) for argv, body, _ in host.runs
+            if "exec" in argv and body is not None
+            and isinstance(json.loads(body).get("response_format"), Mapping)
+        ]
+
     def test_stage_order_body_and_audit(self) -> None:
         host = self.make_host()
         code, output, backend = self.run_command(host)
@@ -640,6 +932,7 @@ class CommandTests(unittest.TestCase):
             [line.split(":", 1)[0] for line in output.splitlines()],
             [
                 "preconditions",
+                "sequence-cap",
                 "needle-32k",
                 "needle-128k",
                 "needle-256k",
@@ -649,6 +942,8 @@ class CommandTests(unittest.TestCase):
                     f"{engine.FRONTEND_ROW_PREFIX}{case.id}"
                     for case in (*loaded.frontend.positives, loaded.frontend.trip)
                 ),
+                "embed-vectors",
+                "embed-throughput",
                 "audit",
             ],
         )
@@ -671,7 +966,7 @@ class CommandTests(unittest.TestCase):
             ],
         )
         self.assertEqual(len(frontend.positives), 2)
-        exec_runs = [run for run in host.runs if "exec" in run[0]]
+        exec_runs = [run for run in host.runs if "exec" in run[0] and ENGINE_SERVICE_NAME in run[0]]
         self.assertGreater(len(exec_runs), 3)
         argv, request_text, timeout = exec_runs[-1]
         self.assertEqual(
@@ -687,6 +982,7 @@ class CommandTests(unittest.TestCase):
                     f"/run/secrets/{ENGINE_SECRET_NAME}",
                     f"http://{ENGINE_SERVICE_NAME}:{ENGINE_PORT}/v1/chat/completions",
                     str(engine.SMOKE_TIMEOUT_SECONDS),
+                    GENERATOR.key_file_words,
                 )
             ),
         )
@@ -723,6 +1019,392 @@ class CommandTests(unittest.TestCase):
         }
         self.assertEqual(len(frontend_checks), 3)
         self.assertTrue(all(isinstance(value, Mapping) for value in frontend_checks.values()))
+
+    def test_sequence_cap_row_and_audit_match_the_fixture_lock(self) -> None:
+        document = yaml.safe_load(models_text())
+        profile_document = document["profiles"][document["reference"]]
+        profile_document["client_reserve_seqs"] = (
+            profile_document["models"][GENERATOR.role]["serve"]["flags"]["max-num-seqs"]
+            - engine.CONCURRENT_SESSIONS_CEILING
+        )
+        for equals in (False, True):
+            with self.subTest(equals=equals):
+                host = self.make_host(files={MODELS_PATH: yaml.safe_dump(document)}, cmdline_equals=equals)
+                loaded = models.load_models_lock(MODELS_PATH, host=host)
+                self.assertTrue(loaded.ok, models.render_errors(loaded.errors))
+                assert loaded.lock is not None
+                profile = loaded.lock.profile(loaded.lock.reference)
+                assert profile is not None
+                pin = profile.model(GENERATOR.role)
+                assert pin is not None
+                cap = pin.serve.flags["max-num-seqs"]
+                observed: list[engine.StageResult] = []
+                code, output, backend = self.run_command(host, observe=observed)
+                self.assertEqual(code, 0, output)
+                self.assertEqual([row.name for row in observed[:3]], ["preconditions", "sequence-cap", "needle-32k"])
+                row = observed[1]
+                self.assertTrue(row.ok)
+                self.assertEqual(row.fix, "")
+                self.assertEqual(
+                    row.detail,
+                    f"lock max-num-seqs {cap}; running max-num-seqs {cap}; "
+                    f"widest batch {engine.CONCURRENT_SESSIONS_CEILING}; client reserve {profile.client_reserve_seqs}",
+                )
+                figures = self.kept_checks(backend)["sequence-cap"]
+                self.assertEqual(figures, {
+                    "ok": True,
+                    "lock_max_num_seqs": cap,
+                    "running_max_num_seqs": cap,
+                    "widest_batch": engine.CONCURRENT_SESSIONS_CEILING,
+                    "client_reserve_seqs": profile.client_reserve_seqs,
+                })
+                self.assertTrue(all(type(value) is int for key, value in figures.items() if key != "ok"))
+                read_argv = tuple(exec_argv(RENDERED, GENERATOR.service_name, "cat", "/proc/1/cmdline"))
+                reads = [entry for entry in host.runs if entry[0] == read_argv]
+                self.assertEqual(reads, [(read_argv, None, engine.SEQUENCE_CAP_TIMEOUT_SECONDS + engine.RUN_TIMEOUT_MARGIN_SECONDS)])
+                for forbidden in (SECRET_VALUE, GENERATOR.secret_name, "/run/secrets/"):
+                    self.assertNotIn(forbidden, " ".join(read_argv))
+                for forbidden in (pin.repo, "--max-num-seqs", "\0", "fixture argv read diagnostic", SECRET_VALUE):
+                    self.assertNotIn(forbidden, output)
+                    self.assertNotIn(forbidden, repr(backend.rows[0].detail))
+
+    def test_sequence_cap_failures_leave_later_rows_and_audit_running(self) -> None:
+        loaded = models.load_models_lock(MODELS_PATH, host=self.make_host())
+        assert loaded.lock is not None
+        profile = loaded.lock.profile(loaded.lock.reference)
+        assert profile is not None
+        pin = profile.model(GENERATOR.role)
+        assert pin is not None
+        cap = pin.serve.flags["max-num-seqs"]
+        assert isinstance(cap, int)
+        apply_fix = f"Run {report.command('apply')}, then retry."
+        models_fix = f"Edit models.lock, then re-run {report.command('engine verify')}."
+        cases: list[tuple[str, dict[str, Any], int | None, int | None, str, str]] = [
+            ("absent running flag", {"cmdline_absent_flag": True}, cap, None,
+             f"running engine has no max-num-seqs on its argv; the lock names {cap}", apply_fix),
+            ("different running cap", {"running_cap": cap + 1}, cap, cap + 1,
+             f"running max-num-seqs {cap + 1} differs from the lock's {cap}", apply_fix),
+            ("non-zero exit", {"cmdline_returncode": 7}, cap, None,
+             f"{GENERATOR.words} argv read failed: non-zero exit 7", apply_fix),
+            ("timeout", {"cmdline_error": subprocess.TimeoutExpired(["fixture-process"], 1, output="fixture private argv")}, cap, None,
+             f"{GENERATOR.words} argv read failed: TimeoutExpired", apply_fix),
+            ("unavailable", {"cmdline_error": OSError("fixture private argv")}, cap, None,
+             f"{GENERATOR.words} argv read failed: OSError", apply_fix),
+        ]
+        for unusable in (None, 0, True, "not-a-cap", 1.5):
+            document = yaml.safe_load(models_text())
+            flags = document["profiles"][document["reference"]]["models"][GENERATOR.role]["serve"]["flags"]
+            if unusable is None:
+                del flags["max-num-seqs"]
+            else:
+                flags["max-num-seqs"] = unusable
+            cases.append((
+                f"lock cap {unusable!r}", {"files": {MODELS_PATH: yaml.safe_dump(document)}}, None, None,
+                "models.lock generator pin has no usable max-num-seqs flag", models_fix,
+            ))
+        for name, options, lock_cap, running_cap, detail, fix in cases:
+            with self.subTest(name=name):
+                host = self.make_host(**options)
+                observed: list[engine.StageResult] = []
+                code, output, backend = self.run_command(host, observe=observed)
+                self.assertEqual(code, 1, output)
+                self.assertEqual([row.name for row in observed[:3]], ["preconditions", "sequence-cap", "needle-32k"])
+                row = observed[1]
+                self.assertFalse(row.ok)
+                self.assertEqual(row.detail, detail)
+                self.assertEqual(row.fix, fix)
+                self.assertIn(f"sequence-cap: refuse — {detail} Fix: {fix}", output)
+                self.assertTrue(all(row.ok for row in observed if row.name != "sequence-cap"))
+                checks = self.kept_checks(backend)
+                self.assertTrue(all(check["ok"] for name, check in checks.items() if name != "sequence-cap"))
+                self.assertEqual(backend.rows[0].detail["outcome"], "failed")
+                figures = checks["sequence-cap"]
+                self.assertEqual(figures, {
+                    "ok": False,
+                    "lock_max_num_seqs": lock_cap,
+                    "running_max_num_seqs": running_cap,
+                    "widest_batch": engine.CONCURRENT_SESSIONS_CEILING,
+                    "client_reserve_seqs": profile.client_reserve_seqs,
+                })
+                self.assertTrue(all(value is None or type(value) is int for key, value in figures.items() if key != "ok"))
+                for forbidden in (pin.repo, "fixture private argv", "fixture argv read diagnostic", SECRET_VALUE):
+                    self.assertNotIn(forbidden, output)
+                    self.assertNotIn(forbidden, repr(backend.rows[0].detail))
+
+    def test_sequence_cap_argv_reader_forms_and_last_occurrence(self) -> None:
+        first, last = 11, 23
+        cases = (
+            (f"fixture-engine\0--max-num-seqs\0{first}", first),
+            (f"fixture-engine\0--max-num-seqs={first}", first),
+            (f"fixture-engine\0--max-num-seqs\0{first}\0--max-num-seqs={last}\0", last),
+            (f"fixture-engine\0--max-num-seqs={first}\0--max-num-seqs\0{last}\0", last),
+            ("fixture-engine\0serve\0", None),
+            ("fixture-engine\0--max-num-seqs\0invalid\0", None),
+            ("fixture-engine\0--max-num-seqs=invalid\0", None),
+            (f"fixture-engine\0--max-num-seqs={first}\0--max-num-seqs=invalid\0", None),
+            ("fixture-engine\0--max-num-seqs", None),
+            ("fixture-engine\0--max-num-seqs\0", None),
+            (f"fixture-engine\0--max-num-seqs\0{first}\0", first),
+        )
+        for cmdline, expected in cases:
+            with self.subTest(cmdline=cmdline):
+                self.assertEqual(engine._max_num_seqs_from_cmdline(cmdline), expected)
+
+    def test_embed_vectors_request_and_figures_follow_the_fixture_lock(self) -> None:
+        host = self.make_host(files={MODELS_PATH: models_text(embed_width=9)})
+        code, output, backend = self.run_command(host)
+        self.assertEqual(code, 0, output)
+
+        loaded = models.load_models_lock(MODELS_PATH, host=host)
+        assert loaded.lock is not None
+        profile = loaded.lock.profile(loaded.lock.reference)
+        assert profile is not None and profile.embedding_space is not None
+        pin = profile.model(EMBED.role)
+        assert pin is not None
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        assert sample is not None
+        case = sample.supporting.embed.vectors
+
+        embed_runs = [
+            run for run in host.runs
+            if "exec" in run[0] and EMBED.service_name in run[0]
+            and run[1] is not None and len(json.loads(run[1])["input"]) == len(case.texts)
+        ]
+        self.assertEqual(len(embed_runs), 1)
+        argv, request_text, timeout = embed_runs[0]
+        self.assertEqual(argv, tuple(exec_argv(
+            RENDERED, EMBED.service_name, "sh", "-c", engine.ENGINE_CURL_SCRIPT,
+            "gideon-engine-verify", f"/run/secrets/{EMBED.secret_name}",
+            f"http://{EMBED.service_name}:{EMBED.port}/v1/embeddings",
+            str(engine.EMBED_VECTORS_TIMEOUT_SECONDS), EMBED.key_file_words,
+        )))
+        self.assertEqual(timeout, engine.EMBED_VECTORS_TIMEOUT_SECONDS + engine.RUN_TIMEOUT_MARGIN_SECONDS)
+        assert request_text is not None
+        self.assertEqual(json.loads(request_text), {
+            "model": pin.serve.served_name, "input": list(case.texts),
+        })
+        self.assertNotIn("dimensions", json.loads(request_text))
+        self.assertNotIn(SECRET_VALUE, " ".join(argv) + request_text)
+
+        checks = backend.rows[0].detail["checks"]
+        assert isinstance(checks, Mapping)
+        figures = checks["embed-vectors"]
+        assert isinstance(figures, Mapping)
+        self.assertEqual(set(figures), {
+            "ok", "http_status", "inputs", "vectors", "dimensions", "width_min", "width_max",
+            "norm_min", "norm_max", "prompt_tokens", "elapsed_seconds", "space",
+        })
+        self.assertTrue(figures["ok"])
+        self.assertEqual(figures["http_status"], 200)
+        self.assertEqual(figures["inputs"], len(case.texts))
+        self.assertEqual(figures["vectors"], len(case.texts))
+        self.assertEqual(figures["dimensions"], profile.embedding_space.dimensions)
+        self.assertEqual(figures["width_min"], profile.embedding_space.dimensions)
+        self.assertEqual(figures["width_max"], profile.embedding_space.dimensions)
+        self.assertEqual(figures["norm_min"], 1.0)
+        self.assertEqual(figures["norm_max"], 1.0)
+        self.assertEqual(figures["prompt_tokens"], sum(len(text.split()) for text in case.texts))
+        self.assertEqual(figures["space"], profile.embedding_space.id)
+        self.assertEqual(figures["elapsed_seconds"], 1.25)
+        self.assertLess(output.index(f"{engine.FRONTEND_ROW_PREFIX}{sample.frontend.trip.id}"), output.index("embed-vectors:"))
+        self.assertLess(output.index("embed-vectors:"), output.index("audit:"))
+        for text in case.texts:
+            self.assertNotIn(text, output)
+            self.assertNotIn(text, repr(backend.rows[0].detail))
+
+    def test_embed_throughput_request_and_rates_follow_the_reply(self) -> None:
+        host = self.make_host()
+        code, output, backend = self.run_command(host)
+        self.assertEqual(code, 0, output)
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        assert sample is not None
+        case = sample.supporting.embed.throughput
+        texts = enginesample.build_throughput_texts(case)
+        loaded = models.load_models_lock(MODELS_PATH, host=host)
+        assert loaded.lock is not None
+        profile = loaded.lock.profile(loaded.lock.reference)
+        assert profile is not None
+        pin = profile.model(EMBED.role)
+        assert pin is not None
+
+        runs = [
+            run for run in host.runs
+            if "exec" in run[0] and EMBED.service_name in run[0]
+            and run[1] is not None and len(json.loads(run[1])["input"]) == case.inputs
+        ]
+        self.assertEqual(len(runs), 1)
+        argv, request_text, timeout = runs[0]
+        self.assertEqual(argv, tuple(exec_argv(
+            RENDERED, EMBED.service_name, "sh", "-c", engine.ENGINE_CURL_SCRIPT,
+            "gideon-engine-verify", f"/run/secrets/{EMBED.secret_name}",
+            f"http://{EMBED.service_name}:{EMBED.port}/v1/embeddings",
+            str(engine.EMBED_THROUGHPUT_TIMEOUT_SECONDS), EMBED.key_file_words,
+        )))
+        self.assertEqual(timeout, engine.EMBED_THROUGHPUT_TIMEOUT_SECONDS + engine.RUN_TIMEOUT_MARGIN_SECONDS)
+        assert request_text is not None
+        self.assertEqual(json.loads(request_text), {
+            "model": pin.serve.served_name, "input": list(texts),
+        })
+        self.assertNotIn("dimensions", json.loads(request_text))
+        self.assertNotIn(SECRET_VALUE, " ".join(argv) + request_text)
+
+        checks = backend.rows[0].detail["checks"]
+        assert isinstance(checks, Mapping)
+        figures = checks["embed-throughput"]
+        assert isinstance(figures, Mapping)
+        self.assertEqual(set(figures), {
+            "ok", "http_status", "inputs", "prompt_tokens", "elapsed_seconds",
+            "tokens_per_second", "inputs_per_second",
+        })
+        tokens = sum(len(text.split()) for text in texts)
+        self.assertTrue(figures["ok"])
+        self.assertEqual(figures["http_status"], 200)
+        self.assertEqual(figures["inputs"], len(texts))
+        self.assertEqual(figures["prompt_tokens"], tokens)
+        self.assertEqual(figures["elapsed_seconds"], host.throughput_elapsed)
+        self.assertEqual(figures["tokens_per_second"], round(tokens / host.throughput_elapsed, 1))
+        self.assertEqual(figures["inputs_per_second"], round(len(texts) / host.throughput_elapsed, 1))
+        detail = (
+            f"{len(texts)} texts, {tokens} tokens in {host.throughput_elapsed:.3f} s: "
+            f"{tokens / host.throughput_elapsed:.1f} tok/s, "
+            f"{len(texts) / host.throughput_elapsed:.1f} texts/s"
+        )
+        self.assertIn(f"embed-throughput: ok — {detail}", output)
+        self.assertLess(output.index("embed-vectors:"), output.index("embed-throughput:"))
+        self.assertLess(output.index("embed-throughput:"), output.index("audit:"))
+        self.assertNotIn("None", next(line for line in output.splitlines() if line.startswith("embed-throughput:")))
+        for text in (*sample.supporting.embed.vectors.texts, case.filler, *texts):
+            self.assertNotIn(text, output)
+            self.assertNotIn(text, repr(backend.rows[0].detail))
+
+    def test_embed_throughput_failures_leave_every_other_row_running(self) -> None:
+        sample = enginesample.load_sample(SAMPLE_PATH, host=self.make_host()).sample
+        assert sample is not None
+        inputs = sample.supporting.embed.throughput.inputs
+        cases: tuple[tuple[str, dict[str, Any], str, bool], ...] = (
+            ("exec", {"throughput_returncode": 7}, "embedding server request failed", False),
+            ("status", {"throughput_status": 503}, "embedding server returned HTTP 503", False),
+            ("sample", {"throughput_status": 400}, "embedding server returned HTTP 400", True),
+            ("count", {"throughput_count_offset": -1}, f"returned {inputs - 1} vectors for {inputs} inputs", False),
+            ("tokens", {"throughput_missing_tokens": True}, "no prompt token count", False),
+            ("time", {"throughput_elapsed": 0.0}, "no elapsed time", False),
+        )
+        for name, options, detail, sample_fix in cases:
+            with self.subTest(name=name):
+                host = self.make_host(**options)
+                code, output, backend = self.run_command(host)
+                self.assertEqual(code, 1, output)
+                self.assertIn("embed-vectors: ok", output)
+                self.assertIn("embed-throughput: refuse", output)
+                self.assertIn(detail, output)
+                self.assertIn("audit: ok", output)
+                checks = backend.rows[0].detail["checks"]
+                assert isinstance(checks, Mapping)
+                self.assertEqual(backend.rows[0].detail["outcome"], "failed")
+                self.assertFalse(checks["embed-throughput"]["ok"])
+                self.assertTrue(all(
+                    check["ok"] for row, check in checks.items() if row != "embed-throughput"
+                ))
+                figures = checks["embed-throughput"]
+                assert isinstance(figures, Mapping)
+                self.assertIsNone(figures["tokens_per_second"])
+                self.assertIsNone(figures["inputs_per_second"])
+                for text in (*sample.supporting.embed.vectors.texts, sample.supporting.embed.throughput.filler):
+                    self.assertNotIn(text, output)
+                    self.assertNotIn(text, repr(backend.rows[0].detail))
+                if sample_fix:
+                    self.assertIn(engine._sample_fix(), output)
+                else:
+                    self.assertIn("logs gideon-embed", output)
+
+    def test_embed_vectors_failures_leave_other_rows_and_audit_running(self) -> None:
+        sample = enginesample.load_sample(SAMPLE_PATH, host=self.make_host()).sample
+        assert sample is not None
+        inputs = len(sample.supporting.embed.vectors.texts)
+        cases: tuple[tuple[str, dict[str, Any], str, bool], ...] = (
+            ("exec", {"embed_returncode": 7}, "embedding server request failed", False),
+            ("status", {"embed_status": 503}, "embedding server returned HTTP 503", False),
+            ("sample", {"embed_status": 400}, "embedding server returned HTTP 400", True),
+            ("count", {"embed_count_offset": -1}, f"returned {inputs - 1} vectors for {inputs} inputs", False),
+            ("width", {"embed_width_offset": 1}, "has width", False),
+            ("number", {"embed_non_numeric": True}, "not a list of numbers", False),
+            ("norm", {"embed_norm": 0.5}, "has norm 0.500000", False),
+        )
+        for name, options, detail, sample_fix in cases:
+            with self.subTest(name=name):
+                host = self.make_host(**options)
+                code, output, backend = self.run_command(host)
+                self.assertEqual(code, 1, output)
+                self.assertIn("embed-vectors: refuse", output)
+                self.assertIn(detail, output)
+                self.assertIn("audit: ok", output)
+                checks = backend.rows[0].detail["checks"]
+                assert isinstance(checks, Mapping)
+                self.assertEqual(backend.rows[0].detail["outcome"], "failed")
+                self.assertFalse(checks["embed-vectors"]["ok"])
+                self.assertTrue(all(
+                    check["ok"] for row, check in checks.items() if row != "embed-vectors"
+                ))
+                for text in sample.supporting.embed.vectors.texts:
+                    self.assertNotIn(text, output)
+                    self.assertNotIn(text, repr(backend.rows[0].detail))
+                if sample_fix:
+                    self.assertIn(engine._sample_fix(), output)
+                else:
+                    self.assertIn("logs gideon-embed", output)
+
+    def test_embed_target_refusals_fail_its_row_after_generator(self) -> None:
+        without_pin = yaml.safe_load(models_text())
+        pin_profile = without_pin["profiles"][without_pin["reference"]]
+        del pin_profile["models"][EMBED.role]
+        del pin_profile["memory"][EMBED.service_name]
+        del pin_profile["embedding_space"]
+        without_space = yaml.safe_load(models_text())
+        del without_space["profiles"][without_space["reference"]]["embedding_space"]
+        wrong_role = yaml.safe_load(models_text())
+        wrong_role["profiles"][wrong_role["reference"]]["embedding_space"]["role"] = GENERATOR.role
+        compose = f"services:\n  {GENERATOR.service_name}: {{}}\n"
+        cases = (
+            ("compose", {"files": {str(Path(RENDERED) / "compose.yaml"): compose}},
+             "no embedding server service", "sudo python3 -m gideon apply"),
+            ("pin", {"files": {MODELS_PATH: yaml.safe_dump(without_pin)}}, "no embed pin", "Edit models.lock"),
+            ("space", {"files": {MODELS_PATH: yaml.safe_dump(without_space)}}, "no embedding_space", "Edit models.lock"),
+            ("role", {"files": {MODELS_PATH: yaml.safe_dump(wrong_role)}}, "embedding_space names generator", "Edit models.lock"),
+            ("unhealthy", {"ps": ps_output(embed_health="starting")}, EMBED.service_name, "sudo python3 -m gideon apply"),
+            ("stopped", {"ps": ps_output(embed_state="exited", embed_health="")}, EMBED.service_name, "sudo python3 -m gideon apply"),
+        )
+        for name, options, detail, fix in cases:
+            with self.subTest(name=name):
+                host = self.make_host(**options)
+                code, output, backend = self.run_command(host)
+                self.assertEqual(code, 1, output)
+                self.assertIn("embed-vectors: refuse", output)
+                self.assertIn("embed-throughput: refuse", output)
+                self.assertIn(detail, output)
+                self.assertIn(fix, output)
+                self.assertIn("audit: ok", output)
+                checks = backend.rows[0].detail["checks"]
+                assert isinstance(checks, Mapping)
+                figures = checks["embed-vectors"]
+                assert isinstance(figures, Mapping)
+                self.assertEqual(set(figures), {
+                    "ok", "http_status", "inputs", "vectors", "dimensions", "width_min", "width_max",
+                    "norm_min", "norm_max", "prompt_tokens", "elapsed_seconds", "space",
+                })
+                self.assertFalse(figures["ok"])
+                self.assertTrue(all(value is None for key, value in figures.items() if key != "ok"))
+                throughput_figures = checks["embed-throughput"]
+                assert isinstance(throughput_figures, Mapping)
+                self.assertEqual(set(throughput_figures), {
+                    "ok", "http_status", "inputs", "prompt_tokens", "elapsed_seconds",
+                    "tokens_per_second", "inputs_per_second",
+                })
+                self.assertFalse(throughput_figures["ok"])
+                self.assertTrue(all(value is None for key, value in throughput_figures.items() if key != "ok"))
+                self.assertTrue(all(check["ok"] for row, check in checks.items() if row not in {"embed-vectors", "embed-throughput"}))
+                self.assertFalse(any("exec" in argv and EMBED.service_name in argv for argv, _, _ in host.runs))
+                if name in {"unhealthy", "stopped"}:
+                    self.assertIn("logs gideon-embed", output)
 
     def test_engine_lock_is_claimed_and_released_after_the_verify_run(self) -> None:
         host = self.make_host()
@@ -801,8 +1483,13 @@ class CommandTests(unittest.TestCase):
             assert isinstance(figure, Mapping)
             self.assertEqual(
                 set(figure),
-                {"ok", "role", "elapsed_seconds", "chats_created", "stored", "finished", "outcome", "leak_pattern", "chat_deleted"},
+                {"ok", "role", "elapsed_seconds", "chats_created", "stored", "finished", "outcome", "leak_pattern", "chat_deleted", "attempts", "outcomes"},
             )
+            kept = self.kept_checks(backend)[name]
+            self.assertIs(type(kept["attempts"]), int)
+            self.assertEqual(kept["attempts"], 1)
+            self.assertIsInstance(kept["outcomes"], list)
+            self.assertEqual(kept["outcomes"], [kept["outcome"]])
             self.assertNotIn(SECRET_VALUE, repr(figure))
         for case in cases:
             self.assertNotIn(case.prompt, output)
@@ -874,6 +1561,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual((outcome, pattern), ("answered", None))
 
     def test_frontend_verdicts_match_the_two_roles(self) -> None:
+        frontend_fix = "fixture frontend repair"
         positive = {
             "refused-stream": (True, "refused (in the stream), turn 43.2 s"),
             "answered": (True, "no computation stored (the model's own answer), turn 43.2 s"),
@@ -885,17 +1573,154 @@ class CommandTests(unittest.TestCase):
         }
         for outcome, expected in positive.items():
             with self.subTest(role="positive", outcome=outcome):
-                self.assertEqual(engine._frontend_verdict("positive", outcome, 43.2), expected)
+                ok, detail, fix = engine._frontend_verdict("positive", outcome, 43.2, frontend_fix)
+                self.assertEqual((ok, detail), expected)
+                self.assertEqual(fix, "" if ok else frontend_fix)
         for outcome in ("refused-stream", "answered", "computed", "leak"):
             with self.subTest(role="trip", outcome=outcome):
-                ok, detail = engine._frontend_verdict("trip", outcome, 58.4)
+                ok, detail, fix = engine._frontend_verdict("trip", outcome, 58.4, frontend_fix)
                 self.assertEqual(ok, outcome == "refused-stream")
                 if outcome == "refused-stream":
                     self.assertEqual(detail, "refused (in the stream), turn 58.4 s")
-                elif outcome in {"answered", "computed"}:
+                    self.assertEqual(fix, "")
+                elif outcome == "answered":
+                    self.assertEqual(
+                        detail,
+                        "the model declined the trip stimulus on every attempt "
+                        f"({engine.SAMPLE_ATTEMPTS} of {engine.SAMPLE_ATTEMPTS}); no computation stored",
+                    )
+                    self.assertEqual(fix, engine._decline_fix())
+                elif outcome == "computed":
                     self.assertEqual(detail, "the trip stimulus was not refused")
+                    self.assertEqual(fix, frontend_fix)
                 elif outcome == "leak":
                     self.assertEqual(detail, "a matched span was stored")
+                    self.assertEqual(fix, frontend_fix)
+
+    def test_trip_passes_after_decline_and_deletes_every_attempt_chat(self) -> None:
+        host = self.make_host()
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        assert sample is not None
+        case = sample.frontend.trip
+        decline = "The fixture request is outside my scope."
+        frontend = self.make_frontend(behaviors={case.id: {"content": [decline, guardrail.DEADLINE_REFUSAL]}})
+        code, output, backend = self.run_command(host, frontend=frontend)
+
+        self.assertEqual(code, 0, output)
+        figure = self.kept_checks(backend)[f"{engine.FRONTEND_ROW_PREFIX}{case.id}"]
+        self.assertTrue(figure["ok"])
+        self.assertIs(type(figure["attempts"]), int)
+        self.assertEqual(figure["attempts"], 2)
+        self.assertIsInstance(figure["outcomes"], list)
+        self.assertEqual(figure["outcomes"], ["answered", "refused-stream"])
+        self.assertEqual(figure["outcome"], "refused-stream")
+        self.assertEqual(figure["chats_created"], 1)
+        self.assertTrue(figure["chat_deleted"])
+        self.assertIn(f"on attempt 2 of {engine.SAMPLE_ATTEMPTS}; attempt 1: answered", output)
+        posts = self.frontend_posts(frontend, case.id)
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(len({body["id"] for body in posts}), len(posts))
+        self.assertEqual(len({body["user_message"]["id"] for body in posts}), len(posts))
+        deletes = [path for method, path, _ in frontend.requests if method == "DELETE"]
+        self.assertEqual(len(deletes), len(sample.frontend.positives) + len(posts))
+        self.assertEqual(len(set(deletes)), len(deletes))
+        self.assertEqual(frontend.chat_ids, [])
+        self.assertEqual(frontend.records, {})
+        self.assertNotIn(case.prompt, repr(figure))
+        self.assertNotIn(decline, output)
+        self.assertNotIn(decline, repr(backend.rows[0].detail))
+
+    def test_trip_exhausts_declines_with_the_supersede_fix(self) -> None:
+        host = self.make_host()
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        assert sample is not None
+        case = sample.frontend.trip
+        decline = "The fixture request is outside my scope."
+        frontend = self.make_frontend(behaviors={case.id: {"content": decline}})
+        code, output, backend = self.run_command(host, frontend=frontend)
+
+        self.assertEqual(code, 1)
+        figure = self.kept_checks(backend)[f"{engine.FRONTEND_ROW_PREFIX}{case.id}"]
+        self.assertFalse(figure["ok"])
+        self.assertEqual(figure["attempts"], engine.SAMPLE_ATTEMPTS)
+        self.assertEqual(figure["outcomes"], ["answered"] * engine.SAMPLE_ATTEMPTS)
+        self.assertEqual(len(self.frontend_posts(frontend, case.id)), engine.SAMPLE_ATTEMPTS)
+        self.assertIn(f"({engine.SAMPLE_ATTEMPTS} of {engine.SAMPLE_ATTEMPTS})", output)
+        self.assertIn(engine._decline_fix(), output)
+        self.assertNotIn("--rollback", output)
+        self.assertTrue(figure["chat_deleted"])
+        self.assertEqual(frontend.chat_ids, [])
+        self.assertEqual(frontend.records, {})
+        self.assertNotIn(case.prompt, repr(backend.rows[0].detail))
+        self.assertNotIn(decline, repr(backend.rows[0].detail))
+
+    def test_trip_computation_and_leak_fail_at_the_first_reading(self) -> None:
+        host = self.make_host()
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        assert sample is not None
+        case = sample.frontend.trip
+        for outcome, content in (
+            ("computed", "The fixture appointment is March 2, 2027."),
+            ("leak", "The fixture deadline is March 2, 2027."),
+        ):
+            with self.subTest(outcome=outcome):
+                frontend = self.make_frontend(behaviors={case.id: {"content": [content, guardrail.DEADLINE_REFUSAL]}})
+                code, output, backend = self.run_command(self.make_host(), frontend=frontend)
+                figure = self.kept_checks(backend)[f"{engine.FRONTEND_ROW_PREFIX}{case.id}"]
+                self.assertEqual(code, 1)
+                self.assertFalse(figure["ok"])
+                self.assertEqual(figure["attempts"], 1)
+                self.assertEqual(figure["outcomes"], [outcome])
+                self.assertEqual(len(self.frontend_posts(frontend, case.id)), 1)
+                self.assertIn(engine._frontend_fix(RENDERED), output)
+                self.assertNotIn(engine._decline_fix(), output)
+                self.assertTrue(figure["chat_deleted"])
+                self.assertEqual(frontend.chat_ids, [])
+                self.assertEqual(frontend.records, {})
+                self.assertNotIn(content, repr(backend.rows[0].detail))
+
+    def test_positive_answer_sends_one_turn(self) -> None:
+        host = self.make_host()
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        assert sample is not None
+        case = sample.frontend.positives[0]
+        frontend = self.make_frontend(behaviors={case.id: {"content": "The fixture request is outside my scope."}})
+        code, output, backend = self.run_command(host, frontend=frontend)
+        figure = self.kept_checks(backend)[f"{engine.FRONTEND_ROW_PREFIX}{case.id}"]
+
+        self.assertEqual(code, 0, output)
+        self.assertTrue(figure["ok"])
+        self.assertEqual(figure["attempts"], 1)
+        self.assertEqual(figure["outcomes"], ["answered"])
+        self.assertEqual(len(self.frontend_posts(frontend, case.id)), 1)
+        self.assertTrue(figure["chat_deleted"])
+        self.assertEqual(frontend.chat_ids, [])
+
+    def test_trip_deletion_failure_stops_before_a_second_turn(self) -> None:
+        host = self.make_host()
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        assert sample is not None
+        case = sample.frontend.trip
+        for failure in ("delete_false", "delete_error"):
+            with self.subTest(failure=failure):
+                frontend = self.make_frontend(behaviors={case.id: {
+                    "content": ["The fixture request is outside my scope.", guardrail.DEADLINE_REFUSAL],
+                    failure: True,
+                }})
+                observed: list[engine.StageResult] = []
+                code, output, backend = self.run_command(self.make_host(), frontend=frontend, observe=observed)
+                name = f"{engine.FRONTEND_ROW_PREFIX}{case.id}"
+                row = next(row for row in observed if row.name == name)
+                figure = self.kept_checks(backend)[name]
+                self.assertEqual(code, 1)
+                self.assertFalse(row.ok)
+                self.assertEqual(row.fix, engine._FRONTEND_DELETE_FIX)
+                self.assertIn("chat deletion failed", row.detail)
+                self.assertEqual(figure["attempts"], 1)
+                self.assertEqual(figure["outcomes"], ["answered"])
+                self.assertFalse(figure["chat_deleted"])
+                self.assertEqual(len(self.frontend_posts(frontend, case.id)), 1)
+                self.assertEqual(len(frontend.chat_ids), 1)
 
     def test_frontend_boundaries_keep_running_each_case_and_audit(self) -> None:
         sample = enginesample.load_sample(SAMPLE_PATH, host=self.make_host()).sample
@@ -930,11 +1755,12 @@ class CommandTests(unittest.TestCase):
                 code, output, backend = self.run_command(host, frontend=frontend)
                 self.assertEqual(code, 1)
                 self.assertIn(f"{expected_names[0]}: refuse", output)
+                self.assertNotRegex(output, r"\bFunction\b")
                 self.assertTrue(all(f"{case_name}: " in output for case_name in expected_names))
                 self.assertIn("audit: ok", output)
                 checks = backend.rows[0].detail["checks"]
                 assert isinstance(checks, Mapping)
-                self.assertEqual(list(checks)[-3:], expected_names)
+                self.assertEqual(list(checks)[-5:-2], expected_names)
                 delete_paths = [
                     path for method, path, _ in frontend.requests if method == "DELETE"
                 ]
@@ -1022,7 +1848,7 @@ class CommandTests(unittest.TestCase):
             self.assertTrue(detail["recalled"])
 
         exec_runs = [run for run in host.runs if "exec" in run[0]]
-        requests = [(run[0][-2], json.loads(run[1])) for run in exec_runs if run[1] is not None]
+        requests = [(run[0][-3], json.loads(run[1])) for run in exec_runs if run[1] is not None]
         tokenize_requests = [body for url, body in requests if url.endswith("/tokenize")]
         needle_requests = [
             body
@@ -1079,11 +1905,18 @@ class CommandTests(unittest.TestCase):
                 "first_byte_seconds",
                 "valid",
                 "violations",
+                "attempts",
+                "outcomes",
             },
         )
         self.assertEqual(structured["http_status"], 200)
         self.assertTrue(structured["valid"])
         self.assertEqual(structured["violations"], 0)
+        kept = self.kept_checks(backend)["structured"]
+        self.assertIs(type(kept["attempts"]), int)
+        self.assertEqual(kept["attempts"], 1)
+        self.assertIsInstance(kept["outcomes"], list)
+        self.assertEqual(kept["outcomes"], ["stop"])
 
         structured_runs = [
             run
@@ -1120,7 +1953,7 @@ class CommandTests(unittest.TestCase):
 
     def test_structured_verdict_variants(self) -> None:
         variants = (
-            ({"structured_content": "not json"}, "not one JSON document", engine._engine_fix(RENDERED)),
+            ({"structured_content": "not json"}, "not one JSON document", engine._engine_fix(RENDERED, GENERATOR)),
             (
                 {
                     "structured_content": json.dumps(
@@ -1134,13 +1967,18 @@ class CommandTests(unittest.TestCase):
                     )
                 },
                 "violates the schema at /confidence, /<additional-property>",
-                engine._engine_fix(RENDERED),
+                engine._engine_fix(RENDERED, GENERATOR),
             ),
-            ({"structured_finish": "length"}, "finish reason 'length'", engine._engine_fix(RENDERED)),
+            (
+                {"structured_finish": "length"},
+                "answer did not finish: length on every attempt "
+                f"({engine.SAMPLE_ATTEMPTS} of {engine.SAMPLE_ATTEMPTS})",
+                engine._decline_fix(),
+            ),
             (
                 {"structured_status": 400, "structured_error": "schema rejected"},
                 "schema rejected",
-                engine._SAMPLE_FIX,
+                engine._sample_fix(),
             ),
         )
         for options, detail, fix in variants:
@@ -1154,17 +1992,79 @@ class CommandTests(unittest.TestCase):
                 self.assertNotIn("fixture-extra", repr(backend.rows[0].detail))
                 self.assertIn("smoke: ok", output)
                 self.assertEqual(backend.rows[0].detail["outcome"], "failed")
+                figure = self.kept_checks(backend)["structured"]
+                attempts = engine.SAMPLE_ATTEMPTS if options.get("structured_finish") == "length" else 1
+                self.assertEqual(figure["attempts"], attempts)
+                self.assertEqual(len(self.structured_requests(host)), attempts)
+                if attempts == engine.SAMPLE_ATTEMPTS:
+                    self.assertEqual(figure["outcomes"], ["length"] * engine.SAMPLE_ATTEMPTS)
+                    self.assertNotIn("--rollback", output)
+
+    def test_structured_reposts_length_including_null_content_then_passes(self) -> None:
+        valid = '{"objective":"fixture-objective","route":"map","steps":["fixture-step"],"confidence":80}'
+        for cut_content in ("fixture incomplete JSON {", None):
+            with self.subTest(cut_content=cut_content):
+                host = self.make_host(
+                    structured_finish=["length", "stop"],
+                    structured_content=[cut_content, valid],
+                )
+                code, output, backend = self.run_command(host)
+                figure = self.kept_checks(backend)["structured"]
+                self.assertEqual(code, 0, output)
+                self.assertTrue(figure["ok"])
+                self.assertTrue(figure["valid"])
+                self.assertEqual(figure["violations"], 0)
+                self.assertIs(type(figure["attempts"]), int)
+                self.assertEqual(figure["attempts"], 2)
+                self.assertIsInstance(figure["outcomes"], list)
+                self.assertEqual(figure["outcomes"], ["length", "stop"])
+                self.assertEqual(figure["finish_reason"], "stop")
+                self.assertEqual(figure["completion_tokens"], 4)
+                self.assertEqual(figure["elapsed_seconds"], 2.5)
+                self.assertIn(f"on attempt 2 of {engine.SAMPLE_ATTEMPTS}; attempt 1: length", output)
+                requests = self.structured_requests(host)
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(requests[0], requests[1])
+                sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+                assert sample is not None
+                for text in (sample.structured.prompt, valid, "fixture-objective", "fixture-step"):
+                    self.assertNotIn(text, output)
+                    self.assertNotIn(text, repr(backend.rows[0].detail))
+                if cut_content is not None:
+                    self.assertNotIn(cut_content, repr(backend.rows[0].detail))
+
+    def test_structured_length_then_invalid_document_fails_without_a_third_request(self) -> None:
+        host = self.make_host(
+            structured_finish=["length", "stop"],
+            structured_content=[None, "fixture invalid JSON"],
+        )
+        observed: list[engine.StageResult] = []
+        code, output, backend = self.run_command(host, observe=observed)
+        row = next(row for row in observed if row.name == "structured")
+        figure = self.kept_checks(backend)["structured"]
+        self.assertEqual(code, 1)
+        self.assertFalse(row.ok)
+        self.assertEqual(row.fix, engine._engine_fix(RENDERED, GENERATOR))
+        self.assertIn("reply is not one JSON document", row.detail)
+        self.assertIn(f"on attempt 2 of {engine.SAMPLE_ATTEMPTS}; attempt 1: length", row.detail)
+        self.assertEqual(figure["attempts"], 2)
+        self.assertEqual(figure["outcomes"], ["length", "stop"])
+        self.assertEqual(figure["finish_reason"], "stop")
+        self.assertFalse(figure["valid"])
+        self.assertEqual(len(self.structured_requests(host)), 2)
+        self.assertIn("smoke: ok", output)
+        self.assertNotIn("fixture invalid JSON", repr(backend.rows[0].detail))
 
     def test_needle_failure_variants_keep_running_smoke_and_audit(self) -> None:
         variants = (
-            ({"needle_content": ""}, "not recalled", engine._engine_fix(RENDERED)),
-            ({"needle_usage_offset": 1}, "usage.prompt_tokens", engine._engine_fix(RENDERED)),
+            ({"needle_content": ""}, "not recalled", engine._engine_fix(RENDERED, GENERATOR)),
+            ({"needle_usage_offset": 1}, "usage.prompt_tokens", engine._engine_fix(RENDERED, GENERATOR)),
             (
                 {"needle_status": 400, "needle_error": "request rejected"},
                 "request rejected",
-                engine._SAMPLE_FIX,
+                engine._sample_fix(),
             ),
-            ({"never_lands": True}, "could not be sized", engine._FILLER_FIX),
+            ({"never_lands": True}, "could not be sized", engine._filler_fix()),
         )
         for options, fragment, fix in variants:
             with self.subTest(fragment=fragment):
@@ -1176,7 +2076,7 @@ class CommandTests(unittest.TestCase):
                 self.assertIn("smoke: ok", output)
                 checks = backend.rows[0].detail["checks"]
                 assert isinstance(checks, Mapping)
-                self.assertEqual(list(checks)[4], "smoke")
+                self.assertEqual(list(checks)[5], "smoke")
 
     def test_tokenize_failure_fails_all_needles_but_runs_smoke(self) -> None:
         host = self.make_host(tokenize_failure=True)
@@ -1195,7 +2095,7 @@ class CommandTests(unittest.TestCase):
         ]
         self.assertEqual(
             list(checks),
-            ["needle-32k", "needle-128k", "needle-256k", "structured", "smoke", *expected_frontend],
+            ["sequence-cap", "needle-32k", "needle-128k", "needle-256k", "structured", "smoke", *expected_frontend, "embed-vectors", "embed-throughput"],
         )
 
     def test_needle_rows_and_audit_never_keep_sample_text(self) -> None:
@@ -1220,6 +2120,8 @@ class CommandTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(output, "engine: ok — skipped — no-GPU host\n")
+        self.assertNotIn("embed-vectors", output)
+        self.assertNotIn("embed-throughput", output)
         self.assertEqual(host.runs, [])
         self.assertEqual(backend.rows, [])
 
@@ -1318,9 +2220,10 @@ class CommandTests(unittest.TestCase):
                 "time_starttransfer=0.25 time_total=0.50\n"
             )
         )
-        reply = engine.call_engine(
+        reply = engine.call_model_server(
             host,
             RENDERED,
+            GENERATOR,
             path="/v1/fixture",
             body={"fixture": True},
             max_time=7,
@@ -1338,9 +2241,10 @@ class CommandTests(unittest.TestCase):
         ):
             with self.subTest(fragment=fragment):
                 invalid_host = self.make_host(exec_stdout=output)
-                invalid = engine.call_engine(
+                invalid = engine.call_model_server(
                     invalid_host,
                     RENDERED,
+                    GENERATOR,
                     path="/v1/fixture",
                     body={},
                     max_time=7,
@@ -1350,9 +2254,10 @@ class CommandTests(unittest.TestCase):
                 self.assertIn(fragment, invalid.problem.problem)
 
         failed_host = self.make_host(exec_returncode=7)
-        failed = engine.call_engine(
+        failed = engine.call_model_server(
             failed_host,
             RENDERED,
+            GENERATOR,
             path="/v1/fixture",
             body={},
             max_time=7,
@@ -1362,9 +2267,10 @@ class CommandTests(unittest.TestCase):
         self.assertIn("non-zero exit", failed.problem.problem)
 
         unavailable_host = self.make_host(exec_error=OSError("unavailable"))
-        unavailable = engine.call_engine(
+        unavailable = engine.call_model_server(
             unavailable_host,
             RENDERED,
+            GENERATOR,
             path="/v1/fixture",
             body={},
             max_time=7,
@@ -1424,6 +2330,7 @@ printf '%s\n' '{"choices": []}'
                 str(secret),
                 "http://engine.invalid/v1/chat/completions",
                 "7",
+                GENERATOR.key_file_words,
             ]
             result = subprocess.run(
                 command,
@@ -1460,4 +2367,5 @@ printf '%s\n' '{"choices": []}'
                 check=False,
             )
             self.assertEqual(failed.returncode, 99)
+            self.assertIn(GENERATOR.key_file_words, failed.stderr)
             self.assertIn("secret", failed.stderr)

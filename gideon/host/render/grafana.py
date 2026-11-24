@@ -1,35 +1,52 @@
 """Pure Grafana configuration and dashboard rendering."""
 
 import json
-from typing import Final
+from pathlib import PurePosixPath
+from typing import Any, Final
 
+from gideon.host.index.reserve import ALERT_RESERVE_MULTIPLIER
 from gideon.host.ldap import bind_identity
 from gideon.host.render import (
     Artifact,
     RenderInputs,
     VerbatimArtifact,
     substitute_template,
+    template_text,
+    unfilled_placeholder,
 )
 from gideon.host.render.api import API_JOB_NAME, api_enabled
 from gideon.host.render.engine import ENGINE_JOB_NAME
+from gideon.host.render.opensearch import OPENSEARCH_JOB_NAME
+from gideon.host.render.prometheus import DCGM_JOB_NAME
 from gideon.host.render.searxng import SEARXNG_JOB_NAME, search_enabled
-from gideon.host.render.systemd import NIGHTLY_SUITES
+from gideon.host.render.systemd import NIGHTLY_SUITES, ArchivePushServiceArtifact
+from gideon.host.steps.command import INSTALL_HOME
 
 LDAP_TEMPLATE: Final = "grafana/ldap.toml.tmpl"
 DATASOURCES_TEMPLATE: Final = "grafana/provisioning/datasources/datasources.yaml.tmpl"
 DASHBOARDS_TEMPLATE: Final = "grafana/provisioning/dashboards/provider.yaml.tmpl"
-OVERVIEW_TEMPLATE: Final = "grafana/dashboards/overview.json"
+# The Overview's relative path in the rendered tree.
+OVERVIEW_PATH: Final = "grafana/dashboards/overview.json"
+# The source template for the Overview dashboard.
+OVERVIEW_TEMPLATE: Final = OVERVIEW_PATH
 BACKUP_TEMPLATE: Final = "grafana/dashboards/backup.json"
 GPU_TEMPLATE: Final = "grafana/dashboards/gpu.json"
 EVAL_TEMPLATE: Final = "grafana/dashboards/evaluation.json"
+CORPUS_TEMPLATE: Final = "grafana/dashboards/corpus.json"
 CONTACT_POINTS_TEMPLATE: Final = "grafana/provisioning/alerting/contact-points.yaml.tmpl"
 POLICIES_TEMPLATE: Final = "grafana/provisioning/alerting/policies.yaml.tmpl"
 TIME_INTERVALS_TEMPLATE: Final = "grafana/provisioning/alerting/time-intervals.yaml.tmpl"
 RULES_TEMPLATE: Final = "grafana/provisioning/alerting/rules.yaml.tmpl"
+PLUGINS_TEMPLATE: Final = "grafana/provisioning/plugins/plugins.yaml"
 DRIFT_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/driver-drift-rule.yaml.tmpl"
 ENGINE_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/engine-down-rule.yaml.tmpl"
-# The host-unit rule pages on the registry and runner units, which only the
-# build box runs.
+# The selected profile's requires supplies both floors. No pending period:
+# memory moves only at boot and a lost card is not transient. The count yields
+# zero with every card gone, nothing when the exporter is down, leaving that
+# page to Target down alone; both rules keep no data OK.
+PROFILE_FLOOR_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/profile-floor-rules.yaml.tmpl"
+# The host-unit rules page on the registry, runner, and archive push units,
+# which only the build box runs.
 HOST_UNIT_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/host-unit-rule.yaml.tmpl"
 # The search probe's rule: its own template like the two
 # GPU-host rules, rendered only while SearXNG is; "Target down" reads a scrape's
@@ -39,12 +56,53 @@ SEARCH_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/search-probe-rule.y
 # The API probe's rule, rendered while the GPU-only API service is present.
 API_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/api-probe-rule.yaml.tmpl"
 NIGHTLY_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/nightly-run-rules.yaml.tmpl"
+ARCHIVE_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/archive-push-rule.yaml.tmpl"
 # The local break-glass administrator; the password is the generated
 # print-once secret `grafana_admin_password`.
 GRAFANA_ADMIN_USER: Final = "grafana-admin"
 # Where the container sees the rendered boards; the provisioning provider
 # names the same path.
 DASHBOARDS_MOUNT: Final = "/etc/grafana/dashboards"
+# The ingress route and Grafana root URL path.
+GRAFANA_SUB_PATH: Final = "/grafana/"
+# The pinned Grafana frontend's silences route under the sub path, read from
+# the image's bundle; re-read at a Grafana pin bump.
+GRAFANA_SILENCES_ROUTE: Final = "alerting/silences"
+# The Overview panels whose content the render fills, and the sentinel strings
+# the template carries in their place, so the file on disk stays valid JSON.
+START_HERE_TITLE: Final = "Start here"
+BACKUP_SET_AGE_TITLE: Final = "Backup set age"
+BACKUP_PUSH_AGE_TITLE: Final = "Backup push age"
+FILESYSTEMS_FREE_TITLE: Final = "Filesystems free"
+CERTIFICATE_DAYS_LEFT_TITLE: Final = "Certificate days left"
+PASSING_DRILL_AGE_TITLE: Final = "Passing drill age"
+HOST_DETAIL_TITLE: Final = "Host detail"
+CONTAINER_MEMORY_TITLE: Final = "Container memory"
+CONTAINER_SHARE_TITLE: Final = "Container memory share of limit"
+OVERVIEW_SENTINELS: Final = (
+    "start_here",
+    "drill_threshold",
+    "drill_days",
+    "backup_threshold",
+    "backup_hours",
+    "filesystem_percent",
+    "certificate_days",
+    "compose_project",
+)
+# The Overview's home dashboard path inside the container.
+HOME_DASHBOARD_PATH: Final = DASHBOARDS_MOUNT + "/" + PurePosixPath(OVERVIEW_PATH).name
+# The card's relative path under the install home and the public export's
+# repository URL. export_tree_url owns the link shape for the card and page email.
+START_HERE_CARD: Final = "docs/runbooks/start-here.md"
+PUBLIC_REPOSITORY_URL: Final = "https://github.com/TNMD-FDO/GIDEON"
+
+
+def export_tree_url(release: str) -> str:
+    """Return the public export tree's URL at a release."""
+
+    return f"{PUBLIC_REPOSITORY_URL}/blob/v{release}"
+
+
 # These are the maximum gaps permitted by the actual Saturday calendars, not
 # the nominal cadence: 1w is seven days; a 2w run on days 15–21 can miss the
 # next month's first-week Saturday by 21 days; first-week 1m Saturdays can be
@@ -72,6 +130,26 @@ ENGINE_PENDING_PERIOD: Final = "5m"
 # Consecutive starts can be 33 hours apart; 36 hours leaves room for that
 # wait and pages a missed night at about 09:00. This is a starting value.
 NIGHTLY_OVERDUE_SECONDS: Final = 36 * 3600
+# exempt: schedule — the weekly archive push plus one day's grace.
+ARCHIVE_PUSH_OVERDUE_SECONDS: Final = 8 * 86400
+# exempt: schedule — a new upstream notice pages for one full weekly interval.
+UPSTREAM_NOTICE_DAYS: Final = 7
+# exempt: schedule — longer than the notice's window, so its email is sent once.
+UPSTREAM_REPEAT: Final = "8d"
+# exempt: schedule — Grafana's five-day default would forget a sent notice before
+# the repeat ends and send it again.
+NOTIFICATION_LOG_RETENTION: Final = "8d"
+# The lines below set the Overview's colours and their page rules' thresholds.
+# "Backup set overdue" and "Push overdue": a nightly set or push with two
+# hours of grace past the day.
+BACKUP_OVERDUE_SECONDS: Final = 26 * 3600
+# exempt: fixed by rule. "Data volume low" and "Host filesystem low" share
+# this percent floor. The data volume's second line comes from index/reserve.py;
+# the Overview keeps the percent since the second line depends on the record.
+FILESYSTEM_LOW_PERCENT: Final = 15
+# "TLS certificate expiring": two weeks' lead time, since a renewal comes from
+# the office CA.
+CERTIFICATE_EXPIRING_SECONDS: Final = 14 * 86400
 
 
 def drill_overdue_seconds(interval: str) -> int:
@@ -134,7 +212,7 @@ class GrafanaDashboardsProviderArtifact(Artifact):
 
 
 class GrafanaContactPointsArtifact(Artifact):
-    """Provision the page and weekly nudge email contact points."""
+    """Provision the page, nudge, upstream, and heartbeat email contact points."""
 
     name = "grafana-contact-points"
     relative_path = "grafana/provisioning/alerting/contact-points.yaml"
@@ -148,12 +226,13 @@ class GrafanaContactPointsArtifact(Artifact):
             {
                 "recipients": ";".join(inputs.site.alerts.recipients),
                 "short_name": inputs.site.office.short_name,
+                "export_tree_url": export_tree_url(inputs.release),
             },
         )
 
 
 class GrafanaPoliciesArtifact(Artifact):
-    """Provision the page policy, heartbeat route, and weekly nudge route."""
+    """Provision the page policy and its heartbeat, nudge, and upstream routes."""
 
     name = "grafana-policies"
     relative_path = "grafana/provisioning/alerting/policies.yaml"
@@ -161,7 +240,9 @@ class GrafanaPoliciesArtifact(Artifact):
     template_paths = (POLICIES_TEMPLATE,)
 
     def emit(self, inputs: RenderInputs) -> str:
-        return substitute_template(inputs, POLICIES_TEMPLATE, {})
+        return substitute_template(
+            inputs, POLICIES_TEMPLATE, {"upstream_repeat": UPSTREAM_REPEAT}
+        )
 
 
 class GrafanaTimeIntervalsArtifact(Artifact):
@@ -181,7 +262,7 @@ class GrafanaTimeIntervalsArtifact(Artifact):
 
 
 class GrafanaRulesArtifact(Artifact):
-    """Provision the SQL and Prometheus page-class rules."""
+    """Provision page-class rules and the nudge and heartbeat dashboard-class rules."""
 
     name = "grafana-rules"
     relative_path = "grafana/provisioning/alerting/rules.yaml"
@@ -194,13 +275,16 @@ class GrafanaRulesArtifact(Artifact):
         SEARCH_RULE_TEMPLATE,
         API_RULE_TEMPLATE,
         NIGHTLY_RULE_TEMPLATE,
+        ARCHIVE_RULE_TEMPLATE,
+        PROFILE_FLOOR_RULE_TEMPLATE,
     )
 
     def emit(self, inputs: RenderInputs) -> str:
-        # The engine and drift rules are their own templates so the rules file
-        # carries no code: the engine rule on every GPU host, the drift rule
-        # only when host.lock records a tested driver version. A no-GPU host
-        # renders neither; the host-unit rule belongs only to the build box.
+        # The engine, drift, and floor rules are their own templates so the
+        # rules file carries no code: the engine and floor rules on every GPU
+        # host, the drift rule only when host.lock records a tested driver
+        # version. A no-GPU host renders none; the host-unit rule belongs only
+        # to the build box.
         # The nightly run's rules render where its unit does, on a GPU host,
         # each query enumerating the unit's suites so one that never ran
         # still has a series.
@@ -221,6 +305,19 @@ class GrafanaRulesArtifact(Artifact):
             if inputs.no_gpu or driver is None
             else substitute_template(inputs, DRIFT_RULE_TEMPLATE, {"driver": driver})
         )
+        profile_rules = (
+            ""
+            if inputs.no_gpu
+            else substitute_template(
+                inputs,
+                PROFILE_FLOOR_RULE_TEMPLATE,
+                {
+                    "dram_gb": inputs.profile.requires.dram_gb,
+                    "gpu_count": inputs.profile.requires.gpu.count,
+                    "dcgm_job": DCGM_JOB_NAME,
+                },
+            )
+        )
         search_rule = (
             substitute_template(inputs, SEARCH_RULE_TEMPLATE, {"search_job": SEARXNG_JOB_NAME})
             if search_enabled(inputs)
@@ -231,10 +328,12 @@ class GrafanaRulesArtifact(Artifact):
             if api_enabled(inputs.no_gpu)
             else ""
         )
-        # The placeholder's own line ends the block, so the build box's file
-        # keeps today's bytes; every other host carries an empty line there.
+        # The placeholder's own line ends the block; other hosts carry an empty line.
         host_unit_rule = (
-            substitute_template(inputs, HOST_UNIT_RULE_TEMPLATE, {}).removesuffix("\n")
+            substitute_template(
+                inputs, HOST_UNIT_RULE_TEMPLATE,
+                {"archive_unit": PurePosixPath(ArchivePushServiceArtifact.relative_path).name},
+            ).removesuffix("\n")
             if inputs.build_box
             else ""
         )
@@ -251,27 +350,107 @@ class GrafanaRulesArtifact(Artifact):
             if not inputs.no_gpu
             else ""
         )
+        archive_rules = (
+            substitute_template(
+                inputs, ARCHIVE_RULE_TEMPLATE,
+                {"archive_threshold": ARCHIVE_PUSH_OVERDUE_SECONDS},
+            ).removesuffix("\n")
+            if inputs.build_box
+            else ""
+        )
         return substitute_template(
             inputs,
             RULES_TEMPLATE,
             {
                 "drill_threshold": drill_overdue_seconds(inputs.site.backup.drill_interval),
+                "backup_threshold": BACKUP_OVERDUE_SECONDS,
+                "filesystem_percent": FILESYSTEM_LOW_PERCENT,
+                "reserve_multiplier": ALERT_RESERVE_MULTIPLIER,
+                "certificate_threshold": CERTIFICATE_EXPIRING_SECONDS,
+                "certificate_days": CERTIFICATE_EXPIRING_SECONDS // 86400,
                 "search_rules": search_rule,
                 "api_rules": api_rule,
-                "gpu_rules": engine_rule + driver_rule,
+                "gpu_rules": engine_rule + driver_rule + profile_rules,
                 "host_unit_rules": host_unit_rule,
                 "nightly_rules": nightly_rules,
+                "archive_rules": archive_rules,
                 "engine_job": ENGINE_JOB_NAME,
+                "opensearch_job": OPENSEARCH_JOB_NAME,
+                "upstream_notice_days": UPSTREAM_NOTICE_DAYS,
             },
         )
 
 
-GrafanaOverviewArtifact = VerbatimArtifact(
-    name="grafana-overview",
-    relative_path="grafana/dashboards/overview.json",
-    template_path=OVERVIEW_TEMPLATE,
+class GrafanaOverviewArtifact(Artifact):
+    """Render the Overview's board links, page-rule thresholds, and project queries."""
+
+    name = "grafana-overview"
+    relative_path = OVERVIEW_PATH
+    owners = ("grafana",)
+    template_paths = (OVERVIEW_TEMPLATE, BACKUP_TEMPLATE, GPU_TEMPLATE, EVAL_TEMPLATE, CORPUS_TEMPLATE)
+
+    def emit(self, inputs: RenderInputs) -> str:
+        # Defer the compose -> services.grafana -> grafana import cycle.
+        from gideon.host.render.compose import PROJECT_NAME
+
+        document = json.loads(template_text(inputs, OVERVIEW_TEMPLATE))
+        panels = {panel.get("title"): panel for panel in document["panels"]}
+        start = panels.get(START_HERE_TITLE, {}).get("options", {})
+        drill = panels.get(PASSING_DRILL_AGE_TITLE, {})
+        threshold = drill_overdue_seconds(inputs.site.backup.drill_interval)
+        filesystems = panels.get(FILESYSTEMS_FREE_TITLE, {})
+        certificate = panels.get(CERTIFICATE_DAYS_LEFT_TITLE, {})
+        _fill(start, "content", "start_here", start_here_markdown(inputs))
+        _fill(_last_step(drill), "value", "drill_threshold", threshold)
+        _fill(drill, "description", "drill_days", threshold // 86400)
+        for title in (BACKUP_SET_AGE_TITLE, BACKUP_PUSH_AGE_TITLE):
+            card = panels.get(title, {})
+            _fill(_last_step(card), "value", "backup_threshold", BACKUP_OVERDUE_SECONDS)
+            _fill(card, "description", "backup_hours", BACKUP_OVERDUE_SECONDS // 3600)
+        _fill(_last_step(filesystems), "value", "filesystem_percent", FILESYSTEM_LOW_PERCENT)
+        _fill(filesystems, "description", "filesystem_percent", FILESYSTEM_LOW_PERCENT)
+        certificate_days = CERTIFICATE_EXPIRING_SECONDS // 86400
+        _fill(_last_step(certificate), "value", "certificate_days", certificate_days)
+        _fill(certificate, "description", "certificate_days", certificate_days)
+        detail = panels.get(HOST_DETAIL_TITLE, {})
+        memory_cards = {panel.get("title"): panel for panel in detail.get("panels", [])}
+        for title in (CONTAINER_MEMORY_TITLE, CONTAINER_SHARE_TITLE):
+            targets = memory_cards.get(title, {}).get("targets")
+            if not targets:
+                raise unfilled_placeholder(OVERVIEW_TEMPLATE, "compose_project")
+            for target in targets:
+                _fill(target, "expr", "compose_project", PROJECT_NAME)
+        rendered = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+        for name in OVERVIEW_SENTINELS:
+            if f"${name}" in rendered:
+                raise unfilled_placeholder(OVERVIEW_TEMPLATE, name)
+        return rendered
+
+
+def _last_step(panel: dict[str, Any]) -> dict[str, object]:
+    """Return a card's last threshold step, the one its line sits in."""
+
+    steps = panel.get("fieldConfig", {}).get("defaults", {}).get("thresholds", {}).get("steps")
+    return (steps or [{}])[-1]
+
+
+def _fill(holder: dict[str, object], key: str, name: str, value: object) -> None:
+    """Fill one Overview sentinel in place: a whole string takes the typed value, a phrase its text."""
+
+    text = holder.get(key)
+    sentinel = f"${name}"
+    if not isinstance(text, str) or sentinel not in text:
+        raise unfilled_placeholder(OVERVIEW_TEMPLATE, name)
+    holder[key] = value if text == sentinel else text.replace(sentinel, str(value))
+
+
+GrafanaPluginsArtifact = VerbatimArtifact(
+    name="grafana-plugins",
+    relative_path=PLUGINS_TEMPLATE,
+    template_path=PLUGINS_TEMPLATE,
     owners=("grafana",),
 )
+
 
 GrafanaBackupArtifact = VerbatimArtifact(
     name="grafana-backup",
@@ -295,3 +474,42 @@ GrafanaEvalArtifact = VerbatimArtifact(
     owners=("grafana",),
     applies=lambda inputs: not inputs.no_gpu,
 )
+
+# The stores, the worker, and the record exist on every host; the embed cards
+# read nothing where no embedding server runs.
+GrafanaCorpusArtifact = VerbatimArtifact(
+    name="grafana-corpus",
+    relative_path="grafana/dashboards/corpus.json",
+    template_path=CORPUS_TEMPLATE,
+    owners=("grafana",),
+)
+
+# The dashboard artifacts linked from the Overview, in display order.
+FRONT_DOOR_BOARDS: Final = (
+    GrafanaBackupArtifact,
+    GrafanaGpuArtifact,
+    GrafanaEvalArtifact,
+    GrafanaCorpusArtifact,
+)
+
+
+def start_here_markdown(inputs: RenderInputs) -> str:
+    """Build the Overview's links to available boards and the start-here card."""
+
+    links = []
+    for board in FRONT_DOOR_BOARDS:
+        if board.applies(inputs):
+            dashboard = json.loads(template_text(inputs, board.template_paths[0]))
+            links.append(f"- [{dashboard['title']}]({GRAFANA_SUB_PATH}d/{dashboard['uid']})")
+    card_url = f"{export_tree_url(inputs.release)}/{START_HERE_CARD}"
+    paragraphs = (
+        # One paragraph: the panel's fixed height holds every line only so.
+        "On the box, run `gideon status` for what needs attention now. "
+        "Before planned work, [silence the rule that would page]"
+        f"({GRAFANA_SUB_PATH}{GRAFANA_SILENCES_ROUTE}).",
+        "The other boards on this host:",
+        "\n".join(links),
+        f"The start-here card: `{INSTALL_HOME / START_HERE_CARD}` on the box, "
+        f'or <a href="{card_url}" target="_blank">in the public export at this release</a>.',
+    )
+    return "\n\n".join(paragraphs)

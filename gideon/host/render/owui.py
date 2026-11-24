@@ -18,10 +18,20 @@ import yaml  # type: ignore[import-untyped]
 
 from gideon.host.images import NO_PROXY_LOCAL
 from gideon.host.ldap import bind_identity, filter_value
-from gideon.host.models import ModelPin
-from gideon.host.render import Artifact, RenderInputs, template_text
-from gideon.host.render.api import API_SECRET_NAME, API_SERVICE_NAME, api_base_url
+from gideon.host.render import Artifact, RenderInputs
+from gideon.host.render.api import (
+    API_INSTRUCTION_PATH,
+    API_SECRET_NAME,
+    API_SERVICE_NAME,
+    api_base_url,
+    api_enabled,
+)
 from gideon.host.render.proxy import PROXY_AUTH_NAME, proxy_environment_values
+from gideon.host.render.qdrant import (
+    QDRANT_READ_ONLY_SECRET_NAME,
+    QDRANT_SERVICE_NAME,
+    qdrant_rest_url,
+)
 from gideon.host.render.searxng import (
     SEARXNG_SERVICE_NAME,
     search_enabled,
@@ -35,27 +45,9 @@ PERMISSIONS_TEMPLATE: Final = "open-webui/permissions.yaml"
 # one template beside the permission set; the office supplies its name and
 # nothing else.
 GENERAL_TEMPLATE: Final = "open-webui/general.yaml"
-# The branch gate's source (docs/frontend-contract.md §2 row 8): an
-# inlet-only global Function the frontend runs and the tests import by path,
-# rendered verbatim as a manifest Function on every host, refusing a user-role
-# request on a model row that is not a preset.
-BRANCH_GATE_TEMPLATE: Final = "open-webui/functions/branch_gate.py"
-# Effectively permanent: chat rows, URLs, and the default-model value name it.
-# Prefixed like other GIDEON-owned ids, so every GIDEON-owned id starts the
-# same way.
-GENERAL_PRESET_ID: Final = "gideon-general"
-# Effectively permanent: the frontend contract names it; the hyphen-safe
-# prefix follows the Function id rule. The frontend sorts Filters by priority
-# and id; without Valves this one gets priority 0. Since cutover, it is the
-# only global inlet the frontend runs.
-BRANCH_GATE_ID: Final = "gideon-branch-gate"
-BRANCH_GATE_NAME: Final = "GIDEON branch gate"
-# Release text shown on the frontend's Functions page beside the record.
-BRANCH_GATE_DESCRIPTION: Final = (
-    "The branch gate refuses a user's request to any model that is not one of "
-    "GIDEON's branches, such as the hidden base model, and sends the user to General. Global on "
-    "every model; pushed by gideon apply, which reverts any edit made here."
-)
+# Effectively permanent: chat rows, URLs, the service's listing, and the
+# default-model value name the frontend's row on this id.
+GENERAL_MODEL_ID: Final = "gideon-general"
 # General carries no Filter since the cutover: the citation stamp is the
 # service's.  The key is kept and rendered empty rather than dropped, so the
 # push overwrites a live attachment whether the sync route merges `meta` or
@@ -68,11 +60,14 @@ GENERAL_FILTER_IDS: Final[tuple[str, ...]] = ()
 # no bypass. This exact entry admits the one GET and leaves the export twin,
 # deletes, and arena configuration under the evaluations router out.
 FEEDBACK_LIST_ROUTE: Final[str] = "/api/v1/evaluations/feedbacks/list"
+# This exact path admits the banner list's read and set alone. Its parent
+# prefix would admit config import and export.
+BANNERS_ROUTE: Final[str] = "/api/v1/configs/banners"
 ALLOWED_ENDPOINTS: Final[tuple[str, ...]] = (
     # Prefixes, not just the sync paths: the admin key lists Functions and
     # models before each desired-state sync so removals are reported by id;
     # role gating still refuses the eval identity every admin-only listing.
-    # The feedback list route alone is an exact path, not a prefix.
+    # The feedback list and banner routes are exact paths.
     "/api/v1/functions",
     "/api/v1/models",
     "/api/v1/groups",
@@ -82,8 +77,10 @@ ALLOWED_ENDPOINTS: Final[tuple[str, ...]] = (
     "/api/chat/completions",
     "/api/models",
     FEEDBACK_LIST_ROUTE,
+    BANNERS_ROUTE,
 )
 SERVICE_GROUP: Final = "gideon-service"
+OWUI_COLLECTION_PREFIX: Final[str] = "owui"
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +106,7 @@ OWUI_SECRET_NAMES: Final[tuple[str, ...]] = (
     "postgres_openwebui_password",
     "gideon_admin_password",
     API_SECRET_NAME,
+    QDRANT_READ_ONLY_SECRET_NAME,
 )
 # The pinned frontend shows this once per chat while the search toggle stays
 # on.
@@ -163,41 +161,29 @@ _WORKSPACE_ACCESS_FLAGS: Final[frozenset[str]] = frozenset(
     {"models", "knowledge", "prompts", "tools", "skills"}
 )
 
-# The base model's own record disables built-in tools because the frontend
-# attaches them to every UI turn unless the model's record says no, and the
-# engine has no tool-call parser. A bare base model has no rig for any other
-# capability either: all are off, including `terminal`, which also attaches
-# tools. Display-only capabilities (citations, status_updates, usage) are
-# deliberately absent, so the frontend keeps its own defaults. Every key is
-# the pinned frontend's name.
-BASE_MODEL_CAPABILITIES: Final[Mapping[str, bool]] = {
-    "builtin_tools": False,
-    "file_upload": False,
-    "file_context": False,
-    "vision": False,
-    "memory": False,
-    "code_interpreter": False,
-    "image_generation": False,
-    "web_search": False,
-    "terminal": False,
-}
-
 # General's capabilities: web search and file context on, the other seven off.
 # The pinned middleware runs its files handler only under the record's
 # `file_context`; the search handler's loaded pages are
 # files, and that handler is the only step that applies the citation template
 # to them, so this flag makes the loaded pages available whole in context.
 # `file_upload: false` keeps attachments out and `builtin_tools: false` keeps
-# file tools out; the base record is unchanged.
-# A preset inherits its connection from the base but no capability, so it needs
-# its own set. With no `defaultFeatureIds`, an enabled capability is offered
+# file tools out, since the engine has no tool-call parser. With no
+# `defaultFeatureIds`, an enabled capability is offered
 # but off for every new chat, and `memory: false` on the record forces memory
 # off for every user regardless of the frontend's defaults or personal
-# settings. `terminal` stays off beside `builtin_tools`.
+# settings. `terminal` stays off beside `builtin_tools` because it also
+# attaches tools. Display-only capabilities are absent, leaving the frontend's
+# own defaults in place.
 GENERAL_CAPABILITIES: Final[Mapping[str, bool]] = {
-    **BASE_MODEL_CAPABILITIES,
-    "web_search": True,
+    "builtin_tools": False,
+    "file_upload": False,
     "file_context": True,
+    "vision": False,
+    "memory": False,
+    "code_interpreter": False,
+    "image_generation": False,
+    "web_search": True,
+    "terminal": False,
 }
 
 # No suggestion cards on General's new-chat screen (exempt: policy toggles).
@@ -217,23 +203,17 @@ GENERAL_SUGGESTION_PROMPTS: Final[tuple[Mapping[str, str], ...]] = ()
 # other gated paths sit behind capabilities that are off.
 GENERAL_FUNCTION_CALLING: Final[str] = "legacy"
 
-# The pinned frontend enforces read access on every hop of a preset's base
-# chain at generation time — a base model with no row is admin-only, one with
-# a row needs a grant the caller passes — so a base the users cannot read
-# makes every preset over it answer "Model not found" for a `user`-role
-# account. The base model's record therefore carries the public-read grant.
-# The client-side `meta.hidden` rule keeps it out of the selector and default
-# selection, but the API still lists it to a signed-in user, who cannot mint a
-# key.
-BASE_MODEL_HIDDEN: Final[bool] = True
-
-# Both model and Function sync forms carry these row fields. The server
+# Model sync forms carry these row fields. The server
 # replaces the owner with the syncing admin's id and the update time with its
 # clock, while it stores the creation time verbatim. Shared placeholders keep
 # both deterministic.
 SYNC_ROW_USER_ID: Final[str] = BREAK_GLASS.username
 SYNC_ROW_CREATED_AT: Final[int] = 0
 SYNC_ROW_UPDATED_AT: Final[int] = 0
+
+# The banner route requires a timestamp. The page ignores it, so a fixed
+# value keeps comparisons exact.
+BANNER_TIMESTAMP: Final[int] = 0
 
 # A grant entry in the sync payload must carry an id, a resource type, a
 # resource id, and a creation time the server discards, keeping only the
@@ -246,7 +226,7 @@ MODEL_GRANT_CREATED_AT: Final[int] = 0
 
 @dataclass(frozen=True, slots=True)
 class GeneralTexts:
-    """The three release texts used by General's preset record."""
+    """The three release texts for General's preset and service instruction."""
 
     name: str
     description: str
@@ -330,6 +310,12 @@ def general_texts(inputs: RenderInputs) -> GeneralTexts:
     return GeneralTexts(**values)
 
 
+def general_instruction_text(inputs: RenderInputs) -> str:
+    """Render General's system prompt with one trailing newline."""
+
+    return general_texts(inputs).system_prompt + "\n"
+
+
 def _permission_environment(tree: Mapping[str, Mapping[str, bool]]) -> dict[str, str]:
     environment: dict[str, str] = {}
     for section, leaves in tree.items():
@@ -340,22 +326,13 @@ def _permission_environment(tree: Mapping[str, Mapping[str, bool]]) -> dict[str,
     return environment
 
 
-def _generator_model(inputs: RenderInputs) -> ModelPin:
-    generator = inputs.profile.model("generator")
-    if generator is None:
-        raise ValueError(
-            f"Cannot render Compose: profile {inputs.profile.name} has no generator model. "
-            "Add the generator model to models.lock, then re-run render."
-        )
-    return generator
-
-
 def owui_environment(
     inputs: RenderInputs,
     *,
     engine: bool = True,
     search: bool = True,
     directory: bool = True,
+    store: bool = True,
 ) -> Mapping[str, str]:
     """Return the non-secret Compose environment for Open WebUI.
 
@@ -364,6 +341,8 @@ def owui_environment(
     service to reach. ``search`` and ``directory`` false render the search
     switch and ``ENABLE_LDAP`` off with no search or LDAP keys whatever the
     site says — the ``gideon-ci`` sibling, which has neither.
+    ``store`` false leaves the image's own vector-store settings in place for
+    a project without Qdrant.
     """
 
     ldap = inputs.site.auth.ldap
@@ -426,17 +405,48 @@ def owui_environment(
         # This governs the search path and the attach route's HTML branch;
         # General uses neither vectors nor embeddings.
         "BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL": "true",
+        # The pinned frontend loads an in-process SentenceTransformer at start
+        # for any non-empty model name, the image's baked default among them,
+        # fetching it from the hub with its update check on. An empty name
+        # makes get_ef import and load nothing, so a flipped bypass fails at
+        # its first embedding with the frontend's own message instead of
+        # writing 384-dimension vectors the store refuses. The hub switch, the
+        # one the model servers carry in models.lock, closes every remaining
+        # huggingface_hub path (whisper's retry among them) without
+        # OFFLINE_MODE's wider reach. The engine key keeps its default, the
+        # in-process engine, so nothing points the frontend at gideon-embed.
+        "RAG_EMBEDDING_MODEL": "",
+        "HF_HUB_OFFLINE": "1",
         "STORAGE_PROVIDER": "local",
         "ENABLE_OLLAMA_API": "false",
         "ENABLE_OPENAI_API": "false",
     }
+    if store:
+        # With this prefix and multitenancy on, the client names exactly five
+        # shared collections: owui_memories, owui_knowledge, owui_files,
+        # owui_web-search, and owui_hash-based. Every point carries a tenant_id
+        # equal to the frontend's own collection name, and a collection comes
+        # into being at the first write of its kind and by nothing else. The
+        # frontend's key is the store's read-only key, so every such write is
+        # refused. Multitenancy on and gRPC off are the pinned tag's defaults,
+        # rendered so a pin bump cannot move the layout or the transport.
+        # QDRANT_ON_DISK, QDRANT_HNSW_M, and QDRANT_GRPC_PORT are read only at
+        # a collection's creation or over gRPC, and QDRANT_TIMEOUT stays as
+        # shipped.
+        environment.update(
+            {
+                "VECTOR_DB": "qdrant",
+                "QDRANT_URI": qdrant_rest_url(),
+                "QDRANT_COLLECTION_PREFIX": OWUI_COLLECTION_PREFIX,
+                "ENABLE_QDRANT_MULTITENANCY_MODE": "true",
+                "QDRANT_PREFER_GRPC": "false",
+            }
+        )
     if connected:
-        generator = _generator_model(inputs)
         # One Chat Completions connection, discovered from the service's model
         # list. Leaving out OPENAI_API_CONFIGS keeps the request shape Chat
-        # Completions and uses live model discovery. The generator remains the
-        # task model, with follow-ups and autocomplete off. The key rides the
-        # env file.
+        # Completions and uses live model discovery. General is the task model,
+        # with follow-ups and autocomplete off. The key rides the env file.
         environment.update(
             {
                 "ENABLE_OPENAI_API": "true",
@@ -445,7 +455,7 @@ def owui_environment(
                 # form is unused, and the service reads the email header as its
                 # source identity.
                 "ENABLE_FORWARD_USER_INFO_HEADERS": "true",
-                "TASK_MODEL_EXTERNAL": generator.serve.served_name,
+                "TASK_MODEL_EXTERNAL": GENERAL_MODEL_ID,
                 "ENABLE_TITLE_GENERATION": "true",
                 "ENABLE_TAGS_GENERATION": "true",
                 "ENABLE_SEARCH_QUERY_GENERATION": "true",
@@ -466,12 +476,11 @@ def owui_environment(
                 # serves it as `default_models` to a signed-in caller, and a new
                 # chat takes it after a `?model=` parameter, a folder's pins,
                 # and the user's own default, and before its fallback to the
-                # first visible model; every path but the parameter skips a
-                # hidden model.  Rendered where General's record is (a connected
+                # first visible model. Rendered where General's record is (a connected
                 # GPU host).  A panel edit lives in the process's memory until
                 # the frontend next starts, which apply causes only when a
                 # frontend-owned file changed.
-                "DEFAULT_MODELS": GENERAL_PRESET_ID,
+                "DEFAULT_MODELS": GENERAL_MODEL_ID,
             }
         )
     if searching:
@@ -516,14 +525,22 @@ def owui_environment(
             # The pinned frontend's evaluation arena (anonymous chatbots,
             # votes, a leaderboard) is on by default and offered to admins
             # alone; an arena turn draws a model at random from the
-            # process-wide cache with no access or hidden check, so on this
-            # box it could answer from the bare base model with no system
-            # prompt.  A feature outside the evaluation harness and General's
+            # process-wide cache, where General is the only candidate here.
+            # A feature outside the evaluation harness and General's
             # feature list, off for every role on every host (exempt: policy
             # toggles).  The Admin → Evaluations page stays.
             "ENABLE_EVALUATION_ARENA_MODELS": "false",
+            # Notes and Calendar default on in the pinned frontend. Turning
+            # both off hides their controls for admins too, removes the
+            # composer's attach-a-note item, and closes the calendar routes
+            # for every role. Channels defaults off and is set explicitly so a
+            # pin bump cannot enable it. Folders stays on with its shipped
+            # ENABLE_FOLDERS default. exempt: policy toggles.
+            "ENABLE_NOTES": "false",
+            "ENABLE_CALENDAR": "false",
+            "ENABLE_CHANNELS": "false",
             # No egress off the allowlist and no self-update nudge: releases are
-            # digest-pinned, so the frontend never phones home for versions.
+            # digest-pinned, so the frontend never phones home for versions or models.
             "ENABLE_VERSION_UPDATE_CHECK": "false",
             "CONTENT_SECURITY_POLICY": CONTENT_SECURITY_POLICY,
             "TZ": inputs.site.office.timezone,
@@ -560,30 +577,10 @@ def owui_environment(
             no_proxy += f",{API_SERVICE_NAME}"
         if searching:
             no_proxy += f",{SEARXNG_SERVICE_NAME}"
+        if store:
+            no_proxy += f",{QDRANT_SERVICE_NAME}"
         environment["NO_PROXY"] = no_proxy
     return environment
-
-
-def base_model_record(inputs: RenderInputs) -> Mapping[str, object]:
-    """Build the GPU host's desired record for the discovered base model.
-
-    Readable by every verified user (the base hop of General's access check)
-    and hidden from the selector — see ``BASE_MODEL_HIDDEN``.
-    """
-
-    served_name = _generator_model(inputs).serve.served_name
-    return {
-        "id": served_name,
-        "user_id": SYNC_ROW_USER_ID,
-        "base_model_id": None,
-        "name": served_name,
-        "params": {},
-        "meta": {"hidden": BASE_MODEL_HIDDEN, "capabilities": dict(BASE_MODEL_CAPABILITIES)},
-        "access_grants": [dict(public_read_grant(served_name))],
-        "is_active": True,
-        "updated_at": SYNC_ROW_UPDATED_AT,
-        "created_at": SYNC_ROW_CREATED_AT,
-    }
 
 
 def public_read_grant(model_id: str) -> Mapping[str, object]:
@@ -606,28 +603,25 @@ def public_read_grant(model_id: str) -> Mapping[str, object]:
 
 
 def general_preset_record(inputs: RenderInputs) -> Mapping[str, object]:
-    """Build General's desired preset row over the selected generator."""
+    """Build General's row on the model discovered from its own service."""
 
-    generator = _generator_model(inputs)
     texts = general_texts(inputs)
-    # The frontend reads a preset's params from its own record and stores its
-    # grants as principal, principal id, and permission triples.
+    # The frontend reads this baseless row by its public-read grant and applies
+    # its params to the discovered service model. General's instruction belongs
+    # to the service, so the frontend splices none.
     return {
-        "id": GENERAL_PRESET_ID,
+        "id": GENERAL_MODEL_ID,
         "user_id": SYNC_ROW_USER_ID,
-        "base_model_id": generator.serve.served_name,
+        "base_model_id": None,
         "name": texts.name,
-        "params": {
-            "system": texts.system_prompt,
-            "function_calling": GENERAL_FUNCTION_CALLING,
-        },
+        "params": {"function_calling": GENERAL_FUNCTION_CALLING},
         "meta": {
             "description": texts.description,
             "capabilities": dict(GENERAL_CAPABILITIES),
             "suggestion_prompts": [dict(prompt) for prompt in GENERAL_SUGGESTION_PROMPTS],
             "filterIds": list(GENERAL_FILTER_IDS),
         },
-        "access_grants": [dict(public_read_grant(GENERAL_PRESET_ID))],
+        "access_grants": [dict(public_read_grant(GENERAL_MODEL_ID))],
         "is_active": True,
         "updated_at": SYNC_ROW_UPDATED_AT,
         "created_at": SYNC_ROW_CREATED_AT,
@@ -635,14 +629,14 @@ def general_preset_record(inputs: RenderInputs) -> Mapping[str, object]:
 
 
 def owui_secret_names(
-    inputs: RenderInputs, *, directory: bool = True
+    inputs: RenderInputs, *, directory: bool = True, store: bool = True
 ) -> tuple[str, ...]:
     """The secret names the frontend's env file reads on this host, in emit order.
 
     The one declaration the emitter and the consumer map share: the LDAP bind
     password, the frontend's database password, the break-glass password, the
-    service's key while the marker is absent, and the proxy credential when the
-    inputs carry it.
+    service's key while the marker is absent, the store's read-only key when
+    ``store`` is true, and the proxy credential when the inputs carry it.
     """
 
     names = ["postgres_openwebui_password", "gideon_admin_password"]
@@ -650,6 +644,8 @@ def owui_secret_names(
         names.insert(0, "ldap_bind_password")
     if not inputs.no_gpu:
         names.append(API_SECRET_NAME)
+    if store:
+        names.append(QDRANT_READ_ONLY_SECRET_NAME)
     # The proxy helper reads the credential only under a configured proxy, so a
     # leftover credential file with the proxy off is carried by nothing.
     if inputs.site.egress_proxy and PROXY_AUTH_NAME in inputs.secrets:
@@ -658,9 +654,9 @@ def owui_secret_names(
 
 
 def owui_secret_environment(
-    inputs: RenderInputs, *, directory: bool = True
+    inputs: RenderInputs, *, directory: bool = True, store: bool = True
 ) -> Mapping[str, str]:
-    """Return raw env-file values, including the service key for GPU hosts."""
+    """Return raw env-file values, including service and store keys when enabled."""
 
     def required(name: str) -> str:
         value = inputs.secrets.get(name)
@@ -668,7 +664,7 @@ def owui_secret_environment(
             raise ValueError(f"Render secret is missing: {name}.")
         return value
 
-    names = owui_secret_names(inputs, directory=directory)
+    names = owui_secret_names(inputs, directory=directory, store=store)
     values: dict[str, str] = {
         "DATABASE_URL": (
             "postgresql://openwebui:"
@@ -681,6 +677,8 @@ def owui_secret_environment(
         values = {"LDAP_APP_PASSWORD": required("ldap_bind_password"), **values}
     if API_SECRET_NAME in names:
         values["OPENAI_API_KEYS"] = required(API_SECRET_NAME)
+    if QDRANT_READ_ONLY_SECRET_NAME in names:
+        values["QDRANT_API_KEY"] = required(QDRANT_READ_ONLY_SECRET_NAME)
     values.update(proxy_environment_values(inputs))
     return values
 
@@ -696,8 +694,8 @@ class OwuiEnvArtifact(Artifact):
 
     The frontend reads passwords and API keys from its environment only, so
     this file carries the LDAP bind password, database URL, break-glass
-    password, and — on a GPU host — the service's key, which the frontend pairs
-    with its one base URL.
+    password, the store's read-only key, and — on a GPU host — the service's
+    key, which the frontend pairs with its one base URL.
     """
 
     name = "open-webui-env"
@@ -728,66 +726,12 @@ def _manifest_group(name: str, membership: str, permissions: Mapping[str, Mappin
     }
 
 
-def _function_row(
-    inputs: RenderInputs,
-    template: str,
-    identifier: str,
-    name: str,
-    description: str,
-    is_global: bool,
-) -> Mapping[str, object]:
-    """Build one Filter's row in the pinned Functions sync form.
-
-    The sync execs the content and stores `type`, `is_active`, and `is_global`
-    from the payload — both flags default to false when omitted — while it
-    overwrites the owner and the update time and stores the creation time
-    verbatim. A falsy `valves` is stored as none and read back as an empty
-    mapping, which is the row's state for a Filter that defines no Valves. The
-    content is compiled first so a broken edit refuses at render, before sync.
-    """
-
-    content = template_text(inputs, template)
-    try:
-        compile(content, template, "exec")
-    except SyntaxError as exc:
-        line = exc.lineno if exc.lineno is not None else "unknown"
-        raise ValueError(
-            f"Render template {template} has a syntax error on line {line}: {exc.msg}."
-        ) from exc
-    return {
-        "id": identifier,
-        "user_id": SYNC_ROW_USER_ID,
-        "name": name,
-        "type": "filter",
-        "content": content,
-        "meta": {"description": description},
-        "valves": {},
-        "is_active": True,
-        "is_global": is_global,
-        "updated_at": SYNC_ROW_UPDATED_AT,
-        "created_at": SYNC_ROW_CREATED_AT,
-    }
-
-
-def branch_gate_function(inputs: RenderInputs) -> Mapping[str, object]:
-    """Build the global branch gate row."""
-
-    return _function_row(
-        inputs,
-        BRANCH_GATE_TEMPLATE,
-        BRANCH_GATE_ID,
-        BRANCH_GATE_NAME,
-        BRANCH_GATE_DESCRIPTION,
-        True,
-    )
-
-
 class ApplyManifestArtifact(Artifact):
     """Render the desired Open WebUI groups, identities, and sync sets.
 
-    The model set holds the base model's own record and General's preset only
-    on a GPU host. Both follow the service's presence, which the no-GPU marker
-    controls. The branch gate rides every host.
+    The model set holds General's baseless record on a GPU host. The empty
+    functions key remains so the desired-state sync removes old or hand-added
+    Functions on every host.
     """
 
     name = "open-webui-manifest"
@@ -795,7 +739,6 @@ class ApplyManifestArtifact(Artifact):
     template_paths = (
         PERMISSIONS_TEMPLATE,
         GENERAL_TEMPLATE,
-        BRANCH_GATE_TEMPLATE,
     )
 
     def emit(self, inputs: RenderInputs) -> str:
@@ -830,11 +773,31 @@ class ApplyManifestArtifact(Artifact):
         document: Mapping[str, Any] = {
             "groups": groups,
             "identities": identities,
-            "functions": [branch_gate_function(inputs)],
+            "functions": [],
             "models": (
                 []
                 if inputs.no_gpu
-                else [base_model_record(inputs), general_preset_record(inputs)]
+                else [general_preset_record(inputs)]
             ),
         }
         return dump(document)
+
+
+class ApiInstructionArtifact(Artifact):
+    """Render General's text, owned by the API so its change recreates that service."""
+
+    name = "api-instruction"
+    relative_path = API_INSTRUCTION_PATH
+    mode = 0o644
+    owners = (API_SERVICE_NAME,)
+    template_paths = (GENERAL_TEMPLATE,)
+
+    def applies(self, inputs: RenderInputs) -> bool:
+        """Emit the instruction only where the API service runs."""
+
+        return api_enabled(inputs.no_gpu)
+
+    def emit(self, inputs: RenderInputs) -> str:
+        """Emit General's rendered instruction for the mounted service file."""
+
+        return general_instruction_text(inputs)

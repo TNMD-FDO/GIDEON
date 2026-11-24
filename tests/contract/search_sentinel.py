@@ -1,10 +1,14 @@
 """Prove the search sentinel does not enter the stack's retained logs.
 
 This self-hosted contract builds a throwaway Postgres, Open WebUI, SearXNG,
-and standard-library stub stack from the image mirror, drives five managed
-turns with fresh sentinels, and counts matches in every container journal and
-the frontend audit file.  It runs with the system Python and redirects only
-the product secret directory into the temporary stack.
+and standard-library stub stack from the image mirror. It checks the frontend's
+image policy, the loaded engines, and the absence of plugins and rule-list
+fetches, with controls for the engine and plugin checks. It then drives seven
+ordered managed turns with fresh sentinels and counts matches in every
+container journal and the frontend audit file. It runs with the system Python
+and redirects only the product secret directory into the temporary stack.
+The run takes the shared contract lock (bounded by ``GIDEON_CONTRACT_LOCK_WAIT``),
+clears both throwaway projects before startup, and holds the lock through teardown.
 """
 
 import http.client
@@ -19,12 +23,15 @@ import tempfile
 import time
 import unittest
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import stackguard
 
 import gideon.host.secrets as secret_files
 from gideon.host import owui, owuiturn, stores
@@ -32,26 +39,29 @@ from gideon.host.images import load_image_lock, parse_registry, reference
 from gideon.host.lock import load_host_lock
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
 from gideon.host.render import ARTIFACTS, RenderInputs
-from gideon.host.render.compose import OWUI_COMMAND
 from gideon.host.render.facts import HostFacts
 from gideon.host.render.owui import (
     ALLOWED_ENDPOINTS,
     AUDIT_LOG_FILE,
     EVAL_IDENTITY,
     EVAL_PASSWORD_SECRET,
-    GENERAL_PRESET_ID,
+    GENERAL_MODEL_ID,
     owui_environment,
 )
 from gideon.host.render.searxng import (
+    SEARXNG_ENGINE_LOGGER_PREFIX,
     SEARXNG_NETWORK_LOGGER,
     SearxngLoggingArtifact,
+    SearxngSettingsArtifact,
     searxng_logging_document,
     searxng_query_url,
     searxng_secret_environment,
     searxng_settings_document,
 )
+from gideon.host.render.services import declared_sources
+from gideon.host.render.services.open_webui import OWUI_COMMAND
 from gideon.host.render.yamlout import dump
-from gideon.host.site import load_site
+from gideon.host.site import WEB_ENGINE_VALUES, load_site
 from gideon.host.sysio import RealHost
 
 MANIFEST = ROOT / "tests/fixtures/render/example/open-webui/manifest.yaml"
@@ -65,6 +75,8 @@ HEALTHY_ATTEMPTS = 60
 READY_ATTEMPTS = 90
 FRONTEND_STANDIN_URL = "http://stub:8000/searxng/search"
 CONTROL_LOG_LEVEL = "WARNING"
+RULE_LIST_MARKER = "TRACKER_PATTERNS"
+REMOVER_PLUGIN_ID = "tracker_url_remover"
 
 # These are the interpolation keys supplied by the rendered frontend posture
 # in the sentinel Compose file.  The frontend command rides the same derivation
@@ -75,6 +87,9 @@ FRONTEND_ENV_KEYS: tuple[str, ...] = (
     "DEFAULT_MODELS",
     "ENABLE_FORWARD_USER_INFO_HEADERS",
     "BYPASS_EMBEDDING_AND_RETRIEVAL",
+    "RAG_EMBEDDING_MODEL",
+    "HF_HUB_OFFLINE",
+    "ENABLE_VERSION_UPDATE_CHECK",
     "GLOBAL_LOG_LEVEL",
     "AUDIT_LOG_LEVEL",
     "AUDIT_LOGS_FILE_PATH",
@@ -110,6 +125,7 @@ FRONTEND_ENV_KEYS: tuple[str, ...] = (
 LOG_SOURCES: tuple[tuple[str, str, str | None], ...] = (
     ("open-webui", "open-webui", None),
     ("searxng", "searxng", None),
+    ("searxng-rendered", "searxng-rendered", None),
     ("postgres", "postgres", None),
     ("stub", "stub", None),
     ("audit", "open-webui", AUDIT_LOG_FILE),
@@ -154,21 +170,25 @@ def render_inputs() -> RenderInputs:
             "postgres_openwebui_password": "p@ss/word",
             "gideon_admin_password": "admin-password",
             "engine_api_key": "engine-api-key",
+            "embed_api_key": "embed-api-key",
             "gideon_api_key": "gideon-api-key",
             "searxng_secret_key": "searxng-secret-key",
+            "qdrant_api_key": "qdrant-api-key",
+            "qdrant_read_only_api_key": "qdrant-read-only-api-key",
         },
         checkout="/opt/gideon",
-        api_sources_digest="sha256:" + "0" * 64,
+        source_digests=dict.fromkeys(declared_sources(), "sha256:" + "0" * 64),
     )
 
 
-def _manifest_base_model_id(manifest: Mapping[str, object]) -> str:
+def _manifest_model_id(manifest: Mapping[str, object]) -> str:
     models = manifest.get("models")
-    assert isinstance(models, list) and models
-    base = models[0]
-    assert isinstance(base, Mapping)
-    identifier = base.get("id")
-    assert isinstance(identifier, str) and identifier
+    assert isinstance(models, list) and len(models) == 1
+    general = models[0]
+    assert isinstance(general, Mapping)
+    assert general.get("base_model_id") is None
+    identifier = general.get("id")
+    assert isinstance(identifier, str) and identifier == GENERAL_MODEL_ID
     return identifier
 
 
@@ -182,6 +202,93 @@ def _control_logging_text() -> str:
     return json.dumps(document, indent=2, sort_keys=True) + "\n"
 
 
+def _control_settings_text(inputs: RenderInputs) -> str:
+    """The rendered settings with the last site engine marked inactive."""
+
+    document = dict(searxng_settings_document(inputs))
+    raw_engines = document.get("engines")
+    assert isinstance(raw_engines, list) and raw_engines
+    engines = [dict(entry) for entry in raw_engines]
+    engines[-1]["inactive"] = True
+    document["engines"] = engines
+    return dump(document)
+
+
+def _plugin_control_settings_text(inputs: RenderInputs) -> str:
+    """Remove the explicit plugin mapping so the image uses its shipped plugins."""
+
+    document = dict(searxng_settings_document(inputs))
+    assert "plugins" in document, "rendered SearXNG settings must include plugins"
+    del document["plugins"]
+    return dump(document)
+
+
+def _stub_settings_document(inputs: RenderInputs) -> dict[str, object]:
+    """The rendered defaults with the JSON and Bing engines repointed at the stub."""
+
+    document = dict(searxng_settings_document(inputs))
+    document["use_default_settings"] = {"engines": {"keep_only": []}}
+    # enable_http: SearXNG's engine default refuses a plain-HTTP engine URL
+    # (curl_cffi's InvalidSchema before any request leaves), and the stub
+    # serves plain HTTP on the Compose network.
+    document["engines"] = [
+        {
+            "name": "stub-json",
+            "engine": "json_engine",
+            "shortcut": "sj",
+            "enable_http": True,
+            "search_url": "http://stub:8000/json?q={query}",
+            "url_query": "url",
+            "title_query": "title",
+            "content_query": "content",
+        },
+        {
+            "name": "bing",
+            "engine": "bing",
+            "shortcut": "bi",
+            "enable_http": True,
+            "base_url": "http://stub:8000",
+        },
+    ]
+    return document
+
+
+def _brave_settings_text(inputs: RenderInputs) -> str:
+    """The stub settings plus the shipped Brave engine at its own stub route."""
+
+    document = _stub_settings_document(inputs)
+    raw_engines = document["engines"]
+    assert isinstance(raw_engines, list)
+    document["engines"] = [
+        *(dict(entry) for entry in raw_engines),
+        {
+            "name": "brave",
+            "engine": "brave",
+            "shortcut": "br",
+            "time_range_support": True,
+            "paging": True,
+            "categories": ["general", "web"],
+            "brave_category": "search",
+            "enable_http": True,
+            "base_url": "http://stub:8000/brave/",
+        },
+    ]
+    return dump(document)
+
+
+def _engine_control_logging_text() -> str:
+    """The rendered logging document without the allowed engines' logger levels."""
+
+    document = dict(searxng_logging_document())
+    raw_loggers = document.get("loggers")
+    assert isinstance(raw_loggers, Mapping)
+    engine_loggers = {f"{SEARXNG_ENGINE_LOGGER_PREFIX}{name}" for name in WEB_ENGINE_VALUES}
+    document["loggers"] = {
+        name: dict(value) for name, value in raw_loggers.items() if name not in engine_loggers
+    }
+    return json.dumps(document, indent=2, sort_keys=True) + "\n"
+
+
 class ContractHost(RealHost):
     """The real host with ownership changes suppressed for temp files."""
 
@@ -192,7 +299,8 @@ class ContractHost(RealHost):
 class SentinelStack:
     """The temporary Compose project and its generated configuration files."""
 
-    def __init__(self) -> None:
+    def __init__(self, guard: stackguard.LockHandle) -> None:
+        self.guard = guard
         self.directory = Path(tempfile.mkdtemp(prefix="gideon-ci-sentinel-"))
         self.secrets = self.directory / "secrets"
         self.secrets.mkdir(mode=0o700)
@@ -201,6 +309,12 @@ class SentinelStack:
         self.compose_file = self.directory / "compose.yaml"
         self.logging_file = self.searxng / "logging.json"
         self.control_logging_file = self.searxng / "logging-control.json"
+        self.engine_control_logging_file = self.searxng / "logging-engine-control.json"
+        self.settings_file = self.searxng / "settings.yml"
+        self.brave_settings_file = self.searxng / "settings-brave.yml"
+        self.rendered_settings_file = self.searxng / "settings-rendered.yml"
+        self.control_settings_file = self.searxng / "settings-rendered-control.yml"
+        self.plugin_control_settings_file = self.searxng / "settings-rendered-plugin-control.yml"
         self.inputs = render_inputs()
         self.manifest = dict(owui.load_manifest(ContractHost(), MANIFEST))
         self.passwords = {
@@ -240,37 +354,18 @@ class SentinelStack:
         path.chmod(0o600)
 
     def _write_searxng_files(self) -> None:
-        settings = dict(searxng_settings_document(self.inputs))
-        settings["use_default_settings"] = {"engines": {"keep_only": []}}
-        # enable_http: SearXNG's engine default refuses a plain-HTTP engine URL
-        # (curl_cffi's InvalidSchema before any request leaves), and the stub
-        # serves plain HTTP on the Compose network.
-        settings["engines"] = [
-            {
-                "name": "stub-json",
-                "engine": "json_engine",
-                "shortcut": "sj",
-                "enable_http": True,
-                "search_url": "http://stub:8000/json?q={query}",
-                "url_query": "url",
-                "title_query": "title",
-                "content_query": "content",
-            },
-            {
-                "name": "bing",
-                "engine": "bing",
-                "shortcut": "bi",
-                "enable_http": True,
-                "base_url": "http://stub:8000",
-            },
-        ]
-        (self.searxng / "settings.yml").write_text(dump(settings))
+        self.rendered_settings_file.write_text(SearxngSettingsArtifact().emit(self.inputs))
+        self.control_settings_file.write_text(_control_settings_text(self.inputs))
+        self.plugin_control_settings_file.write_text(_plugin_control_settings_text(self.inputs))
+        self.settings_file.write_text(dump(_stub_settings_document(self.inputs)))
+        self.brave_settings_file.write_text(_brave_settings_text(self.inputs))
         env = searxng_secret_environment(self.inputs)
         (self.searxng / "env").write_text(
             "".join(f"{name}={value}\n" for name, value in env.items())
         )
         self.logging_file.write_text(SearxngLoggingArtifact().emit(self.inputs))
         self.control_logging_file.write_text(_control_logging_text())
+        self.engine_control_logging_file.write_text(_engine_control_logging_text())
 
     def _write_environment(self) -> None:
         frontend = dict(owui_environment(self.inputs))
@@ -284,7 +379,7 @@ class SentinelStack:
             "ALLOWED_ENDPOINTS": ",".join(ALLOWED_ENDPOINTS),
             "STUB_MODE": "ok",
             "STUB_SENTINEL": "",
-            "STUB_MODEL_ID": _manifest_base_model_id(self.manifest),
+            "STUB_MODEL_ID": _manifest_model_id(self.manifest),
             "OPEN_WEBUI_COMMAND": shlex.join(OWUI_COMMAND),
         }
         for name in FRONTEND_ENV_KEYS:
@@ -309,7 +404,7 @@ class SentinelStack:
             str(self.compose_file),
             *args,
         ]
-        return subprocess.run(argv, capture_output=True, text=True, check=False)
+        return subprocess.run(argv, capture_output=True, text=True, check=False, pass_fds=(self.guard.fd,))
 
     def require_success(
         self, result: subprocess.CompletedProcess[str], action: str
@@ -391,6 +486,55 @@ def enumerate_logs(
     return observed
 
 
+def engine_config_findings(rendered_names: Sequence[str], body: object) -> list[str]:
+    """Compare rendered engine names with the loaded names and enabled flags."""
+
+    if not isinstance(body, Mapping) or not isinstance(body.get("engines"), list):
+        return ["SearXNG /config has no readable engine list"]
+    listed: dict[str, object] = {}
+    for entry in body["engines"]:
+        if not isinstance(entry, Mapping):
+            return ["SearXNG /config has an unreadable engine entry"]
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            return ["SearXNG /config has an unreadable engine entry"]
+        listed[name] = entry.get("enabled")
+    findings = [
+        f"rendered engine {name!r} is omitted from /config"
+        for name in rendered_names
+        if name not in listed
+    ]
+    rendered = set(rendered_names)
+    for name, enabled in listed.items():
+        if name not in rendered:
+            findings.append(f"/config lists engine {name!r} that the site does not render")
+        if enabled is not True:
+            findings.append(f"/config engine {name!r} is not enabled")
+    return findings
+
+
+def plugin_config_findings(body: object) -> list[str]:
+    """Report listed plugins or an unreadable plugin list or entry."""
+
+    if not isinstance(body, Mapping) or not isinstance(body.get("plugins"), list):
+        return ["SearXNG /config has no readable plugin list"]
+    findings: list[str] = []
+    for entry in body["plugins"]:
+        if not isinstance(entry, Mapping):
+            return ["SearXNG /config has an unreadable plugin entry"]
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            return ["SearXNG /config has an unreadable plugin entry"]
+        findings.append(f"/config lists plugin {name!r}")
+    return findings
+
+
+def rule_list_lines(text: str) -> tuple[str, ...]:
+    """Return the journal lines carrying the rule-list marker."""
+
+    return tuple(line for line in text.splitlines() if RULE_LIST_MARKER in line)
+
+
 def is_frontend_residual(line: str) -> bool:
     """Recognize only aiohttp's URL-bearing SearXNG failure shape."""
 
@@ -416,17 +560,22 @@ def client_factory(
 
 
 class SearchSentinelContract(unittest.TestCase):
-    """Drive the five ordered search-path log assertions."""
+    """Check the image policy, engines, and plugin absence before seven ordered log runs.
 
+    The engine and plugin checks each have a control on the rendered service.
+    """
+
+    guard: stackguard.LockHandle
     stack: SentinelStack
     original_secrets_dir: Path
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.stack = SentinelStack()
-        cls.original_secrets_dir = secret_files.SECRETS_DIR
-        setattr(secret_files, "SECRETS_DIR", cls.stack.secrets)  # noqa: B010
+        cls.guard = stackguard.guard()
         try:
+            cls.original_secrets_dir = secret_files.SECRETS_DIR
+            cls.stack = SentinelStack(cls.guard)
+            setattr(secret_files, "SECRETS_DIR", cls.stack.secrets)  # noqa: B010
             postgres = cls.stack.compose("up", "-d", "postgres")
             cls.stack.require_success(postgres, "docker compose up postgres")
             cls.stack.wait_healthy("postgres")
@@ -443,12 +592,12 @@ class SearchSentinelContract(unittest.TestCase):
                 raise AssertionError("store convergence applied an unexpected migration set")
 
             # The stub and SearXNG start before the frontend: the frontend
-            # discovers its base model from the stub's listing, and bootstrap's
-            # live-listing step then holds General to its attachment list over
-            # a real base model (the plan's Overview).
-            search = cls.stack.compose("up", "-d", "searxng", "stub")
-            cls.stack.require_success(search, "docker compose up searxng stub")
+            # discovers General from the stub's listing, and bootstrap's
+            # live-listing step holds its attachment list on that row.
+            search = cls.stack.compose("up", "-d", "searxng", "searxng-rendered", "stub")
+            cls.stack.require_success(search, "docker compose up searxng searxng-rendered stub")
             cls.stack.wait_healthy("searxng")
+            cls.stack.wait_healthy("searxng-rendered")
             cls.stack.wait_healthy("stub")
 
             frontend = cls.stack.compose("up", "-d", "open-webui")
@@ -472,8 +621,13 @@ class SearchSentinelContract(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
-        setattr(secret_files, "SECRETS_DIR", cls.original_secrets_dir)  # noqa: B010
-        cls.stack.down()
+        try:
+            # Absent when the stack's construction itself raised.
+            if hasattr(cls, "stack"):
+                setattr(secret_files, "SECRETS_DIR", cls.original_secrets_dir)  # noqa: B010
+                cls.stack.down()
+        finally:
+            cls.guard.release()
 
     def test_0_frontend_page_carries_the_rendered_image_policy(self) -> None:
         self.assertTrue(self.stack.rendered["CONTENT_SECURITY_POLICY"])
@@ -492,6 +646,92 @@ class SearchSentinelContract(unittest.TestCase):
             )
         finally:
             connection.close()
+
+    def rendered_config(self) -> object:
+        result = self.stack.compose(
+            "exec", "-T", "searxng-rendered", "wget", "-q", "-O", "-",
+            "http://127.0.0.1:8080/config",
+        )
+        self.stack.require_success(result, "docker compose exec searxng-rendered wget /config")
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return None
+
+    def rendered_engine_findings(self) -> list[str]:
+        return engine_config_findings(self.stack.inputs.site.web.engines, self.rendered_config())
+
+    def recreate_rendered_searxng(self) -> None:
+        result = self.stack.compose("up", "-d", "--force-recreate", "searxng-rendered")
+        self.stack.require_success(result, "docker compose up searxng-rendered")
+        self.stack.wait_healthy("searxng-rendered")
+
+    def test_0a_rendered_engines_are_loaded_and_enabled(self) -> None:
+        findings = self.rendered_engine_findings()
+        self.assertEqual(
+            findings,
+            [],
+            "\n".join([
+                *findings,
+                "Fix: read the pinned image's searx/settings.yml and the engine's module "
+                "for an unanswered flag or setup rule, then extend searxng_settings_document().",
+            ]),
+        )
+
+    def test_0b_inactive_engine_control_reports_the_omission(self) -> None:
+        omitted = self.stack.inputs.site.web.engines[-1]
+        try:
+            shutil.copy2(self.stack.control_settings_file, self.stack.rendered_settings_file)
+            self.recreate_rendered_searxng()
+            self.assertEqual(
+                self.rendered_engine_findings(),
+                [f"rendered engine {omitted!r} is omitted from /config"],
+            )
+        finally:
+            self.stack.rendered_settings_file.write_text(
+                SearxngSettingsArtifact().emit(self.stack.inputs)
+            )
+            self.recreate_rendered_searxng()
+
+    def test_0c_rendered_settings_register_no_plugin(self) -> None:
+        findings = plugin_config_findings(self.rendered_config())
+        lines = rule_list_lines(self.stack.logs("searxng-rendered"))
+        self.assertTrue(
+            not findings and not lines,
+            "\n".join([
+                *findings,
+                f"searxng-rendered: expected 0 {RULE_LIST_MARKER} lines, got {len(lines)}",
+                "Fix: read the pinned image's searx/settings_loader.py for how a rendered "
+                "plugins: mapping meets the shipped one, and searx/plugins/ for plugins "
+                "registered outside the settings. Then change searxng_settings_document().",
+            ]),
+        )
+
+    def test_0d_plugin_control_finds_the_remover_and_its_fetch(self) -> None:
+        try:
+            shutil.copy2(self.stack.plugin_control_settings_file, self.stack.rendered_settings_file)
+            self.recreate_rendered_searxng()
+            findings = plugin_config_findings(self.rendered_config())
+            lines = rule_list_lines(self.stack.logs("searxng-rendered"))
+            remover_found = f"/config lists plugin {REMOVER_PLUGIN_ID!r}" in findings
+            self.assertTrue(
+                remover_found and bool(lines),
+                "\n".join([
+                    *findings,
+                    f"searxng-rendered control: expected {REMOVER_PLUGIN_ID!r} in /config "
+                    f"and at least one {RULE_LIST_MARKER} line, got {len(lines)} lines",
+                    "The pinned image no longer registers the shipped plugins from settings "
+                    "without the plugins key, or no longer logs a failed fetch. The assertion's "
+                    "zero proves nothing until the control is revised.",
+                    "Fix: revise the control using searx/settings_loader.py and "
+                    "searx/data/tracker_patterns.py from the pinned image.",
+                ]),
+            )
+        finally:
+            self.stack.rendered_settings_file.write_text(
+                SearxngSettingsArtifact().emit(self.stack.inputs)
+            )
+            self.recreate_rendered_searxng()
 
     def prepare_run(self, *, mode: str) -> str:
         sentinel = mint_sentinel()
@@ -520,6 +760,23 @@ class SearchSentinelContract(unittest.TestCase):
         self.stack.require_success(searxng, "docker compose up searxng")
         self.stack.wait_healthy("searxng")
 
+    def searxng_errors(self) -> Mapping[str, object]:
+        result = self.stack.compose(
+            "exec", "-T", "searxng", "wget", "-q", "-O", "-",
+            "http://127.0.0.1:8080/stats/errors",
+        )
+        self.stack.require_success(result, "docker compose exec searxng wget /stats/errors")
+        try:
+            body = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            body = None
+        if not isinstance(body, Mapping):
+            raise AssertionError(
+                "searxng: /stats/errors is not an engine mapping. "
+                "Fix: read the pinned image's error-statistics response shape."
+            )
+        return body
+
     def managed_turn(self, sentinel: str) -> owuiturn.StoredTurn:
         password = (self.stack.secrets / EVAL_PASSWORD_SECRET).read_text().rstrip(
             "\r\n"
@@ -529,22 +786,24 @@ class SearchSentinelContract(unittest.TestCase):
         )
         client = client_factory(token=token)
         # The chat route serves a per-worker model cache that only the listing
-        # refreshes, so the turn is preceded by one listing, which must show
-        # General over the stub's base model.
+        # refreshes, so the turn is preceded by one listing of General.
         listing = client.request("GET", "/api/models")
         if listing.status != 200 or not isinstance(listing.body, Mapping):
             raise AssertionError(f"model listing answered HTTP {listing.status}")
         listed = listing.body.get("data")
-        if not isinstance(listed, list) or not any(
-            isinstance(row, Mapping) and row.get("id") == GENERAL_PRESET_ID for row in listed
+        if (
+            not isinstance(listed, list)
+            or len(listed) != 1
+            or not isinstance(listed[0], Mapping)
+            or listed[0].get("id") != GENERAL_MODEL_ID
         ):
-            raise AssertionError("model listing does not show General over the stub")
+            raise AssertionError("model listing does not show General alone")
         before = owuiturn.chat_ids(client)
         user_id = str(uuid.uuid4())
         assistant_id = str(uuid.uuid4())
         problem = owuiturn.managed_turn(
             client,
-            model=GENERAL_PRESET_ID,
+            model=GENERAL_MODEL_ID,
             prompt=f"Search the web for {sentinel} and summarize the result.",
             user_id=user_id,
             assistant_id=assistant_id,
@@ -625,7 +884,8 @@ class SearchSentinelContract(unittest.TestCase):
         self.assert_zero_counts(observed)
         # The path is proven to have run by the stub's own log (the Bing-shaped
         # request reached it and was answered 500, the JSON engine still
-        # served results) and by SearXNG's hostname-only ErrorContext line.
+        # served results) and by SearXNG's error statistics, since the engine
+        # logger's level drops its ErrorContext warning.
         stub_evidence = self.stack.logs("stub")
         for marker in ("GET /search status=500", "GET /json status=200 sentinel=yes"):
             evidence_count = stub_evidence.count(marker)
@@ -636,13 +896,65 @@ class SearchSentinelContract(unittest.TestCase):
             )
         evidence = self.stack.logs("searxng")
         error_context_count = sum(
-            "ErrorContext" in line and "bing" in line
+            "ErrorContext" in line
             for line in evidence.splitlines()
         )
-        self.assertTrue(
-            error_context_count > 0,
-            f"searxng: expected bing ErrorContext evidence count > 0, got {error_context_count}",
+        self.assertEqual(
+            error_context_count,
+            0,
+            f"searxng: expected ErrorContext count 0, got {error_context_count}",
         )
+        self.assertTrue(
+            "bing" in self.searxng_errors(),
+            "searxng: expected an error-statistics entry for bing",
+        )
+
+    def test_2a_brave_parser_error_is_silenced(self) -> None:
+        shutil.copy2(self.stack.brave_settings_file, self.stack.settings_file)
+        self.recreate_searxng()
+        sentinel = self.prepare_run(mode="brave-error")
+        self.managed_turn(sentinel)
+        self.assert_zero_counts(enumerate_logs(self.stack, sentinel))
+        evidence_count = self.stack.logs("stub").count(
+            "GET /brave/search status=200 sentinel=yes"
+        )
+        self.assertGreater(
+            evidence_count, 0,
+            f"stub: expected Brave request evidence count > 0, got {evidence_count}",
+        )
+        self.assertTrue(
+            "brave" in self.searxng_errors(),
+            "searxng: expected an error-statistics entry for brave. Fix: re-read the "
+            "pinned module's parser and reshape the fixture so it raises.",
+        )
+
+    def test_2b_brave_parser_error_control_finds_the_sentinel(self) -> None:
+        try:
+            shutil.copy2(self.stack.brave_settings_file, self.stack.settings_file)
+            shutil.copy2(self.stack.engine_control_logging_file, self.stack.logging_file)
+            self.recreate_searxng()
+            sentinel = self.prepare_run(mode="brave-error")
+            self.managed_turn(sentinel)
+            observed = enumerate_logs(self.stack, sentinel)
+            self.assert_zero_counts({
+                source: counts for source, counts in observed.items() if source != "searxng"
+            })
+            count, lines = observed["searxng"]
+            self.assertGreater(
+                count, 0,
+                f"searxng: expected Brave control sentinel count > 0, got {count}. "
+                "Fix: if the pinned image stopped printing the parser exception, "
+                "update the record explaining the silence.",
+            )
+            mismatches = sum("unexpected token in data array" not in line for line in lines)
+            self.assertEqual(
+                mismatches, 0,
+                f"searxng: Brave parser-exception shape mismatch count {mismatches}",
+            )
+        finally:
+            self.stack.settings_file.write_text(dump(_stub_settings_document(self.stack.inputs)))
+            self.stack.logging_file.write_text(SearxngLoggingArtifact().emit(self.stack.inputs))
+            self.recreate_searxng()
 
     def test_3_frontend_searxng_error(self) -> None:
         sentinel = self.prepare_run(mode="engine-error")

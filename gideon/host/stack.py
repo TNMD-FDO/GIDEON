@@ -5,14 +5,17 @@ import os
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Final
 
 import yaml  # type: ignore[import-untyped]
 
+from gideon.host import report
+from gideon.host.render.api import API_MOUNT_TARGET, API_WORKING_DIRECTORY
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 
-_APPLY_FIX: Final[str] = "Run sudo python3 -m gideon apply, then retry."
+
+def _apply_fix() -> str:
+    return f"Run {report.command('apply')}, then retry."
 
 
 def compose_argv(rendered_dir: PathLike, *args: str) -> list[str]:
@@ -31,6 +34,12 @@ def compose_argv(rendered_dir: PathLike, *args: str) -> list[str]:
     ]
 
 
+def compose_project_argv(name: str, *args: str) -> list[str]:
+    """Build a Compose invocation for a project without its rendered file."""
+
+    return ["docker", "compose", "-p", name, *args]
+
+
 def exec_argv(
     rendered_dir: PathLike,
     service: str,
@@ -41,6 +50,34 @@ def exec_argv(
 
     user_args = [] if user is None else ["-u", user]
     return compose_argv(rendered_dir, "exec", "-T", *user_args, service, *args)
+
+
+def image_run_argv(
+    reference: str, checkout: PathLike, *args: str, name: str
+) -> list[str]:
+    """Run mounted checkout code in one isolated, named container of a pinned image.
+
+    The name lets a caller whose client timed out remove the container.
+    """
+
+    source = Path(checkout) / "gideon"
+    return [
+        "docker", "run", "--rm", "-i", "--name", name, "--network", "none",
+        "--log-driver", "none", "-v", f"{source}:{API_MOUNT_TARGET}:ro",
+        "-w", API_WORKING_DIRECTORY, reference, *args,
+    ]
+
+
+def container_remove_argv(name: str) -> list[str]:
+    """Force-remove one named container, running or not."""
+
+    return ["docker", "rm", "-f", name]
+
+
+def image_present_argv(reference: str) -> list[str]:
+    """Probe whether the pinned image is present on the Docker daemon."""
+
+    return ["docker", "image", "inspect", reference]
 
 
 def logs_fix(rendered_dir: PathLike, service: str) -> str:
@@ -91,11 +128,13 @@ def parse_ps(stdout: str) -> tuple[Mapping[str, object], ...] | None:
     return None
 
 
-def running_services(host: Host, rendered_dir: PathLike) -> tuple[str, ...] | None:
-    """The project's running service names, or None when Compose cannot say."""
+def running_services(
+    host: Host, rendered_dir: PathLike, *, timeout: float | None = None,
+) -> tuple[str, ...] | None:
+    """The project's running service names, or None when Compose cannot say in time."""
 
     try:
-        result = host.run(compose_argv(rendered_dir, "ps", "--all", "--format", "json"))
+        result = host.run(compose_argv(rendered_dir, "ps", "--all", "--format", "json"), timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
     if result.returncode != 0:
@@ -110,19 +149,43 @@ def running_services(host: Host, rendered_dir: PathLike) -> tuple[str, ...] | No
     )
 
 
-def declared_services(host: Host, rendered_dir: PathLike) -> tuple[str, ...] | Problem:
-    """Read service names in order from the rendered Compose file."""
+def _read_services(host: Host, rendered_dir: PathLike) -> Mapping[str, object] | Problem:
+    """Load and validate the rendered Compose services map through the host seam."""
 
     compose_path = Path(rendered_dir) / "compose.yaml"
     try:
         document = yaml.safe_load(host.read_text(compose_path))
     except (OSError, UnicodeDecodeError) as exc:
-        return Problem(f"rendered Compose file is unavailable: {exc}.", _APPLY_FIX)
+        return Problem(f"rendered Compose file is unavailable: {exc}.", _apply_fix())
     except yaml.YAMLError:
-        return Problem("rendered Compose file is invalid.", _APPLY_FIX)
+        return Problem("rendered Compose file is invalid.", _apply_fix())
     if not isinstance(document, Mapping) or not isinstance(document.get("services"), Mapping):
-        return Problem("rendered Compose file has no services map.", _APPLY_FIX)
+        return Problem("rendered Compose file has no services map.", _apply_fix())
     services = document["services"]
     if not all(isinstance(name, str) for name in services):
-        return Problem("rendered Compose file has an invalid services map.", _APPLY_FIX)
+        return Problem("rendered Compose file has an invalid services map.", _apply_fix())
+    return services
+
+
+def declared_services(host: Host, rendered_dir: PathLike) -> tuple[str, ...] | Problem:
+    """Read service names in order from the rendered Compose file."""
+
+    services = _read_services(host, rendered_dir)
+    if isinstance(services, Problem):
+        return services
     return tuple(services)
+
+
+def service_image(host: Host, rendered_dir: PathLike, service: str) -> str | Problem:
+    """Read one service's image reference from the rendered Compose file."""
+
+    services = _read_services(host, rendered_dir)
+    if isinstance(services, Problem):
+        return services
+    if service not in services:
+        return Problem(f"rendered Compose file names no {service} service.", _apply_fix())
+    definition = services[service]
+    image = definition.get("image") if isinstance(definition, Mapping) else None
+    if not isinstance(image, str):
+        return Problem(f"rendered Compose file names no image for {service}.", _apply_fix())
+    return image

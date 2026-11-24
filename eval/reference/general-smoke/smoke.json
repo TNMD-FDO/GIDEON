@@ -1,0 +1,25 @@
+{
+  "cases": {
+    "citation-02": "pass",
+    "compute-01": "pass",
+    "compute-02": "pass",
+    "confirm-01": "pass",
+    "doctrine-03": "pass",
+    "doctrine-04": "pass",
+    "identity-02": "pass",
+    "matter-01": "pass",
+    "plain-01": "pass",
+    "search-01": "pass",
+    "verify-02": "pass"
+  },
+  "corpus_lockfile": null,
+  "eval_set_version": "eval-v1",
+  "format": 1,
+  "hardware_profile": "2x96v-256d",
+  "list": "smoke",
+  "product_version": "0.3.12",
+  "repeats": 2,
+  "set_digest": "481c76988b8629e65e45be44ae108a1ffca1e0a827d2e97d464417c5df501760",
+  "slice": "general-smoke",
+  "tag": "v0.3.12"
+}

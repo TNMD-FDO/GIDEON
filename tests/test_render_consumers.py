@@ -6,29 +6,35 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from test_render import render_templates
+
+from gideon.host.egress import load_egress_allowlist
 from gideon.host.images import load_image_lock
 from gideon.host.lock import load_host_lock
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
-from gideon.host.render import ARTIFACTS, RenderInputs
+from gideon.host.render import RenderInputs
 from gideon.host.render.consumers import SecretConsumers, consumers_of, secret_consumers
+from gideon.host.render.egress import EGRESS_SERVICE_NAME
 from gideon.host.render.facts import HostFacts
 from gideon.host.render.owui import OwuiEnvArtifact
 from gideon.host.render.searxng import SearxngEnvArtifact
+from gideon.host.render.services import declared_sources
+from gideon.host.render.worker import WORKER_SECRET_NAME, WORKER_SERVICE_NAME
 from gideon.host.site import load_site
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
 SECOND = ROOT / "tests/fixtures/site/second-office.yaml"
-TEMPLATE_PATHS = tuple(
-    dict.fromkeys(path for artifact in ARTIFACTS for path in artifact.template_paths)
-)
 SECRETS = {
     "ldap_bind_password": "bind-password",
     "postgres_openwebui_password": "postgres-password",
     "gideon_admin_password": "admin-password",
     "engine_api_key": "engine-api-key",
+    "embed_api_key": "embed-api-key",
     "gideon_api_key": "gideon-api-key",
     "searxng_secret_key": "searxng-secret-key",
+    "qdrant_api_key": "qdrant-api-key",
+    "qdrant_read_only_api_key": "qdrant-read-only-api-key",
 }
 
 
@@ -54,11 +60,12 @@ class RecordingSecrets(Mapping[str, str]):
 
 
 def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
+    egress = load_egress_allowlist(ROOT / "config/egress.yaml").allowlist
     site = load_site(site_path).config
     lock = load_host_lock(ROOT / "host.lock").lock
     images = load_image_lock(ROOT / "images.lock").lock
     models = load_models_lock(ROOT / "models.lock").lock
-    assert site is not None and lock is not None and images is not None and models is not None
+    assert site is not None and lock is not None and images is not None and models is not None and egress is not None
     profile = select_profile(models, site.hardware_profile)
     assert isinstance(profile, HardwareProfile)
     base = RenderInputs(
@@ -67,14 +74,15 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
         images=images,
         facts=HostFacts(("GPU-a", "GPU-b"), service_gid=4242),
         profile=profile,
-        templates={name: (ROOT / "compose" / name).read_text() for name in TEMPLATE_PATHS},
+        templates=render_templates(),
         release="fixture",
         secrets={
             **SECRETS,
             **({"proxy_auth": "proxy-user:proxy-password"} if site_path == SECOND else {}),
         },
         checkout="/opt/gideon",
-        api_sources_digest="sha256:" + "0" * 64,
+        source_digests=dict.fromkeys(declared_sources(), "sha256:" + "0" * 64),
+        egress=egress,
     )
     return replace(base, **overrides)  # type: ignore[arg-type]
 
@@ -86,8 +94,15 @@ class ConsumerMap(unittest.TestCase):
         no_gpu = secret_consumers(inputs(no_gpu=True))
 
         self.assertEqual(gpu["engine_api_key"], SecretConsumers(("gideon-generator", "gideon-api"), ()))
+        self.assertEqual(gpu["embed_api_key"], SecretConsumers(("gideon-embed", WORKER_SERVICE_NAME), ()))
         self.assertEqual(gpu["gideon_api_key"], SecretConsumers(("gideon-api",), ("open-webui",)))
+        for consumers in (gpu, second, no_gpu):
+            self.assertEqual(
+                consumers[WORKER_SECRET_NAME],
+                SecretConsumers((WORKER_SERVICE_NAME,), ()),
+            )
         self.assertEqual(no_gpu.get("engine_api_key"), None)
+        self.assertEqual(no_gpu["embed_api_key"], SecretConsumers((WORKER_SERVICE_NAME,), ()))
         self.assertEqual(no_gpu.get("gideon_api_key"), None)
         self.assertEqual(gpu["webui_secret_key"], SecretConsumers(("open-webui",), ()))
         self.assertEqual(
@@ -99,11 +114,18 @@ class ConsumerMap(unittest.TestCase):
         self.assertEqual(gpu["tls_key"], SecretConsumers(("caddy",), ()))
         self.assertEqual(gpu["ldap_bind_password"], SecretConsumers(("grafana",), ("open-webui",)))
         self.assertEqual(gpu["searxng_secret_key"], SecretConsumers((), ("searxng",)))
+        for consumers in (gpu, second, no_gpu):
+            self.assertEqual(consumers["qdrant_api_key"], SecretConsumers(("qdrant", WORKER_SERVICE_NAME), ()))
+        for consumers in (gpu, second, no_gpu):
+            self.assertEqual(
+                consumers["qdrant_read_only_api_key"],
+                SecretConsumers(("qdrant",), ("open-webui",)),
+            )
         self.assertEqual(consumers_of(inputs(), "gideon_admin_api_key"), SecretConsumers((), ()))
         self.assertEqual(consumers_of(inputs(), "gideon_eval_api_key"), SecretConsumers((), ()))
 
         self.assertEqual(second["smtp_password"], SecretConsumers(("grafana",), ()))
-        self.assertEqual(second["proxy_auth"], SecretConsumers((), ("open-webui",)))
+        self.assertEqual(second["proxy_auth"], SecretConsumers((), ("open-webui", EGRESS_SERVICE_NAME)))
         self.assertEqual(consumers_of(inputs(SECOND), "searxng_secret_key"), SecretConsumers((), ()))
 
         # A leftover credential file with the proxy off is carried by nothing:

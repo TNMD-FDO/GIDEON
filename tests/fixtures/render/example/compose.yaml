@@ -2,7 +2,7 @@
 name: "gideon"
 services:
   caddy:
-    image: "ghcr.io/tnmd-fdo/caddy@sha256:df7f1c2fb114453b951de51a98efc010db1655a92c2e86be6706714e2417a78d"
+    image: "ghcr.io/tnmd-fdo/caddy@sha256:ce773ec7a742ce15ee6bf2bb5f65882b9e2a4487b10733e6f1484f86e6b5d8bc"
     restart: "unless-stopped"
     environment:
       TZ: "America/Chicago"
@@ -19,10 +19,12 @@ services:
       - "gideon"
     mem_limit: 1000000000
   prometheus:
-    image: "ghcr.io/tnmd-fdo/prometheus@sha256:5ce7540c3c00ef4ab0c9d2c995c6a5b9c421f44b4a115d97a2c7af3b1c21cbb0"
+    image: "ghcr.io/tnmd-fdo/prometheus@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06"
     restart: "unless-stopped"
     environment:
       TZ: "America/Chicago"
+    group_add:
+      - "4242"
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/data/observability/prometheus"
@@ -33,8 +35,11 @@ services:
       - "/data/observability/prometheus:/data/observability/prometheus"
     ports:
       - "127.0.0.1:9090:9090"
+    secrets:
+      - "opensearch_metrics_password"
     networks:
       - "gideon"
+      - "internal"
     mem_limit: 2000000000
   node-exporter:
     image: "ghcr.io/tnmd-fdo/node-exporter@sha256:1b4e4438faca4dd7e001dd445d161a4a2091b0fededa84093b3a8dfeae1f1be0"
@@ -60,6 +65,7 @@ services:
     environment:
       GF_SERVER_ROOT_URL: "https://gideon.example.org/grafana/"
       GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: "/etc/grafana/dashboards/overview.json"
       GF_AUTH_LDAP_ENABLED: "true"
       GF_AUTH_LDAP_CONFIG_FILE: "/etc/grafana/ldap.toml"
       GF_AUTH_LDAP_ALLOW_SIGN_UP: "true"
@@ -69,6 +75,7 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_SECURITY_COOKIE_SECURE: "true"
       GF_DATE_FORMATS_DEFAULT_TIMEZONE: "America/Chicago"
+      GF_UNIFIED_ALERTING_NOTIFICATION_LOG_RETENTION: "8d"
       GF_SMTP_ENABLED: "true"
       GF_SMTP_HOST: "smtp.example.org:25"
       GF_SMTP_FROM_ADDRESS: "gideon@example.org"
@@ -79,6 +86,12 @@ services:
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_PLUGINS_PUBLIC_KEY_RETRIEVAL_DISABLED: "true"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SNAPSHOTS_EXTERNAL_ENABLED: "false"
+      GF_PLUGINS_PLUGIN_ADMIN_ENABLED: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
       TZ: "America/Chicago"
     group_add:
       - "4242"
@@ -132,9 +145,95 @@ services:
       timeout: "5s"
       retries: 12
       start_period: "30s"
+    shm_size: 1073741824
     networks:
       - "gideon"
+      - "internal"
     mem_limit: 20000000000
+  qdrant:
+    image: "ghcr.io/tnmd-fdo/qdrant@sha256:12364fe851b9f17356fc88189fc06d1b521262e04659ec7345975b00c9246a10"
+    restart: "unless-stopped"
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+      QDRANT__SERVICE__ENABLE_STATIC_CONTENT: "false"
+      QDRANT__SERVICE__METRICS_PORT: "6336"
+      QDRANT__STORAGE__SNAPSHOTS_PATH: "/qdrant/snapshots"
+      QDRANT__STORAGE__TEMP_PATH: "/qdrant/snapshots"
+      TZ: "America/Chicago"
+    entrypoint:
+      - "sh"
+      - "-c"
+      - "set -eu; if [ ! -s /run/secrets/qdrant_api_key ]; then echo \"qdrant API key file is missing or empty: /run/secrets/qdrant_api_key\" >&2; exit 1; fi; QDRANT__SERVICE__API_KEY=$(cat /run/secrets/qdrant_api_key); export QDRANT__SERVICE__API_KEY; if [ ! -s /run/secrets/qdrant_read_only_api_key ]; then echo \"qdrant read-only API key file is missing or empty: /run/secrets/qdrant_read_only_api_key\" >&2; exit 1; fi; QDRANT__SERVICE__READ_ONLY_API_KEY=$(cat /run/secrets/qdrant_read_only_api_key); export QDRANT__SERVICE__READ_ONLY_API_KEY; exec ./qdrant \"$@\""
+      - "qdrant"
+    volumes:
+      - "/data/fast/qdrant:/qdrant/storage"
+      - "/data/fast/qdrant-snapshots:/qdrant/snapshots"
+    secrets:
+      - "qdrant_api_key"
+      - "qdrant_read_only_api_key"
+    healthcheck:
+      test:
+        - "CMD"
+        - "bash"
+        - "-c"
+        - "exec 3<>/dev/tcp/127.0.0.1/6333; printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' >&3; head -n 1 <&3 | grep -q ' 200 '"
+      interval: "30s"
+      timeout: "5s"
+      retries: 3
+      start_period: "30s"
+    networks:
+      - "gideon"
+      - "internal"
+    mem_limit: 110000000000
+    memswap_limit: 110000004096
+  opensearch:
+    image: "ghcr.io/tnmd-fdo/opensearch@sha256:a227e338a5f2920119167cf70b39dcf0a920e407df67e1c1f6f7f64bc27b0e8c"
+    restart: "unless-stopped"
+    environment:
+      TZ: "America/Chicago"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      DISABLE_PERFORMANCE_ANALYZER_AGENT_CLI: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms22888m -Xmx22888m -XX:-HeapDumpOnOutOfMemoryError"
+    entrypoint:
+      - "sh"
+      - "-c"
+      - "set -eu; if [ ! -s /run/secrets/opensearch_password ]; then echo \"OpenSearch password file is missing or empty: /run/secrets/opensearch_password\" >&2; exit 1; fi; GIDEON_OPENSEARCH_PASSWORD=$(cat /run/secrets/opensearch_password); export GIDEON_OPENSEARCH_PASSWORD; if [ ! -s /run/secrets/opensearch_metrics_password ]; then echo \"OpenSearch metrics password file is missing or empty: /run/secrets/opensearch_metrics_password\" >&2; exit 1; fi; GIDEON_OPENSEARCH_METRICS_PASSWORD=$(cat /run/secrets/opensearch_metrics_password); export GIDEON_OPENSEARCH_METRICS_PASSWORD; exec ./opensearch-docker-entrypoint.sh \"$@\""
+      - "opensearch"
+    command:
+      - "opensearch"
+    volumes:
+      - "/data/fast/opensearch:/usr/share/opensearch/data"
+      - "/data/fast/opensearch-snapshots:/usr/share/opensearch/snapshots"
+      - "/etc/gideon/rendered/opensearch/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro"
+      - "/etc/gideon/rendered/opensearch/security:/usr/share/opensearch/config/opensearch-security:ro"
+    secrets:
+      - "opensearch_password"
+      - "opensearch_metrics_password"
+      - "opensearch_transport_key"
+      - "opensearch_transport_cert"
+    group_add:
+      - "4242"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test:
+        - "CMD"
+        - "curl"
+        - "-fsS"
+        - "-o"
+        - "/dev/null"
+        - "http://127.0.0.1:9200/_plugins/_security/health"
+      interval: "30s"
+      timeout: "5s"
+      retries: 3
+      start_period: "30s"
+    networks:
+      - "gideon"
+      - "internal"
+    mem_limit: 48000000000
+    memswap_limit: 48000004096
   open-webui:
     image: "ghcr.io/tnmd-fdo/open-webui@sha256:41daa0cf2561a5d4c8d1ff31ee2a98d93ab4d3ac2605cac69366ff6a3374a933"
     restart: "unless-stopped"
@@ -174,15 +273,22 @@ services:
       BYPASS_ADMIN_ACCESS_CONTROL: "true"
       ENABLE_API_KEYS: "true"
       ENABLE_API_KEYS_ENDPOINT_RESTRICTIONS: "true"
-      API_KEYS_ALLOWED_ENDPOINTS: "/api/v1/functions,/api/v1/models,/api/v1/groups,/api/v1/users,/api/v1/knowledge,/api/v1/auths/add,/api/chat/completions,/api/models,/api/v1/evaluations/feedbacks/list"
+      API_KEYS_ALLOWED_ENDPOINTS: "/api/v1/functions,/api/v1/models,/api/v1/groups,/api/v1/users,/api/v1/knowledge,/api/v1/auths/add,/api/chat/completions,/api/models,/api/v1/evaluations/feedbacks/list,/api/v1/configs/banners"
       BYPASS_EMBEDDING_AND_RETRIEVAL: "true"
       BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL: "true"
+      RAG_EMBEDDING_MODEL: ""
+      HF_HUB_OFFLINE: "1"
       STORAGE_PROVIDER: "local"
       ENABLE_OLLAMA_API: "false"
       ENABLE_OPENAI_API: "true"
+      VECTOR_DB: "qdrant"
+      QDRANT_URI: "http://qdrant:6333"
+      QDRANT_COLLECTION_PREFIX: "owui"
+      ENABLE_QDRANT_MULTITENANCY_MODE: "true"
+      QDRANT_PREFER_GRPC: "false"
       OPENAI_API_BASE_URLS: "http://gideon-api:8000/v1"
       ENABLE_FORWARD_USER_INFO_HEADERS: "true"
-      TASK_MODEL_EXTERNAL: "gideon-generator"
+      TASK_MODEL_EXTERNAL: "gideon-general"
       ENABLE_TITLE_GENERATION: "true"
       ENABLE_TAGS_GENERATION: "true"
       ENABLE_SEARCH_QUERY_GENERATION: "true"
@@ -205,6 +311,9 @@ services:
       WEB_SEARCH_DOMAIN_FILTER_LIST: "[]"
       ENABLE_MESSAGE_RATING: "true"
       ENABLE_EVALUATION_ARENA_MODELS: "false"
+      ENABLE_NOTES: "false"
+      ENABLE_CALENDAR: "false"
+      ENABLE_CHANNELS: "false"
       ENABLE_VERSION_UPDATE_CHECK: "false"
       CONTENT_SECURITY_POLICY: "img-src 'self' data: blob:"
       TZ: "America/Chicago"
@@ -268,22 +377,22 @@ services:
       USER_PERMISSIONS_CHAT_SHARE: "false"
       USER_PERMISSIONS_CHAT_EXPORT: "true"
       USER_PERMISSIONS_CHAT_IMPORT: "true"
-      USER_PERMISSIONS_CHAT_STT: "true"
+      USER_PERMISSIONS_CHAT_STT: "false"
       USER_PERMISSIONS_CHAT_TTS: "true"
-      USER_PERMISSIONS_CHAT_CALL: "true"
+      USER_PERMISSIONS_CHAT_CALL: "false"
       USER_PERMISSIONS_CHAT_MULTIPLE_MODELS: "false"
       USER_PERMISSIONS_CHAT_TEMPORARY: "true"
       USER_PERMISSIONS_CHAT_TEMPORARY_ENFORCED: "false"
       USER_PERMISSIONS_FEATURES_API_KEYS: "false"
-      USER_PERMISSIONS_FEATURES_NOTES: "true"
-      USER_PERMISSIONS_FEATURES_CHANNELS: "true"
+      USER_PERMISSIONS_FEATURES_NOTES: "false"
+      USER_PERMISSIONS_FEATURES_CHANNELS: "false"
       USER_PERMISSIONS_FEATURES_FOLDERS: "true"
       USER_PERMISSIONS_FEATURES_DIRECT_TOOL_SERVERS: "false"
       USER_PERMISSIONS_FEATURES_WEB_SEARCH: "true"
       USER_PERMISSIONS_FEATURES_IMAGE_GENERATION: "false"
       USER_PERMISSIONS_FEATURES_CODE_INTERPRETER: "false"
       USER_PERMISSIONS_FEATURES_MEMORIES: "false"
-      USER_PERMISSIONS_FEATURES_CALENDAR: "true"
+      USER_PERMISSIONS_FEATURES_CALENDAR: "false"
       USER_PERMISSIONS_FEATURES_AUTOMATIONS: "false"
       USER_PERMISSIONS_FEATURES_WEBHOOKS: "false"
       USER_PERMISSIONS_SETTINGS_INTERFACE: "true"
@@ -312,7 +421,7 @@ services:
       - "gideon"
     mem_limit: 4000000000
   gideon-generator:
-    image: "ghcr.io/tnmd-fdo/vllm-openai@sha256:0a51ea5b4ae2dc5d81890e5173f54203d2a3ae0cfffe51b8fd2afd4391bfd967"
+    image: "ghcr.io/tnmd-fdo/vllm-openai@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e"
     restart: "unless-stopped"
     environment:
       VLLM_USE_DEEP_GEMM: "0"
@@ -321,6 +430,7 @@ services:
       VLLM_NO_USAGE_STATS: "1"
       DO_NOT_TRACK: "1"
       TZ: "America/Chicago"
+      PYTHONPATH: "/etc/gideon/model-servers"
     entrypoint:
       - "sh"
       - "-c"
@@ -338,6 +448,8 @@ services:
       - "8000"
       - "--disable-access-log-for-endpoints"
       - "/health,/metrics"
+      - "--middleware"
+      - "gideon_route_guard.RouteGuard"
       - "--max-model-len"
       - "262144"
       - "--max-num-seqs"
@@ -355,10 +467,12 @@ services:
       - "0.92"
       - "--reasoning-parser"
       - "qwen3"
+      - "--no-enable-prefix-caching"
     devices:
       - "nvidia.com/gpu=GPU-11111111-1111-1111-1111-111111111111"
     volumes:
       - "/data/models:/data/models:ro"
+      - "/etc/gideon/rendered/model-servers/gideon_route_guard.py:/etc/gideon/model-servers/gideon_route_guard.py:ro"
     secrets:
       - "engine_api_key"
     healthcheck:
@@ -371,18 +485,88 @@ services:
       start_period: "900s"
     networks:
       - "gideon"
+      - "integration"
     mem_limit: 32000000000
+  gideon-embed:
+    image: "ghcr.io/tnmd-fdo/vllm-openai@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e"
+    restart: "unless-stopped"
+    environment:
+      HF_HUB_OFFLINE: "1"
+      HF_HOME: "/data/models"
+      VLLM_NO_USAGE_STATS: "1"
+      DO_NOT_TRACK: "1"
+      TZ: "America/Chicago"
+      PYTHONPATH: "/etc/gideon/model-servers"
+    entrypoint:
+      - "sh"
+      - "-c"
+      - "set -eu; if [ ! -s /run/secrets/embed_api_key ]; then echo \"embedding server API key file is missing or empty: /run/secrets/embed_api_key\" >&2; exit 1; fi; VLLM_API_KEY=$(cat /run/secrets/embed_api_key); export VLLM_API_KEY; exec vllm serve \"$@\""
+      - "gideon-embed"
+    command:
+      - "Qwen/Qwen3-Embedding-8B"
+      - "--revision"
+      - "1d8ad4ca9b3dd8059ad90a75d4983776a23d44af"
+      - "--served-model-name"
+      - "gideon-embed"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--disable-access-log-for-endpoints"
+      - "/health,/metrics"
+      - "--middleware"
+      - "gideon_route_guard.RouteGuard"
+      - "--runner"
+      - "pooling"
+      - "--convert"
+      - "embed"
+      - "--dtype"
+      - "bfloat16"
+      - "--max-model-len"
+      - "8192"
+      - "--no-enable-chunked-prefill"
+      - "--gpu-memory-utilization"
+      - "0.25"
+      - "--kv-cache-memory-bytes"
+      - "6039797760"
+      - "--hf-overrides"
+      - "{\"matryoshka_dimensions\": [1024]}"
+      - "--pooler-config"
+      - "{\"dimensions\": 1024}"
+    devices:
+      - "nvidia.com/gpu=GPU-22222222-2222-2222-2222-222222222222"
+    volumes:
+      - "/data/models:/data/models:ro"
+      - "/etc/gideon/rendered/model-servers/gideon_route_guard.py:/etc/gideon/model-servers/gideon_route_guard.py:ro"
+    secrets:
+      - "embed_api_key"
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "curl --silent --fail http://127.0.0.1:8000/health"
+      interval: "30s"
+      timeout: "10s"
+      retries: 3
+      start_period: "300s"
+    networks:
+      - "gideon"
+      - "internal"
+    mem_limit: 16000000000
   gideon-api:
-    image: "ghcr.io/tnmd-fdo/gideon@sha256:2baac5c2bff21a6762c478b99f79a953ded02579df0a65144eaa9ca9a2d85683"
+    image: "ghcr.io/tnmd-fdo/gideon@sha256:591c1d032ee6bb03c122c93f11f46897f6169e547c9da14f8f22d634dbbaee89"
     restart: "unless-stopped"
     environment:
       GIDEON_ENGINE_URL: "http://gideon-generator:8000/v1"
       GIDEON_ENGINE_API_KEY_FILE: "/run/secrets/engine_api_key"
       GIDEON_API_KEY_FILE: "/run/secrets/gideon_api_key"
+      GIDEON_INSTRUCTION_FILE: "/etc/gideon/instruction.txt"
       GIDEON_API_PORT: "8000"
       GIDEON_SOURCE_HEADER: "X-OpenWebUI-User-Email"
       GIDEON_EVAL_IDENTITY: "gideon-eval@gideon.invalid"
       GIDEON_CHAT_HEADER: "X-OpenWebUI-Chat-Id"
+      GIDEON_USER_HEADER: "X-OpenWebUI-User-Id"
+      GIDEON_MODEL_ID: "gideon-general"
+      GIDEON_ENGINE_MODEL: "gideon-generator"
       TZ: "America/Chicago"
     command:
       - "python"
@@ -391,6 +575,7 @@ services:
     working_dir: "/opt/gideon-src"
     volumes:
       - "/opt/gideon/gideon:/opt/gideon-src/gideon:ro"
+      - "/etc/gideon/rendered/gideon-api/instruction.txt:/etc/gideon/instruction.txt:ro"
     group_add:
       - "4242"
     secrets:
@@ -412,8 +597,100 @@ services:
     networks:
       - "gideon"
     mem_limit: 1000000000
+  gideon-worker:
+    image: "ghcr.io/tnmd-fdo/gideon@sha256:591c1d032ee6bb03c122c93f11f46897f6169e547c9da14f8f22d634dbbaee89"
+    restart: "unless-stopped"
+    command:
+      - "python"
+      - "-m"
+      - "gideon.worker"
+    working_dir: "/opt/gideon-src"
+    volumes:
+      - "/opt/gideon/gideon:/opt/gideon-src/gideon:ro"
+      - "/data/bulk/snapshots:/data/bulk/snapshots"
+      - "/data/work:/data/work"
+      - "/data/bulk/cas:/data/bulk/cas"
+      - "/data/models:/data/models:ro"
+    read_only: true
+    group_add:
+      - "4242"
+    secrets:
+      - "postgres_gideon_worker_password"
+      - "opensearch_password"
+      - "qdrant_api_key"
+      - "embed_api_key"
+    environment:
+      GIDEON_WORKER_DB_HOST: "postgres"
+      GIDEON_WORKER_DB_PORT: "5432"
+      GIDEON_WORKER_DB_NAME: "gideon"
+      GIDEON_WORKER_DB_ROLE: "gideon_worker"
+      GIDEON_WORKER_PASSWORD_FILE: "/run/secrets/postgres_gideon_worker_password"
+      GIDEON_WORKER_CORPUS_DB_HOST: "postgres"
+      GIDEON_WORKER_CORPUS_DB_PORT: "5432"
+      GIDEON_WORKER_CORPUS_DB_NAME: "gideon"
+      GIDEON_WORKER_CORPUS_DB_ROLE: "gideon_worker"
+      GIDEON_WORKER_CORPUS_PASSWORD_FILE: "/run/secrets/postgres_gideon_worker_password"
+      GIDEON_WORKER_CONCURRENCY: "4"
+      GIDEON_WORKER_OPENSEARCH_URL: "http://opensearch:9200"
+      GIDEON_WORKER_OPENSEARCH_USER: "gideon"
+      GIDEON_WORKER_OPENSEARCH_PASSWORD_FILE: "/run/secrets/opensearch_password"
+      GIDEON_WORKER_QDRANT_URL: "http://qdrant:6333"
+      GIDEON_WORKER_QDRANT_KEY_FILE: "/run/secrets/qdrant_api_key"
+      GIDEON_WORKER_EMBED_URL: "http://gideon-embed:8000"
+      GIDEON_WORKER_EMBED_KEY_FILE: "/run/secrets/embed_api_key"
+      HTTPS_PROXY: "http://gideon-egress:3128"
+      HTTP_PROXY: "http://gideon-egress:3128"
+      NO_PROXY: "prometheus,postgres,qdrant,opensearch,gideon-embed,gideon-egress"
+      TZ: "America/Chicago"
+    labels:
+      org.gideon.worker-sources-digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    stop_grace_period: "20s"
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-m"
+        - "gideon.worker.health"
+      interval: "30s"
+      timeout: "10s"
+      retries: 3
+      start_period: "30s"
+    networks:
+      - "internal"
+    mem_limit: 12000000000
+  gideon-egress:
+    image: "ghcr.io/tnmd-fdo/gideon@sha256:591c1d032ee6bb03c122c93f11f46897f6169e547c9da14f8f22d634dbbaee89"
+    restart: "unless-stopped"
+    command:
+      - "python"
+      - "-m"
+      - "gideon.egress"
+    working_dir: "/opt/gideon-src"
+    volumes:
+      - "/opt/gideon/gideon:/opt/gideon-src/gideon:ro"
+    read_only: true
+    environment:
+      GIDEON_EGRESS_HOSTS: "com-courtlistener-storage.s3-us-west-2.amazonaws.com,uscode.house.gov,www.ussc.gov,www.uscourts.gov,www.govinfo.gov,www.ecfr.gov,www.congress.gov,www.supremecourt.gov"
+      GIDEON_EGRESS_PORT: "3128"
+      TZ: "America/Chicago"
+    labels:
+      org.gideon.egress-sources-digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3128/healthz', timeout=4).read()"
+      interval: "30s"
+      timeout: "5s"
+      retries: 3
+      start_period: "30s"
+    networks:
+      - "gideon"
+      - "internal"
+    mem_limit: 1000000000
   searxng:
-    image: "ghcr.io/tnmd-fdo/searxng@sha256:1dab138ea70a8ceb4d1c182f5c8f256088406c1742b99e279976157dbe1e9759"
+    image: "ghcr.io/tnmd-fdo/searxng@sha256:932f69dca010db9880bddebb2171f05d8e1a25d04a59149ff65409993d680024"
     restart: "unless-stopped"
     environment:
       GRANIAN_LOG_ACCESS_ENABLED: "false"
@@ -441,10 +718,15 @@ services:
       - "gideon"
     mem_limit: 1000000000
   dcgm-exporter:
-    image: "ghcr.io/tnmd-fdo/dcgm-exporter@sha256:148b0c025e5f2850256816fa33754fbf4733b7a086697a95613fc0ba3db5b003"
+    image: "ghcr.io/tnmd-fdo/dcgm-exporter@sha256:2490e1dfb5baaee6765ef2841813af7d978bb459a566c22c326a8fc27c64eea9"
     restart: "unless-stopped"
     environment:
       TZ: "America/Chicago"
+    command:
+      - "-f"
+      - "/etc/dcgm-exporter/gideon-counters.csv"
+    volumes:
+      - "/etc/gideon/rendered/dcgm-exporter/counters.csv:/etc/dcgm-exporter/gideon-counters.csv:ro"
     devices:
       - "nvidia.com/gpu=all"
     cap_add:
@@ -490,7 +772,7 @@ services:
       - "gideon"
     mem_limit: 5000000000
   blackbox-exporter:
-    image: "ghcr.io/tnmd-fdo/blackbox-exporter@sha256:e753ff9f3fc458d02cca5eddab5a77e1c175eee484a8925ac7d524f04366c2fc"
+    image: "ghcr.io/tnmd-fdo/blackbox-exporter@sha256:ea1c7aa3ef3f307cd03e85f34abb604478ccb90b567fc690da0cd9776da76b13"
     restart: "unless-stopped"
     environment:
       TZ: "America/Chicago"
@@ -504,25 +786,44 @@ services:
     mem_limit: 1000000000
 networks:
   gideon: {}
+  internal:
+    internal: true
+  integration: {}
 volumes:
   caddy_data: {}
   caddy_config: {}
 secrets:
   tls_key:
     file: "/etc/gideon/secrets/tls_key"
-  postgres_superuser_password:
-    file: "/etc/gideon/secrets/postgres_superuser_password"
-  webui_secret_key:
-    file: "/etc/gideon/secrets/webui_secret_key"
+  opensearch_metrics_password:
+    file: "/etc/gideon/secrets/opensearch_metrics_password"
   grafana_admin_password:
     file: "/etc/gideon/secrets/grafana_admin_password"
   ldap_bind_password:
     file: "/etc/gideon/secrets/ldap_bind_password"
   postgres_gideon_ro_metrics_password:
     file: "/etc/gideon/secrets/postgres_gideon_ro_metrics_password"
-  postgres_gideon_audit_password:
-    file: "/etc/gideon/secrets/postgres_gideon_audit_password"
+  postgres_superuser_password:
+    file: "/etc/gideon/secrets/postgres_superuser_password"
+  qdrant_api_key:
+    file: "/etc/gideon/secrets/qdrant_api_key"
+  qdrant_read_only_api_key:
+    file: "/etc/gideon/secrets/qdrant_read_only_api_key"
+  opensearch_password:
+    file: "/etc/gideon/secrets/opensearch_password"
+  opensearch_transport_key:
+    file: "/etc/gideon/secrets/opensearch_transport_key"
+  opensearch_transport_cert:
+    file: "/etc/gideon/secrets/opensearch_transport_cert"
+  webui_secret_key:
+    file: "/etc/gideon/secrets/webui_secret_key"
   engine_api_key:
     file: "/etc/gideon/secrets/engine_api_key"
+  embed_api_key:
+    file: "/etc/gideon/secrets/embed_api_key"
   gideon_api_key:
     file: "/etc/gideon/secrets/gideon_api_key"
+  postgres_gideon_audit_password:
+    file: "/etc/gideon/secrets/postgres_gideon_audit_password"
+  postgres_gideon_worker_password:
+    file: "/etc/gideon/secrets/postgres_gideon_worker_password"

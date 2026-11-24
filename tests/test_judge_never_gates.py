@@ -1,6 +1,7 @@
 """Independent invariants that keep judge scores out of the evaluation gate."""
 
 import ast
+import tempfile
 import unittest
 from collections.abc import Mapping
 from dataclasses import replace
@@ -8,14 +9,32 @@ from pathlib import Path
 from types import ModuleType
 from typing import cast
 
+import test_golddrop_slice
+from test_evaluation_assessments import FIXTURE_MODEL, FIXTURE_PROMPT
+from test_evaluation_run import fixture_judge_retry
 from test_guardrails_slice import _DECLINE, SAMPLE_IDS, JudgingDoorHost, _fixture_turns
-from test_judge import false_refusal_content, valid_content
+from test_judge import false_refusal_content, passage_relevance_content, valid_content
+from test_judgments_slice import FIGURE_KEYS, _coordinate, _fixture, _judgments_host
 
 from gideon import guardrail
 from gideon.evaluation import command, judge
-from gideon.evaluation.evalset import SET_ROOT, LoadedSet, load_set
+from gideon.evaluation.assessments import Assessments
+from gideon.evaluation.evalset import (
+    SET_ROOT,
+    SHAPE_REGISTRY,
+    TIER_2_CATEGORY,
+    LoadedSet,
+    load_set,
+    select_cases,
+)
+from gideon.evaluation.rankmetrics import RELEVANT_GRADE
 from gideon.evaluation.results import RunContext, SliceResult
-from gideon.evaluation.slices import SLICE_RUNNERS
+from gideon.evaluation.slices import (
+    BUILD_GATES_PARTS,
+    SLICE_RUNNERS,
+    SMOKE_PARTS,
+    CallSurface,
+)
 from gideon.evaluation.turns import classify
 from gideon.host import courts
 from gideon.host.sysio import Host, PathLike
@@ -23,7 +42,7 @@ from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE_ATTRIBUTES: frozenset[str] = frozenset(
-    {"verdict", "gate_pass", "gate_fail", "gate_fix"}
+    {"verdict", "gated_cases", "gate_pass", "gate_fail", "gate_fix"}
 )
 REFERENCE_GATE_ATTRIBUTES: frozenset[str] = GATE_ATTRIBUTES | frozenset(
     {
@@ -111,6 +130,20 @@ VERDICT_PAIRS: Mapping[str, tuple[tuple[str, int, int, float], tuple[str, int, i
             6.5,
         ),
     ),
+    "passage_relevance_verdict": (
+        (
+            passage_relevance_content(grade=3, reason="A fictitious passage directly answers the question."),
+            17,
+            9,
+            2.5,
+        ),
+        (
+            passage_relevance_content(grade=0, reason="A fictitious passage addresses a different subject."),
+            17,
+            9,
+            2.5,
+        ),
+    ),
 }
 
 
@@ -147,9 +180,10 @@ def _run_registered(
         default_reading = pair[variation]
         host = JudgingDoorHost(default=default_reading)
         turns = None
+        checkout: PathLike | None = None
         rendered_dir: PathLike = "/rendered"
-        served_model = "fixture-model" if spec.reaches_engine else None
-        if spec.drives_turns and spec.judge_prompt is not None:
+        served_model = "fixture-model" if CallSurface.ENGINE in spec.surfaces else None
+        if CallSurface.TURNS in spec.surfaces and spec.judge_prompt is not None:
             assert classify.DECLINE_FORM.match(_DECLINE)
             assert len(_DECLINE) <= classify.DECLINE_MAX_CHARS
             active = set(loaded.active_ids)
@@ -161,7 +195,7 @@ def _run_registered(
             _host, _frontend, turn_context = _fixture_turns(
                 replace(loaded, active_ids=selected_ids), host=host
             )
-            rendered_dir = turn_context.rendered_dir
+            rendered_dir = turn_context.turns_dir
             served_model = turn_context.served_model_name
             for case_id in loaded.slices[slice_name]:
                 if case_id not in active:
@@ -172,6 +206,7 @@ def _run_registered(
                     guardrail.DEADLINE_REFUSAL if role == "positive" else _DECLINE
                 )
             turns = turn_context.turns
+            checkout = turn_context.checkout
         progress: list[str] = []
         context = RunContext(
             cast(Host, host),
@@ -181,9 +216,35 @@ def _run_registered(
             spec.judge_prompt,
             spec.repeats,
             progress.append,
+            judge_retry=fixture_judge_retry() if prompt is not None else None,
             turns=turns,
+            checkout=checkout,
         )
-        results[slice_name] = spec.runner(loaded, slice_name, context)
+        if slice_name in {"gold-drop", "judgments"}:
+            gold_host = test_golddrop_slice.GoldDropHost()
+            context = replace(
+                context,
+                host=cast(Host, gold_host),
+                generation=test_golddrop_slice._context(gold_host).generation,
+            )
+            if slice_name == "gold-drop":
+                gold_host.manifest = test_golddrop_slice._manifest(loaded)
+            else:
+                ranked = dict.fromkeys(select_cases(loaded, slice_name).counted, ())
+                gold_host.manifest = {
+                    row.source_id: row.sha256 for row in loaded.judgments
+                    if row.assessment == "primary" and row.query_id in ranked
+                }
+                context = replace(context, ranked=ranked)
+        result = spec.runner(loaded, slice_name, context)
+        if CallSurface.TURNS in spec.surfaces and spec.judge_prompt is not None:
+            assert all(
+                row.metrics.get("problem") != "seed-unavailable" for row in result.results
+            )
+        assert not [line for line in result.report.splitlines() if line.startswith("verdict ")], (
+            f"{slice_name} report printed a verdict line in variation {variation}"
+        )
+        results[slice_name] = result
     return loaded, results
 
 
@@ -204,6 +265,59 @@ def _metric_offenders(value: object) -> tuple[str, ...]:
 
 class Invariance(unittest.TestCase):
     """Every registered runner keeps judge-derived variation inside judge."""
+
+    def test_judgments_verdict_holds_when_each_ranking_figure_changes(self) -> None:
+        """Both lists are covered and held, so their verdicts are equal whatever the figures."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            checkout, (case_id,) = _fixture(directory, {1: 3})
+            loaded = load_set(checkout / SET_ROOT).loaded
+            assert loaded is not None
+        source_id, sha256, start, end = _coordinate(1)
+        host = _judgments_host((1,))
+        context = test_golddrop_slice._context(host)
+        for entry, figures in (
+            ((source_id, sha256, start, end), (1.0, 1.0, 0.0)),
+            ((source_id, sha256, end, end + (end - start)), (0.0, 0.0, 1.0)),
+        ):
+            with self.subTest(figures=figures):
+                result = SLICE_RUNNERS["judgments"].runner(
+                    loaded, "judgments", replace(context, ranked={case_id: (entry,)}),
+                )
+                self.assertTrue(result.verdict, result.report)
+                row, = result.results
+                self.assertEqual((row.case_id, row.verdict), (case_id, "pass"))
+                self.assertEqual(tuple(row.metrics[key] for key in FIGURE_KEYS), figures)
+
+    def test_judgments_assessor_variation_stays_inside_judge(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout, (case_id,) = _fixture(directory, {1: RELEVANT_GRADE})
+            loaded = load_set(checkout / SET_ROOT).loaded
+            assert loaded is not None
+        primary, hole = _coordinate(1), _coordinate(2)
+        host = _judgments_host((1, 2))
+        context = replace(test_golddrop_slice._context(host), ranked={case_id: (primary, hole)})
+        runner = SLICE_RUNNERS["judgments"].runner
+        baseline = runner(loaded, "judgments", context)
+        self.assertTrue(baseline.verdict, baseline.report)
+        baseline_row, = baseline.results
+        self.assertIsNone(baseline_row.judge)
+        judges = []
+        for grade in (RELEVANT_GRADE - 1, RELEVANT_GRADE):
+            assessments = Assessments(
+                {case_id: {primary: grade, hole: grade}}, FIXTURE_PROMPT, FIXTURE_MODEL,
+            )
+            result = runner(loaded, "judgments", replace(context, assessments=assessments))
+            self.assertEqual(result.verdict, baseline.verdict)
+            self.assertEqual(result.gated_cases, baseline.gated_cases)
+            row, = result.results
+            self.assertEqual(
+                (row.case_id, row.verdict, row.metrics),
+                (baseline_row.case_id, baseline_row.verdict, baseline_row.metrics),
+            )
+            self.assertIsNotNone(row.judge)
+            judges.append(row.judge)
+        self.assertNotEqual(*judges)
 
     def test_every_registered_slice_is_driven_and_never_gates_on_verdict_fields(self) -> None:
         first_loaded, first = _run_registered(
@@ -228,12 +342,54 @@ class Invariance(unittest.TestCase):
                     tuple((result.verdict, result.metrics) for result in first_result.results),
                     tuple((result.verdict, result.metrics) for result in second_result.results),
                 )
-                active = set(first_loaded.active_ids)
-                expected_ids = tuple(
-                    case_id
-                    for case_id in first_loaded.slices[slice_name]
-                    if case_id in active
-                )
+                # Every runner takes the loader's selection, so an unsigned
+                # case (an unlabelled segmenter case among them) has no row.
+                expected_ids = select_cases(first_loaded, slice_name).counted
+                self.assertEqual(first_result.gated_cases, second_result.gated_cases)
+                expected_count: int | None
+                if slice_name in {"extraction", "judgments", "count-gates"}:
+                    expected_count = None
+                elif slice_name == "guardrails":
+                    expected_count = sum(
+                        first_loaded.cases_by_id[case_id]["category"] != TIER_2_CATEGORY
+                        for case_id in expected_ids
+                    )
+                elif slice_name == "smoke":
+                    expected_count = sum(
+                        (first_loaded.cases_by_id[case_id]["suite"],
+                         first_loaded.cases_by_id[case_id]["category"])
+                        in SMOKE_PARTS["guardrails"].categories
+                        for case_id in expected_ids
+                    )
+                elif slice_name == "build-gates":
+                    keys = tuple(
+                        cast(
+                            tuple[str, str],
+                            (first_loaded.cases_by_id[case_id]["suite"],
+                             first_loaded.cases_by_id[case_id]["category"]),
+                        )
+                        for case_id in expected_ids
+                    )
+                    expected_count = sum(
+                        key in BUILD_GATES_PARTS["segmenter-300"].categories
+                        or (
+                            key in BUILD_GATES_PARTS["gold-drop"].categories
+                            and SHAPE_REGISTRY[key].zero_tolerance
+                        )
+                        for key in keys
+                    )
+                elif slice_name == "gold-drop":
+                    expected_count = sum(
+                        SHAPE_REGISTRY[cast(
+                            tuple[str, str],
+                            (first_loaded.cases_by_id[case_id]["suite"],
+                             first_loaded.cases_by_id[case_id]["category"]),
+                        )].zero_tolerance
+                        for case_id in expected_ids
+                    )
+                else:
+                    expected_count = len(expected_ids)
+                self.assertEqual(first_result.gated_cases, expected_count)
                 self.assertEqual(
                     {result.case_id for result in first_result.results},
                     set(expected_ids),
@@ -241,7 +397,7 @@ class Invariance(unittest.TestCase):
                 self.assertEqual(
                     len(first_result.results), len(expected_ids) * spec.repeats
                 )
-                if spec.drives_turns and spec.judge_prompt is not None:
+                if CallSurface.TURNS in spec.surfaces and spec.judge_prompt is not None:
                     controls = tuple(
                         result
                         for result in first_result.results

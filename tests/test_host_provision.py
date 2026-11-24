@@ -10,6 +10,9 @@ import unittest
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from gideon.host import report
+from gideon.host.models import load_models_lock
+from gideon.host.models import render_errors as render_models_errors
 from gideon.host.nogpu import (
     BUILD_BOX_ONLY_FIX,
     BUILD_BOX_PATH,
@@ -19,6 +22,7 @@ from gideon.host.nogpu import (
 )
 from gideon.host.provision import run_provision
 from gideon.host.steps import (
+    STEPS,
     CheckResult,
     Disposition,
     ProvisionContext,
@@ -70,6 +74,7 @@ class RealHostRun(unittest.TestCase):
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOCK_PATH = REPO_ROOT / "host.lock"
+MODELS_PATH = REPO_ROOT / "models.lock"
 
 
 class FakeHost:
@@ -199,6 +204,21 @@ class RaisingStep(ScriptStep):
         raise self.error
 
 
+class RecordingStep(ScriptStep):
+    def __init__(self) -> None:
+        super().__init__("recording", [result(Disposition.DRIFT)])
+        self.check_contexts: list[ProvisionContext] = []
+        self.apply_contexts: list[ProvisionContext] = []
+
+    def check(self, context: ProvisionContext) -> CheckResult:
+        self.check_contexts.append(context)
+        return super().check(context)
+
+    def apply(self, context: ProvisionContext) -> str | None:
+        self.apply_contexts.append(context)
+        return super().apply(context)
+
+
 def result(
     disposition: Disposition,
     *,
@@ -214,18 +234,18 @@ def arguments(
     dry_run: bool = False,
     listing: bool = False,
     build_box: bool = False,
+    acknowledge_disruption: bool | None = None,
 ):
-    return type(
-        "Arguments",
-        (),
-        {
-            "only": only,
-            "dry_run": dry_run,
-            "list": listing,
-            "no_gpu": False,
-            "build_box": build_box,
-        },
-    )()
+    values = {
+        "only": only,
+        "dry_run": dry_run,
+        "list": listing,
+        "no_gpu": False,
+        "build_box": build_box,
+    }
+    if acknowledge_disruption is not None:
+        values["acknowledge_disruption"] = acknowledge_disruption
+    return type("Arguments", (), values)()
 
 
 class RunnerTests(unittest.TestCase):
@@ -236,6 +256,7 @@ class RunnerTests(unittest.TestCase):
         args: object | None = None,
         host: FakeHost | None = None,
         site_path: PathLike = "/missing/site.yaml",
+        models_path: PathLike = MODELS_PATH,
     ) -> tuple[int, str, str]:
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -244,6 +265,7 @@ class RunnerTests(unittest.TestCase):
                 args or arguments(),
                 host=host or FakeHost(),
                 lock_path=LOCK_PATH,
+                models_path=models_path,
                 site_path=site_path,
                 steps=steps,
             )
@@ -256,6 +278,35 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(step.apply_calls, 1)
         self.assertEqual(step.check_calls, 2)
         self.assertIn("drift: applied", output)
+
+    def test_acknowledgment_reaches_step_context_and_defaults_false(self) -> None:
+        class ContextStep(ScriptStep):
+            def __init__(self) -> None:
+                super().__init__("context", [result(Disposition.DRIFT)])
+                self.seen: list[bool] = []
+
+            def apply(self, context: ProvisionContext) -> None:
+                self.seen.append(context.disruption_acknowledged)
+
+        site_path = REPO_ROOT / "config/site.example.yaml"
+        for loaded in (False, True):
+            for flag, args in (
+                (False, arguments()),
+                (True, arguments(acknowledge_disruption=True)),
+            ):
+                with self.subTest(loaded=loaded, flag=flag):
+                    host = FakeHost(
+                        files={os.fspath(site_path): site_path.read_text()} if loaded else {}
+                    )
+                    step = ContextStep()
+                    code, output, error = self.run_steps(
+                        [step],
+                        args=args,
+                        host=host,
+                        site_path=site_path if loaded else "/missing/site.yaml",
+                    )
+                    self.assertEqual(code, 0, output + error)
+                    self.assertEqual(step.seen, [flag])
 
     def test_converged_does_not_apply_and_dry_run_would_apply(self) -> None:
         converged = ScriptStep("ready", [result(Disposition.CONVERGED)])
@@ -385,6 +436,17 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("Unknown key", error)
         self.assertIn("Fix:", error)
 
+    def test_invalid_models_lock_refuses_before_steps(self) -> None:
+        host = FakeHost(files={os.fspath(MODELS_PATH): "profiles: []\n"})
+        step = ScriptStep("step", [result(Disposition.CONVERGED)])
+        code, output, error = self.run_steps([step], host=host)
+        expected = render_models_errors(
+            load_models_lock(MODELS_PATH, host=host).errors
+        )
+        self.assertEqual((code, output, error), (1, "", expected + "\n"))
+        self.assertIn("Fix:", error)
+        self.assertEqual(step.check_calls, 0)
+
     def test_root_is_required_but_list_is_unprivileged(self) -> None:
         step = ScriptStep("step", [result(Disposition.CONVERGED)])
         code, output, error = self.run_steps(
@@ -397,6 +459,31 @@ class RunnerTests(unittest.TestCase):
         code, _, error = self.run_steps([step], host=FakeHost(euid=1000))
         self.assertEqual(code, 1)
         self.assertIn("root is required", error)
+
+    def test_archive_tools_list_entry_is_marked_build_box_only(self) -> None:
+        host = FakeHost(euid=1000)
+        code, output, error = self.run_steps(STEPS, args=arguments(listing=True), host=host)
+        self.assertEqual(code, 0)
+        self.assertEqual(error, "")
+        archive_step = next(step for step in STEPS if step.name == "archive-tools")
+        self.assertIn(f"archive-tools: {archive_step.summary} [build-box-only]", output.splitlines())
+        self.assertEqual(host.calls, [])
+
+    def test_root_fix_follows_the_invoked_form(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                code, output, error = self.run_steps([], host=FakeHost(euid=1000))
+                command = "gideon" if installed else "python3 -m gideon"
+                self.assertEqual(code, 1)
+                self.assertEqual(output, "")
+                self.assertEqual(
+                    error,
+                    f"gideon host provision: root is required Fix: Run {command} host provision as root, for example with sudo.\n",
+                )
+                if installed:
+                    self.assertNotIn("python3 -m gideon", error)
 
     def test_a_failed_child_command_explains_itself_in_the_row(self) -> None:
         """An apply that raises CalledProcessError shows the child's text, not a class name."""
@@ -606,6 +693,39 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(gpu_step.check_calls, 0)
         self.assertNotIn("/etc/gideon/no-gpu", host.files)
         self.assertFalse(any(call[0] == "write_text" for call in host.calls))
+
+    def test_step_context_carries_models_and_effective_no_gpu_mode(self) -> None:
+        cases = (
+            ("dry-run flag", FakeHost(), True, True, None, True),
+            ("marker", FakeHost(files={os.fspath(NO_GPU_PATH): ""}), False, False, None, True),
+            ("neither", FakeHost(), False, False, None, False),
+            ("only", FakeHost(), True, True, "recording", True),
+            (
+                "only apply",
+                FakeHost(files={os.fspath(NO_GPU_PATH): ""}),
+                False,
+                False,
+                "recording",
+                True,
+            ),
+        )
+        for label, host, no_gpu_flag, dry_run, only, expected in cases:
+            with self.subTest(label=label):
+                step = RecordingStep()
+                args = arguments(only=only, dry_run=dry_run)
+                args.no_gpu = no_gpu_flag
+                code, _, error = self.run_steps([step], args=args, host=host)
+                self.assertEqual((code, error), (0, ""))
+                self.assertTrue(step.check_contexts)
+                self.assertTrue(all(context.no_gpu is expected for context in step.check_contexts))
+                self.assertTrue(all(context.models is not None for context in step.check_contexts))
+                if dry_run:
+                    self.assertEqual(step.apply_contexts, [])
+                    self.assertNotIn(os.fspath(NO_GPU_PATH), host.files)
+                    self.assertFalse(any(call[0] == "write_text" for call in host.calls))
+                else:
+                    self.assertEqual(len(step.apply_contexts), 1)
+                    self.assertIs(step.apply_contexts[0], step.check_contexts[0])
 
     def test_bare_run_with_marker_skips_gpu_only_steps(self) -> None:
         step = ScriptStep(

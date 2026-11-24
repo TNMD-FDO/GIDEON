@@ -11,33 +11,65 @@ import unittest
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
+from test_announcements import window_query_argv
+from test_apply import lock_stat, lock_table
+from test_render import artifact_source_files, declared_source_files, inputs
+from test_secrets import (
+    PAIR_CERT_TEXT,
+    PAIR_KEY_TEXT,
+    PAIR_PUBLIC_TEXT,
+    answer_pair_command,
+    seed_pair,
+)
 
-from gideon.host import backuplock, grafana, nogpu, owui, pgbackrest, rotate, weights
+from gideon.host import (
+    backuplock,
+    grafana,
+    nogpu,
+    owui,
+    pgbackrest,
+    report,
+    rotate,
+    secrets,
+    weights,
+)
 from gideon.host.apply import run_apply
 from gideon.host.egress import EgressAllowlist
 from gideon.host.images import load_image_lock
-from gideon.host.models import HardwareProfile
+from gideon.host.models import CandidatePin, HardwareProfile
 from gideon.host.owui import Response
-from gideon.host.render import ARTIFACTS
+from gideon.host.render import ARTIFACTS, RenderInputs
 from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.render.command import run_render
-from gideon.host.render.engine import ENGINE_SERVICE_NAME
+from gideon.host.render.compose import service_blocks
+from gideon.host.render.engine import EMBED_SERVICE_NAME, ENGINE_SERVICE_NAME
+from gideon.host.render.grafana import GRAFANA_ADMIN_USER
+from gideon.host.render.opensearch import (
+    OPENSEARCH_METRICS_SECRET_NAME,
+    OPENSEARCH_SERVICE_NAME,
+)
+from gideon.host.render.owui import BANNERS_ROUTE
+from gideon.host.render.services import all_service_names, store_services
+from gideon.host.render.services.prometheus import PrometheusService
 from gideon.host.secrets import SECRET_REGISTRY, SECRETS_DIR
 from gideon.host.site import SiteConfig, load_site
-from gideon.host.stack import compose_argv, exec_argv
+from gideon.host.stack import compose_argv, exec_argv, logs_fix
 from gideon.host.sysio import Command, Host, PathLike
 from gideon.host.tls import CA_PATH, CERT_PATH
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
 SECOND = ROOT / "tests/fixtures/site/second-office.yaml"
+_EXAMPLE_INPUTS = inputs(EXAMPLE)
 TEMPLATE_PATHS = tuple(
     dict.fromkeys(path for artifact in ARTIFACTS for path in artifact.template_paths)
 )
 SITE = "/etc/gideon/site.yaml"
 RENDERED = "/etc/gideon/rendered"
+PSQL_WINDOW_QUERY = window_query_argv(RENDERED)
 _COMMITTED_LOCK = load_image_lock(ROOT / "images.lock").lock
 assert _COMMITTED_LOCK is not None
 _DIGESTS = {pin.name: pin.digest for pin in _COMMITTED_LOCK.images}
@@ -47,7 +79,7 @@ SMI = ("nvidia-smi", "-L")
 SERVICE_GROUP = ("getent", "group", "gideon")
 VERSION = ("docker", "compose", "version")
 PULL = tuple(compose_argv(RENDERED, "pull"))
-STORE_UP = tuple(compose_argv(RENDERED, "up", "-d", "postgres"))
+STORE_UP = tuple(compose_argv(RENDERED, "up", "-d", *store_services()))
 UP = tuple(compose_argv(RENDERED, "up", "-d", "--remove-orphans"))
 PS = tuple(compose_argv(RENDERED, "ps", "--all", "--format", "json"))
 PSQL_POSTGRES_QUERY = tuple(
@@ -174,6 +206,27 @@ SYSTEMCTL_ENABLE_PROPOSALS = (
     "systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-proposals-tally.timer",
 )
 SYSTEMCTL_ACTIVE_PROPOSALS = ("systemctl", "is-active", "gideon-proposals-tally.timer")
+SYSTEMCTL_LINK_UPSTREAM_WATCH = (
+    "systemctl", "link", f"{RENDERED}/systemd/gideon-upstream-watch.service",
+)
+SYSTEMCTL_ENABLE_UPSTREAM_WATCH = (
+    "systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-upstream-watch.timer",
+)
+SYSTEMCTL_ACTIVE_UPSTREAM_WATCH = ("systemctl", "is-active", "gideon-upstream-watch.timer")
+SYSTEMCTL_LINK_RETENTION_SWEEP = (
+    "systemctl", "link", f"{RENDERED}/systemd/gideon-retention-sweep.service",
+)
+SYSTEMCTL_ENABLE_RETENTION_SWEEP = (
+    "systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-retention-sweep.timer",
+)
+SYSTEMCTL_ACTIVE_RETENTION_SWEEP = ("systemctl", "is-active", "gideon-retention-sweep.timer")
+SYSTEMCTL_LINK_ANNOUNCEMENTS_SYNC = (
+    "systemctl", "link", f"{RENDERED}/systemd/gideon-announcements-sync.service",
+)
+SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC = (
+    "systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-announcements-sync.timer",
+)
+SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC = ("systemctl", "is-active", "gideon-announcements-sync.timer")
 CERT = CERT_PATH
 HANDSHAKE = (
     "openssl",
@@ -193,7 +246,10 @@ PLACED_FP = ("openssl", "x509", "-in", CERT, "-noout", "-fingerprint", "-sha256"
 LEAF = "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----\n"
 FINGERPRINT = "sha256 Fingerprint=81:2C:7A:46:FB:2D:27:AA\n"
 
-Outcome = subprocess.CompletedProcess[str] | list[subprocess.CompletedProcess[str]]
+Outcome = (
+    subprocess.CompletedProcess[str] | list[subprocess.CompletedProcess[str]]
+    | OSError | subprocess.SubprocessError
+)
 
 
 def done(
@@ -225,37 +281,18 @@ def ps_rows(*rows: Mapping[str, str]) -> str:
     return "\n".join(json.dumps(row) for row in rows) + "\n"
 
 
-_FIXTURE_SERVICES: tuple[str, ...] = tuple(
-    yaml.safe_load((ROOT / "tests/fixtures/render/example/compose.yaml").read_text())["services"]
-)
-_HEALTHCHECKED = frozenset({"postgres", "open-webui", ENGINE_SERVICE_NAME, API_SERVICE_NAME})
-
-
 def running_rows(
     *,
-    include_dcgm: bool = True,
-    include_engine: bool = True,
-    include_api: bool = True,
-    include_searxng: bool = True,
+    render_inputs: RenderInputs = _EXAMPLE_INPUTS,
 ) -> str:
-    services = tuple(
-        service
-        for service in _FIXTURE_SERVICES
-        if (include_dcgm or service != "dcgm-exporter")
-        and (include_engine or service != ENGINE_SERVICE_NAME)
-        and (include_api or service != API_SERVICE_NAME)
-        and (include_searxng or service != "searxng")
-    )
-    return ps_rows(
-        *(
-            {
-                "Service": service,
-                "State": "running",
-                "Health": "healthy" if service in _HEALTHCHECKED else "",
-            }
-            for service in services
-        )
-    )
+    """Every service the host renders running, healthy where its block has a healthcheck."""
+
+    rows = []
+    for service, block in service_blocks(render_inputs).items():
+        assert isinstance(block, Mapping)
+        health = "healthy" if "healthcheck" in block else ""
+        rows.append({"Service": service, "State": "running", "Health": health})
+    return ps_rows(*rows)
 
 
 class FakeFrontend:
@@ -266,6 +303,7 @@ class FakeFrontend:
         self.next_user = 1
         self.functions: list[dict[str, object]] = []
         self.models: list[dict[str, object]] = []
+        self.banners: list[dict[str, object]] = []
 
     def _group(self, value: Mapping[str, object]) -> dict[str, object]:
         return {
@@ -363,6 +401,13 @@ class FakeFrontend:
             assert isinstance(value, list)
             self.models = [dict(item) for item in value if isinstance(item, Mapping)]
             return Response(200, [])
+        if route == BANNERS_ROUTE and method == "GET":
+            return Response(200, self.banners)
+        if route == BANNERS_ROUTE and method == "POST":
+            value = payload["banners"]
+            assert isinstance(value, list)
+            self.banners = list(value)
+            return Response(200, self.banners)
         if route == "/api/models":
             return Response(
                 200,
@@ -395,6 +440,8 @@ class FakeClient(owui.Client):
 class FakeGrafanaClient(grafana.Client):
     def __init__(self) -> None:
         super().__init__("http://127.0.0.1")
+        self.sign_in_status = 200
+        self.requests: list[tuple[str, str]] = []
 
     def request(
         self,
@@ -404,8 +451,13 @@ class FakeGrafanaClient(grafana.Client):
         *,
         headers: Mapping[str, str] | None = None,
     ) -> grafana.Response:
-        del method, path, body, headers
-        return grafana.Response(200, {"database": "ok"})
+        del body, headers
+        self.requests.append((method, path))
+        if method == "GET" and path == "/api/user":
+            return grafana.Response(self.sign_in_status, {"private": "fictitious-response-body"})
+        if method == "GET" and path == "/api/health":
+            return grafana.Response(200, {"database": "ok"})
+        raise AssertionError(f"unexpected Grafana request: {method} {path}")
 
 
 class ApplyHost:
@@ -425,10 +477,13 @@ class ApplyHost:
         self.euid = euid
         self.calls: list[tuple[tuple[str, ...], Mapping[str, str] | None]] = []
         self.inputs: list[tuple[tuple[str, ...], str | None]] = []
+        self.timeouts: list[tuple[tuple[str, ...], float | None]] = []
+        self.reads: list[str] = []
         self.writes: list[str] = []
         self.write_modes: dict[str, int] = {}
         self.chown_calls: list[tuple[str, int, int]] = []
         self.chown_failure = False
+        self.public_keys: dict[str, str] = {}
         self.lock_holder = lock_holder
         self.lock_error = lock_error
         self.locks: dict[str, str] = {}
@@ -436,6 +491,7 @@ class ApplyHost:
         self.lock_log: list[tuple[str, str]] = []
         self.frontend = FakeFrontend()
         self.grafana = FakeGrafanaClient()
+        self.grafana_credentials: list[tuple[str, str] | None] = []
 
     def run(
         self,
@@ -448,11 +504,18 @@ class ApplyHost:
         timeout: float | None = None,
         passthrough: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        del check, cwd, timeout, passthrough
+        del check, cwd, passthrough
         command = tuple(argv)
         self.calls.append((command, env))
         self.inputs.append((command, input))
+        self.timeouts.append((command, timeout))
+        if command and command[0] in {"openssl", "mv"}:
+            answered = answer_pair_command(command, self.files, self.public_keys)
+            if answered is not None:
+                return answered
         outcome = self.commands.get(command)
+        if isinstance(outcome, (OSError, subprocess.SubprocessError)):
+            raise outcome
         if isinstance(outcome, list):
             return outcome.pop(0) if len(outcome) > 1 else outcome[0]
         if outcome is None:
@@ -465,6 +528,11 @@ class ApplyHost:
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         del encoding
         key = os.fspath(path)
+        self.reads.append(key)
+        if key == backuplock.LOCK_TABLE:
+            return lock_table(self.locks)
+        if key in self.locks:
+            return self.locks[key]
         if key not in self.files:
             raise FileNotFoundError(key)
         return self.files[key]
@@ -501,6 +569,8 @@ class ApplyHost:
 
     def stat(self, path: PathLike) -> os.stat_result:
         key = os.fspath(path)
+        if key in self.locks:
+            return lock_stat(self.locks, key)
         if key in self.files:
             mode = stat_module.S_IFREG | 0o644
         elif self._is_dir(key):
@@ -559,18 +629,19 @@ def base_files(site: Path = EXAMPLE) -> dict[str, str]:
             str(ROOT / "compose" / path): (ROOT / "compose" / path).read_text()
             for path in TEMPLATE_PATHS
         },
+        **artifact_source_files(),
         str(ROOT / "migrations" / "0001_audit_log.sql"): (
             ROOT / "migrations" / "0001_audit_log.sql"
         ).read_text(),
         SITE: site.read_text(),
-        str(ROOT / "gideon/api/__init__.py"): (ROOT / "gideon/api/__init__.py").read_text(),
-        str(ROOT / "gideon/guardrail/__init__.py"): (ROOT / "gideon/guardrail/__init__.py").read_text(),
+        **declared_source_files(),
         CERT: "cert",
         "/etc/gideon/ca.pem": "ca",
     }
     for secret in SECRET_REGISTRY:
         if secret.kind == "password":
             files[str(SECRETS_DIR / secret.name)] = f"fixture-{secret.name}\n"
+    seed_pair(files)
     files["/etc/gideon/secrets/ldap_bind_password"] = "fixture-ldap-bind\n"
     site_result = load_site(site)
     assert site_result.config is not None
@@ -583,7 +654,7 @@ def healthy_commands(
     ref: str = PUBLIC_REF,
     *,
     insecure: bool = False,
-    include_searxng: bool = True,
+    render_inputs: RenderInputs = _EXAMPLE_INPUTS,
 ) -> dict[tuple[str, ...], Outcome]:
     commands: dict[tuple[str, ...], Outcome] = {
         SMI: done(SMI, stdout="GPU 0: X (UUID: GPU-aaaa)\nGPU 1: X (UUID: GPU-bbbb)\n"),
@@ -597,6 +668,7 @@ def healthy_commands(
         PSQL_GIDEON_QUERY: done(PSQL_GIDEON_QUERY, stdout=""),
         PSQL_GIDEON_STATEMENT: done(PSQL_GIDEON_STATEMENT),
         PSQL_MIGRATION: done(PSQL_MIGRATION),
+        PSQL_WINDOW_QUERY: done(PSQL_WINDOW_QUERY),
         SYSTEMCTL_RELOAD: done(SYSTEMCTL_RELOAD),
         SYSTEMCTL_LINK_SERVICE: done(SYSTEMCTL_LINK_SERVICE),
         SYSTEMCTL_ENABLE: done(SYSTEMCTL_ENABLE),
@@ -620,17 +692,19 @@ def healthy_commands(
         SYSTEMCTL_LINK_PROPOSALS: done(SYSTEMCTL_LINK_PROPOSALS),
         SYSTEMCTL_ENABLE_PROPOSALS: done(SYSTEMCTL_ENABLE_PROPOSALS),
         SYSTEMCTL_ACTIVE_PROPOSALS: done(SYSTEMCTL_ACTIVE_PROPOSALS, stdout="active\n"),
-        PS: done(
-            PS,
-            stdout=running_rows(
-                include_searxng=include_searxng,
-                include_engine=True,
-                include_dcgm=True,
-            ),
-        ),
+        SYSTEMCTL_LINK_UPSTREAM_WATCH: done(SYSTEMCTL_LINK_UPSTREAM_WATCH),
+        SYSTEMCTL_ENABLE_UPSTREAM_WATCH: done(SYSTEMCTL_ENABLE_UPSTREAM_WATCH),
+        SYSTEMCTL_ACTIVE_UPSTREAM_WATCH: done(SYSTEMCTL_ACTIVE_UPSTREAM_WATCH, stdout="active\n"),
+        SYSTEMCTL_LINK_RETENTION_SWEEP: done(SYSTEMCTL_LINK_RETENTION_SWEEP),
+        SYSTEMCTL_ENABLE_RETENTION_SWEEP: done(SYSTEMCTL_ENABLE_RETENTION_SWEEP),
+        SYSTEMCTL_ACTIVE_RETENTION_SWEEP: done(SYSTEMCTL_ACTIVE_RETENTION_SWEEP, stdout="active\n"),
+        SYSTEMCTL_LINK_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_LINK_ANNOUNCEMENTS_SYNC),
+        SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_ENABLE_ANNOUNCEMENTS_SYNC),
+        SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC: done(SYSTEMCTL_ACTIVE_ANNOUNCEMENTS_SYNC, stdout="active\n"),
+        PS: done(PS, stdout=running_rows(render_inputs=render_inputs)),
         **healthy_ingress(),
     }
-    for service in _FIXTURE_SERVICES:
+    for service in all_service_names():
         command = tuple(
             compose_argv(RENDERED, "up", "-d", "--no-deps", "--force-recreate", service)
         )
@@ -644,6 +718,18 @@ def healthy_commands(
         commands[manifest] = done(manifest, stdout="{}")
         inspect = image_inspect(image_reference)
         commands[inspect] = done(inspect, stdout=json.dumps([image_reference]) + "\n")
+        repository, digest = image_reference.rsplit("@", 1)
+        listing = (
+            "docker", "image", "ls", "--digests", "--format", "{{json .}}",
+            "--filter", f"reference={repository}",
+        )
+        commands[listing] = done(listing, stdout=json.dumps({
+            "Repository": repository,
+            "Tag": "<none>",
+            "Digest": digest,
+            "ID": digest.removeprefix("sha256:")[:12],
+            "Size": "1GB",
+        }) + "\n")
     return commands
 
 
@@ -652,7 +738,11 @@ def fake_pull(
     _site: SiteConfig,
     profile: HardwareProfile,
     _allowlist: EgressAllowlist,
+    *,
+    candidates: tuple[CandidatePin, ...],
+    candidate: CandidatePin | None = None,
 ) -> weights.PullOutcome:
+    del candidates, candidate
     outcomes = tuple(
         weights.ModelOutcome(
             model.role,
@@ -673,7 +763,7 @@ def client_factory(host: ApplyHost) -> Callable[..., owui.Client]:
 
 def grafana_client_factory(host: ApplyHost) -> Callable[..., grafana.Client]:
     def make(*, credential: tuple[str, str] | None = None) -> FakeGrafanaClient:
-        del credential
+        host.grafana_credentials.append(credential)
         return host.grafana
 
     return make
@@ -733,13 +823,13 @@ def assert_no_secret_text(test: unittest.TestCase, output: str, extra: tuple[str
         f"fixture-{secret.name}"
         for secret in SECRET_REGISTRY
         if secret.kind == "password"
-    ) + ("fixture-ldap-bind", "fixture-smtp") + extra
+    ) + ("fixture-ldap-bind", "fixture-smtp", PAIR_KEY_TEXT.strip(), PAIR_CERT_TEXT.strip()) + extra
     for value in values:
         test.assertNotIn(value, output)
 
 
 class RealStack(unittest.TestCase):
-    def new_host(self, site: Path = EXAMPLE, *, include_searxng: bool = True) -> ApplyHost:
+    def new_host(self, site: Path = EXAMPLE) -> ApplyHost:
         site_result = load_site(site)
         assert site_result.config is not None
         loopback = site_result.config.registry.startswith("127.0.0.1:")
@@ -747,7 +837,7 @@ class RealStack(unittest.TestCase):
             healthy_commands(
                 LOOPBACK_REF if loopback else PUBLIC_REF,
                 insecure=loopback,
-                include_searxng=include_searxng,
+                render_inputs=inputs(site),
             ),
             base_files(site),
         )
@@ -759,14 +849,40 @@ class RealStack(unittest.TestCase):
             host.commands[second_handshake] = host.commands[HANDSHAKE]
         return host
 
-    def applied_host(self, site: Path = EXAMPLE, *, include_searxng: bool = True) -> ApplyHost:
-        host = self.new_host(site, include_searxng=include_searxng)
+    def applied_host(self, site: Path = EXAMPLE) -> ApplyHost:
+        host = self.new_host(site)
         code, _out, err = run_apply_once(host)
         self.assertEqual((code, err), (0, ""))
         return host
 
 
 class EngineRotation(RealStack):
+    def test_embedding_key_rewrites_and_recreates_embedding_server_and_worker(self) -> None:
+        host = self.applied_host()
+        path = f"{SECRETS_DIR}/embed_api_key"
+        old_value = host.files[path].strip()
+        baseline_calls = len(host.calls)
+        before_manifest = yaml.safe_load(host.files[f"{RENDERED}/applied.yaml"])
+
+        code, out, err = run_rotate(host, "embed_api_key")
+
+        self.assertEqual((code, err), (0, ""), out)
+        new_value = host.files[path].strip()
+        self.assertNotEqual(new_value, old_value)
+        self.assertEqual(host.write_modes[path], 0o440)
+        self.assertIn((path, 0, 4242), host.chown_calls)
+        calls = argv_calls(host)[baseline_calls:]
+        self.assertEqual(calls.count(force_recreate(EMBED_SERVICE_NAME)), 1)
+        self.assertEqual(calls.count(force_recreate("gideon-worker")), 1)
+        self.assertEqual(calls.count(force_recreate(ENGINE_SERVICE_NAME)), 0)
+        self.assertEqual(calls.count(force_recreate(API_SERVICE_NAME)), 0)
+        self.assertEqual(calls.count(force_recreate("open-webui")), 0)
+        self.assertEqual(
+            yaml.safe_load(host.files[f"{RENDERED}/applied.yaml"])["services"][EMBED_SERVICE_NAME],
+            before_manifest["services"][EMBED_SERVICE_NAME],
+        )
+        assert_no_secret_text(self, out + err, (new_value,))
+
     def test_engine_rotates_mount_and_carried_consumers_then_converges(self) -> None:
         host = self.applied_host()
         host.lock_log.clear()
@@ -795,6 +911,7 @@ class EngineRotation(RealStack):
                 "recreate",
                 "secrets",
                 "render",
+                "network",
                 "registry",
                 "pull",
                 "models",
@@ -812,6 +929,15 @@ class EngineRotation(RealStack):
         self.assertEqual(host.write_modes[path], 0o440)
         self.assertIn((path, 0, 4242), host.chown_calls)
         calls = argv_calls(host)[baseline_calls:]
+        self.assertLess(calls.index(PULL), calls.index(PS))
+        self.assertIn(SYSTEMCTL_LINK_UPSTREAM_WATCH, calls)
+        self.assertIn(SYSTEMCTL_ENABLE_UPSTREAM_WATCH, calls)
+        self.assertIn(SYSTEMCTL_ACTIVE_UPSTREAM_WATCH, calls)
+        self.assertLess(calls.index(SYSTEMCTL_LINK_UPSTREAM_WATCH), calls.index(SYSTEMCTL_LINK_RETENTION_SWEEP))
+        self.assertLess(calls.index(SYSTEMCTL_LINK_RETENTION_SWEEP), calls.index(SYSTEMCTL_ENABLE_RETENTION_SWEEP))
+        self.assertLess(calls.index(SYSTEMCTL_ENABLE_RETENTION_SWEEP), calls.index(SYSTEMCTL_ACTIVE_RETENTION_SWEEP))
+        # Rotation shares apply's converge but prunes no image.
+        self.assertFalse(any(call[:3] in {("docker", "image", "ls"), ("docker", "image", "rm")} for call in calls))
         self.assertEqual(calls.count(force_recreate(ENGINE_SERVICE_NAME)), 1)
         self.assertEqual(calls.count(force_recreate(API_SERVICE_NAME)), 1)
         self.assertEqual(calls.count(force_recreate("open-webui")), 0)
@@ -905,6 +1031,7 @@ class ApiRotation(RealStack):
                 "recreate",
                 "secrets",
                 "render",
+                "network",
                 "registry",
                 "pull",
                 "models",
@@ -947,16 +1074,327 @@ class ApiRotation(RealStack):
         assert_no_secret_text(self, out + err, (new_value,))
 
 
+class GrafanaRotation(RealStack):
+    """The seeded password resets, records, and verifies without a lock or converge."""
+
+    def setUp(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        self.name = "grafana_admin_password"
+        self.path = str(secrets.secret_path(self.name))
+        self.reset = tuple(exec_argv(
+            RENDERED, "grafana", "grafana", "cli", "admin",
+            "reset-admin-password", "--password-from-stdin",
+        ))
+
+    def ready_host(self) -> ApplyHost:
+        host = self.applied_host()
+        host.commands[self.reset] = done(
+            self.reset, stdout="New Password:\nAdmin password changed successfully ✔\n"
+        )
+        host.calls.clear()
+        host.inputs.clear()
+        host.timeouts.clear()
+        host.reads.clear()
+        host.writes.clear()
+        host.write_modes.clear()
+        host.chown_calls.clear()
+        host.lock_log.clear()
+        host.lock_records.clear()
+        host.grafana_credentials.clear()
+        host.grafana.requests.clear()
+        return host
+
+    def assert_isolated(self, host: ApplyHost, before: str, output: str, value: str) -> None:
+        self.assertEqual(host.files[f"{RENDERED}/applied.yaml"], before)
+        self.assertEqual(host.lock_log, [])
+        self.assertEqual(host.lock_records, [])
+        self.assertEqual(
+            [call for call in argv_calls(host) if call[:2] == ("docker", "compose") and call != VERSION],
+            [self.reset],
+        )
+        self.assertFalse(any("--force-recreate" in call for call in argv_calls(host)))
+        for command, environment in host.calls:
+            self.assertNotIn(value, " ".join(command))
+            if environment is not None:
+                self.assertNotIn(value, repr(environment))
+        assert_no_secret_text(self, output, (value,))
+
+    def test_resets_records_and_verifies_without_recreating_or_taking_the_lock(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                host = self.ready_host()
+                before_files = dict(host.files)
+                before = host.files[f"{RENDERED}/applied.yaml"]
+                host.lock_holder = backuplock.Record(
+                    "eval run fixture", os.getpid() + 1, datetime(2026, 9, 3, tzinfo=UTC)
+                ).to_json()
+                with (
+                    patch.object(rotate, "_recreate") as recreate,
+                    patch.object(rotate.apply, "converge") as converge,
+                    patch.object(rotate.grafana, "administrator", wraps=grafana.administrator) as administrator,
+                ):
+                    code, out, err = run_rotate(host, self.name)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertEqual(stages(out), ["preconditions", "plan", "reset", "rotate", "verify", "Next"])
+                self.assertIn("no engine lock taken — nothing is recreated", out)
+                self.assertIn(f"{self.name}: seeded", out)
+                self.assertIn("grafana reads the file at first start only and is not recreated", out)
+                self.assertIn("CLI in the grafana service with the value on stdin", out)
+                self.assertIn(f"stored password for {GRAFANA_ADMIN_USER} reset", out)
+                self.assertIn(f"signed in as {GRAFANA_ADMIN_USER} through the ingress", out)
+                self.assertTrue(out.endswith(
+                    f"Next: copy the new value from {self.path} into the office password manager.\n"
+                ))
+                value = host.files[self.path].rstrip("\n")
+                self.assertNotEqual(host.files[self.path], before_files[self.path])
+                self.assertEqual(host.writes, [self.path])
+                self.assertEqual(host.write_modes, {self.path: 0o440})
+                self.assertEqual(host.chown_calls, [(self.path, 0, 4242)])
+                self.assertEqual([record for record in host.inputs if record[0] == self.reset], [(self.reset, value + "\n")])
+                self.assertEqual([record for record in host.timeouts if record[0] == self.reset], [(self.reset, rotate._RESET_TIMEOUT)])
+                self.assertEqual(host.grafana_credentials, [(GRAFANA_ADMIN_USER, value)])
+                self.assertEqual(host.grafana.requests, [("GET", "/api/user")])
+                self.assertIn(self.path, host.reads)
+                administrator.assert_called_once()
+                site = load_site(EXAMPLE).config
+                assert site is not None
+                self.assertEqual(administrator.call_args.args[1], site.hostname)
+                recreate.assert_not_called()
+                converge.assert_not_called()
+                for path, text in host.files.items():
+                    if value in text:
+                        self.assertEqual(path, self.path)
+                    if path != self.path:
+                        self.assertEqual(text, before_files[path])
+                self.assert_isolated(host, before, out + err, value)
+
+    def test_cli_failure_missing_success_and_timeout_stop_before_the_write(self) -> None:
+        value = "fictitious-minted-grafana-password"
+        outcomes: tuple[Outcome, ...] = (
+            done(self.reset, rc=1, stdout=f"New Password:\n{value}\n", stderr=f"fictitious reset failure {value}"),
+            done(self.reset, stdout=f"New Password:\nfictitious reset failure {value}\n"),
+            done(self.reset, rc=1, stdout="Admin password changed successfully ✔\n", stderr="fictitious nonzero exit"),
+            done(self.reset, stdout="New Password:\n", stderr="Admin password changed successfully ✔\n"),
+            subprocess.TimeoutExpired(self.reset, rotate._RESET_TIMEOUT, output=value, stderr=value),
+            done(self.reset, rc=127, stderr="fictitious unavailable CLI"),
+            OSError(f"fictitious execution failure {value}"),
+        )
+        for installed in (False, True):
+            report.set_installed_form(installed)
+            for outcome in outcomes:
+                with self.subTest(installed=installed, outcome=type(outcome).__name__):
+                    host = self.ready_host()
+                    before_files = dict(host.files)
+                    before = host.files[f"{RENDERED}/applied.yaml"]
+                    host.commands[self.reset] = outcome
+                    with patch.object(secrets, "mint_password", return_value=value) as mint:
+                        code, out, err = run_rotate(host, self.name)
+                    self.assertEqual((code, err), (1, ""), out)
+                    mint.assert_called_once_with()
+                    self.assertEqual(stages(out), ["preconditions", "plan", "reset"])
+                    self.assertIn("reset: refuse", out)
+                    self.assertIn(f"sudo {logs_fix(RENDERED, 'grafana')}", out)
+                    self.assertIn(f"{report.command(f'secrets rotate {self.name}')} again", out)
+                    self.assertIn("Nothing was written", out)
+                    if isinstance(outcome, subprocess.TimeoutExpired):
+                        self.assertIn(f"exceeded {rotate._RESET_TIMEOUT} s", out)
+                    elif isinstance(outcome, subprocess.CompletedProcess):
+                        detail = report.command_detail(outcome).replace(value, "<redacted>")
+                        self.assertIn(detail, out)
+                    self.assertEqual(host.files, before_files)
+                    self.assertEqual(host.writes, [])
+                    self.assertEqual(host.grafana_credentials, [])
+                    self.assertEqual(host.grafana.requests, [])
+                    self.assertNotIn("Next:", out)
+                    self.assert_isolated(host, before, out + err, value)
+
+    def test_service_group_write_refusal_stops_before_verifying_and_can_be_rerun(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                host = self.ready_host()
+                before_files = dict(host.files)
+                before = host.files[f"{RENDERED}/applied.yaml"]
+                host.commands[SERVICE_GROUP] = [
+                    done(SERVICE_GROUP, stdout="gideon:x:4242:\n"),
+                    done(SERVICE_GROUP, rc=2),
+                ]
+                value = "fictitious-reset-but-unwritten-password"
+                with patch.object(secrets, "mint_password", return_value=value):
+                    code, out, err = run_rotate(host, self.name)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual(stages(out), ["preconditions", "plan", "reset", "rotate"])
+                self.assertIn(secrets.SERVICE_GROUP_PROBLEM, out)
+                self.assertIn(f"Correct {self.path} to root:gideon 0440", out)
+                self.assertIn(f"{report.command(f'secrets rotate {self.name}')} again", out)
+                self.assertIn("Grafana already holds a value the file does not", out)
+                self.assertEqual(host.files, before_files)
+                self.assertEqual(host.writes, [])
+                self.assertEqual(host.grafana_credentials, [])
+                self.assertNotIn("Next:", out)
+                self.assert_isolated(host, before, out + err, value)
+                host.commands[SERVICE_GROUP] = done(SERVICE_GROUP, stdout="gideon:x:4242:\n")
+                code, out, err = run_rotate(host, self.name)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertNotEqual(host.files[self.path], before_files[self.path])
+                assert_no_secret_text(self, out + err, (host.files[self.path].strip(),))
+
+    def test_refused_sign_in_keeps_the_written_file_and_prints_the_rerun_fix(self) -> None:
+        for installed in (False, True):
+            report.set_installed_form(installed)
+            for status in (401, 403, 500):
+                with self.subTest(installed=installed, status=status):
+                    host = self.ready_host()
+                    before = host.files[f"{RENDERED}/applied.yaml"]
+                    old_value = host.files[self.path]
+                    host.grafana.sign_in_status = status
+                    code, out, err = run_rotate(host, self.name)
+                    self.assertEqual((code, err), (1, ""), out)
+                    self.assertEqual(stages(out), ["preconditions", "plan", "reset", "rotate", "verify"])
+                    self.assertIn("verify: refuse", out)
+                    self.assertIn("The file holds the value Grafana was given", out)
+                    self.assertIn(f"{report.command(f'secrets rotate {self.name}')} again", out)
+                    if status in (401, 403):
+                        self.assertIn(f"Grafana refused the sign-in as {GRAFANA_ADMIN_USER}", out)
+                    else:
+                        self.assertIn(f"HTTP {status}", out)
+                    self.assertNotIn("fictitious-response-body", out)
+                    self.assertNotIn("Next:", out)
+                    self.assertEqual(host.writes, [self.path])
+                    self.assertEqual(host.write_modes[self.path], 0o440)
+                    self.assertEqual(host.chown_calls, [(self.path, 0, 4242)])
+                    self.assertNotEqual(host.files[self.path], old_value)
+                    value = host.files[self.path].strip()
+                    self.assertEqual(host.grafana_credentials, [(GRAFANA_ADMIN_USER, value)])
+                    self.assert_isolated(host, before, out + err, value)
+
+    def test_secret_read_problem_stops_after_the_write_with_the_rerun_fix(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                host = self.ready_host()
+                before = host.files[f"{RENDERED}/applied.yaml"]
+                failure = report.Problem("Fictitious administrator secret read failure.", "unused fix")
+                with patch.object(grafana, "administrator", return_value=failure):
+                    code, out, err = run_rotate(host, self.name)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual(stages(out), ["preconditions", "plan", "reset", "rotate", "verify"])
+                self.assertIn(failure.problem, out)
+                self.assertIn(f"Run {report.command(f'secrets rotate {self.name}')} again", out)
+                self.assertEqual(host.writes, [self.path])
+                self.assertEqual(host.grafana_credentials, [])
+                self.assertNotIn("Next:", out)
+                self.assert_isolated(host, before, out + err, host.files[self.path].strip())
+
+    def test_default_ingress_factory_and_client_construction_failure(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                host = self.ready_host()
+                hostname = "fictitious-grafana.example.invalid"
+                factory = grafana_client_factory(host)
+                with patch.object(grafana, "ingress_client_factory", return_value=factory) as ingress:
+                    result = rotate._verify_sign_in(host, self.name, hostname, None)
+                self.assertTrue(result.ok, result.detail)
+                ingress.assert_called_once_with(hostname, ca_path=CA_PATH)
+                self.assertEqual(host.grafana_credentials, [(GRAFANA_ADMIN_USER, host.files[self.path].strip())])
+                failure = grafana.GrafanaError("Fictitious Grafana client construction failure.")
+                with (
+                    patch.object(grafana, "ingress_client_factory", return_value=factory),
+                    patch.object(grafana.Administrator, "client", side_effect=failure),
+                ):
+                    result = rotate._verify_sign_in(host, self.name, hostname, None)
+                self.assertFalse(result.ok)
+                self.assertEqual(result.detail, failure.problem)
+                self.assertIn(report.command(f"secrets rotate {self.name}"), result.fix)
+
+
 class RefusalClasses(RealStack):
+    def test_fixes_follow_the_run_form_and_lock_keeps_its_name(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                prefix = "gideon" if installed else "sudo python3 -m gideon"
+
+                code, out, err = run_rotate(
+                    ApplyHost(healthy_commands(), base_files(), euid=1000), "engine_api_key"
+                )
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(f"Fix: Run {prefix} secrets rotate engine_api_key.", err)
+
+                for name, command in (
+                    ("tls_key", "tls reload"),
+                    ("ldap_bind_password", "apply"),
+                    ("proxy_auth", "apply"),
+                ):
+                    with self.subTest(name=name):
+                        code, out, err = run_rotate(self.new_host(), name)
+                        self.assertEqual((code, out), (1, ""))
+                        self.assertIn(f"{prefix} {command}", err)
+                code, out, err = run_rotate(self.new_host(), "unknown-name")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(
+                    f"Run {prefix} secrets rotate <name> with a rotatable name", err
+                )
+                self.assertIn("grafana_admin_password", err.partition("generated:")[0])
+                for name in ("postgres_gideon_password", "gideon_admin_password"):
+                    with self.subTest(name=name):
+                        code, out, err = run_rotate(self.new_host(), name)
+                        self.assertEqual((code, out), (1, ""))
+                        self.assertIn(f"then {prefix} apply; a ticket of its own", err)
+                        self.assertIn("or Grafana's seeded administrator", err)
+                        self.assertIn("stored value it resets through Grafana's own CLI", err)
+
+                code, out, err = run_rotate(self.new_host(), "engine_api_key")
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn(f"Fix: Run {prefix} apply, then retry.", out)
+                host = self.new_host()
+                entry = next(secret for secret in SECRET_REGISTRY if secret.name == "gideon_admin_api_key")
+                with patch.object(host, "unlink", side_effect=OSError("fixture refusal")):
+                    result = rotate._rotate(host, entry.name, entry)
+                self.assertFalse(result.ok)
+                self.assertIn(f"then {prefix} apply, then retry.", result.fix)
+
+                host = self.new_host()
+                recreate = force_recreate(ENGINE_SERVICE_NAME)
+                host.commands[recreate] = done(recreate, rc=1, stderr="fixture refusal")
+                result = rotate._recreate(host, RENDERED, "engine_api_key", (ENGINE_SERVICE_NAME,))
+                self.assertFalse(result.ok)
+                self.assertIn(
+                    f"then {prefix} apply, then {prefix} secrets rotate engine_api_key again.",
+                    result.fix,
+                )
+
+                host = self.applied_host()
+                host.lock_records.clear()
+                code, out, err = run_rotate(host, "engine_api_key")
+                self.assertEqual((code, err), (0, ""), out)
+                record = backuplock.parse(host.lock_records[0])
+                self.assertIsNotNone(record)
+                assert record is not None
+                self.assertEqual(record.command, "gideon secrets rotate engine_api_key")
+
+                host.files[SITE] = host.files[SITE].replace(
+                    "csa1@example.org", "changed@example.org"
+                )
+                code, out, err = run_rotate(host, "engine_api_key")
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn(
+                    f"Fix: Run {prefix} render --diff, then {prefix} apply, then retry.",
+                    out,
+                )
+
     def test_refusals_are_before_any_new_write_or_compose_call(self) -> None:
         host = self.applied_host()
         cases = (
-            ("unknown-name", ("engine_api_key", "webui_secret_key")),
+            ("unknown-name", ("engine_api_key", "webui_secret_key", "grafana_admin_password")),
             ("tls_key", ("tls reload",)),
             ("ldap_bind_password", ("/etc/gideon/secrets/ldap_bind_password", "apply", "grafana")),
             ("postgres_gideon_password", ("Postgres role", "gideon")),
             ("gideon_admin_password", ("gideon-admin", "frontend")),
-            ("grafana_admin_password", ("stored admin user", "/api/user/password")),
+            ("gideon_eval_password", ("gideon-eval", "frontend")),
         )
         for name, expected in cases:
             with self.subTest(name=name):
@@ -1017,6 +1455,54 @@ class Preconditions(RealStack):
         self.assertEqual(host.files[f"{SECRETS_DIR}/engine_api_key"], "fixture-engine_api_key\n")
         self.assertEqual(host.writes, [])
         self.assertEqual(host.lock_log, [])
+        assert_no_secret_text(self, out + err)
+
+    def test_missing_carried_secret_refuses_rotation_before_write_or_compose(self) -> None:
+        """A rotation keeps the apply refusal for an absent carried secret."""
+
+        host = self.applied_host()
+        del host.files[f"{SECRETS_DIR}/qdrant_read_only_api_key"]
+        before = dict(host.files)
+        host.calls.clear()
+        host.writes.clear()
+        host.lock_log.clear()
+
+        code, out, err = run_rotate(host, "engine_api_key")
+
+        self.assertEqual(code, 1)
+        self.assertIn("preconditions: refuse", out)
+        self.assertIn("render inputs were refused", out)
+        self.assertIn("Fix: Run sudo python3 -m gideon apply", err)
+        self.assertEqual(host.files, before)
+        self.assertEqual(host.writes, [])
+        self.assertEqual(argv_calls(host), [VERSION])
+        self.assertEqual(host.lock_log, [])
+        assert_no_secret_text(self, out + err)
+
+    def test_pending_secret_entry_change_names_its_mounters(self) -> None:
+        """A changed entry is named in the pending-change refusal."""
+
+        host = self.applied_host()
+        applied = yaml.safe_load(host.files[f"{RENDERED}/applied.yaml"])
+        applied["top_level"] = "0" * 64
+        applied["top_level_parts"]["secrets"]["engine_api_key"]["sha256"] = "0" * 64
+        host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(applied, sort_keys=False)
+        host.calls.clear()
+        host.writes.clear()
+        host.lock_log.clear()
+
+        code, out, err = run_rotate(host, "engine_api_key")
+
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn(
+            f"changed compose secrets: {ENGINE_SERVICE_NAME}, {API_SERVICE_NAME}", out
+        )
+        self.assertIn("preconditions: refuse", out)
+        self.assertEqual(host.writes, [])
+        self.assertEqual(host.lock_log, [])
+        self.assertEqual(
+            [call for call in argv_calls(host) if "--force-recreate" in call], []
+        )
         assert_no_secret_text(self, out + err)
 
 
@@ -1106,6 +1592,155 @@ class PartialRotation(RealStack):
 
 
 class OtherRotations(RealStack):
+    def test_qdrant_read_only_key_rotation_recreates_qdrant_once(self) -> None:
+        host = self.applied_host()
+        path = f"{SECRETS_DIR}/qdrant_read_only_api_key"
+        env_path = f"{RENDERED}/open-webui/env"
+        old_value = host.files[path].strip()
+        baseline = len(host.calls)
+        baseline_writes = len(host.writes)
+
+        code, out, err = run_rotate(host, "qdrant_read_only_api_key")
+
+        self.assertEqual((code, err), (0, ""), out)
+        new_value = host.files[path].strip()
+        self.assertNotEqual(new_value, old_value)
+        calls = argv_calls(host)[baseline:]
+        self.assertEqual(
+            [call for call in calls if "--force-recreate" in call],
+            [force_recreate("qdrant"), force_recreate("open-webui")],
+        )
+        self.assertLess(
+            calls.index(force_recreate("qdrant")),
+            calls.index(force_recreate("open-webui")),
+        )
+        self.assertIn("recreated qdrant: mount qdrant_read_only_api_key", out)
+        self.assertIn("start: ok — recreated open-webui: changed rendered files", out)
+        self.assertIn(f"QDRANT_API_KEY={new_value}\n", host.files[env_path])
+        self.assertGreater(len(host.writes), baseline_writes)
+        for file_path, contents in host.files.items():
+            if new_value in contents:
+                self.assertIn(file_path, {path, env_path})
+        for command, environment in host.calls[baseline:]:
+            self.assertNotIn(new_value, command)
+            if environment is not None:
+                self.assertNotIn(new_value, environment.values())
+        for command, input_text in host.inputs[baseline:]:
+            self.assertNotIn(new_value, command)
+            self.assertNotIn(new_value, input_text or "")
+        assert_no_secret_text(self, out + err, (new_value,))
+
+    def test_opensearch_password_rotation_recreates_the_store_and_worker(self) -> None:
+        host = self.applied_host()
+        path = f"{SECRETS_DIR}/opensearch_password"
+        old_value = host.files[path]
+        baseline = len(host.calls)
+
+        code, out, err = run_rotate(host, "opensearch_password")
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertNotEqual(host.files[path], old_value)
+        self.assertEqual(
+            [call for call in argv_calls(host)[baseline:] if "--force-recreate" in call],
+            [force_recreate("opensearch"), force_recreate("gideon-worker")],
+        )
+        self.assertIn("recreated opensearch, gideon-worker: mount opensearch_password", out)
+        assert_no_secret_text(self, out + err, (host.files[path].strip(),))
+
+    def test_opensearch_metrics_password_rotation_recreates_its_two_mounters(self) -> None:
+        host = self.applied_host()
+        path = f"{SECRETS_DIR}/{OPENSEARCH_METRICS_SECRET_NAME}"
+        old_value = host.files[path]
+        baseline = len(host.calls)
+        baseline_inputs = len(host.inputs)
+
+        code, out, err = run_rotate(host, OPENSEARCH_METRICS_SECRET_NAME)
+
+        self.assertEqual((code, err), (0, ""), out)
+        new_value = host.files[path].strip()
+        self.assertNotEqual(new_value, old_value.strip())
+        # Prometheus reads the file at each scrape, so the two recreates'
+        # order is the consumer map's and carries no meaning; each runs once.
+        recreates = [call for call in argv_calls(host)[baseline:] if "--force-recreate" in call]
+        self.assertCountEqual(
+            recreates,
+            [force_recreate(OPENSEARCH_SERVICE_NAME), force_recreate(PrometheusService.name)],
+        )
+        self.assertIn(f": mount {OPENSEARCH_METRICS_SECRET_NAME}", out)
+        for file_path, contents in host.files.items():
+            if new_value in contents:
+                self.assertEqual(file_path, path)
+        for command, environment in host.calls[baseline:]:
+            self.assertNotIn(new_value, command)
+            if environment is not None:
+                self.assertNotIn(new_value, environment.values())
+        for command, input_text in host.inputs[baseline_inputs:]:
+            self.assertNotIn(new_value, command)
+            self.assertNotIn(new_value, input_text or "")
+        assert_no_secret_text(self, out + err, (new_value,))
+
+    def test_opensearch_key_rotation_reissues_certificate_and_recreates_once(self) -> None:
+        host = self.applied_host()
+        key = f"{SECRETS_DIR}/opensearch_transport_key"
+        cert = f"{SECRETS_DIR}/opensearch_transport_cert"
+        old_public = host.public_keys.get(key)
+        baseline = len(host.calls)
+
+        code, out, err = run_rotate(host, "opensearch_transport_key")
+
+        self.assertEqual((code, err), (0, ""), out)
+        calls = argv_calls(host)[baseline:]
+        self.assertEqual(sum(call[:2] == ("openssl", "genpkey") for call in calls), 1)
+        self.assertEqual(sum(call[:2] == ("openssl", "req") for call in calls), 1)
+        self.assertEqual(host.public_keys[key], host.public_keys[cert])
+        self.assertNotEqual(host.public_keys[key], old_public)
+        self.assertEqual(
+            [call for call in calls if "--force-recreate" in call],
+            [force_recreate("opensearch")],
+        )
+        self.assertIn("recreated opensearch: mount opensearch_transport_key", out)
+        assert_no_secret_text(self, out + err)
+
+    def test_opensearch_certificate_rotation_recreates_opensearch_alone(self) -> None:
+        host = self.applied_host()
+        key = f"{SECRETS_DIR}/opensearch_transport_key"
+        cert = f"{SECRETS_DIR}/opensearch_transport_cert"
+        old_key = host.files[key]
+        baseline = len(host.calls)
+
+        code, out, err = run_rotate(host, "opensearch_transport_cert")
+
+        self.assertEqual((code, err), (0, ""), out)
+        calls = argv_calls(host)[baseline:]
+        self.assertEqual(sum(call[:2] == ("openssl", "genpkey") for call in calls), 0)
+        self.assertEqual(sum(call[:2] == ("openssl", "req") for call in calls), 1)
+        self.assertEqual(host.files[key], old_key)
+        self.assertEqual(host.public_keys.get(key, PAIR_PUBLIC_TEXT), host.public_keys[cert])
+        self.assertEqual(
+            [call for call in calls if "--force-recreate" in call],
+            [force_recreate("opensearch")],
+        )
+        self.assertIn("recreated opensearch: mount opensearch_transport_cert", out)
+        assert_no_secret_text(self, out + err)
+
+    def test_qdrant_key_rotation_recreates_qdrant_and_worker(self) -> None:
+        host = self.applied_host()
+        path = f"{SECRETS_DIR}/qdrant_api_key"
+        old_value = host.files[path]
+        baseline = len(host.calls)
+
+        code, out, err = run_rotate(host, "qdrant_api_key")
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertNotEqual(host.files[path], old_value)
+        calls = argv_calls(host)[baseline:]
+        self.assertEqual(
+            [call for call in calls if "--force-recreate" in call],
+            [force_recreate("qdrant"), force_recreate("gideon-worker")],
+        )
+        self.assertIn("recreated qdrant, gideon-worker: mount qdrant_api_key", out)
+        assert_no_secret_text(self, out + err, (host.files[path].strip(),))
+
     def test_session_key_recreates_frontend_by_mount_and_converge_recreates_nothing(self) -> None:
         host = self.applied_host()
         baseline = len(host.calls)
@@ -1129,7 +1764,7 @@ class OtherRotations(RealStack):
         self.assertIn("start: ok — recreated searxng: changed rendered files", out)
         assert_no_secret_text(self, out + err)
 
-        off = self.applied_host(SECOND, include_searxng=False)
+        off = self.applied_host(SECOND)
         baseline_writes = len(off.writes)
         baseline_calls = len(off.calls)
         code, out, err = run_rotate(off, "searxng_secret_key")
@@ -1164,9 +1799,7 @@ class OtherRotations(RealStack):
         host.files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
         host.commands[PS] = done(
             PS,
-            stdout=running_rows(
-                include_dcgm=False, include_engine=False, include_api=False
-            ),
+            stdout=running_rows(render_inputs=inputs(EXAMPLE, no_gpu=True)),
         )
         code, _out, err = run_apply_once(host)
         self.assertEqual((code, err), (0, ""))

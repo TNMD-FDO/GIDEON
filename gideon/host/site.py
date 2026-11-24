@@ -16,6 +16,7 @@ from typing import Any, Final, Literal, assert_never, cast
 
 import yaml  # type: ignore[import-untyped]
 
+from gideon.host import dockerdaemon
 from gideon.host.sysio import Host, RealHost
 
 Kind = Literal[
@@ -25,6 +26,7 @@ Kind = Literal[
     "enum",
     "string list",
     "non-empty string list",
+    "CIDR",
     "CIDR list",
     "timezone",
 ]
@@ -82,12 +84,20 @@ _RETENTION_VALUES: Final = ("1d", "7d", "30d", "60d", "90d", "180d", "1y")
 _DRILL_INTERVAL_VALUES: Final = ("1w", "2w", "1m", "3m", "6m", "1y")
 _PROMPT_LOGGING_VALUES: Final = ("metadata_only", "full")
 _WEB_SEARCH_VALUES: Final = ("on", "off")
-# The engines an office may name (the defaults: brave, bing, startpage, and
-# wikipedia; DuckDuckGo and Google are allowed but off by default because
+# The default engines are bing, wikipedia, and mojeek.
+# Each allowed name is the ``name:`` of a default engine in the pinned SearXNG
+# image. ``brave`` is the keyless engine, distinct from ``braveapi``.
 # DuckDuckGo's bot detection answers a SearXNG instance's request shape with a
-# CAPTCHA at every search): each is the ``name:`` of a default engine in the
-# pinned SearXNG image; ``brave`` is the keyless engine, never ``braveapi``.
-# A release extends the list.
+# CAPTCHA at every search. On the box with the pinned image, Brave answered
+# none of fifteen fixed searches, each refused as too many requests as on the
+# earlier image. Startpage answered none of fifteen fixed searches, its first
+# request answered with a CAPTCHA and every later one suspended for it.
+# Bing answered all fifteen and Wikipedia all six title searches.
+# Mojeek answered all fifteen. Its in-module proof-of-work solve took 0.22
+# seconds, well within the search budget. Google stays allowed and off by
+# default after answering none of fifteen, with access denied in each round.
+# Qwant is not allowed: it answered none of fifteen, each refused as access
+# denied or suspended for that refusal.
 WEB_ENGINE_VALUES: Final[tuple[str, ...]] = (
     "duckduckgo",
     "brave",
@@ -95,6 +105,7 @@ WEB_ENGINE_VALUES: Final[tuple[str, ...]] = (
     "startpage",
     "wikipedia",
     "google",
+    "mojeek",
 )
 # Bare lowercase domain names only: the frontend reads a leading ``!`` as a
 # block rule and an address as a network, while this key is an allow-list; a
@@ -326,6 +337,16 @@ FIELD_REGISTRY: Final[tuple[FieldSpec, ...]] = (
         office_value=True,
     ),
     _field(
+        "docker_address_pool",
+        kind="CIDR",
+        default="",
+        description=(
+            "The IPv4 range Docker carves its container networks from, kept clear "
+            "of every office network; unset leaves Docker's own pool."
+        ),
+        office_value=True,
+    ),
+    _field(
         "web.search",
         kind="enum",
         default="on",
@@ -336,7 +357,7 @@ FIELD_REGISTRY: Final[tuple[FieldSpec, ...]] = (
         "web.engines",
         kind="string list",
         allowed_values=WEB_ENGINE_VALUES,
-        default=["brave", "bing", "startpage", "wikipedia"],
+        default=["bing", "wikipedia", "mojeek"],
         description="Search engines made available to SearXNG.",
     ),
     _field(
@@ -521,6 +542,9 @@ class SiteConfig:
     )
     registry: str = field(default_factory=lambda: _default_string("registry"))
     egress_proxy: str = field(default_factory=lambda: _default_string("egress_proxy"))
+    docker_address_pool: str = field(
+        default_factory=lambda: _default_string("docker_address_pool")
+    )
     web: Web = field(default_factory=Web)
     retention: Retention = field(default_factory=Retention)
     prompt_logging: str = field(
@@ -604,6 +628,9 @@ class SiteConfig:
             registry=cast(str, document.get("registry", _default("registry"))),
             egress_proxy=cast(
                 str, document.get("egress_proxy", _default("egress_proxy"))
+            ),
+            docker_address_pool=cast(
+                str, document.get("docker_address_pool", _default("docker_address_pool"))
             ),
             web=Web(
                 search=web.get("search", _default("web.search")),
@@ -919,6 +946,31 @@ def _validate_leaf(spec: FieldSpec, value: object) -> SiteError | None:
             spec, value, "expected a non-empty list of non-empty strings"
         )
 
+    if kind == "CIDR":
+        expected = (
+            "expected an IPv4 network in address/prefix-length form, "
+            "such as 198.18.0.0/16"
+        )
+        if not isinstance(value, str):
+            return _invalid_value_error(spec, value, expected)
+        if not value:
+            return None
+        try:
+            network = ipaddress.ip_network(value)
+        except ValueError:
+            return _invalid_value_error(spec, value, expected)
+        if not isinstance(network, ipaddress.IPv4Network) or value != str(network):
+            return _invalid_value_error(spec, value, expected)
+        if network.prefixlen > dockerdaemon.ADDRESS_POOL_MAX_PREFIX:
+            return _invalid_value_error(
+                spec,
+                value,
+                f"a /{network.prefixlen} pool holds fewer than 16 networks of "
+                f"/{dockerdaemon.ADDRESS_POOL_SIZE}; state "
+                f"/{dockerdaemon.ADDRESS_POOL_MAX_PREFIX} or wider",
+            )
+        return None
+
     if kind == "CIDR list":
         if isinstance(value, list) and value:
             for item in value:
@@ -996,6 +1048,35 @@ def validate_site(document: Mapping[str, object]) -> list[SiteError]:
                 ),
             )
         )
+
+    pool_present, pool = _lookup(document, "docker_address_pool")
+    lan_present, lan_cidrs = _lookup(document, "lan_cidrs")
+    if (
+        pool_present
+        and isinstance(pool, str)
+        and pool
+        and _validate_leaf(_spec("docker_address_pool"), pool) is None
+        and lan_present
+        and _validate_leaf(_spec("lan_cidrs"), lan_cidrs) is None
+    ):
+        pool_network = ipaddress.ip_network(pool)
+        for index, cidr in enumerate(cast(list[str], lan_cidrs)):
+            lan_network = ipaddress.ip_network(cidr)
+            if (
+                isinstance(lan_network, ipaddress.IPv4Network)
+                and pool_network.overlaps(lan_network)
+            ):
+                errors.append(
+                    SiteError(
+                        key_path="docker_address_pool",
+                        problem=f"docker_address_pool overlaps lan_cidrs[{index}].",
+                        fix=(
+                            "State a Docker address pool outside the office's "
+                            "networks in /etc/gideon/site.yaml; consult "
+                            "config/site.example.yaml."
+                        ),
+                    )
+                )
     return errors
 
 

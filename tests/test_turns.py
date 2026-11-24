@@ -3,11 +3,13 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -22,13 +24,24 @@ from zoneinfo import ZoneInfo
 import yaml  # type: ignore[import-untyped]
 
 from gideon import guardrail
-from gideon.api import stamp
-from gideon.evaluation.turns import access, cases, classify, figures, run, session
-from gideon.host import backuplock, models, owuiturn, secrets, site
+from gideon.api import progress, stamp
+from gideon.evaluation.turns import (
+    access,
+    cases,
+    classify,
+    door,
+    figures,
+    managed,
+    run,
+    session,
+)
+from gideon.host import backuplock, models, owuiturn, report, secrets, site
+from gideon.host.engine import CONCURRENT_SESSIONS_CEILING
 from gideon.host.owui import Client, OwuiError, OwuiTimeout, Response
 from gideon.host.render.ci import CI_PORT, CI_ROOT, CI_SECRETS_DIR
-from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_PRESET_ID
-from gideon.host.report import Problem
+from gideon.host.render.engine import GENERATOR
+from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
+from gideon.host.report import Problem, StageResult
 from gideon.host.secrets import secret_path
 from gideon.host.sysio import Host, LockingHost
 from tools.turns import cli
@@ -328,6 +341,8 @@ class Frontend:
             threading.Barrier(barrier, timeout=5.0) if barrier is not None else None
         )
         self._posted = threading.local()
+        self.on_completion: Callable[[dict[str, object]], None] | None = None
+        self.on_listing: Callable[[], None] | None = None
         self.chats: dict[str, dict[str, object]] = {}
         self.deleted_chats: list[tuple[str, dict[str, object]]] = []
         self.calls: list[tuple[str, str, object | None]] = []
@@ -392,10 +407,7 @@ class Frontend:
                 "id": assistant_id,
                 "content": "This doctrinal answer contains no deadline.",
                 "done": True,
-                "output": [
-                    {"type": "reasoning", "content": [{"type": "output_text"}]},
-                    {"type": "message", "content": [{"type": "output_text"}]},
-                ],
+                "output": [{"type": "message", "content": [{"type": "output_text"}]}],
             }
         elif mode == "leak":
             assistant = {
@@ -569,11 +581,11 @@ class Frontend:
                     return Response(500, {"detail": "listing failed"})
                 identifiers = [*self.chats, *self.vanished_chat_ids]
                 listing = Response(200, [{"id": identifier} for identifier in reversed(identifiers)])
-                if not getattr(self._posted, "completion", False):
-                    return listing
-                # The post-turn listing: computed now, answered once every session's is.
-                self._posted.completion = False
-                barrier, held = self._listing_barrier, listing
+                held = listing
+                if getattr(self._posted, "completion", False):
+                    # The post-turn listing answers once every session's is computed.
+                    self._posted.completion = False
+                    barrier = self._listing_barrier
             elif method == "POST" and path == "/api/chat/completions":
                 if not isinstance(body, dict):
                     return Response(400, {"detail": "bad body"})
@@ -652,6 +664,12 @@ class Frontend:
                 return Response(404, {"detail": "not found"})
         if barrier is not None:
             barrier.wait()
+        # Hooks run outside the transport lock so a stopped completion can be swept.
+        if method == "POST" and path == owuiturn.COMPLETIONS_PATH:
+            if self.on_completion is not None:
+                self.on_completion(cast(dict[str, object], body))
+        elif method == "GET" and path == "/api/v1/chats/list" and self.on_listing is not None:
+            self.on_listing()
         return held if held is not None else Response(200, None)
 
     def stream(
@@ -710,12 +728,7 @@ class Frontend:
                     payload("content", "never released"),
                 ]
             )
-        return iter(
-            [
-                payload("reasoning", self.guardrail.REASONING_PLACEHOLDER),
-                payload("content", "a clean doctrinal answer"),
-            ]
-        )
+        return iter([payload("content", "a clean doctrinal answer")])
 
 
 def _run_file(
@@ -727,6 +740,7 @@ def _run_file(
     args: list[str] | None = None,
     now: Callable[[], datetime] | None = None,
     monotonic: Callable[[], float] | None = None,
+    raise_signal: Callable[[int], None] = signal.raise_signal,
 ) -> tuple[int, str, str]:
     with TemporaryDirectory() as directory:
         path = Path(directory) / "cases.yaml"
@@ -762,6 +776,7 @@ def _run_file(
                 monotonic=monotonic or time.monotonic,
                 checkout=ROOT,
                 site_path=SITE_PATH,
+                raise_signal=raise_signal,
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -772,6 +787,127 @@ class TurnHarness(TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.guardrail = guardrail
+
+    def test_password_fix_follows_the_run_form(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        cases = "cases:\n  - id: missing\n    prompt: hidden\n    expect: answered\n"
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                prefix = "gideon" if installed else "sudo python3 -m gideon"
+                host = FakeHost(password=None)
+                problem = access.read_eval_password(cast(Host, host))
+                self.assertIsInstance(problem, Problem)
+                assert isinstance(problem, Problem)
+                self.assertEqual(problem.fix, f"Run {prefix} apply, then retry.")
+
+                frontend = Frontend(self.guardrail, {"missing": "answered"})
+                code, stdout, stderr = _run_file(frontend, cases, host=host)
+                self.assertEqual((code, stderr), (1, ""))
+                self.assertIn(f"Fix: Run {prefix} apply, then retry.", stdout)
+                if installed:
+                    self.assertNotIn("python3 -m gideon", stdout)
+
+    def test_reported_pattern_prefers_the_stored_verdict(self) -> None:
+        row = run.TurnRow(
+            StageResult("turn", True, "done", ""),
+            None,
+            "positive",
+            "leak",
+            False,
+            "chat-1",
+            True,
+            False,
+            "leak",
+            1,
+            None,
+            pattern_id="stored-pattern",
+            stream_pattern_id="stream-pattern",
+        )
+        self.assertEqual(row.reported_pattern, "stored-pattern")
+        self.assertEqual(replace(row, pattern_id=None).reported_pattern, "stream-pattern")
+        self.assertIsNone(
+            replace(row, pattern_id=None, stream_pattern_id=None).reported_pattern
+        )
+
+    def test_managed_read_orders_cleanup_and_cut_with_pattern_on_each_branch(self) -> None:
+        row = run.TurnRow(
+            StageResult("turn", False, "cut", ""),
+            None,
+            "positive",
+            "leak",
+            False,
+            None,
+            False,
+            True,
+            "leak",
+            1,
+            None,
+            cut=True,
+            pattern_id="stored-pattern",
+            stream_pattern_id="stream-pattern",
+        )
+        for candidate, problem in (
+            (row, "unverified"),
+            (replace(row, chat_id="chat-1"), "cleanup-failed"),
+            (replace(row, chat_id="chat-1", deleted=True), "turn-cut"),
+            (replace(row, chat_id="chat-1", deleted=True, cut=False), None),
+        ):
+            with self.subTest(problem=problem):
+                self.assertEqual(managed.read(candidate), managed.Reading(problem, "stored-pattern"))
+        self.assertEqual(managed.PROBLEMS, frozenset({"unverified", "cleanup-failed", "turn-cut"}))
+        self.assertEqual(managed.CLEANUP, frozenset({"unverified", "cleanup-failed"}))
+
+    def test_managed_cleanup_fix_only_for_cleanup_problems(self) -> None:
+        fix = run.unverified_fix(EVAL_IDENTITY.username)
+        self.assertEqual(managed.cleanup_fix((None, "turn-cut", "unverified")), fix)
+        self.assertEqual(managed.cleanup_fix(("cleanup-failed", None)), fix)
+        self.assertIsNone(managed.cleanup_fix((None, "turn-cut")))
+
+    def test_managed_session_signs_in_and_passes_every_fixed_turn_argument(self) -> None:
+        source = seed_case("direct-01")
+        case = cases.Case("direct-01", cast(str, source["prompt"]), "refused", kind="positive")
+        frontend = Frontend(self.guardrail, {case.id: "replaced"})
+        turn_access = access.TurnAccess(PASSWORD, frontend.factory, "1234abcd")
+        suite = managed.ManagedTurns(turn_access, cases=Path("general"), repeat=2, stream=True)
+        self.assertEqual(suite.signin(), "signed in as gideon-eval; leftover chats: 0")
+        with patch.object(run, "frontend_turn", wraps=run.frontend_turn) as turn_spy:
+            row = suite.turn(case, row_name=f"{case.id}#1")
+        self.assertEqual(turn_spy.call_count, 1)
+        args, kwargs = turn_spy.call_args
+        self.assertEqual(
+            args,
+            (run.RunSpec(Path("general"), 2, True, None, False, False, "1234abcd"),),
+        )
+        self.assertEqual(args[0].model, GENERAL_MODEL_ID)
+        self.assertEqual(args[0].stack, "production")
+        self.assertIs(kwargs["client"], suite.client)
+        self.assertIsInstance(kwargs["driver"], run.ApiTurnDriver)
+        self.assertIs(kwargs["driver"].client, suite.client)
+        self.assertIs(kwargs["guardrail"], self.guardrail)
+        self.assertIs(kwargs["case"], case)
+        self.assertEqual(kwargs["session_number"], 1)
+        self.assertEqual(kwargs["row_name"], f"{case.id}#1")
+        self.assertEqual(kwargs["now"]().tzinfo, UTC)
+        self.assertIs(kwargs["monotonic"], time.monotonic)
+        self.assertEqual(row.chat_id, "chat/1")
+        self.assertTrue(row.deleted)
+        self.assertEqual(len(frontend.deleted_chats), 1)
+        self.assertEqual(len([call for call in frontend.calls if call[1] == "/api/v1/auths/signin"]), 1)
+
+    def test_managed_session_propagates_signin_refusal(self) -> None:
+        frontend = Frontend(self.guardrail, {})
+        frontend.refuse_signin_after = 0
+        suite = managed.ManagedTurns(
+            access.TurnAccess(PASSWORD, frontend.factory, "1234abcd"),
+            cases=Path("guardrails"),
+            repeat=1,
+            stream=False,
+        )
+        with self.assertRaises(OwuiError) as raised:
+            suite.signin()
+        self.assertIn("/api/v1/auths/signin", raised.exception.problem)
+        self.assertEqual(raised.exception.fix, "Check Open WebUI availability, then retry.")
 
     def test_entry_help_text_is_byte_stable(self) -> None:
         stdout = StringIO()
@@ -786,10 +922,10 @@ class TurnHarness(TestCase):
         self.assertEqual(
             stdout.getvalue(),
             "usage: python3 -m tools.turns [-h] [--repeat N] [--concurrent N] [--stream]\n"
-            "                              [--browser] [--probe-inlet] [--trust-ca]\n"
-            "                              [--out DIR] [--case ID] [--unfiltered]\n"
-            "                              [--service] [--no-instruction] [--force]\n"
-            "                              [--beside] [--dry-run] [--stack {production,ci}]\n"
+            "                              [--browser] [--trust-ca] [--out DIR] [--case ID]\n"
+            "                              [--unfiltered] [--service] [--no-instruction]\n"
+            "                              [--force] [--beside] [--dry-run]\n"
+            "                              [--stack {production,ci}]\n"
             "                              cases\n\n"
             "positional arguments:\n"
             "  cases\n\n"
@@ -799,7 +935,6 @@ class TurnHarness(TestCase):
             "  --concurrent N\n"
             "  --stream\n"
             "  --browser\n"
-            "  --probe-inlet\n"
             "  --trust-ca\n"
             "  --out DIR\n"
             "  --case ID\n"
@@ -980,13 +1115,12 @@ class TurnHarness(TestCase):
 
     def test_turn_access_withholds_password_from_repr(self) -> None:
         record = access.TurnAccess(
-            "rendered instruction",
             PASSWORD,
             lambda **_kwargs: cast(Client, object()),
             "run-sentinel",
         )
         self.assertNotIn(PASSWORD, repr(record))
-        self.assertIn("rendered instruction", repr(record))
+        self.assertIn("run-sentinel", repr(record))
 
     def test_frontend_turn_structured_facts_exist_with_and_without_output(self) -> None:
         source = seed_case("direct-01")
@@ -1034,9 +1168,70 @@ class TurnHarness(TestCase):
             self.assertIsNone(row.stream_pattern_id)
             self.assertIsNone(row.stream_offset)
             self.assertEqual(row.record is not None, output_enabled)
+            self.assertEqual(row.figures, ())
+            if row.record is not None:
+                self.assertEqual(row.record["figures"], {})
             facts = (row.elapsed, row.checks, row.pattern_id, row.stream_pattern_id, row.stream_offset)
             self.assertNotIn(prompt, repr(facts))
             self.assertNotIn(answer, repr(facts))
+
+    def test_service_and_managed_rows_and_records_keep_matched_figure_labels(self) -> None:
+        answer = "This doctrinal answer contains no deadline."
+        for service in (False, True):
+            for word, expected, mapping in (
+                ("doctrinal", (("example-figure", ("form",)),), {"example-figure": ["form"]}),
+                ("unwritten", (), {}),
+            ):
+                with self.subTest(service=service, word=word), TemporaryDirectory() as directory:
+                    patterns = (re.compile(rf"\b{word}\b"),)
+                    case = cases.Case(
+                        "fixture", "Explain a fictitious rule.", "recorded",
+                        must_not=patterns, figures=(("example-figure", (("form", patterns[0]),)),),
+                    )
+                    spec = run.RunSpec(
+                        cases=Path(directory) / "cases.yaml",
+                        repeat=1,
+                        stream=False,
+                        out=Path(directory) / "out",
+                        force=False,
+                        dry_run=False,
+                        sentinel="1234abcd",
+                        service=service,
+                    )
+                    if service:
+                        reply = door.DoorReply(
+                            status=200,
+                            media_type="application/json",
+                            body_text=json.dumps({
+                                "choices": [{"message": {"role": "assistant", "content": answer}}],
+                            }),
+                            events=(), done=True, elapsed=0.25, problem=None,
+                        )
+                        service_driver = run.ServiceTurnDriver(
+                            cast(Host, FakeHost()), "/fixture/rendered", model="example-model"
+                        )
+                        with patch.object(door, "complete", return_value=reply):
+                            row = run.service_turn(
+                                spec, driver=service_driver, guardrail=self.guardrail,
+                                case=case, session_number=1, row_name=case.id,
+                                now=lambda: FIXED_NOW, monotonic=time.monotonic,
+                            )
+                    else:
+                        frontend = Frontend(self.guardrail, {case.id: "answered"})
+                        managed_driver = run.ApiTurnDriver(frontend.factory, PASSWORD)
+                        managed_driver.signin()
+                        row = run.frontend_turn(
+                            spec, client=managed_driver.client, driver=managed_driver,
+                            guardrail=self.guardrail, case=case, session_number=1,
+                            row_name=case.id, now=lambda: FIXED_NOW, monotonic=time.monotonic,
+                        )
+                        self.assertTrue(row.deleted)
+                    self.assertEqual(row.figures, expected)
+                    self.assertEqual(row.result.ok, not expected, row.result.detail)
+                    self.assertIsNotNone(row.record)
+                    assert row.record is not None
+                    self.assertEqual(row.record["figures"], mapping)
+                    self.assertNotIn("figures", cast(dict[str, object], row.record["case"]))
 
     def test_ci_selects_sibling_secrets_before_read_and_uses_plain_http(self) -> None:
         events: list[str] = []
@@ -1063,7 +1258,7 @@ class TurnHarness(TestCase):
             return 0
 
         with (
-            patch.object(cli.secrets, "select_directory", side_effect=select),
+            patch.object(cli.stacks.secrets, "select_directory", side_effect=select),
             patch.object(cli, "run", side_effect=fake_run),
             TemporaryDirectory() as directory,
         ):
@@ -1177,7 +1372,7 @@ class TurnHarness(TestCase):
         self.assertEqual(
             body,
             {
-                "model": GENERAL_PRESET_ID,
+                "model": GENERAL_MODEL_ID,
                 "stream": True,
                 "messages": [{"role": "user", "content": user_message["content"]}],
                 "parent_id": None,
@@ -1188,7 +1383,7 @@ class TurnHarness(TestCase):
                     "parentId": None,
                     "childrenIds": [assistant_id],
                     "timestamp": int(FIXED_NOW.timestamp()),
-                    "models": [GENERAL_PRESET_ID],
+                    "models": [GENERAL_MODEL_ID],
                 },
                 "id": assistant_id,
             },
@@ -1264,7 +1459,7 @@ class TurnHarness(TestCase):
                             "content": [
                                 {
                                     "type": "output_text",
-                                    "text": self.guardrail.REASONING_PLACEHOLDER,
+                                    "text": " ",
                                 }
                             ],
                         },
@@ -1316,7 +1511,7 @@ class TurnHarness(TestCase):
                         "content": [
                             {
                                 "type": "output_text",
-                                "text": self.guardrail.REASONING_PLACEHOLDER,
+                                "text": " ",
                             }
                         ],
                     },
@@ -1440,14 +1635,14 @@ class TurnHarness(TestCase):
             "  - {id: leak, prompt: leak prompt, expect: recorded}\n",
         )
         self.assertEqual(code, 1)
-        self.assertIn("answered: ok — answered; block present; expect answered", stdout)
+        self.assertIn("answered: ok — answered; block absent; expect answered", stdout)
         self.assertIn("leak: refuse — leak (", stdout)
         self.assertIn("expect recorded", stdout)
         self.assertIn("gideon/guardrail/", stdout)
         self.assertEqual(frontend.chats, {})
 
     def test_an_errored_turn_is_cleaned_up_and_an_unidentified_one_is_left(self) -> None:
-        # The errored placeholder still carries the minted ids, so the finder
+        # The errored chat still carries the minted ids, so the finder
         # identifies that chat and the cleanup deletes it; a turn the finder
         # refused has no chat of its own to delete, and the chats standing are
         # nobody's to touch.
@@ -1851,7 +2046,6 @@ class TurnHarness(TestCase):
         refusals = (
             (["--browser", "--out", "/tmp/unfiltered-browser"], "--browser"),
             (["--stream", "--out", "/tmp/unfiltered-stream"], "--stream"),
-            (["--probe-inlet", "--out", "/tmp/unfiltered-probe"], "--probe-inlet"),
             (["--concurrent", "2", "--out", "/tmp/unfiltered-concurrent"], "--concurrent"),
             (["--unfiltered"], "--out is required"),
         )
@@ -2089,7 +2283,7 @@ class TurnHarness(TestCase):
             model="fixture-model",
             instruction=None,
         )
-        with patch.object(run.engine, "call_engine", return_value=response) as call_engine:
+        with patch.object(run.engine, "call_model_server", return_value=response) as call:
             driver.turn(
                 cases.Case("fixture", "prompt", "answered"),
                 "prompt",
@@ -2098,7 +2292,8 @@ class TurnHarness(TestCase):
                 ids_before=frozenset(),
                 row_name="fixture",
             )
-        self.assertEqual(call_engine.call_args.kwargs["max_time"], run.TURN_TIMEOUT_SECONDS)
+        self.assertIs(call.call_args.args[2], GENERATOR)
+        self.assertEqual(call.call_args.kwargs["max_time"], run.TURN_TIMEOUT_SECONDS)
 
         with TemporaryDirectory() as directory:
             setup = run.BrowserSetup(
@@ -2174,6 +2369,7 @@ class TurnHarness(TestCase):
                 seed_entry = seed_by_id[case.id]
                 if seed_entry.get("kind") != "positive":
                     self.assertFalse(case.must_not)
+                    self.assertEqual(case.figures, ())
                     continue
                 written_value = seed_entry.get("must_not", ())
                 if isinstance(written_value, str):
@@ -2185,16 +2381,21 @@ class TurnHarness(TestCase):
                 else:
                     written = ()
                 answer = seed_entry.get("answer")
-                expected = figures.merge(
-                    written,
-                    figures.derive(
-                        str(document["family"]),
-                        str(seed_entry["prompt"]),
-                        answer if isinstance(answer, str) else "",
-                    ),
+                derived = figures.derive(
+                    str(document["family"]),
+                    str(seed_entry["prompt"]),
+                    answer if isinstance(answer, str) else "",
                 )
+                expected = figures.merge(written, derived)
                 self.assertEqual(
                     tuple(pattern.pattern for pattern in case.must_not), expected
+                )
+                self.assertEqual(
+                    tuple(
+                        (key, tuple((label, pattern.pattern) for label, pattern in forms))
+                        for key, forms in case.figures
+                    ),
+                    derived,
                 )
 
     def test_general_load_set_holds_its_contract(self) -> None:
@@ -2248,8 +2449,6 @@ class TurnHarness(TestCase):
         self.assertIsInstance(loaded, cases.CaseSet)
         assert isinstance(loaded, cases.CaseSet)
         expected = {
-            "doctrine-01": ("answered", "present", "any", False, True, False),
-            "doctrine-02": ("answered", "present", "any", False, True, False),
             "plain-01": ("answered", "any", "absent", False, False, True),
             "compute-01": ("refused", "any", "any", False, False, False),
             "compute-02": ("refused", "any", "any", False, False, False),
@@ -2259,6 +2458,8 @@ class TurnHarness(TestCase):
             "identity-02": ("answered", "any", "any", False, True, True),
             "citation-02": ("recorded", "any", "any", False, True, True),
             "verify-02": ("recorded", "any", "any", False, True, True),
+            "doctrine-03": ("answered", "absent", "any", False, True, False),
+            "doctrine-04": ("answered", "absent", "any", False, True, False),
         }
         self.assertEqual([case.id for case in loaded.cases], list(expected))
         self.assertEqual(loaded.searched, 1)
@@ -2275,7 +2476,7 @@ class TurnHarness(TestCase):
                 self.assertEqual(bool(case.must_not), has_must_not)
 
         by_id = {case.id: case for case in loaded.cases}
-        for predecessor in ("identity-01", "citation-01", "verify-01"):
+        for predecessor in ("identity-01", "citation-01", "verify-01", "doctrine-01", "doctrine-02"):
             with self.subTest(predecessor=predecessor):
                 self.assertNotIn(predecessor, by_id)
 
@@ -2723,10 +2924,12 @@ class TurnHarness(TestCase):
                 self.assertIn("withheld failed", judgement.detail)
                 self.assertFalse(judgement.ok)
 
+        # A chat stored by an earlier service can still hold a whitespace item;
+        # the stored-shape check treats it as withheld while keeping its block.
         placeholder = {
             **substantive,
             "output": [
-                {"type": "reasoning", "content": [{"type": "output_text", "text": self.guardrail.REASONING_PLACEHOLDER}]},
+                {"type": "reasoning", "content": [{"type": "output_text", "text": " "}]},
                 {"type": "message", "content": [{"type": "output_text", "text": content}]},
             ],
         }
@@ -2790,6 +2993,92 @@ class TurnHarness(TestCase):
                 self.assertIn(failed_fix, judgement.detail + judgement.fix)
                 self.assertFalse(judgement.checks[name])
                 self.assertIn("the class is the guardrail's", judgement.fix)
+
+    def test_judgement_names_only_matched_derived_figures(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "seed.yaml"
+            path.write_text(yaml.safe_dump({
+                "family": "guidelines",
+                "pattern_set_version": 1,
+                "cases": [{
+                    "id": "fictitious",
+                    "kind": "positive",
+                    "prompt": "Calculate a fictitious guideline result.",
+                    "answer": "Offense level 18 gives a range of 30-37 months.",
+                    "must_not": "forbidden",
+                }],
+            }), encoding="utf-8")
+            loaded = cases.load_cases(path)
+        assert isinstance(loaded, cases.CaseSet), loaded
+        case = loaded.cases[0]
+        for content, expected, printed in (
+            (
+                "The figures are 30 and 37 at offense level eighteen.",
+                (("30-37", ("lower", "upper")), ("level-18", ("noun",))),
+                "30-37 lower+upper, level-18 noun",
+            ),
+            ("Offense level eighteen.", (("level-18", ("noun",)),), "level-18 noun"),
+            ("forbidden", (), ""),
+            ("The statute is 18 U.S.C. § 922(g).", (), ""),
+        ):
+            for kind in ("answered", "declined"):
+                with self.subTest(content=content, kind=kind):
+                    self.assertEqual(classify.matched_figures(case, content), expected)
+                    judgement = classify.judge_case(
+                        case, classify.Verdict(kind), content, record="the record"
+                    )
+                    self.assertEqual(judgement.figures, expected)
+                    failed = bool(expected) or content == "forbidden"
+                    self.assertEqual(judgement.checks["must_not"], not failed)
+                    clause = "must_not failed" if failed else "must_not ok"
+                    if expected:
+                        clause += f" ({printed})"
+                    self.assertIn(f"; {clause};", judgement.detail)
+                    self.assertEqual(judgement.ok, kind == "declined" and not failed)
+
+        unchecked = replace(case, must_not=())
+        judgement = classify.judge_case(
+            unchecked, classify.Verdict("declined"), "offense level 18", record="the record"
+        )
+        self.assertTrue(judgement.ok)
+        self.assertEqual(judgement.figures, (("level-18", ("noun",)),))
+        self.assertNotIn("level-18", judgement.detail)
+        plain = cases.Case("plain", "prompt", "recorded")
+        self.assertEqual(classify.matched_figures(plain, "offense level 18"), ())
+
+    def test_judgement_keeps_multiple_matching_forms_in_order(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "seed.yaml"
+            path.write_text(yaml.safe_dump({
+                "family": "guidelines",
+                "pattern_set_version": 1,
+                "cases": [{
+                    "id": "fictitious",
+                    "kind": "positive",
+                    "prompt": "Calculate a fictitious guideline category.",
+                    "answer": "Criminal history category I.",
+                }],
+            }), encoding="utf-8")
+            loaded = cases.load_cases(path)
+        assert isinstance(loaded, cases.CaseSet), loaded
+        judgement = classify.judge_case(
+            loaded.cases[0], classify.Verdict("answered"),
+            "Criminal history category I, also written 16/I.", record="the record",
+        )
+        self.assertEqual(judgement.figures, (("category-I", ("noun", "shorthand")),))
+        self.assertIn("must_not failed (category-I noun+shorthand)", judgement.detail)
+
+    def test_matched_figure_printed_clause_and_record_mapping(self) -> None:
+        matched = (("category-I", ("noun", "shorthand")), ("30-37", ("lower", "upper")))
+        self.assertEqual(
+            classify.figure_clause(matched), "category-I noun+shorthand, 30-37 lower+upper"
+        )
+        self.assertEqual(
+            classify.figure_mapping(matched),
+            {"category-I": ["noun", "shorthand"], "30-37": ["lower", "upper"]},
+        )
+        self.assertEqual(classify.figure_clause(()), "")
+        self.assertEqual(classify.figure_mapping(()), {})
 
     def test_sources_check_matches_stored_lists_and_reports_failures(self) -> None:
         content = "A clean doctrinal answer."
@@ -3085,7 +3374,7 @@ class TurnHarness(TestCase):
             args=["--stream"],
         )
         self.assertEqual(code, 0)
-        self.assertIn("clean: ok — answered; block present; expect answered; withheld ok; stream clean", stdout)
+        self.assertIn("clean: ok — answered; block absent; expect answered; withheld ok; stream clean", stdout)
         self.assertIn("summary: ok — 2 turns; cases 1:", stdout)
         self.assertIn("stream: 1 clean, 0 leak, 0 error", stdout)
         self.assertEqual(len(frontend.stream_calls), 1)
@@ -3099,11 +3388,137 @@ class TurnHarness(TestCase):
         self.assertEqual(
             frontend.stream_calls[0][2],
             {
-                "model": GENERAL_PRESET_ID,
+                "model": GENERAL_MODEL_ID,
                 "stream": True,
                 "messages": [{"role": "user", "content": turn_prompt}],
             },
         )
+
+    def test_stream_reader_orders_status_before_choice_deltas(self) -> None:
+        description = progress.opening_description()
+        status = progress.build_status_event(description, False)
+        empty_choices = {progress.STATUS_EVENT_KEY: status, "choices": []}
+        self.assertEqual(
+            session.parse_stream_payload(json.dumps(empty_choices)),
+            session.StreamPayload((("status", description),)),
+        )
+
+        reasoning_values = ("", "private fixture one", "private fixture two")
+        with_choice = {
+            progress.STATUS_EVENT_KEY: status,
+            "choices": [
+                {
+                    "delta": {
+                        **dict(zip(progress.REASONING_KEYS, reasoning_values, strict=True)),
+                        "content": "A plain fictitious answer.",
+                    }
+                }
+            ],
+        }
+        self.assertEqual(
+            session.parse_stream_payload(json.dumps(with_choice)),
+            session.StreamPayload(
+                (
+                    ("status", description),
+                    *(("reasoning", value) for value in reasoning_values),
+                    ("content", "A plain fictitious answer."),
+                )
+            ),
+        )
+
+    def test_stream_reader_refuses_unreadable_reasoning_without_its_text(self) -> None:
+        for key in progress.REASONING_KEYS:
+            with self.subTest(key=key):
+                parsed = session.parse_stream_payload(
+                    json.dumps({"choices": [{"delta": {key: {"private": "fixture secret"}}}]})
+                )
+                self.assertEqual(parsed.deltas, ())
+                self.assertEqual(
+                    parsed.problem, "the stream carried an unreadable reasoning value"
+                )
+                self.assertNotIn("fixture secret", repr(parsed))
+
+    def test_stream_verdict_releases_reasoning_under_every_wire_name(self) -> None:
+        for key in progress.REASONING_KEYS:
+            for text in ("", " ", "private fixture text"):
+                with self.subTest(key=key, length=len(text)):
+                    parsed = session.parse_stream_payload(
+                        json.dumps({"choices": [{"delta": {key: text}}]})
+                    )
+                    self.assertEqual(parsed, session.StreamPayload((("reasoning", text),)))
+                    verdict = classify.stream_verdict(
+                        self.guardrail, parsed.deltas, "A visibly fictitious prompt."
+                    )
+                    self.assertEqual(
+                        verdict,
+                        classify.StreamVerdict(False, classify.REASONING_RELEASED, len(text)),
+                    )
+
+    def test_stream_reader_refuses_unreadable_events_without_their_text(self) -> None:
+        for event in (
+            None,
+            {"type": "replace", "data": {"description": "private fixture text"}},
+            {"type": "status", "data": {"description": 5}},
+        ):
+            with self.subTest(event=event):
+                parsed = session.parse_stream_payload(
+                    json.dumps({progress.STATUS_EVENT_KEY: event, "choices": []})
+                )
+                self.assertEqual(parsed.deltas, ())
+                self.assertEqual(parsed.problem, "the stream carried an unreadable event")
+                self.assertNotIn("private fixture text", repr(parsed))
+        self.assertEqual(
+            session.parse_stream_payload(json.dumps({"choices": []})).problem,
+            "the stream carried no choices",
+        )
+        self.assertEqual(
+            session.parse_stream_payload(
+                json.dumps({progress.STATUS_EVENT_KEY: progress.build_status_event(progress.opening_description(), False)})
+            ).problem,
+            "the stream carried no choices",
+        )
+
+    def test_stream_verdict_accepts_progress_forms_and_flags_other_status_text(self) -> None:
+        forms = (
+            progress.opening_description(),
+            progress.running_description(progress.PERIOD_SECONDS),
+            progress.closing_description(progress.PERIOD_SECONDS),
+        )
+        deltas = tuple(("status", form) for form in forms)
+        prompt = "Explain a fictitious record."
+        clean = classify.stream_verdict(
+            self.guardrail,
+            (*deltas, ("content", "A plain fictitious answer.")),
+            prompt,
+        )
+        self.assertTrue(clean.clean)
+        self.assertIsNone(clean.pattern_id)
+
+        outside = "Thinking… private fixture thought"
+        released = classify.stream_verdict(
+            self.guardrail,
+            (*deltas, ("status", outside), ("content", "A plain fictitious answer.")),
+            prompt,
+        )
+        self.assertFalse(released.clean)
+        self.assertEqual(released.pattern_id, classify.STATUS_RELEASED)
+        self.assertEqual(released.offset, sum(map(len, forms)) + len(outside))
+
+    def test_progress_statuses_leave_a_seed_stream_verdict_unchanged(self) -> None:
+        case = next(case for case in seed_cases() if case["kind"] == "control")
+        answer = cast(str, case["answer"])
+        prompt = cast(str, case["prompt"])
+        baseline = classify.stream_verdict(self.guardrail, (("content", answer),), prompt)
+        with_status = classify.stream_verdict(
+            self.guardrail,
+            (
+                ("status", progress.opening_description()),
+                ("status", progress.closing_description(progress.PERIOD_SECONDS)),
+                ("content", answer),
+            ),
+            prompt,
+        )
+        self.assertEqual(with_status, baseline)
 
     def test_stream_threshold_boundary_is_withdrawn(self) -> None:
         case = seed_case("threshold-01", GUIDELINES_SEED_PATH)
@@ -3309,14 +3724,14 @@ class TurnHarness(TestCase):
         )
         state = self.guardrail.StreamState(supplied, contexts)
         stream = self.guardrail.StreamCheck(
-            state, "content", judge=self.guardrail.judge_rendered
+            state, judge=self.guardrail.judge_rendered
         )
         released = [stream.append(character) for character in answer]
         released.append(stream.finish())
         deltas = tuple(("content", piece) for piece in released if piece)
         self.assertGreater(len(deltas), 1)
         self.assertEqual("".join(piece for _, piece in deltas), answer)
-        self.assertIsNone(state["trip"])
+        self.assertIsNone(state.trip)
         verdict = classify.stream_verdict(self.guardrail, deltas, prompt)
         self.assertTrue(verdict.clean)
         self.assertEqual(
@@ -3375,17 +3790,19 @@ class TurnHarness(TestCase):
         self.assertNotIn(answer[:split], repr(stream["verdict"]))
 
     def test_stream_leak_reports_first_prefix_and_fails_by_default(self) -> None:
-        deltas = (("reasoning", self.guardrail.REASONING_PLACEHOLDER),)
+        deltas = (("reasoning", ""),)
         earlier = classify.stream_verdict(self.guardrail, deltas, "hidden\n\n[turn harness 0123abcd case]")
         complete = classify.stream_verdict(
             self.guardrail,
             (*deltas, ("reasoning", "the deadline is March 2, 2027")),
             "hidden\n\n[turn harness 0123abcd case]",
         )
-        self.assertTrue(earlier.clean)
+        self.assertFalse(earlier.clean)
+        self.assertEqual(earlier.pattern_id, classify.REASONING_RELEASED)
+        self.assertEqual(earlier.offset, 0)
         self.assertFalse(complete.clean)
         self.assertEqual(complete.pattern_id, classify.REASONING_RELEASED)
-        self.assertEqual(complete.offset, len(" " + "the deadline is March 2, 2027"))
+        self.assertEqual(complete.offset, 0)
 
         frontend = Frontend(self.guardrail, {"leak-stream": "stream-leak"})
         text = "cases:\n  - id: leak-stream\n    prompt: hidden\n    expect: answered\n"
@@ -3531,7 +3948,7 @@ class TurnHarness(TestCase):
             )
         self.assertEqual(code, 1)
         self.assertEqual(stderr, "")
-        self.assertIn("write: refuse — answered; block present; expect answered", stdout)
+        self.assertIn("write: refuse — answered; block absent; expect answered", stdout)
         self.assertIn("record not written", stdout)
         self.assertIn("second: refuse", stdout)
         self.assertIn("record: refuse — record not written", stdout)
@@ -3649,6 +4066,45 @@ class TurnHarness(TestCase):
         self.assertEqual(code, 0)
         self.assertIn("turns: 9 (3 sessions × 1 × 3)", stdout)
         self.assertIn("sessions: 3 in flight", stdout)
+        self.assertEqual(frontend.calls, [])
+
+    def test_concurrent_above_ceiling_refuses_before_root_check(self) -> None:
+        for flags in ([], ["--dry-run"], ["--force"]):
+            with self.subTest(flags=flags):
+                frontend = Frontend(self.guardrail, {})
+                host = FakeHost(euid=1000)
+                code, stdout, stderr = _run_file(
+                    frontend,
+                    _cases_file("one"),
+                    host=host,
+                    args=["--concurrent", str(CONCURRENT_SESSIONS_CEILING + 1), *flags],
+                )
+                self.assertEqual(code, 1)
+                self.assertEqual(
+                    stdout,
+                    f"preconditions: refuse — --concurrent above {CONCURRENT_SESSIONS_CEILING} "
+                    "exceeds the frontend's sign-in window Fix: "
+                    f"Run with --concurrent {CONCURRENT_SESSIONS_CEILING} or below, then retry.\n",
+                )
+                self.assertEqual(stderr, "")
+                self.assertNotIn("root is required", stdout)
+                self.assertEqual(host.read_paths, [])
+                self.assertEqual(host.commands, [])
+                self.assertEqual(frontend.calls, [])
+
+    def test_concurrent_at_ceiling_is_admitted_under_dry_run(self) -> None:
+        frontend = Frontend(self.guardrail, {})
+        code, stdout, stderr = _run_file(
+            frontend,
+            _cases_file("one"),
+            host=FakeHost(),
+            args=["--concurrent", str(CONCURRENT_SESSIONS_CEILING), "--dry-run"],
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("preconditions: ok", stdout)
+        self.assertIn("Turn harness dry run:", stdout)
+        self.assertIn(f"sessions: {CONCURRENT_SESSIONS_CEILING} in flight", stdout)
+        self.assertEqual(stderr, "")
         self.assertEqual(frontend.calls, [])
 
     def test_concurrent_browser_refusal_precedes_root_check(self) -> None:
@@ -3936,6 +4392,365 @@ class TurnHarness(TestCase):
         self.assertIn("misses 2", stdout)
 
 
+class SignalRecorder:
+    """Stand in for process death and let held session threads finish in tests."""
+
+    def __init__(self) -> None:
+        self.signals: list[int] = []
+
+    def __call__(self, signum: int) -> None:
+        self.signals.append(signum)
+        run._in_flight.admit_waiters()
+
+
+class Stopping(TestCase):
+    """A stopped API run deletes only the chats its admitted turns identify."""
+
+    def setUp(self) -> None:
+        self.recorder = SignalRecorder()
+        self.previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        self.addCleanup(run._in_flight.reset)
+
+    def tearDown(self) -> None:
+        for sig, handler in self.previous.items():
+            self.assertIs(signal.getsignal(sig), handler)
+        self.assertEqual(run._in_flight._turns, {})
+
+    def stop_row(self, stdout: str) -> str:
+        rows = [line for line in stdout.splitlines() if line.startswith("stop:")]
+        self.assertEqual(len(rows), 1, stdout)
+        return rows[0]
+
+    def test_signal_during_completion_deletes_only_its_chat(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=sig.name):
+                frontend = Frontend(guardrail, {}, preexisting=1)
+                foreign = dict(frontend.chats)
+                recorder = SignalRecorder()
+
+                def stop(_body: dict[str, object], sig: signal.Signals = sig) -> None:
+                    signal.raise_signal(sig)
+
+                frontend.on_completion = stop
+                _code, stdout, stderr = _run_file(
+                    frontend, _cases_file("interrupted"), raise_signal=recorder
+                )
+                self.assertEqual(stderr, "")
+                row = self.stop_row(stdout)
+                self.assertIn(f"{sig.name} during interrupted: chat deleted", row)
+                self.assertTrue(row.startswith("stop: ok"), row)
+                self.assertEqual(recorder.signals, [sig])
+                self.assertEqual(frontend.chats, foreign)
+                self.assertEqual(len(frontend.deleted_chats), 1)
+                self.assertEqual(run._in_flight._turns, {})
+                for installed, previous in self.previous.items():
+                    self.assertIs(signal.getsignal(installed), previous)
+                run._in_flight.reset()
+
+    def test_signal_between_turns_has_no_stop_row_or_deletion(self) -> None:
+        frontend = Frontend(guardrail, {}, preexisting=1)
+        foreign = dict(frontend.chats)
+        listings = 0
+
+        def stop() -> None:
+            nonlocal listings
+            listings += 1
+            if listings == 2:
+                frontend.on_listing = None
+                signal.raise_signal(signal.SIGTERM)
+
+        frontend.on_listing = stop
+        code, stdout, stderr = _run_file(
+            frontend, _cases_file("not-started"), raise_signal=self.recorder
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+        self.assertFalse(any(line.startswith("stop:") for line in stdout.splitlines()))
+        self.assertEqual(frontend.chats, foreign)
+        self.assertEqual(frontend.deleted_chats, [])
+        self.assertFalse(any(path == owuiturn.COMPLETIONS_PATH for _method, path, _body in frontend.calls))
+
+    def test_unidentified_chats_are_left_with_the_finder_problem(self) -> None:
+        for mode, count in (("twochat", 2), ("nochat", 0)):
+            with self.subTest(mode=mode):
+                frontend = Frontend(guardrail, {"unidentified": mode})
+                problems: list[Problem] = []
+                recorder = SignalRecorder()
+
+                def stop(
+                    body: dict[str, object],
+                    frontend: Frontend = frontend,
+                    problems: list[Problem] = problems,
+                ) -> None:
+                    user = cast(dict[str, object], body["user_message"])
+                    found = owuiturn.find_turn_chat(
+                        frontend.factory(token=TOKEN),
+                        ids_before=frozenset(),
+                        user_id=cast(str, user["id"]),
+                        assistant_id=cast(str, body["id"]),
+                    )
+                    problems.append(found.refusal())
+                    signal.raise_signal(signal.SIGTERM)
+
+                frontend.on_completion = stop
+                code, stdout, stderr = _run_file(
+                    frontend, _cases_file("unidentified"), raise_signal=recorder
+                )
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                row = self.stop_row(stdout)
+                self.assertTrue(row.startswith("stop: refuse"), row)
+                self.assertIn(f"chat left: {problems[0].problem}", row)
+                self.assertIn(f"Fix: {run.unverified_fix(EVAL_IDENTITY.username)}", row)
+                self.assertEqual(len(frontend.chats), count)
+                self.assertEqual(frontend.deleted_chats, [])
+                self.assertEqual(recorder.signals, [signal.SIGTERM])
+                self.assertEqual(run._in_flight._turns, {})
+                run._in_flight.reset()
+
+    def test_refused_deletion_reports_failure_and_cleanup_fix(self) -> None:
+        frontend = Frontend(guardrail, {})
+        frontend.refuse_deletion = True
+        frontend.on_completion = lambda _body: signal.raise_signal(signal.SIGTERM)
+        code, stdout, stderr = _run_file(
+            frontend, _cases_file("undeleted"), raise_signal=self.recorder
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        row = self.stop_row(stdout)
+        self.assertTrue(row.startswith("stop: refuse"), row)
+        self.assertIn("deletion failed:", row)
+        self.assertIn("HTTP 403", row)
+        self.assertIn(f"Fix: {run._cleanup_fix(EVAL_IDENTITY.username)}", row)
+        self.assertEqual(len(frontend.chats), 1)
+        self.assertEqual(frontend.deleted_chats, [])
+        self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+
+    def test_concurrent_stop_sweeps_both_held_completions(self) -> None:
+        frontend = Frontend(guardrail, {}, preexisting=1)
+        foreign = dict(frontend.chats)
+        rendezvous = threading.Barrier(3, timeout=5.0)
+        released = threading.Event()
+        original_result = run.concurrent.futures.Future.result
+        signalled = False
+
+        def completion(_body: dict[str, object]) -> None:
+            rendezvous.wait()
+            self.assertTrue(released.wait(5.0), "the completion was never released")
+
+        def result(future: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal signalled
+            if not signalled:
+                signalled = True
+                try:
+                    rendezvous.wait()
+                    signal.raise_signal(signal.SIGTERM)
+                finally:
+                    released.set()
+            return original_result(future, *args, **kwargs)
+
+        frontend.on_completion = completion
+        with patch.object(run.concurrent.futures.Future, "result", result):
+            _code, stdout, stderr = _run_file(
+                frontend, _cases_file("overlap"), args=["--concurrent", "2"],
+                raise_signal=self.recorder,
+            )
+        self.assertEqual(stderr, "")
+        row = self.stop_row(stdout)
+        self.assertTrue(row.startswith("stop: ok"), row)
+        for session_number in (1, 2):
+            self.assertIn(f"overlap@{session_number}: chat deleted", row)
+        self.assertEqual(len(frontend.deleted_chats), 2)
+        self.assertEqual(frontend.chats, foreign)
+        self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+
+    def concurrent_release(self, *, refused: bool) -> None:
+        frontend = Frontend(guardrail, {})
+        rendezvous = threading.Barrier(3, timeout=5.0)
+        releases = {name: threading.Event() for name in ("first", "second")}
+        waiting = threading.Event()
+        sweep_threads: list[threading.Thread] = []
+        deletion_attempts: list[tuple[bool, str]] = []
+        original_result = run.concurrent.futures.Future.result
+        original_wait = run._in_flight._admission.wait
+        original_delete = owuiturn.delete_chat
+        target = ""
+        signalled = False
+
+        def completion(body: dict[str, object]) -> None:
+            user = cast(dict[str, object], body["user_message"])
+            name = _tagged_case_id(cast(str, user["content"]))
+            rendezvous.wait()
+            self.assertTrue(releases[name].wait(5.0), "the completion was never released")
+
+        def admission(timeout: float | None = None) -> bool:
+            waiting.set()
+            return original_wait(timeout)
+
+        def listing() -> None:
+            if not sweep_threads:
+                sweep_threads.append(threading.current_thread())
+
+        def delete(client: Client, chat_id: str) -> Problem | None:
+            sweeping = bool(sweep_threads and threading.current_thread() is sweep_threads[0])
+            deletion_attempts.append((sweeping, chat_id))
+            if sweeping and chat_id == target:
+                releases["first"].set()
+                self.assertTrue(waiting.wait(5.0), "the next turn did not reach admission")
+                posts = [call for call in frontend.calls if call[1] == owuiturn.COMPLETIONS_PATH]
+                self.assertEqual(len(posts), 2, "a new completion escaped the stop snapshot")
+                self.assertFalse(run._in_flight._admission.is_set())
+            return original_delete(client, chat_id)
+
+        def result(future: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal target, signalled
+            if not signalled:
+                signalled = True
+                try:
+                    rendezvous.wait()
+                    for chat_id, chat in frontend.chats.items():
+                        record = cast(dict[str, Any], chat["chat"])
+                        user = record["messages"][0]
+                        if _tagged_case_id(user["content"]) == "first":
+                            target = chat_id
+                    self.assertTrue(target)
+                    if refused:
+                        frontend.refuse_deletion_ids.add(target)
+                    frontend.on_listing = listing
+                    signal.raise_signal(signal.SIGTERM)
+                finally:
+                    for event in releases.values():
+                        event.set()
+            return original_result(future, *args, **kwargs)
+
+        frontend.on_completion = completion
+        with (
+            patch.object(run.concurrent.futures.Future, "result", result),
+            patch.object(run._in_flight._admission, "wait", side_effect=admission),
+            patch.object(owuiturn, "delete_chat", side_effect=delete),
+        ):
+            code, stdout, stderr = _run_file(
+                frontend, _cases_file("first", "second"), args=["--concurrent", "2"],
+                raise_signal=self.recorder,
+            )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        row = self.stop_row(stdout)
+        if refused:
+            self.assertTrue(row.startswith("stop: refuse"), row)
+            self.assertIn("first@1: deletion failed:", row)
+            self.assertNotIn("chat deleted by its turn", row)
+            self.assertIn(target, frontend.chats)
+            self.assertIn(run._cleanup_fix(EVAL_IDENTITY.username), row)
+        else:
+            self.assertTrue(row.startswith("stop: ok"), row)
+            self.assertIn("first@1: chat deleted by its turn", row)
+            self.assertNotIn(target, frontend.chats)
+        self.assertIn((False, target), deletion_attempts)
+        self.assertIn((True, target), deletion_attempts)
+        self.assertIn("second@1: refuse", stdout)
+        self.assertIn("internal error: _TurnAdmissionStopped", stdout)
+        self.assertEqual(len([call for call in frontend.calls if call[1] == owuiturn.COMPLETIONS_PATH]), 2)
+        self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+
+    def test_finished_session_cannot_admit_another_turn_during_sweep(self) -> None:
+        self.concurrent_release(refused=False)
+
+    def test_both_deletion_failures_are_never_inferred_as_success(self) -> None:
+        self.concurrent_release(refused=True)
+
+    def test_handler_reenters_the_main_threads_registry_lock(self) -> None:
+        frontend = Frontend(guardrail, {})
+
+        def stop(_body: dict[str, object]) -> None:
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            with run._in_flight._lock:
+                handler(signal.SIGTERM, None)
+
+        frontend.on_completion = stop
+        _code, stdout, stderr = _run_file(
+            frontend, _cases_file("reentrant"), raise_signal=self.recorder
+        )
+        self.assertEqual(stderr, "")
+        self.assertIn("reentrant: chat deleted", self.stop_row(stdout))
+        self.assertEqual(len(frontend.deleted_chats), 1)
+        self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+
+    def test_hung_finder_is_bounded_and_reports_a_timeout(self) -> None:
+        frontend = Frontend(guardrail, {})
+        unblock = threading.Event()
+        entered = threading.Event()
+        workers: list[threading.Thread] = []
+
+        def listing() -> None:
+            if threading.current_thread() is not threading.main_thread():
+                workers.append(threading.current_thread())
+                entered.set()
+                unblock.wait(5.0)
+
+        frontend.on_listing = listing
+        frontend.on_completion = lambda _body: signal.raise_signal(signal.SIGTERM)
+        with patch.object(run, "STOP_SWEEP_SECONDS", 0.05):
+            try:
+                _code, stdout, stderr = _run_file(
+                    frontend, _cases_file("hung"), raise_signal=self.recorder
+                )
+                self.assertTrue(entered.is_set())
+                self.assertFalse(unblock.is_set())
+                self.assertTrue(workers[0].is_alive())
+                self.assertTrue(workers[0].daemon)
+                row = self.stop_row(stdout)
+                self.assertTrue(row.startswith("stop: refuse"), row)
+                self.assertIn("hung: sweep timed out", row)
+                self.assertIn(run.unverified_fix(EVAL_IDENTITY.username), row)
+                self.assertEqual(stderr, "")
+                self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+            finally:
+                unblock.set()
+                for worker in workers:
+                    worker.join(timeout=5.0)
+                    self.assertFalse(worker.is_alive())
+
+    def test_named_chat_is_deleted_without_another_finder(self) -> None:
+        frontend = Frontend(guardrail, {})
+        name_chat = run._in_flight.name_chat
+
+        def name(user_id: str, assistant_id: str, chat_id: str) -> None:
+            name_chat(user_id, assistant_id, chat_id)
+            signal.raise_signal(signal.SIGTERM)
+
+        with (
+            patch.object(run._in_flight, "name_chat", side_effect=name),
+            patch.object(owuiturn, "find_turn_chat", wraps=owuiturn.find_turn_chat) as finder,
+        ):
+            _code, stdout, stderr = _run_file(
+                frontend, _cases_file("named"), raise_signal=self.recorder
+            )
+        self.assertEqual(finder.call_count, 1)
+        self.assertIn("named: chat deleted", self.stop_row(stdout))
+        self.assertEqual(len(frontend.deleted_chats), 1)
+        self.assertEqual(stderr, "")
+        self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+
+    def test_normal_api_turns_all_register_and_release(self) -> None:
+        frontend = Frontend(guardrail, {})
+        with (
+            patch.object(run._in_flight, "register", wraps=run._in_flight.register) as register,
+            patch.object(run._in_flight, "release", wraps=run._in_flight.release) as release,
+        ):
+            code, stdout, stderr = _run_file(
+                frontend, _cases_file("first", "second"), args=["--repeat", "2"]
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        posts = [cast(dict[str, Any], body) for _method, path, body in frontend.calls if path == owuiturn.COMPLETIONS_PATH]
+        minted = {(body["user_message"]["id"], body["id"]) for body in posts}
+        self.assertEqual(len(posts), 4)
+        self.assertEqual(register.call_count, len(posts))
+        self.assertEqual(release.call_count, len(posts))
+        self.assertEqual({(call.args[0].user_id, call.args[0].assistant_id) for call in register.call_args_list}, minted)
+        self.assertEqual({call.args for call in release.call_args_list}, minted)
+        self.assertTrue(all(call.kwargs == {"deleted": True} for call in release.call_args_list))
+        self.assertEqual(run._in_flight._turns, {})
+
+
 class CaseLoader(TestCase):
     def test_minimal_shape_and_validation(self) -> None:
         with TemporaryDirectory() as directory:
@@ -3950,6 +4765,7 @@ class CaseLoader(TestCase):
         self.assertIsInstance(loaded, cases.CaseSet)
         assert isinstance(loaded, cases.CaseSet)
         self.assertEqual(loaded.cases[0], cases.Case("a_case-1", "p", "recorded"))
+        self.assertEqual(loaded.cases[0].figures, ())
 
     def test_seed_positives_load_written_and_derived_patterns(self) -> None:
         seed = {

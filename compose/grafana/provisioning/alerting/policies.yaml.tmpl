@@ -8,7 +8,7 @@ policies:
     group_interval: 5m
     repeat_interval: 24h
     routes:
-      - receiver: page
+      - receiver: heartbeat
         object_matchers:
           - [heartbeat, "=", "true"]
         repeat_interval: 6d
@@ -21,4 +21,12 @@ policies:
         repeat_interval: 6d
         active_time_intervals:
           - monday-morning
+        continue: false
+      - receiver: upstream
+        object_matchers:
+          - [upstream, "=", "true"]
+        group_by:
+          - alertname
+          - source
+        repeat_interval: $upstream_repeat
         continue: false

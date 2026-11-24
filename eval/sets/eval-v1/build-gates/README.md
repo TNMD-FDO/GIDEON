@@ -3,10 +3,9 @@
 ## What a case is
 
 A case is one message to the Legal chat and every exact object in it,
-labelled by hand: the measure of the extraction grammar, the `extraction` category of the `build-gates` suite. The grammar runs over the case's `question` and
-its objects are scored against the case's `expected` objects, per type:
-precision at least 0.95 and recall at least 0.90 for every type the grammar
-lands. `gideon/extraction/scoring.py` is the measure and
+labelled by hand: the measure of the extraction grammar and the image's case-citation adapter, the `extraction` category of the `build-gates` suite. Their objects are scored against the case's `expected` objects, per type:
+precision at least 0.95 and recall at least 0.90 for every landed type.
+`gideon/extraction/scoring.py` is the measure and
 `tests/test_extraction_set.py` the gate.
 
 The cases live one JSON object per line in four files beside this page, two pairs: a file of written questions and the file of variants derived from it.
@@ -66,7 +65,7 @@ A label records what the **text** states, not what a lawyer knows.
 
 **The objects.** An exact object is a citation, a statute section, a Guidelines id, a rule cite, a docket number, or a party name present verbatim in the message. A named jurisdiction or court, a year or a date, a quantity (months, days, grams, dollars, an offense level, a criminal history category), an act's popular name, a record or page cite, and a redaction placeholder are not.
 
-**The types.** Ten types are the grammar's today; the other three are labelled so the set is whole and a later family edits no label.
+**The types.** Eleven types are landed: ten by the grammar and `case_cite` by the image's eyecite adapter. The other two are labelled so the set is whole and a later family edits no label. `case_cite` is measured on the box through the image; the hosted gate reports it as unlanded.
 
 | Type | What the text states | Key |
 |---|---|---|
@@ -80,18 +79,282 @@ A label records what the **text** states, not what a lawyer knows.
 | `habeas_rule` | a rule of the § 2254 or § 2255 Rules with its set named, long or short, the set's section written `§` or `Section`: `Rule 4 of the Rules Governing Section 2254 Cases`, `Rule 12 of the Rules Governing § 2255 Proceedings`, `§ 2254 Rule 6`, `Section 2255 Rule 8(c)` | `rules/2254/rule<N>`, `rules/2255/rule<N>` |
 | `scotus_rule` | a Supreme Court Rule: `Supreme Court Rule 13`, `Sup. Ct. R. 14.1(a)`, `Rule 10 of the Rules of the Supreme Court` | `rules/scotus/rule<N>` |
 | `docket` | a docket number: a district number (`3:21-cr-00123`, `3:21-cr-00123-ABC-2`), or a two-part number under `No.`, `Case No.`, `Docket No.`, or `Dkt.` (`No. 21-5123`) | none |
-| `case_cite` | a reporter citation | none |
+| `case_cite` | a full case reporter citation: `721 U.S. 418`, `291 S. Ct. 731`, `209 F.2d 634`, `487 F.3d 215`, `126 F.4th 547`, `674 F. App'x 283`, `835 F. App’x 492`, `603 F. App’x. 375`, `918 F. Supp. 3d 264`; a parallel cite, `603 U.S. 375, 144 S. Ct. 628`, is two | none |
 | `state_code` | a state code section: `Tenn. Code Ann. § 39-17-417`, a bare `39-17-417` | none |
-| `caption` | a party name standing for a case: `Strickland`, `Wong Sun` | none |
+| `caption` | a party name standing for a case with no reporter cite beside it: `Strickland`, `Wong Sun` | none |
 
 A section is a `statute` only when its own citation construction states a title, whatever title it plainly belongs to; a rule is a `court_rule` or a `habeas_rule` only when its construction names the set. A bare section and a bare rule never carry a key: deterministic code never guesses the authority (`Rule 41` is a rule of three sets, and `Habeas Rule 6` names neither the § 2254 nor the § 2255 Rules, so it is a `bare_rule`). A dotted section under a marker with no title (`§ 1308.11`) is a `bare_section`; a markerless dotted number is no object.
 
 **The families' own rules.** An appendix compilation is keyed from a fixed table, title and ordinal, the ordinal arabic or roman (`app. 2` is `App. II`): title 18's 2 is the Interstate Agreement on Detainers Act (`pl/91/538`) and its 3 the Classified Information Procedures Act (`pl/96/456`). A compilation outside the table (`5 U.S.C. App. 3 § 6`) is no object, and neither is the section inside it, since no key can be derived. A C.F.R. part cite (`28 C.F.R. pt. 2`) names no section and is no object. A Supreme Court Rule's key is the rule's; a dotted paragraph is inside the span and carried in `subsections` in order, `Sup. Ct. R. 14.1(a)` being `rules/scotus/rule14` with `["1", "a"]` — the dot a paragraph there, where `Fed. R. Crim. P. 32.1` is a rule. A docket's span is the number alone, its marker (`No.`, `Case No.`, `Docket No.`, `Dkt.`) outside: a district number (division, year, case type, number, then any judge's initials and a defendant's suffix, `4:23-cr-00212-GHI-JKL-3`) is a docket with or without a marker; a two-part number (`24-5871`) only under one of the four markers, and never inside a public-law cite (`Pub. L. No. 115-391`); a three-part number (`39-17-417`) is a state-code section, never a docket.
 
-**The span.** The words as typed, from the construction's first token — a title number, a code or manual token (`U.S.C.`, `USSG`), a set's name, a section marker (`§`, `§§`, `sec.`, `section`), or the designator word (`Rule`, `Guideline`) — through its last designator, the parenthesised ones included. Surrounding words (`under`, `the`), punctuation, and markup are outside; an abbreviation's own period is inside (`U.S.C.`). Nothing is respelled: spacing, a non-breaking space, a line break, a curly apostrophe, and letter case are kept as typed. A `case_cite`'s span is the minimal reporter cite — volume, reporter, first page — its pincite, year, and caption outside; a `caption`'s is the party name as typed, its year cue outside. Objects never overlap: a construction that contains a section (`Rule 4 of the Rules Governing Section 2254 Cases`) is one object, the outer one.
+**The span.** The words as typed, from the construction's first token — a title number, a code or manual token (`U.S.C.`, `USSG`), a set's name, a section marker (`§`, `§§`, `sec.`, `section`), or the designator word (`Rule`, `Guideline`) — through its last designator, the parenthesised ones included. Surrounding words (`under`, `the`), punctuation, and markup are outside; an abbreviation's own period is inside (`U.S.C.`). Nothing is respelled: spacing, a non-breaking space, a line break, a curly apostrophe, and letter case are kept as typed. A `case_cite` uses eyecite's `span()`: the volume, reporter, and first page, with the reporter's trailing period inside when typed before the page and any apostrophe exactly as typed. Its pincite, year, court, and party names are outside that span. A parallel cite is one object per reporter. A short form (`Alder, 719 U.S. at 429`) and an `Id.` are no `case_cite` object. A `caption` spans the party name as typed, with its year cue outside. Objects never overlap: a construction that contains a section (`Rule 4 of the Rules Governing Section 2254 Cases`) is one object, the outer one.
+
+A case name typed beside its reporter cite, full or short form, belongs to that citation and has no separate `caption` label. A full cite labels only its `case_cite` span; a short form and an `Id.` label nothing for that reference. A party name standing for a case with no reporter cite beside it, such as `Kelvren` alone, is a `caption`.
 
 **The key.** At section level: `18 U.S.C. § 2511(2)(c)` is `/us/usc/t18/s2511`. A U.S. Code section keeps its letter as typed and its hyphenated part (`/us/usc/t18/s3663A`, `/us/usc/t42/s2000e-5`), since the letter's case cannot be derived from the text and key comparison folds case; a Guidelines id is upper-cased, as every Manual prints it; a rule number keeps its decimal part (`/us/usc/t18a/courtRules/Crim/rule32.1`).
 
 **The subsections.** The parenthesised designators after the section, in order, each without its parentheses and as typed: `§ 2511(2)(c)` is `["2", "c"]`, `3553(a)(2)(A)` is `["a", "2", "A"]`, and none is `[]`.
 
 **Lists and ranges.** A list under one title is one object per member: `18 U.S.C. §§ 922(g) and 924(c)` is `18 U.S.C. §§ 922(g)` and `924(c)`, each a `statute` carrying the list's title, a later member's span its own words; a C.F.R. list is the same, each member a `regulation` (`28 C.F.R. §§ 523.42(c)` and `523.44(d)`). A hyphen after a letter joins one hyphenated section (`2000e-5`, `78u-4`, `240.10b-5`). A hyphen or an en dash between two all-digit numbers is a range only under a plural marker (`§§`, `sections`, `secs.`): its two endpoints as typed, the sections between them not in the text — `18 U.S.C. §§ 3553-3554` is `18 U.S.C. §§ 3553` and `3554`; under a singular marker or none it is one hyphenated section (`50 U.S.C. § 403-1`).
+
+# The `segmenter-300` cases
+
+## What a case is
+
+Each case is one staged tranche-1 opinion, identified by its opinion id, court,
+decade, and first nonblank text source. A case contains no opinion text. The
+sample comes from stage `corpus-2026-10-07`, snapshot `caselaw-2026-09-30`,
+whose staged opinion counts are 111,396 for the Sixth Circuit and 521,837 for
+the Supreme Court. An opinion with no text source is
+counted as skipped and cannot enter the sample.
+
+## The draw
+
+The draw takes 150 opinions per court. Within each court it splits seats equally
+among text sources present; a source with fewer rows contributes all its rows,
+and the shortfall is spread over the others in proportion to their rows. Within a source, decades receive seats in
+proportion to their counts by largest remainder, with at least one in every
+nonempty decade. Within each court/source/decade cell, the tool shuffles opinion
+ids sorted ascending under the fixed seed and takes the first allocated ids.
+Case lines are ordered by court, text source, decade, and opinion id.
+
+The seed is `20261008`, 150 per court, over stage `corpus-2026-10-07`, snapshot `caselaw-2026-09-30`. Rows with no text column: ca6 6, scotus 2; opinions with no dated cluster: ca6 0, scotus 0. Each cell is the staged opinions, then the drawn cases, as `population / drawn`; a blank cell is an empty stratum.
+
+The tables are the draw as run. A case retired since is recorded under
+"Retirements" below with its successor, and the active cases stay 300.
+
+**ca6**
+
+| Decade | `xml_harvard` | `html_lawbox` | `html` | `plain_text` |
+|---|---:|---:|---:|---:|
+| 1860s | 1 / 1 |  |  |  |
+| 1890s | 613 / 1 |  |  |  |
+| 1900s | 1004 / 1 |  |  |  |
+| 1910s | 1168 / 1 |  |  |  |
+| 1920s | 1894 / 2 | 18 / 2 |  |  |
+| 1930s | 2369 / 2 | 52 / 4 |  |  |
+| 1940s | 1965 / 2 | 50 / 3 | 1 / 1 |  |
+| 1950s | 2259 / 2 |  | 357 / 1 |  |
+| 1960s | 3111 / 2 |  | 595 / 1 |  |
+| 1970s | 4012 / 3 |  | 4694 / 5 |  |
+| 1980s | 5755 / 3 |  | 16780 / 15 |  |
+| 1990s | 5376 / 3 |  | 14631 / 13 |  |
+| 2000s | 16976 / 8 | 338 / 17 | 1250 / 2 | 4861 / 12 |
+| 2010s | 11678 / 6 | 224 / 12 |  | 3194 / 9 |
+| 2020s |  |  |  | 6164 / 16 |
+| total | 58181 / 37 | 682 / 38 | 38308 / 38 | 14219 / 37 |
+
+**scotus**
+
+| Decade | `xml_harvard` | `html_lawbox` | `html` | `plain_text` |
+|---|---:|---:|---:|---:|
+| 1750s | 1 / 1 |  |  |  |
+| 1760s | 6 / 1 |  | 5 / 1 |  |
+| 1770s | 6 / 1 |  | 3 / 1 |  |
+| 1780s | 86 / 1 | 4 / 1 | 11 / 1 |  |
+| 1790s | 103 / 1 | 56 / 1 | 33 / 1 |  |
+| 1800s | 204 / 1 | 99 / 1 | 67 / 1 |  |
+| 1810s | 379 / 1 | 60 / 1 | 68 / 1 |  |
+| 1820s | 396 / 1 | 73 / 1 | 18 / 1 |  |
+| 1830s | 514 / 1 | 71 / 1 | 21 / 1 |  |
+| 1840s | 456 / 1 | 39 / 1 | 23 / 1 |  |
+| 1850s | 907 / 1 | 89 / 1 | 24 / 1 |  |
+| 1860s | 988 / 1 | 178 / 1 | 86 / 1 |  |
+| 1870s | 2565 / 1 | 199 / 1 | 121 / 1 |  |
+| 1880s | 2972 / 1 | 146 / 1 | 72 / 1 |  |
+| 1890s | 2860 / 1 | 226 / 2 | 87 / 1 |  |
+| 1900s | 3683 / 1 | 224 / 2 | 59 / 1 |  |
+| 1910s | 4322 / 1 | 182 / 1 | 45 / 1 |  |
+| 1920s | 6053 / 1 | 183 / 1 | 57 / 1 |  |
+| 1930s | 9814 / 1 | 212 / 2 | 144 / 1 |  |
+| 1940s | 14888 / 1 | 568 / 2 | 72 / 1 |  |
+| 1950s | 16836 / 1 | 683 / 2 | 70 / 1 |  |
+| 1960s | 28014 / 2 | 1175 / 3 | 171 / 1 |  |
+| 1970s | 42870 / 2 | 1180 / 3 | 356 / 1 |  |
+| 1980s | 64919 / 2 | 1228 / 3 | 485 / 1 |  |
+| 1990s | 112576 / 3 | 751 / 2 | 4581 / 3 |  |
+| 2000s | 72063 / 3 | 1053 / 3 | 24132 / 11 | 111 / 3 |
+| 2010s | 89073 / 3 | 6 / 1 | 1 / 1 | 628 / 13 |
+| 2020s | 3037 / 1 |  |  | 1008 / 21 |
+| total | 480591 / 37 | 8685 / 38 | 30812 / 38 | 1747 / 37 |
+
+## The labels file
+
+`segmenter-300.labels.jsonl` is created by the first intake. Each line has
+`case_id`, `text` (`sha256`, canonical code-point `length`), `sections` (ordered
+`start`, `end`, `type` spans), and `signed` (`by` role id, `on` ISO date).
+The sections are nonempty and tile the canonical text: the first starts at 0,
+each end meets the next start, and the last ends at `length`. A missing label
+leaves its case unsigned and out of the measure.
+
+## The label guide
+
+The checker's mark guide:
+
+| Type | Mark when the text says |
+|---|---|
+| `syllabus` | an official case summary begins |
+| `headmatter` | caption, case details, or a participation line appears before the opinion |
+| `majority` | a byline or heading begins the court's majority opinion |
+| `plurality` | a byline or heading begins the court's plurality opinion |
+| `per_curiam` | a byline or heading begins the court's per curiam opinion |
+| `concurrence` | a separate concurrence begins at its byline or heading |
+| `dissent` | a separate dissent begins at its byline or heading |
+| `concurrence_dissent` | a separate opinion both concurs and dissents |
+| `footnote` | a footnote body begins, wherever the dump placed it; each footnote starts its own section |
+| `appendix` | appended material begins |
+| `order` | a court order begins |
+| `unknown` | the text itself does not establish a type |
+
+## The check
+
+A bare byline without a new opinion continues the running type. A record
+holding one separate opinion alone, as a dissent filed as its own opinion
+does, carries that type from its first paragraph. The text has lost the
+footnote numbers that tie a closing paragraph to its mark, so each sheet
+names the opinion's reporter cites and links the public original by the first
+printed one, where the checker reads the footnotes and bylines; a case the
+checker cannot settle stays unsigned rather than guessed. The checker uses the
+whole numbered paragraphs beside each draft sheet to read the text, corrects
+bracketed transition marks on the sheet, and signs through intake. The kit
+commands are `tools.segmenter.draw`, `tools.segmenter.draft`, and
+`tools.segmenter.intake`. Draft sheets and full text stay outside the checkout;
+only the person's checked marks become committed label spans.
+Leave an unsettled case out of the intake selection and name it in the check
+record; never mark it.
+
+The labels follow these conventions, so the set stays consistent:
+
+1. **Caption blocks.** In a slip opinion, each opinion's front block — from its
+   `Cite as:` page-head line through the court name, docket number, caption,
+   "on writ of certiorari" lines, and date — is `headmatter`: its first
+   paragraph is marked `headmatter` and the rest `-`. This holds for the
+   syllabus's block, the opinion of the Court's, and each separate opinion's.
+2. **Running heads and page furniture.** A running head (`Opinion of the
+   Court`, `BREYER, J., dissenting`, `Syllabus`, a bare page number, a
+   `Cite as:` line that starts no caption block), a circuit PDF's page header
+   line, and a divider rule continue the section: `-`.
+3. **Opinions begin at a byline or heading.** `JUSTICE BREYER delivered the
+   opinion of the Court.` is `majority`, `PER CURIAM.` is `per_curiam`,
+   `JUSTICE ALITO, concurring.` is `concurrence`; a heading such as `OPINION`
+   or `DISSENT` printed before the byline takes the mark and the byline after
+   it is `-`. A participation line inside a front block is `-`.
+4. **Syllabus.** The summary begins at its first summary paragraph after the
+   caption block, before or at `Held:`. The notice at the top of the syllabus
+   page, like the notice on an opinion's first page that it is subject to
+   formal revision, sits inside the front block: `-`.
+5. **A paragraph that merges two things.** The text sometimes runs a page's
+   last body lines and a footnote's start into one paragraph, or a running
+   head into the body line after it. A paragraph takes one mark: the part that
+   carries more of its text, or the first part when the two are equal. The
+   next paragraph is judged on its own.
+6. **Footnotes.** A footnote body is the small-font text at a page's foot,
+   after the divider; each numbered or starred footnote starts its own
+   `footnote` section and its later paragraphs are `-`. When the body resumes
+   after a footnote block, its first paragraph is re-marked with the running
+   opinion's type, even mid-sentence. A footnote continued at the next page's
+   foot after body text starts a new `footnote` section there. A `NOTES`
+   heading before a footnote block is `-`; the first footnote body takes the
+   mark.
+7. **A record holding one separate opinion alone**, as a dissent from a denial
+   of certiorari published on its own, carries that type from its first
+   paragraph, its caption block and the one-line denial order included.
+8. **Bylines.** A bare byline that begins no new opinion (`Mr. Justice DANIEL
+   dissented.`) is `-`. A byline whose opinion exists begins that opinion's
+   section even when its body did not survive in the record.
+9. **Early reports.** The reporter's statement of the case and counsel's
+   arguments before the opinion continue the `headmatter`; the opinion begins
+   at its byline. `BY THE COURT.` or `The Court,` opening an unsigned opinion
+   is `per_curiam`. A one-line disposition at the end (`Affirmed.`) continues
+   the opinion; a bare certiorari denial is `order`.
+10. **Appendix.** Appended material under an `APPENDIX` heading is `appendix`
+    at the heading.
+11. **`unknown`** only where the original itself does not establish the type:
+    an unsigned, unheaded opinion, or a writing the vocabulary lacks, such as
+    a statement respecting the denial of certiorari, which is neither a
+    concurrence nor a dissent.
+
+```text
+sudo python3 -B -m tools.segmenter.draw <stage-root> --seed <seed> --out <sample-file>
+python3 -m tools.segmenter.draw --write <sample-file> --reviewer <role-id> --on <date>
+sudo .venv/bin/python -B -m tools.segmenter.draw <stage-root> --seed <seed> --out <successor-file> --retire <case-id> [--retire <case-id> ...]
+python3 -m tools.segmenter.draw --write <successor-file> --reviewer <role-id> --on <date>
+sudo python3 -B -m tools.segmenter.draft --out <sheets-dir>
+python3 -m tools.segmenter.intake <manifest> <sheets-dir> --signer <role-id> --on <date> [--case <id> ...]
+```
+
+## The pin and the rule
+
+`tests/test_segmenter_set.py` pins committed case, id-list, and label bytes by
+line count and SHA-256 prefix (`PINNED_PREFIXES`). A case or label line is never
+edited. Correct a case with a new case line whose `supersedes` names the old id,
+and a new label line for the new id; keep the old pair unchanged. The id lists
+change only by append.
+
+A retired case's successor is the next opinion in its cell's seeded order that
+is no case's, active or retired, and that the ingest's legibility check
+accepts. The successor form of the draw replays the draw over the same stage
+and seed, refusing when the replay differs from the first 300 case lines, and
+walks the cell's shuffled ids past the drawn prefix. A cell with no such
+opinion falls back to the same court and text source at the nearest decade
+that has one, the earlier on a tie. Its `--write` appends the successor case
+lines, `slices/segmenter-300/sample.ids`, and its `build-gates` mirror
+together, the new ids continuing the series. The successor form runs the
+ingest's own parser, so it runs under the checkout's development interpreter,
+`.venv/bin/python`, which carries the parser's dependencies.
+
+## Retirements
+
+Each row is a retired case, its successor, and the successor's cell. The six
+retired cases held no readable opinion: a glyph cipher, one also a two-up
+booklet, or a scraped error page. The Supreme Court's 2010s `html` cell held
+one staged opinion, the retired case itself, so its successor came from the
+nearest decade.
+
+| Retired | Successor | Opinion | Court | Source | Decade | Why |
+|---|---|---:|---|---|---|---|
+| `segmenter-077` | `segmenter-301` | 2977285 | ca6 | `plain_text` | 2000s | cipher |
+| `segmenter-078` | `segmenter-302` | 2971020 | ca6 | `plain_text` | 2000s | cipher |
+| `segmenter-079` | `segmenter-303` | 2971183 | ca6 | `plain_text` | 2000s | cipher |
+| `segmenter-080` | `segmenter-304` | 2978260 | ca6 | `plain_text` | 2000s | cipher, two-up booklet |
+| `segmenter-081` | `segmenter-305` | 2969299 | ca6 | `plain_text` | 2000s | cipher |
+| `segmenter-188` | `segmenter-306` | 139875 | scotus | `html` | 2000s | error page; fallback from 2010s |
+
+# The `count-gates` cases
+
+## What a case is
+
+A case in `count-gates.jsonl` is one rule over the resolved generation's build
+report, independent of its collection. The three rules require every court of
+the generation's lockfile to have a staged opinion count, recorded documents
+at or above staged opinions, and no document still processing with every
+failed document's reason named. The cases contain no opinion or question text
+and stay in the public tree. Every active rule counts without a sign-off.
+
+## The shape
+
+Each line's keys, in this order:
+
+- `id` — `count-gates-<rule>-<NN>`, a lowercase rule name whose words are joined
+  by single hyphens, followed by a two-digit number within that rule's series.
+- `suite`, `category`, `branch` — always `build-gates`, `count-gates`, and `legal`.
+- `rule` — a non-empty, single-line statement with no surrounding whitespace.
+- `labels` — exactly `["spec"]`: each rule restates the specification's count
+  requirement, every staged opinion a document or a named failure.
+- `cluster_id` — the case's own `id`.
+- `review` — `by`, a role id (`CSA-1`), and `on`, the ISO date of the review.
+- `supersedes` (optional) — an earlier id in the same rule's series.
+
+There is no `question` or `notes` field.
+
+## The rule and the id list
+
+A rule is never edited. A reworded rule is a new line with its series' next
+number and `supersedes` naming the old id; it runs the same judge. A new rule
+starts a new series, with its judge added to the runner in the same release.
+The runner refuses any series it does not know.
+
+`../slices/count-gates/rules.ids` selects the rules and changes only by append,
+with a superseding rule appended after its predecessor. The old case and id
+stay unchanged; the loader selects active cases. `../slices/README.md` is the
+authority on frozen id lists.

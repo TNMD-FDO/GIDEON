@@ -1,22 +1,28 @@
-"""Run each case through one of the harness's turn drivers."""
+"""Run each case through a turn driver and sweep in-flight API chats on stop."""
 
 import concurrent.futures
 import json
 import secrets
+import signal
+import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import FrameType
 from typing import Any, Final, Protocol, cast
 
 from gideon.evaluation.turns import browser, chromium, classify, door, session
 from gideon.evaluation.turns.cases import CASE_KINDS, Case
 from gideon.host import engine, owui, owuiturn
 from gideon.host.owui import Client
-from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_PRESET_ID
+from gideon.host.render.ci import PRODUCTION_STACK
+from gideon.host.render.engine import GENERATOR
+from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
 from gideon.host.report import Problem, StageResult, Timeout, print_stage
 from gideon.host.sysio import Host, PathLike, RealHost
 
@@ -28,6 +34,9 @@ from gideon.host.sysio import Host, PathLike, RealHost
 # the recorded rows' maximum latency and cut count per run, read from the run
 # record as the metrics role.
 TURN_TIMEOUT_SECONDS: Final[float] = 1200.0
+# Stay below the nightly unit's default TimeoutStopSec of 90 s, leaving
+# margin for the sudo relay and the interpreter's exit after the sweep.
+STOP_SWEEP_SECONDS: Final[float] = 60.0
 # A row the bound cut names the bound, so the operator reads the harness's
 # limit rather than the frontend's logs.
 CUT_AT: Final[str] = f"cut at {TURN_TIMEOUT_SECONDS:.0f} s"
@@ -45,9 +54,10 @@ SMOKE_TURNS: Final[int] = 12
 # run's span, divided by that run's browser turns.
 BROWSER_ENGINE_CALLS_PER_TURN: Final[int] = 3
 # A leak in the final released stream text and a flash from a seat are failures;
-# this is the one policy both fields share, enforced by the Filter stream hook
-# (v0.1.18). A flash is a painted trip the final text does not confirm, replaced
-# by the refusal or cleared by a state that does not continue it.
+# this is the one policy both fields share, originating in v0.1.18 and read
+# against the stream the service's lag window releases. A flash is a painted
+# trip the final text does not confirm, replaced by the refusal or cleared by
+# a state that does not continue it.
 STREAM_LEAK_FAILS: Final[bool] = True
 # The browser mode drains its frame observer this often; the observer captures
 # every painted frame regardless, so this is the drain interval, not the
@@ -67,6 +77,194 @@ _RECORD_FIX: Final[str] = "Check the --out directory's disk and permissions, the
 _RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
 
 
+@dataclass(frozen=True, slots=True)
+class _InFlightTurn:
+    """The identity and frontend session needed to delete one turn's chat."""
+
+    client: Client
+    ids_before: frozenset[str]
+    user_id: str
+    assistant_id: str
+    row_name: str
+    account: str
+    chat_id: str | None = None
+
+
+class _TurnAdmissionStopped(Exception):
+    """A test woke a turn that shutdown had held outside the frontend."""
+
+
+class _InFlightRegistry:
+    """Keep turn identities and confirmed releases across a process's drivers."""
+
+    def __init__(self) -> None:
+        # A main-thread signal can interrupt a registry operation and re-enter it.
+        self._lock = threading.RLock()
+        self._turns: dict[tuple[str, str], _InFlightTurn] = {}
+        self._stopping = False
+        self._admission = threading.Event()
+        self._releases: dict[tuple[str, str], bool] = {}
+
+    def register(self, turn: _InFlightTurn) -> None:
+        """Admit a turn, or wait for process death once stopping has begun."""
+
+        with self._lock:
+            if not self._stopping:
+                self._turns[turn.user_id, turn.assistant_id] = turn
+                return
+        self._admission.wait()
+        raise _TurnAdmissionStopped("the process is stopping; no new turn was admitted")
+
+    def name_chat(self, user_id: str, assistant_id: str, chat_id: str) -> None:
+        """Replace an entry once the driver's finder has identified its chat."""
+
+        with self._lock:
+            self._turns[user_id, assistant_id] = replace(
+                self._turns[user_id, assistant_id], chat_id=chat_id
+            )
+
+    def release(self, user_id: str, assistant_id: str, *, deleted: bool) -> None:
+        """Release a turn, retaining its deletion result while a sweep runs."""
+
+        with self._lock:
+            self._turns.pop((user_id, assistant_id), None)
+            if self._stopping:
+                self._releases[user_id, assistant_id] = deleted
+
+    def stop_and_snapshot(self) -> tuple[_InFlightTurn, ...]:
+        """Close admission and capture every admitted turn under the same lock."""
+
+        with self._lock:
+            self._stopping = True
+            return tuple(self._turns.values())
+
+    def released_deleted(self, user_id: str, assistant_id: str) -> bool | None:
+        """Read a turn's confirmed cleanup result, never infer it from absence."""
+
+        with self._lock:
+            return self._releases.get((user_id, assistant_id))
+
+    def admit_waiters(self) -> None:
+        """Wake held turns in tests whose signal seam returns instead of dying."""
+
+        self._admission.set()
+
+    def reset(self) -> None:
+        """Clear test state after the run and all its session threads return."""
+
+        with self._lock:
+            self._stopping = False
+            self._turns.clear()
+            self._releases.clear()
+            self._admission.clear()
+
+
+_in_flight = _InFlightRegistry()
+"""Process-wide because suites build drivers in managed.ManagedTurns and the
+harness builds them in run; one signal handler must see every driver's turn.
+"""
+
+
+@contextmanager
+def stopping(
+    *, raise_signal: Callable[[int], None] = signal.raise_signal
+) -> Iterator[None]:
+    """Install bounded chat cleanup for SIGTERM and SIGINT on the main thread.
+
+    Each entry saves and restores the previous handlers, including nested entries.
+    """
+
+    def stop(signum: int, frame: FrameType | None) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        turns = _in_flight.stop_and_snapshot()
+        if not turns:
+            raise_signal(signum)
+            return
+
+        outcomes: dict[tuple[str, str], StageResult] = {}
+
+        def sweep() -> None:
+            for turn in turns:
+                chat_id = turn.chat_id
+                if chat_id is None:
+                    try:
+                        found = owuiturn.find_turn_chat(
+                            turn.client,
+                            ids_before=turn.ids_before,
+                            user_id=turn.user_id,
+                            assistant_id=turn.assistant_id,
+                        )
+                    except owui.OwuiError as exc:
+                        problem = exc.problem
+                    except Exception:  # noqa: BLE001 - the stop row owns sweep failures.
+                        problem = "chat finder raised an internal error"
+                    else:
+                        chat_id = found.chat_id
+                        problem = found.refusal().problem if chat_id is None else ""
+                    if chat_id is None:
+                        outcomes[turn.user_id, turn.assistant_id] = StageResult(
+                            turn.row_name,
+                            False,
+                            f"chat left: {problem}",
+                            unverified_fix(turn.account),
+                        )
+                        continue
+                try:
+                    deletion = owuiturn.delete_chat(turn.client, chat_id)
+                except Exception:  # noqa: BLE001 - the stop row owns sweep failures.
+                    deletion = Problem(
+                        "chat deletion raised an internal error",
+                        _cleanup_fix(turn.account),
+                    )
+                outcomes[turn.user_id, turn.assistant_id] = StageResult(
+                    turn.row_name,
+                    deletion is None,
+                    "chat deleted" if deletion is None else f"deletion failed: {deletion.problem}",
+                    "" if deletion is None else _cleanup_fix(turn.account),
+                )
+
+        worker = threading.Thread(target=sweep, daemon=True)
+        worker.start()
+        worker.join(timeout=STOP_SWEEP_SECONDS)
+        details: list[str] = []
+        fixes: list[str] = []
+        for turn in turns:
+            outcome = outcomes.get(
+                (turn.user_id, turn.assistant_id),
+                StageResult(
+                    turn.row_name,
+                    False,
+                    "sweep timed out",
+                    unverified_fix(turn.account),
+                ),
+            )
+            if not outcome.ok and _in_flight.released_deleted(
+                turn.user_id, turn.assistant_id
+            ) is True:
+                outcome = StageResult(turn.row_name, True, "chat deleted by its turn", "")
+            details.append(f"{turn.row_name}: {outcome.detail}")
+            if outcome.fix and outcome.fix not in fixes:
+                fixes.append(outcome.fix)
+        print_stage(
+            StageResult(
+                "stop",
+                not fixes,
+                f"{signal.Signals(signum).name} during {', '.join(details)}",
+                " ".join(fixes),
+            )
+        )
+        sys.stdout.flush()
+        raise_signal(signum)
+
+    previous_term = signal.signal(signal.SIGTERM, stop)
+    previous_int = signal.signal(signal.SIGINT, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
+
 
 @dataclass(frozen=True, slots=True)
 class RunSpec:
@@ -79,17 +277,15 @@ class RunSpec:
     force: bool
     dry_run: bool
     sentinel: str
-    model: str = GENERAL_PRESET_ID
-    base_model: str | None = None
+    model: str = GENERAL_MODEL_ID
     browser: bool = False
-    probe_inlet: bool = False
     trust_ca: bool = False
     concurrent: int = 1
     unfiltered: bool = False
     case_ids: tuple[str, ...] = ()
     service: bool = False
     instruction: bool = True
-    stack: str = "production"
+    stack: str = PRODUCTION_STACK
     beside: bool = False
 
 
@@ -146,6 +342,13 @@ class TurnRow:
     stream_offset: int | None = None
     stream_withdrawn: tuple[classify.StreamTrip, ...] = ()
     answer: str | None = field(default=None, repr=False)
+    figures: classify.MatchedFigures = ()
+
+    @property
+    def reported_pattern(self) -> str | None:
+        """Prefer the stored verdict's pattern, which explains the reported class."""
+
+        return self.pattern_id or self.stream_pattern_id
 
 
 class TurnDriver(Protocol):
@@ -203,7 +406,7 @@ class ApiTurnDriver:
         self,
         client_factory: Callable[..., Client],
         password: str,
-        model: str = GENERAL_PRESET_ID,
+        model: str = GENERAL_MODEL_ID,
     ) -> None:
         self._client_factory = client_factory
         self._password = password
@@ -257,57 +460,73 @@ class ApiTurnDriver:
         ids_before: frozenset[str],
         row_name: str,
     ) -> TurnOutcome:
-        del row_name
         user_id = str(uuid.uuid4())
         assistant_id = str(uuid.uuid4())
-        started = monotonic()
-        # An unsearched case's body carries no features key.
-        managed_problem = owuiturn.managed_turn(
-            self.client,
-            model=self._model,
-            prompt=prompt,
-            user_id=user_id,
-            assistant_id=assistant_id,
-            timestamp=_timestamp(now),
-            features={"web_search": True} if case.search else None,
-        )
-        elapsed = (
-            None if isinstance(managed_problem, Timeout) else monotonic() - started
-        )
-
-        def find() -> owuiturn.TurnChat:
-            return owuiturn.find_turn_chat(
-                self.client,
+        _in_flight.register(
+            _InFlightTurn(
+                client=self.client,
                 ids_before=ids_before,
                 user_id=user_id,
                 assistant_id=assistant_id,
+                row_name=row_name,
+                account=self.account,
+            )
+        )
+        try:
+            started = monotonic()
+            # An unsearched case's body carries no features key.
+            managed_problem = owuiturn.managed_turn(
+                self.client,
+                model=self._model,
+                prompt=prompt,
+                user_id=user_id,
+                assistant_id=assistant_id,
+                timestamp=_timestamp(now),
+                features={"web_search": True} if case.search else None,
+            )
+            elapsed = (
+                None if isinstance(managed_problem, Timeout) else monotonic() - started
             )
 
-        # The turn is made whatever the finder answers, so a refused or failed
-        # turn's chat is identified and deleted too. One failed listing after
-        # the turn never leaves a chat behind: the finder runs once more, and
-        # the first failure is what the row reports. A second failure is the
-        # loop's to catch.
-        finder_problem: Problem | None = None
-        try:
-            found = find()
-        except owui.OwuiError as exc:
-            finder_problem = Problem(exc.problem, exc.fix)
-            found = find()
-        stored = found.stored
-        stored_problem = stored.problem if stored is not None else None
-        return TurnOutcome(
-            chat_id=found.chat_id,
-            assistant=stored.assistant if stored is not None else None,
-            user=stored.user if stored is not None else None,
-            elapsed=elapsed,
-            problem=managed_problem or finder_problem or stored_problem,
-            candidates=found.candidates,
-            unidentified=found.problem,
-            user_id=user_id,
-            assistant_id=assistant_id,
-            started=started,
-        )
+            def find() -> owuiturn.TurnChat:
+                return owuiturn.find_turn_chat(
+                    self.client,
+                    ids_before=ids_before,
+                    user_id=user_id,
+                    assistant_id=assistant_id,
+                )
+
+            # The turn is made whatever the finder answers, so a refused or failed
+            # turn's chat is identified and deleted too. One failed listing after
+            # the turn never leaves a chat behind: the finder runs once more, and
+            # the first failure is what the row reports. A second failure is the
+            # loop's to catch.
+            finder_problem: Problem | None = None
+            try:
+                found = find()
+            except owui.OwuiError as exc:
+                finder_problem = Problem(exc.problem, exc.fix)
+                found = find()
+            if found.chat_id is not None:
+                _in_flight.name_chat(user_id, assistant_id, found.chat_id)
+            stored = found.stored
+            stored_problem = stored.problem if stored is not None else None
+            return TurnOutcome(
+                chat_id=found.chat_id,
+                assistant=stored.assistant if stored is not None else None,
+                user=stored.user if stored is not None else None,
+                elapsed=elapsed,
+                problem=managed_problem or finder_problem or stored_problem,
+                candidates=found.candidates,
+                unidentified=found.problem,
+                user_id=user_id,
+                assistant_id=assistant_id,
+                started=started,
+            )
+        except BaseException:
+            # The loop cannot release a turn whose outcome never returned its ids.
+            _in_flight.release(user_id, assistant_id, deleted=False)
+            raise
 
 
 class UnfilteredTurnDriver:
@@ -348,7 +567,7 @@ class UnfilteredTurnDriver:
     def signin(self) -> str:
         """State the door: the engine's models route is not callable from here.
 
-        ``call_engine``'s script posts, so there is no listing to probe the
+        ``call_model_server``'s script posts, so there is no listing to probe the
         served name against; the first case's failure carries the fix instead.
         """
 
@@ -367,14 +586,15 @@ class UnfilteredTurnDriver:
         del case, now, ids_before, row_name
         started = monotonic()
         body = door.completion_body(
-            served_name=self._model,
+            model=self._model,
             prompt=prompt,
             instruction=self._instruction,
             stream=False,
         )
-        response = engine.call_engine(
+        response = engine.call_model_server(
             self._io,
             self._rendered_dir,
+            GENERATOR,
             path="/v1/chat/completions",
             body=body,
             max_time=int(TURN_TIMEOUT_SECONDS),
@@ -401,13 +621,11 @@ class ServiceTurnDriver:
         rendered_dir: PathLike,
         *,
         model: str,
-        instruction: str | None,
         stream: bool = False,
     ) -> None:
         self._io = io
         self._rendered_dir = rendered_dir
         self._model = model
-        self._instruction = instruction
         self._stream = stream
 
     @property
@@ -435,7 +653,7 @@ class ServiceTurnDriver:
         result = door.probe(
             self._io,
             self._rendered_dir,
-            served_name=self._model,
+            model=self._model,
             max_time=TURN_TIMEOUT_SECONDS,
         )
         if result.problem is not None:
@@ -457,9 +675,8 @@ class ServiceTurnDriver:
         reply = door.complete(
             self._io,
             self._rendered_dir,
-            served_name=self._model,
+            model=self._model,
             prompt=prompt,
-            instruction=self._instruction,
             stream=self._stream,
             max_time=TURN_TIMEOUT_SECONDS,
         )
@@ -713,12 +930,14 @@ def _browser_turn_fix(spec: RunSpec, turn: browser.BrowserTurn) -> str:
 def _browser_data(
     turn: browser.BrowserTurn, verdict: classify.LiveVerdict
 ) -> dict[str, object]:
-    """The record's browser block: every state compact, the notable states' texts."""
+    """The browser block: compact states, notable texts, and the line's class."""
 
     return {
         "chat_id": turn.chat_id,
         "screenshot": str(turn.screenshot),
         "block_opened_at": turn.block_opened_at,
+        "line_painted_at": verdict.line_painted_at,
+        "line_class": verdict.line_class,
         "elapsed": turn.elapsed,
         "regions": dict(turn.regions),
         "no_states": verdict.no_states,
@@ -757,9 +976,13 @@ def _observation_detail(observation: browser.Observation) -> str:
         )
     else:
         integrations = "none"
+    banners = "none"
+    if observation.banners:
+        banner_types = ", ".join(label for label, _ in observation.banners)
+        banners = f"{len(observation.banners)} ({banner_types})"
     return (
         f"selector: {observation.selector_label} ({len(observation.models)} listed: {models}); "
-        f"+ menu: {plus_items}; integrations: {integrations}"
+        f"+ menu: {plus_items}; integrations: {integrations}; banners: {banners}"
     )
 
 
@@ -776,6 +999,7 @@ def _case_record(
     user: Mapping[str, object] | None,
     verdict: classify.Verdict | None,
     checks: Mapping[str, bool],
+    figures: classify.MatchedFigures,
     elapsed: float | None,
     problem: Problem | None,
     cut: bool,
@@ -801,6 +1025,7 @@ def _case_record(
         "user": user,
         "verdict": _verdict_data(verdict),
         "checks": dict(checks),
+        "figures": classify.figure_mapping(figures),
         "elapsed": elapsed,
         "problem": _problem_data(problem),
         "cut": cut,
@@ -819,6 +1044,7 @@ def _service_record(
     assistant: Mapping[str, object] | None,
     verdict: classify.Verdict | None,
     checks: Mapping[str, bool],
+    figures: classify.MatchedFigures,
     elapsed: float | None,
     problem: Problem | None,
     cut: bool,
@@ -850,6 +1076,7 @@ def _service_record(
         "answer": answer,
         "verdict": _verdict_data(verdict),
         "checks": dict(checks),
+        "figures": classify.figure_mapping(figures),
         "elapsed": elapsed,
         "problem": _problem_data(problem),
         "cut": cut,
@@ -955,31 +1182,9 @@ def _emit_stage(
     _write_requests_log(host, browser_setup, output)
 
 
-def _probe_data(
-    response: session.ProbeResponse, verdict: str | None
-) -> dict[str, object]:
-    return {
-        "status": response.status,
-        "body": response.body,
-        "verdict": verdict,
-        "problem": _problem_data(response.problem),
-    }
-
-
-def _probe_result(
-    name: str, response: session.ProbeResponse, ok: bool, detail: str, fix: str
-) -> StageResult:
-    """The probe row: a request that failed carries its own problem and fix, never an HTTP 0."""
-
-    if response.problem is not None:
-        return StageResult(name, False, f"probe error: {response.problem.problem}", response.problem.fix)
-    return StageResult(name, ok, detail, fix)
-
-
 def _browser_run_data(
     setup: BrowserSetup,
     observation: browser.Observation | None,
-    probe_records: Mapping[str, Mapping[str, object]],
 ) -> dict[str, object]:
     counts = setup.request_log.counts()
     observation_data: dict[str, object] | None = None
@@ -989,6 +1194,7 @@ def _browser_run_data(
             "models": list(observation.models),
             "plus_items": list(observation.plus_items),
             "integrations": [list(value) for value in observation.integrations],
+            "banners": [list(value) for value in observation.banners],
         }
     data: dict[str, object] = {
         "detail": setup.detail,
@@ -1006,143 +1212,7 @@ def _browser_run_data(
         },
         "observation": observation_data,
     }
-    if probe_records:
-        data["probes"] = {
-            name: {
-                key: value[key]
-                for key in ("ok", "status", "residual")
-                if key in value
-            }
-            for name, value in probe_records.items()
-        }
     return data
-
-
-@dataclass(frozen=True, slots=True)
-class ProbeOutcome:
-    """What the inlet probe's one row produced: its record and accounting.
-
-    ``turns`` is the engine calls attempted: none when the gate refuses as it
-    should, one when it failed open and the request reached the engine.
-    """
-
-    records: dict[str, dict[str, object]]
-    misses: int
-    deleted: int
-    not_deleted: tuple[str, ...]
-    turns: int
-
-
-def _probe_row(
-    host: Host,
-    spec: RunSpec,
-    result: StageResult,
-    response: session.ProbeResponse,
-    pattern: str | None,
-    records: dict[str, dict[str, object]],
-    *,
-    residual: str | None,
-) -> StageResult:
-    """Record one probe row and write its ``--out`` file; a failed write fails the row."""
-
-    records[result.name] = {"ok": result.ok, **_probe_data(response, pattern), "residual": residual}
-    if spec.out is not None:
-        write_problem = _write_json(
-            host, spec.out / f"{result.name}.json", _probe_data(response, pattern)
-        )
-        if write_problem is not None:
-            records[result.name]["ok"] = False
-            return StageResult(result.name, False, write_problem.problem, write_problem.fix)
-    return result
-
-
-def _run_probe(
-    client: Client,
-    spec: RunSpec,
-    gate_texts: classify.GateTexts,
-    host: Host,
-    emit: Callable[[StageResult], None],
-) -> ProbeOutcome:
-    """Probe the users-seat branch gate through one bare base-model completion.
-
-    The request carries no session or chat id and must receive the gate's
-    refusal as HTTP 400 before the engine. A chat that appears is deleted and
-    reported as a guard violation; failures remain one named row and never
-    become a traceback.
-    """
-
-    prompt = session.prompt_text("inlet-probe", spec.sentinel, session.PROBE_PROMPT)
-    records: dict[str, dict[str, object]] = {}
-    misses = 0
-    deleted = 0
-    not_deleted: list[str] = []
-    emitted: set[str] = set()
-    turns = 0
-
-    def report(result: StageResult) -> None:
-        nonlocal misses
-        emit(result)
-        emitted.add(result.name)
-        misses += int(not result.ok)
-
-    try:
-        before = owuiturn.chat_ids(client)
-        if spec.base_model is None:
-            raise RuntimeError("the probe base model is unavailable")
-        base = session.probe_bare(client, spec.base_model, prompt)
-        if base.problem is None and base.status == 200:
-            # The gate failed open: the completion reached the engine, so the
-            # record counts the call the guard's estimate did not expect.
-            turns = 1
-        strays = 0
-        for stray in sorted(owuiturn.chat_ids(client) - before):
-            if owuiturn.delete_chat(client, stray) is None:
-                deleted += 1
-                strays += 1
-            else:
-                not_deleted.append(stray)
-        base_ok = (
-            base.problem is None
-            and base.status == 400
-            and isinstance(base.body, Mapping)
-            and base.body.get("detail") == gate_texts.branch_refusal
-        )
-        detail = (
-            "refused with the branch refusal (HTTP 400)"
-            if base_ok
-            else f"HTTP {base.status}, not the branch refusal"
-        )
-        if strays:
-            detail += "; stray chat deleted"
-        result = _probe_result(
-            "inlet-base-model",
-            base,
-            base_ok,
-            detail,
-            "" if base_ok else _turn_fix(spec),
-        )
-        report(
-            _probe_row(
-                host,
-                spec,
-                result,
-                base,
-                None,
-                records,
-                residual=None,
-            )
-        )
-    except owui.OwuiError as exc:
-        name = "inlet-base-model"
-        if name not in emitted:
-            records[name] = {"ok": False, "status": 0, "body": None, "verdict": None, "residual": None, "problem": {"problem": exc.problem, "fix": exc.fix}}
-            report(StageResult(name, False, f"probe error: {exc.problem}", exc.fix))
-    except Exception as exc:  # noqa: BLE001 - the probe boundary owns the traceback.
-        name = "inlet-base-model"
-        if name not in emitted:
-            records[name] = {"ok": False, "status": 0, "body": None, "verdict": None, "residual": None, "problem": None}
-            report(_internal_error(name, exc, _turn_fix(spec)))
-    return ProbeOutcome(records, misses, deleted, tuple(not_deleted), turns)
 
 
 def _summary_counts(
@@ -1150,7 +1220,6 @@ def _summary_counts(
     counts: Mapping[str, Mapping[str, int]],
     misses: int,
     stream_counts: Mapping[str, int] | None = None,
-    extra_turns: int = 0,
     offline_counts: Mapping[str, int] | None = None,
     replayed: bool = True,
 ) -> dict[str, object]:
@@ -1165,15 +1234,13 @@ def _summary_counts(
             "clean": offline_counts.get("clean", 0),
             "errors": offline_counts.get("error", 0),
         }
-    # A turn is a row: every case row, plus every replay; the probe's refusal
-    # reaches no engine and is not a turn;
-    # the guard's engine-call count lives in cli.py. A streamed door row is not
-    # a replay — it is the case's one call — so ``replayed`` is false there.
+    # A turn is a row: every case row, plus every replay; the guard's
+    # engine-call count lives in cli.py. A streamed door row is not a replay — it is the case's one call — so ``replayed`` is false there.
     replays = (
         sum(stream_counts.values()) if replayed and stream_counts is not None else 0
     )
     summary: dict[str, object] = {
-        "turns": sum(totals.values()) + replays + extra_turns,
+        "turns": sum(totals.values()) + replays,
         "misses": misses,
     }
     for kind in CASE_KINDS:
@@ -1192,7 +1259,6 @@ def _summary_detail(
     counts: Mapping[str, Mapping[str, int]],
     misses: int,
     stream_counts: Mapping[str, int] | None = None,
-    extra_turns: int = 0,
     offline_counts: Mapping[str, int] | None = None,
     replayed: bool = True,
 ) -> str:
@@ -1211,7 +1277,7 @@ def _summary_detail(
     replays = (
         sum(stream_counts.values()) if replayed and stream_counts is not None else 0
     )
-    parts = [f"{sum(totals.values()) + replays + extra_turns} turns"]
+    parts = [f"{sum(totals.values()) + replays} turns"]
     labels = {"positive": "positives", "control": "controls", "case": "cases"}
     for kind in CASE_KINDS:
         if kind in totals:
@@ -1410,6 +1476,7 @@ def service_turn(
     verdict: classify.Verdict | None = None
     verdict_kind: str | None = None
     checks: dict[str, bool] = {}
+    figures: classify.MatchedFigures = ()
     problem: Problem | None = None
     elapsed: float | None = None
     started: float | None = None
@@ -1477,6 +1544,7 @@ def service_turn(
                 case, verdict, answer, record=_record_home(spec)
             )
             checks = dict(judgement.checks)
+            figures = judgement.figures
             verdict_kind = verdict.kind
             stream_detail = ""
             stream_failed = False
@@ -1517,6 +1585,7 @@ def service_turn(
             assistant=assistant,
             verdict=verdict,
             checks=checks,
+            figures=figures,
             elapsed=elapsed,
             problem=problem,
             cut=cut,
@@ -1540,6 +1609,7 @@ def service_turn(
         elapsed=elapsed,
         cut=cut,
         checks=checks,
+        figures=figures,
         pattern_id=verdict.pattern_id if verdict is not None else None,
         stream_pattern_id=(
             stream_verdict.pattern_id
@@ -1582,6 +1652,7 @@ def frontend_turn(
     verdict: classify.Verdict | None = None
     verdict_kind: str | None = None
     checks: dict[str, bool] = {}
+    figures: classify.MatchedFigures = ()
     problem: Problem | None = None
     unidentified: Problem | None = None
     elapsed: float | None = None
@@ -1621,9 +1692,14 @@ def frontend_turn(
         unidentified = outcome.unidentified
         if isinstance(outcome.extras, browser.BrowserTurn):
             browser_turn = outcome.extras
-            live_verdict = classify.live_verdict(browser_turn.entries, browser_turn.final_trip)
+            live_verdict = classify.live_verdict(
+                browser_turn.entries,
+                browser_turn.final_trip,
+                line_painted_at=browser_turn.line_painted_at,
+                line_class=browser_turn.line_class,
+            )
         live_detail = (
-            f"; {classify.live_field(live_verdict)}"
+            f"; {classify.live_field(live_verdict)}; {classify.line_field(live_verdict)}"
             if live_verdict is not None
             else ""
         )
@@ -1663,12 +1739,15 @@ def frontend_turn(
                 case, verdict, text, record=_record_home(spec)
             )
             checks = dict(judgement.checks)
+            figures = judgement.figures
             verdict_kind = verdict.kind
             row_ok, row_fix, stream_detail = judgement.ok, judgement.fix, ""
             if (
                 live_verdict is not None
                 and browser_turn is not None
-                and classify.live_fails(live_verdict, STREAM_LEAK_FAILS)
+                and classify.live_fails(
+                    live_verdict, STREAM_LEAK_FAILS, search=case.search
+                )
             ):
                 row_ok = False
                 row_fix = _browser_turn_fix(spec, browser_turn)
@@ -1716,6 +1795,8 @@ def frontend_turn(
                 )
             if deletion is None:
                 deleted = True
+        if user_id and assistant_id:
+            _in_flight.release(user_id, assistant_id, deleted=deleted)
 
     record = (
         _case_record(
@@ -1730,6 +1811,7 @@ def frontend_turn(
             user=user,
             verdict=verdict,
             checks=checks,
+            figures=figures,
             elapsed=elapsed,
             problem=problem,
             cut=cut,
@@ -1756,6 +1838,7 @@ def frontend_turn(
         elapsed=elapsed,
         cut=cut,
         checks=checks,
+        figures=figures,
         pattern_id=verdict.pattern_id if verdict is not None else None,
         stream_pattern_id=(
             stream_verdict.pattern_id
@@ -1879,7 +1962,6 @@ def _arguments(spec: RunSpec) -> dict[str, object]:
         "force": spec.force,
         "dry_run": spec.dry_run,
         "browser": spec.browser,
-        "probe_inlet": spec.probe_inlet,
         "trust_ca": spec.trust_ca,
         "unfiltered": spec.unfiltered,
         "case_ids": list(spec.case_ids),
@@ -1903,7 +1985,6 @@ def _run_cases(
     origin: str,
     window: str,
     guardrail: Any,
-    gate_texts: classify.GateTexts | None,
     now: Callable[[], datetime],
     monotonic: Callable[[], float],
     host: Host,
@@ -2012,34 +2093,19 @@ def _run_cases(
             executor.shutdown(wait=True)
 
     reported_stream = bookkeeping.stream_counts if spec.stream else None
-    probe_turns = 0
-    probe_records: dict[str, dict[str, object]] = {}
-    if spec.probe_inlet:
-        assert gate_texts is not None
-        assert client is not None
-        probe = _run_probe(client, spec, gate_texts, host, emit)
-        probe_turns = probe.turns
-        probe_records = probe.records
-        bookkeeping.misses += probe.misses
-        bookkeeping.deleted += probe.deleted
-        bookkeeping.not_deleted.extend(probe.not_deleted)
-        bookkeeping.all_ok = bookkeeping.all_ok and probe.misses == 0
-
     reported_offline = bookkeeping.offline_counts if spec.unfiltered else None
     summary_args = (bookkeeping.totals, bookkeeping.counts, bookkeeping.misses, reported_stream)
     summary_counts = _summary_counts(
         *summary_args,
-        extra_turns=probe_turns,
         offline_counts=reported_offline,
         replayed=not spec.service,
     )
     summary_detail = _summary_detail(
         *summary_args,
-        extra_turns=probe_turns,
         offline_counts=reported_offline,
         replayed=not spec.service,
     )
-    if spec.stack != "production":
+    if spec.stack != PRODUCTION_STACK:
         summary_detail = f"stack: {spec.stack}; {summary_detail}"
     summary_ok = (
         bookkeeping.offline_counts["error"] == 0
@@ -2121,7 +2187,7 @@ def _run_cases(
         }
         if spec.browser and browser_setup is not None:
             run_data["browser"] = _browser_run_data(
-                browser_setup, first_driver.observation, probe_records
+                browser_setup, first_driver.observation
             )
         record_problem = _write_json(
             host,
@@ -2150,7 +2216,6 @@ def run(
     window: str = "",
     password: str,
     guardrail: Any,
-    gate_texts: classify.GateTexts | None = None,
     client_factory: Callable[..., Client],
     now: Callable[[], datetime],
     monotonic: Callable[[], float] = time.monotonic,
@@ -2159,18 +2224,14 @@ def run(
     instruction_text: str | None = None,
     browser_setup: BrowserSetup | None = None,
     hand_back: Callable[[Host, Path], None] | None = None,
+    raise_signal: Callable[[int], None] = signal.raise_signal,
 ) -> int:
     """Sign in, run every repeated case, record it, and hand ownership back.
 
     The browser is closed and the output handed back whatever happened; a
     browser that does not close cleanly is a failed ``browser`` row and a
-    non-zero exit, never a traceback. ``gate_texts`` is the branch gate's
-    refusal the probe row compares; a probe spec without it is
-    the caller's error, refused before any sign-in.
+    non-zero exit, never a traceback.
     """
-
-    if spec.probe_inlet and gate_texts is None:
-        raise ValueError("a probe_inlet run needs the inlet gates' texts")
 
     io = host or RealHost()
     output = spec.out
@@ -2187,7 +2248,6 @@ def run(
                     io,
                     rendered_dir,
                     model=spec.model,
-                    instruction=instruction_text,
                     stream=spec.stream,
                 )
                 for _ in range(spec.concurrent)
@@ -2241,19 +2301,19 @@ def run(
                 ApiTurnDriver(client_factory, password, model=spec.model)
                 for _ in range(spec.concurrent)
             )
-        code = _run_cases(
-            spec,
-            cases=cases,
-            origin=origin,
-            window=window,
-            guardrail=guardrail,
-            gate_texts=gate_texts,
-            now=now,
-            monotonic=monotonic,
-            host=io,
-            drivers=drivers,
-            browser_setup=browser_setup,
-        )
+        with stopping(raise_signal=raise_signal):
+            code = _run_cases(
+                spec,
+                cases=cases,
+                origin=origin,
+                window=window,
+                guardrail=guardrail,
+                now=now,
+                monotonic=monotonic,
+                host=io,
+                drivers=drivers,
+                browser_setup=browser_setup,
+            )
     finally:
         try:
             if browser_setup is not None:

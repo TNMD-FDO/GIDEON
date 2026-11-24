@@ -12,10 +12,14 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
+import yaml  # type: ignore[import-untyped]
+from test_render import render_templates
+
+from gideon.host.egress import load_egress_allowlist
 from gideon.host.images import load_image_lock
 from gideon.host.lock import load_host_lock
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
-from gideon.host.render import ARTIFACTS, RenderInputs, render_all
+from gideon.host.render import RenderInputs, render_all
 from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.render.command import (
     AppliedManifest,
@@ -23,14 +27,18 @@ from gideon.host.render.command import (
     recreate_services,
 )
 from gideon.host.render.compose import (
-    SEARXNG_HEALTHCHECK,
     _compose_document,
     service_images,
     service_names,
 )
-from gideon.host.render.engine import ENGINE_SERVICE_NAME
+from gideon.host.render.egress import EGRESS_SERVICE_NAME
+from gideon.host.render.engine import ENGINE_SERVICE_NAME, MODEL_SERVERS
 from gideon.host.render.facts import HostFacts
+from gideon.host.render.grafana import PUBLIC_REPOSITORY_URL
 from gideon.host.render.searxng import (
+    SEARXNG_CONTACT_URL,
+    SEARXNG_ENGINE_LOG_LEVEL,
+    SEARXNG_ENGINE_LOGGER_PREFIX,
     SEARXNG_LOGGING_PATH,
     SEARXNG_NETWORK_LOG_LEVEL,
     SEARXNG_NETWORK_LOGGER,
@@ -47,30 +55,33 @@ from gideon.host.render.searxng import (
     searxng_secret_environment,
     searxng_settings_document,
 )
+from gideon.host.render.services import declared_sources
+from gideon.host.render.services.searxng import SEARXNG_HEALTHCHECK
+from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.host.site import WEB_ENGINE_VALUES, load_site
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
 SECOND = ROOT / "tests/fixtures/site/second-office.yaml"
-TEMPLATE_PATHS = tuple(
-    dict.fromkeys(path for artifact in ARTIFACTS for path in artifact.template_paths)
-)
 SECRETS = {
     "ldap_bind_password": "bind-password",
     "postgres_openwebui_password": "postgres-password",
     "gideon_admin_password": "admin-password",
     "engine_api_key": "engine-api-key",
+    "embed_api_key": "embed-api-key",
     "gideon_api_key": "gideon-api-key",
     SEARXNG_SECRET_NAME: "searxng-secret-key",
+    "qdrant_read_only_api_key": "qdrant-read-only-api-key",
 }
 
 
 def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
+    egress = load_egress_allowlist(ROOT / "config/egress.yaml").allowlist
     site = load_site(site_path).config
     lock = load_host_lock(ROOT / "host.lock").lock
     images = load_image_lock(ROOT / "images.lock").lock
     models = load_models_lock(ROOT / "models.lock").lock
-    assert site is not None and lock is not None and images is not None and models is not None
+    assert site is not None and lock is not None and images is not None and models is not None and egress is not None
     profile = select_profile(models, site.hardware_profile)
     assert isinstance(profile, HardwareProfile)
     base = RenderInputs(
@@ -79,11 +90,12 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
         images=images,
         facts=HostFacts(("GPU-a", "GPU-b"), service_gid=4242),
         profile=profile,
-        templates={name: (ROOT / "compose" / name).read_text() for name in TEMPLATE_PATHS},
+        templates=render_templates(),
         release="fixture",
         secrets=dict(SECRETS),
         checkout="/opt/gideon",
-        api_sources_digest="sha256:" + "0" * 64,
+        source_digests=dict.fromkeys(declared_sources(), "sha256:" + "0" * 64),
+        egress=egress,
     )
     return replace(base, **overrides)  # type: ignore[arg-type]
 
@@ -111,7 +123,8 @@ class Settings(unittest.TestCase):
         # bing and google are disabled in upstream's own defaults, and keep_only
         # governs membership alone, so every kept engine is re-enabled by name.
         self.assertEqual(
-            document["engines"], [{"name": engine, "disabled": False} for engine in engines]
+            document["engines"],
+            [{"name": engine, "disabled": False, "inactive": False} for engine in engines],
         )
         self.assertNotIn("google", engines)
         self.assertNotIn("google", str(document))
@@ -121,7 +134,19 @@ class Settings(unittest.TestCase):
         document = searxng_settings_document(with_search(inputs(), "on", engines=engines))
         keep_only = document["use_default_settings"]["engines"]["keep_only"]  # type: ignore[index]
         self.assertEqual(keep_only[-1], "google")
-        self.assertIn({"name": "google", "disabled": False}, document["engines"])  # type: ignore[arg-type]
+        self.assertIn(
+            {"name": "google", "disabled": False, "inactive": False}, document["engines"]  # type: ignore[arg-type]
+        )
+
+    def test_each_probed_engine_still_allowed_renders_with_a_critical_logger(self) -> None:
+        base = inputs()
+        loggers = searxng_logging_document()["loggers"]
+        assert isinstance(loggers, Mapping)
+        for engine in (name for name in ("qwant", "mojeek") if name in WEB_ENGINE_VALUES):
+            with self.subTest(engine=engine):
+                document = searxng_settings_document(with_search(base, "on", engines=[engine]))
+                self.assertEqual(document["engines"], [{"name": engine, "disabled": False, "inactive": False}])
+                self.assertEqual(loggers[f"{SEARXNG_ENGINE_LOGGER_PREFIX}{engine}"], {"level": "CRITICAL"})
 
     def test_a_site_naming_duckduckgo_still_renders_it(self) -> None:
         engines = [*inputs().site.web.engines, "duckduckgo"]
@@ -129,12 +154,32 @@ class Settings(unittest.TestCase):
         keep_only = document["use_default_settings"]["engines"]["keep_only"]  # type: ignore[index]
         self.assertEqual(keep_only[-1], "duckduckgo")
         self.assertIn(
-            {"name": "duckduckgo", "disabled": False}, document["engines"]  # type: ignore[arg-type]
+            {"name": "duckduckgo", "disabled": False, "inactive": False}, document["engines"]  # type: ignore[arg-type]
         )
+
+    def test_every_kept_engine_is_activated_for_the_example_and_all_allowed_names(self) -> None:
+        base = inputs()
+        for engines in (list(base.site.web.engines), list(WEB_ENGINE_VALUES)):
+            with self.subTest(engines=engines):
+                document = searxng_settings_document(with_search(base, "on", engines=engines))
+                entries = document["engines"]
+                assert isinstance(entries, list)
+                self.assertEqual([entry["name"] for entry in entries], engines)
+                for entry in entries:
+                    self.assertIs(entry["inactive"], False)
+
+    def test_plugins_mapping_is_present_and_empty(self) -> None:
+        base = inputs()
+        artifact = SearxngSettingsArtifact()
+        for engines in (list(base.site.web.engines), list(WEB_ENGINE_VALUES)):
+            with self.subTest(engines=engines):
+                rendered_inputs = with_search(base, "on", engines=engines)
+                self.assertEqual(searxng_settings_document(rendered_inputs)["plugins"], {})
+                self.assertEqual(yaml.safe_load(artifact.emit(rendered_inputs))["plugins"], {})
 
     def test_pinned_defaults_the_two_formats_and_no_secret_key(self) -> None:
         document = searxng_settings_document(inputs())
-        self.assertEqual(document["general"], {"debug": False})
+        self.assertEqual(document["general"], {"debug": False, "contact_url": SEARXNG_CONTACT_URL})
         self.assertEqual(
             document["search"],
             {"formats": ["html", "json"], "autocomplete": "", "favicon_resolver": ""},
@@ -145,6 +190,9 @@ class Settings(unittest.TestCase):
         )
         self.assertNotIn("secret_key", SearxngSettingsArtifact().emit(inputs()))
         self.assertNotIn("proxies", SearxngSettingsArtifact().emit(inputs()))
+
+    def test_the_contact_is_the_public_repository_address(self) -> None:
+        self.assertEqual(SEARXNG_CONTACT_URL, PUBLIC_REPOSITORY_URL)
 
     def test_an_engine_outside_the_release_list_refuses_naming_the_fix(self) -> None:
         bad = with_search(inputs(), "on", engines=["duckduckgo", "braveapi"])
@@ -164,7 +212,7 @@ class Settings(unittest.TestCase):
 
 
 class Logging(unittest.TestCase):
-    def test_logging_document_keeps_granian_and_sets_the_network_logger(self) -> None:
+    def test_logging_document_keeps_granian_and_sets_network_and_engine_levels(self) -> None:
         document = searxng_logging_document()
         text = SearxngLoggingArtifact().emit(inputs())
         self.assertEqual(json.loads(text), document)
@@ -174,7 +222,10 @@ class Logging(unittest.TestCase):
         assert isinstance(loggers, Mapping)
         self.assertEqual(
             set(loggers),
-            {"_granian", "granian.access", SEARXNG_NETWORK_LOGGER},
+            {
+                "_granian", "granian.access", SEARXNG_NETWORK_LOGGER,
+                *(f"{SEARXNG_ENGINE_LOGGER_PREFIX}{engine}" for engine in WEB_ENGINE_VALUES),
+            },
         )
         self.assertEqual(
             loggers["_granian"],
@@ -188,9 +239,25 @@ class Logging(unittest.TestCase):
             loggers[SEARXNG_NETWORK_LOGGER],
             {"level": SEARXNG_NETWORK_LOG_LEVEL},
         )
+        self.assertEqual(SEARXNG_ENGINE_LOGGER_PREFIX, "searx.engines.")
+        self.assertEqual(SEARXNG_ENGINE_LOG_LEVEL, "CRITICAL")
+        for engine in WEB_ENGINE_VALUES:
+            with self.subTest(engine=engine):
+                self.assertEqual(
+                    loggers[f"{SEARXNG_ENGINE_LOGGER_PREFIX}{engine}"],
+                    {"level": SEARXNG_ENGINE_LOG_LEVEL},
+                )
+        self.assertNotIn("searx.engines", loggers)
         self.assertNotIn("handlers", document)
         self.assertNotIn("formatters", document)
         self.assertEqual(text, json.dumps(document, indent=2, sort_keys=True) + "\n")
+
+    def test_logging_bytes_do_not_follow_the_site_engine_list(self) -> None:
+        base = inputs()
+        one = with_search(base, "on", engines=list(WEB_ENGINE_VALUES[:1]))
+        all_engines = with_search(base, "on", engines=list(WEB_ENGINE_VALUES))
+        artifact = SearxngLoggingArtifact()
+        self.assertEqual(artifact.emit(one), artifact.emit(all_engines))
 
 
 class Env(unittest.TestCase):
@@ -253,11 +320,13 @@ class Artifacts(unittest.TestCase):
 class Service(unittest.TestCase):
     def test_present_iff_search_is_on_after_the_frontend_and_the_engine(self) -> None:
         gpu = service_names(inputs())
-        self.assertEqual(gpu.index(API_SERVICE_NAME), gpu.index(ENGINE_SERVICE_NAME) + 1)
-        self.assertEqual(gpu.index(SEARXNG_SERVICE_NAME), gpu.index(API_SERVICE_NAME) + 1)
+        self.assertEqual(gpu.index(API_SERVICE_NAME), gpu.index(MODEL_SERVERS[-1].service_name) + 1)
+        self.assertEqual(gpu.index(WORKER_SERVICE_NAME), gpu.index(API_SERVICE_NAME) + 1)
+        self.assertEqual(gpu.index(SEARXNG_SERVICE_NAME), gpu.index(EGRESS_SERVICE_NAME) + 1)
         self.assertEqual(gpu.index(ENGINE_SERVICE_NAME), gpu.index("open-webui") + 1)
         no_gpu = service_names(inputs(no_gpu=True))
-        self.assertEqual(no_gpu.index(SEARXNG_SERVICE_NAME), no_gpu.index("open-webui") + 1)
+        self.assertEqual(no_gpu.index(WORKER_SERVICE_NAME), no_gpu.index("open-webui") + 1)
+        self.assertEqual(no_gpu.index(SEARXNG_SERVICE_NAME), no_gpu.index(EGRESS_SERVICE_NAME) + 1)
         self.assertNotIn(SEARXNG_SERVICE_NAME, service_names(inputs(SECOND)))
         self.assertNotIn(SEARXNG_SERVICE_NAME, service_names(inputs(SECOND, no_gpu=True)))
         for base in (inputs(), inputs(no_gpu=True), inputs(SECOND)):

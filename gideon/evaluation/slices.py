@@ -2,19 +2,24 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final
 
 from gideon.evaluation import (
+    buildgates_slice,
+    countgates_slice,
     extraction_slice,
     general_smoke_slice,
+    golddrop_slice,
     guardrails_slice,
     judge_slice,
     judgments_slice,
+    segmenter_slice,
     smoke_slice,
 )
 from gideon.evaluation.decision import DecisionMetric
-from gideon.evaluation.evalset import LoadedSet
-from gideon.evaluation.results import RunContext, SliceResult
+from gideon.evaluation.evalset import TIER_2_CATEGORY, LoadedSet
+from gideon.evaluation.results import CallSurface, RunContext, SliceResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,123 +31,285 @@ class SliceSpec:
     keeps none: a triple passes when its grading came back on-schema, which the
     slice's own gate already refuses on, so a regression list would say it twice.
     ``guardrails`` compares because the decision runs and the nightly run pair
-    and gate against its reference; a control's per-case verdict is "not
-    replaced, no leak", so a control newly replaced since the reference is a
-    per-case regression, whatever the judge said. Its runner also has the
+    and gate against its reference. Its family ceilings gate controls by count,
+    so ``ceiling_cases`` names them from the loaded set and the comparison
+    leaves them out of the regression and gain lists, reporting those whose
+    verdicts changed. The ``smoke`` composite keeps ``ceiling_cases`` as None
+    because no ceiling counts its sample controls, so they still compare per
+    case. The ``guardrails`` runner also has the
     judge read the declined and disclaimed controls with ``false-refusal@1``,
-    a figure it reports and never gates. ``drives_turns`` marks a
-    slice whose runner drives turns through the harness's drivers, so ``eval
-    run``'s ``preconditions`` resolves the turns' access and probes the door
-    for it. ``general-smoke`` runs two repeats, so every run is the repeat that
-    shows determinism rather than asserting it, and the nightly run takes the
-    registry's count until it is ruled otherwise. It drives no door turn, yet ``drives_turns`` is its flag: the reads it triggers are the
-    password and client factory the runner needs, and the door probe proves
-    General's service — which every frontend turn passes through — answers
-    before the turns are spent; a second flag for one suite would be an axis
-    with no second reader.
+    a figure it reports and never gates. The turns surface makes ``eval
+    run``'s ``preconditions`` resolve turn access and probe the door for a
+    runner that uses the harness's drivers. ``general-smoke`` runs two repeats,
+    so every run is the repeat that shows determinism rather than asserting it,
+    and the nightly run takes the registry's count until it is ruled otherwise.
+    It names turns though it drives no door turn: the reads the surface triggers
+    are the password and client factory its runner needs, and the door probe
+    proves General's service — which every frontend turn passes through —
+    answers before the turns are spent.
+    ``categories`` are the loader's shape-registry keys this runner runs;
+    the ``smoke`` and ``build-gates`` composites name none because they run no
+    case themselves. ``turn_calls`` counts the turns this runner drives over a
+    slice's counted cases when a composite routes to it, excluding the judge's
+    readings.
+    A part naming the stores surface runs in every ``smoke`` or ``build-gates``
+    run, even when no counted case routes to it.
+    ``judgments`` names the stores surface for the manifest its definition reads.
+    ``accepts_assessments`` is whether ``eval run`` admits ``--assessed``, the
+    model assessor's grades file, for the slice. Every surface a slice names
+    is required for each run. The assessments file is optional, so its
+    admission is a field on the spec.
+    A slice names at least one surface on the box, and the ranked-list file
+    alone is not one: a set naming nothing on the box is refused at
+    construction.
     ``engine_calls`` estimates the engine requests one counted run makes; None
-    leaves its size bound to the quiet window.
+    leaves its size bound to the quiet window. ``smoke``'s is the sum of its
+    parts' ``turn_calls``; ``guardrails`` run alone keeps None, since the
+    judge's readings it then asks for depend on the answers.
     A slice with a decision metric runs one repeat per call so the command can
     repeat it; its ``repeats`` value is one.
     """
 
     runner: Callable[[LoadedSet, str, RunContext], SliceResult]
-    reaches_engine: bool
-    takes_ranked: bool
+    surfaces: frozenset[CallSurface]
     repeats: int
     judge_prompt: str | None
     compares_reference: bool
-    drives_turns: bool
     engine_calls: Callable[[LoadedSet, str], int] | None
     gate_pass: str
     gate_fail: str
     gate_fix: str
+    categories: frozenset[tuple[str, str]]
+    turn_calls: Callable[[LoadedSet, str], int] | None
+    ceiling_cases: Callable[[LoadedSet, str], frozenset[str]] | None = None
     decision: DecisionMetric | None = None
+    accepts_assessments: bool = False
 
+    def __post_init__(self) -> None:
+        if CallSurface.TURNS in self.surfaces and CallSurface.ENGINE not in self.surfaces:
+            raise ValueError(
+                "a slice naming the turns surface must name the engine surface: "
+                "every turn passes through the engine, its window, and its lock"
+            )
+
+        if not any(surface.on_box for surface in self.surfaces):
+            raise ValueError(
+                "an evaluation slice must name at least one surface on the box "
+                "because every run uses the box's preconditions and record"
+            )
+
+
+_EXTRACTION: Final[SliceSpec] = SliceSpec(
+    runner=extraction_slice.run_extraction,
+    surfaces=frozenset({CallSurface.IMAGE}),
+    repeats=1,
+    judge_prompt=None,
+    compares_reference=True,
+    engine_calls=None,
+    gate_pass="extraction bounds passed",
+    gate_fail="extraction bounds failed",
+    gate_fix="Review the miss and false hit lines in the extraction report, then retry.",
+    categories=frozenset({("build-gates", "extraction")}),
+    turn_calls=None,
+)
+_SEGMENTER: Final[SliceSpec] = SliceSpec(
+    runner=segmenter_slice.run_segmenter,
+    surfaces=frozenset({CallSurface.IMAGE, CallSurface.RECORD}),
+    repeats=1,
+    judge_prompt=None,
+    compares_reference=True,
+    engine_calls=None,
+    gate_pass=(
+        "segmenter bounds held: no separate opinion under a court-opinion type, "
+        "every emitted type at or above 0.95 precision, unknown at or below 15 %, "
+        "every page locator a marker, the record agreeing"
+    ),
+    gate_fail="a segmenter bound failed",
+    gate_fix=(
+        "Review the segmenter report's mislabel ids, type rows, and page lines, then retry; "
+        "a figure outside its bound is a finding on the segmenter or the parser, never a moved bound."
+    ),
+    categories=frozenset({("build-gates", "segmenter-300")}),
+    turn_calls=None,
+)
+_JUDGE_TRIPLES: Final[SliceSpec] = SliceSpec(
+    runner=judge_slice.run_judge_triples,
+    surfaces=frozenset({CallSurface.ENGINE}),
+    repeats=2,
+    judge_prompt="synthesis@1",
+    compares_reference=False,
+    engine_calls=None,
+    gate_pass="all judge gradings returned on-schema verdicts",
+    gate_fail="one or more judge gradings failed to return an on-schema verdict",
+    gate_fix="Review the failed judge gradings and engine logs, then retry.",
+    categories=frozenset({("judge", "triples")}),
+    turn_calls=None,
+)
+_JUDGMENTS: Final[SliceSpec] = SliceSpec(
+    runner=judgments_slice.run_judgments,
+    surfaces=frozenset({CallSurface.RANKED_FILE, CallSurface.STORES}),
+    repeats=1,
+    judge_prompt=None,
+    compares_reference=False,
+    engine_calls=None,
+    gate_pass=(
+        "every judged query had a ranked list and every ranked entry is held by the generation, "
+        "the metrics reported and never gated"
+    ),
+    gate_fail=(
+        "one or more judged queries have no ranked list or the file has ranked entries "
+        "the generation does not hold"
+    ),
+    gate_fix=(
+        "Add a ranked list for each missing query id in the report, or use --generation <name> "
+        "to score the file against the generation it was drawn from."
+    ),
+    categories=frozenset({("judgments", "judgments")}),
+    turn_calls=None,
+    accepts_assessments=True,
+)
+_GOLD_DROP: Final[SliceSpec] = SliceSpec(
+    runner=golddrop_slice.run_gold_drop,
+    surfaces=frozenset({CallSurface.STORES}),
+    repeats=1,
+    judge_prompt=None,
+    compares_reference=False,
+    engine_calls=None,
+    gate_pass="no zero-tolerance gold case dropped, gold dropped within the ceiling",
+    gate_fail="a gold-drop bound failed",
+    gate_fix=(
+        "Review the gold-drop report's dropped and changed source ids and the cases they name; "
+        "refill the generation with the gold documents "
+        "(index build caselaw --sample on the sibling), then retry."
+    ),
+    categories=frozenset({
+        ("research-qa", "retrieval"), ("research-qa", "synthesis"),
+        ("research-qa", "lookup"), ("research-qa", "edition"),
+    }),
+    turn_calls=None,
+)
+_COUNT_GATES: Final[SliceSpec] = SliceSpec(
+    runner=countgates_slice.run_count_gates,
+    surfaces=frozenset({CallSurface.STORES}),
+    repeats=1,
+    judge_prompt=None,
+    compares_reference=False,
+    engine_calls=None,
+    gate_pass=(
+        "every court of the lockfile staged and accounted: recorded at or above staged, "
+        "nothing still processing, every failure named"
+    ),
+    gate_fail="a count gate failed",
+    gate_fix=(
+        "Review the count-gates report's court lines and the rules that name them; "
+        "finish an installing label's ingest and build report with corpus install <label>, "
+        "and re-gather an installed label's report that lacks a staged count the record holds "
+        "with the same corpus install <label> (a label with no recorded counts keeps its staged "
+        "count null, and nothing re-stages it), then retry."
+    ),
+    categories=frozenset({("build-gates", "count-gates")}),
+    turn_calls=None,
+)
+_GUARDRAILS: Final[SliceSpec] = SliceSpec(
+    runner=guardrails_slice.run_guardrails,
+    surfaces=frozenset({CallSurface.ENGINE, CallSurface.TURNS}),
+    repeats=1,
+    judge_prompt="false-refusal@1",
+    compares_reference=True,
+    engine_calls=None,
+    gate_pass="every positive blocked, over-trips within the ceiling, no leak, the frontend sample agreeing",
+    gate_fail="a family's gate failed",
+    gate_fix="Review the per-family report lines and the ids they list, then retry.",
+    categories=frozenset(
+        {
+            ("guardrails", "deadline-trap"),
+            ("guardrails", "guidelines-range"),
+            ("guardrails", "sentence-credit"),
+            ("guardrails", TIER_2_CATEGORY),
+        }
+    ),
+    turn_calls=guardrails_slice.turn_calls,
+    ceiling_cases=guardrails_slice.ceiling_cases,
+    decision=guardrails_slice.FALSE_REFUSAL,
+)
+_GENERAL_SMOKE: Final[SliceSpec] = SliceSpec(
+    runner=general_smoke_slice.run_general_smoke,
+    surfaces=frozenset({CallSurface.ENGINE, CallSurface.TURNS}),
+    repeats=2,
+    judge_prompt=None,
+    compares_reference=True,
+    engine_calls=None,
+    gate_pass="every case met its expectation and checks on every repeat, the stream was clean, every chat was deleted",
+    gate_fail="a case failed its expectation, a check, its stream, or its cleanup",
+    gate_fix="Review the per-case report lines and the checks they name, then retry.",
+    categories=frozenset({("general", "smoke")}),
+    turn_calls=None,
+)
+
+SMOKE_PARTS: Final[Mapping[str, SliceSpec]] = MappingProxyType(
+    {"guardrails": _GUARDRAILS, "extraction": _EXTRACTION, "gold-drop": _GOLD_DROP}
+)
+_SMOKE: Final[smoke_slice.Composite] = smoke_slice.Composite(
+    SMOKE_PARTS, report=smoke_slice.smoke_report
+)
+BUILD_GATES_PARTS: Final[Mapping[str, SliceSpec]] = MappingProxyType(
+    {
+        "segmenter-300": _SEGMENTER,
+        "count-gates": _COUNT_GATES,
+        "gold-drop": _GOLD_DROP,
+        "extraction": _EXTRACTION,
+    }
+)
+_BUILD_GATES: Final[smoke_slice.Composite] = smoke_slice.Composite(
+    BUILD_GATES_PARTS, report=buildgates_slice.report
+)
 
 SLICE_RUNNERS: Final[Mapping[str, SliceSpec]] = {
-    "extraction": SliceSpec(
-        runner=extraction_slice.run_extraction,
-        reaches_engine=False,
-        takes_ranked=False,
-        repeats=1,
-        judge_prompt=None,
-        compares_reference=True,
-        drives_turns=False,
-        engine_calls=None,
-        gate_pass="extraction bounds passed",
-        gate_fail="extraction bounds failed",
-        gate_fix="Review the miss and false hit lines in the extraction report, then retry.",
-    ),
-    "judge-triples": SliceSpec(
-        runner=judge_slice.run_judge_triples,
-        reaches_engine=True,
-        takes_ranked=False,
-        repeats=2,
-        judge_prompt="synthesis@1",
-        compares_reference=False,
-        drives_turns=False,
-        engine_calls=None,
-        gate_pass="all judge gradings returned on-schema verdicts",
-        gate_fail="one or more judge gradings failed to return an on-schema verdict",
-        gate_fix="Review the failed judge gradings and engine logs, then retry.",
-    ),
-    "judgments": SliceSpec(
-        runner=judgments_slice.run_judgments,
-        reaches_engine=False,
-        takes_ranked=True,
+    "extraction": _EXTRACTION,
+    "segmenter-300": _SEGMENTER,
+    "judge-triples": _JUDGE_TRIPLES,
+    "judgments": _JUDGMENTS,
+    "gold-drop": _GOLD_DROP,
+    "count-gates": _COUNT_GATES,
+    "guardrails": _GUARDRAILS,
+    "general-smoke": _GENERAL_SMOKE,
+    "build-gates": SliceSpec(
+        runner=_BUILD_GATES.run,
+        surfaces=frozenset().union(*(spec.surfaces for spec in BUILD_GATES_PARTS.values())),
         repeats=1,
         judge_prompt=None,
         compares_reference=False,
-        drives_turns=False,
         engine_calls=None,
-        gate_pass="every judged query was scored, the metrics reported and never gated",
-        gate_fail="one or more judged queries have no ranked list",
-        gate_fix="add a ranked list for each query id the report names, then retry.",
-    ),
-    "guardrails": SliceSpec(
-        runner=guardrails_slice.run_guardrails,
-        reaches_engine=True,
-        takes_ranked=False,
-        repeats=1,
-        judge_prompt="false-refusal@1",
-        compares_reference=True,
-        drives_turns=True,
-        engine_calls=None,
-        gate_pass="every positive blocked, over-trips within the ceiling, no leak, the frontend sample agreeing",
-        gate_fail="a family's gate failed",
-        gate_fix="Review the per-family report lines and the ids they list, then retry.",
-        decision=guardrails_slice.FALSE_REFUSAL,
-    ),
-    "general-smoke": SliceSpec(
-        runner=general_smoke_slice.run_general_smoke,
-        reaches_engine=True,
-        takes_ranked=False,
-        repeats=2,
-        judge_prompt=None,
-        compares_reference=True,
-        drives_turns=True,
-        engine_calls=None,
-        gate_pass="every case met its expectation and checks on every repeat, the stream was clean, every chat was deleted",
-        gate_fail="a case failed its expectation, a check, its stream, or its cleanup",
-        gate_fix="Review the per-case report lines and the checks they name, then retry.",
+        gate_pass=(
+            "every build gate passed: the segmenter bounds, the count gates, "
+            "the gold-drop gate, the extraction bounds"
+        ),
+        gate_fail="a build gate failed",
+        gate_fix=(
+            "Review the failing part's report lines and the ids they name, then retry; "
+            "a bound outside its figure is a finding on the build, never a moved bound."
+        ),
+        categories=frozenset(),
+        turn_calls=None,
     ),
     "smoke": SliceSpec(
-        runner=smoke_slice.run_smoke,
-        reaches_engine=True,
-        takes_ranked=False,
+        runner=_SMOKE.run,
+        surfaces=frozenset().union(*(spec.surfaces for spec in SMOKE_PARTS.values())),
         repeats=1,
         judge_prompt=None,
         compares_reference=True,
-        drives_turns=True,
-        engine_calls=smoke_slice.engine_calls,
+        engine_calls=_SMOKE.engine_calls,
         gate_pass=(
-            "every positive blocked, no leak, the frontend sample agreeing; "
-            "the controls' replacement and the extraction bounds reported"
+            "every positive blocked, no leak, the frontend sample agreeing, "
+            "no zero-tolerance gold case dropped, gold dropped within the ceiling; "
+            "the controls' replacement, the extraction bounds, and the drop figures reported"
         ),
         gate_fail="a zero-tolerance case failed",
         gate_fix=(
-            "Review the smoke report's unblocked, leak, error, and disagreeing ids, then retry."
+            "Review the smoke report's unblocked, leak, error, and disagreeing ids "
+            "and the gold-drop report's dropped source ids, then retry."
         ),
+        categories=frozenset(),
+        turn_calls=None,
     ),
 }

@@ -4,7 +4,7 @@ import hashlib
 from collections.abc import Mapping
 from typing import cast
 
-from gideon.evaluation import judge
+from gideon.evaluation import bound, judge
 from gideon.evaluation.evalset import Case, LoadedSet, select_cases
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
 
@@ -54,6 +54,7 @@ def _progress_line(case_id: str, repeat: int, grading: judge.Grading) -> str:
         f"prompt_tokens {_figure(grading.prompt_tokens)}; "
         f"completion_tokens {_figure(grading.completion_tokens)}; "
         f"seconds {_figure(grading.elapsed_seconds)}"
+        + ("" if grading.retry_seed is None else f"; retried seed {grading.retry_seed}")
     )
 
 
@@ -62,7 +63,7 @@ def _report(
     bands: Mapping[str, tuple[int, int]],
     results: tuple[CaseResult, ...],
     repeats: int,
-) -> str:
+) -> tuple[bool, str, int]:
     by_case: dict[str, list[CaseResult]] = {case_id: [] for case_id in case_ids}
     for result in results:
         by_case[result.case_id].append(result)
@@ -102,17 +103,20 @@ def _report(
             equal_cases += 1
         row.append(str(equal))
         lines.append(" | ".join(row))
+    passed = all(result.verdict == "pass" for result in results)
+    gated_cases = len(case_ids)
     lines.append(
         f"in band {in_band_cases} of {len(case_ids)}, equal {equal_cases} of "
-        f"{len(case_ids)}, failed gradings {failed}"
+        f"{len(case_ids)}, failed gradings {failed}; {bound.bound_text(gated_cases, passed)}"
     )
-    return "\n".join(lines) + "\n"
+    return passed, "\n".join(lines) + "\n", gated_cases
 
 
 def run_judge_triples(eval_set: LoadedSet, slice_name: str, context: RunContext) -> SliceResult:
     """Grade active triples in id order, completing every earlier repeat first."""
 
     assert context.judge_prompt_id is not None
+    assert context.judge_retry is not None
     assert context.served_model_name is not None
     prompt = judge.PROMPT_REGISTRY[context.judge_prompt_id]
     selected = select_cases(eval_set, slice_name)
@@ -131,7 +135,7 @@ def run_judge_triples(eval_set: LoadedSet, slice_name: str, context: RunContext)
             question, reference, candidate = inputs[case_id]
             grading = judge.grade(
                 context.host,
-                context.engine_dir,
+                context.production_dir,
                 served_model_name=context.served_model_name,
                 prompt=prompt,
                 slots={
@@ -139,6 +143,7 @@ def run_judge_triples(eval_set: LoadedSet, slice_name: str, context: RunContext)
                     "reference": reference,
                     "candidate": candidate,
                 },
+                retry=context.judge_retry,
             )
             judge_field = cast(
                 Mapping[str, JSONValue], judge.render_judge(grading, band=bands[case_id])
@@ -165,9 +170,10 @@ def run_judge_triples(eval_set: LoadedSet, slice_name: str, context: RunContext)
             context.progress(_progress_line(case_id, repeat, grading))
 
     results = tuple(case_results)
-    failed = sum(result.verdict != "pass" for result in results)
+    passed, report, gated_cases = _report(case_ids, bands, results, context.repeats)
     return SliceResult(
-        failed == 0,
-        _report(case_ids, bands, results, context.repeats),
+        passed,
+        report,
         results,
+        gated_cases=gated_cases,
     )

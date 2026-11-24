@@ -1,4 +1,4 @@
-"""Render, pull, start, and verify the host's Compose project."""
+"""Render, pull, start, verify, and prune the host's Compose project."""
 
 import json
 import math
@@ -10,14 +10,20 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Final, Protocol
+from zoneinfo import ZoneInfo
 
 from gideon.host import (
+    announcesync,
     backuplock,
+    cotenants,
     egress,
     grafana,
+    imagestore,
+    models,
     owui,
     pgbackrest,
+    report,
     secrets,
     stack,
     stores,
@@ -27,10 +33,10 @@ from gideon.host import (
 from gideon.host.egress import EgressAllowlist
 from gideon.host.images import (
     RegistryTarget,
+    manifest_inspect_argv,
     parse_registry,
     proxy_environment,
 )
-from gideon.host.models import HardwareProfile
 from gideon.host.render import RenderedSet, RenderInputs
 from gideon.host.render.command import (
     AppliedManifest,
@@ -42,32 +48,28 @@ from gideon.host.render.command import (
     render_to_disk,
 )
 from gideon.host.render.compose import (
-    ENGINE_READY_SECONDS,
+    PROJECT_NAME,
     STORE_SERVICES,
+    TURN_PATH_SERVICES,
+    network_members,
+    network_name,
     service_images,
     service_names,
 )
-from gideon.host.render.engine import ENGINE_SERVICE_NAME
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.render.owui import BREAK_GLASS
+from gideon.host.render.services import slow_start_services
 from gideon.host.report import StageResult, command_detail, print_stage, refusal
 from gideon.host.site import SiteConfig
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
-_ROOT_FIX: Final = "Run gideon apply as root, for example with sudo."
-_DOCKER_FIX: Final = (
-    "Run gideon host provision --only docker-engine, then re-run apply."
-)
-_REGISTRY_FIX: Final = (
-    "Run python3 -m gideon registry mirror on the box, then re-run apply."
-)
 _PULL_FIX: Final = (
     "Check the registry and the images.lock digests "
     "(docker compose -f /etc/gideon/rendered/compose.yaml pull), then re-run apply."
 )
-_RENDER_FIX: Final = "Correct the render inputs, then re-run apply."
+RENDER_FIX: Final = "Correct the render inputs, then re-run apply."
 _MANIFEST_FIX: Final = (
     "Correct /etc/gideon/rendered/open-webui/manifest.yaml, then re-run apply."
 )
@@ -76,6 +78,23 @@ _PS_FORMAT: Final = "json"
 _VERIFY_ATTEMPTS: Final = 30
 _VERIFY_SLEEP_SECONDS: Final = 2.0
 _READY_ATTEMPTS: Final = 60
+# exempt: a bound, not a threshold; the proof's seconds correct it.
+STORE_TIER_WAIT_SECONDS: Final = 300
+# exempt: operational starting value. A stalled daemon cannot hold the engine
+# lock before the announce row; its expiry reads every turn-path service as down.
+ANNOUNCE_PS_TIMEOUT_SECONDS: Final = 30.0
+
+
+def _root_fix() -> str:
+    return f"Run {report.command('apply', sudo=False)} as root, for example with sudo."
+
+
+def _docker_fix() -> str:
+    return f"Run {report.command('host provision --only docker-engine')}, then re-run apply."
+
+
+def _registry_fix() -> str:
+    return f"Run {report.command('registry mirror', sudo=False)} on the box, then re-run apply."
 
 
 @dataclass(slots=True)
@@ -96,18 +115,18 @@ def preconditions(io: Host) -> StageResult:
             "preconditions",
             False,
             f"Docker Compose is unavailable: {exc}",
-            _DOCKER_FIX,
+            _docker_fix(),
         )
     if result.returncode == 127:
         return StageResult(
-            "preconditions", False, "Docker Compose is unavailable", _DOCKER_FIX
+            "preconditions", False, "Docker Compose is unavailable", _docker_fix()
         )
     if result.returncode != 0:
         return StageResult(
             "preconditions",
             False,
             f"Docker Compose version check failed: {command_detail(result)}",
-            _DOCKER_FIX,
+            _docker_fix(),
         )
     return StageResult("preconditions", True, "Docker Compose is available", "")
 
@@ -198,13 +217,13 @@ def _render_stage(
                 "render",
                 False,
                 f"render failed: {type(exc).__name__}: {exc}",
-                _RENDER_FIX,
+                RENDER_FIX,
             ),
             None,
         )
     if outcome.exit_code != 0 or outcome.rendered is None or outcome.inputs is None:
         return (
-            StageResult("render", False, "render inputs were refused", _RENDER_FIX),
+            StageResult("render", False, "render inputs were refused", RENDER_FIX),
             None,
         )
 
@@ -257,6 +276,75 @@ def _render_stage(
     )
 
 
+def _network_stage(io: Host, context: _ApplyContext) -> StageResult:
+    """Refuse a moved network that a container outside production still joins.
+
+    Docker cannot remove a network while any container holds an endpoint on it,
+    so the recreate would fail midway; the read runs before anything is pulled,
+    stopped, or recreated. Production's own members are stopped by the recreate.
+    """
+
+    if not context.judgment.networks:
+        return StageResult("network", True, "no network definition moved", "")
+
+    details: list[str] = []
+    for key in context.judgment.networks:
+        docker_name = network_name(key)
+        try:
+            result = io.run(cotenants.network_ps_argv(docker_name))
+        except OSError as exc:
+            return StageResult(
+                "network",
+                False,
+                f"cannot read what is attached to {docker_name}: {exc}",
+                _docker_fix(),
+            )
+        if result.returncode != 0:
+            return StageResult(
+                "network",
+                False,
+                f"cannot read what is attached to {docker_name}: {command_detail(result)}",
+                _docker_fix(),
+            )
+        attached = cotenants.parse_rows(result.stdout)
+        foreign = cotenants.foreign(attached)
+        if foreign:
+            return StageResult(
+                "network",
+                False,
+                f"{docker_name}'s definition moved and containers outside GIDEON's "
+                f"projects are attached: {cotenants.describe(foreign)}",
+                "Announce the change to the attached containers' operator, wait "
+                f"until they have left {docker_name}, then re-run "
+                f"{report.command('apply')}.",
+            )
+
+        siblings: dict[str | None, list[str]] = {}
+        for row in attached:
+            if cotenants.is_marked(row) and row.project != PROJECT_NAME:
+                siblings.setdefault(row.project, []).append(row.name)
+        if siblings:
+            return StageResult(
+                "network",
+                False,
+                f"{docker_name}'s definition moved and another GIDEON project's "
+                f"containers are attached: {cotenants.describe(siblings)}",
+                "Take the named project down (the CI sibling with sudo python3 -m "
+                f"tools.cistack down), then re-run {report.command('apply')}.",
+            )
+
+        members = network_members(context.inputs, key)
+        if len(members) == 1:
+            member_detail = f"{members[0]} stops for its recreate"
+        elif members:
+            member_detail = f"{', '.join(members)} stop for their recreate"
+        else:
+            member_detail = "no rendered service stops for its recreate"
+        details.append(f"network {docker_name} moved; {member_detail}")
+
+    return StageResult("network", True, "; ".join(details), "")
+
+
 def _registry_stage(io: Host, context: _ApplyContext) -> StageResult:
     environment: Mapping[str, str] | None = None
     if context.inputs.site.egress_proxy:
@@ -273,10 +361,7 @@ def _registry_stage(io: Host, context: _ApplyContext) -> StageResult:
     missing: list[str] = []
     failures: list[str] = []
     for image_reference in context.references:
-        argv = ["docker", "manifest", "inspect"]
-        if context.target.scheme == "http":
-            argv.append("--insecure")
-        argv.append(image_reference)
+        argv = manifest_inspect_argv(context.target, image_reference)
         try:
             result = io.run(argv, env=environment)
         except OSError as exc:
@@ -290,7 +375,7 @@ def _registry_stage(io: Host, context: _ApplyContext) -> StageResult:
             "registry",
             False,
             "missing image digest(s): " + ", ".join(names),
-            _REGISTRY_FIX,
+            _registry_fix(),
         )
     return StageResult("registry", True, "all locked image digests are present", "")
 
@@ -348,16 +433,39 @@ def _pull_stage(
 
 # The weights pull apply runs between the image pull and the recreate; injectable
 # so the apply tests prove the ordering and the tests of weights prove the pull.
-PullModels = Callable[[Host, SiteConfig, HardwareProfile, EgressAllowlist], weights.PullOutcome]
+class PullModels(Protocol):
+    """The injected weights pull used by apply's models stage."""
+
+    def __call__(
+        self,
+        io: Host,
+        site: SiteConfig,
+        profile: models.HardwareProfile,
+        allowlist: EgressAllowlist,
+        /,
+        *,
+        candidates: tuple[models.CandidatePin, ...],
+        candidate: models.CandidatePin | None = None,
+    ) -> weights.PullOutcome: ...
 
 
 def _models_stage(
     io: Host,
     context: _ApplyContext,
+    models_path: PathLike,
     egress_path: PathLike,
     pull_models: PullModels,
 ) -> StageResult:
     """Converge the weights tree to the profile before any service restarts."""
+
+    models_result = models.load_models_lock(models_path, host=io)
+    if not models_result.ok or models_result.lock is None:
+        return StageResult(
+            "models",
+            False,
+            models.render_errors(models_result.errors),
+            "Correct models.lock, then re-run apply.",
+        )
 
     allowlist_result = egress.load_egress_allowlist(egress_path, host=io)
     if not allowlist_result.ok or allowlist_result.allowlist is None:
@@ -370,7 +478,11 @@ def _models_stage(
 
     try:
         outcome = pull_models(
-            io, context.inputs.site, context.inputs.profile, allowlist_result.allowlist
+            io,
+            context.inputs.site,
+            context.inputs.profile,
+            allowlist_result.allowlist,
+            candidates=models_result.lock.candidates,
         )
     except Exception as exc:  # noqa: BLE001  # command boundary must not traceback
         return StageResult(
@@ -423,6 +535,43 @@ def force_recreate_services(
     return None
 
 
+def _moved_network_members(context: _ApplyContext) -> tuple[str, ...]:
+    """Every rendered member of a moved network, in render order."""
+
+    members = {
+        member
+        for key in context.judgment.networks
+        for member in network_members(context.inputs, key)
+    }
+    return tuple(service for service in service_names(context.inputs) if service in members)
+
+
+def _recreated(context: _ApplyContext) -> tuple[str, ...]:
+    """The judged services and every moved network's members, in render order.
+
+    A stopped member Compose does not recreate keeps its endpoint on the removed
+    network and fails at ``up -d``, so each member is force-recreated whether or
+    not the judgment names it.
+    """
+
+    selected = {*context.judgment.services, *_moved_network_members(context)}
+    return tuple(service for service in service_names(context.inputs) if service in selected)
+
+
+def _disrupted_services(io: Host, rendered_dir: PathLike, context: _ApplyContext) -> tuple[str, ...]:
+    """The rendered turn-path services this apply recreates or finds down."""
+
+    try:
+        running = set(stack.running_services(io, rendered_dir, timeout=ANNOUNCE_PS_TIMEOUT_SECONDS) or ())
+    except UnicodeError:
+        running = set()
+    recreated = set(_recreated(context))
+    return tuple(
+        service for service in service_names(context.inputs)
+        if service in TURN_PATH_SERVICES and (service in recreated or service not in running)
+    )
+
+
 def _recreate_detail(
     services: tuple[str, ...], judgment: RecreateJudgment, none_text: str
 ) -> str:
@@ -430,20 +579,22 @@ def _recreate_detail(
 
     One reason stands bare; several are joined by ``; ``, each naming the
     stage's services it covers, a service under two reasons appearing in both.
+    A service no reason covers is a moved network's member.
     """
 
     if not services:
         return none_text
-    if judgment.first_apply:
-        return f"recreated {', '.join(services)}: first apply"
     clauses = [
         (label, [service for service in services if service in covered])
-        for label, covered in (
-            ("changed rendered files", judgment.files),
-            ("changed compose block", judgment.block),
-            ("changed compose top-level", judgment.top_level),
-        )
+        for label, covered in judgment.reasons()
     ]
+    covered_any = {service for _, members in clauses for service in members}
+    clauses.append(
+        (
+            "moved network member",
+            [service for service in services if service not in covered_any],
+        )
+    )
     clauses = [(label, members) for label, members in clauses if members]
     if len(clauses) == 1:
         reason = clauses[0][0]
@@ -455,8 +606,27 @@ def _recreate_detail(
 def _recreate_stage(
     io: Host, rendered_dir: PathLike, context: _ApplyContext
 ) -> StageResult:
+    stopped = _moved_network_members(context)
+    if stopped:
+        try:
+            stop_result = io.run(stack.compose_argv(rendered_dir, "stop", *stopped))
+        except OSError as exc:
+            return StageResult(
+                "recreate",
+                False,
+                f"Compose stop failed for {', '.join(stopped)}: {exc}",
+                stack.logs_fix(rendered_dir, stopped[0]),
+            )
+        if stop_result.returncode != 0:
+            return StageResult(
+                "recreate",
+                False,
+                f"Compose stop failed for {', '.join(stopped)}: {command_detail(stop_result)}",
+                stack.logs_fix(rendered_dir, stopped[0]),
+            )
+
     store_recreate = tuple(
-        service for service in context.judgment.services if service in STORE_SERVICES
+        service for service in _recreated(context) if service in STORE_SERVICES
     )
     failure = force_recreate_services(io, rendered_dir, store_recreate, "recreate")
     if failure is not None:
@@ -485,6 +655,8 @@ def _recreate_stage(
         context.judgment,
         "no store-tier rendered file or compose block changed",
     )
+    if stopped:
+        detail = f"stopped network members before recreate: {', '.join(stopped)}; {detail}"
     return StageResult("recreate", True, detail, "")
 
 
@@ -492,7 +664,7 @@ def _start_stage(
     io: Host, rendered_dir: PathLike, context: _ApplyContext
 ) -> StageResult:
     other_recreate = tuple(
-        service for service in context.judgment.services if service not in STORE_SERVICES
+        service for service in _recreated(context) if service not in STORE_SERVICES
     )
     failure = force_recreate_services(io, rendered_dir, other_recreate, "start")
     if failure is not None:
@@ -623,15 +795,29 @@ def wait_for_services(
     return False, last_detail, last_service
 
 
+def wait_for_store_tier(
+    io: Host, rendered_dir: PathLike, sleep: Callable[[float], None]
+) -> tuple[bool, str, str]:
+    """Wait for every store service to report healthy."""
+
+    return wait_for_services(
+        io,
+        rendered_dir,
+        STORE_SERVICES,
+        sleep,
+        exact=False,
+        require_healthy=True,
+        attempts=math.ceil(STORE_TIER_WAIT_SECONDS / _VERIFY_SLEEP_SECONDS),
+    )
+
+
 def _stores_stage(
     io: Host,
     rendered_dir: PathLike,
     context: _ApplyContext,
     sleep: Callable[[float], None],
 ) -> StageResult:
-    ready, detail, service = wait_for_services(
-        io, rendered_dir, STORE_SERVICES, sleep, exact=False, require_healthy=True
-    )
+    ready, detail, service = wait_for_store_tier(io, rendered_dir, sleep)
     if not ready:
         return StageResult("stores", False, detail, _logs_fix(rendered_dir, service))
     try:
@@ -685,7 +871,7 @@ def _stores_stage(
     )
 
 
-def _manifest_detail(result: owui.BootstrapReport) -> str:
+def _manifest_detail(result: owui.BootstrapReport, banners: owui.BannerSync) -> str:
     changes: list[str] = []
     if result.created_groups:
         changes.append(f"created groups: {', '.join(result.created_groups)}")
@@ -699,6 +885,12 @@ def _manifest_detail(result: owui.BootstrapReport) -> str:
         )
     if result.removed_models:
         changes.append(f"removed models: {', '.join(result.removed_models)}")
+    if banners.added:
+        changes.append(f"added banners: {', '.join(banners.added)}")
+    if banners.removed:
+        changes.append(f"removed banners: {', '.join(banners.removed)}")
+    if banners.replaced:
+        changes.append(f"replaced banners: {', '.join(banners.replaced)}")
     if result.minted:
         changes.append(f"minted secrets: {', '.join(result.minted)}")
     return "; ".join(changes) or "frontend state matches the manifest"
@@ -710,6 +902,8 @@ def _apply_manifest_stage(
     context: _ApplyContext,
     sleep: Callable[[float], None],
     client_factory: Callable[..., owui.Client],
+    *,
+    now: datetime | None,
 ) -> StageResult:
     try:
         ready = owui.wait_ready(
@@ -737,7 +931,10 @@ def _apply_manifest_stage(
         )
     try:
         result = owui.bootstrap(
-            io, client_factory, manifest, rendered_dir=rendered_dir
+            io,
+            client_factory,
+            manifest,
+            rendered_dir=rendered_dir,
         )
     except owui.OwuiError as exc:
         return StageResult("apply-manifest", False, exc.problem, exc.fix)
@@ -748,7 +945,14 @@ def _apply_manifest_stage(
             result.problem or "Open WebUI bootstrap failed",
             result.fix,
         )
-    return StageResult("apply-manifest", True, _manifest_detail(result), "")
+    config = context.inputs.site
+    synced = announcesync.sync(
+        io, rendered_dir, hostname=config.hostname, timezone=ZoneInfo(config.office.timezone),
+        now=now if now is not None else datetime.now(UTC), client_factory=client_factory,
+    )
+    if isinstance(synced, report.Problem):
+        return StageResult("apply-manifest", False, synced.problem, synced.fix)
+    return StageResult("apply-manifest", True, _manifest_detail(result, synced.changes), "")
 
 
 def _verify_stage(
@@ -763,20 +967,22 @@ def _verify_stage(
     clock: Callable[[], float],
 ) -> StageResult:
     expected = service_names(context.inputs)
-    engine_healthy_seconds: int | None = None
-    # The engine alone gets the long wait, counted from the start stage on
-    # the same clock as its healthcheck's start_period; every other service
+    slow_start_healthy_seconds: int | None = None
+    allowances = slow_start_services()
+    slow_starters = tuple(service for service in expected if service in allowances)
+    # The slow starters get the long wait, counted from the start stage on
+    # the same clock as their healthchecks' start_period; every other service
     # keeps the default bound, so an unrelated failure is reported within a
-    # minute with its own logs, never after the engine's fifteen.
-    if ENGINE_SERVICE_NAME in expected:
-        without_engine = tuple(
-            service for service in expected if service != ENGINE_SERVICE_NAME
+    # minute with its own logs, never after a slow starter's full allowance.
+    if slow_starters:
+        without_slow_starters = tuple(
+            service for service in expected if service not in allowances
         )
-        if without_engine:
+        if without_slow_starters:
             ready, detail, service = wait_for_services(
                 io,
                 rendered_dir,
-                without_engine,
+                without_slow_starters,
                 sleep,
                 exact=False,
                 require_healthy=False,
@@ -786,24 +992,26 @@ def _verify_stage(
                     "verify", False, detail, _logs_fix(rendered_dir, service)
                 )
 
-        remaining_seconds = ENGINE_READY_SECONDS - (clock() - start_time)
-        engine_attempts = max(
+        remaining_seconds = max(allowances[name] for name in slow_starters) - (
+            clock() - start_time
+        )
+        slow_start_attempts = max(
             1, math.floor(remaining_seconds / _VERIFY_SLEEP_SECONDS)
         )
         ready, detail, service = wait_for_services(
             io,
             rendered_dir,
-            (ENGINE_SERVICE_NAME,),
+            slow_starters,
             sleep,
             exact=False,
             require_healthy=True,
-            attempts=engine_attempts,
+            attempts=slow_start_attempts,
         )
         if not ready:
             return StageResult(
                 "verify", False, detail, _logs_fix(rendered_dir, service)
             )
-        engine_healthy_seconds = math.floor(clock() - start_time)
+        slow_start_healthy_seconds = math.floor(clock() - start_time)
 
         ready, detail, service = wait_for_services(
             io,
@@ -873,8 +1081,8 @@ def _verify_stage(
     verify_detail = (
         "Compose services are running, ingress is verified, and Open WebUI and Grafana are ready"
     )
-    if engine_healthy_seconds is not None:
-        verify_detail += f", engine healthy {engine_healthy_seconds} s after start"
+    if slow_start_healthy_seconds is not None:
+        verify_detail += f", model servers healthy {slow_start_healthy_seconds} s after start"
     return StageResult(
         "verify",
         True,
@@ -892,15 +1100,17 @@ def _rendered_units(context: _ApplyContext, suffix: str) -> tuple[str, ...]:
     )
 
 
-def _applied_units(context: _ApplyContext, suffix: str) -> set[str]:
+def applied_units(applied: AppliedManifest | None, suffix: str) -> set[str]:
+    """Unit names with the given suffix in the last verified apply's record."""
+
     return {
         Path(path).name
-        for path in (context.applied.files if context.applied is not None else {})
+        for path in (applied.files if applied is not None else {})
         if path.startswith("systemd/") and path.endswith(suffix)
     }
 
 
-def _never_loaded(io: Host, unit: str) -> bool:
+def never_loaded(io: Host, unit: str) -> bool:
     """Whether systemd knows no unit of this name, so it is already disabled."""
 
     try:
@@ -910,10 +1120,62 @@ def _never_loaded(io: Host, unit: str) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "not-found"
 
 
+def _systemctl_problem(io: Host, argv: list[str], unit: str, action: str) -> str | None:
+    try:
+        result = io.run(argv)
+    except OSError as exc:
+        return f"systemctl {action} failed for {unit}: {exc}"
+    if result.returncode != 0:
+        return f"systemctl {action} failed for {unit}: {command_detail(result)}"
+    return None
+
+
+def disable_unit(io: Host, unit: str) -> str | None:
+    """Disable a stale unit and report a failure unless it was never loaded."""
+
+    problem = _systemctl_problem(io, ["systemctl", "disable", "--now", unit], unit, "disable")
+    if problem is not None and not never_loaded(io, unit):
+        return problem
+    return None
+
+
+@dataclass(frozen=True)
+class _TimerState:
+    active: str
+    unit_file: str
+    inactive_since: str
+
+
+def _timer_state(io: Host, unit: str) -> _TimerState | None:
+    """A timer's activity, enablement, and stop time, or None when unreadable."""
+
+    try:
+        result = io.run([
+            "systemctl", "show", "--property=ActiveState,UnitFileState,InactiveEnterTimestamp", unit
+        ])
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    properties: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        if "=" not in line:
+            return None
+        key, value = line.split("=", 1)
+        if key in properties:
+            return None
+        properties[key] = value
+    if not {"ActiveState", "UnitFileState", "InactiveEnterTimestamp"} <= properties.keys():
+        return None
+    return _TimerState(
+        properties["ActiveState"], properties["UnitFileState"], properties["InactiveEnterTimestamp"]
+    )
+
+
 def _timers_stage(
     io: Host, rendered_dir: PathLike, context: _ApplyContext
 ) -> StageResult:
-    """Link the rendered service units, then enable and start the rendered timers.
+    """Link the rendered service units, then enable the rendered timers and start each one not stopped by a person.
 
     A timer refuses to start unless the service it triggers is a loaded unit,
     so services are linked (``systemctl link`` is idempotent) before any timer
@@ -922,35 +1184,33 @@ def _timers_stage(
     record restored from a host of another kind names units this host never
     linked — counts as disabled; any other disable failure refuses.  An
     absolute path to ``enable`` links and enables in one idempotent call.
+    Each timer is read before it is started: one enabled and inactive is a
+    person's stop, and starting it would fire the run it skipped at once, so
+    it is enabled without starting — its unit file kept current — and the row
+    names it with the command that resumes it.  Any other state, an unreadable
+    one included, is enabled and started, so a failed timer still refuses.
     """
 
     service_paths = _rendered_units(context, ".service")
     timer_paths = _rendered_units(context, ".timer")
-    stale_timers = tuple(sorted(_applied_units(context, ".timer") - {Path(p).name for p in timer_paths}))
-    stale_services = tuple(sorted(_applied_units(context, ".service") - {Path(p).name for p in service_paths}))
+    stale_timers = tuple(sorted(applied_units(context.applied, ".timer") - {Path(p).name for p in timer_paths}))
+    stale_services = tuple(sorted(applied_units(context.applied, ".service") - {Path(p).name for p in service_paths}))
     if not (service_paths or timer_paths or stale_timers or stale_services):
         return StageResult("timers", True, "timers are current", "")
 
     def run_systemctl(argv: list[str], unit: str, action: str, fix: str) -> StageResult | None:
-        try:
-            result = io.run(argv)
-        except OSError as exc:
-            return StageResult("timers", False, f"systemctl {action} failed for {unit}: {exc}", fix)
-        if result.returncode != 0:
-            return StageResult(
-                "timers", False, f"systemctl {action} failed for {unit}: {command_detail(result)}", fix
-            )
+        problem = _systemctl_problem(io, argv, unit, action)
+        if problem is not None:
+            return StageResult("timers", False, problem, fix)
         return None
 
     failure = run_systemctl(["systemctl", "daemon-reload"], "systemd", "daemon-reload", "journalctl -xe")
     if failure is not None:
         return failure
     for unit in stale_timers + stale_services:
-        failure = run_systemctl(
-            ["systemctl", "disable", "--now", unit], unit, "disable", f"journalctl -u {unit}"
-        )
-        if failure is not None and not _never_loaded(io, unit):
-            return failure
+        problem = disable_unit(io, unit)
+        if problem is not None:
+            return StageResult("timers", False, problem, f"journalctl -u {unit}")
     rendered_root = Path(rendered_dir)
     for relative_path in service_paths:
         unit = Path(relative_path).name
@@ -960,8 +1220,23 @@ def _timers_stage(
         if failure is not None:
             return failure
     enabled: list[str] = []
+    stopped: list[str] = []
     for relative_path in timer_paths:
         unit = Path(relative_path).name
+        state = _timer_state(io, unit)
+        if state is not None and state.active == "inactive" and state.unit_file == "enabled":
+            failure = run_systemctl(
+                ["systemctl", "enable", os.fspath(rendered_root / relative_path)],
+                unit,
+                "enable",
+                f"journalctl -u {unit}",
+            )
+            if failure is not None:
+                return failure
+            match = re.search(r"\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}\b", state.inactive_since)
+            stop_time = match.group() if match is not None else "time unknown"
+            stopped.append(f"{unit} (stopped {stop_time}; resume: sudo systemctl start {unit})")
+            continue
         failure = run_systemctl(
             ["systemctl", "enable", "--now", os.fspath(rendered_root / relative_path)],
             unit,
@@ -974,7 +1249,11 @@ def _timers_stage(
         if failure is not None:
             return failure
         enabled.append(unit)
-    detail = f"enabled timers: {', '.join(enabled)}" if enabled else "timers are current"
+    details: list[str] = []
+    if enabled:
+        details.append(f"enabled timers: {', '.join(enabled)}")
+    details.extend(f"left stopped: {item}" for item in stopped)
+    detail = "; ".join(details) if details else "timers are current"
     return StageResult("timers", True, detail, "")
 
 
@@ -984,18 +1263,21 @@ def _record_stage(
     site_path: PathLike,
     lock_path: PathLike,
     models_path: PathLike,
+    root: Path,
     context: _ApplyContext,
 ) -> StageResult:
     try:
         site_text = io.read_text(site_path)
         lock_text = io.read_text(lock_path)
         models_lock_text = io.read_text(models_path)
+        egress_text = io.read_text(root / "config/egress.yaml")
         manifest = manifest_document(
             context.rendered,
             context.inputs,
             site_text=site_text,
             lock_text=lock_text,
             models_lock_text=models_lock_text,
+            egress_text=egress_text,
         )
         io.write_text(Path(rendered_dir) / "applied.yaml", manifest, mode=0o644)
     except (OSError, UnicodeError, ValueError) as exc:
@@ -1006,6 +1288,13 @@ def _record_stage(
             "Repair the rendered output, then re-run apply.",
         )
     return StageResult("record", True, "applied manifest recorded", "")
+
+
+def _prune_stage(io: Host, context: _ApplyContext) -> StageResult:
+    result = imagestore.prune(io, context.target, context.inputs.images.images)
+    if result.problem is not None:
+        return StageResult("prune", False, result.problem, result.fix)
+    return StageResult("prune", True, imagestore.detail(result), "")
 
 
 def converge(
@@ -1023,6 +1312,9 @@ def converge(
     clock: Callable[[], float],
     client_factory: Callable[..., owui.Client] | None,
     grafana_client_factory: Callable[..., grafana.Client] | None,
+    prune_images: bool = False,
+    announce: Callable[[_ApplyContext], StageResult] | None = None,
+    now: datetime | None = None,
 ) -> int:
     """Run apply's convergence stages after the command preconditions row."""
 
@@ -1045,6 +1337,13 @@ def converge(
     print_stage(rendered_result)
     if not rendered_result.ok or context is None:
         return 1
+    if announce is not None:
+        print_stage(announce(context))
+
+    network_result = _network_stage(io, context)
+    print_stage(network_result)
+    if not network_result.ok:
+        return 1
 
     registry_result = _registry_stage(io, context)
     print_stage(registry_result)
@@ -1056,7 +1355,7 @@ def converge(
     if not pull_result.ok:
         return 1
 
-    models_result = _models_stage(io, context, egress_path, pull_models)
+    models_result = _models_stage(io, context, models_path, egress_path, pull_models)
     print_stage(models_result)
     if not models_result.ok:
         return 1
@@ -1084,7 +1383,7 @@ def converge(
         context.inputs.site.hostname, ca_path=tls.CA_PATH
     )
     apply_manifest_result = _apply_manifest_stage(
-        io, rendered_dir, context, sleep, factory
+        io, rendered_dir, context, sleep, factory, now=now,
     )
     print_stage(apply_manifest_result)
     if not apply_manifest_result.ok:
@@ -1110,9 +1409,13 @@ def converge(
         return 1
 
     record_result = _record_stage(
-        io, rendered_dir, site_path, lock_path, models_path, context
+        io, rendered_dir, site_path, lock_path, models_path, root, context
     )
     print_stage(record_result)
+    if record_result.ok and prune_images:
+        prune_result = _prune_stage(io, context)
+        print_stage(prune_result)
+        return int(not prune_result.ok)
     return int(not record_result.ok)
 
 
@@ -1139,7 +1442,7 @@ def run_apply(
     del args
     io = host or RealHost()
     if io.geteuid() != 0:
-        print(refusal("apply", "root is required.", _ROOT_FIX), file=sys.stderr)
+        print(refusal("apply", "root is required.", _root_fix()), file=sys.stderr)
         return 1
     preconditions_result = preconditions(io)
     if not preconditions_result.ok:
@@ -1148,7 +1451,7 @@ def run_apply(
 
     lock_claim = backuplock.claim(
         io,
-        command="gideon apply",
+        command=report.command_name("apply"),
         now=now if now is not None else datetime.now(UTC),
     )
     if lock_claim.refusal is not None:
@@ -1169,6 +1472,24 @@ def run_apply(
     actual_egress = (
         checkout / "config" / "egress.yaml" if egress_path is None else egress_path
     )
+    raised: tuple[announcesync.RaiseHandle, str, ZoneInfo] | None = None
+
+    def announce(context: _ApplyContext) -> StageResult:
+        nonlocal raised
+        disrupted = _disrupted_services(io, rendered_dir, context)
+        if not disrupted:
+            return StageResult(
+                "announce", True, "nothing raised (no service a turn passes through is recreated or down)", "",
+            )
+        config = context.inputs.site
+        timezone = ZoneInfo(config.office.timezone)
+        handle, row = announcesync.raise_announcement(
+            io, rendered_dir, command=report.command_name("apply"), hostname=config.hostname,
+            timezone=timezone, now=now if now is not None else datetime.now(UTC), client_factory=client_factory,
+        )
+        raised = (handle, config.hostname, timezone)
+        return StageResult(row.name, row.ok, f"{row.detail} (disrupted services: {', '.join(disrupted)})", row.fix)
+
     try:
         return converge(
             io,
@@ -1184,6 +1505,19 @@ def run_apply(
             clock=clock,
             client_factory=client_factory,
             grafana_client_factory=grafana_client_factory,
+            prune_images=True,
+            announce=announce,
+            now=now,
         )
     finally:
-        backuplock.release_claim(io, lock_claim)
+        try:
+            if raised is not None:
+                handle, hostname, timezone = raised
+                cleared = announcesync.clear_announcement(
+                    io, rendered_dir, handle, hostname=hostname, timezone=timezone,
+                    now=now if now is not None else datetime.now(UTC), client_factory=client_factory,
+                )
+                if cleared is not None:
+                    print_stage(cleared)
+        finally:
+            backuplock.release_claim(io, lock_claim)

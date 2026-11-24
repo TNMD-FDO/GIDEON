@@ -18,9 +18,20 @@ _NIGHTLY_SERVICE_TEMPLATE = "systemd/gideon-eval-nightly.service.tmpl"
 _NIGHTLY_TIMER_TEMPLATE = "systemd/gideon-eval-nightly.timer.tmpl"
 _PROPOSALS_TALLY_SERVICE_TEMPLATE = "systemd/gideon-proposals-tally.service.tmpl"
 _PROPOSALS_TALLY_TIMER_TEMPLATE = "systemd/gideon-proposals-tally.timer.tmpl"
+_UPSTREAM_WATCH_SERVICE_TEMPLATE = "systemd/gideon-upstream-watch.service.tmpl"
+_UPSTREAM_WATCH_TIMER_TEMPLATE = "systemd/gideon-upstream-watch.timer.tmpl"
+_ARCHIVE_PUSH_SERVICE_TEMPLATE = "systemd/gideon-archive-push.service.tmpl"
+_ARCHIVE_PUSH_TIMER_TEMPLATE = "systemd/gideon-archive-push.timer.tmpl"
+_RETENTION_SWEEP_SERVICE_TEMPLATE = "systemd/gideon-retention-sweep.service.tmpl"
+_RETENTION_SWEEP_TIMER_TEMPLATE = "systemd/gideon-retention-sweep.timer.tmpl"
+_ANNOUNCEMENTS_SYNC_SERVICE_TEMPLATE = "systemd/gideon-announcements-sync.service.tmpl"
+_ANNOUNCEMENTS_SYNC_TIMER_TEMPLATE = "systemd/gideon-announcements-sync.timer.tmpl"
 
 RECONCILE_CALENDAR: Final = "*-*-* 03:00:00"
 BACKUP_CALENDAR: Final = "*-*-* 01:00:00"
+# Exempt operational starting value: six hours for the run, push, and prune
+# to its deadline; the budget backup.py's prune deadline reads.
+BACKUP_TIMEOUT_START_SECONDS: Final = 21600
 VERIFY_ALL_CALENDAR: Final = "Sat *-01,04,07,10-8..14 04:00:00"
 # The box ledger's earliest GIDEON hour: general-smoke's measured nine minutes
 # and guardrails' four hours end near 01:30, the 01:00 backup shares the disk
@@ -28,8 +39,28 @@ VERIFY_ALL_CALENDAR: Final = "Sat *-01,04,07,10-8..14 04:00:00"
 NIGHTLY_CALENDAR: Final = "*-*-* 21:00:00"
 # After the quiet window's 06:00 close, so Monday's message reads that morning's count.
 PROPOSALS_TALLY_CALENDAR: Final = "*-*-* 07:00:00"
+# Before the 07:00 tally, so a dump seen Monday morning reaches that morning's nudge.
+UPSTREAM_WATCH_CALENDAR: Final = "Mon *-*-* 06:30:00"
+# Before the upstream watch and tally, after the usual daily backup push.
+ARCHIVE_PUSH_CALENDAR: Final = "Mon *-*-* 05:00:00"
+# Exempt operational starting value: a 102 GiB copy took 2 h 18 min at
+# 7 to 21 MiB/s; six hours leave room for a new snapshot and model revision.
+ARCHIVE_PUSH_TIMEOUT_START_SECONDS: Final = 21600
+# The nightly expiry hour; it shares the hour with the cotenant's backup,
+# which it does not contend with: a few dozen HTTP calls, no engine.
+RETENTION_SWEEP_CALENDAR: Final = "*-*-* 02:00:00"
+# Exempt operational starting value: four calls per chat for 300 chats at the
+# client's 15-second bound, with an hour for listings, feedback, and audit writes.
+RETENTION_SWEEP_TIMEOUT_START_SECONDS: Final = 21600
+# Exempt operational starting value: check every minute so window changes and
+# stale banners are picked up at the next firing.
+ANNOUNCEMENTS_SYNC_CALENDAR: Final = "*-*-* *:*:00"
+# Exempt operational starting value: allow the frontend read, write, and
+# read-back at their request bounds, and stop a stalled run before the next minute.
+ANNOUNCEMENTS_SYNC_TIMEOUT_START_SECONDS: Final = 50
+# One undashed command runs the suites in order, so a stop's SIGTERM ends the unit.
 NIGHTLY_SUITES: Final = ("general-smoke", "guardrails")
-# The build box alone runs this line with `-`, so a failed pair never fails the unit.
+# The build box's challenger is last: `-` keeps a failed pair off the unit's verdict.
 NIGHTLY_CHALLENGER_COMMAND: Final = "eval run --challenger --stack ci --kind nightly"
 # Ten hours, 21:00 to 06:00 plus the last judge readings and one turn's bound:
 # a backstop the command's own 06:00 deadline is meant to make unreachable.
@@ -105,6 +136,11 @@ class BackupServiceArtifact(_SystemdArtifact):
     relative_path = "systemd/gideon-backup.service"
     template_paths = (_BACKUP_SERVICE_TEMPLATE,)
 
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["timeout_start_seconds"] = str(BACKUP_TIMEOUT_START_SECONDS)
+        return substitutions
+
 
 class BackupTimerArtifact(_SystemdArtifact):
     """Render the persistent daily backup timer."""
@@ -154,6 +190,11 @@ class VerifyServiceArtifact(_SystemdArtifact):
     relative_path = "systemd/gideon-backup-verify.service"
     template_paths = (_VERIFY_SERVICE_TEMPLATE,)
 
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["timeout_start_seconds"] = str(BACKUP_TIMEOUT_START_SECONDS)
+        return substitutions
+
 
 class VerifyTimerArtifact(_SystemdArtifact):
     """Render the persistent quarterly full-backup verification timer."""
@@ -169,7 +210,7 @@ class VerifyTimerArtifact(_SystemdArtifact):
 
 
 class NightlyServiceArtifact(_SystemdArtifact):
-    """Render the nightly eval suites and the build box's third challenger line."""
+    """Render the suites in one undashed command, then the build box's challenger."""
 
     name = "gideon-eval-nightly-service"
     relative_path = "systemd/gideon-eval-nightly.service"
@@ -182,6 +223,7 @@ class NightlyServiceArtifact(_SystemdArtifact):
 
     def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
         substitutions = dict(super()._substitutions(inputs))
+        substitutions["suite_flags"] = "".join(f" --slice {name}" for name in NIGHTLY_SUITES)
         substitutions["challenger_line"] = (
             f"ExecStart=-/usr/bin/python3 -m gideon {NIGHTLY_CHALLENGER_COMMAND}\n"
             if inputs.build_box
@@ -227,4 +269,109 @@ class ProposalsTallyTimerArtifact(_SystemdArtifact):
     def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
         substitutions = dict(super()._substitutions(inputs))
         substitutions["calendar"] = _calendar_with_zone(PROPOSALS_TALLY_CALENDAR, inputs)
+        return substitutions
+
+
+class UpstreamWatchServiceArtifact(_SystemdArtifact):
+    """Render the weekly upstream observation service on every host."""
+
+    name = "gideon-upstream-watch-service"
+    relative_path = "systemd/gideon-upstream-watch.service"
+    template_paths = (_UPSTREAM_WATCH_SERVICE_TEMPLATE,)
+
+
+class UpstreamWatchTimerArtifact(_SystemdArtifact):
+    """Render the persistent office-zoned upstream watch timer."""
+
+    name = "gideon-upstream-watch-timer"
+    relative_path = "systemd/gideon-upstream-watch.timer"
+    template_paths = (_UPSTREAM_WATCH_TIMER_TEMPLATE,)
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["calendar"] = _calendar_with_zone(UPSTREAM_WATCH_CALENDAR, inputs)
+        return substitutions
+
+
+class ArchivePushServiceArtifact(_SystemdArtifact):
+    """Render the build box's source-archive push service."""
+
+    name = "gideon-archive-push-service"
+    relative_path = "systemd/gideon-archive-push.service"
+    template_paths = (_ARCHIVE_PUSH_SERVICE_TEMPLATE,)
+
+    def applies(self, inputs: RenderInputs) -> bool:
+        return inputs.build_box
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["timeout_start_seconds"] = str(ARCHIVE_PUSH_TIMEOUT_START_SECONDS)
+        return substitutions
+
+
+class ArchivePushTimerArtifact(_SystemdArtifact):
+    """Render the build box's persistent office-zoned archive push timer."""
+
+    name = "gideon-archive-push-timer"
+    relative_path = "systemd/gideon-archive-push.timer"
+    template_paths = (_ARCHIVE_PUSH_TIMER_TEMPLATE,)
+
+    def applies(self, inputs: RenderInputs) -> bool:
+        return inputs.build_box
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["calendar"] = _calendar_with_zone(ARCHIVE_PUSH_CALENDAR, inputs)
+        return substitutions
+
+
+class RetentionSweepServiceArtifact(_SystemdArtifact):
+    """Render the nightly chat, upload, and feedback sweep on every host."""
+
+    name = "gideon-retention-sweep-service"
+    relative_path = "systemd/gideon-retention-sweep.service"
+    template_paths = (_RETENTION_SWEEP_SERVICE_TEMPLATE,)
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["timeout_start_seconds"] = str(RETENTION_SWEEP_TIMEOUT_START_SECONDS)
+        return substitutions
+
+
+class RetentionSweepTimerArtifact(_SystemdArtifact):
+    """Render the persistent office-zoned retention sweep timer."""
+
+    name = "gideon-retention-sweep-timer"
+    relative_path = "systemd/gideon-retention-sweep.timer"
+    template_paths = (_RETENTION_SWEEP_TIMER_TEMPLATE,)
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["calendar"] = _calendar_with_zone(RETENTION_SWEEP_CALENDAR, inputs)
+        return substitutions
+
+
+class AnnouncementsSyncServiceArtifact(_SystemdArtifact):
+    """Render the announcement reconciliation service on every host."""
+
+    name = "gideon-announcements-sync-service"
+    relative_path = "systemd/gideon-announcements-sync.service"
+    template_paths = (_ANNOUNCEMENTS_SYNC_SERVICE_TEMPLATE,)
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["timeout_start_seconds"] = str(ANNOUNCEMENTS_SYNC_TIMEOUT_START_SECONDS)
+        return substitutions
+
+
+class AnnouncementsSyncTimerArtifact(_SystemdArtifact):
+    """Render the office-zoned timer that syncs announcements every minute."""
+
+    name = "gideon-announcements-sync-timer"
+    relative_path = "systemd/gideon-announcements-sync.timer"
+    template_paths = (_ANNOUNCEMENTS_SYNC_TIMER_TEMPLATE,)
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["calendar"] = _calendar_with_zone(ANNOUNCEMENTS_SYNC_CALENDAR, inputs)
         return substitutions

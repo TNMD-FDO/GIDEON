@@ -1,16 +1,31 @@
 """Truth tables for install-time preflight and egress checks."""
 
 import dataclasses
+import json
 import os
+import re
 import shlex
 import subprocess
 import unittest
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
+from fractions import Fraction
 from pathlib import Path
 from typing import ClassVar, Self, cast
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
-from gideon.host.checks import CHECKS, PreflightContext, Severity, format_gb, services
+from gideon.host import cotenants, gpus, nogpu, prometheus, worker
+from gideon.host.checks import (
+    CHECKS,
+    MEBIBYTE,
+    CheckReport,
+    PreflightContext,
+    Severity,
+    capacity,
+    format_gb,
+    meminfo_kb,
+    services,
+)
 from gideon.host.checks.artifacts import (
     DriverTestedCheck,
     HardwareProfileCheck,
@@ -19,25 +34,64 @@ from gideon.host.checks.artifacts import (
 )
 from gideon.host.checks.capacity import (
     DATA_DF_ARGV,
+    GPU_MEMORY_CARD_ARGV,
+    GPU_MEMORY_CONTAINERS_ARGV,
+    GPU_MEMORY_FLAG,
+    GPU_MEMORY_PROCESS_ARGV,
+    HOST_MEMORY_FLOOR_FRACTION,
+    MEMORY_LOW_QUERY,
     DataVolumeCheck,
+    GpuMemoryCheck,
+    HostMemoryCheck,
+    LowReader,
+    LowReading,
     parse_size_and_available,
+    read_prometheus_low,
+    read_promoted_bytes,
 )
 from gideon.host.checks.network import (
+    DOCKER_NETWORK_TIMEOUT_SECONDS,
+    GETENT_TIMEOUT_SECONDS,
+    NETWORK_LS_ARGV,
+    PROBE_RETRY_WAIT_SECONDS,
     PROBE_TIMEOUT_SECONDS,
+    DockerNetworksCheck,
     EgressCheck,
     HostnameCheck,
     NtpCheck,
     PortsCheck,
+    network_inspect_argv,
 )
 from gideon.host.checks.services import BackupSshCheck, LdapCheck, SmtpCheck
+from gideon.host.corpus.lockfile import (
+    SCHEMA_VERSION,
+    Lockfile,
+    SourcePin,
+    load_lockfile,
+)
 from gideon.host.courts import Court, CourtMap, CourtSource
 from gideon.host.egress import EgressAllowlist, EgressGroup, EgressHost
+from gideon.host.index import reserve
 from gideon.host.ldap import ldapsearch_argv
 from gideon.host.lock import load_host_lock
-from gideon.host.models import GIGABYTE, load_models_lock
-from gideon.host.site import load_site, render_errors
+from gideon.host.models import (
+    GIGABYTE,
+    AdmittedCard,
+    ModelPin,
+    ModelsLock,
+    load_models_lock,
+)
+from gideon.host.prometheus import PROMETHEUS_QUERY_PATH, PROMETHEUS_TIMEOUT_SECONDS
+from gideon.host.render.services.prometheus import PROMETHEUS_LOOPBACK_ADDRESS
+from gideon.host.render.worker import PIPELINE_VERSION
+from gideon.host.site import SiteConfig, load_site, render_errors
 from gideon.host.sshtarget import BACKUP_PROBE_SHA256
+from gideon.host.steps.nvidia import _LOADED_VERSION
 from gideon.host.sysio import Command, PathLike
+from tools.exportboundary import absent_from_export
+
+ROOT = Path(__file__).resolve().parents[1]
+MEMINFO = "/proc/meminfo"
 
 _LOCK = load_host_lock("host.lock").lock
 assert _LOCK is not None
@@ -51,11 +105,11 @@ COURTS = CourtMap(
         file="courts-2099-01-02.csv.bz2",
         date="2099-01-02",
         sha256="f" * 64,
-        rows=5,
+        rows=7,
         levels={
             "scotus": 0,
-            "circuit": 1,
-            "district": 1,
+            "circuit": 2,
+            "district": 2,
             "state_supreme": 1,
             "state_appellate": 1,
             "other": 0,
@@ -63,12 +117,16 @@ COURTS = CourtMap(
     ),
     courts={
         "fx-circuit": Court("fx-circuit", "fx-circuit", None, "circuit", "Fictitious Circuit"),
+        "fx-circuit-alt": Court("fx-circuit-alt", "fx-circuit-alt", None, "circuit", "Fictitious Alternate Circuit"),
         "fx-district": Court("fx-district", "fx-circuit", "TN", "district", "Fictitious District"),
+        "fx-district-alt": Court("fx-district-alt", "fx-circuit", "TN", "district", "Fictitious Alternate District"),
         "fx-state": Court("fx-state", "fx-circuit", "TN", "state_supreme", "Fictitious Supreme Court"),
         "fx-app": Court("fx-app", "fx-circuit", "TN", "state_appellate", "Fictitious Appellate Court"),
         "fx-other": Court("fx-other", None, None, "other", "Fictitious Other Court"),
     },
 )
+LOCKFILE_LABEL = "corpus-2099-01-02"
+PREFLIGHT_LOCKFILES = Path(__file__).parent / "fixtures/preflight/lockfiles"
 
 SITE_TEMPLATE = """\
 office:
@@ -131,6 +189,7 @@ ALLOWLIST = EgressAllowlist(
             (EgressHost("b.example", "https://b.example/"),),
         ),
         EgressGroup("corpus", (EgressHost("c.example", "https://c.example/"),)),
+        EgressGroup("archive", (EgressHost("archive.example", "https://archive.example/"),)),
     ),
 )
 
@@ -242,8 +301,31 @@ def context(
     models=None,
     courts=None,
     *,
+    lockfile: Collection[str] | None = None,
     no_gpu: bool = False,
 ) -> PreflightContext:
+    corpus_lockfile = None
+    if lockfile is not None:
+        corpus_lockfile = Lockfile(
+            schema=SCHEMA_VERSION,
+            label=LOCKFILE_LABEL,
+            pipeline=PIPELINE_VERSION,
+            cut_at="2099-01-02T00:00:00Z",
+            reason="tranche",
+            sources={
+                "caselaw": SourcePin(
+                    snapshot_date="2099-01-02",
+                    base_url="https://example.test/",
+                    mirror_url=None,
+                    sidecar_sha256="f" * 64,
+                    files=0,
+                    bytes=0,
+                    index=(),
+                    entries=(),
+                    courts=tuple(sorted(lockfile)),
+                )
+            },
+        )
     return PreflightContext(
         host=host,
         lock=lock or LOCK,
@@ -251,6 +333,7 @@ def context(
         site=site or make_site(),
         egress=ALLOWLIST,
         courts=courts or COURTS,
+        lockfile=corpus_lockfile,
         no_gpu=no_gpu,
     )
 
@@ -279,15 +362,56 @@ class Registry(unittest.TestCase):
                 "ports",
                 "hostname",
                 "ntp",
+                "docker-networks",
                 "ldap",
                 "backup-ssh",
                 "smtp",
                 "data-volume",
+                "host-memory",
                 "jurisdiction",
                 "hardware-profile",
+                "gpu-memory",
                 "driver-tested",
                 "os-kernel",
             ],
+        )
+
+
+class SequenceHost(FakeHost):
+    """A FakeHost whose listed argvs answer their outcomes in turn, the last repeating."""
+
+    def __init__(
+        self,
+        *,
+        sequences: Mapping[tuple[str, ...], list[subprocess.CompletedProcess[str]]],
+        commands: Mapping[tuple[str, ...], subprocess.CompletedProcess[str]] | None = None,
+    ) -> None:
+        super().__init__(commands=commands)
+        self.sequences = {argv: list(outcomes) for argv, outcomes in sequences.items()}
+
+    def run(
+        self,
+        argv: Command,
+        *,
+        check: bool = False,
+        input: str | None = None,
+        cwd: PathLike | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        passthrough: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        outcomes = self.sequences.get(tuple(argv))
+        if outcomes:
+            self.calls.append(("run", tuple(argv)))
+            return outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+        return super().run(
+            argv,
+            check=check,
+            input=input,
+            cwd=cwd,
+            env=env,
+            timeout=timeout,
+            passthrough=passthrough,
         )
 
 
@@ -295,6 +419,13 @@ class Egress(unittest.TestCase):
     """The check probes both pre-install egress groups and the site's registry host."""
 
     REGISTRY_PROBE = probe_argv("https://ghcr.io/v2/")
+
+    def setUp(self) -> None:
+        self.sleeps: list[float] = []
+        self.check = EgressCheck(sleep=self.sleeps.append)
+
+    def probes(self, host: FakeHost, argv: tuple[str, ...]) -> int:
+        return host.calls.count(("run", argv))
 
     def outcomes(self, **returncodes: int) -> dict[tuple[str, ...], subprocess.CompletedProcess[str]]:
         codes = {"a": 0, "b": 0, "registry": 0}
@@ -307,8 +438,98 @@ class Egress(unittest.TestCase):
 
     def test_all_reachable_passes(self) -> None:
         host = FakeHost(commands=self.outcomes())
-        report = EgressCheck().run(context(host))
+        report = self.check.run(context(host))
         self.assertEqual(report.severity, Severity.PASS)
+
+    def test_no_first_miss_waits_for_nothing_and_reads_as_before(self) -> None:
+        host = FakeHost(commands=self.outcomes())
+        report = self.check.run(context(host))
+        self.assertEqual(report.detail, "all 3 required egress hosts responded")
+        self.assertEqual(self.sleeps, [])
+        for argv in self.outcomes():
+            self.assertEqual(self.probes(host, argv), 1)
+
+    def test_unanswered_host_answering_its_second_probe_passes_naming_it(self) -> None:
+        probe = probe_argv("https://a.example/")
+        commands = self.outcomes()
+        del commands[probe]
+        host = SequenceHost(
+            sequences={probe: [completed((), returncode=4), completed(())]},
+            commands=commands,
+        )
+        report = self.check.run(context(host))
+        self.assertEqual(report.severity, Severity.PASS, report.detail)
+        self.assertEqual(
+            report.detail,
+            "all 3 required egress hosts responded; "
+            "on a second probe: a.example (first no response)",
+        )
+        self.assertEqual(self.sleeps, [PROBE_RETRY_WAIT_SECONDS])
+        self.assertEqual(self.probes(host, probe), 2)
+        self.assertEqual(self.probes(host, probe_argv("https://b.example/")), 1)
+        self.assertEqual(self.probes(host, self.REGISTRY_PROBE), 1)
+        runs = [call[1] for call in host.calls if call[0] == "run"]
+        self.assertEqual(runs[-1], probe)
+
+    def test_twice_missed_host_refuses_naming_both_verdicts(self) -> None:
+        probe = probe_argv("https://a.example/")
+        commands = self.outcomes()
+        del commands[probe]
+        host = SequenceHost(
+            sequences={
+                probe: [
+                    completed((), returncode=4),
+                    completed((), returncode=8, stderr="  HTTP/1.1 403 Forbidden\n"),
+                ]
+            },
+            commands=commands,
+        )
+        report = self.check.run(context(host))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(
+            report.detail, "unreachable hosts: a.example (no response, then HTTP 403)"
+        )
+        self.assertEqual(self.probes(host, probe), 2)
+
+    def test_refuse_row_names_a_second_probe_answer_after_the_misses(self) -> None:
+        probe = probe_argv("https://a.example/")
+        commands = self.outcomes(b=4)
+        del commands[probe]
+        host = SequenceHost(
+            sequences={probe: [completed((), returncode=4), completed(())]},
+            commands=commands,
+        )
+        report = self.check.run(context(host))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(
+            report.detail,
+            "unreachable hosts: b.example (no response, then no response); "
+            "on a second probe: a.example (first no response)",
+        )
+        self.assertEqual(self.sleeps, [PROBE_RETRY_WAIT_SECONDS])
+
+    def test_no_host_is_probed_more_than_twice(self) -> None:
+        host = FakeHost(commands=self.outcomes(a=4, registry=5))
+        report = self.check.run(context(host))
+        self.assertEqual(
+            report.detail,
+            "unreachable hosts: a.example (no response, then no response), "
+            "ghcr.io (no response, then no response)",
+        )
+        self.assertEqual(self.sleeps, [PROBE_RETRY_WAIT_SECONDS])
+        self.assertEqual(self.probes(host, probe_argv("https://a.example/")), 2)
+        self.assertEqual(self.probes(host, self.REGISTRY_PROBE), 2)
+        self.assertEqual(self.probes(host, probe_argv("https://b.example/")), 1)
+
+    def test_host_answering_with_a_status_is_not_probed_again(self) -> None:
+        probe = probe_argv("https://a.example/")
+        commands = self.outcomes()
+        commands[probe] = completed((), returncode=8, stderr="  HTTP/1.1 403 Forbidden\n")
+        host = FakeHost(commands=commands)
+        report = self.check.run(context(host))
+        self.assertEqual(report.detail, "unreachable hosts: a.example (HTTP 403)")
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(self.probes(host, probe), 1)
 
     def test_auth_gated_registry_response_still_counts_as_reachable(self) -> None:
         """A 401 on the registry /v2/ endpoint proves the origin answered."""
@@ -318,7 +539,7 @@ class Egress(unittest.TestCase):
             (), returncode=8, stderr="  HTTP/1.1 401 Unauthorized\n"
         )
         host = FakeHost(commands=commands)
-        report = EgressCheck().run(context(host))
+        report = self.check.run(context(host))
         self.assertEqual(report.severity, Severity.PASS, report.detail)
 
     def test_wget_auth_failure_exit_counts_as_reachable(self) -> None:
@@ -327,7 +548,7 @@ class Egress(unittest.TestCase):
         commands = self.outcomes()
         commands[self.REGISTRY_PROBE] = completed((), returncode=6)
         host = FakeHost(commands=commands)
-        report = EgressCheck().run(context(host))
+        report = self.check.run(context(host))
         self.assertEqual(report.severity, Severity.PASS, report.detail)
 
     def test_declared_expected_status_counts_as_reachable_for_that_host_only(self) -> None:
@@ -357,7 +578,7 @@ class Egress(unittest.TestCase):
             courts=COURTS,
             no_gpu=False,
         )
-        report = EgressCheck().run(preflight_context)
+        report = self.check.run(preflight_context)
         self.assertEqual(report.severity, Severity.PASS, report.detail)
 
     def test_proxy_block_page_is_a_miss_naming_the_status(self) -> None:
@@ -368,14 +589,14 @@ class Egress(unittest.TestCase):
             (), returncode=8, stderr="  HTTP/1.1 403 Forbidden\n"
         )
         host = FakeHost(commands=commands)
-        report = EgressCheck().run(context(host))
+        report = self.check.run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
         self.assertIn("a.example", report.detail)
         self.assertIn("403", report.detail)
 
     def test_every_missed_host_is_named(self) -> None:
         host = FakeHost(commands=self.outcomes(a=4, b=5))
-        report = EgressCheck().run(context(host))
+        report = self.check.run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
         self.assertIn("a.example", report.detail)
         self.assertIn("b.example", report.detail)
@@ -384,9 +605,17 @@ class Egress(unittest.TestCase):
 
     def test_corpus_group_is_not_probed_pre_install(self) -> None:
         host = FakeHost(commands=self.outcomes())
-        EgressCheck().run(context(host))
+        self.check.run(context(host))
         probed = [call for call in host.calls if call[0] == "run"]
         self.assertNotIn(("run", probe_argv("https://c.example/")), probed)
+
+    def test_archive_group_is_not_probed_pre_install(self) -> None:
+        host = FakeHost(commands=self.outcomes())
+        report = self.check.run(context(host))
+        self.assertEqual(report.severity, Severity.PASS, report.detail)
+        probed = [call[1] for call in host.calls if call[0] == "run"]
+        self.assertCountEqual(probed, self.outcomes())
+        self.assertNotIn(probe_argv("https://archive.example/"), probed)
 
     def test_loopback_registry_is_probed_over_http(self) -> None:
         site = make_site(extra="registry: 127.0.0.1:5000\n")
@@ -398,7 +627,7 @@ class Egress(unittest.TestCase):
                 probe: completed(()),
             }
         )
-        report = EgressCheck().run(context(host, site=site))
+        report = self.check.run(context(host, site=site))
         self.assertEqual(report.severity, Severity.PASS, report.detail)
         self.assertIn(("run", probe), host.calls)
 
@@ -412,14 +641,14 @@ class Egress(unittest.TestCase):
                 probe: completed(()),
             }
         )
-        report = EgressCheck().run(context(host, site=site))
+        report = self.check.run(context(host, site=site))
         self.assertEqual(report.severity, Severity.PASS, report.detail)
         self.assertIn(("run", probe), host.calls)
 
     def test_proxy_auth_travels_by_wgetrc_never_argv(self) -> None:
         site = make_site(extra="egress_proxy: http://proxy.test:3128\n")
         host = FakeHost(files={"/etc/gideon/secrets/proxy_auth": "alice:s3cret\n"})
-        report = EgressCheck().run(context(host, site=site))
+        report = self.check.run(context(host, site=site))
         self.assertEqual(report.severity, Severity.REFUSE)  # probes unmapped -> misses
 
         writes = [call for call in host.calls if call[0] == "write_text"]
@@ -439,17 +668,39 @@ class Egress(unittest.TestCase):
                 if argv and argv[0] == "env":
                     self.assertTrue(argv[1].startswith("WGETRC=/run/"))
 
+        # Every probe gave no response, so each was sent twice with one argv.
+        wgets = [call[1] for call in host.calls if call[0] == "run"]
+        self.assertEqual(len(wgets), 6)
+        self.assertTrue(all(wgets.count(argv) == 2 for argv in wgets), wgets)
+        self.assertEqual(self.sleeps, [PROBE_RETRY_WAIT_SECONDS])
+
     def test_malformed_proxy_auth_refuses(self) -> None:
         host = FakeHost(files={"/etc/gideon/secrets/proxy_auth": "no-colon\n"})
-        report = EgressCheck().run(context(host))
+        report = self.check.run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
         self.assertIn("proxy_auth", report.detail + report.fix)
 
 
 class Ports(unittest.TestCase):
-    """Spec bug (c): free **or held by the expected owner**."""
+    """Required ports are free or held by marked GIDEON containers."""
 
     SS = ("ss", "-ltnp")
+
+    def proxy_host(
+        self, rows: Mapping[int, str], *, failed: Collection[int] = ()
+    ) -> FakeHost:
+        lines = "".join(
+            f'LISTEN 0 128 127.0.0.1:{port} 0.0.0.0:* '
+            f'users:(("docker-proxy",pid={port},fd=4))\n'
+            for port in rows
+        )
+        commands: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {
+            self.SS: completed(self.SS, lines)
+        }
+        for port, stdout in rows.items():
+            argv = cotenants.publish_ps_argv(port)
+            commands[argv] = completed(argv, stdout, 1 if port in failed else 0)
+        return FakeHost(commands=commands)
 
     def report(self, stdout: str, returncode: int = 0):
         host = FakeHost(commands={self.SS: completed(self.SS, stdout, returncode)})
@@ -460,68 +711,109 @@ class Ports(unittest.TestCase):
         self.assertEqual(report.severity, Severity.PASS)
 
     def test_expected_owners_pass(self) -> None:
-        docker = ("docker", "ps", "--filter", "publish=5000", "--format", "{{.Names}}")
-        prometheus_docker = ("docker", "ps", "--filter", "publish=9090", "--format", "{{.Names}}")
-        host = FakeHost(
-            commands={
-                self.SS: completed(
-                    self.SS,
-                    'LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:(("caddy",pid=2,fd=3))\n'
-                    'LISTEN 0 128 127.0.0.1:5000 0.0.0.0:* users:(("docker-proxy",pid=3,fd=4))\n',
-                ),
-                docker: completed(docker, "gideon-registry\n"),
-                prometheus_docker: completed(prometheus_docker, "gideon-prometheus-1\n"),
+        host = self.proxy_host(
+            {
+                443: "gideon-caddy-1\tgideon\n",
+                5000: "gideon-registry\t\n",
+                9090: "gideon-prometheus-1\tgideon\n",
             }
         )
         report = PortsCheck().run(context(host))
         self.assertEqual(report.severity, Severity.PASS, report.detail)
+        self.assertIn("443 held by container gideon-caddy-1 (project gideon)", report.detail)
+        self.assertIn("5000 held by container gideon-registry (no Compose project)", report.detail)
+        self.assertIn("9090 held by container gideon-prometheus-1 (project gideon)", report.detail)
+        for port in (443, 5000, 9090):
+            self.assertEqual(host.calls.count(("run", cotenants.publish_ps_argv(port))), 1)
 
     def test_prometheus_port_expected_owner_passes(self) -> None:
-        docker = ("docker", "ps", "--filter", "publish=9090", "--format", "{{.Names}}")
-        host = FakeHost(
-            commands={
-                self.SS: completed(
-                    self.SS,
-                    'LISTEN 0 128 127.0.0.1:9090 0.0.0.0:* users:(("docker-proxy",pid=4,fd=4))\n',
-                ),
-                docker: completed(docker, "gideon-prometheus-1\n"),
-            }
-        )
+        host = self.proxy_host({9090: "gideon-prometheus-1\tgideon\n"})
         report = PortsCheck().run(context(host))
         self.assertEqual(report.severity, Severity.PASS, report.detail)
 
     def test_prometheus_port_stranger_refuses(self) -> None:
-        docker = ("docker", "ps", "--filter", "publish=9090", "--format", "{{.Names}}")
-        host = FakeHost(
-            commands={
-                self.SS: completed(
-                    self.SS,
-                    'LISTEN 0 128 127.0.0.1:9090 0.0.0.0:* users:(("docker-proxy",pid=4,fd=4))\n',
-                ),
-                docker: completed(docker, "unexpected\n"),
-            }
-        )
+        host = self.proxy_host({9090: "other-app-monitor-1\tother-app\n"})
         report = PortsCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
-        self.assertIn("9090", report.detail)
-        self.assertIn("unexpected", report.detail)
+        self.assertEqual(report.detail, "port 9090 held by project other-app (other-app-monitor-1)")
 
     def test_docker_proxy_for_a_stranger_container_refuses(self) -> None:
-        """Spec bug (c): docker-proxy alone proves nothing — the owner must match."""
+        host = self.proxy_host({5000: "other-app-registry-1\tother-app\n"})
+        report = PortsCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(report.detail, "port 5000 held by project other-app (other-app-registry-1)")
 
-        docker = ("docker", "ps", "--filter", "publish=5000", "--format", "{{.Names}}")
-        host = FakeHost(
-            commands={
-                self.SS: completed(
-                    self.SS,
-                    'LISTEN 0 128 127.0.0.1:5000 0.0.0.0:* users:(("docker-proxy",pid=3,fd=4))\n',
-                ),
-                docker: completed(docker, "shady\n"),
-            }
+    def test_unmarked_container_named_with_caddy_refuses(self) -> None:
+        host = self.proxy_host({443: "other-app-caddy-1\tother-app\n"})
+        report = PortsCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(report.detail, "port 443 held by project other-app (other-app-caddy-1)")
+        self.assertIn("publish the container on another port", report.fix)
+
+    def test_unlabelled_container_named_with_caddy_refuses(self) -> None:
+        host = self.proxy_host({443: "other-app-caddy-1\t\n"})
+        report = PortsCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(report.detail, "port 443 held by no Compose project (other-app-caddy-1)")
+
+    def test_marked_project_passes_with_any_container_name(self) -> None:
+        host = self.proxy_host({443: "container\tgideon-ci\n"})
+        report = PortsCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.PASS)
+        self.assertIn("443 held by container container (project gideon-ci)", report.detail)
+
+    def test_two_publishing_containers_pass_and_name_each_when_marked(self) -> None:
+        host = self.proxy_host({443: "container-one\tgideon\ncontainer-two\tgideon-ci\n"})
+        report = PortsCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.PASS)
+        self.assertIn("container container-one (project gideon)", report.detail)
+        self.assertIn("container container-two (project gideon-ci)", report.detail)
+
+    def test_two_publishing_containers_refuse_only_unmarked_holder(self) -> None:
+        host = self.proxy_host({443: "gideon-caddy-1\tgideon\nother-app-ingress-1\tother-app\n"})
+        report = PortsCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(report.detail, "port 443 held by project other-app (other-app-ingress-1)")
+
+    def test_failed_docker_read_refuses_with_repair(self) -> None:
+        host = self.proxy_host({443: "gideon-caddy-1\tgideon\n"}, failed=(443,))
+        report = PortsCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(
+            report.detail,
+            "port 443 held by docker-proxy, and docker ps could not list the container publishing it",
+        )
+        self.assertIn("Repair docker ps", report.fix)
+
+    def test_empty_docker_read_refuses_with_repair(self) -> None:
+        host = self.proxy_host({443: ""})
+        report = PortsCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(
+            report.detail,
+            "port 443 held by docker-proxy, and no running container publishes it",
+        )
+        self.assertIn("Repair docker ps", report.fix)
+
+    def test_bare_caddy_process_refuses(self) -> None:
+        report = self.report(
+            'LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:(("caddy",pid=2,fd=3))\n'
+        )
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(report.detail, "port 443 held by caddy")
+
+    def test_mixed_holder_kinds_keep_both_fixes(self) -> None:
+        host = self.proxy_host({443: ""})
+        host.commands[self.SS] = completed(
+            self.SS,
+            'LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:(("docker-proxy",pid=2,fd=3))\n'
+            'LISTEN 0 128 0.0.0.0:5000 0.0.0.0:* users:(("python3",pid=3,fd=4))\n',
         )
         report = PortsCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
-        self.assertIn("shady", report.detail)
+        self.assertIn("port 5000 held by python3", report.detail)
+        self.assertIn("Stop the process or container", report.fix)
+        self.assertIn("Repair docker ps", report.fix)
 
     def test_unexpected_holder_refuses_and_is_named(self) -> None:
         report = self.report(
@@ -535,6 +827,276 @@ class Ports(unittest.TestCase):
     def test_ss_failure_refuses(self) -> None:
         report = self.report("", returncode=1)
         self.assertEqual(report.severity, Severity.REFUSE)
+
+
+class DockerNetworks(unittest.TestCase):
+    """Docker network subnets are judged against named site hosts and LAN ranges."""
+
+    ADDRESSES: Mapping[str, tuple[str, ...]] = {
+        "gideon.test": ("198.51.100.10",),
+        "ad.test": ("198.51.100.11",),
+        "nas.test": ("198.51.100.12",),
+        "smtp.test": ("198.51.100.13",),
+        "registry.test": ("198.51.100.14",),
+        "proxy.test": ("198.51.100.15",),
+    }
+
+    class TimedHost(FakeHost):
+        """Record each bound and expire one chosen command."""
+
+        def __init__(
+            self,
+            commands: Mapping[tuple[str, ...], subprocess.CompletedProcess[str]],
+            expire: tuple[str, ...] | None = None,
+        ) -> None:
+            super().__init__(commands=commands)
+            self.expire = expire
+            self.timeouts: list[tuple[tuple[str, ...], float | None]] = []
+
+        def run(
+            self,
+            argv: Command,
+            *,
+            check: bool = False,
+            input: str | None = None,
+            cwd: PathLike | None = None,
+            env: Mapping[str, str] | None = None,
+            timeout: float | None = None,
+            passthrough: bool = False,
+        ) -> subprocess.CompletedProcess[str]:
+            command = tuple(argv)
+            self.timeouts.append((command, timeout))
+            if command == self.expire:
+                assert timeout is not None
+                raise subprocess.TimeoutExpired(command, timeout)
+            return super().run(
+                argv,
+                check=check,
+                input=input,
+                cwd=cwd,
+                env=env,
+                timeout=timeout,
+                passthrough=passthrough,
+            )
+
+    def network_host(
+        self,
+        rows: tuple[str, ...] = ("shared\tother\t203.0.113.0/24",),
+        *,
+        addresses: Mapping[str, tuple[str, ...]] | None = None,
+        unresolved: Collection[str] = (),
+        proxy: bool = False,
+        listing_code: int = 0,
+        inspect_code: int = 0,
+    ) -> tuple[FakeHost, SiteConfig]:
+        extra = "registry: registry.test/example\n"
+        if proxy:
+            extra += "egress_proxy: http://proxy.test:3128\n"
+        site = make_site(extra=extra)
+        ids = tuple(f"network-{index}" for index in range(len(rows)))
+        commands: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {
+            NETWORK_LS_ARGV: completed(
+                NETWORK_LS_ARGV, "".join(f"{network_id}\n" for network_id in ids), listing_code
+            )
+        }
+        if ids:
+            argv = network_inspect_argv(ids)
+            commands[argv] = completed(argv, "".join(f"{row}\n" for row in rows), inspect_code)
+        answers = dict(self.ADDRESSES)
+        if addresses is not None:
+            answers.update(addresses)
+        for host, values in answers.items():
+            argv = ("getent", "ahosts", host)
+            stdout = "".join(f"{value} STREAM {host}\n" for value in values)
+            commands[argv] = completed(argv, stdout, 2 if host in unresolved else 0)
+        return FakeHost(commands=commands), site
+
+    def report(
+        self,
+        rows: tuple[str, ...],
+        *,
+        addresses: Mapping[str, tuple[str, ...]] | None = None,
+        unresolved: Collection[str] = (),
+        proxy: bool = False,
+        listing_code: int = 0,
+        inspect_code: int = 0,
+    ) -> tuple[CheckReport, FakeHost]:
+        host, site = self.network_host(
+            rows,
+            addresses=addresses,
+            unresolved=unresolved,
+            proxy=proxy,
+            listing_code=listing_code,
+            inspect_code=inspect_code,
+        )
+        return DockerNetworksCheck().run(context(host, site=site)), host
+
+    def assert_read_fix(self, report: CheckReport, command: str) -> None:
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn(f"Repair docker network {command}", report.fix)
+
+    def assert_bounds(self, host: TimedHost) -> None:
+        for argv, timeout in host.timeouts:
+            if argv[:2] == ("getent", "ahosts"):
+                expected = GETENT_TIMEOUT_SECONDS
+            else:
+                self.assertEqual(argv[:2], ("docker", "network"))
+                expected = DOCKER_NETWORK_TIMEOUT_SECONDS
+            self.assertEqual(timeout, expected, argv)
+
+    def test_relay_cover_names_network_project_and_key_without_addresses(self) -> None:
+        subnet = "198.51.100.13/32"
+        address = self.ADDRESSES["smtp.test"][0]
+        report, _ = self.report((f"relay-bridge\ttranscribe\t{subnet}",))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("relay-bridge (project transcribe) covers", report.detail)
+        self.assertIn("alerts.smtp.host", report.detail)
+        for value in (
+            subnet,
+            "192.0.2.0/24",
+            address,
+            *(item for values in self.ADDRESSES.values() for item in values),
+        ):
+            self.assertNotIn(value, report.detail)
+            self.assertNotIn(value, report.fix)
+
+    def test_cover_without_label_names_no_compose_project(self) -> None:
+        report, _ = self.report(("bridge\t\t198.51.100.0/24",))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("bridge (no Compose project)", report.detail)
+
+    def test_directory_host_checks_all_three_addresses(self) -> None:
+        addresses = {
+            "ad.test": ("203.0.113.10", "198.51.100.11", "203.0.113.11")
+        }
+        report, _ = self.report(
+            ("directory-bridge\tother\t198.51.100.11/32",), addresses=addresses
+        )
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("auth.ldap.host", report.detail)
+
+    def test_gideon_project_is_named_on_cover(self) -> None:
+        report, _ = self.report(("gideon-bridge\tgideon\t198.51.100.10/32",))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("gideon-bridge (project gideon)", report.detail)
+
+    def test_lan_range_overlap_names_its_index(self) -> None:
+        report, _ = self.report(("lan-bridge\tother\t192.0.2.128/25",))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("lan_cidrs[0]", report.detail)
+
+    def test_unresolved_host_keeps_pass_text(self) -> None:
+        rows = ("clear\tother\t203.0.113.0/24",)
+        resolved, _ = self.report(rows)
+        unresolved, _ = self.report(rows, unresolved=("smtp.test",))
+        self.assertEqual(resolved.severity, Severity.PASS)
+        self.assertEqual(unresolved.severity, Severity.PASS)
+        self.assertEqual(unresolved.detail, resolved.detail)
+
+    def test_failed_listing_refuses_with_read_fix(self) -> None:
+        report, _ = self.report((), listing_code=127)
+        self.assert_read_fix(report, "ls")
+
+    def test_failed_inspect_refuses_with_read_fix(self) -> None:
+        report, _ = self.report(("clear\tother\t203.0.113.0/24",), inspect_code=1)
+        self.assert_read_fix(report, "inspect")
+
+    def test_inspect_line_with_too_few_tabs_refuses(self) -> None:
+        report, _ = self.report(("broken\tother",))
+        self.assert_read_fix(report, "inspect")
+
+    def test_inspect_line_with_bad_subnet_refuses(self) -> None:
+        report, _ = self.report(("broken\tother\tnot-a-subnet",))
+        self.assert_read_fix(report, "inspect")
+
+    def test_host_and_none_networks_without_subnets_pass(self) -> None:
+        report, _ = self.report(("host\t\t", "none\t\t"))
+        self.assertEqual(report.severity, Severity.PASS, report.detail)
+        self.assertIn("2 Docker networks", report.detail)
+
+    def test_ipv6_subnet_does_not_cover_ipv4_addresses(self) -> None:
+        report, _ = self.report(("ipv6\tother\t2001:db8::/64",))
+        self.assertEqual(report.severity, Severity.PASS, report.detail)
+
+    def test_proxy_host_is_resolved_and_judged_when_set(self) -> None:
+        report, host = self.report(
+            ("proxy-bridge\tother\t203.0.113.0/24",),
+            proxy=True,
+            addresses={"proxy.test": ("203.0.113.15",)},
+        )
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("egress_proxy", report.detail)
+        self.assertEqual(host.calls.count(("run", ("getent", "ahosts", "proxy.test"))), 1)
+
+    def test_proxy_host_is_not_resolved_when_unset(self) -> None:
+        report, host = self.report(("clear\tother\t203.0.113.0/24",))
+        self.assertEqual(report.severity, Severity.PASS)
+        self.assertNotIn(("run", ("getent", "ahosts", "proxy.test")), host.calls)
+
+    def test_registry_host_is_judged(self) -> None:
+        report, host = self.report(
+            ("registry-bridge\tother\t203.0.113.0/24",),
+            addresses={"registry.test": ("203.0.113.14",)},
+        )
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("covers registry", report.detail)
+        self.assertEqual(host.calls.count(("run", ("getent", "ahosts", "registry.test"))), 1)
+
+    def test_two_keys_on_one_host_resolve_once_and_both_are_named(self) -> None:
+        host, site = self.network_host(("shared\tother\t198.51.100.11/32",))
+        smtp = dataclasses.replace(site.alerts.smtp, host="ad.test")
+        site = dataclasses.replace(site, alerts=dataclasses.replace(site.alerts, smtp=smtp))
+        report = DockerNetworksCheck().run(context(host, site=site))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("auth.ldap.host", report.detail)
+        self.assertIn("alerts.smtp.host", report.detail)
+        self.assertEqual(host.calls.count(("run", ("getent", "ahosts", "ad.test"))), 1)
+
+    def test_empty_listing_passes_without_inspect(self) -> None:
+        report, host = self.report(())
+        self.assertEqual(report.severity, Severity.PASS)
+        self.assertIn("0 Docker networks", report.detail)
+        self.assertFalse(
+            any(
+                call[0] == "run"
+                and isinstance(call[1], tuple)
+                and call[1][:3] == ("docker", "network", "inspect")
+                for call in host.calls
+            )
+        )
+
+    def test_clear_network_reports_judged_counts(self) -> None:
+        report, _ = self.report(("clear\tother\t203.0.113.0/24",))
+        self.assertEqual(report.severity, Severity.PASS)
+        self.assertIn("1 Docker networks", report.detail)
+        self.assertIn("5 site hosts", report.detail)
+        self.assertIn("1 LAN ranges", report.detail)
+
+    def test_expired_listing_refuses_with_bound_and_read_fix(self) -> None:
+        base, site = self.network_host(("clear\tother\t203.0.113.0/24",))
+        host = self.TimedHost(base.commands, NETWORK_LS_ARGV)
+        report = DockerNetworksCheck().run(context(host, site=site))
+        self.assert_read_fix(report, "ls")
+        self.assertIn("timed out", report.detail)
+        self.assert_bounds(host)
+
+    def test_expired_inspect_refuses_with_bound_and_read_fix(self) -> None:
+        base, site = self.network_host(("clear\tother\t203.0.113.0/24",))
+        argv = network_inspect_argv(("network-0",))
+        host = self.TimedHost(base.commands, argv)
+        report = DockerNetworksCheck().run(context(host, site=site))
+        self.assert_read_fix(report, "inspect")
+        self.assertIn("timed out", report.detail)
+        self.assert_bounds(host)
+
+    def test_expired_lookup_keeps_pass_text_and_all_bounds(self) -> None:
+        base, site = self.network_host(("clear\tother\t203.0.113.0/24",))
+        passing = DockerNetworksCheck().run(context(base, site=site))
+        host = self.TimedHost(base.commands, ("getent", "ahosts", "smtp.test"))
+        report = DockerNetworksCheck().run(context(host, site=site))
+        self.assertEqual(report.severity, Severity.PASS)
+        self.assertEqual(report.detail, passing.detail)
+        self.assert_bounds(host)
 
 
 class Hostname(unittest.TestCase):
@@ -580,8 +1142,14 @@ class DataVolume(unittest.TestCase):
     def test_one_byte_below_floor_refuses_with_raw_and_rounded_size(self) -> None:
         floor = MODELS.profiles[0].requires.data_volume_gb * GIGABYTE
         size = floor - 1
-        report = DataVolumeCheck().run(context(self.host(size)))
+        reader = mock.Mock(return_value=reserve.PromotedReading(1))
+        report = DataVolumeCheck(reader=reader).run(context(self.host(size)))
+        reader.assert_not_called()
         self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(report.detail, f"/data is {size} bytes ({format_gb(size)}), profile requires a {MODELS.profiles[0].requires.data_volume_gb} GB data volume")
+        self.assertEqual(report.fix,
+            f"Provide a data volume of at least {MODELS.profiles[0].requires.data_volume_gb} GB at /data, or set "
+            "hardware_profile in /etc/gideon/site.yaml to a profile this host satisfies, then re-run preflight.")
         self.assertIn(f"{size} bytes", report.detail)
         self.assertIn(format_gb(size), report.detail)
         self.assertIn(f"{MODELS.profiles[0].requires.data_volume_gb} GB", report.detail)
@@ -592,8 +1160,15 @@ class DataVolume(unittest.TestCase):
     def test_at_floor_passes_with_size_free_bytes_and_floor(self) -> None:
         floor = MODELS.profiles[0].requires.data_volume_gb * GIGABYTE
         available = 123 * GIGABYTE
-        report = DataVolumeCheck().run(context(self.host(floor, available)))
+        host = self.host(floor, available)
+        reader = mock.Mock(return_value=reserve.PromotedReading(None, "no promoted generation"))
+        report = DataVolumeCheck(reader=reader).run(context(host))
+        reader.assert_called_once_with(host)
         self.assertEqual(report.severity, Severity.PASS, report.detail)
+        self.assertEqual(report.detail,
+            f"/data size {format_gb(floor)}, {format_gb(available)} free; profile requires a "
+            f"{MODELS.profiles[0].requires.data_volume_gb} GB data volume; reserve skipped: no promoted generation")
+        self.assertEqual(report.fix, "")
         self.assertIn(format_gb(floor), report.detail)
         self.assertIn(format_gb(available), report.detail)
         self.assertIn(str(MODELS.profiles[0].requires.data_volume_gb), report.detail)
@@ -617,11 +1192,74 @@ class DataVolume(unittest.TestCase):
         floor = MODELS.profiles[0].requires.data_volume_gb * GIGABYTE
         size = floor - 1
         host = self.host(size)
-        report = DataVolumeCheck().run(context(host, no_gpu=True))
+        reader = mock.Mock(return_value=reserve.PromotedReading(1))
+        report = DataVolumeCheck(reader=reader).run(context(host, no_gpu=True))
+        reader.assert_not_called()
         self.assertEqual(report.severity, Severity.PASS, report.detail)
+        self.assertEqual(report.detail,
+            f"skipped: no-GPU host; /data size {format_gb(size)}, {format_gb(10_000)} free; data-volume floor is not judged")
         self.assertIn("skipped: no-GPU host", report.detail)
         self.assertIn(format_gb(size), report.detail)
         self.assertEqual(report.fix, "")
+
+    def test_unreadable_promoted_bytes_keep_the_size_verdict_and_name_the_reason(self) -> None:
+        floor = MODELS.profiles[0].requires.data_volume_gb * GIGABYTE
+        reader = mock.Mock(return_value=reserve.PromotedReading(None, "fictitious record unavailable"))
+        report = DataVolumeCheck(reader=reader).run(context(self.host(floor)))
+        self.assertEqual(report.severity, Severity.PASS)
+        self.assertTrue(report.detail.endswith("reserve skipped: fictitious record unavailable"))
+        self.assertEqual(report.fix, "")
+
+    def test_below_the_alert_line_warns_even_below_the_build_line_and_names_both(self) -> None:
+        floor = MODELS.profiles[0].requires.data_volume_gb * GIGABYTE
+        promoted = 8 * GIGABYTE
+        for available in (0, 9 * GIGABYTE, 16 * GIGABYTE - 1):
+            with self.subTest(available=available):
+                reader = mock.Mock(return_value=reserve.PromotedReading(promoted))
+                report = DataVolumeCheck(reader=reader).run(context(self.host(floor, available)))
+                self.assertEqual(report.severity, Severity.WARN)
+                self.assertIn(f"/data size {format_gb(floor)}, {format_gb(available)} free", report.detail)
+                self.assertIn(f"profile requires a {MODELS.profiles[0].requires.data_volume_gb} GB data volume", report.detail)
+                self.assertIn(reserve.describe(reserve.judge(available, promoted)), report.detail)
+                self.assertIn(f"Free space under /data as {reserve.RUNBOOK_ROW} says", report.fix)
+                self.assertIn("old drill or staging directories", report.fix)
+                self.assertIn("retention", report.fix)
+                self.assertIn(capacity.report.command("preflight"), report.fix)
+
+    def test_at_or_above_the_alert_line_passes_with_both_lines(self) -> None:
+        floor = MODELS.profiles[0].requires.data_volume_gb * GIGABYTE
+        promoted = 8 * GIGABYTE
+        for available in (16 * GIGABYTE, 17 * GIGABYTE):
+            with self.subTest(available=available):
+                reader = mock.Mock(return_value=reserve.PromotedReading(promoted))
+                report = DataVolumeCheck(reader=reader).run(context(self.host(floor, available)))
+                self.assertEqual(report.severity, Severity.PASS)
+                self.assertIn(reserve.describe(reserve.judge(available, promoted)), report.detail)
+                self.assertEqual(report.fix, "")
+
+    def test_default_reader_skips_a_failed_psql_read_with_its_reason(self) -> None:
+        floor = MODELS.profiles[0].requires.data_volume_gb * GIGABYTE
+        host = self.host(floor)
+        argv = tuple(worker.psql_argv("/etc/gideon/rendered"))
+        host.commands[argv] = subprocess.CompletedProcess(argv, 3, "[]", "private diagnostic")
+        report = DataVolumeCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.PASS)
+        self.assertTrue(report.detail.endswith("reserve skipped: promoted generation read failed (exit 3)"))
+        self.assertNotIn("private diagnostic", report.detail + report.fix)
+        self.assertEqual(host.calls.count(("run", argv)), 1)
+
+    def test_default_reader_returns_no_generation_or_the_sum_across_collections(self) -> None:
+        argv = tuple(worker.psql_argv("/etc/gideon/rendered"))
+        for rows, expected in (
+            ([], reserve.PromotedReading(None, "no promoted generation")),
+            ([{"gen_id": "fictitious-live-a", "collection": "caselaw", "bytes": 7},
+              {"gen_id": "fictitious-live-b", "collection": "authorities", "bytes": 14}],
+             reserve.PromotedReading(21)),
+        ):
+            with self.subTest(rows=rows):
+                host = FakeHost(commands={argv: completed(argv, json.dumps(rows))})
+                self.assertEqual(read_promoted_bytes(host), expected)
+                self.assertEqual(host.calls, [("run", argv)])
 
     def test_lifted_df_parser_reads_the_last_measurement_row(self) -> None:
         self.assertEqual(parse_size_and_available(" Size Avail\n123 45\n"), (123, 45))
@@ -630,6 +1268,252 @@ class DataVolume(unittest.TestCase):
         for output in ("", "Size Avail\n", "Size Avail\n1 two\n", "Size Avail\n-1 2\n"):
             with self.subTest(output=output):
                 self.assertIsNone(parse_size_and_available(output))
+
+
+class MeminfoParser(unittest.TestCase):
+    def test_reads_both_kilobyte_fields(self) -> None:
+        output = "  MemTotal:\t12345 kB\nMemAvailable: 6789 kB\n"
+        self.assertEqual(meminfo_kb(output, "MemTotal"), 12345)
+        self.assertEqual(meminfo_kb(output, "MemAvailable"), 6789)
+
+    def test_absent_or_malformed_field_is_unreadable(self) -> None:
+        for output in ("MemFree: 12 kB\n", "MemAvailable: unknown kB\n", "MemAvailable: 12 MB\n"):
+            with self.subTest(output=output):
+                self.assertIsNone(meminfo_kb(output, "MemAvailable"))
+
+
+def prepared_low(reading: LowReading) -> LowReader:
+    def read() -> LowReading:
+        return reading
+
+    return read
+
+
+class HostMemory(unittest.TestCase):
+    TOTAL_KB = 10_000_000
+    FLOOR_BYTES = int(TOTAL_KB * 1024 * HOST_MEMORY_FLOOR_FRACTION)
+
+    def host(self, available_kb: int) -> FakeHost:
+        return FakeHost(
+            files={MEMINFO: f"MemTotal: {self.TOTAL_KB} kB\nMemAvailable: {available_kb} kB\n"}
+        )
+
+    def test_current_reading_below_warns_and_above_passes_with_figures(self) -> None:
+        for available_kb, expected in ((1_000_000, Severity.WARN), (4_000_000, Severity.PASS)):
+            with self.subTest(available_kb=available_kb):
+                host = self.host(available_kb)
+                low = self.FLOOR_BYTES + 1
+                report = HostMemoryCheck(prepared_low(LowReading(low))).run(context(host))
+                self.assertEqual(report.severity, expected, report.detail)
+                self.assertIn(format_gb(available_kb * 1024), report.detail)
+                self.assertIn(format_gb(low), report.detail)
+                self.assertIn("at its fourteen-day low on Prometheus", report.detail)
+                self.assertIn(format_gb(self.FLOOR_BYTES), report.detail)
+                self.assertIn(format_gb(self.TOTAL_KB * 1024), report.detail)
+                self.assertEqual(host.calls, [("read_text", MEMINFO)])
+                if expected is Severity.WARN:
+                    self.assertIn("the current reading is below", report.detail)
+                    self.assertIn("container-memory panel", report.fix)
+                else:
+                    self.assertEqual(report.fix, "")
+
+    def test_fourteen_day_low_below_warns_while_current_is_above(self) -> None:
+        low = self.FLOOR_BYTES - 1
+        report = HostMemoryCheck(prepared_low(LowReading(low))).run(context(self.host(4_000_000)))
+        self.assertEqual(report.severity, Severity.WARN, report.detail)
+        self.assertIn("the fourteen-day low is below", report.detail)
+        self.assertIn("at its fourteen-day low on Prometheus", report.detail)
+        self.assertIn(format_gb(low), report.detail)
+        self.assertIn(format_gb(self.FLOOR_BYTES), report.detail)
+
+    def test_both_readings_below_name_both(self) -> None:
+        report = HostMemoryCheck(prepared_low(LowReading(self.FLOOR_BYTES - 1))).run(
+            context(self.host(1_000_000))
+        )
+        self.assertEqual(report.severity, Severity.WARN, report.detail)
+        self.assertIn("both readings are below", report.detail)
+
+    def test_low_one_byte_either_side_of_floor(self) -> None:
+        for low, expected in (
+            (self.FLOOR_BYTES - 1, Severity.WARN),
+            (self.FLOOR_BYTES, Severity.PASS),
+            (self.FLOOR_BYTES + 1, Severity.PASS),
+        ):
+            with self.subTest(low=low):
+                report = HostMemoryCheck(prepared_low(LowReading(low))).run(context(self.host(4_000_000)))
+                self.assertEqual(report.severity, expected, report.detail)
+
+    def test_each_missing_low_reason_follows_current_reading(self) -> None:
+        address = PROMETHEUS_LOOPBACK_ADDRESS
+        reasons = (
+            f"Prometheus did not answer at {address}",
+            f"Prometheus timed out at {address}",
+            f"Prometheus returned HTTP 503 at {address}",
+            f"Prometheus returned unreadable JSON at {address}",
+            f"Prometheus returned a non-success status at {address}",
+            f"no fourteen-day low on Prometheus at {address} yet",
+            f"Prometheus returned an unreadable value at {address}",
+        )
+        for reason in reasons:
+            for available_kb, expected in ((1_000_000, Severity.WARN), (4_000_000, Severity.PASS)):
+                with self.subTest(reason=reason, available_kb=available_kb):
+                    report = HostMemoryCheck(prepared_low(LowReading(None, reason))).run(
+                        context(self.host(available_kb))
+                    )
+                    self.assertEqual(report.severity, expected, report.detail)
+                    self.assertIn(f"fourteen-day low not read: {reason}", report.detail)
+                    self.assertIn(format_gb(self.FLOOR_BYTES), report.detail)
+                    self.assertNotEqual(report.severity, Severity.REFUSE)
+
+    def test_unreadable_or_missing_meminfo_warns_without_querying_low(self) -> None:
+        cases = (
+            (FakeHost(), "/proc/meminfo"),
+            (FakeHost(files={MEMINFO: "MemAvailable: 1 kB\n"}), "MemTotal"),
+            (FakeHost(files={MEMINFO: "MemTotal: 1 kB\n"}), "MemAvailable"),
+        )
+        for host, detail in cases:
+            with self.subTest(detail=detail):
+                reader = mock.Mock(return_value=LowReading(self.FLOOR_BYTES))
+                report = HostMemoryCheck(reader).run(context(host))
+                self.assertEqual(report.severity, Severity.WARN, report.detail)
+                self.assertIn(detail, report.detail)
+                self.assertIn("Restore /proc/meminfo", report.fix)
+                reader.assert_not_called()
+
+    def test_no_gpu_host_is_judged(self) -> None:
+        report = HostMemoryCheck(prepared_low(LowReading(self.FLOOR_BYTES + 1))).run(
+            context(self.host(1_000_000), no_gpu=True)
+        )
+        self.assertEqual(report.severity, Severity.WARN, report.detail)
+        self.assertNotIn("skipped", report.detail)
+
+    def test_fraction_matches_shared_host_ram_agreement(self) -> None:
+        if absent_from_export("docs/box-ledger.md", ROOT):
+            self.skipTest("shared host RAM record is absent from the exported tree")
+        text = (ROOT / "docs/box-ledger.md").read_text(encoding="utf-8")
+        paragraph = text.split("**Host RAM.**", 1)[1].split("\n\n", 1)[0]
+        host = re.search(r"The host has ([0-9]+(?:\.[0-9]+)?) GB", paragraph)
+        floor = re.search(r"a floor of ([0-9]+(?:\.[0-9]+)?) GB, a fifth of the host\b", paragraph)
+        self.assertIsNotNone(host)
+        self.assertIsNotNone(floor)
+        assert host is not None and floor is not None
+        host_gb = Fraction(host.group(1))
+        floor_gb = Fraction(floor.group(1))
+        self.assertEqual(HOST_MEMORY_FLOOR_FRACTION, Fraction(1, 5))
+        self.assertEqual(int(host_gb * HOST_MEMORY_FLOOR_FRACTION), floor_gb)
+        self.assertIn(f"`{MEMORY_LOW_QUERY}`", paragraph)
+
+    def test_floor_is_exact_at_the_reference_host(self) -> None:
+        total_kb = 259_277_344  # 265.5 GB, rounded up to a whole kB
+        host = FakeHost(files={MEMINFO: f"MemTotal: {total_kb} kB\nMemAvailable: {total_kb // 2} kB\n"})
+        report = HostMemoryCheck(prepared_low(LowReading(None, "not asked"))).run(context(host))
+        self.assertEqual(report.severity, Severity.PASS, report.detail)
+        self.assertIn("floor 53.1 GB (a fifth of 265.5 GB)", report.detail)
+
+
+class PrometheusReader(unittest.TestCase):
+    def read_reply(
+        self,
+        *,
+        body: bytes | None = None,
+        status: int = 200,
+        failure: OSError | None = None,
+    ) -> tuple[LowReading, dict[str, object]]:
+        if body is None:
+            body = json.dumps(
+                {"status": "success", "data": {"resultType": "vector", "result": [{"value": [0, "1000000000.5"]}]}}
+            ).encode()
+        observed: dict[str, object] = {}
+
+        class Response:
+            def __init__(self) -> None:
+                self.status = status
+
+            def read(self) -> bytes:
+                assert body is not None
+                return body
+
+        class Connection:
+            def __init__(self, host: str, *, timeout: float) -> None:
+                observed["host"] = host
+                observed["timeout"] = timeout
+
+            def request(self, method: str, target: str) -> None:
+                observed["request"] = (method, target)
+                if failure is not None:
+                    raise failure
+
+            def getresponse(self) -> Response:
+                return Response()
+
+            def close(self) -> None:
+                observed["closed"] = True
+
+        with mock.patch.object(prometheus.http.client, "HTTPConnection", Connection):
+            reading = read_prometheus_low()
+        return reading, observed
+
+    def test_success_uses_loopback_query_and_integer_bytes(self) -> None:
+        reading, observed = self.read_reply()
+        self.assertEqual(reading, LowReading(1_000_000_000))
+        self.assertEqual(observed["host"], PROMETHEUS_LOOPBACK_ADDRESS)
+        self.assertEqual(observed["timeout"], PROMETHEUS_TIMEOUT_SECONDS)
+        method, target = cast(tuple[str, str], observed["request"])
+        self.assertEqual(method, "GET")
+        parsed = urlsplit(target)
+        self.assertEqual(parsed.path, PROMETHEUS_QUERY_PATH)
+        self.assertEqual(parse_qs(parsed.query), {"query": [MEMORY_LOW_QUERY]})
+        self.assertEqual(observed["closed"], True)
+
+    def test_connection_refusal_and_timeout_return_reasons(self) -> None:
+        for failure, phrase in (
+            (ConnectionRefusedError("down"), "did not answer"),
+            (OSError("network unavailable"), "did not answer"),
+            (TimeoutError("hung"), "timed out"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                reading, observed = self.read_reply(failure=failure)
+                self.assertIsNone(reading.bytes)
+                self.assertIn(phrase, reading.reason)
+                self.assertIn(PROMETHEUS_LOOPBACK_ADDRESS, reading.reason)
+                self.assertEqual(observed["closed"], True)
+
+    def test_http_status_and_unreadable_body_return_reasons(self) -> None:
+        for status, body, phrase in (
+            (503, b"", "HTTP 503"),
+            (200, b"not json", "unreadable JSON"),
+            (200, b"[]", "unreadable result"),
+        ):
+            with self.subTest(status=status, body=body):
+                reading, observed = self.read_reply(status=status, body=body)
+                self.assertIsNone(reading.bytes)
+                self.assertIn(phrase, reading.reason)
+                self.assertIn(PROMETHEUS_LOOPBACK_ADDRESS, reading.reason)
+                self.assertEqual(observed["closed"], True)
+
+    def test_non_success_empty_vector_and_nonfinite_value_return_reasons(self) -> None:
+        for document, phrase in (
+            ({"status": "error"}, "non-success status"),
+            ({"status": "success", "data": {"resultType": "vector", "result": []}}, "no fourteen-day low"),
+            ({"status": "success", "data": {"resultType": "vector", "result": [{"value": [0, "NaN"]}]}}, "unreadable value"),
+            ({"status": "success", "data": {"resultType": "vector", "result": [{"value": [0, "Infinity"]}]}}, "unreadable value"),
+        ):
+            with self.subTest(document=document):
+                reading, _ = self.read_reply(body=json.dumps(document).encode())
+                self.assertIsNone(reading.bytes)
+                self.assertIn(phrase, reading.reason)
+                self.assertIn(PROMETHEUS_LOOPBACK_ADDRESS, reading.reason)
+
+    def test_proxy_environment_cannot_redirect_loopback_query(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"HTTP_PROXY": "http://proxy.example:3128", "http_proxy": "http://proxy.example:3128"},
+        ):
+            reading, observed = self.read_reply()
+        self.assertIsNotNone(reading.bytes)
+        self.assertEqual(observed["host"], PROMETHEUS_LOOPBACK_ADDRESS)
+        _, target = cast(tuple[str, str], observed["request"])
+        self.assertEqual(parse_qs(urlsplit(target).query), {"query": [MEMORY_LOW_QUERY]})
 
 
 class FormatGb(unittest.TestCase):
@@ -1012,6 +1896,30 @@ class Smtp(unittest.TestCase):
 
 
 class Jurisdiction(unittest.TestCase):
+    def test_lockfile_courts_join_sources_in_sorted_order(self) -> None:
+        paths = list(PREFLIGHT_LOCKFILES.glob("*.yaml"))
+        self.assertEqual(len(paths), 1)
+        loaded = load_lockfile(paths[0])
+        self.assertTrue(loaded.ok, loaded.errors)
+        assert loaded.lockfile is not None
+        lockfile = loaded.lockfile
+        pin = lockfile.sources["caselaw"]
+        self.assertEqual(lockfile.courts, pin.courts)
+
+        other = COURTS.ids_at_level("state_supreme")[0]
+        joined = dataclasses.replace(
+            lockfile,
+            sources={
+                "caselaw": dataclasses.replace(pin, courts=(other,)),
+                "second": dataclasses.replace(pin, courts=(*lockfile.courts, other)),
+            },
+        )
+        self.assertEqual(joined.courts, tuple(sorted({*lockfile.courts, other})))
+        empty = dataclasses.replace(
+            lockfile, sources={"caselaw": dataclasses.replace(pin, courts=None)}
+        )
+        self.assertEqual(empty.courts, ())
+
     def test_known_ids_pass(self) -> None:
         report = JurisdictionCheck().run(
             context(FakeHost(), site=make_jurisdiction_site(), courts=COURTS)
@@ -1025,7 +1933,7 @@ class Jurisdiction(unittest.TestCase):
             context(FakeHost(), site=make_jurisdiction_site())
         )
         self.assertEqual(report.severity, Severity.PASS)
-        self.assertIn("rules are not judged until a lockfile is installed", report.detail)
+        self.assertIn("rules are not judged until a lockfile on the profile's line is committed", report.detail)
 
     def test_unknown_district_refuses_naming_it(self) -> None:
         site = make_jurisdiction_site(district="fx-distrct")
@@ -1077,49 +1985,93 @@ class Jurisdiction(unittest.TestCase):
         self.assertIn("courts.yaml lists every court id with its level", report.fix)
         self.assertTrue(report.fix.endswith("re-run preflight."))
 
-    def test_state_without_installed_courts_warns_naming_the_runbook(self) -> None:
-        """A known state absent from the installed courts list produces a warning."""
+    def test_state_without_lockfile_courts_warns_naming_the_derived_cut(self) -> None:
+        """A known state absent from the lockfile produces a warning."""
 
         site = make_jurisdiction_site(states="fx-state")
-        report = JurisdictionCheck({"fx-circuit", "fx-district"}).run(
-            context(FakeHost(), site=site)
+        report = JurisdictionCheck().run(
+            context(FakeHost(), site=site, lockfile={"fx-circuit", "fx-district"})
         )
         self.assertEqual(report.severity, Severity.WARN)
-        self.assertIn("fx-state", report.detail)
-        self.assertIn("derived corpus cut", report.fix)
+        self.assertIn(f"lockfile {LOCKFILE_LABEL}", report.detail)
+        self.assertIn("state 'fx-state' (no appellate court", report.detail)
+        self.assertIn(f"corpus cut --base {LOCKFILE_LABEL} --add-courts", report.fix)
+        self.assertIn("state_supreme and state_appellate levels", report.fix)
+        self.assertIn("docs/runbooks/release-files.md §11", report.fix)
+        self.assertTrue(report.fix.endswith("re-run preflight."))
 
-    def test_state_with_installed_courts_passes(self) -> None:
+    def test_state_with_lockfile_courts_passes(self) -> None:
         site = make_jurisdiction_site(states="fx-state")
-        report = JurisdictionCheck(
-            {"fx-circuit", "fx-district", "fx-app"}
-        ).run(context(FakeHost(), site=site))
+        report = JurisdictionCheck().run(
+            context(
+                FakeHost(), site=site,
+                lockfile={"fx-circuit", "fx-district", "fx-app"},
+            )
+        )
         self.assertEqual(report.severity, Severity.PASS)
+        self.assertIn(f"lockfile {LOCKFILE_LABEL}", report.detail)
 
-    def test_missing_circuit_in_lockfile_refuses(self) -> None:
+    def test_missing_circuit_in_lockfile_warns_without_circuit_tier(self) -> None:
         site = make_jurisdiction_site(states="fx-state")
-        report = JurisdictionCheck({"fx-district", "fx-app"}).run(
-            context(FakeHost(), site=site)
+        report = JurisdictionCheck().run(
+            context(FakeHost(), site=site, lockfile={"fx-district", "fx-app"})
+        )
+        self.assertEqual(report.severity, Severity.WARN)
+        self.assertIn("circuit 'fx-circuit' (circuit tier is not in the lockfile)", report.detail)
+        self.assertIn(f"--base {LOCKFILE_LABEL} --add-courts fx-circuit", report.fix)
+        self.assertIn("docs/runbooks/release-files.md §11", report.fix)
+
+    def test_missing_circuit_refuses_when_circuit_tier_is_carried(self) -> None:
+        site = make_jurisdiction_site()
+        report = JurisdictionCheck().run(
+            context(FakeHost(), site=site, lockfile={"fx-circuit-alt", "fx-district"})
         )
         self.assertEqual(report.severity, Severity.REFUSE)
-        self.assertIn("not in the corpus lockfile's courts[]: circuit 'fx-circuit'", report.detail)
+        self.assertIn(f"lockfile {LOCKFILE_LABEL}", report.detail)
+        self.assertIn("circuit 'fx-circuit' (circuit tier is present)", report.detail)
+        self.assertIn("Correct jurisdiction in /etc/gideon/site.yaml", report.fix)
+        self.assertIn(f"corpus cut --base {LOCKFILE_LABEL} --add-courts fx-circuit", report.fix)
+        self.assertIn("then re-run preflight", report.fix)
 
-    def test_missing_district_in_lockfile_refuses(self) -> None:
+    def test_missing_district_in_lockfile_warns_without_district_tier(self) -> None:
         site = make_jurisdiction_site(states="fx-state")
-        report = JurisdictionCheck({"fx-circuit", "fx-app"}).run(
-            context(FakeHost(), site=site)
+        report = JurisdictionCheck().run(
+            context(FakeHost(), site=site, lockfile={"fx-circuit", "fx-app"})
+        )
+        self.assertEqual(report.severity, Severity.WARN)
+        self.assertIn("district 'fx-district' (district tier is not in the lockfile)", report.detail)
+        self.assertIn(f"--base {LOCKFILE_LABEL} --add-courts fx-district", report.fix)
+
+    def test_missing_district_refuses_when_district_tier_is_carried(self) -> None:
+        site = make_jurisdiction_site()
+        report = JurisdictionCheck().run(
+            context(FakeHost(), site=site, lockfile={"fx-circuit", "fx-district-alt"})
         )
         self.assertEqual(report.severity, Severity.REFUSE)
-        self.assertIn("not in the corpus lockfile's courts[]: district 'fx-district'", report.detail)
+        self.assertIn("district 'fx-district' (district tier is present)", report.detail)
+        self.assertIn(f"corpus cut --base {LOCKFILE_LABEL} --add-courts fx-district", report.fix)
+
+    def test_refusal_and_pending_courts_share_one_row(self) -> None:
+        site = make_jurisdiction_site(states="fx-state")
+        report = JurisdictionCheck().run(
+            context(FakeHost(), site=site, lockfile={"fx-circuit-alt"})
+        )
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn(f"lockfile {LOCKFILE_LABEL}", report.detail)
+        self.assertIn("circuit 'fx-circuit' (circuit tier is present)", report.detail)
+        self.assertIn("district 'fx-district' (district tier is not in the lockfile)", report.detail)
+        self.assertIn("state 'fx-state' (no appellate court", report.detail)
+        self.assertIn("<state-court-ids>", report.fix)
+        self.assertIn("state_supreme and state_appellate levels", report.fix)
 
 
 UNAME = ("uname", "-m")
 NVIDIA_SMI = (
     "nvidia-smi",
-    "--query-gpu=name,compute_cap,memory.total",
+    "--query-gpu=uuid,name,compute_cap,memory.total",
     "--format=csv,noheader",
 )
 NVIDIA_SMI_Q = ("nvidia-smi", "-q")
-MEMINFO = "/proc/meminfo"
 
 
 def _ceil_div(value: int, divisor: int) -> int:
@@ -1128,30 +2080,39 @@ def _ceil_div(value: int, divisor: int) -> int:
 
 def _gpu_line(
     *,
+    uuid: str = "GPU-fictitious-0",
     model: str | None = None,
     capability: str | None = None,
     vram_mib: int | None = None,
     include_unit: bool = True,
 ) -> str:
-    requirements = MODELS.profiles[0].requires
+    gpu = MODELS.profiles[0].requires.gpu
+    card = gpu.cards[0]
     rendered_vram = vram_mib
     if rendered_vram is None:
-        rendered_vram = _ceil_div(requirements.gpu.vram_gb * GIGABYTE, 2**20)
+        rendered_vram = _ceil_div(gpu.vram_gb * GIGABYTE, 2**20)
     vram = f"{rendered_vram} MiB" if include_unit else str(rendered_vram)
     return ", ".join(
         (
-            model or requirements.gpu.model,
-            capability or requirements.gpu.compute_capability,
+            uuid,
+            model or card.model,
+            capability or card.compute_capability,
             vram,
         )
     )
 
 
 class HardwareProfile(unittest.TestCase):
+    fictitious_cards = (
+        AdmittedCard("Fictitious Vector GPU", "ExampleVector", "71.3"),
+        AdmittedCard("Fictitious Matrix GPU", "ExampleMatrix", "82.4"),
+    )
+
     def gpu_host(
         self,
         *,
         gpu_stdout: str | None = None,
+        model: str | None = None,
         gpu_returncode: int = 0,
         gpu_stderr: str = "",
         architecture_stdout: str | None = None,
@@ -1159,19 +2120,30 @@ class HardwareProfile(unittest.TestCase):
         architecture_stderr: str = "",
         platform: str | None = None,
         dram_kb: int | None = None,
+        record: str | None = "valid",
     ) -> FakeHost:
         requirements = MODELS.profiles[0].requires
         if gpu_stdout is None:
-            gpu_stdout = "\n".join(_gpu_line() for _ in range(requirements.gpu.count)) + "\n"
+            gpu_stdout = "\n".join(
+                _gpu_line(uuid=f"GPU-fictitious-{position}", model=model)
+                for position in range(requirements.gpu.count)
+            ) + "\n"
+        uuids = tuple(line.split(",")[0].strip() for line in gpu_stdout.splitlines() if line.strip())
         if architecture_stdout is None:
             architecture_stdout = "\n".join(
-                f"    Product Architecture              : {requirements.gpu.architecture}"
-                for _ in range(requirements.gpu.count)
+                f"    Product Architecture              : {requirements.gpu.cards[0].architecture}"
+                for _ in uuids
             ) + "\n"
         if platform is None:
             platform = requirements.platform
         if dram_kb is None:
             dram_kb = _ceil_div(requirements.dram_gb * GIGABYTE, 1024)
+        files = {MEMINFO: f"MemTotal:       {dram_kb} kB\n"}
+        if record is not None:
+            files[str(gpus.GPU_RECORD_PATH)] = (
+                "gpus:\n" + "".join(f"  - {uuid}\n" for uuid in uuids)
+                if record == "valid" else record
+            )
         return FakeHost(
             commands={
                 ("uname", "-m"): completed(UNAME, f"{platform}\n"),
@@ -1183,7 +2155,30 @@ class HardwareProfile(unittest.TestCase):
                     architecture_stderr,
                 ),
             },
-            files={MEMINFO: f"MemTotal:       {dram_kb} kB\n"},
+            files=files,
+        )
+
+    def models_with_count(
+        self,
+        count: int,
+        *,
+        name: str | None = None,
+        cards: tuple[AdmittedCard, ...] | None = None,
+    ) -> ModelsLock:
+        profile = MODELS.profiles[0]
+        gpu = profile.requires.gpu
+        return dataclasses.replace(
+            MODELS,
+            profiles=(dataclasses.replace(
+                profile,
+                name=name or profile.name,
+                requires=dataclasses.replace(
+                    profile.requires,
+                    gpu=dataclasses.replace(
+                        gpu, count=count, cards=gpu.cards if cards is None else cards
+                    ),
+                ),
+            ),),
         )
 
     def test_unknown_profile_refuses_before_gpu_facts_on_gpu_host(self) -> None:
@@ -1221,71 +2216,251 @@ class HardwareProfile(unittest.TestCase):
             profiles=(dataclasses.replace(MODELS.profiles[0], name="alternate"),),
         )
         site = make_site(extra="hardware_profile: alternate\n")
+        requirements = non_reference.profiles[0].requires
+        reported = requirements.gpu.cards[0].model + " Workstation Edition"
+        host = self.gpu_host(model=reported)
         report = HardwareProfileCheck().run(
-            context(self.gpu_host(), site=site, models=non_reference)
+            context(host, site=site, models=non_reference)
         )
         self.assertEqual(report.severity, Severity.WARN)
         self.assertIn("alternate", report.detail)
         self.assertIn("nvidia-smi -q", report.detail)
+        self.assertIn(
+            f"model {reported} matches admitted card {requirements.gpu.cards[0].model}",
+            report.detail,
+        )
 
     def test_matching_hardware_passes_with_all_fact_details(self) -> None:
         report = HardwareProfileCheck().run(context(self.gpu_host()))
         self.assertEqual(report.severity, Severity.PASS, report.detail)
         requirements = MODELS.profiles[0].requires
+        card = requirements.gpu.cards[0]
         self.assertIn(f"GPU count {requirements.gpu.count}", report.detail)
-        self.assertIn(requirements.gpu.model, report.detail)
-        self.assertIn(requirements.gpu.architecture, report.detail)
-        self.assertIn(requirements.gpu.compute_capability, report.detail)
+        self.assertNotIn("unused", report.detail)
+        self.assertNotIn("unrecorded", report.detail)
+        for position in range(requirements.gpu.count):
+            self.assertIn(
+                f"GPU index {position} model {card.model} matches admitted card {card.model}, "
+                f"architecture {card.architecture} (per nvidia-smi -q), "
+                f"compute capability {card.compute_capability}",
+                report.detail,
+            )
         self.assertIn(format_gb(_ceil_div(requirements.gpu.vram_gb * GIGABYTE, 2**20) * 2**20), report.detail)
         self.assertIn(format_gb(_ceil_div(requirements.dram_gb * GIGABYTE, 1024) * 1024), report.detail)
         self.assertIn(requirements.platform, report.detail)
+
+    def test_card_editions_pass_with_reported_name(self) -> None:
+        """Each edition matches the card entry and reports its name."""
+
+        card = MODELS.profiles[0].requires.gpu.cards[0]
+        for suffix in (" Server Edition", " Workstation Edition", " Max-Q Workstation Edition"):
+            with self.subTest(suffix=suffix):
+                reported = card.model + suffix
+                host = self.gpu_host(model=reported)
+                report = HardwareProfileCheck().run(context(host))
+                self.assertEqual(report.severity, Severity.PASS, report.detail)
+                self.assertIn(f"model {reported} matches admitted card {card.model}", report.detail)
+
+    def test_one_and_two_entry_lists_pass_with_matched_card_named(self) -> None:
+        """The hardware profile check names the matched card entry."""
+
+        card = self.fictitious_cards[1]
+        reported = f"{card.model} Server Edition"
+        for cards in ((card,), self.fictitious_cards):
+            with self.subTest(entries=len(cards)):
+                host = self.gpu_host(
+                    gpu_stdout=_gpu_line(model=reported, capability=card.compute_capability),
+                    architecture_stdout=f"Product Architecture : {card.architecture}\n",
+                )
+                models = self.models_with_count(1, cards=cards)
+                report = HardwareProfileCheck().run(context(host, models=models))
+                self.assertEqual(report.severity, Severity.PASS, report.detail)
+                self.assertIn(
+                    f"GPU index 0 model {reported} matches admitted card {card.model}, "
+                    f"architecture {card.architecture} (per nvidia-smi -q), "
+                    f"compute capability {card.compute_capability}",
+                    report.detail,
+                )
+
+    def test_mixed_host_passes_with_each_card_matched_to_its_entry(self) -> None:
+        """The hardware profile check judges each GPU on its own facts."""
+
+        reported_cards = [
+            (f"{card.model} Server Edition", card)
+            for card in reversed(self.fictitious_cards)
+        ]
+        host = self.gpu_host(
+            gpu_stdout="\n".join(
+                _gpu_line(
+                    uuid=f"GPU-fictitious-{position}",
+                    model=model,
+                    capability=card.compute_capability,
+                )
+                for position, (model, card) in enumerate(reported_cards)
+            ),
+            architecture_stdout="\n".join(
+                f"Product Architecture : {card.architecture}" for _, card in reported_cards
+            ),
+        )
+        models = self.models_with_count(2, cards=self.fictitious_cards)
+        report = HardwareProfileCheck().run(context(host, models=models))
+        self.assertEqual(report.severity, Severity.PASS, report.detail)
+        self.assertIn("GPU count 2", report.detail)
+        for position, (model, card) in enumerate(reported_cards):
+            self.assertIn(
+                f"GPU index {position} model {model} matches admitted card {card.model}, "
+                f"architecture {card.architecture} (per nvidia-smi -q), "
+                f"compute capability {card.compute_capability}",
+                report.detail,
+            )
+
+    def test_two_entry_list_refusals_show_reported_facts_cause_admitted_cards_and_fix(self) -> None:
+        """Refusals explain the mismatch and the profile choices."""
+
+        first, second = self.fictitious_cards
+        reported = f"{second.model} Server Edition"
+        cases = (
+            (
+                "Fictitious Unlisted GPU", second.architecture, second.compute_capability,
+                "No admitted card has that name",
+            ),
+            (
+                reported, second.architecture, first.compute_capability,
+                f"The name matches {second.model}, which requires compute capability {second.compute_capability}",
+            ),
+            (
+                reported, first.architecture, second.compute_capability,
+                f"The name matches {second.model}, which requires architecture {second.architecture}",
+            ),
+        )
+        models = self.models_with_count(1, cards=self.fictitious_cards)
+        admitted = ", ".join(
+            f"{card.model} (architecture {card.architecture}, compute capability {card.compute_capability})"
+            for card in self.fictitious_cards
+        )
+        for model, architecture, capability, cause in cases:
+            with self.subTest(model=model, architecture=architecture, capability=capability):
+                host = self.gpu_host(
+                    gpu_stdout=_gpu_line(model=model, capability=capability),
+                    architecture_stdout=f"Product Architecture : {architecture}\n",
+                )
+                report = HardwareProfileCheck().run(context(host, models=models))
+                self.assertEqual(report.severity, Severity.REFUSE, report.detail)
+                self.assertEqual(
+                    report.detail,
+                    f"GPU index 0 model is {model}, architecture is {architecture} (per nvidia-smi -q), "
+                    f"and compute capability is {capability}. {cause}. "
+                    f"Admitted cards are {admitted} (any edition)",
+                )
+                self.assertEqual(
+                    report.fix,
+                    "Provide the hardware the profile requires, or set hardware_profile in "
+                    "/etc/gideon/site.yaml to a profile this host satisfies, then re-run preflight.",
+                )
 
     def test_wrong_count_refuses(self) -> None:
         requirements = MODELS.profiles[0].requires
         host = self.gpu_host(
             gpu_stdout=_gpu_line() + "\n",
-            architecture_stdout=f"Product Architecture : {requirements.gpu.architecture}\n",
+            architecture_stdout=f"Product Architecture : {requirements.gpu.cards[0].architecture}\n",
         )
         report = HardwareProfileCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
         self.assertIn("count", report.detail)
         self.assertIn(str(requirements.gpu.count), report.detail)
+        self.assertIn(f"GPU count is 1, profile requires {requirements.gpu.count}", report.detail)
 
     def test_wrong_model_refuses(self) -> None:
+        gpu = MODELS.profiles[0].requires.gpu
+        card = gpu.cards[0]
         host = self.gpu_host(
-            gpu_stdout="\n".join(_gpu_line(model="Other GPU") for _ in range(MODELS.profiles[0].requires.gpu.count)) + "\n"
+            gpu_stdout="\n".join(
+                _gpu_line(uuid=f"GPU-fictitious-{position}", model="Other GPU")
+                for position in range(gpu.count)
+            ) + "\n"
         )
         report = HardwareProfileCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
-        self.assertIn("Other GPU", report.detail)
+        self.assertIn("GPU index 0 model is Other GPU", report.detail)
+        self.assertIn(
+            f"No admitted card has that name. Admitted cards are {card.model} "
+            f"(architecture {card.architecture}, compute capability {card.compute_capability}) "
+            "(any edition)",
+            report.detail,
+        )
+
+    def test_different_card_names_refuse_with_reported_and_required_names(self) -> None:
+        """A card name changed by one edit matches no admitted entry."""
+
+        gpu = MODELS.profiles[0].requires.gpu
+        card = gpu.cards[0]
+        before_last, last = card.model.rsplit(" ", 1)
+        before_number, number = before_last.rsplit(" ", 1)
+        cases = (
+            ("letter in preceding word", f"{before_last}D {last}"),
+            ("different number", f"{before_number} {int(number) - 1000} {last}"),
+            ("word before name", f"Other {card.model}"),
+            ("cut short", before_last),
+            ("glued letters", f"{card.model}XYZ"),
+        )
+        for edit, reported in cases:
+            with self.subTest(edit=edit, reported=reported):
+                host = self.gpu_host(model=reported)
+                report = HardwareProfileCheck().run(context(host))
+                self.assertEqual(report.severity, Severity.REFUSE, report.detail)
+                for position in range(gpu.count):
+                    self.assertIn(
+                        f"GPU index {position} model is {reported}, "
+                        f"architecture is {card.architecture} (per nvidia-smi -q), "
+                        f"and compute capability is {card.compute_capability}. "
+                        f"No admitted card has that name. Admitted cards are {card.model} "
+                        f"(architecture {card.architecture}, compute capability {card.compute_capability}) "
+                        "(any edition)",
+                        report.detail,
+                    )
 
     def test_wrong_capability_refuses(self) -> None:
+        gpu = MODELS.profiles[0].requires.gpu
+        card = gpu.cards[0]
         host = self.gpu_host(
-            gpu_stdout="\n".join(_gpu_line(capability="0.0") for _ in range(MODELS.profiles[0].requires.gpu.count)) + "\n"
+            gpu_stdout="\n".join(
+                _gpu_line(uuid=f"GPU-fictitious-{position}", capability="0.0")
+                for position in range(gpu.count)
+            ) + "\n"
         )
         report = HardwareProfileCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
-        self.assertIn("compute capability", report.detail)
+        self.assertIn(
+            f"compute capability is 0.0. The name matches {card.model}, "
+            f"which requires compute capability {card.compute_capability}",
+            report.detail,
+        )
 
     def test_wrong_architecture_refuses(self) -> None:
+        gpu = MODELS.profiles[0].requires.gpu
+        card = gpu.cards[0]
         host = self.gpu_host(
             architecture_stdout="\n".join(
                 "    Product Architecture              : Other"
-                for _ in range(MODELS.profiles[0].requires.gpu.count)
+                for _ in range(gpu.count)
             )
             + "\n"
         )
         report = HardwareProfileCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
-        self.assertIn("per nvidia-smi -q", report.detail)
+        self.assertIn("architecture is Other (per nvidia-smi -q)", report.detail)
+        self.assertIn(
+            f"The name matches {card.model}, which requires architecture {card.architecture}",
+            report.detail,
+        )
 
     def test_vram_one_mib_below_floor_refuses_with_raw_and_rounded_value(self) -> None:
         requirements = MODELS.profiles[0].requires
         vram_mib = requirements.gpu.vram_gb * GIGABYTE // (2**20) - 1
         host = self.gpu_host(
             gpu_stdout="\n".join(
-                _gpu_line(vram_mib=vram_mib)
-                for _ in range(requirements.gpu.count)
+                _gpu_line(uuid=f"GPU-fictitious-{position}", vram_mib=vram_mib)
+                for position in range(requirements.gpu.count)
             )
             + "\n"
         )
@@ -1313,13 +2488,173 @@ class HardwareProfile(unittest.TestCase):
         requirements = MODELS.profiles[0].requires
         host = self.gpu_host(
             gpu_stdout=_gpu_line() + "\n",
-            architecture_stdout=f"Product Architecture : {requirements.gpu.architecture}\n",
+            architecture_stdout=f"Product Architecture : {requirements.gpu.cards[0].architecture}\n",
             dram_kb=requirements.dram_gb * GIGABYTE // 1024 - 1,
         )
         report = HardwareProfileCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
         self.assertIn("GPU count", report.detail)
         self.assertIn("DRAM", report.detail)
+        self.assertIn(f"GPU count is 1, profile requires {requirements.gpu.count}", report.detail)
+
+    def test_surplus_card_passes_with_counts_and_unused_position(self) -> None:
+        count = MODELS.profiles[0].requires.gpu.count
+        host = self.gpu_host(gpu_stdout="\n".join(
+            _gpu_line(uuid=f"GPU-fictitious-{position}") for position in range(count + 1)
+        ))
+        report = HardwareProfileCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.PASS, report.detail)
+        self.assertIn(
+            f"GPU count {count + 1}, profile requires {count}, unused GPU index {count}",
+            report.detail,
+        )
+
+    def test_surplus_card_requirements_are_not_judged(self) -> None:
+        requirements = MODELS.profiles[0].requires
+        count = requirements.gpu.count
+        judged = "\n".join(
+            _gpu_line(uuid=f"GPU-fictitious-{position}") for position in range(count)
+        )
+        for field, changes in (
+            ("model", {"model": "Fictitious Other GPU"}),
+            ("capability", {"capability": "0.0"}),
+            ("vram", {"vram_mib": 1}),
+            ("architecture", {}),
+        ):
+            with self.subTest(field=field):
+                surplus = _gpu_line(uuid=f"GPU-fictitious-{count}", **changes)
+                architectures = [requirements.gpu.cards[0].architecture] * count + [
+                    "Fictitious Other Architecture" if field == "architecture"
+                    else requirements.gpu.cards[0].architecture
+                ]
+                host = self.gpu_host(
+                    gpu_stdout=judged + "\n" + surplus,
+                    architecture_stdout="\n".join(
+                        f"Product Architecture : {architecture}" for architecture in architectures
+                    ),
+                )
+                report = HardwareProfileCheck().run(context(host))
+                self.assertEqual(report.severity, Severity.PASS, report.detail)
+                self.assertIn(f"unused GPU index {count}", report.detail)
+                self.assertNotIn("Fictitious Other", report.detail)
+
+    def test_judged_card_shortfall_names_position_zero_only(self) -> None:
+        count = MODELS.profiles[0].requires.gpu.count
+        host = self.gpu_host(gpu_stdout="\n".join(
+            _gpu_line(
+                uuid=f"GPU-fictitious-{position}",
+                model="Fictitious Other GPU" if position == 0 else None,
+            )
+            for position in range(count + 1)
+        ))
+        report = HardwareProfileCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.REFUSE, report.detail)
+        self.assertIn("GPU index 0 model is Fictitious Other GPU", report.detail)
+        self.assertNotIn(f"GPU index {count}", report.detail)
+
+    def test_non_reference_profile_warns_with_unused_position(self) -> None:
+        host = self.gpu_host()
+        count = MODELS.profiles[0].requires.gpu.count - 1
+        models = self.models_with_count(count, name="fictitious-alternate")
+        site = make_site(extra="hardware_profile: fictitious-alternate\n")
+        report = HardwareProfileCheck().run(context(host, models=models, site=site))
+        self.assertEqual(report.severity, Severity.WARN, report.detail)
+        self.assertIn("fictitious-alternate", report.detail)
+        self.assertIn(
+            f"GPU count {count + 1}, profile requires {count}, unused GPU index {count}",
+            report.detail,
+        )
+
+    def test_architecture_count_includes_surplus_cards(self) -> None:
+        host = self.gpu_host()
+        count = MODELS.profiles[0].requires.gpu.count
+        architecture = MODELS.profiles[0].requires.gpu.cards[0].architecture
+        host.commands[NVIDIA_SMI_Q] = completed(
+            NVIDIA_SMI_Q,
+            "\n".join(f"Product Architecture : {architecture}" for _ in range(count - 1)),
+        )
+        report = HardwareProfileCheck().run(context(host, models=self.models_with_count(count - 1)))
+        self.assertEqual(report.severity, Severity.REFUSE, report.detail)
+        self.assertIn(f"{count - 1} architecture line(s) for {count} GPU(s)", report.detail)
+
+    def test_record_order_selects_judged_heterogeneous_card(self) -> None:
+        models = self.models_with_count(1)
+        architecture = models.profiles[0].requires.gpu.cards[0].architecture
+        rows = (
+            _gpu_line(uuid="GPU-fictitious-0"),
+            _gpu_line(uuid="GPU-fictitious-1", model="Fictitious Other GPU"),
+        )
+        for driver_order in ((0, 1), (1, 0)):
+            for recorded_order in ((0, 1), (1, 0)):
+                with self.subTest(driver_order=driver_order, recorded_order=recorded_order):
+                    host = self.gpu_host(
+                        gpu_stdout="\n".join(rows[position] for position in driver_order),
+                        architecture_stdout="\n".join(
+                            f"Product Architecture : {architecture if position == 0 else 'Fictitious Other'}"
+                            for position in driver_order
+                        ),
+                        record="gpus:\n" + "".join(
+                            f"  - GPU-fictitious-{position}\n" for position in recorded_order
+                        ),
+                    )
+                    report = HardwareProfileCheck().run(context(host, models=models))
+                    if recorded_order[0] == 0:
+                        self.assertEqual(report.severity, Severity.PASS, report.detail)
+                        self.assertIn("unused GPU index 1", report.detail)
+                        self.assertIn(f"architecture {architecture}", report.detail)
+                    else:
+                        self.assertEqual(report.severity, Severity.REFUSE, report.detail)
+                        self.assertIn(
+                            "GPU index 0 model is Fictitious Other GPU, "
+                            "architecture is Fictitious Other (per nvidia-smi -q)",
+                            report.detail,
+                        )
+                        self.assertNotIn("GPU index 1", report.detail)
+
+    def test_unrecorded_host_pass_and_warn_carry_order_prefix(self) -> None:
+        for name, severity in ((MODELS.profiles[0].name, Severity.PASS), ("fictitious-alternate", Severity.WARN)):
+            with self.subTest(name=name):
+                host = self.gpu_host(record=None)
+                models = self.models_with_count(1, name=name)
+                site = make_site(extra=f"hardware_profile: {name}\n")
+                report = HardwareProfileCheck().run(context(host, models=models, site=site))
+                self.assertEqual(report.severity, severity, report.detail)
+                self.assertTrue(report.detail.startswith(
+                    "unrecorded; today's order, which the first render records; "
+                ))
+                self.assertNotIn(str(gpus.GPU_RECORD_PATH), host.files)
+                self.assertFalse(any(call[0] == "write_text" for call in host.calls))
+
+    def test_unrecorded_host_judges_driver_order(self) -> None:
+        host = self.gpu_host(
+            gpu_stdout="\n".join((
+                _gpu_line(uuid="GPU-fictitious-1", model="Fictitious Other GPU"),
+                _gpu_line(uuid="GPU-fictitious-0"),
+            )),
+            record=None,
+        )
+        report = HardwareProfileCheck().run(context(host, models=self.models_with_count(1)))
+        self.assertEqual(report.severity, Severity.REFUSE, report.detail)
+        self.assertIn("GPU index 0 model is Fictitious Other GPU", report.detail)
+        self.assertNotIn("GPU index 1", report.detail)
+
+    def test_lost_recorded_card_refuses_with_re_record_fix(self) -> None:
+        count = MODELS.profiles[0].requires.gpu.count
+        record = "gpus:\n" + "".join(
+            f"  - GPU-fictitious-{position}\n" for position in range(count)
+        ) + "  - GPU-fictitious-lost\n"
+        host = self.gpu_host(record=record)
+        report = HardwareProfileCheck().run(context(host, models=self.models_with_count(1)))
+        self.assertEqual(report.severity, Severity.REFUSE, report.detail)
+        self.assertIn("GPU-fictitious-lost", report.detail)
+        self.assertEqual(report.fix, gpus.re_record_fix())
+
+    def test_malformed_record_refuses_with_its_fix(self) -> None:
+        host = self.gpu_host(record="gpus: [GPU-fictitious-0, GPU-fictitious-0]\n")
+        report = HardwareProfileCheck().run(context(host))
+        self.assertEqual(report.severity, Severity.REFUSE, report.detail)
+        self.assertIn(str(gpus.GPU_RECORD_PATH), report.detail)
+        self.assertEqual(report.fix, gpus.re_record_fix())
 
     def test_missing_nvidia_smi_refuses_with_driver_fix(self) -> None:
         host = self.gpu_host(gpu_returncode=127)
@@ -1343,7 +2678,7 @@ class HardwareProfile(unittest.TestCase):
         self.assertIn("host provision --no-gpu", report.fix)
 
     def test_architecture_count_must_match_gpu_count(self) -> None:
-        architecture = MODELS.profiles[0].requires.gpu.architecture
+        architecture = MODELS.profiles[0].requires.gpu.cards[0].architecture
         host = self.gpu_host(architecture_stdout=f"Product Architecture : {architecture}\n")
         report = HardwareProfileCheck().run(context(host))
         self.assertEqual(report.severity, Severity.REFUSE)
@@ -1367,7 +2702,282 @@ class HardwareProfile(unittest.TestCase):
         self.assertEqual(report.severity, Severity.REFUSE)
 
 
-DPKG_DRIVER = ("dpkg-query", "-W", "-f=${Status} ${Version}\\n", "nvidia-open")
+class GpuMemory(unittest.TestCase):
+    PROFILE = next(
+        profile for profile in MODELS.profiles if profile.name == MODELS.reference
+    )
+    UUIDS = tuple(f"GPU-fictitious-{position}" for position in range(PROFILE.requires.gpu.count))
+    TOTAL_MIB = _ceil_div(PROFILE.requires.gpu.vram_gb * GIGABYTE, MEBIBYTE)
+    CONTAINER_ID = "a" * 64
+
+    def budgets(self) -> dict[int, int]:
+        totals: dict[int, int] = {}
+        for model in self.PROFILE.models:
+            fraction = Fraction(str(model.serve.flags[GPU_MEMORY_FLAG]))
+            mib = _ceil_div(self.TOTAL_MIB * fraction.numerator, fraction.denominator)
+            totals[model.gpu] = totals.get(model.gpu, 0) + mib
+        return totals
+
+    def host(
+        self,
+        *,
+        free: Mapping[int, int] | None = None,
+        processes: tuple[tuple[int, int, int], ...] = (),
+        containers: tuple[tuple[str, str, str, str], ...] = (),
+        cgroups: Mapping[int, str] | None = None,
+        record: str | None = "valid",
+        card_output: str | None = None,
+        card_code: int = 0,
+        process_output: str | None = None,
+        process_code: int = 0,
+        docker_code: int = 0,
+    ) -> FakeHost:
+        if card_output is None:
+            card_output = "\n".join(
+                f"{uuid}, {self.TOTAL_MIB}, {(free or {}).get(position, self.TOTAL_MIB)}"
+                for position, uuid in enumerate(self.UUIDS)
+            )
+        if process_output is None:
+            process_output = "\n".join(
+                f"{self.UUIDS[position]}, {pid}, {used}"
+                for position, pid, used in processes
+            )
+        listing = "\n".join("\t".join(row) for row in containers)
+        files = {f"/proc/{pid}/cgroup": text for pid, text in (cgroups or {}).items()}
+        if record is not None:
+            files[str(gpus.GPU_RECORD_PATH)] = (
+                "gpus:\n" + "".join(f"  - {uuid}\n" for uuid in self.UUIDS)
+                if record == "valid" else record
+            )
+        return FakeHost(
+            commands={
+                GPU_MEMORY_CARD_ARGV: completed(GPU_MEMORY_CARD_ARGV, card_output, card_code, "driver failed"),
+                GPU_MEMORY_PROCESS_ARGV: completed(
+                    GPU_MEMORY_PROCESS_ARGV, process_output, process_code, "process query failed"
+                ),
+                GPU_MEMORY_CONTAINERS_ARGV: completed(
+                    GPU_MEMORY_CONTAINERS_ARGV, listing, docker_code, "daemon unavailable"
+                ),
+            },
+            files=files,
+        )
+
+    def run_check(
+        self, host: FakeHost, *, models: ModelsLock | None = None, no_gpu: bool = False
+    ) -> CheckReport:
+        return GpuMemoryCheck().run(context(host, models=models, no_gpu=no_gpu))
+
+    def lock_with(self, *models: ModelPin) -> ModelsLock:
+        profile = dataclasses.replace(self.PROFILE, models=models)
+        return dataclasses.replace(
+            MODELS,
+            profiles=tuple(
+                profile if item.name == self.PROFILE.name else item for item in MODELS.profiles
+            ),
+        )
+
+    def with_flags(
+        self, model: ModelPin, flags: Mapping[str, str | int | float | bool]
+    ) -> ModelPin:
+        return dataclasses.replace(model, serve=dataclasses.replace(model.serve, flags=flags))
+
+    def test_fresh_start_fits_on_every_card(self) -> None:
+        host = self.host()
+        report = self.run_check(host)
+        self.assertEqual(report.severity, Severity.PASS, report.detail)
+        for uuid in self.UUIDS:
+            self.assertIn(uuid, report.detail)
+        self.assertEqual(
+            [value for name, value in host.calls if name == "run"],
+            [GPU_MEMORY_CARD_ARGV, GPU_MEMORY_PROCESS_ARGV, GPU_MEMORY_CONTAINERS_ARGV],
+        )
+        self.assertFalse(any(name == "write_text" for name, _ in host.calls))
+
+    def test_short_card_refuses_with_card_holders_and_budget(self) -> None:
+        model = self.PROFILE.models[0]
+        budget = self.budgets()[model.gpu]
+        free = budget - 1
+        host = self.host(free={model.gpu: free})
+        report = self.run_check(host)
+        self.assertEqual(report.severity, Severity.REFUSE)
+        for fragment in (
+            f"GPU index {model.gpu}", self.UUIDS[model.gpu], f"{free} of {self.TOTAL_MIB} MiB",
+            "GIDEON holding none", "others 0 process(es), 0 MiB",
+            f"{model.role} {budget} MiB", "preflight",
+        ):
+            self.assertIn(fragment, report.detail + report.fix)
+        self.assertTrue(report.detail.startswith(f"GPU index {model.gpu}"))
+
+    def test_own_server_holding_counts_as_available(self) -> None:
+        model = self.PROFILE.models[0]
+        budget = self.budgets()[model.gpu]
+        free = max(1, budget // 10)
+        used = budget - free
+        host = self.host(
+            free={model.gpu: free},
+            processes=((model.gpu, 101, used),),
+            containers=((self.CONTAINER_ID, "server", "gideon", "model-server"),),
+            cgroups={101: f"0::/system.slice/docker-{self.CONTAINER_ID}.scope\n"},
+        )
+        report = self.run_check(host)
+        self.assertEqual(report.severity, Severity.PASS, report.detail)
+        self.assertIn(f"model-server {used} MiB", report.detail)
+        self.assertIn("others 0 process(es), 0 MiB", report.detail)
+
+        unlabeled = self.host(
+            free={model.gpu: free},
+            processes=((model.gpu, 102, used),),
+            containers=((self.CONTAINER_ID, "gideon-server", "", "model-server"),),
+            cgroups={102: f"0::/system.slice/docker-{self.CONTAINER_ID}.scope\n"},
+        )
+        self.assertEqual(self.run_check(unlabeled).severity, Severity.PASS)
+
+    def test_cotenant_processes_make_a_card_short(self) -> None:
+        model = self.PROFILE.models[0]
+        budget = self.budgets()[model.gpu]
+        free = budget - 1
+        foreign_id = "b" * 64
+        host = self.host(
+            free={model.gpu: free},
+            processes=((model.gpu, 201, 17), (model.gpu, 202, 23)),
+            containers=((foreign_id, "other-service", "other-project", "other"),),
+            cgroups={
+                201: f"0::/system.slice/docker-{foreign_id}.scope\n",
+                202: f"0::/system.slice/docker-{foreign_id}.scope\n",
+            },
+        )
+        report = self.run_check(host)
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("others 2 process(es), 40 MiB", report.detail)
+        self.assertNotIn("other-service", report.detail)
+
+    def test_unrecorded_cards_use_todays_order_without_writing(self) -> None:
+        host = self.host(record=None)
+        report = self.run_check(host)
+        self.assertEqual(report.severity, Severity.PASS)
+        self.assertIn("unrecorded; today's order, which the first render records", report.detail)
+        self.assertFalse(any(name == "write_text" for name, _ in host.calls))
+
+    def test_missing_recorded_card_refuses_with_re_record_fix(self) -> None:
+        host = self.host(card_output=f"{self.UUIDS[0]}, {self.TOTAL_MIB}, {self.TOTAL_MIB}\n")
+        report = self.run_check(host)
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn(self.UUIDS[1], report.detail)
+        self.assertIn("render --diff", report.fix)
+        self.assertNotIn(("run", GPU_MEMORY_PROCESS_ARGV), host.calls)
+
+    def test_malformed_record_refuses(self) -> None:
+        report = self.run_check(self.host(record="gpus: []\n"))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn(str(gpus.GPU_RECORD_PATH), report.detail)
+        self.assertIn("render --diff", report.fix)
+
+    def test_no_gpu_host_skips_without_readings(self) -> None:
+        host = self.host()
+        report = self.run_check(host, no_gpu=True)
+        self.assertEqual(report.severity, Severity.PASS)
+        self.assertIn("skipped: no-GPU host", report.detail)
+        self.assertEqual(host.calls, [])
+
+    def test_nvidia_failures_refuse_with_driver_fix(self) -> None:
+        for host in (self.host(card_code=127), self.host(process_code=1)):
+            with self.subTest(host=host):
+                report = self.run_check(host)
+                self.assertEqual(report.severity, Severity.REFUSE)
+                self.assertIn("nvidia-smi", report.detail)
+                self.assertIn("nvidia-driver", report.fix)
+
+    def test_unreadable_card_or_process_memory_refuses(self) -> None:
+        for host, fragment in (
+            (self.host(card_output=f"{self.UUIDS[0]}, N/A, 1"), "GPU memory"),
+            (self.host(process_output=f"{self.UUIDS[0]}, 123, N/A"), "per-process memory"),
+        ):
+            with self.subTest(fragment=fragment):
+                report = self.run_check(host)
+                self.assertEqual(report.severity, Severity.REFUSE)
+                self.assertIn(fragment, report.detail)
+                self.assertIn("nvidia-driver", report.fix)
+
+    def test_failed_docker_listing_judges_free_alone(self) -> None:
+        model = self.PROFILE.models[0]
+        budget = self.budgets()[model.gpu]
+        host = self.host(
+            free={model.gpu: budget - 1},
+            processes=((model.gpu, 301, budget),),
+            containers=((self.CONTAINER_ID, "server", "gideon", "model-server"),),
+            cgroups={301: f"0::/system.slice/docker-{self.CONTAINER_ID}.scope\n"},
+            docker_code=1,
+        )
+        report = self.run_check(host)
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("judged on free memory alone", report.detail)
+        self.assertIn(f"others 1 process(es), {budget} MiB", report.detail)
+        self.assertNotIn(("read_text", "/proc/301/cgroup"), host.calls)
+
+    def test_unreadable_cgroup_counts_as_other(self) -> None:
+        model = self.PROFILE.models[0]
+        budget = self.budgets()[model.gpu]
+        host = self.host(
+            free={model.gpu: budget - 1},
+            processes=((model.gpu, 401, 37),),
+            containers=((self.CONTAINER_ID, "server", "gideon", "model-server"),),
+        )
+        report = self.run_check(host)
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn("others 1 process(es), 37 MiB", report.detail)
+        self.assertIn(("read_text", "/proc/401/cgroup"), host.calls)
+
+    def test_missing_fraction_refuses_before_driver_read(self) -> None:
+        model = self.PROFILE.models[0]
+        flags = {key: value for key, value in model.serve.flags.items() if key != GPU_MEMORY_FLAG}
+        changed_lock = self.lock_with(self.with_flags(model, flags), *self.PROFILE.models[1:])
+        host = self.host()
+        report = self.run_check(host, models=changed_lock)
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn(f"models.{model.role}.serve.flags.{GPU_MEMORY_FLAG}", report.detail)
+        self.assertIn("docs/runbooks/release-files.md §4", report.fix)
+        self.assertEqual(host.calls, [])
+
+    def test_out_of_range_fraction_refuses_before_driver_read(self) -> None:
+        model = self.PROFILE.models[0]
+        for value in (0, 1.1, True):
+            with self.subTest(value=value):
+                flags = {**model.serve.flags, GPU_MEMORY_FLAG: value}
+                changed_lock = self.lock_with(self.with_flags(model, flags), *self.PROFILE.models[1:])
+                host = self.host()
+                report = self.run_check(host, models=changed_lock)
+                self.assertEqual(report.severity, Severity.REFUSE)
+                self.assertIn(GPU_MEMORY_FLAG, report.detail)
+                self.assertEqual(host.calls, [])
+
+    def test_model_position_past_resolved_cards_refuses(self) -> None:
+        model = dataclasses.replace(self.PROFILE.models[0], gpu=len(self.UUIDS))
+        changed_lock = self.lock_with(model, *self.PROFILE.models[1:])
+        report = self.run_check(self.host(), models=changed_lock)
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertIn(f"GPU index {len(self.UUIDS)}", report.detail)
+        self.assertIn(f"{len(self.UUIDS)} card(s)", report.detail)
+        self.assertIn("render --diff", report.fix)
+
+    def test_card_without_a_server_is_not_judged_or_named(self) -> None:
+        model = self.PROFILE.models[0]
+        unused = next(position for position in range(len(self.UUIDS)) if position != model.gpu)
+        report = self.run_check(self.host(free={unused: 0}), models=self.lock_with(model))
+        self.assertEqual(report.severity, Severity.PASS, report.detail)
+        self.assertIn(self.UUIDS[model.gpu], report.detail)
+        self.assertNotIn(self.UUIDS[unused], report.detail)
+
+    def test_committed_fractions_set_the_exact_budget_boundary(self) -> None:
+        budgets = self.budgets()
+        at_budget = self.run_check(self.host(free=budgets))
+        self.assertEqual(at_budget.severity, Severity.PASS, at_budget.detail)
+        for position, budget in budgets.items():
+            self.assertIn(f"{budget} MiB", at_budget.detail)
+            short = dict(budgets)
+            short[position] -= 1
+            report = self.run_check(self.host(free=short))
+            self.assertEqual(report.severity, Severity.REFUSE, report.detail)
+            self.assertTrue(report.detail.startswith(f"GPU index {position}"))
 
 
 class DriverTested(unittest.TestCase):
@@ -1375,47 +2985,66 @@ class DriverTested(unittest.TestCase):
         return dataclasses.replace(LOCK, driver=dataclasses.replace(LOCK.driver, tested=tested))
 
     def driver_host(self, version: str | None) -> FakeHost:
-        if version is None:
-            return FakeHost()
-        return FakeHost(
-            commands={DPKG_DRIVER: completed(DPKG_DRIVER, f"hold ok installed {version}\n")}
-        )
+        return FakeHost(files={str(_LOADED_VERSION): f"{version}\n"} if version else {})
+
+    def driver_tested_version(self) -> str:
+        return LOCK.driver.tested or f"{LOCK.driver.branch}.0.0-fictitious"
 
     def test_null_tested_passes(self) -> None:
-        tested = LOCK.driver.tested or "1000.0.0"
+        tested = self.driver_tested_version()
+        host = self.driver_host(f"{tested}-1")
         report = DriverTestedCheck().run(
-            context(self.driver_host(f"{tested}-1"), lock=self.lock_with(None))
+            context(host, lock=self.lock_with(None))
         )
         self.assertEqual(report.severity, Severity.PASS)
+        self.assertNotIn(("read_text", str(_LOADED_VERSION)), host.calls)
 
     def test_matching_driver_passes(self) -> None:
-        tested = LOCK.driver.tested or "1000.0.0"
+        tested = self.driver_tested_version()
         report = DriverTestedCheck().run(
-            context(self.driver_host(f"{tested}-0ubuntu1"))
+            context(self.driver_host(f"{tested}-0ubuntu1"), lock=self.lock_with(tested))
         )
         self.assertEqual(report.severity, Severity.PASS, report.detail)
+        self.assertIn(f"matches tested {tested}", report.detail)
 
     def test_driver_above_tested_warns(self) -> None:
         """A driver above the tested version produces a warning."""
 
-        tested = LOCK.driver.tested or "1000.0.0"
+        tested = self.driver_tested_version()
         next_major = int(tested.split(".", 1)[0]) + 1
         report = DriverTestedCheck().run(
-            context(self.driver_host(f"{next_major}.0.0-0ubuntu1"))
+            context(
+                self.driver_host(f"{next_major}.0.0-fictitious"),
+                lock=self.lock_with(tested),
+            )
         )
         self.assertEqual(report.severity, Severity.WARN)
         self.assertIn("above tested", report.detail)
 
-    def test_missing_driver_refuses(self) -> None:
-        report = DriverTestedCheck().run(context(self.driver_host(None)))
+    def test_driver_below_tested_warns(self) -> None:
+        tested = self.driver_tested_version()
+        previous_major = int(tested.split(".", 1)[0]) - 1
+        actual = f"{previous_major}.0.0-fictitious"
+        report = DriverTestedCheck().run(
+            context(self.driver_host(actual), lock=self.lock_with(tested))
+        )
+        self.assertEqual(report.severity, Severity.WARN)
+        self.assertIn(f"installed driver {actual} is below tested {tested}", report.detail)
+
+    def test_no_loaded_module_refuses_with_gpu_fix(self) -> None:
+        report = DriverTestedCheck().run(
+            context(self.driver_host(None), lock=self.lock_with(self.driver_tested_version()))
+        )
         self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(report.detail, "no NVIDIA driver is loaded")
+        self.assertEqual(report.fix, nogpu.GPU_DRIVER_FIX)
 
     def test_no_gpu_host_skips_driver_probe(self) -> None:
-        host = self.driver_host(None)
+        host = self.driver_host(self.driver_tested_version())
         report = DriverTestedCheck().run(context(host, no_gpu=True))
         self.assertEqual(report.severity, Severity.PASS)
         self.assertIn("skipped", report.detail)
-        self.assertNotIn(("run", DPKG_DRIVER), host.calls)
+        self.assertNotIn(("read_text", str(_LOADED_VERSION)), host.calls)
 
 
 UNAME = ("uname", "-r")

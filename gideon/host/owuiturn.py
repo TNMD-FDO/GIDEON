@@ -2,8 +2,9 @@
 
 The recipe relies on the pinned routes' behaviour: the managed completion
 returns ``null`` and persists the turn, the chat list is the way to learn the
-created chat id, the stored history contains the outlet's edits, deletion
-reports a boolean, omitting the background-task key avoids follow-up work, and
+created chat id, and the stored history holds the answer as the service
+released it (on a trip, the released prefix and the refusal). Deletion reports
+a boolean, omitting the background-task key avoids follow-up work, and
 the session token is not limited to an allowlist of endpoints.
 Its three callers are ``gideon.evaluation.turns.run.ApiTurnDriver``, ``engine verify``'s
 frontend case, and ``tests/contract/search_sentinel.py``. Each identifies its
@@ -32,7 +33,7 @@ COMPLETIONS_PATH: Final = "/api/chat/completions"
 # status the route gives whether the chat never existed or belongs to another
 # account; 404 is also admitted as a not-found response. The body's wording is
 # the frontend's own and is not read.
-_NOT_FOUND_STATUSES: Final = (401, 404)
+NOT_FOUND_STATUSES: Final = (401, 404)
 _DELETE_FIX: Final = "Delete the chat through the frontend, then retry."
 _FIND_FIX: Final = (
     "List the account's chats through the frontend and delete the turn's chat "
@@ -220,7 +221,7 @@ def candidate_messages(client: Client, chat_id: str) -> Mapping[str, object] | N
 
     path = _chat_path(chat_id)
     response = client.request("GET", path)
-    if response.status in _NOT_FOUND_STATUSES:
+    if response.status in NOT_FOUND_STATUSES:
         return None
     _history_value, messages = _record(path, _decoded(path, response))
     return messages

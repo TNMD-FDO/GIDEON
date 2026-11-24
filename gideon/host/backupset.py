@@ -1,5 +1,6 @@
 """The local backup-set layout and its pure data model."""
 
+import dataclasses
 import json
 import math
 import os
@@ -12,9 +13,11 @@ from pathlib import PurePosixPath
 from typing import Final, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from gideon.host import nogpu
+from gideon.host import cas, nogpu, report
 from gideon.host.render import ARTIFACTS
+from gideon.host.render.opensearch import OPENSEARCH_SNAPSHOTS_ROOT
 from gideon.host.render.pgbackrest import REPOSITORY_PATH
+from gideon.host.render.qdrant import QDRANT_SNAPSHOTS_ROOT, QDRANT_SNAPSHOTS_TEMP_DIR
 from gideon.host.report import Problem
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
 from gideon.host.sysio import Host, PathLike
@@ -22,10 +25,17 @@ from gideon.host.sysio import Host, PathLike
 STAGING: Final = "/data/backup-staging"
 SETS_DIR: Final = f"{STAGING}/sets"
 MANIFEST_NAME: Final = "manifest.json"
+MANIFEST_VERSION: Final = 2
+STORE_IN_STAGING_VERSION: Final = 2
 TARBALL_NAME: Final = "secrets.tar.age"
 FILES_DIR: Final = "files"
+FRONTEND_UPLOADS: Final = "/data/bulk/openwebui"
+# The root carrying the host registry, which restore's fetch seeds from on the build box.
+REGISTRY_ROOT: Final = "data-registry"
 PUSH_RECORD_NAME: Final = "push.json"
 PARTIAL_SUFFIX: Final = ".partial"
+REMOVING_SUFFIX: Final = ".removing"
+"""A target snapshot's name from prune's rename to removal: never complete, always due."""
 # The system account provision creates for the host services; the one name
 # a restore resolves on the host it runs on.
 SERVICE_ACCOUNT: Final = "gideon"
@@ -47,15 +57,42 @@ def partial_dir(label: str) -> str:
     return f"{set_dir(label)}{PARTIAL_SUFFIX}"
 
 
+def remote_base_label(name: str) -> str:
+    """Strip the removing suffix, then the partial suffix, from a remote name."""
+
+    return name.removesuffix(REMOVING_SUFFIX).removesuffix(PARTIAL_SUFFIX)
+
+
+class RootKind(StrEnum):
+    """How an inventory root is taken into a backup set."""
+
+    SNAPSHOT = "snapshot"
+    REPOSITORY = "repository"
+    STORE = "store"
+
+
 @dataclass(frozen=True, slots=True)
 class InventoryRoot:
-    """One root included in a backup set's inventory."""
+    """One root included in a backup set's inventory.
+
+    ``user_written`` marks a root users write at any hour: the set completes
+    its copy after the archive boundary, and a point-in-time restore overlays
+    it from the sets after the selected one.
+    ``set_may_predate`` lets a set made before the root existed restore with
+    the root named and the live directory left as it is, without refusal.
+    """
 
     name: str
     source: str
     exclusions: tuple[str, ...]
-    snapshotted: bool
+    kind: RootKind
     restore_in_place: bool
+    user_written: bool = False
+    set_may_predate: bool = False
+
+    @property
+    def snapshotted(self) -> bool:
+        return self.kind is RootKind.SNAPSHOT
 
 
 # Derived tool state under a checkout: never release content, never restored.
@@ -91,18 +128,31 @@ def etc_gideon_exclusions() -> tuple[str, ...]:
 
 
 def inventory_roots(checkout: str) -> tuple[InventoryRoot, ...]:
-    """Return the ordered five-root inventory registry."""
+    """Return the ordered backup-root registry."""
 
-    # A root a container writes under an id of its image's own would carry
-    # its ownership policy here, beside restore_in_place; none does today.
+    # The two derived-store roots are written under their containers' own ids;
+    # OwnerMap carries those ids through, and older sets may predate the roots.
     return (
-        InventoryRoot("etc-gideon", "/etc/gideon", etc_gideon_exclusions(), True, True),
-        InventoryRoot("checkout", checkout, CHECKOUT_EXCLUSIONS, True, False),
-        InventoryRoot("data-registry", "/data/registry", (), True, True),
+        InventoryRoot("etc-gideon", "/etc/gideon", etc_gideon_exclusions(), RootKind.SNAPSHOT, True, False),
+        InventoryRoot("checkout", checkout, CHECKOUT_EXCLUSIONS, RootKind.SNAPSHOT, False, False),
+        InventoryRoot(REGISTRY_ROOT, "/data/registry", (), RootKind.SNAPSHOT, True, False),
         InventoryRoot(
-            "data-bulk-openwebui", "/data/bulk/openwebui", (), True, True
+            "data-bulk-openwebui", FRONTEND_UPLOADS, (), RootKind.SNAPSHOT, True, True
         ),
-        InventoryRoot("pgbackrest", REPOSITORY_PATH, (), False, False),
+        # Anchor the server's temporary directory at this root alone.
+        InventoryRoot(
+            "data-fast-qdrant-snapshots", QDRANT_SNAPSHOTS_ROOT,
+            (f"/{QDRANT_SNAPSHOTS_TEMP_DIR}/",), RootKind.SNAPSHOT, True, False,
+            set_may_predate=True,
+        ),
+        # Anchor repository verification scratch at this root alone.
+        InventoryRoot(
+            "data-fast-opensearch-snapshots", OPENSEARCH_SNAPSHOTS_ROOT,
+            ("/tests-*/",), RootKind.SNAPSHOT, True, False,
+            set_may_predate=True,
+        ),
+        InventoryRoot("data-bulk-cas", os.fspath(cas.ROOT), (".*",), RootKind.STORE, False, False),
+        InventoryRoot("pgbackrest", REPOSITORY_PATH, (), RootKind.REPOSITORY, False, False),
     )
 
 
@@ -182,6 +232,34 @@ class AccountIds:
                 raise TypeError(f"AccountIds {field} must be an integer")
             if value < 0:
                 raise ValueError(f"AccountIds {field} must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class ListingPin:
+    """The file and figures that pin a store root's object listing."""
+
+    file: str
+    size: int
+    sha256: str
+    objects: int
+    bytes: int
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.file, str)
+            or not self.file
+            or os.path.basename(self.file) != self.file
+            or self.file in (".", "..")
+        ):
+            raise ValueError("ListingPin file must be a file name")
+        for name in ("size", "objects", "bytes"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f"ListingPin {name} must be an integer")
+            if value < 0:
+                raise ValueError(f"ListingPin {name} must be non-negative")
+        if not isinstance(self.sha256, str) or _SHA256.fullmatch(self.sha256) is None:
+            raise ValueError("ListingPin sha256 must be hexadecimal")
 
 
 def gideon_account_ids(host: Host) -> AccountIds | None:
@@ -309,7 +387,8 @@ def parse_sha256sum(text: str) -> Mapping[str, str]:
     return hashes
 
 
-_REHASH_FIX: Final = "Re-run sudo python3 -m gideon backup run to regenerate the inventory hashes."
+def _rehash_fix() -> str:
+    return f"Re-run {report.command('backup run')} to regenerate the inventory hashes."
 
 
 def merge_hashes(
@@ -331,12 +410,12 @@ def merge_hashes(
         if _SHA256.fullmatch(digest) is None:
             return Problem(
                 f"Hash for file entry {entry.path} is not 64-character hexadecimal.",
-                _REHASH_FIX,
+                _rehash_fix(),
             )
         merged.append(replace(entry, sha256=digest.lower()))
     if missing:
         paths = ", ".join(missing)
-        return Problem(f"File entries are missing sha256 hashes: {paths}.", _REHASH_FIX)
+        return Problem(f"File entries are missing sha256 hashes: {paths}.", _rehash_fix())
     return tuple(merged)
 
 
@@ -493,14 +572,15 @@ class Manifest:
     hard_links: LinkVerdict
     secrets_fingerprint: str
     gideon_ids: AccountIds | None = None
+    listings: Mapping[str, ListingPin] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if (
             not isinstance(self.version, int)
             or isinstance(self.version, bool)
-            or self.version != 1
+            or self.version not in (1, MANIFEST_VERSION)
         ):
-            raise ValueError("Manifest version must be 1")
+            raise ValueError("Manifest version must be 1 or 2")
         if not isinstance(self.kind, Kind):
             raise TypeError("Manifest kind must be a Kind")
         if not isinstance(self.recipients, tuple) or not self.recipients or any(
@@ -512,8 +592,19 @@ class Manifest:
             )
         if self.gideon_ids is not None and not isinstance(self.gideon_ids, AccountIds):
             raise TypeError("Manifest gideon_ids must be AccountIds or None")
+        if not isinstance(self.listings, Mapping) or any(
+            not isinstance(name, str) or not name or not isinstance(pin, ListingPin)
+            for name, pin in self.listings.items()
+        ):
+            raise TypeError("Manifest listings must map root names to ListingPin")
         for field in ("started", "finished", "archive_through"):
             object.__setattr__(self, field, _utc(getattr(self, field), field))
+
+    @property
+    def store_in_staging(self) -> bool:
+        """Whether this set pins objects in staging's shared store copy."""
+
+        return self.version >= STORE_IN_STAGING_VERSION
 
     def to_json(self) -> str:
         """Serialize this manifest deterministically as indented JSON."""
@@ -555,6 +646,17 @@ class Manifest:
                 "gid": self.gideon_ids.gid,
                 "uid": self.gideon_ids.uid,
             }
+        if self.listings:
+            document["listings"] = {
+                name: {
+                    "file": pin.file,
+                    "size": pin.size,
+                    "sha256": pin.sha256,
+                    "objects": pin.objects,
+                    "bytes": pin.bytes,
+                }
+                for name, pin in self.listings.items()
+            }
         return json.dumps(document, indent=1, sort_keys=True) + "\n"
 
 
@@ -567,9 +669,9 @@ def _parse_manifest_document(document: object) -> Manifest:
         raise _ParseError(_field_problem("manifest", "must be an object"))
     version_value = _required(document, "version", _MANIFEST_FIX)
     if not isinstance(version_value, int) or isinstance(version_value, bool):
-        raise _ParseError(_field_problem("version", "must be the integer 1"))
-    if version_value != 1:
-        raise _ParseError(_field_problem("version", "must be 1"))
+        raise _ParseError(_field_problem("version", "must be the integer 1 or 2"))
+    if version_value not in (1, MANIFEST_VERSION):
+        raise _ParseError(_field_problem("version", "must be 1 or 2"))
 
     label = _string_field(document, "label")
     label_problem = validate_label(label)
@@ -622,6 +724,27 @@ def _parse_manifest_document(document: object) -> Manifest:
             _entry_from_json(value, f"inventory.{root}[{index}]")
             for index, value in enumerate(entries_value)
         )
+
+    listings_value = document.get("listings", _MISSING)
+    listings: dict[str, ListingPin] = {}
+    if listings_value is not _MISSING:
+        for root, pin_value in _mapping_field(listings_value, "listings").items():
+            if not isinstance(root, str) or not root:
+                raise _ParseError(_field_problem("listings", "root names must be non-empty strings"))
+            pin = _mapping_field(pin_value, f"listings.{root}")
+            file = pin.get("file", _MISSING)
+            if not isinstance(file, str) or not file or os.path.basename(file) != file or file in (".", ".."):
+                raise _ParseError(_field_problem(f"listings.{root}.file", "must be a file name"))
+            sha256 = pin.get("sha256", _MISSING)
+            if not isinstance(sha256, str) or _SHA256.fullmatch(sha256) is None:
+                raise _ParseError(_field_problem(f"listings.{root}.sha256", "must be hexadecimal"))
+            listings[root] = ListingPin(
+                file,
+                _integer(pin.get("size", _MISSING), f"listings.{root}.size", nonnegative=True),
+                sha256.lower(),
+                _integer(pin.get("objects", _MISSING), f"listings.{root}.objects", nonnegative=True),
+                _integer(pin.get("bytes", _MISSING), f"listings.{root}.bytes", nonnegative=True),
+            )
 
     tarball_sha256 = _string_field(document, "tarball_sha256")
     if _SHA256.fullmatch(tarball_sha256) is None:
@@ -698,6 +821,7 @@ def _parse_manifest_document(document: object) -> Manifest:
             LinkVerdict(sampled, linked),
             secrets_fingerprint.lower(),
             gideon_ids,
+            listings,
         )
     except (TypeError, ValueError) as exc:
         raise _ParseError(_field_problem("manifest", str(exc))) from exc
@@ -821,14 +945,40 @@ class SetRef:
             object.__setattr__(self, "finished", _utc(self.finished, "finished"))
 
 
-def _staging_sets_dir(staging: PathLike) -> str:
+def sets_dir(staging: PathLike) -> str:
     return os.path.join(os.fspath(staging), "sets")
+
+
+def files_dir(set_path: PathLike) -> str:
+    """Return the directory holding a set's copied roots."""
+
+    return os.path.join(os.fspath(set_path), FILES_DIR)
+
+
+def listing_path(set_path: PathLike, root_name: str) -> str:
+    """Return the listing path beside a set's manifest."""
+
+    return os.path.join(os.fspath(set_path), f"{root_name}.listing")
+
+
+def store_copy_dir(staging: PathLike, root_name: str) -> str:
+    """Return the store copy's place beside staging's repository."""
+
+    return os.path.join(os.fspath(staging), root_name)
+
+
+def store_copy(staging: PathLike, set_path: PathLike, manifest: Manifest, root_name: str) -> str:
+    """Return the store copy pinned by this set's manifest form."""
+
+    if manifest.store_in_staging:
+        return store_copy_dir(staging, root_name)
+    return os.path.join(files_dir(set_path), root_name)
 
 
 def list_sets(host: Host, staging: PathLike = STAGING) -> tuple[SetRef, ...]:
     """Discover local sets through the injectable host seam."""
 
-    sets_path = _staging_sets_dir(staging)
+    sets_path = sets_dir(staging)
     try:
         names = host.listdir(sets_path)
     except FileNotFoundError:
@@ -867,10 +1017,10 @@ class RemoteSnapshot:
     complete: bool
 
 
-def select_set(
+def eligible_sets(
     sets: Sequence[SetRef], at: datetime | None = None
-) -> SetRef | Problem:
-    """Select the newest complete set, optionally bounded by ``at``."""
+) -> list[SetRef] | Problem:
+    """Return complete finished sets newest first, optionally bounded by ``at``."""
 
     complete = sorted(
         (ref for ref in sets if ref.complete and ref.finished is not None),
@@ -880,17 +1030,17 @@ def select_set(
     if not complete:
         return Problem(
             "No complete backup set is available.",
-            "Run sudo python3 -m gideon backup run, then retry.",
+            f"Run {report.command('backup run')}, then retry.",
         )
     if at is None:
-        return complete[0]
+        return complete
     try:
         bound = _aware(at, "at")
     except (TypeError, ValueError) as exc:
         return Problem(f"Cannot select a backup set: {exc}.", "Use a timezone-aware --at value.")
     eligible = [ref for ref in complete if cast(datetime, ref.finished) <= bound]
     if eligible:
-        return eligible[0]
+        return eligible
     oldest = complete[-1]
     assert oldest.finished is not None
     return Problem(
@@ -898,6 +1048,15 @@ def select_set(
         f"at {_datetime_json(oldest.finished)}.",
         "Choose a later --at, or omit it for the newest set.",
     )
+
+
+def select_set(
+    sets: Sequence[SetRef], at: datetime | None = None
+) -> SetRef | Problem:
+    """Select the newest complete set, optionally bounded by ``at``."""
+
+    eligible = eligible_sets(sets, at=at)
+    return eligible if isinstance(eligible, Problem) else eligible[0]
 
 
 def select_set_by_label(sets: Sequence[SetRef], label: str) -> SetRef | Problem:
@@ -910,7 +1069,7 @@ def select_set_by_label(sets: Sequence[SetRef], label: str) -> SetRef | Problem:
     labels = ", ".join(sorted(ref.label for ref in complete)) or "none"
     return Problem(
         f"No complete backup set is named {label}; the complete sets are: {labels}.",
-        "Choose one of them, then retry sudo python3 -m gideon restore --from staging --set <label>.",
+        f"Choose one of them, then retry {report.command('restore --from staging --set <label>')}.",
     )
 
 
@@ -979,7 +1138,7 @@ def prune_candidates(
         and ref.finished is not None
         and ref.finished < complete_cutoff
     ]
-    sets_path = _staging_sets_dir(staging)
+    sets_path = sets_dir(staging)
     candidates.extend(
         os.path.join(sets_path, name)
         for name, mtime in sorted(partial_mtimes.items())

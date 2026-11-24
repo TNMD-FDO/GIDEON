@@ -22,11 +22,13 @@ $gpu_jobs
   - job_name: postgres
     static_configs:
       - targets: [postgres-exporter:9187]
+$store_jobs
   - job_name: cadvisor
     static_configs:
       - targets: [cadvisor:8080]
 $search_jobs
 $api_jobs
+$worker_jobs
   - job_name: ingress
     metrics_path: /probe
     params:

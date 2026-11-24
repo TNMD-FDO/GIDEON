@@ -16,7 +16,7 @@ version: 1
 images:
   caddy:
     source: docker.io/library/caddy:2.11
-    digest: sha256:df7f1c2fb114453b951de51a98efc010db1655a92c2e86be6706714e2417a78d
+    digest: sha256:ce773ec7a742ce15ee6bf2bb5f65882b9e2a4487b10733e6f1484f86e6b5d8bc
   open-webui:
     source: ghcr.io/open-webui/open-webui:v0.11.3
     digest: sha256:41daa0cf2561a5d4c8d1ff31ee2a98d93ab4d3ac2605cac69366ff6a3374a933
@@ -27,11 +27,11 @@ images:
   # engine has come up healthy on the box under the new image and after
   # `engine verify` passes; an engine-image change requires that check.
   vllm-openai:
-    source: docker.io/vllm/vllm-openai:v0.27.1
-    digest: sha256:0a51ea5b4ae2dc5d81890e5173f54203d2a3ae0cfffe51b8fd2afd4391bfd967
+    source: docker.io/vllm/vllm-openai:v0.33.0
+    digest: sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e
   # General's metasearch:
   # SearXNG's published image, run as shipped, resolved on the box with
-  # `skopeo inspect` on 2026-09-08 — a three-platform index (amd64, arm64,
+  # `skopeo inspect` on 2026-11-16 — a three-platform index (amd64, arm64,
   # arm/v7) the mirror copies whole. Its tag is the source commit's committer
   # date with leading zeros dropped, a dash, and the short commit hash
   # (`<year>.<month>.<day>-<hash>`), the same index on Docker Hub and GHCR;
@@ -41,15 +41,40 @@ images:
   # tie. A person completes the bump after the service has come up healthy on
   # the box and one search has run through it.
   searxng:
-    source: docker.io/searxng/searxng:2026.9.7-3e454637f
-    digest: sha256:1dab138ea70a8ceb4d1c182f5c8f256088406c1742b99e279976157dbe1e9759
+    source: docker.io/searxng/searxng:2026.11.15-2d500cb6b
+    digest: sha256:932f69dca010db9880bddebb2171f05d8e1a25d04a59149ff65409993d680024
+  # The vector index: Qdrant's default image, resolved on the box with
+  # `skopeo inspect --raw` on 2026-10-04. Its multi-platform index includes
+  # attestation manifests, which the mirror copies whole. The 1.19 line is
+  # the release's chosen line, so a proposal off it needs a person's ruling.
+  # A person completes a bump after the store is healthy on the box and a
+  # keyed request has answered.
+  qdrant:
+    source: docker.io/qdrant/qdrant:v1.19.1
+    digest: sha256:12364fe851b9f17356fc88189fc06d1b521262e04659ec7345975b00c9246a10
+  # OpenSearch's base and its digest move as every built base does. The plugin
+  # version equals the base tag plus .0; its release has no published checksum,
+  # so the lock records the asset's SHA-256 for the Dockerfile to compare.
+  # A base bump needs the matching plugin version and release digest typed by
+  # hand, then the box build; without that release, the build fails. Neither
+  # plugin argument has an upstream watch.
+  opensearch:
+    build: images/opensearch
+    base: docker.io/opensearchproject/opensearch:3.8.0
+    base_digest: sha256:fafe3fc3587088674669235575aa166228c48bdb940294a8cdbbc1da75236a40
+    build_args:
+      PROMETHEUS_EXPORTER_VERSION: 3.8.0.0
+      PROMETHEUS_EXPORTER_SHA256: c9e74cacd000299627be8a3b132600fa21e6b4e7912f0e6e3409528d3d44cd6a
+    watch: {}
+    inputs_digest: sha256:036ddbb265fe11677582466cf570b9e0b98ad356bb617ebaf84301644cceb62f
+    digest: sha256:a227e338a5f2920119167cf70b39dcf0a920e407df67e1c1f6f7f64bc27b0e8c
   # The observability tier: seven mirrored
   # pins resolved on the box with `skopeo inspect --raw` on 2026-09-03. Docker
   # Hub wherever the upstream publishes there; the DCGM exporter is nvcr.io
   # only and cAdvisor moved to GHCR at v0.53.0.
   prometheus:
-    source: docker.io/prom/prometheus:v3.14.0
-    digest: sha256:5ce7540c3c00ef4ab0c9d2c995c6a5b9c421f44b4a115d97a2c7af3b1c21cbb0
+    source: docker.io/prom/prometheus:v3.16.0
+    digest: sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
   grafana:
     source: docker.io/grafana/grafana-oss:13.0.2
     digest: sha256:5dad0df181cb644a14e13617b913b261a54f7d4fd4510721dba420929f35bea2
@@ -57,8 +82,8 @@ images:
     source: docker.io/prom/node-exporter:v1.12.1
     digest: sha256:1b4e4438faca4dd7e001dd445d161a4a2091b0fededa84093b3a8dfeae1f1be0
   dcgm-exporter:
-    source: nvcr.io/nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless
-    digest: sha256:148b0c025e5f2850256816fa33754fbf4733b7a086697a95613fc0ba3db5b003
+    source: nvcr.io/nvidia/k8s/dcgm-exporter:4.7.0-4.9.0-distroless
+    digest: sha256:2490e1dfb5baaee6765ef2841813af7d978bb459a566c22c326a8fc27c64eea9
   postgres-exporter:
     source: docker.io/prometheuscommunity/postgres-exporter:v0.20.1
     digest: sha256:ac5ec343104fae0e2d84a27bb8d69b38430a11910c5382cad85d478d2bab713e
@@ -66,8 +91,8 @@ images:
     source: ghcr.io/google/cadvisor:v0.60.6
     digest: sha256:b8e7d1093144fd088f425ff003d75a4aa405de075db78dae3bc563730b1bd07a
   blackbox-exporter:
-    source: docker.io/prom/blackbox-exporter:v0.28.0
-    digest: sha256:e753ff9f3fc458d02cca5eddab5a77e1c175eee484a8925ac7d524f04366c2fc
+    source: docker.io/prom/blackbox-exporter:v0.29.1
+    digest: sha256:ea1c7aa3ef3f307cd03e85f34abb604478ccb90b567fc690da0cd9776da76b13
   postgres:
     build: images/postgres
     base: docker.io/library/postgres:18
@@ -80,14 +105,16 @@ images:
         package: pgbackrest
     inputs_digest: sha256:0523493b9a622c5a1d3e4e0ba5a745bb878ab47ecfb09801cf72f0613ca2b790
     digest: sha256:131964147511d0b6053c4fd41c95c5cb6801cb900281bdff82a62e40eca20523
-  # GIDEON's shared Python runtime for the gideon-api and future gideon-worker
+  # GIDEON's shared Python runtime for the gideon-api and gideon-worker
   # roles. Its dependencies are pinned as build arguments; the service package
   # is mounted by Compose rather than copied into this image. Resolved on the
   # box with `skopeo inspect` on 2026-09-19. A dependency or base bump is
-  # completed by the box build, then the requirements-dev.txt copy moves in the
-  # same commit. One argument feeds the driver's two wheels because the two
+  # completed by the box build; shared packages move with their
+  # requirements-dev.txt copies, while the case-citation packages stay in the
+  # image alone. One argument feeds the driver's two wheels because the two
   # projects release in lockstep and a half-bump would be silent under this
   # writer.
+  # The queue's eight wheels are watched as PyPI projects alongside the API set.
   gideon:
     build: images/gideon
     base: docker.io/library/python:3.14-slim-trixie
@@ -104,6 +131,25 @@ images:
       CLICK_VERSION: 8.5.0
       TYPING_EXTENSIONS_VERSION: 4.16.0
       PSYCOPG_VERSION: 3.3.6
+      PROCRASTINATE_VERSION: 3.10.0
+      PSYCOPG_POOL_VERSION: 3.3.3
+      ASGIREF_VERSION: 3.12.1
+      ATTRS_VERSION: 26.1.0
+      CRONITER_VERSION: 6.2.4
+      PYTHON_DATEUTIL_VERSION: 2.9.0.post0
+      SIX_VERSION: 1.17.0
+      PACKAGING_VERSION: "26.3"
+      EYECITE_VERSION: 2.7.8
+      REPORTERS_DB_VERSION: 3.2.66
+      COURTS_DB_VERSION: 0.10.27
+      PYAHOCORASICK_VERSION: 2.3.1
+      LXML_VERSION: 6.1.3
+      REGEX_VERSION: 2026.9.29
+      TIKTOKEN_VERSION: 0.14.0
+      REQUESTS_VERSION: 2.34.2
+      URLLIB3_VERSION: 2.8.0
+      CHARSET_NORMALIZER_VERSION: 3.5.2
+      FAST_DIFF_MATCH_PATCH_VERSION: 2.1.0
     watch:
       STARLETTE_VERSION:
         pypi_project: starlette
@@ -127,5 +173,43 @@ images:
         pypi_project: typing-extensions
       PSYCOPG_VERSION:
         pypi_project: psycopg
-    inputs_digest: sha256:d7da44c829794c433a4e2dacc18adf70ee08df2b0deeecb7f781ef4eacda4d4a
-    digest: sha256:2baac5c2bff21a6762c478b99f79a953ded02579df0a65144eaa9ca9a2d85683
+      PROCRASTINATE_VERSION:
+        pypi_project: procrastinate
+      PSYCOPG_POOL_VERSION:
+        pypi_project: psycopg-pool
+      ASGIREF_VERSION:
+        pypi_project: asgiref
+      ATTRS_VERSION:
+        pypi_project: attrs
+      CRONITER_VERSION:
+        pypi_project: croniter
+      PYTHON_DATEUTIL_VERSION:
+        pypi_project: python-dateutil
+      SIX_VERSION:
+        pypi_project: six
+      PACKAGING_VERSION:
+        pypi_project: packaging
+      EYECITE_VERSION:
+        pypi_project: eyecite
+      REPORTERS_DB_VERSION:
+        pypi_project: reporters-db
+      COURTS_DB_VERSION:
+        pypi_project: courts-db
+      PYAHOCORASICK_VERSION:
+        pypi_project: pyahocorasick
+      LXML_VERSION:
+        pypi_project: lxml
+      REGEX_VERSION:
+        pypi_project: regex
+      TIKTOKEN_VERSION:
+        pypi_project: tiktoken
+      REQUESTS_VERSION:
+        pypi_project: requests
+      URLLIB3_VERSION:
+        pypi_project: urllib3
+      CHARSET_NORMALIZER_VERSION:
+        pypi_project: charset-normalizer
+      FAST_DIFF_MATCH_PATCH_VERSION:
+        pypi_project: fast-diff-match-patch
+    inputs_digest: sha256:071bd8e584310bb5fcc1f4299c79ebb18f759267d0fcf4b234086e88fbaaa03f
+    digest: sha256:591c1d032ee6bb03c122c93f11f46897f6169e547c9da14f8f22d634dbbaee89

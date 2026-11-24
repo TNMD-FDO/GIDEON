@@ -5,9 +5,13 @@
 # and system python3-yaml, present on every Ubuntu Server. The service's dependency
 # set is built into its image. Exact pins only; the toolchain is moved by a person,
 # never the pin watch.
-ruff==0.16.8
-mypy==2.3.1
-pytest==9.1.1
+ruff==0.17.4
+mypy==2.4.1
+pytest==9.2.0
+# The gate's pytest step runs across worker processes, capped in tools/gate.py.
+# Its one dependency, execnet, is admitted by the environment comparison's closure
+# and pinned nowhere, as pytest's own dependencies are; it moves like the three above.
+pytest-xdist==3.8.0
 # PyYAML stands in for the box's python3-yaml (the bare-host path's one non-stdlib
 # import). pin-watch.yml pins it alone for the watch; the test holds that copy equal.
 PyYAML==6.0.3
@@ -15,6 +19,9 @@ PyYAML==6.0.3
 # alone so mypy sees its types; no browser is downloaded here. Its version is also
 # tools/turns/chromium.py's PLAYWRIGHT_VERSION (the box-side check); they move together.
 playwright==1.62.0
+# openpyxl is the workbook round trip's writer and reader, dev venv alone and never
+# a box unit; its one dependency, et_xmlfile, is admitted as pytest's are.
+openpyxl==3.1.5
 # The gideon image's dependency set (images.lock's gideon build arguments), here so
 # mypy and the unit suite see the service's imports. Never installed on the box;
 # tests/test_toolchain_pins.py holds each equal to its lock argument, and the
@@ -30,3 +37,21 @@ idna==3.20
 click==8.5.0
 typing_extensions==4.16.0
 psycopg==3.3.6
+# The image installs both driver wheels from PSYCOPG_VERSION; the binary one is
+# here too so the queue library imports where no system libpq is installed.
+psycopg-binary==3.3.6
+procrastinate==3.10.0
+psycopg-pool==3.3.3
+asgiref==3.12.1
+attrs==26.1.0
+croniter==6.2.4
+python-dateutil==2.9.0.post0
+six==1.17.0
+packaging==26.3
+# eyecite's dependency in the image, and the worker's opinion parser's.
+lxml==6.1.3
+regex==2026.9.29
+tiktoken==0.14.0
+requests==2.34.2
+urllib3==2.8.0
+charset-normalizer==3.5.2

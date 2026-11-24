@@ -1,4 +1,4 @@
-"""The committed reference-file format and its per-case comparison.
+"""The committed reference-file formats 1 and 2 and their per-case comparison.
 
 Reference files are the one stable, content-free record of an evaluation slice:
 ``eval/reference/<slice>/<list>.json`` contains the format number, the release
@@ -11,18 +11,22 @@ reader reports structural findings through the eval-set loader's ``Finding``
 shape, and its comparison only operates on already-loaded values.  A regression
 is a reference ``pass`` that is a current ``fail``; gains, new cases, and
 dropped cases make a reference stale but never make the gate fail.
+Cases gated by a ceiling leave the regression and gain lists because the
+ceiling gates them by count; their changed verdicts are reported separately
+and never make the reference stale.
 """
 
 import json
 import re
 import stat
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, cast
 
 from gideon.evaluation.evalset import SHAPE_REGISTRY, Finding
+from gideon.host.render.worker import GENERATION_PATTERN
 from gideon.host.sysio import Host, PathLike, RealHost
 
 type Verdict = Literal["pass", "fail"]
@@ -37,7 +41,7 @@ type ReferenceOutcome = Literal[
     "malformed",
 ]
 
-FORMAT_VERSION: Final[int] = 1
+FORMAT_VERSION: Final[int] = 2
 VERDICTS: Final[tuple[Verdict, ...]] = ("pass", "fail")
 OUTCOMES: Final[tuple[ReferenceOutcome, ...]] = (
     "current",
@@ -49,7 +53,7 @@ OUTCOMES: Final[tuple[ReferenceOutcome, ...]] = (
 )
 REFERENCE_ROOT: Final[Path] = Path("eval", "reference")
 
-_REFERENCE_KEYS: Final[frozenset[str]] = frozenset(
+_FORMAT_1_KEYS: Final[frozenset[str]] = frozenset(
     {
         "cases",
         "corpus_lockfile",
@@ -64,8 +68,9 @@ _REFERENCE_KEYS: Final[frozenset[str]] = frozenset(
         "tag",
     }
 )
+_FORMAT_2_KEYS: Final[frozenset[str]] = _FORMAT_1_KEYS | {"generation_id", "verdict"}
 _HEADER_FIELDS: Final[tuple[str, ...]] = tuple(
-    sorted(_REFERENCE_KEYS - {"cases", "list"})
+    sorted(_FORMAT_2_KEYS - {"cases", "list"})
 )
 _CASE_ID_PATTERNS: Final[tuple[re.Pattern[str], ...]] = tuple(
     spec.id_pattern for spec in SHAPE_REGISTRY.values()
@@ -97,6 +102,8 @@ class ReferenceFile:
     repeats: int
     set_digest: str
     cases: Mapping[str, Verdict]
+    generation_id: str | None = None
+    verdict: Verdict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,7 +129,7 @@ class ReferenceLoadResult:
 
 @dataclass(frozen=True, slots=True)
 class Comparison:
-    """The four per-case differences and the resulting reference outcome."""
+    """The per-case differences, reported ceiling flips, and reference outcome."""
 
     outcome: ReferenceOutcome
     tag: str | None
@@ -131,6 +138,7 @@ class Comparison:
     new: tuple[str, ...]
     dropped: tuple[str, ...]
     stale: bool
+    ceiling: tuple[str, ...] = ()
 
 
 def serialize_reference(reference: ReferenceFile) -> str:
@@ -149,6 +157,9 @@ def serialize_reference(reference: ReferenceFile) -> str:
         "set_digest": reference.set_digest,
         "cases": dict(sorted(reference.cases.items())),
     }
+    if reference.format == 2:
+        document["generation_id"] = reference.generation_id
+        document["verdict"] = reference.verdict
     return json.dumps(document, ensure_ascii=True, indent=2, sort_keys=True) + "\n"
 
 
@@ -226,15 +237,16 @@ def _parse_file(
         findings.append(Finding(relative, None, 1, "file is not one JSON object", _REFERENCE_FIX))
         return None
 
-    keys = set(document)
-    for key in sorted(keys - _REFERENCE_KEYS):
-        findings.append(Finding(relative, None, 0, f"unknown key {key!r}", _REFERENCE_FIX))
-    for key in sorted(_REFERENCE_KEYS - keys):
-        findings.append(Finding(relative, None, 0, f"missing key {key!r}", _REFERENCE_FIX))
-
     format_value = document.get("format")
-    if not isinstance(format_value, int) or isinstance(format_value, bool) or format_value != FORMAT_VERSION:
+    if not isinstance(format_value, int) or isinstance(format_value, bool) or format_value not in {1, 2}:
         findings.append(Finding(relative, None, 0, "format number", _REFERENCE_FIX))
+        return None
+    required_keys = _FORMAT_1_KEYS if format_value == 1 else _FORMAT_2_KEYS
+    keys = set(document)
+    for key in sorted(keys - required_keys):
+        findings.append(Finding(relative, None, 0, f"unknown key {key!r}", _REFERENCE_FIX))
+    for key in sorted(required_keys - keys):
+        findings.append(Finding(relative, None, 0, f"missing key {key!r}", _REFERENCE_FIX))
 
     product_version = _required_string(document, "product_version", relative, findings)
     corpus_lockfile = _nullable_string(document, "corpus_lockfile", relative, findings)
@@ -243,6 +255,17 @@ def _parse_file(
     tag = _required_string(document, "tag", relative, findings)
     header_slice = _required_string(document, "slice", relative, findings)
     header_list = _required_string(document, "list", relative, findings)
+    generation_id = None
+    run_verdict = None
+    if format_value == 2:
+        generation_id = _nullable_string(document, "generation_id", relative, findings)
+        if generation_id is not None and re.fullmatch(GENERATION_PATTERN, generation_id) is None:
+            findings.append(Finding(relative, None, 0, "generation_id must be a generation name or null", _REFERENCE_FIX))
+        verdict_value = document.get("verdict")
+        if isinstance(verdict_value, str) and verdict_value in VERDICTS:
+            run_verdict = cast(Verdict, verdict_value)
+        else:
+            findings.append(Finding(relative, None, 0, "verdict must be pass or fail", _REFERENCE_FIX))
 
     if header_slice and header_slice != slice_name:
         findings.append(Finding(relative, None, 0, "slice does not match path", _REFERENCE_FIX))
@@ -288,7 +311,7 @@ def _parse_file(
     # Every field above either holds a validated value or left a finding behind
     # it, so the finding count is the one guard the file has to pass.
     reference = ReferenceFile(
-        FORMAT_VERSION,
+        format_value,
         product_version,
         corpus_lockfile,
         eval_set_version,
@@ -299,6 +322,8 @@ def _parse_file(
         repeats,
         set_digest,
         cases,
+        generation_id=generation_id,
+        verdict=run_verdict,
     )
     if len(findings) > before:
         return None
@@ -428,8 +453,16 @@ def compare_reference(
     reference: SliceReference | None,
     current: Mapping[str, Verdict],
     eval_set_version: str,
+    *,
+    ceiling_cases: Collection[str] = (),
 ) -> Comparison:
-    """Compare current per-case verdicts with a loaded slice reference."""
+    """Compare current per-case verdicts with a loaded slice reference.
+
+    Cases in ``ceiling_cases`` leave the regression and gain lists because
+    their ceiling gates them by count. Their changed verdicts are reported on
+    ``ceiling`` without making the reference stale; new and dropped cases
+    still make it stale regardless of whether a ceiling counts them.
+    """
 
     if reference is None or not reference.files:
         return Comparison("absent", None, (), (), (), (), False)
@@ -444,22 +477,34 @@ def compare_reference(
         for value in files
         for case_id, verdict in value.cases.items()
     }
+    ceiling_ids = frozenset(ceiling_cases)
     regressed = tuple(
         sorted(
             case_id
             for case_id, verdict in reference_cases.items()
-            if verdict == "pass" and current_cases.get(case_id) == "fail"
+            if case_id not in ceiling_ids
+            and verdict == "pass" and current_cases.get(case_id) == "fail"
         )
     )
     gained = tuple(
         sorted(
             case_id
             for case_id, verdict in reference_cases.items()
-            if verdict == "fail" and current_cases.get(case_id) == "pass"
+            if case_id not in ceiling_ids
+            and verdict == "fail" and current_cases.get(case_id) == "pass"
         )
     )
     new = tuple(sorted(set(current_cases) - set(reference_cases)))
     dropped = tuple(sorted(set(reference_cases) - set(current_cases)))
+    ceiling = tuple(
+        sorted(
+            case_id
+            for case_id in ceiling_ids
+            if case_id in reference_cases
+            and case_id in current_cases
+            and reference_cases[case_id] != current_cases[case_id]
+        )
+    )
     stale = bool(gained or new or dropped)
     outcome: ReferenceOutcome
     if regressed:
@@ -468,4 +513,4 @@ def compare_reference(
         outcome = "stale"
     else:
         outcome = "current"
-    return Comparison(outcome, files[0].tag, regressed, gained, new, dropped, stale)
+    return Comparison(outcome, files[0].tag, regressed, gained, new, dropped, stale, ceiling=ceiling)

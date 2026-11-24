@@ -230,6 +230,76 @@ groups:
         annotations: {summary: Proposals are waiting for review, runbook: docs/runbooks/observability.md §10}
         labels: {class: dashboard, nudge: 'true'}
         isPaused: false
+      - uid: gideon-upstream-watch-notice
+        title: Upstream watch notice
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 60, to: 0}
+            datasourceUid: gideon-rows
+            model:
+              datasource: {type: postgres, uid: gideon-rows}
+              format: table
+              rawQuery: true
+              rawSql: |
+                WITH newest AS (
+                    SELECT DISTINCT ON (source) *
+                    FROM public.upstream_observations
+                    ORDER BY source, observed_at DESC
+                ), answered AS (
+                    SELECT DISTINCT ON (source) *
+                    FROM public.upstream_observations
+                    WHERE outcome = 'observed'
+                    ORDER BY source, observed_at DESC
+                )
+                SELECT n.source AS source,
+                    CASE WHEN a.latest_label IS NOT NULL
+                        AND (binding.snapshot_date IS NULL OR binding.snapshot_date < a.latest_label)
+                        AND first_seen.observed_at >= now() - interval '7 days'
+                    THEN 1 ELSE 0 END AS value
+                FROM newest AS n
+                LEFT JOIN answered AS a ON a.source = n.source
+                LEFT JOIN LATERAL (
+                    SELECT MIN(seen.observed_at) AS observed_at
+                    FROM public.upstream_observations AS seen
+                    WHERE seen.source = a.source AND seen.outcome = 'observed'
+                      AND seen.latest_label = a.latest_label
+                ) AS first_seen ON true
+                LEFT JOIN LATERAL (
+                    SELECT b.label, b.snapshot_date
+                    FROM public.lockfile_sources AS b
+                    JOIN public.corpus_lockfiles AS c ON c.label = b.label
+                    WHERE b.source = n.source
+                    ORDER BY b.snapshot_date DESC, c.cut_at DESC, b.label DESC
+                    LIMIT 1
+                ) AS binding ON true
+                ORDER BY n.source
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
+          - refId: C
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [0], type: gt}, operator: {type: and}, query: {params: [B, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        for: 0s
+        noDataState: OK
+        execErrState: KeepLast
+        annotations:
+          summary: A new upstream snapshot for {{ $labels.source }} is unpinned
+          runbook: docs/runbooks/observability.md §4
+        labels: {class: page, upstream: 'true'}
+        isPaused: false
+
 
   - orgId: 1
     name: metrics
@@ -366,6 +436,32 @@ groups:
         annotations: {summary: The frontend probe is failing, runbook: docs/runbooks/observability.md §4}
         labels: {class: page}
         isPaused: false
+      - uid: gideon-opensearch-probe-failing
+        title: OpenSearch probe failing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 60, to: 0}
+            datasourceUid: prometheus
+            model: {datasource: {type: prometheus, uid: prometheus}, expr: 'probe_success{job="opensearch"} == bool 0', instant: true, intervalMs: 1000, maxDataPoints: 43200, refId: A}
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [0], type: gt}, operator: {type: and}, query: {params: [A, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        for: 10m
+        noDataState: OK
+        execErrState: OK
+        annotations: {summary: The OpenSearch probe is failing, runbook: docs/runbooks/observability.md §4}
+        labels: {class: page}
+        isPaused: false
 
       - uid: gideon-systemd-collector-failed
         title: Systemd collector failed
@@ -395,28 +491,64 @@ groups:
         isPaused: false
       - uid: gideon-data-volume-low
         title: Data volume low
-        condition: B
+        condition: E
         data:
           - refId: A
             relativeTimeRange: {from: 60, to: 0}
             datasourceUid: prometheus
             model: {datasource: {type: prometheus, uid: prometheus}, expr: '100 * node_filesystem_avail_bytes{mountpoint="/data"} / node_filesystem_size_bytes{mountpoint="/data"}', instant: true, intervalMs: 1000, maxDataPoints: 43200, refId: A}
           - refId: B
+            relativeTimeRange: {from: 60, to: 0}
+            datasourceUid: prometheus
+            model: {datasource: {type: prometheus, uid: prometheus}, expr: 'node_filesystem_avail_bytes{mountpoint="/data"}', instant: true, intervalMs: 1000, maxDataPoints: 43200, refId: B}
+          - refId: C
+            relativeTimeRange: {from: 60, to: 0}
+            datasourceUid: gideon-rows
+            model:
+              datasource: {type: postgres, uid: gideon-rows}
+              format: table
+              rawQuery: true
+              rawSql: |
+                SELECT COALESCE(sum(bytes), 0) AS value
+                FROM public.index_generations
+                WHERE state = 'live'
+              refId: C
+          - refId: A_reduced
+            relativeTimeRange: {from: 300, to: 0}
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: mean, refId: A_reduced, type: reduce}
+          - refId: B_reduced
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: B, reducer: last, refId: B_reduced, type: reduce}
+          - refId: C_reduced
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: C, reducer: last, refId: C_reduced, type: reduce}
+          - refId: D
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              datasource: {type: __expr__, uid: __expr__}
+              expression: '(${A_reduced} < 15) || (${B_reduced} < 2 * ${C_reduced})'
+              refId: D
+              type: math
+          - refId: E
             relativeTimeRange: {from: 0, to: 0}
             datasourceUid: __expr__
             model:
               conditions:
-                - {evaluator: {params: [15], type: lt}, operator: {type: and}, query: {params: [A, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+                - {evaluator: {params: [0], type: gt}, operator: {type: and}, query: {params: [D, 5m, now]}, reducer: {params: [], type: avg}, type: query}
               datasource: {type: __expr__, uid: __expr__}
-              expression: A
+              expression: D
               intervalMs: 1000
               maxDataPoints: 43200
-              refId: B
+              refId: E
               type: threshold
         for: 0s
         noDataState: OK
         execErrState: OK
-        annotations: {summary: The data volume has less than 15 percent free, runbook: docs/runbooks/observability.md §4}
+        annotations: {summary: "The data volume has less than 15 percent free or less than 2 times the promoted generations' bytes free", runbook: docs/runbooks/observability.md §4}
         labels: {class: page}
         isPaused: false
       - uid: gideon-host-filesystem-low
@@ -501,7 +633,7 @@ groups:
 
 
       - uid: gideon-heartbeat
-        title: Alerting heartbeat
+        title: Channel heartbeat
         condition: B
         data:
           - refId: A
@@ -523,6 +655,6 @@ groups:
         for: 0s
         noDataState: OK
         execErrState: OK
-        annotations: {summary: The Grafana alerting channel heartbeat, runbook: docs/runbooks/observability.md §4}
-        labels: {class: page, heartbeat: 'true'}
+        annotations: {summary: The alert engine and the mail path are alive, runbook: docs/runbooks/observability.md §4}
+        labels: {class: dashboard, heartbeat: 'true'}
         isPaused: false

@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Final
 
 from gideon.host import grafana, stack
@@ -11,7 +12,6 @@ from gideon.host.report import Problem, one_line
 from gideon.status.glance import age_text
 
 PAGE_CLASS: Final[str] = "page"
-HEARTBEAT_LABEL: Final[str] = "heartbeat"
 _GRAFANA_FIX: Final[str] = stack.logs_fix("/etc/gideon/rendered", "grafana")
 _LONG_FRACTION: Final[re.Pattern[str]] = re.compile(r"(\.\d{6})\d+(?=Z|[+-]\d{2}:\d{2}$)")
 
@@ -41,7 +41,7 @@ def _started_at(value: str) -> datetime | None:
 
 
 def pages(alerts: Iterable[grafana.Alert]) -> tuple[Page, ...]:
-    """Select page alerts, excluding the heartbeat and ordering them stably."""
+    """Select alerts by page class and order them stably."""
 
     result = tuple(
         Page(
@@ -53,7 +53,6 @@ def pages(alerts: Iterable[grafana.Alert]) -> tuple[Page, ...]:
         )
         for alert in alerts
         if alert.labels.get("class") == PAGE_CLASS
-        and alert.labels.get(HEARTBEAT_LABEL, "").lower() != "true"
     )
     return tuple(
         sorted(
@@ -67,13 +66,16 @@ def pages(alerts: Iterable[grafana.Alert]) -> tuple[Page, ...]:
     )
 
 
-def page_line(page: Page, now: datetime) -> str:
+def page_line(page: Page, now: datetime, root: Path) -> str:
     """Render a page with its summary, runbook, and firing age."""
 
     parts = [part for part in (page.title, page.summary) if part]
     detail = ": ".join(parts)
     if page.runbook:
-        detail += f" — {page.runbook}"
+        runbook = page.runbook
+        if not runbook.startswith("/") and "://" not in runbook:
+            runbook = str(root / runbook)
+        detail += f" — {runbook}"
     age = "unknown" if page.started_at is None else age_text(now, page.started_at)
     marker = "silenced, " if page.suppressed else ""
     return one_line(f"{detail} ({marker}firing {age})")

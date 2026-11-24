@@ -3,7 +3,7 @@
 # An entry's optional `expect` lists HTTP statuses that count as the host
 # answering, beyond the global rule (2xx/3xx, 401, 404) — e.g. signed-URL
 # CDNs answer 403 to every unsigned probe.
-version: 7
+version: 8
 
 groups:
   host-provisioning:
@@ -96,7 +96,8 @@ groups:
   # TNMD's before 1.0, the release pipeline from the public flip.
   # Probed by `python3 -m tools.imagebuild` before a build, never by preflight:
   # an office never builds. The base image needs no egress (it comes from the
-  # release registry); these serve apt inside the build.
+  # release registry); these serve apt, Python packages, and the OpenSearch
+  # plugin zip inside builds.
   image-build:
     - host: apt.postgresql.org
       probe_url: https://apt.postgresql.org/pub/repos/apt/
@@ -106,3 +107,17 @@ groups:
       probe_url: https://pypi.org/
     - host: files.pythonhosted.org
       probe_url: https://files.pythonhosted.org/
+    - host: github.com
+      probe_url: https://github.com/
+    - host: release-assets.githubusercontent.com
+      probe_url: https://release-assets.githubusercontent.com/
+
+  # The build box's archive push alone probes these before any copy;
+  # preflight never does, since an office has no archive. Live-verified
+  # 2026-10-24 with the preflight wget argv and no proxy: the API answers
+  # 401 and the upload endpoint 404, both counted by the global rule.
+  archive:
+    - host: api.box.com
+      probe_url: https://api.box.com/2.0/
+    - host: upload.box.com
+      probe_url: https://upload.box.com/api/2.0/

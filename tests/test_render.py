@@ -1,6 +1,7 @@
 """Render contracts: host facts, artifacts, and the pure core."""
 
 import argparse
+import ast
 import contextlib
 import hashlib
 import io
@@ -13,11 +14,13 @@ import unittest
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 from urllib.parse import urlsplit
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import nogpu, secrets, weights
+from gideon.host import gpus, nogpu, report, secrets, weights
+from gideon.host.egress import load_egress_allowlist
 from gideon.host.images import (
     ImageLock,
     MirroredImagePin,
@@ -32,7 +35,7 @@ from gideon.host.models import (
     load_models_lock,
     select_profile,
 )
-from gideon.host.render import ARTIFACTS, RenderInputs, render_all, systemd
+from gideon.host.render import ARTIFACTS, RenderInputs, compose, render_all, systemd
 from gideon.host.render.api import (
     API_JOB_NAME,
     API_SERVICE_NAME,
@@ -41,9 +44,14 @@ from gideon.host.render.api import (
 )
 from gideon.host.render.caddy import CaddyfileArtifact
 from gideon.host.render.command import (
+    _GENERATED_SECRET_PLACEHOLDER,
+    GENERATED_SECRETS_LABEL,
     AppliedManifest,
     RecreateJudgment,
+    SecretPart,
     compose_digests,
+    gather_source_digests,
+    gather_sources_digest,
     manifest_document,
     read_applied_manifest,
     recreate_judgment,
@@ -51,31 +59,45 @@ from gideon.host.render.command import (
     run_render,
 )
 from gideon.host.render.compose import (
-    BUILD_BOX_UNIT_PATTERN,
-    ENGINE_ACCESS_LOG_EXCLUDED_PATHS,
-    ENGINE_HEALTHCHECK,
-    ENGINE_READY_SECONDS,
-    ENGINE_USAGE_SWITCHES,
-    OWUI_COMMAND,
-    UNIT_PATTERN,
+    INTERNAL_NETWORK_NAME,
+    NETWORK_NAME,
+    PROJECT_NAME,
     ComposeArtifact,
-    engine_command,
-    engine_service,
-    engine_wrapper,
-    grafana_environment,
+    compose_top_level,
+    network_members,
+    network_name,
+    service_blocks,
     service_images,
     service_names,
 )
+from gideon.host.render.consumers import secret_consumers
 from gideon.host.render.drill import drill_compose_document
 from gideon.host.render.engine import (
+    EMBED_SERVICE_NAME,
     ENGINE_JOB_NAME,
     ENGINE_PORT,
+    ENGINE_READY_SECONDS,
     ENGINE_SECRET_NAME,
     ENGINE_SERVICE_NAME,
+    INTEGRATION_NETWORK_NAME,
+    MODEL_SERVERS,
     engine_metrics_target,
 )
 from gideon.host.render.facts import FactsError, HostFacts, gather_facts
-from gideon.host.render.grafana import GRAFANA_ADMIN_USER
+from gideon.host.render.grafana import (
+    DASHBOARDS_MOUNT,
+    GRAFANA_ADMIN_USER,
+    GRAFANA_SUB_PATH,
+    NOTIFICATION_LOG_RETENTION,
+    GrafanaContactPointsArtifact,
+    GrafanaOverviewArtifact,
+)
+from gideon.host.render.opensearch import (
+    OPENSEARCH_JOB_NAME,
+    OPENSEARCH_SERVICE_NAME,
+    opensearch_health_url,
+)
+from gideon.host.render.owui import GENERAL_MODEL_ID
 from gideon.host.render.pgbackrest import (
     PGDATA,
     REPOSITORY_PATH,
@@ -84,15 +106,44 @@ from gideon.host.render.pgbackrest import (
 )
 from gideon.host.render.prometheus import (
     BLACKBOX_TEMPLATE,
+    DCGM_COUNTERS_MOUNT,
+    DCGM_COUNTERS_PATH,
+    DCGM_COUNTERS_TEMPLATE,
     BlackboxConfigArtifact,
     PrometheusConfigArtifact,
 )
+from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
+from gideon.host.render.routeguard import (
+    ROUTE_GUARD_MOUNT_DIR,
+    ROUTE_GUARD_RENDERED_PATH,
+    route_guard_import_path,
+    route_guard_mount,
+)
 from gideon.host.render.searxng import SEARXNG_JOB_NAME, searxng_health_url
+from gideon.host.render.services import declared_sources
+from gideon.host.render.services.generator import (
+    ENGINE_ACCESS_LOG_EXCLUDED_PATHS,
+    ENGINE_HEALTHCHECK,
+    ENGINE_USAGE_SWITCHES,
+    engine_command,
+    engine_service,
+    engine_wrapper,
+)
+from gideon.host.render.services.grafana import grafana_environment
+from gideon.host.render.services.node_exporter import (
+    BUILD_BOX_UNIT_PATTERN,
+    UNIT_PATTERN,
+)
+from gideon.host.render.services.open_webui import OWUI_COMMAND
+from gideon.host.render.services.postgres import POSTGRES_SHM_SIZE_BYTES
+from gideon.host.render.worker import WORKER_SERVICE_NAME
+from gideon.host.render.yamlout import dump_fragment
 from gideon.host.site import SiteConfig, load_site
 from gideon.host.sysio import Command, PathLike
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
+EGRESS = ROOT / "config/egress.yaml"
 SECOND = ROOT / "tests/fixtures/site/second-office.yaml"
 TEMPLATE = "caddy/Caddyfile.tmpl"
 PROMETHEUS_TEMPLATE = "prometheus/prometheus.yml.tmpl"
@@ -103,6 +154,32 @@ PG_BACKREST_TEMPLATE = "postgres/pgbackrest.conf.tmpl"
 TEMPLATE_PATHS = tuple(
     dict.fromkeys(path for artifact in ARTIFACTS for path in artifact.template_paths)
 )
+SOURCE_PATHS = tuple(
+    dict.fromkeys(path for artifact in ARTIFACTS for path in artifact.source_paths)
+)
+
+
+def artifact_source_texts() -> dict[str, str]:
+    """Read declared artifact sources under the checkout root."""
+
+    return {path: (ROOT / path).read_text() for path in SOURCE_PATHS}
+
+
+def render_templates() -> dict[str, str]:
+    """Build the render input map from templates and declared sources."""
+
+    return {
+        **{path: (ROOT / "compose" / path).read_text() for path in TEMPLATE_PATHS},
+        **artifact_source_texts(),
+    }
+
+
+def artifact_source_files() -> dict[str, str]:
+    """Seed a fake checkout with the artifact sources it declares."""
+
+    return {str(ROOT / path): text for path, text in artifact_source_texts().items()}
+
+
 FACTS = HostFacts(
     ("GPU-11111111-1111-1111-1111-111111111111", "GPU-22222222-2222-2222-2222-222222222222"),
     service_gid=4242,
@@ -116,9 +193,18 @@ NVIDIA_SMI_L = (
 class FakeHost:
     """A command-and-file Host for the facts gatherer."""
 
-    def __init__(self, *, commands: Mapping[tuple[str, ...], subprocess.CompletedProcess[str]] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        commands: Mapping[tuple[str, ...], subprocess.CompletedProcess[str]] | None = None,
+        files: Mapping[str, str] | None = None,
+    ) -> None:
         self.commands = dict(commands or {})
+        self.files = dict(files or {})
         self.calls: list[tuple[str, ...]] = []
+        self.reads: list[str] = []
+        self.record_writes: list[tuple[str, str, int]] = []
+        self.mkdirs: list[tuple[str, int, bool, bool]] = []
 
     def run(
         self,
@@ -137,13 +223,21 @@ class FakeHost:
         return self.commands.get(command, subprocess.CompletedProcess(list(command), 127, "", ""))
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
-        raise FileNotFoundError(os.fspath(path))
+        del encoding
+        key = os.fspath(path)
+        self.reads.append(key)
+        if key not in self.files:
+            raise FileNotFoundError(key)
+        return self.files[key]
 
     def write_text(self, path: PathLike, text: str, *, encoding: str = "utf-8", mode: int = 0o644) -> None:
-        raise NotImplementedError
+        del encoding
+        key = os.fspath(path)
+        self.record_writes.append((key, text, mode))
+        self.files[key] = text
 
     def exists(self, path: PathLike) -> bool:
-        return False
+        return os.fspath(path) in self.files
 
     def listdir(self, path: PathLike) -> list[str]:
         raise NotImplementedError
@@ -161,7 +255,7 @@ class FakeHost:
         raise NotImplementedError
 
     def mkdir(self, path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False) -> None:
-        raise NotImplementedError
+        self.mkdirs.append((os.fspath(path), mode, parents, exist_ok))
 
     def geteuid(self) -> int:
         return 0
@@ -174,11 +268,12 @@ def site(path: Path = EXAMPLE) -> SiteConfig:
 
 
 def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
+    egress = load_egress_allowlist(ROOT / "config/egress.yaml").allowlist
     lock = load_host_lock(ROOT / "host.lock").lock
     images = load_image_lock(ROOT / "images.lock").lock
     models = load_models_lock(ROOT / "models.lock").lock
     site_config = site(site_path)
-    assert lock is not None and images is not None and models is not None
+    assert lock is not None and images is not None and models is not None and egress is not None
     profile = select_profile(models, site_config.hardware_profile)
     assert isinstance(profile, HardwareProfile)
     base = RenderInputs(
@@ -187,17 +282,18 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
         images=images,
         facts=FACTS,
         profile=profile,
-        templates={
-            path: (ROOT / "compose" / path).read_text() for path in TEMPLATE_PATHS
-        },
+        templates=render_templates(),
         release="fixture",
         secrets={
             "ldap_bind_password": "bind-$-'\"#password",
             "postgres_openwebui_password": "postgres-openwebui-password",
             "gideon_admin_password": "gideon-admin-password",
             "engine_api_key": "engine-api-key",
+            "embed_api_key": "embed-api-key",
             "gideon_api_key": "gideon-api-key",
             "searxng_secret_key": "searxng-secret-key",
+            "qdrant_api_key": "qdrant-api-key",
+            "qdrant_read_only_api_key": "qdrant-read-only-api-key",
             **(
                 {"proxy_auth": "proxy-user:p@$$-'\"#password"}
                 if site_path == SECOND
@@ -205,7 +301,8 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
             ),
         },
         checkout="/opt/gideon",
-        api_sources_digest="sha256:" + "0" * 64,
+        source_digests=dict.fromkeys(declared_sources(), "sha256:" + "0" * 64),
+        egress=egress,
     )
     return replace(base, **overrides)  # type: ignore[arg-type]
 
@@ -213,7 +310,7 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
 class Facts(unittest.TestCase):
     SMI = ("nvidia-smi", "-L")
 
-    def test_gpu_uuids_in_nvidia_smi_order(self) -> None:
+    def test_first_gather_records_nvidia_smi_order(self) -> None:
         group = ("getent", "group", "gideon")
         host = FakeHost(
             commands={
@@ -222,6 +319,66 @@ class Facts(unittest.TestCase):
             }
         )
         self.assertEqual(gather_facts(host), HostFacts(("GPU-aaaa", "GPU-bbbb"), service_gid=4242))
+        self.assertEqual(len(host.record_writes), 1)
+        path, text, mode = host.record_writes[0]
+        self.assertEqual(path, os.fspath(gpus.GPU_RECORD_PATH))
+        self.assertEqual(mode, 0o644)
+        self.assertTrue(text.startswith("#"))
+        self.assertEqual(yaml.safe_load(text), {"gpus": ["GPU-aaaa", "GPU-bbbb"]})
+        self.assertIn(
+            (os.fspath(gpus.GPU_RECORD_PATH.parent), 0o755, True, True), host.mkdirs
+        )
+
+    def test_reordered_probe_keeps_recorded_positions(self) -> None:
+        group = ("getent", "group", "gideon")
+        host = FakeHost(
+            commands={
+                self.SMI: subprocess.CompletedProcess(
+                    list(self.SMI), 0,
+                    "GPU 0: X (UUID: GPU-bbbb)\nGPU 1: X (UUID: GPU-aaaa)\n", "",
+                ),
+                group: subprocess.CompletedProcess(list(group), 0, "gideon:x:4242:\n", ""),
+            },
+            files={os.fspath(gpus.GPU_RECORD_PATH): "gpus:\n  - GPU-aaaa\n  - GPU-bbbb\n"},
+        )
+        self.assertEqual(gather_facts(host), HostFacts(("GPU-aaaa", "GPU-bbbb"), 4242))
+        self.assertEqual(host.record_writes, [])
+
+    def test_missing_recorded_card_refuses_with_position_and_fix(self) -> None:
+        group = ("getent", "group", "gideon")
+        host = FakeHost(
+            commands={
+                self.SMI: subprocess.CompletedProcess(
+                    list(self.SMI), 0, "GPU 0: X (UUID: GPU-aaaa)\n", ""
+                ),
+                group: subprocess.CompletedProcess(list(group), 0, "gideon:x:4242:\n", ""),
+            },
+            files={os.fspath(gpus.GPU_RECORD_PATH): "gpus:\n  - GPU-aaaa\n  - GPU-bbbb\n"},
+        )
+        facts = gather_facts(host)
+        self.assertIsInstance(facts, FactsError)
+        assert isinstance(facts, FactsError)
+        for fragment in (str(gpus.GPU_RECORD_PATH), "GPU index 1", "GPU-bbbb"):
+            self.assertIn(fragment, facts.problem)
+        for fragment in (str(gpus.GPU_RECORD_PATH), "as root", "render --diff"):
+            self.assertIn(fragment, facts.fix)
+        self.assertEqual(host.record_writes, [])
+
+    def test_malformed_record_refuses_by_file(self) -> None:
+        group = ("getent", "group", "gideon")
+        host = FakeHost(
+            commands={
+                self.SMI: subprocess.CompletedProcess(list(self.SMI), 0, NVIDIA_SMI_L, ""),
+                group: subprocess.CompletedProcess(list(group), 0, "gideon:x:4242:\n", ""),
+            },
+            files={os.fspath(gpus.GPU_RECORD_PATH): "gpus: []\n"},
+        )
+        facts = gather_facts(host)
+        self.assertIsInstance(facts, FactsError)
+        assert isinstance(facts, FactsError)
+        self.assertIn(str(gpus.GPU_RECORD_PATH), facts.problem)
+        self.assertIn("render --diff", facts.fix)
+        self.assertEqual(host.record_writes, [])
 
     def test_missing_service_group_refuses_with_the_service_user_fix(self) -> None:
         host = FakeHost(
@@ -233,6 +390,8 @@ class Facts(unittest.TestCase):
         self.assertIsInstance(facts, FactsError)
         assert isinstance(facts, FactsError)
         self.assertIn("service-user", facts.fix)
+        self.assertEqual(host.record_writes, [])
+        self.assertNotIn(os.fspath(gpus.GPU_RECORD_PATH), host.reads)
 
     def test_absent_nvidia_smi_refuses_naming_the_driver_step(self) -> None:
         facts = gather_facts(FakeHost())
@@ -255,6 +414,8 @@ class Facts(unittest.TestCase):
             HostFacts((), service_gid=4242),
         )
         self.assertNotIn(self.SMI, host.calls)
+        self.assertNotIn(os.fspath(gpus.GPU_RECORD_PATH), host.reads)
+        self.assertEqual(host.record_writes, [])
 
     def test_failing_nvidia_smi_refuses_with_its_stderr(self) -> None:
         host = FakeHost(commands={self.SMI: subprocess.CompletedProcess(list(self.SMI), 9, "", "NVML: Driver/library version mismatch")})
@@ -278,17 +439,29 @@ class Registry(unittest.TestCase):
                 "grafana/provisioning/alerting/policies.yaml",
                 "grafana/provisioning/alerting/time-intervals.yaml",
                 "grafana/provisioning/alerting/rules.yaml",
+                "grafana/provisioning/plugins/plugins.yaml",
                 "grafana/dashboards/overview.json",
                 "grafana/dashboards/backup.json",
                 "grafana/dashboards/gpu.json",
                 "grafana/dashboards/evaluation.json",
+                "grafana/dashboards/corpus.json",
                 "postgres/pgbackrest.conf",
                 "caddy/Caddyfile",
                 "open-webui/env",
                 "open-webui/manifest.yaml",
+                "gideon-api/instruction.txt",
+                "model-servers/gideon_route_guard.py",
                 "searxng/settings.yml",
                 "searxng/env",
+                "gideon-egress/env",
                 "searxng/logging.json",
+                "opensearch/opensearch.yml",
+                "opensearch/security/config.yml",
+                "opensearch/security/internal_users.yml",
+                "opensearch/security/roles_mapping.yml",
+                "opensearch/security/roles.yml",
+                "opensearch/security/action_groups.yml",
+                "opensearch/security/tenants.yml",
                 "systemd/gideon-users-reconcile.service",
                 "systemd/gideon-users-reconcile.timer",
                 "systemd/gideon-backup.service",
@@ -301,6 +474,15 @@ class Registry(unittest.TestCase):
                 "systemd/gideon-eval-nightly.timer",
                 "systemd/gideon-proposals-tally.service",
                 "systemd/gideon-proposals-tally.timer",
+                "systemd/gideon-upstream-watch.service",
+                "systemd/gideon-upstream-watch.timer",
+                "systemd/gideon-archive-push.service",
+                "systemd/gideon-archive-push.timer",
+                "systemd/gideon-retention-sweep.service",
+                "systemd/gideon-retention-sweep.timer",
+                "systemd/gideon-announcements-sync.service",
+                "systemd/gideon-announcements-sync.timer",
+                DCGM_COUNTERS_PATH,
             ],
         )
         self.assertEqual(ARTIFACTS[0].owners, ())
@@ -320,32 +502,164 @@ class Registry(unittest.TestCase):
         self.assertEqual(ARTIFACTS[11].owners, ("grafana",))
         self.assertEqual(ARTIFACTS[12].owners, ("grafana",))
         self.assertEqual(ARTIFACTS[13].owners, ("grafana",))
-        self.assertEqual(ARTIFACTS[14].owners, ("postgres",))
-        self.assertEqual(ARTIFACTS[15].owners, ("caddy",))
-        self.assertEqual(ARTIFACTS[16].owners, ("open-webui",))
-        self.assertTrue(ARTIFACTS[16].secret)
-        self.assertEqual(ARTIFACTS[16].mode, 0o600)
-        self.assertEqual(ARTIFACTS[17].owners, ())
-        self.assertEqual(ARTIFACTS[18].owners, ("searxng",))
-        self.assertEqual(ARTIFACTS[18].mode, 0o644)
-        self.assertEqual(ARTIFACTS[19].owners, ("searxng",))
-        self.assertTrue(ARTIFACTS[19].secret)
-        self.assertEqual(ARTIFACTS[19].mode, 0o600)
-        self.assertEqual(ARTIFACTS[20].relative_path, "searxng/logging.json")
-        self.assertEqual(ARTIFACTS[20].owners, ("searxng",))
-        self.assertFalse(ARTIFACTS[20].secret)
+        self.assertEqual(ARTIFACTS[14].owners, ("grafana",))
+        self.assertEqual(ARTIFACTS[15].owners, ("grafana",))
+        self.assertEqual(ARTIFACTS[16].owners, ("postgres",))
+        self.assertEqual(ARTIFACTS[17].owners, ("caddy",))
+        self.assertEqual(ARTIFACTS[18].owners, ("open-webui",))
+        self.assertTrue(ARTIFACTS[18].secret)
+        self.assertEqual(ARTIFACTS[18].mode, 0o600)
+        self.assertEqual(ARTIFACTS[19].owners, ())
+        self.assertEqual(ARTIFACTS[20].owners, (API_SERVICE_NAME,))
         self.assertEqual(ARTIFACTS[20].mode, 0o644)
+        self.assertFalse(ARTIFACTS[20].secret)
+        self.assertEqual(
+            ARTIFACTS[21].owners,
+            tuple(member.service_name for member in MODEL_SERVERS),
+        )
+        self.assertEqual(ARTIFACTS[21].mode, 0o644)
+        self.assertEqual(ARTIFACTS[22].owners, ("searxng",))
+        self.assertEqual(ARTIFACTS[22].mode, 0o644)
+        self.assertEqual(ARTIFACTS[23].owners, ("searxng",))
+        self.assertTrue(ARTIFACTS[23].secret)
+        self.assertEqual(ARTIFACTS[23].mode, 0o600)
+        self.assertEqual(ARTIFACTS[24].relative_path, "gideon-egress/env")
+        self.assertEqual(ARTIFACTS[24].owners, ("gideon-egress",))
+        self.assertTrue(ARTIFACTS[24].secret)
+        self.assertEqual(ARTIFACTS[24].mode, 0o600)
+        self.assertEqual(ARTIFACTS[25].relative_path, "searxng/logging.json")
+        self.assertEqual(ARTIFACTS[25].owners, ("searxng",))
+        self.assertFalse(ARTIFACTS[25].secret)
+        self.assertEqual(ARTIFACTS[25].mode, 0o644)
+        self.assertEqual(ARTIFACTS[-1].owners, ("dcgm-exporter",))
+        self.assertEqual(ARTIFACTS[-1].mode, 0o644)
         self.assertTrue(
             all(
                 artifact.mode == 0o644
                 for artifact in ARTIFACTS
                 if artifact.relative_path
-                not in {"grafana/ldap.toml", "open-webui/env", "searxng/env"}
+                not in {"grafana/ldap.toml", "open-webui/env", "searxng/env", "gideon-egress/env"}
             )
         )
 
 
 class Compose(unittest.TestCase):
+    def test_namespace_has_no_service_fragment_re_exports(self) -> None:
+        source = (ROOT / "gideon/host/render/compose.py").read_text()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    with self.subTest(line=node.lineno, name=alias.name):
+                        self.assertIsNone(alias.asname)
+        # Ruff's F401 is the half that fails a plain unused import.
+        former_names = (
+            "ENGINE_READY_SECONDS",
+            "image_pin",
+            "ENGINE_ACCESS_LOG_EXCLUDED_PATHS",
+            "ENGINE_HEALTHCHECK",
+            "ENGINE_USAGE_SWITCHES",
+            "engine_command",
+            "engine_service",
+            "engine_wrapper",
+            "grafana_environment",
+            "BUILD_BOX_UNIT_PATTERN",
+            "UNIT_PATTERN",
+            "OWUI_COMMAND",
+            "OWUI_ENV_FILE",
+            "OWUI_HEALTHCHECK",
+            "POSTGRES_HEALTHCHECK",
+            "POSTGRES_SHM_SIZE_BYTES",
+            "SEARXNG_HEALTHCHECK",
+        )
+        for name in former_names:
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(compose, name))
+
+    def test_networks_are_declared_in_project_internal_integration_order(self) -> None:
+        networks = compose_top_level(inputs())["networks"]
+        assert isinstance(networks, Mapping)
+        self.assertEqual(
+            networks,
+            {
+                NETWORK_NAME: {},
+                INTERNAL_NETWORK_NAME: {"internal": True},
+                INTEGRATION_NETWORK_NAME: {},
+            },
+        )
+        self.assertEqual(
+            tuple(networks),
+            (NETWORK_NAME, INTERNAL_NETWORK_NAME, INTEGRATION_NETWORK_NAME),
+        )
+
+    def test_integration_members_follow_the_rendered_service_blocks(self) -> None:
+        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
+            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+                rendered_inputs = inputs(site_path, no_gpu=no_gpu)
+                blocks = service_blocks(rendered_inputs)
+                joiners = tuple(
+                    name
+                    for name, block in blocks.items()
+                    if isinstance(block, Mapping)
+                    and INTEGRATION_NETWORK_NAME in block["networks"]
+                )
+                self.assertEqual(joiners, () if no_gpu else (ENGINE_SERVICE_NAME,))
+                self.assertEqual(
+                    network_members(rendered_inputs, INTEGRATION_NETWORK_NAME), joiners
+                )
+                internal = network_members(rendered_inputs, INTERNAL_NETWORK_NAME)
+                self.assertEqual(
+                    set(internal),
+                    {"prometheus", "postgres", QDRANT_SERVICE_NAME, OPENSEARCH_SERVICE_NAME, "gideon-worker", "gideon-egress"}
+                    | (set() if no_gpu else {EMBED_SERVICE_NAME}),
+                )
+                self.assertEqual(
+                    internal, tuple(name for name in blocks if name in internal)
+                )
+
+    def test_network_names(self) -> None:
+        networks = compose_top_level(inputs())["networks"]
+        assert isinstance(networks, Mapping)
+        for key in networks:
+            self.assertEqual(network_name(key), f"{PROJECT_NAME}_{key}")
+
+    def test_compose_digests_identify_each_network_definition(self) -> None:
+        rendered_inputs = inputs()
+        networks = compose_top_level(rendered_inputs)["networks"]
+        assert isinstance(networks, Mapping)
+        digests = compose_digests(rendered_inputs).top_level_parts.networks
+        assert digests is not None
+        self.assertEqual(tuple(digests), tuple(networks))
+        for key, entry in networks.items():
+            with self.subTest(network=key):
+                self.assertIsInstance(entry, Mapping)
+                self.assertEqual(
+                    digests[key], hashlib.sha256(dump_fragment(entry).encode()).hexdigest()
+                )
+
+    def test_moved_network_definition_moves_the_static_part(self) -> None:
+        """Every member of a moved network is then judged, so each is force-recreated.
+
+        A stopped member Compose never recreates still points at the removed
+        network and fails at ``up -d``, so the static part must cover the entries.
+        """
+
+        rendered_inputs = inputs()
+        before = compose_digests(rendered_inputs).top_level_parts
+        top_level = dict(compose_top_level(rendered_inputs))
+        networks = top_level["networks"]
+        assert isinstance(networks, Mapping)
+        top_level["networks"] = {**networks, INTEGRATION_NETWORK_NAME: {"internal": True}}
+        with mock.patch(
+            "gideon.host.render.command.compose_top_level", return_value=top_level
+        ):
+            after = compose_digests(rendered_inputs).top_level_parts
+        assert before.networks is not None and after.networks is not None
+        self.assertNotEqual(before.static, after.static)
+        self.assertNotEqual(
+            before.networks[INTEGRATION_NETWORK_NAME], after.networks[INTEGRATION_NETWORK_NAME]
+        )
+        self.assertEqual(before.networks[NETWORK_NAME], after.networks[NETWORK_NAME])
+
     def test_frontend_command_is_explicit_in_production_and_drill_documents(self) -> None:
         documents = (
             yaml.safe_load(ComposeArtifact().emit(inputs())),
@@ -364,13 +678,40 @@ class Compose(unittest.TestCase):
                 self.assertEqual(command[2:6], ["--workers", "1", "--ws-per-message-deflate", "true"])
                 self.assertEqual(command[-1], "--no-access-log")
 
+    def test_only_postgres_has_shared_memory_in_production_and_drill(self) -> None:
+        documents = [
+            (name, yaml.safe_load(ComposeArtifact().emit(
+                inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+            )))
+            for name, site_path, no_gpu, build_box in FIXTURE_CASES
+        ]
+        documents.append(("drill", drill_compose_document(inputs())))
+        for name, document in documents:
+            services = document["services"]
+            assert isinstance(services, Mapping)
+            for service, block in services.items():
+                with self.subTest(document=name, service=service):
+                    assert isinstance(block, Mapping)
+                    if service == "postgres":
+                        self.assertIs(type(block["shm_size"]), int)
+                        self.assertEqual(block["shm_size"], POSTGRES_SHM_SIZE_BYTES)
+                        self.assertLess(
+                            list(block).index("shm_size"), list(block).index("mem_limit")
+                        )
+                    else:
+                        self.assertNotIn("shm_size", block)
+
     def test_no_gpu_omits_dcgm_but_gpu_hosts_keep_it(self) -> None:
         self.assertIn("dcgm-exporter", service_names(inputs()))
         self.assertNotIn("dcgm-exporter", service_names(inputs(no_gpu=True)))
+        self.assertIn(DCGM_COUNTERS_PATH, render_all(inputs()).by_path)
+        self.assertNotIn(DCGM_COUNTERS_PATH, render_all(inputs(no_gpu=True)).by_path)
         self.assertIn(ENGINE_SERVICE_NAME, service_names(inputs()))
         self.assertNotIn(ENGINE_SERVICE_NAME, service_names(inputs(no_gpu=True)))
         self.assertIn("gideon-api", service_names(inputs()))
         self.assertNotIn("gideon-api", service_names(inputs(no_gpu=True)))
+        self.assertIn(WORKER_SERVICE_NAME, service_names(inputs()))
+        self.assertIn(WORKER_SERVICE_NAME, service_names(inputs(no_gpu=True)))
         # The images apply pulls follow the rendered services, one per service.
         gpu_images = service_images(inputs())
         no_gpu_images = service_images(inputs(no_gpu=True))
@@ -382,7 +723,7 @@ class Compose(unittest.TestCase):
         self.assertNotIn("dcgm-exporter", no_gpu["services"])
         self.assertNotIn(ENGINE_SERVICE_NAME, no_gpu["services"])
 
-    def test_every_rendered_service_has_its_profile_memory_limit_as_the_last_key(self) -> None:
+    def test_every_rendered_service_has_its_profile_memory_limit_at_the_end(self) -> None:
         for rendered_inputs in (inputs(), inputs(no_gpu=True)):
             with self.subTest(no_gpu=rendered_inputs.no_gpu):
                 document = yaml.safe_load(ComposeArtifact().emit(rendered_inputs))
@@ -395,7 +736,12 @@ class Compose(unittest.TestCase):
                         block = services[name]
                         self.assertIsInstance(block["mem_limit"], int)
                         self.assertEqual(block["mem_limit"], row.gb * GIGABYTE)
-                        self.assertEqual(next(reversed(block)), "mem_limit")
+                        if "memswap_limit" in block:
+                            self.assertEqual(
+                                tuple(block)[-2:], ("mem_limit", "memswap_limit")
+                            )
+                        else:
+                            self.assertEqual(next(reversed(block)), "mem_limit")
 
     def test_memory_table_names_equal_the_rendered_service_union(self) -> None:
         profile = inputs().profile
@@ -441,7 +787,7 @@ class Compose(unittest.TestCase):
 
     def test_unknown_memory_table_row_refuses_with_its_fix(self) -> None:
         rendered_inputs = inputs()
-        extra = MemoryRow("qdrant", rendered_inputs.profile.memory[0].gb, None)
+        extra = MemoryRow("fictitious-service", rendered_inputs.profile.memory[0].gb, None)
         profile = replace(
             rendered_inputs.profile,
             memory=(*rendered_inputs.profile.memory, extra),
@@ -449,7 +795,7 @@ class Compose(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             ComposeArtifact().emit(replace(rendered_inputs, profile=profile))
         message = str(caught.exception)
-        self.assertIn("qdrant", message)
+        self.assertIn("fictitious-service", message)
         for service in service_names(rendered_inputs):
             self.assertIn(service, message)
         self.assertTrue(
@@ -479,6 +825,8 @@ class Engine(unittest.TestCase):
             str(ENGINE_PORT),
             "--disable-access-log-for-endpoints",
             ",".join(ENGINE_ACCESS_LOG_EXCLUDED_PATHS),
+            "--middleware",
+            route_guard_import_path(),
         ]
         for name, value in model.serve.flags.items():
             expected_command.append(f"--{name}")
@@ -503,6 +851,7 @@ class Engine(unittest.TestCase):
         expected_environment = dict(model.serve.env)
         expected_environment.update(ENGINE_USAGE_SWITCHES)
         expected_environment["TZ"] = rendered_inputs.site.office.timezone
+        expected_environment["PYTHONPATH"] = ROUTE_GUARD_MOUNT_DIR
         self.assertEqual(service["environment"], expected_environment)
         self.assertNotIn("VLLM_API_KEY", expected_environment)
         self.assertEqual(
@@ -511,7 +860,7 @@ class Engine(unittest.TestCase):
         )
         self.assertEqual(
             service["volumes"],
-            [f"{weights.MODELS_ROOT}:{model.serve.env['HF_HOME']}:ro"],
+            [f"{weights.MODELS_ROOT}:{model.serve.env['HF_HOME']}:ro", route_guard_mount()],
         )
         self.assertEqual(service["secrets"], [ENGINE_SECRET_NAME])
         self.assertNotIn("ports", service)
@@ -530,12 +879,13 @@ class Engine(unittest.TestCase):
         manifest = yaml.safe_load(
             render_all(rendered_inputs).by_path["open-webui/manifest.yaml"].content
         )
-        self.assertEqual(manifest["models"][0]["id"], ENGINE_SERVICE_NAME)
-        self.assertEqual(manifest["models"][1]["base_model_id"], ENGINE_SERVICE_NAME)
+        self.assertEqual(len(manifest["models"]), 1)
+        self.assertEqual(manifest["models"][0]["id"], GENERAL_MODEL_ID)
+        self.assertIsNone(manifest["models"][0]["base_model_id"])
         frontend = yaml.safe_load(ComposeArtifact().emit(rendered_inputs))["services"]["open-webui"]
         frontend_environment = frontend["environment"]
-        self.assertEqual(frontend_environment["DEFAULT_MODELS"], manifest["models"][1]["id"])
-        self.assertEqual(frontend_environment["TASK_MODEL_EXTERNAL"], ENGINE_SERVICE_NAME)
+        self.assertEqual(frontend_environment["DEFAULT_MODELS"], manifest["models"][0]["id"])
+        self.assertEqual(frontend_environment["TASK_MODEL_EXTERNAL"], GENERAL_MODEL_ID)
         self.assertEqual(urlsplit(frontend_environment["OPENAI_API_BASE_URLS"]).hostname, API_SERVICE_NAME)
         self.assertEqual(frontend_environment["OPENAI_API_BASE_URLS"], api_base_url())
 
@@ -655,6 +1005,10 @@ class Engine(unittest.TestCase):
         self.assertIn('GF_SECURITY_ADMIN_USER: "grafana-admin"', text)
         self.assertIn('GF_SECURITY_ADMIN_PASSWORD__FILE: "/run/secrets/grafana_admin_password"', text)
         self.assertIn('GF_SMTP_STARTTLS_POLICY: "OpportunisticStartTLS"', text)
+        self.assertIn(
+            f'GF_UNIFIED_ALERTING_NOTIFICATION_LOG_RETENTION: "{NOTIFICATION_LOG_RETENTION}"',
+            text,
+        )
         self.assertIn('group_add:\n      - "4242"', text)
         self.assertIn('/data/observability/grafana:/var/lib/grafana', text)
         self.assertIn('/etc/gideon/rendered/grafana/provisioning:/etc/grafana/provisioning:ro', text)
@@ -664,6 +1018,15 @@ class Engine(unittest.TestCase):
         self.assertIn('  grafana_admin_password:\n    file: "/etc/gideon/secrets/grafana_admin_password"', text)
         self.assertNotIn('  smtp_password:\n', text)
         self.assertEqual(grafana_environment(inputs())["GF_SECURITY_ADMIN_USER"], GRAFANA_ADMIN_USER)
+        self.assertEqual(
+            grafana_environment(inputs())["GF_UNIFIED_ALERTING_NOTIFICATION_LOG_RETENTION"],
+            NOTIFICATION_LOG_RETENTION,
+        )
+        self.assertEqual(
+            grafana_environment(inputs())["GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH"],
+            DASHBOARDS_MOUNT + "/" + Path(GrafanaOverviewArtifact.relative_path).name,
+        )
+        self.assertTrue(grafana_environment(inputs())["GF_SERVER_ROOT_URL"].endswith(GRAFANA_SUB_PATH))
         self.assertNotIn("GF_SMTP_USER", grafana_environment(inputs()))
         smtp = grafana_environment(inputs(SECOND))
         self.assertEqual(smtp["GF_SMTP_STARTTLS_POLICY"], "MandatoryStartTLS")
@@ -676,6 +1039,11 @@ class Engine(unittest.TestCase):
         self.assertEqual(services["dcgm-exporter"]["devices"], ["nvidia.com/gpu=all"])
         self.assertEqual(services["dcgm-exporter"]["cap_add"], ["SYS_ADMIN"])
         self.assertEqual(services["dcgm-exporter"]["environment"]["TZ"], site().office.timezone)
+        self.assertEqual(services["dcgm-exporter"]["command"], ["-f", DCGM_COUNTERS_MOUNT])
+        self.assertEqual(
+            services["dcgm-exporter"]["volumes"],
+            [f"/etc/gideon/rendered/{DCGM_COUNTERS_PATH}:{DCGM_COUNTERS_MOUNT}:ro"],
+        )
         postgres_exporter = services["postgres-exporter"]
         self.assertEqual(
             postgres_exporter["environment"],
@@ -869,6 +1237,22 @@ class Caddyfile(unittest.TestCase):
 
 
 class PrometheusConfig(unittest.TestCase):
+    def test_dcgm_counters_template_has_unique_typed_rows(self) -> None:
+        text = (ROOT / "compose" / DCGM_COUNTERS_TEMPLATE).read_text(encoding="utf-8")
+        fields: set[str] = set()
+        for line in text.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = [part.strip() for part in line.split(",")]
+            self.assertEqual(len(parts), 3, line)
+            field, kind, help_text = parts
+            self.assertTrue(field)
+            self.assertTrue(help_text)
+            self.assertIn(kind, {"gauge", "counter", "label"})
+            self.assertNotIn(field, fields)
+            fields.add(field)
+        self.assertTrue(fields)
+
     def test_initial_scrape_jobs_are_static_and_run_every_fifteen_seconds(self) -> None:
         text = PrometheusConfigArtifact().emit(inputs())
         self.assertIn("scrape_interval: 15s", text)
@@ -890,12 +1274,17 @@ class PrometheusConfig(unittest.TestCase):
             ("frontend", "http_2xx", "http://open-webui:8080/health"),
             (SEARXNG_JOB_NAME, "http_2xx", searxng_health_url()),
             (API_JOB_NAME, "http_2xx", api_health_url()),
+            (
+                OPENSEARCH_JOB_NAME,
+                "http_2xx",
+                opensearch_health_url(OPENSEARCH_SERVICE_NAME),
+            ),
         ):
             self.assertIn(f"job_name: {job}", text)
             self.assertIn(f"module: [{module}]", text)
             self.assertIn(f"targets: [{target}]", text)
-        self.assertEqual(text.count("target_label: __param_target"), 4)
-        self.assertEqual(text.count("replacement: blackbox-exporter:9115"), 4)
+        self.assertEqual(text.count("target_label: __param_target"), 5)
+        self.assertEqual(text.count("replacement: blackbox-exporter:9115"), 5)
 
     def test_missing_template_is_named(self) -> None:
         with self.assertRaises(ValueError) as ctx:
@@ -937,14 +1326,82 @@ class BlackboxConfig(unittest.TestCase):
 
 
 class Core(unittest.TestCase):
-    def test_artifacts_apply_on_gpu_hosts_except_the_gpu_board(self) -> None:
+    def test_artifact_applicability_for_host_kinds_without_a_parent_proxy(self) -> None:
         gpu = inputs()
         no_gpu = inputs(no_gpu=True)
-        self.assertTrue(all(artifact.applies(gpu) for artifact in ARTIFACTS))
+        self.assertEqual(
+            [artifact.name for artifact in ARTIFACTS if not artifact.applies(gpu)],
+            ["gideon-egress-env", "gideon-archive-push-service", "gideon-archive-push-timer"],
+        )
         self.assertEqual(
             [artifact.name for artifact in ARTIFACTS if not artifact.applies(no_gpu)],
-            ["grafana-gpu", "grafana-eval", "gideon-eval-nightly-service", "gideon-eval-nightly-timer"],
+            ["grafana-gpu", "grafana-eval", "api-instruction", "model-servers-route-guard", "gideon-egress-env", "gideon-eval-nightly-service", "gideon-eval-nightly-timer", "gideon-archive-push-service", "gideon-archive-push-timer", "dcgm-counters"],
         )
+        build_box = inputs(build_box=True)
+        self.assertEqual(
+            [artifact.name for artifact in ARTIFACTS if not artifact.applies(build_box)],
+            ["gideon-egress-env"],
+        )
+
+    def test_archive_units_are_build_box_only_zoned_persistent_and_bounded(self) -> None:
+        service_artifact = systemd.ArchivePushServiceArtifact()
+        timer_artifact = systemd.ArchivePushTimerArtifact()
+        self.assertEqual(systemd.ARCHIVE_PUSH_CALENDAR, "Mon *-*-* 05:00:00")
+        self.assertGreater(systemd.ARCHIVE_PUSH_TIMEOUT_START_SECONDS, 0)
+        for site_path, no_gpu, build_box in (
+            (EXAMPLE, False, True), (SECOND, False, True),
+            (EXAMPLE, False, False), (SECOND, False, False), (EXAMPLE, True, False),
+        ):
+            with self.subTest(site=site_path.name, no_gpu=no_gpu, build_box=build_box):
+                rendered_inputs = inputs(
+                    site_path, no_gpu=no_gpu, build_box=build_box, checkout="/srv/fictitious-gideon",
+                )
+                rendered = render_all(rendered_inputs)
+                for artifact in (service_artifact, timer_artifact):
+                    self.assertEqual(artifact.applies(rendered_inputs), build_box)
+                    self.assertEqual(artifact.relative_path in rendered.by_path, build_box)
+                if not build_box:
+                    continue
+                service = rendered.by_path[service_artifact.relative_path].content
+                timer = rendered.by_path[timer_artifact.relative_path].content
+                self.assertIn("Type=oneshot", service)
+                self.assertIn(f"WorkingDirectory={rendered_inputs.checkout}", service)
+                self.assertIn("Requires=docker.service", service)
+                self.assertIn("After=docker.service network-online.target", service)
+                self.assertEqual(
+                    [line for line in service.splitlines() if line.startswith("ExecStart=")],
+                    ["ExecStart=/usr/bin/python3 -m gideon archive push"],
+                )
+                self.assertIn(f"TimeoutStartSec={systemd.ARCHIVE_PUSH_TIMEOUT_START_SECONDS}", service)
+                self.assertIn(
+                    f"OnCalendar={systemd.ARCHIVE_PUSH_CALENDAR} {rendered_inputs.site.office.timezone}",
+                    timer,
+                )
+                self.assertIn("Persistent=true", timer)
+                self.assertIn("WantedBy=timers.target", timer)
+                for text in (service, timer):
+                    self.assertNotRegex(text, r"\b(?:corpus|index)\b")
+                    self.assertNotIn("password", text.lower())
+                    self.assertNotIn("token", text.lower())
+                    self.assertNotIn(str(secrets.current_directory()), text)
+                    for value in rendered_inputs.secrets.values():
+                        self.assertNotIn(value, text)
+
+    def test_backup_services_carry_the_shared_timeout_on_every_host_kind(self) -> None:
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            rendered = render_all(inputs(site_path, no_gpu=no_gpu, build_box=build_box))
+            for path in (
+                "systemd/gideon-backup.service",
+                "systemd/gideon-backup-verify.service",
+            ):
+                with self.subTest(host=name, service=path):
+                    self.assertEqual(
+                        [
+                            line for line in rendered.by_path[path].content.splitlines()
+                            if line.startswith("TimeoutStartSec=")
+                        ],
+                        [f"TimeoutStartSec={systemd.BACKUP_TIMEOUT_START_SECONDS}"],
+                    )
 
     def test_nightly_units_are_zoned_bounded_and_carry_no_secrets(self) -> None:
         self.assertEqual(systemd.NIGHTLY_CALENDAR, "*-*-* 21:00:00")
@@ -959,8 +1416,9 @@ class Core(unittest.TestCase):
                     self.assertEqual(
                         exec_lines,
                         [
-                            "ExecStart=-/usr/bin/python3 -m gideon eval run --slice general-smoke --kind nightly",
-                            "ExecStart=/usr/bin/python3 -m gideon eval run --slice guardrails --kind nightly",
+                            "ExecStart=/usr/bin/python3 -m gideon eval run"
+                            + "".join(f" --slice {name}" for name in systemd.NIGHTLY_SUITES)
+                            + " --kind nightly",
                         ]
                         + (
                             [
@@ -973,11 +1431,14 @@ class Core(unittest.TestCase):
                     )
                     self.assertEqual(
                         [
-                            line.split(" --slice ", 1)[1].split(" ", 1)[0]
-                            for line in exec_lines
-                            if " --slice " in line
+                            fragment.split(" ", 1)[0]
+                            for fragment in exec_lines[0].split(" --slice ")[1:]
                         ],
                         list(systemd.NIGHTLY_SUITES),
+                    )
+                    self.assertEqual(
+                        [line.startswith("ExecStart=-") for line in exec_lines],
+                        [False] + ([True] if build_box else []),
                     )
                     self.assertIn(
                         f"TimeoutStartSec={systemd.NIGHTLY_TIMEOUT_START_SECONDS}", service
@@ -1018,6 +1479,126 @@ class Core(unittest.TestCase):
                 )
                 self.assertIn("Persistent=true", timer)
 
+    def test_upstream_watch_units_run_weekly_on_every_host_kind(self) -> None:
+        self.assertEqual(systemd.UPSTREAM_WATCH_CALENDAR, "Mon *-*-* 06:30:00")
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(host=name):
+                rendered_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                rendered = render_all(rendered_inputs)
+                service = rendered.by_path["systemd/gideon-upstream-watch.service"].content
+                timer = rendered.by_path["systemd/gideon-upstream-watch.timer"].content
+                self.assertIn("Requires=docker.service", service)
+                self.assertIn("After=docker.service network-online.target", service)
+                self.assertIn("Type=oneshot", service)
+                self.assertIn(f"WorkingDirectory={rendered_inputs.checkout}", service)
+                self.assertEqual(
+                    [line for line in service.splitlines() if line.startswith("ExecStart=")],
+                    ["ExecStart=/usr/bin/python3 -m gideon corpus watch"],
+                )
+                self.assertIn("TimeoutStartSec=900", service)
+                self.assertIn("StandardOutput=journal", service)
+                self.assertIn("StandardError=journal", service)
+                self.assertIn(
+                    f"OnCalendar={systemd.UPSTREAM_WATCH_CALENDAR} "
+                    f"{rendered_inputs.site.office.timezone}", timer,
+                )
+                self.assertIn("Persistent=true", timer)
+                self.assertIn("WantedBy=timers.target", timer)
+
+    def test_retention_sweep_units_are_zoned_bounded_and_persistent_on_every_host_kind(self) -> None:
+        self.assertEqual(systemd.RETENTION_SWEEP_CALENDAR, "*-*-* 02:00:00")
+        self.assertGreater(systemd.RETENTION_SWEEP_TIMEOUT_START_SECONDS, 0)
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(host=name):
+                rendered_inputs = inputs(
+                    site_path, no_gpu=no_gpu, build_box=build_box, checkout="/srv/gideon"
+                )
+                rendered = render_all(rendered_inputs)
+                service_file = rendered.by_path["systemd/gideon-retention-sweep.service"]
+                timer_file = rendered.by_path["systemd/gideon-retention-sweep.timer"]
+                service, timer = service_file.content, timer_file.content
+                self.assertIn("Requires=docker.service", service)
+                self.assertIn("After=docker.service network-online.target", service)
+                self.assertIn("Wants=network-online.target", service)
+                self.assertIn("Type=oneshot", service)
+                self.assertIn("WorkingDirectory=/srv/gideon", service)
+                self.assertEqual(
+                    [line for line in service.splitlines() if line.startswith("ExecStart=")],
+                    ["ExecStart=/usr/bin/python3 -m gideon retention sweep"],
+                )
+                self.assertIn(
+                    f"TimeoutStartSec={systemd.RETENTION_SWEEP_TIMEOUT_START_SECONDS}", service
+                )
+                self.assertIn("StandardOutput=journal", service)
+                self.assertIn("StandardError=journal", service)
+                self.assertIn(
+                    f"OnCalendar={systemd.RETENTION_SWEEP_CALENDAR} "
+                    f"{rendered_inputs.site.office.timezone}", timer,
+                )
+                self.assertIn("Persistent=true", timer)
+                self.assertIn("WantedBy=timers.target", timer)
+                for unit in (service_file, timer_file):
+                    self.assertEqual(unit.owners, ())
+                    self.assertEqual(unit.mode, 0o644)
+                    self.assertFalse(unit.secret)
+                    self.assertNotIn("--force", unit.content)
+                    self.assertNotIn("password", unit.content.lower())
+                    self.assertNotIn(str(secrets.current_directory()), unit.content)
+                    for value in rendered_inputs.secrets.values():
+                        self.assertNotIn(value, unit.content)
+
+    def test_announcements_sync_units_are_zoned_bounded_and_nonpersistent_on_every_host_kind(self) -> None:
+        self.assertEqual(systemd.ANNOUNCEMENTS_SYNC_CALENDAR, "*-*-* *:*:00")
+        self.assertGreater(systemd.ANNOUNCEMENTS_SYNC_TIMEOUT_START_SECONDS, 0)
+        self.assertLess(systemd.ANNOUNCEMENTS_SYNC_TIMEOUT_START_SECONDS, 60)
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(host=name):
+                rendered_inputs = inputs(
+                    site_path, no_gpu=no_gpu, build_box=build_box, checkout="/srv/gideon",
+                )
+                rendered = render_all(rendered_inputs)
+                service_file = rendered.by_path["systemd/gideon-announcements-sync.service"]
+                timer_file = rendered.by_path["systemd/gideon-announcements-sync.timer"]
+                service = service_file.content.splitlines()
+                timer = timer_file.content.splitlines()
+                for line in (
+                    "Requires=docker.service", "After=docker.service network-online.target",
+                    "Wants=network-online.target", "Type=oneshot", "WorkingDirectory=/srv/gideon",
+                    f"TimeoutStartSec={systemd.ANNOUNCEMENTS_SYNC_TIMEOUT_START_SECONDS}",
+                    "StandardOutput=journal", "StandardError=journal",
+                ):
+                    self.assertIn(line, service)
+                self.assertEqual(
+                    [line for line in service if line.startswith("ExecStart=")],
+                    ["ExecStart=/usr/bin/python3 -B -m gideon announcements sync"],
+                )
+                self.assertTrue(any(line.startswith("#") and "root-owned __pycache__" in line for line in service))
+                self.assertEqual(
+                    [line for line in timer if line.startswith(("OnCalendar=", "AccuracySec=", "Persistent="))],
+                    [
+                        f"OnCalendar={systemd.ANNOUNCEMENTS_SYNC_CALENDAR} {rendered_inputs.site.office.timezone}",
+                        "AccuracySec=1s", "Persistent=false",
+                    ],
+                )
+                self.assertIn("WantedBy=timers.target", timer)
+                for unit in (service_file, timer_file):
+                    self.assertEqual(unit.owners, ())
+                    self.assertEqual(unit.mode, 0o644)
+                    self.assertFalse(unit.secret)
+
+    def test_no_rendered_unit_starts_a_corpus_act(self) -> None:
+        forbidden = ("corpus cut", "corpus install", "index build", "index promote")
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(host=name):
+                rendered = render_all(inputs(site_path, no_gpu=no_gpu, build_box=build_box))
+                for path, unit in rendered.by_path.items():
+                    if not path.startswith("systemd/"):
+                        continue
+                    for line in unit.content.splitlines():
+                        if line.startswith("ExecStart="):
+                            for command in forbidden:
+                                self.assertNotIn(command, line, path)
+
     def test_manifest_records_the_host_modes(self) -> None:
         for no_gpu, build_box in ((False, False), (False, True), (True, False)):
             with self.subTest(no_gpu=no_gpu, build_box=build_box):
@@ -1029,13 +1610,25 @@ class Core(unittest.TestCase):
                         site_text=EXAMPLE.read_text(),
                         lock_text=(ROOT / "host.lock").read_text(),
                         models_lock_text=(ROOT / "models.lock").read_text(),
+                        egress_text=EGRESS.read_text(),
                     )
                 )
                 self.assertEqual(document["inputs"]["no_gpu"], no_gpu)
                 self.assertEqual(document["inputs"]["build_box"], build_box)
+                if no_gpu:
+                    self.assertNotIn(ROUTE_GUARD_RENDERED_PATH, document["files"])
+                else:
+                    self.assertEqual(
+                        document["files"][ROUTE_GUARD_RENDERED_PATH]["owners"],
+                        [member.service_name for member in MODEL_SERVERS],
+                    )
                 self.assertEqual(
                     document["inputs"]["models_lock_sha256"],
                     hashlib.sha256((ROOT / "models.lock").read_bytes()).hexdigest(),
+                )
+                self.assertEqual(
+                    document["inputs"]["egress_sha256"],
+                    hashlib.sha256(EGRESS.read_bytes()).hexdigest(),
                 )
                 self.assertEqual(
                     document["inputs"]["hardware_profile"],
@@ -1059,17 +1652,28 @@ class Core(unittest.TestCase):
                 "grafana/provisioning/alerting/policies.yaml",
                 "grafana/provisioning/alerting/time-intervals.yaml",
                 "grafana/provisioning/alerting/rules.yaml",
+                "grafana/provisioning/plugins/plugins.yaml",
                 "grafana/dashboards/overview.json",
                 "grafana/dashboards/backup.json",
                 "grafana/dashboards/gpu.json",
                 "grafana/dashboards/evaluation.json",
+                "grafana/dashboards/corpus.json",
                 "postgres/pgbackrest.conf",
                 "caddy/Caddyfile",
                 "open-webui/env",
                 "open-webui/manifest.yaml",
+                "gideon-api/instruction.txt",
+                "model-servers/gideon_route_guard.py",
                 "searxng/settings.yml",
                 "searxng/env",
                 "searxng/logging.json",
+                "opensearch/opensearch.yml",
+                "opensearch/security/config.yml",
+                "opensearch/security/internal_users.yml",
+                "opensearch/security/roles_mapping.yml",
+                "opensearch/security/roles.yml",
+                "opensearch/security/action_groups.yml",
+                "opensearch/security/tenants.yml",
                 "systemd/gideon-users-reconcile.service",
                 "systemd/gideon-users-reconcile.timer",
                 "systemd/gideon-backup.service",
@@ -1082,6 +1686,13 @@ class Core(unittest.TestCase):
                 "systemd/gideon-eval-nightly.timer",
                 "systemd/gideon-proposals-tally.service",
                 "systemd/gideon-proposals-tally.timer",
+                "systemd/gideon-upstream-watch.service",
+                "systemd/gideon-upstream-watch.timer",
+                "systemd/gideon-retention-sweep.service",
+                "systemd/gideon-retention-sweep.timer",
+                "systemd/gideon-announcements-sync.service",
+                "systemd/gideon-announcements-sync.timer",
+                DCGM_COUNTERS_PATH,
             },
         )
         self.assertEqual(first.by_path["caddy/Caddyfile"].owners, ("caddy",))
@@ -1089,6 +1700,11 @@ class Core(unittest.TestCase):
         self.assertEqual(first.by_path["blackbox/blackbox.yml"].owners, ("blackbox-exporter",))
         self.assertEqual(first.by_path["grafana/ldap.toml"].owners, ("grafana",))
         self.assertEqual(first.by_path["grafana/dashboards/overview.json"].owners, ("grafana",))
+        self.assertEqual(first.by_path["gideon-api/instruction.txt"].owners, (API_SERVICE_NAME,))
+        self.assertEqual(
+            first.by_path[ROUTE_GUARD_RENDERED_PATH].owners,
+            tuple(member.service_name for member in MODEL_SERVERS),
+        )
         self.assertEqual(
             first.by_path["postgres/pgbackrest.conf"].owners, ("postgres",)
         )
@@ -1096,9 +1712,21 @@ class Core(unittest.TestCase):
         self.assertEqual(first.by_path["searxng/env"].owners, ("searxng",))
         self.assertEqual(first.by_path["searxng/logging.json"].owners, ("searxng",))
 
-    def test_no_release_string_enters_a_rendered_body(self) -> None:
-        for rendered in render_all(inputs(release="9.9.9-marker")).files:
-            self.assertNotIn("9.9.9-marker", rendered.content)
+    def test_release_string_enters_page_email_links_then_overview_card_link(self) -> None:
+        marker = "9.9.9-marker"
+        occurrences = []
+        for rendered in render_all(inputs(release=marker)).files:
+            count = rendered.content.count(marker)
+            if count:
+                occurrences.append((rendered.relative_path, count))
+                self.assertEqual(rendered.content.count(f"blob/v{marker}/"), count)
+        self.assertEqual(
+            occurrences,
+            [
+                (GrafanaContactPointsArtifact.relative_path, 2),
+                (GrafanaOverviewArtifact.relative_path, 1),
+            ],
+        )
 
     def test_facts_do_not_leak_into_non_compose_release_files(self) -> None:
         for rendered in render_all(inputs()).files:
@@ -1189,20 +1817,36 @@ def checkout_files() -> dict[str, str]:
         str(ROOT / "host.lock"): (ROOT / "host.lock").read_text(),
         str(ROOT / "images.lock"): (ROOT / "images.lock").read_text(),
         str(ROOT / "models.lock"): (ROOT / "models.lock").read_text(),
+        str(ROOT / "config/egress.yaml"): (ROOT / "config/egress.yaml").read_text(),
         **{
             str(ROOT / "compose" / path): (ROOT / "compose" / path).read_text()
             for path in TEMPLATE_PATHS
         },
+        **artifact_source_files(),
         SITE: EXAMPLE.read_text(),
-        str(ROOT / "gideon/api/__init__.py"): (ROOT / "gideon/api/__init__.py").read_text(),
-        str(ROOT / "gideon/guardrail/__init__.py"): (ROOT / "gideon/guardrail/__init__.py").read_text(),
+        **declared_source_files(),
         "/etc/gideon/secrets/ldap_bind_password": "bind-$-'\"#password",
         "/etc/gideon/secrets/postgres_openwebui_password": "postgres-openwebui-password",
         "/etc/gideon/secrets/gideon_admin_password": "gideon-admin-password",
         "/etc/gideon/secrets/engine_api_key": "engine-api-key",
+        "/etc/gideon/secrets/embed_api_key": "embed-api-key",
         "/etc/gideon/secrets/gideon_api_key": "gideon-api-key",
         "/etc/gideon/secrets/searxng_secret_key": "searxng-secret-key",
+        "/etc/gideon/secrets/qdrant_api_key": "qdrant-api-key",
+        "/etc/gideon/secrets/qdrant_read_only_api_key": "qdrant-read-only-api-key",
     }
+
+
+def declared_source_files() -> dict[str, str]:
+    """Seed one real checkout entry per declared source for fake host walks."""
+
+    files: dict[str, str] = {}
+    for sources in declared_sources().values():
+        for source in sources:
+            path = ROOT / source
+            entry = path if path.is_file() else path / "__init__.py"
+            files[str(entry)] = entry.read_text()
+    return files
 
 
 def render(host: DirHost, *, diff: bool = False) -> tuple[int, str, str]:
@@ -1213,10 +1857,82 @@ def render(host: DirHost, *, diff: bool = False) -> tuple[int, str, str]:
 
 
 class RenderCommand(unittest.TestCase):
+    def test_fixes_follow_the_run_form(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                prefix = "gideon" if installed else "sudo python3 -m gideon"
+                root_prefix = "gideon" if installed else "python3 -m gideon"
+
+                code, _, err = render(DirHost(checkout_files(), euid=1000))
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    f"Fix: Run {root_prefix} render as root, for example with sudo.",
+                    err,
+                )
+
+                files = checkout_files()
+                del files["/etc/gideon/secrets/searxng_secret_key"]
+                code, _, err = render(DirHost(files))
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    f"Fix: Run {prefix} apply (it generates missing secrets), then retry.",
+                    err,
+                )
+
+                host = DirHost(checkout_files())
+                group = ("getent", "group", "gideon")
+                del host.commands[group]
+                code, _, err = render(host)
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    f"Fix: Run {prefix} host provision --only service-user, then re-run render.",
+                    err,
+                )
+
     def test_root_is_required(self) -> None:
         code, _, err = render(DirHost(checkout_files(), euid=1000))
         self.assertEqual(code, 1)
         self.assertIn("Fix:", err)
+
+    def test_registry_gather_matches_each_service_source_digest(self) -> None:
+        host = DirHost(checkout_files())
+        gathered = gather_source_digests(host, ROOT)
+        self.assertEqual(tuple(gathered), tuple(declared_sources()))
+        for name, sources in declared_sources().items():
+            with self.subTest(service=name):
+                self.assertEqual(gathered[name], gather_sources_digest(host, ROOT, sources))
+
+    def test_missing_declared_source_refuses_before_writing(self) -> None:
+        service, sources = next(iter(declared_sources().items()))
+        source = sources[0]
+        path = ROOT / source
+        entry = path if path.is_file() else path / "__init__.py"
+        files = checkout_files()
+        del files[str(entry)]
+        host = DirHost(files)
+        code, _, err = render(host)
+        self.assertEqual(code, 1)
+        self.assertIn(service, err)
+        self.assertIn(source, err)
+        self.assertIn("Fix:", err)
+        self.assertEqual(host.writes, [])
+
+    def test_written_manifest_records_source_digests_on_gpu_and_no_gpu(self) -> None:
+        for no_gpu in (False, True):
+            with self.subTest(no_gpu=no_gpu):
+                files = checkout_files()
+                if no_gpu:
+                    files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
+                host = DirHost(files)
+                code, _, err = render(host)
+                self.assertEqual((code, err), (0, ""))
+                manifest = yaml.safe_load(host.files[f"{RENDERED}/manifest.yaml"])
+                recorded = manifest["inputs"]
+                self.assertEqual(recorded["source_digests"], gather_source_digests(host, ROOT))
+                self.assertEqual(tuple(recorded["source_digests"]), tuple(declared_sources()))
+                self.assertNotIn("api_sources_digest", recorded)
 
     def test_missing_site_file_refuses_with_fix(self) -> None:
         files = checkout_files()
@@ -1339,18 +2055,28 @@ class RenderCommand(unittest.TestCase):
         code, out, err = render(host)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("grafana/dashboards/gpu.json: stale", out)
+        self.assertIn(f"{ROUTE_GUARD_RENDERED_PATH}: stale", out)
+        self.assertIn(f"{DCGM_COUNTERS_PATH}: stale", out)
         self.assertIn("compose.yaml: changed", out)
         self.assertIn("prometheus/prometheus.yml: changed", out)
         self.assertNotIn(f"{RENDERED}/grafana/dashboards/gpu.json", host.files)
+        self.assertNotIn(f"{RENDERED}/{ROUTE_GUARD_RENDERED_PATH}", host.files)
+        self.assertNotIn(f"{RENDERED}/{DCGM_COUNTERS_PATH}", host.files)
         self.assertNotIn(Facts.SMI, host.calls)
         no_gpu_manifest = yaml.safe_load(host.files[f"{RENDERED}/manifest.yaml"])
         self.assertNotIn("grafana/dashboards/gpu.json", no_gpu_manifest["files"])
+        self.assertNotIn(ROUTE_GUARD_RENDERED_PATH, no_gpu_manifest["files"])
+        self.assertNotIn(DCGM_COUNTERS_PATH, no_gpu_manifest["files"])
 
         del host.files["/etc/gideon/no-gpu"]
         code, out, err = render(host)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("grafana/dashboards/gpu.json: new", out)
+        self.assertIn(f"{ROUTE_GUARD_RENDERED_PATH}: new", out)
+        self.assertIn(f"{DCGM_COUNTERS_PATH}: new", out)
         self.assertIn(f"{RENDERED}/grafana/dashboards/gpu.json", host.files)
+        self.assertIn(f"{RENDERED}/{ROUTE_GUARD_RENDERED_PATH}", host.files)
+        self.assertIn(f"{RENDERED}/{DCGM_COUNTERS_PATH}", host.files)
 
     def test_a_registered_artifact_left_behind_is_stale_never_foreign(self) -> None:
         """The GPU board on disk with no manifest naming it (a mode change
@@ -1376,7 +2102,7 @@ class RenderCommand(unittest.TestCase):
                 self.assertIn("notes.txt", err)
                 self.assertIn("Fix:", err)
 
-    def test_diff_reports_without_writing_and_names_services(self) -> None:
+    def test_diff_writes_only_the_gpu_record_and_names_services(self) -> None:
         host = DirHost(checkout_files())
         code, out, err = render(host, diff=True)
         self.assertEqual((code, err), (0, ""))
@@ -1386,12 +2112,115 @@ class RenderCommand(unittest.TestCase):
             "Services apply would recreate: " + ", ".join(service_names(inputs())),
             out,
         )
-        self.assertEqual(host.writes, [])
+        self.assertEqual(host.writes, [os.fspath(gpus.GPU_RECORD_PATH)])
         render(host)
         code, out, _ = render(host, diff=True)
         self.assertEqual(code, 0)
         self.assertNotIn("+++ ", out)
         self.assertIn(f"Summary: {len(render_all(inputs()).files)} unchanged.", out)
+
+    def test_diff_previews_a_missing_carried_generated_secret(self) -> None:
+        """An absent generated secret previews its carrier, the placeholder nowhere."""
+
+        host = DirHost(checkout_files())
+        self.assertEqual(render(host)[0], 0)
+        host.files[f"{RENDERED}/applied.yaml"] = host.files[f"{RENDERED}/manifest.yaml"]
+        del host.files["/etc/gideon/secrets/qdrant_read_only_api_key"]
+        before = dict(host.files)
+        host.writes.clear()
+
+        code, out, err = render(host, diff=True)
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("open-webui/env: changed (secret; contents not shown)", out)
+        lines = out.splitlines()
+        row = "Services apply would recreate: open-webui"
+        self.assertIn(row, lines)
+        self.assertEqual(lines[lines.index(row) + 1], "  changed rendered files: open-webui")
+        self.assertEqual(
+            lines[-2],
+            f"  {GENERATED_SECRETS_LABEL}: qdrant_read_only_api_key",
+        )
+        self.assertTrue(lines[-1].startswith("Summary:"))
+        self.assertTrue(all(path == os.fspath(gpus.GPU_RECORD_PATH) for path in host.writes))
+        self.assertEqual(
+            {path: value for path, value in host.files.items() if path != os.fspath(gpus.GPU_RECORD_PATH)},
+            {path: value for path, value in before.items() if path != os.fspath(gpus.GPU_RECORD_PATH)},
+        )
+        self.assertNotIn(_GENERATED_SECRET_PLACEHOLDER, out + err)
+        for value in host.files.values():
+            self.assertNotIn(_GENERATED_SECRET_PLACEHOLDER, value)
+
+    def test_diff_previews_a_new_compose_secret_entry(self) -> None:
+        """A new secret entry names its mounter beside the changed carrier."""
+
+        host = DirHost(checkout_files())
+        self.assertEqual(render(host)[0], 0)
+        applied = yaml.safe_load(host.files[f"{RENDERED}/manifest.yaml"])
+        applied["top_level_parts"]["secrets"].pop("qdrant_read_only_api_key")
+        applied["top_level"] = "0" * 64
+        host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(applied, sort_keys=False)
+        del host.files["/etc/gideon/secrets/qdrant_read_only_api_key"]
+
+        code, out, err = render(host, diff=True)
+
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        row = "Services apply would recreate: qdrant, open-webui"
+        self.assertIn(row, lines)
+        self.assertEqual(lines[lines.index(row) + 1], "  changed rendered files: open-webui")
+        self.assertEqual(
+            lines[lines.index(row) + 2],
+            "  changed compose secrets (qdrant_read_only_api_key): qdrant",
+        )
+        self.assertEqual(
+            lines[-2],
+            f"  {GENERATED_SECRETS_LABEL}: qdrant_read_only_api_key",
+        )
+        self.assertTrue(lines[-1].startswith("Summary:"))
+
+    def test_diff_keeps_supplied_and_malformed_secret_refusals(self) -> None:
+        """A diff still names the repair for an absent supplied or malformed file."""
+
+        cases = (
+            ("ldap_bind_password", None, "Place the secret in /etc/gideon/secrets/ldap_bind_password"),
+            ("qdrant_read_only_api_key", "broken\nvalue\n", "Correct the secret file, then retry."),
+        )
+        for name, value, fix in cases:
+            with self.subTest(name=name):
+                files = checkout_files()
+                path = f"/etc/gideon/secrets/{name}"
+                if value is None:
+                    del files[path]
+                else:
+                    files[path] = value
+                host = DirHost(files)
+
+                code, out, err = render(host, diff=True)
+
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn(f"Fix: {fix}", err)
+                self.assertNotIn("Services apply would recreate:", out + err)
+                self.assertEqual(host.writes, [])
+
+    def test_diff_names_two_missing_generated_secrets_in_declared_order(self) -> None:
+        """One final line lists every substituted name in declared order."""
+
+        files = checkout_files()
+        del files["/etc/gideon/secrets/qdrant_read_only_api_key"]
+        del files["/etc/gideon/secrets/searxng_secret_key"]
+
+        code, out, err = render(DirHost(files), diff=True)
+
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertEqual(
+            lines[-2],
+            f"  {GENERATED_SECRETS_LABEL}: qdrant_read_only_api_key, searxng_secret_key",
+        )
+        self.assertEqual(sum(GENERATED_SECRETS_LABEL in line for line in lines), 1)
+        self.assertTrue(lines[-1].startswith("Summary:"))
 
     def test_corrupt_applied_manifest_refuses_under_diff(self) -> None:
         host = DirHost(checkout_files())
@@ -1416,6 +2245,100 @@ class RenderCommand(unittest.TestCase):
             "Services apply would recreate: " + ", ".join(service_names(inputs())),
             out,
         )
+
+    def test_diff_names_the_store_blocks_and_settings_file(self) -> None:
+        host = DirHost(checkout_files())
+        self.assertEqual(render(host)[0], 0)
+        applied = yaml.safe_load(host.files[f"{RENDERED}/manifest.yaml"])
+        applied["services"]["qdrant"] = "0" * 64
+        applied["services"]["opensearch"] = "0" * 64
+        applied["files"]["opensearch/opensearch.yml"]["sha256"] = "0" * 64
+        host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(applied, sort_keys=False)
+        host.files[f"{RENDERED}/opensearch/opensearch.yml"] += "# stale\n"
+
+        code, out, err = render(host, diff=True)
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Services apply would recreate: qdrant, opensearch", out)
+        self.assertIn("opensearch/opensearch.yml", out)
+
+    def test_diff_reason_lines_for_first_apply_mapless_record_and_clean_record(self) -> None:
+        """The unchanged recreate row is followed only by reasons that name services."""
+
+        host = DirHost(checkout_files())
+        names = ", ".join(service_names(inputs()))
+        row = f"Services apply would recreate: {names}"
+        code, out, err = render(host, diff=True)
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertEqual(lines[lines.index(row) + 1], f"  first apply: {names}")
+        self.assertTrue(lines[lines.index(row) + 2].startswith("Summary:"))
+
+        self.assertEqual(render(host)[0], 0)
+        applied = yaml.safe_load(host.files[f"{RENDERED}/manifest.yaml"])
+        del applied["services"]
+        del applied["top_level"]
+        host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(applied, sort_keys=False)
+        code, out, err = render(host, diff=True)
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertEqual(lines[lines.index(row) + 1], f"  changed compose block: {names}")
+        self.assertTrue(lines[lines.index(row) + 2].startswith("Summary:"))
+
+        host.files[f"{RENDERED}/applied.yaml"] = host.files[f"{RENDERED}/manifest.yaml"]
+        code, out, err = render(host, diff=True)
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertIn("Services apply would recreate: none", lines)
+        self.assertTrue(
+            lines[lines.index("Services apply would recreate: none") + 1].startswith("Summary:")
+        )
+
+    def test_diff_names_changed_secret_entry_and_only_its_mounters(self) -> None:
+        """A changed entry prints its name and mounters beneath the recreate row."""
+
+        host = DirHost(checkout_files())
+        self.assertEqual(render(host)[0], 0)
+        applied = yaml.safe_load(host.files[f"{RENDERED}/manifest.yaml"])
+        applied["top_level"] = "0" * 64
+        applied["top_level_parts"]["secrets"][ENGINE_SECRET_NAME]["sha256"] = "0" * 64
+        host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(applied, sort_keys=False)
+        code, out, err = render(host, diff=True)
+        self.assertEqual((code, err), (0, ""))
+        names = f"{ENGINE_SERVICE_NAME}, {API_SERVICE_NAME}"
+        lines = out.splitlines()
+        row = f"Services apply would recreate: {names}"
+        self.assertIn(row, lines)
+        self.assertEqual(
+            lines[lines.index(row) + 1],
+            f"  changed compose secrets ({ENGINE_SECRET_NAME}): {names}",
+        )
+        self.assertTrue(lines[lines.index(row) + 2].startswith("Summary:"))
+
+    def test_diff_names_moved_network_after_service_reasons_only_when_moved(self) -> None:
+        host = DirHost(checkout_files())
+        self.assertEqual(render(host)[0], 0)
+        candidate = host.files[f"{RENDERED}/manifest.yaml"]
+        host.files[f"{RENDERED}/applied.yaml"] = candidate
+        code, out, err = render(host, diff=True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("  networks recreated, their members stopped first:", out)
+
+        applied = yaml.safe_load(candidate)
+        applied["top_level"] = "0" * 64
+        applied["top_level_parts"]["static"] = "0" * 64
+        applied["top_level_parts"]["networks"][INTEGRATION_NETWORK_NAME] = "0" * 64
+        host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(applied, sort_keys=False)
+        code, out, err = render(host, diff=True)
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        reason = f"  changed compose top-level: {', '.join(service_names(inputs()))}"
+        self.assertEqual(
+            lines[lines.index(reason) + 1],
+            "  networks recreated, their members stopped first: "
+            f"{INTEGRATION_NETWORK_NAME} ({network_name(INTEGRATION_NETWORK_NAME)})",
+        )
+        self.assertTrue(lines[lines.index(reason) + 2].startswith("Summary:"))
 
     def test_emitter_failure_is_a_refusal_not_a_traceback(self) -> None:
         files = checkout_files()
@@ -1442,6 +2365,13 @@ class RecreateRule(unittest.TestCase):
         digests = compose_digests(rendered_inputs)
         return AppliedManifest(files, digests.services, digests.top_level)
 
+    def applied_with_parts(self) -> AppliedManifest:
+        """A verified record carrying the candidate's top-level parts."""
+
+        return replace(
+            self.applied(), top_level_parts=compose_digests(inputs()).top_level_parts
+        )
+
     def judgment(
         self,
         applied: AppliedManifest | None,
@@ -1456,6 +2386,7 @@ class RecreateRule(unittest.TestCase):
         )
 
     def test_no_applied_manifest_recreates_every_current_service(self) -> None:
+        self.assertEqual(self.judgment(None).networks, ())
         self.assertEqual(
             recreate_services(
                 self.rendered(), None, ("caddy", "later"), compose_digests(inputs())
@@ -1578,6 +2509,252 @@ class RecreateRule(unittest.TestCase):
             ("caddy", "searxng"),
         )
 
+    def test_changed_secret_entry_names_both_engine_key_mounters(self) -> None:
+        """An entry change selects its mounts even when blocks are equal."""
+
+        applied = self.applied_with_parts()
+        assert applied.top_level_parts is not None
+        parts = applied.top_level_parts
+        recorded = dict(parts.secrets)
+        recorded[ENGINE_SECRET_NAME] = replace(recorded[ENGINE_SECRET_NAME], sha256="0" * 64)
+        applied = replace(
+            applied,
+            top_level="0" * 64,
+            top_level_parts=replace(parts, secrets=recorded),
+        )
+        judgment = self.judgment(applied)
+        self.assertEqual(
+            judgment.secrets, (ENGINE_SERVICE_NAME, API_SERVICE_NAME)
+        )
+        self.assertEqual(judgment.services, judgment.secrets)
+        self.assertEqual(judgment.changed_entries, (ENGINE_SECRET_NAME,))
+        self.assertEqual(judgment.block, ())
+        self.assertEqual(judgment.top_level, ())
+
+    def test_secret_reorder_does_not_trigger_whole_file_fallback(self) -> None:
+        """A reordered declaration with equal entries selects no service."""
+
+        applied = self.applied_with_parts()
+        assert applied.top_level_parts is not None
+        parts = applied.top_level_parts
+        self.assertGreater(len(parts.secrets), 1)
+        reordered = dict(reversed(tuple(parts.secrets.items())))
+        files = dict(applied.files)
+        files["compose.yaml"] = {"sha256": "0" * 64, "owners": []}
+        judgment = self.judgment(
+            replace(
+                applied,
+                files=files,
+                top_level="0" * 64,
+                top_level_parts=replace(parts, secrets=reordered),
+            )
+        )
+        self.assertEqual(judgment.services, ())
+        self.assertEqual(judgment.secrets, ())
+        self.assertEqual(judgment.top_level, ())
+        self.assertEqual(judgment.changed_entries, ())
+
+    def test_changed_static_part_names_every_service_even_with_secret_change(self) -> None:
+        """A static move takes precedence over a changed secret entry."""
+
+        applied = self.applied_with_parts()
+        assert applied.top_level_parts is not None
+        parts = applied.top_level_parts
+        name = next(iter(parts.secrets))
+        changed_secrets = dict(parts.secrets)
+        changed_secrets[name] = replace(changed_secrets[name], sha256="0" * 64)
+        for recorded_entries in (parts.secrets, changed_secrets):
+            with self.subTest(secret_changed=recorded_entries is changed_secrets):
+                judgment = self.judgment(
+                    replace(
+                        applied,
+                        top_level="0" * 64,
+                        top_level_parts=replace(
+                            parts, static="0" * 64, secrets=recorded_entries
+                        ),
+                    )
+                )
+                self.assertEqual(judgment.services, service_names(inputs()))
+                self.assertEqual(judgment.top_level, judgment.services)
+                self.assertEqual(judgment.secrets, ())
+                self.assertEqual(judgment.changed_entries, ())
+
+    def test_moved_network_names_every_service_and_preserves_network_order(self) -> None:
+        applied = self.applied_with_parts()
+        assert applied.top_level_parts is not None
+        parts = applied.top_level_parts
+        assert parts.networks is not None
+        recorded = dict(parts.networks)
+        for key in (NETWORK_NAME, INTEGRATION_NETWORK_NAME):
+            recorded[key] = "0" * 64
+        judgment = self.judgment(
+            replace(
+                applied,
+                top_level="0" * 64,
+                top_level_parts=replace(parts, static="0" * 64, networks=recorded),
+            )
+        )
+        self.assertEqual(judgment.networks, (NETWORK_NAME, INTEGRATION_NETWORK_NAME))
+        self.assertEqual(judgment.top_level, service_names(inputs()))
+        self.assertEqual(judgment.services, judgment.top_level)
+        self.assertEqual(
+            judgment.reasons(), (("changed compose top-level", judgment.services),)
+        )
+
+    def test_network_judgment_requires_digests_on_both_sides(self) -> None:
+        applied = self.applied_with_parts()
+        assert applied.top_level_parts is not None
+        parts = applied.top_level_parts
+        assert parts.networks is not None
+        self.assertEqual(self.judgment(applied).networks, ())
+        self.assertEqual(
+            self.judgment(replace(applied, top_level_parts=replace(parts, networks=None))).networks,
+            (),
+        )
+        self.assertEqual(self.judgment(replace(applied, top_level_parts=None)).networks, ())
+
+        recorded = dict(parts.networks)
+        del recorded[INTEGRATION_NETWORK_NAME]
+        self.assertEqual(
+            self.judgment(
+                replace(applied, top_level_parts=replace(parts, networks=recorded))
+            ).networks,
+            (),
+        )
+        candidate = compose_digests(inputs())
+        candidate_parts = candidate.top_level_parts
+        assert candidate_parts.networks is not None
+        candidate_networks = dict(candidate_parts.networks)
+        del candidate_networks[INTEGRATION_NETWORK_NAME]
+        recorded_with_change = dict(parts.networks)
+        recorded_with_change[INTEGRATION_NETWORK_NAME] = "0" * 64
+        self.assertEqual(
+            recreate_judgment(
+                self.rendered(),
+                replace(applied, top_level_parts=replace(parts, networks=recorded_with_change)),
+                service_names(inputs()),
+                replace(
+                    candidate,
+                    top_level_parts=replace(candidate_parts, networks=candidate_networks),
+                ),
+            ).networks,
+            (),
+        )
+
+    def test_unattributed_top_level_move_names_every_service(self) -> None:
+        """Old or unexplained records retain the shared top-level rule."""
+
+        with_parts = self.applied_with_parts()
+        for applied in (replace(with_parts, top_level_parts=None), with_parts):
+            with self.subTest(parts_present=applied.top_level_parts is not None):
+                judgment = self.judgment(replace(applied, top_level="0" * 64))
+                self.assertEqual(judgment.services, service_names(inputs()))
+                self.assertEqual(judgment.top_level, judgment.services)
+                self.assertEqual(judgment.secrets, ())
+                self.assertEqual(judgment.changed_entries, ())
+
+    def test_removed_secret_with_departed_mounter_names_no_current_service(self) -> None:
+        """A former mount outside the current service set is dropped."""
+
+        applied = self.applied_with_parts()
+        assert applied.top_level_parts is not None
+        parts = applied.top_level_parts
+        recorded = dict(parts.secrets)
+        recorded["example_departed_key"] = SecretPart("0" * 64, ("retired-service",))
+        judgment = self.judgment(
+            replace(
+                applied,
+                top_level="0" * 64,
+                top_level_parts=replace(parts, secrets=recorded),
+            )
+        )
+        self.assertEqual(judgment.changed_entries, ("example_departed_key",))
+        self.assertEqual(judgment.services, ())
+        self.assertEqual(judgment.secrets, ())
+        self.assertEqual(judgment.top_level, ())
+
+    def test_manifest_records_ordered_secret_parts_and_mounters(self) -> None:
+        """The serialized record preserves entry order and mount order."""
+
+        rendered_inputs = inputs()
+        document = yaml.safe_load(
+            manifest_document(
+                self.rendered(),
+                rendered_inputs,
+                site_text=EXAMPLE.read_text(),
+                lock_text=(ROOT / "host.lock").read_text(),
+                models_lock_text=(ROOT / "models.lock").read_text(),
+                egress_text=EGRESS.read_text(),
+            )
+        )
+        top_level = compose_top_level(rendered_inputs)
+        entries = top_level["secrets"]
+        assert isinstance(entries, Mapping)
+        parts = document["top_level_parts"]
+        keys = tuple(document)
+        self.assertEqual(keys[keys.index("top_level") + 1], "top_level_parts")
+        self.assertEqual(tuple(parts), ("static", "secrets", "networks"))
+        self.assertEqual(tuple(parts["secrets"]), tuple(entries))
+        static = {name: value for name, value in top_level.items() if name != "secrets"}
+        self.assertEqual(
+            parts["static"], hashlib.sha256(dump_fragment(static).encode()).hexdigest()
+        )
+        consumers = secret_consumers(rendered_inputs)
+        for name, entry in entries.items():
+            with self.subTest(secret=name):
+                part = parts["secrets"][name]
+                assert isinstance(entry, Mapping)
+                self.assertEqual(tuple(part), ("sha256", "mounts"))
+                self.assertEqual(
+                    part["sha256"], hashlib.sha256(dump_fragment(entry).encode()).hexdigest()
+                )
+                self.assertEqual(part["mounts"], list(consumers[name].mounts))
+        networks = top_level["networks"]
+        assert isinstance(networks, Mapping)
+        self.assertEqual(tuple(parts["networks"]), tuple(networks))
+        for name, entry in networks.items():
+            with self.subTest(network=name):
+                self.assertIsInstance(entry, Mapping)
+                self.assertEqual(
+                    parts["networks"][name],
+                    hashlib.sha256(dump_fragment(entry).encode()).hexdigest(),
+                )
+
+    def test_written_manifest_read_back_judges_empty(self) -> None:
+        """A persisted candidate record attributes no pending change."""
+
+        rendered_inputs = inputs()
+        document = manifest_document(
+            self.rendered(),
+            rendered_inputs,
+            site_text=EXAMPLE.read_text(),
+            lock_text=(ROOT / "host.lock").read_text(),
+            models_lock_text=(ROOT / "models.lock").read_text(),
+            egress_text=EGRESS.read_text(),
+        )
+        path = Path(f"{RENDERED}/applied.yaml")
+        applied = read_applied_manifest(DirHost({str(path): document}), path)
+        self.assertIsNotNone(applied)
+        assert applied is not None
+        self.assertIsNotNone(applied.top_level_parts)
+        assert applied.top_level_parts is not None
+        self.assertEqual(
+            applied.top_level_parts.networks, compose_digests(rendered_inputs).top_level_parts.networks
+        )
+        judgment = self.judgment(applied)
+        self.assertEqual(judgment.services, ())
+        self.assertEqual(judgment.changed_entries, ())
+        self.assertEqual(judgment.networks, ())
+
+        old_document = yaml.safe_load(document)
+        del old_document["top_level_parts"]["networks"]
+        older = read_applied_manifest(
+            DirHost({str(path): yaml.safe_dump(old_document)}), path
+        )
+        assert older is not None and older.top_level_parts is not None
+        self.assertIsNone(older.top_level_parts.networks)
+        self.assertEqual(self.judgment(older).networks, ())
+
     def test_applied_manifest_absent_vs_corrupt(self) -> None:
         host = DirHost({})
         self.assertIsNone(read_applied_manifest(host, Path(f"{RENDERED}/applied.yaml")))
@@ -1594,6 +2771,31 @@ class RecreateRule(unittest.TestCase):
             with self.subTest(text=text):
                 host = DirHost({f"{RENDERED}/applied.yaml": text})
                 with self.assertRaises((TypeError, ValueError)):
+                    read_applied_manifest(host, Path(f"{RENDERED}/applied.yaml"))
+        invalid_parts: tuple[object, ...] = (
+            None,
+            [],
+            {"secrets": {}},
+            {"static": 1, "secrets": {}},
+            {"static": "digest"},
+            {"static": "digest", "secrets": []},
+            {"static": "digest", "secrets": {"example_key": []}},
+            {"static": "digest", "secrets": {1: {"sha256": "digest", "mounts": []}}},
+            {"static": "digest", "secrets": {"example_key": {"mounts": []}}},
+            {"static": "digest", "secrets": {"example_key": {"sha256": 1, "mounts": []}}},
+            {"static": "digest", "secrets": {"example_key": {"sha256": "digest"}}},
+            {"static": "digest", "secrets": {"example_key": {"sha256": "digest", "mounts": "service"}}},
+            {"static": "digest", "secrets": {"example_key": {"sha256": "digest", "mounts": [1]}}},
+            {"static": "digest", "secrets": {}, "networks": None},
+            {"static": "digest", "secrets": {}, "networks": []},
+            {"static": "digest", "secrets": {}, "networks": {1: "digest"}},
+            {"static": "digest", "secrets": {}, "networks": {"integration": 1}},
+        )
+        for parts in invalid_parts:
+            with self.subTest(parts=parts):
+                text = yaml.safe_dump({"files": {}, "top_level_parts": parts})
+                host = DirHost({f"{RENDERED}/applied.yaml": text})
+                with self.assertRaisesRegex(TypeError, "top_level_parts"):
                     read_applied_manifest(host, Path(f"{RENDERED}/applied.yaml"))
 
 
@@ -1629,5 +2831,6 @@ class ByteStableFixtures(unittest.TestCase):
                     site_text=site_path.read_text(),
                     lock_text=lock_text,
                     models_lock_text=(ROOT / "models.lock").read_text(),
+                    egress_text=EGRESS.read_text(),
                 )
                 self.assertEqual(manifest, (expected_dir / "manifest.yaml").read_text(), f"{name}/manifest.yaml drifted; run {self.REGENERATE}")

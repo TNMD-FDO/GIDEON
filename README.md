@@ -2,141 +2,122 @@
 
 [![CI](https://github.com/TNMD-FDO/GIDEON/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/TNMD-FDO/GIDEON/actions/workflows/ci.yml)
 
-A fully local legal AI system for federal defender offices: corpus-grounded
-legal research with computed, verified citations beside a general-purpose
-assistant, on one box the office controls. Built by TNMD-FDO (the Office of
-the Federal Public Defender, Middle District of Tennessee) and designed from
-day one for distribution: clone a tag, edit `site.yaml`, run one script.
+## What is GIDEON?
 
-**Status:** 0.x — slice 0 (platform) complete at `v0.1.0`, the clean-VM acceptance at minor tags its standing proof; slice 1 (General) complete at `v0.2.0`, with no user on the box until go-live; slice 2 (eval harness) complete at `v0.3.0`; slice 3 (corpus machinery and tranche 1) next; this tree is `v0.3.0`.
-What each release changed is in [`CHANGELOG.md`](CHANGELOG.md), one line per release; from `v0.2.0` each line links its release note. Later-slice commands still print "not implemented".
+GIDEON is a legal AI system that a federal defender office runs on its own server. It combines a general-purpose assistant with legal research over a collection of court opinions, kept with their page numbers, the citations between them, and a record of known overrulings. The citations in a research answer are computed and verified instead of written by the model.
+
+The Office of the Federal Public Defender for the Middle District of Tennessee builds it to support the attorneys, investigators, paralegals, legal assistants, and support staff in federal criminal defense and capital habeas work. The [overview](docs/OVERVIEW.md) describes in plain words how the system works and how its answers are checked.
+
+## How GIDEON is designed
+
+Case material is confidential, so GIDEON is not a hosted service: it runs on the office's own server and the material stays there. That takes a server and the technical staff to maintain it.
+
+A language model can get a citation's page, year, or reporter wrong, so GIDEON's model does not write citations. Code produces each citation from the collection of court opinions and verifies it before it is shown.
+
+GIDEON is a public-domain work of the United States government, so any office may install or adapt it.
+
+## Status
+
+GIDEON is pre-release: it installs, runs the general-purpose assistant, backs up, upgrades, and holds an indexed case-law corpus of the Supreme Court and the Sixth Circuit on its first server, but no staff use it yet. The legal research that will search that corpus is not built, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.4.0`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
 
 ## Install
 
-The receiving-office sequence, run from the checkout:
+### Before you begin
 
-1. Create the install home owned by the account that will own the checkout, never root, clone the tag into it as that account, and enter it:
+- **Operating system.** Use Ubuntu Server 26.04 on `x86_64`, because provision prepares the server and refuses any other release or architecture.
+- **Packages.** Install `git` and `python3-yaml` with `sudo apt install -y git python3-yaml`. This is safe to run if they are already installed.
+- **Login.** Sign in with your own Linux account, one that can `sudo`, because that account will own `/opt/gideon`. Do not use root.
+- **Hardware.** The reference profile `2x96v-256d` needs 2 × NVIDIA RTX PRO 6000 Blackwell (any edition) with 96 GB VRAM per GPU, plus 256 GB RAM and a 4000 GB data volume. Preflight checks whether installation will work and refuses a hardware shortfall. You can instead declare a server without a GPU at step 2, and preflight will not check these figures on that server.
+- **Download.** Apply turns your settings and the release into a running system. Allow about 31 GB of model files at the first apply, including on a server without a GPU.
+- **Office services.** Have your directory, DNS, backup target, certificates, and mail relay ready as described in [office services setup](docs/runbooks/office-services-setup.md).
+
+### Steps
+
+Step 1 creates your checkout, `/opt/gideon`, and the later steps run from it.
+
+1. Create the install home, clone a release into it as your own account, enter it, and verify the release tag:
 
    ```bash
    sudo install -d -o <account> -g <account> /opt/gideon
    git clone --branch <tag> https://github.com/TNMD-FDO/GIDEON /opt/gideon
    cd /opt/gideon
+   git -c gpg.ssh.allowedSignersFile=config/release-signers verify-tag <tag>
    ```
 
-   The owner matters later: `upgrade` runs git as whoever owns the directory, so that account's credentials fetch the next release and no root-owned file lands in the tree.
+   The first clone trusts the key it carries, so this proves only that the tag was signed by the key in that tree.
 
-2. Provision the host:
+   `<account>` is your Linux login, the one `id -un` prints, rather than root or a GitHub account. `<tag>` is a release tag. For example, the login might be `csa` and the tag `v0.3.0`. Tags are listed newest first in [`CHANGELOG.md`](CHANGELOG.md) and on the [repository's tags page](https://github.com/TNMD-FDO/GIDEON/tags).
+
+   `upgrade` runs git as the directory's owner, so no root-owned file lands in the tree. The repository is public, so the clone and `upgrade`'s fetch need no GitHub account or credentials.
+
+2. Provision your server:
 
    ```bash
    sudo python3 -m gideon host provision
    ```
 
-   The first run prints the backup public key and the age identity **once**: store the identity in the office password manager and authorize the public key on the backup target before going on. A `reboot-required` row means reboot, then provision again until every step reads `ok`. A host without a GPU is provisioned once with `sudo python3 -m gideon host provision --no-gpu`; every later command reads that declaration. TNMD's box is declared once with `sudo python3 -m gideon host provision --build-box`.
+   The first run prints the backup public key and the age identity **once**, so store the identity in your office password manager and authorize the public key on your backup target before going on. If you see a `reboot-required` row, reboot and provision again until every step reads `ok`. For a server without a GPU, add `--no-gpu` to this command once, and every later command reads that declaration.
 
-3. Write `/etc/gideon/site.yaml` from `config/site.example.yaml` (authoritative for keys and defaults), place the supplied secrets under `/etc/gideon/secrets/`, then pull the release's images into the loopback registry (Docker access):
+3. Write the site file, `/etc/gideon/site.yaml`, from `config/site.example.yaml`. The site file records your office's settings, and the example is authoritative for its keys and defaults. Place your supplied secrets under `/etc/gideon/secrets/`. Release images are not published for other offices until `v1.0.0`.
 
-   ```bash
-   python3 -m gideon registry mirror
-   ```
-
-4. Provision again — the site-dependent steps are blocked until the site file exists:
+4. Provision again, because the steps that depend on your office's settings are blocked until the site file exists:
 
    ```bash
    sudo python3 -m gideon host provision
    ```
 
-5. Preflight — "will install work here":
+5. Run preflight to check whether installation will work on your server:
 
    ```bash
    sudo ./preflight.sh
    ```
 
-6. Install — preflight, apply, reconcile, engine verify, backup, drill, then the URL as the last line:
+6. Install GIDEON:
 
    ```bash
    sudo ./install.sh
    ```
 
-   The first `apply` on a box generates the release's secrets and prints each break-glass password (the frontend's, Grafana's) exactly once, and fetches the profile's models. Install is safe to re-run on a live box: a re-run is a no-op apply, a fresh incremental backup set, a drill, and the URL.
+   Install runs preflight, apply, user reconciliation, engine verification, backup, and a restore drill, then prints your site's URL as the last line. The first apply generates the release's secrets and downloads the profile's models. It prints each break-glass password exactly once: an emergency administrator password for the chat interface or Grafana.
 
-7. Prove the page path through the relay once:
+   Install is safe to re-run on a live server: a re-run leaves an unchanged system running, takes a fresh incremental backup set, runs a restore drill, and prints the URL.
+
+7. Send one test alert through your mail relay:
 
    ```bash
    sudo python3 -m gideon alerts test
    ```
 
-From provision on, every command is re-runnable: a refusal prints its fix, and the same command is run again after it. `gideon corpus install` and `index promote` arrive with slice 3. Provision installs the `gideon` command: from then on, `gideon <command>` from any directory runs `sudo python3 -m gideon <command>` from `/opt/gideon`, and bare `gideon` prints where to start. `preflight.sh`, `install.sh`, and `upgrade.sh` are thin entrypoints over the same CLI: `sudo ./upgrade.sh <tag>` upgrades from the clean checkout (git runs as the checkout's owner, the new tree's commands as children, a mandatory pre-upgrade set taken first), and `sudo ./upgrade.sh --rollback` restores that set and re-applies the previous release. The runbook for this sequence, upgrades, rollbacks, and every refusal's fix is [`docs/runbooks/install-upgrade.md`](docs/runbooks/install-upgrade.md); what the office's services must provide is [`docs/runbooks/office-services-setup.md`](docs/runbooks/office-services-setup.md).
+From provision on, you can re-run every command. A refusal prints its fix, so make that fix and run the same command again. The [command reference](docs/commands.md) explains the corpus and index commands you run after install, and every other command.
 
-## Quickstart
+Provision also installs the `gideon` command: from any directory, `gideon <command>` runs `sudo python3 -m gideon <command>` from `/opt/gideon`. Running `gideon` alone prints where to start. The [install runbook](docs/runbooks/install-upgrade.md) gives this sequence in full and every refusal's fix.
 
-From a checkout, no install step:
+## Upgrading
 
-```bash
-python3 -m gideon --help
-```
-
-`gideon host …`, `preflight`, `render`, `apply`, `secrets rotate`, `tls reload`, `registry mirror`, and `users reconcile` run from the checkout on a bare Ubuntu Server install using only the standard library and `python3-yaml`, because render runs before any image is pulled — a boundary CI enforces. `render`, `apply`, `secrets rotate`, `tls reload`, `users reconcile`, and `status` need root; `registry mirror` needs Docker access; `alerts test` needs root and a converged `apply`. `apply`, `secrets rotate`, and `engine verify` take the engine lock and refuse while an evaluation holds it. `status` reads firing pages, office proposals, and host facts without writing. The installed `gideon` command runs every command as root. A host without a GPU is provisioned once with `sudo python3 -m gideon host provision --no-gpu`; every later command reads that declaration. TNMD's box is declared once with `sudo python3 -m gideon host provision --build-box`. `users reconcile` reports until given `--now`, and a rendered systemd timer runs it nightly.
-
-The development toolchain is `requirements-dev.txt` — the five toolchain pins and, beside them, a copy of the `gideon` image's dependency set so mypy and the unit suite see the service's imports; never the product's path, which installs nothing from PyPI — in an untracked project venv:
-
-```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-```
-
-The gate, run before any commit and exactly what CI runs — the environment comparison, then lint, types, and the unit tests, stopping at the first failure, the venv found beside the tree:
-
-```bash
-python3 -m tools.gate
-```
+An upgrade, run with `upgrade.sh`, moves the server to a newer release after taking a full backup set. A rollback restores that set and applies the previous release. The steps are in [docs/runbooks/install-upgrade.md §2](docs/runbooks/install-upgrade.md).
 
 ## Documentation
 
 | What | Where |
 |---|---|
-| Changelog index (what each release changed; `upgrade` prints a major release's `## Breaking` section from its release note) | [`CHANGELOG.md`](CHANGELOG.md) |
+| Where to start | [`docs/runbooks/start-here.md`](docs/runbooks/start-here.md) |
+| Command reference | [`docs/commands.md`](docs/commands.md) |
+| Changelog index | [`CHANGELOG.md`](CHANGELOG.md) |
+| Release notes | [`docs/release-notes/`](docs/release-notes/) |
+| Site file example and editor schema | [`config/site.example.yaml`](config/site.example.yaml) · [`config/site.schema.json`](config/site.schema.json) |
+| Release files, pins, and who changes them | [`docs/runbooks/release-files.md`](docs/runbooks/release-files.md) · [`docs/runbooks/built-images.md`](docs/runbooks/built-images.md) · [`docs/runbooks/model-upgrade.md`](docs/runbooks/model-upgrade.md) |
+| Install, upgrade, rollback, removal, and office services | [`docs/runbooks/install-upgrade.md`](docs/runbooks/install-upgrade.md) · [`docs/runbooks/office-services-setup.md`](docs/runbooks/office-services-setup.md) |
+| Backup, restore, and the drill | [`docs/runbooks/backup-restore.md`](docs/runbooks/backup-restore.md) |
+| Observability and alerting | [`docs/runbooks/observability.md`](docs/runbooks/observability.md) |
+| Monthly guardrail and feedback reviews | [`docs/runbooks/guardrail.md`](docs/runbooks/guardrail.md) · [`docs/runbooks/feedback-packet.md`](docs/runbooks/feedback-packet.md) |
 | Reporting a vulnerability | [`SECURITY.md`](SECURITY.md) |
-| Site file example + editor schema | [`config/site.example.yaml`](config/site.example.yaml) · [`config/site.schema.json`](config/site.schema.json) |
-| Host pins (OS, driver, toolchain, service artifacts) | [`host.lock`](host.lock) |
-| Egress allowlist (the hosts each run must reach) | [`config/egress.yaml`](config/egress.yaml) |
-| Trigger registry (the committed improvement decisions and conditions) | [`config/triggers.yaml`](config/triggers.yaml) · [`docs/runbooks/release-files.md`](docs/runbooks/release-files.md) §7 |
-| Challenger (the one committed configuration experiment, run paired beside the release's on the build box) | [`config/challenger.yaml`](config/challenger.yaml) · [`docs/runbooks/release-files.md`](docs/runbooks/release-files.md) §8 |
-| The court map (every CourtListener court id → circuit, state, level, name — where a site file's `jurisdiction` ids are looked up; generated by `python3 -m tools.courtmap` from CourtListener's bulk data and a hand table, never hand-edited) | [`courts.yaml`](courts.yaml) · [`tools/courtmap/`](tools/courtmap/) |
-| Image pins (mirrored: source + digest; built: base + inputs + pushed digest) | [`images.lock`](images.lock) |
-| The development toolchain, and a copy of the `gideon` image's set for mypy and the unit suite (what a fresh `.venv` and the hosted checks install; the box installs neither) | [`requirements-dev.txt`](requirements-dev.txt) |
-| Model pins and hardware profiles (per profile: the `requires` minimums, the model set by Hugging Face repo + revision + per-file sha256 and size, the engine baseline the model is served with) | [`models.lock`](models.lock) |
-| GIDEON-built images (`postgres` and `gideon`; Dockerfiles with no pin in them; `python3 -m tools.imagebuild <name>` on the box builds, records, and `--check`s) | [`images/`](images/) · [`tools/imagebuild/`](tools/imagebuild/) · [`docs/runbooks/built-images.md`](docs/runbooks/built-images.md) |
-| The pin watch (one pull request per pin bump across the three product locks, the model pins and the skills' record included; `python3 -m tools.pinwatch --dry-run` from a checkout; `python3 -m tools.pinwatch.hub <repo>` prints a model's files block by hand; `python3 -m tools.pinwatch.bumped` generates the release note's "What was bumped" section) | [`tools/pinwatch/`](tools/pinwatch/) |
-| Rendered-config templates (Caddyfile, the frontend's permission set and General's texts, `pgbackrest.conf`, the reconcile, backup, drill, and verify-all units, the Prometheus and probe configuration, Grafana's LDAP, provisioning, alert rules — the search probe's among them — and the four boards; SearXNG's settings are built in code from the site file) | [`compose/`](compose/) |
-| Release notes (the user-facing note every tag from `v0.2.0` ships, written from the template at version 3, its "What was bumped" section pasted from the generator, and its `## Breaking` section at a major) | [`docs/release-notes/`](docs/release-notes/) |
-| Backup, restore, and the drill (what runs, first-time setup, reading the rows, total-loss recovery) | [`docs/runbooks/backup-restore.md`](docs/runbooks/backup-restore.md) · [`docs/runbooks/office-services-setup.md`](docs/runbooks/office-services-setup.md) §3 (the Synology) |
-| Observability and alerting (getting into Grafana, what pages and the fix for each, silencing, retention, inducing a page) | [`docs/runbooks/observability.md`](docs/runbooks/observability.md) · [`docs/runbooks/office-services-setup.md`](docs/runbooks/office-services-setup.md) §7 (the relay, the admins group, egress) |
-| Guardrail review (monthly, content-free trips beside down ratings in the same chats; a person reads the chat and rules on each report) | [`docs/runbooks/guardrail.md`](docs/runbooks/guardrail.md) |
-| Install, upgrade, and rollback (the receiving-office sequence, upgrading, rolling back, re-runs, moving a populated image store, and every refusal's fix) | [`docs/runbooks/install-upgrade.md`](docs/runbooks/install-upgrade.md) · [`docs/runbooks/backup-restore.md`](docs/runbooks/backup-restore.md) §6 (the pre-upgrade set) |
-| Model upgrade (a pin-watch model revision from its pull request to a tag: the window, the comparand, the swap, `engine verify`, the decision run, and the return to the outgoing model) | [`docs/runbooks/model-upgrade.md`](docs/runbooks/model-upgrade.md) |
-| Release files (what the locks and configuration pin, who changes them, and the fixes for related refusals) | [`docs/runbooks/release-files.md`](docs/runbooks/release-files.md) |
-| The clean-VM acceptance (a throwaway KVM VM from the pinned image, the receiving-office sequence driven end to end at minor tags; `sudo python3 -m tools.acceptance <ref>` on the build box) | [`tools/acceptance/`](tools/acceptance/) · [`docs/runbooks/install-upgrade.md`](docs/runbooks/install-upgrade.md) §6 |
-| The turn harness (a case set at GIDEON as the eval identity, one row per case with its class; the seed the first set; `sudo python3 -m tools.turns <cases> [--case <id>] [--stream] --out <dir>` on the box through the frontend's chat path, a long run in the quiet window or on a weekend; it takes the engine lock after the window check and refuses to start beside a live evaluation, `--beside` the one deliberate overlap, a browser case beside a load; `--service` posting the same cases to General's service instead, signed in nowhere; a replaced answer's cause read with `--unfiltered --case <id> --out <dir>`, asked of the engine directly, past the service's judge; its browser mode `sudo .venv/bin/python -m tools.turns --browser <cases> --out <dir> [--probe-inlet]` from a users-group seat, the screen judged frame by frame) | [`tools/turns/`](tools/turns/) · [`eval/seed/guardrails/`](eval/seed/guardrails/) · [`eval/seed/general/`](eval/seed/general/) (General's smoke set) |
-| The CI sibling stack (`gideon-ci`, the standing second project beside production — its own Postgres, frontend, and service, production's engine through a relay, its frontend on loopback port 18100, outside the backup set; `sudo python3 -m tools.cistack up`, `smoke`, `status`, `down [--wipe]` on the box; the turn harness's `--stack ci` and `eval run --stack ci` drive it) | [`tools/cistack/`](tools/cistack/) |
-| The evidence redaction (one function replacing every office value the site registry's marked leaves declare with its site-key placeholder — the acceptance harness's transcripts and stored messages pass through it, and `python3 -m tools.redact --site /etc/gideon/site.yaml < draft > asset` is the same function over a session's transcript on the box, the office-values tripwire the check that the step was taken) | [`tools/redact/`](tools/redact/) · [`tests/test_office_values.py`](tests/test_office_values.py) |
-| The engine-verify sample (the corpus-independent cases `sudo python3 -m gideon engine verify` runs after install, upgrade, or any engine or driver change: the needle, the structured case, the smoke, and the frontend section's two deadline-trap positives and one trip case; a case superseded, never edited) | [`eval/engine-verify/`](eval/engine-verify/) |
-| The extraction grammar and its set (the exact objects in a question — U.S.C. sections, Guidelines ids, Federal Rules, and the bare section and bare rule that are found and never resolved — as versioned, bounded, standard-library patterns; the labelled cases, never edited, that gate each landed type's precision and recall in the hosted checks) | [`gideon/extraction/`](gideon/extraction/) · [`eval/sets/eval-v1/build-gates/`](eval/sets/eval-v1/build-gates/) · [`tests/test_extraction_set.py`](tests/test_extraction_set.py) |
-| The eval run (`sudo python3 -m gideon eval run --slice extraction` on the box, from the release checkout on the system Python: the set loaded and digested, the slice scored, its per-case verdicts compared with the committed reference, the run and its results recorded as kept events, the gate's verdict the exit code; `--set <dir>` runs a set outside the release and records nothing; `--slice judgments --ranked <file>` scores a ranked list of gold-evidence coordinates against the attorneys' grades — nDCG@10, recall@50, and Hole@10, reported and recorded and never gated; `--slice guardrails`, in the quiet window, drives the three guardrail families through General's service with six cases also through the frontend, the gate per family, false refusal counted by the harness and read by the judge, both reported and never gated; `--slice general-smoke`, in the quiet window, drives General's smoke set through the frontend as the eval identity at two repeats, pass or fail and nothing graded; `--slice smoke`, at any hour since its twelve engine calls fit the harness's allowance, runs the guardrails sample at the door and the frontend with `extraction` whole, gating on a zero-tolerance failure or a regression against its reference; `--stack ci` runs on the CI sibling any slice that drives turns or reads the judge, the judge still calling production's engine, and `--kind` names the run's purpose on its record; `--challenger --stack ci`, on the build box, runs the committed experiment in `config/challenger.yaml` beside the release's configuration and records the two runs paired, or prints `skipped` when none is set; `--slice guardrails --decision --against <run id>`, in the weekend window, runs the slice five times and pairs each control's false refusal with the named recorded run's, recording the mean difference, its 95 % interval, and the verdict — wins, loses, or undecided; `--force` starts a run outside its window and is recorded on the row; every engine-reaching run takes the engine lock and refuses while another holds it, and is aborted at its window's end, its completed repeats kept and the run recorded partial; the nightly timer runs `general-smoke` and `guardrails` of `--kind nightly` at 21:00 office time, then, on the build box, the challenger's pair, each waiting behind a held engine rather than refusing and stopped at 06:00) | [`gideon/evaluation/`](gideon/evaluation/) · [`eval/sets/eval-v1/slices/`](eval/sets/eval-v1/slices/) · [`migrations/0004_eval_runs.sql`](migrations/0004_eval_runs.sql) · [`migrations/0005_eval_runs_decision.sql`](migrations/0005_eval_runs_decision.sql) |
-| The proposals report (`sudo python3 -m gideon proposals` on the box, root for the feedback read, from the release checkout: every proposal waiting on a person, read-only — each `watching` trigger in `config/triggers.yaml` fired, not fired, or not yet measurable with the figures that decided it; `feedback` shows 30-day rating counts by model; `guardrail` joins the window's user trips to down ratings by chat id, ids and figures only; `challenger`, on the build box, reads the recorded pairs — the newest pair's figures and the paired statistic over up to five nights, fired when the challenger wins; office rows are never fired; it writes nothing, and exits 1 only when a section could not be read) | [`gideon/improvement/`](gideon/improvement/) · [`config/triggers.yaml`](config/triggers.yaml) |
-| The candidate packet (`sudo python3 -m gideon eval candidates --out <dir>` on the box, root, once a month: the month's thumbs-down turns, question and answer beside their ids and bucket, written as one root-only plain-text page and a text-free manifest into an empty directory outside every backup set and checkout, read by a person with `less`, who writes candidate questions in their own words; the command's rows carry counts, ids, and the page's digest alone) | [`gideon/improvement/`](gideon/improvement/) · [`docs/runbooks/feedback-packet.md`](docs/runbooks/feedback-packet.md) |
-| The box status (`sudo python3 -m gideon status`: firing pages, office proposals, and a glance at services, backups, TLS, and `/data`; reads only) | [`gideon/status/`](gideon/status/) · [`docs/runbooks/observability.md`](docs/runbooks/observability.md) |
-| The reference run (`sudo python3 -m gideon eval reference --run <id>` from a clean checkout at the release's tag: one recorded run taken as a tagged release's reference, written as one content-free file per id list, so a case that passed there and fails now blocks by id and a mean never gates) | [`eval/reference/`](eval/reference/) · [`gideon/evaluation/reference.py`](gideon/evaluation/reference.py) |
-| Forward-only migrations (the `gideon` database) | [`migrations/`](migrations/) |
-| The live frontend, built-image, and search-sentinel contracts, and the push-time `smoke` slice on the standing CI sibling (self-hosted CI only) | [`tests/contract/`](tests/contract/) |
 
-## Contributing
+## Contributing and reporting a vulnerability
 
-A bug or an enhancement is reported on the public repository, `TNMD-FDO/GIDEON`, through its issue forms; the CSAs triage it and answer on the issue.
-A vulnerability goes through [`SECURITY.md`](SECURITY.md), never an issue.
-Contribution is by invitation through the [access-request issue form](https://github.com/TNMD-FDO/GIDEON/issues/new?template=access-request.yml); a CSA decides each request under [`CONTRIBUTING.md`](CONTRIBUTING.md)'s dedication. This repository receives one commit per release, so a pull request here is not merged.
+Bugs and enhancement requests go through the public repository's [issue forms](https://github.com/TNMD-FDO/GIDEON/issues/new/choose), and the maintainers review each report and answer on the issue. Vulnerabilities are reported privately through [`SECURITY.md`](SECURITY.md), rather than in an issue.
+
+Contribution is by invitation through the [access-request issue form](https://github.com/TNMD-FDO/GIDEON/issues/new?template=access-request.yml), and the maintainers decide each request under the dedication in [`CONTRIBUTING.md`](CONTRIBUTING.md). The public repository receives one commit per release, so a pull request there is not merged. [`CONTRIBUTING.md`](CONTRIBUTING.md) also describes the development setup and the gate.
 
 ## License
 
-Public domain: a US-government work (17 U.S.C. § 105) with a worldwide
-CC0-1.0 dedication — see [`LICENSE`](LICENSE). Contributions are accepted
-only under the same dedication — see [`CONTRIBUTING.md`](CONTRIBUTING.md).
-A vulnerability is reported privately, never as an issue — see [`SECURITY.md`](SECURITY.md).
+GIDEON is a public-domain United States government work under 17 U.S.C. § 105, with a worldwide CC0-1.0 dedication recorded in [`LICENSE`](LICENSE). Contributions are accepted only under the same dedication, as [`CONTRIBUTING.md`](CONTRIBUTING.md) explains.

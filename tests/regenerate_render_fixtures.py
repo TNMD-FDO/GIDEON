@@ -15,10 +15,13 @@ FIXED_SECRETS = {
     "postgres_openwebui_password": "postgres-openwebui-password",
     "gideon_admin_password": "gideon-admin-password",
     "engine_api_key": "engine-api-key",
+    "embed_api_key": "embed-api-key",
     "gideon_api_key": "gideon-api-key",
     "searxng_secret_key": "searxng-secret-key",
+    "qdrant_api_key": "qdrant-api-key",
+    "qdrant_read_only_api_key": "qdrant-read-only-api-key",
 }
-FIXED_API_SOURCES_DIGEST = "sha256:" + "0" * 64
+FIXED_SOURCES_DIGEST = "sha256:" + "0" * 64
 
 def _loaded[T](value: T | None, errors: object) -> T:
     if value is None:
@@ -27,12 +30,14 @@ def _loaded[T](value: T | None, errors: object) -> T:
 
 
 def main() -> None:
+    from gideon.host.egress import load_egress_allowlist
     from gideon.host.images import load_image_lock
     from gideon.host.lock import load_host_lock
     from gideon.host.models import HardwareProfile, load_models_lock, select_profile
     from gideon.host.render import RenderInputs, render_all
     from gideon.host.render.command import load_templates, manifest_document
     from gideon.host.render.facts import HostFacts
+    from gideon.host.render.services import declared_sources
     from gideon.host.site import load_site
     from gideon.host.sysio import RealHost
 
@@ -54,6 +59,9 @@ def main() -> None:
     templates = load_templates(host, ROOT)
     lock_text = host.read_text(ROOT / "host.lock")
     models_lock_text = host.read_text(ROOT / "models.lock")
+    egress_text = host.read_text(ROOT / "config/egress.yaml")
+    egress_result = load_egress_allowlist(ROOT / "config/egress.yaml", host=host)
+    egress = _loaded(egress_result.allowlist, egress_result.errors)
 
     sites = (
         ("example", ROOT / "config/site.example.yaml", False, True),
@@ -84,7 +92,8 @@ def main() -> None:
                 ),
             },
             checkout="/opt/gideon",
-            api_sources_digest=FIXED_API_SOURCES_DIGEST,
+            source_digests=dict.fromkeys(declared_sources(), FIXED_SOURCES_DIGEST),
+            egress=egress,
             no_gpu=no_gpu,
             build_box=build_box,
         )
@@ -95,6 +104,7 @@ def main() -> None:
             site_text=site_text,
             lock_text=lock_text,
             models_lock_text=models_lock_text,
+            egress_text=egress_text,
         )
         output = ROOT / "tests/fixtures/render" / name
         for rendered_file in rendered.files:

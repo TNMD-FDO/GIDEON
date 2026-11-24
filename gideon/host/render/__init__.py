@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from string import Template
 
+from gideon.host.egress import EgressAllowlist
 from gideon.host.images import ImageLock
 from gideon.host.lock import HostLock
 from gideon.host.models import HardwareProfile
@@ -24,19 +25,25 @@ class RenderInputs:
     release: str
     secrets: Mapping[str, str] = field(default_factory=dict)
     checkout: str = ""
-    api_sources_digest: str = ""
+    source_digests: Mapping[str, str] = field(default_factory=dict)
+    egress: EgressAllowlist | None = None
     no_gpu: bool = False
     build_box: bool = False
 
 
 class Artifact:
-    """Base class for one deterministic rendered file."""
+    """Base class for one deterministic rendered file.
+
+    ``template_paths`` name files under ``compose/``; ``source_paths`` name
+    checkout-relative release files read into ``RenderInputs.templates``.
+    """
 
     name: str = ""
     relative_path: str = ""
     mode: int = 0o644
     owners: tuple[str, ...] = ()
     template_paths: tuple[str, ...] = ()
+    source_paths: tuple[str, ...] = ()
     secret: bool = False
 
     def applies(self, inputs: RenderInputs) -> bool:
@@ -93,14 +100,19 @@ def template_text(inputs: RenderInputs, path: str) -> str:
         raise ValueError(f"Render template {path} is missing.") from exc
 
 
+def unfilled_placeholder(path: str, placeholder: str) -> ValueError:
+    """Return the one refusal for a template placeholder left unfilled."""
+
+    return ValueError(f"Render template {path} has an unfilled placeholder: {placeholder}.")
+
+
 def substitute_template(inputs: RenderInputs, path: str, values: Mapping[str, object]) -> str:
     """Fill a ``string.Template`` from the declared templates; an unfilled placeholder is a ``ValueError``."""
 
     try:
         return Template(template_text(inputs, path)).substitute(values)
     except KeyError as exc:
-        placeholder = exc.args[0] if exc.args else "unknown"
-        raise ValueError(f"Render template {path} has an unfilled placeholder: {placeholder}.") from exc
+        raise unfilled_placeholder(path, exc.args[0] if exc.args else "unknown") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,31 +161,53 @@ def render_all(inputs: RenderInputs) -> RenderedSet:
 def _registered_artifacts() -> tuple[Artifact, ...]:
     from gideon.host.render.caddy import CaddyfileArtifact
     from gideon.host.render.compose import ComposeArtifact
+    from gideon.host.render.egress import EgressEnvArtifact
     from gideon.host.render.grafana import (
         GrafanaBackupArtifact,
         GrafanaContactPointsArtifact,
+        GrafanaCorpusArtifact,
         GrafanaDashboardsProviderArtifact,
         GrafanaDatasourcesArtifact,
         GrafanaEvalArtifact,
         GrafanaGpuArtifact,
         GrafanaLdapArtifact,
         GrafanaOverviewArtifact,
+        GrafanaPluginsArtifact,
         GrafanaPoliciesArtifact,
         GrafanaRulesArtifact,
         GrafanaTimeIntervalsArtifact,
     )
-    from gideon.host.render.owui import ApplyManifestArtifact, OwuiEnvArtifact
+    from gideon.host.render.opensearch import (
+        OpensearchActionGroupsArtifact,
+        OpensearchConfigArtifact,
+        OpensearchInternalUsersArtifact,
+        OpensearchRolesArtifact,
+        OpensearchRolesMappingArtifact,
+        OpensearchSettingsArtifact,
+        OpensearchTenantsArtifact,
+    )
+    from gideon.host.render.owui import (
+        ApiInstructionArtifact,
+        ApplyManifestArtifact,
+        OwuiEnvArtifact,
+    )
     from gideon.host.render.pgbackrest import PgBackRestConfArtifact
     from gideon.host.render.prometheus import (
         BlackboxConfigArtifact,
+        DcgmCountersArtifact,
         PrometheusConfigArtifact,
     )
+    from gideon.host.render.routeguard import RouteGuardArtifact
     from gideon.host.render.searxng import (
         SearxngEnvArtifact,
         SearxngLoggingArtifact,
         SearxngSettingsArtifact,
     )
     from gideon.host.render.systemd import (
+        AnnouncementsSyncServiceArtifact,
+        AnnouncementsSyncTimerArtifact,
+        ArchivePushServiceArtifact,
+        ArchivePushTimerArtifact,
         BackupServiceArtifact,
         BackupTimerArtifact,
         DrillServiceArtifact,
@@ -184,6 +218,10 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         ProposalsTallyTimerArtifact,
         ReconcileServiceArtifact,
         ReconcileTimerArtifact,
+        RetentionSweepServiceArtifact,
+        RetentionSweepTimerArtifact,
+        UpstreamWatchServiceArtifact,
+        UpstreamWatchTimerArtifact,
         VerifyServiceArtifact,
         VerifyTimerArtifact,
     )
@@ -199,17 +237,29 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         GrafanaPoliciesArtifact(),
         GrafanaTimeIntervalsArtifact(),
         GrafanaRulesArtifact(),
-        GrafanaOverviewArtifact,
+        GrafanaPluginsArtifact,
+        GrafanaOverviewArtifact(),
         GrafanaBackupArtifact,
         GrafanaGpuArtifact,
         GrafanaEvalArtifact,
+        GrafanaCorpusArtifact,
         PgBackRestConfArtifact(),
         CaddyfileArtifact(),
         OwuiEnvArtifact(),
         ApplyManifestArtifact(),
+        ApiInstructionArtifact(),
+        RouteGuardArtifact(),
         SearxngSettingsArtifact(),
         SearxngEnvArtifact(),
+        EgressEnvArtifact(),
         SearxngLoggingArtifact(),
+        OpensearchSettingsArtifact(),
+        OpensearchConfigArtifact(),
+        OpensearchInternalUsersArtifact(),
+        OpensearchRolesMappingArtifact(),
+        OpensearchRolesArtifact(),
+        OpensearchActionGroupsArtifact(),
+        OpensearchTenantsArtifact(),
         ReconcileServiceArtifact(),
         ReconcileTimerArtifact(),
         BackupServiceArtifact(),
@@ -222,6 +272,15 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         NightlyTimerArtifact(),
         ProposalsTallyServiceArtifact(),
         ProposalsTallyTimerArtifact(),
+        UpstreamWatchServiceArtifact(),
+        UpstreamWatchTimerArtifact(),
+        ArchivePushServiceArtifact(),
+        ArchivePushTimerArtifact(),
+        RetentionSweepServiceArtifact(),
+        RetentionSweepTimerArtifact(),
+        AnnouncementsSyncServiceArtifact(),
+        AnnouncementsSyncTimerArtifact(),
+        DcgmCountersArtifact,
     )
 
 

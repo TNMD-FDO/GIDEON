@@ -7,34 +7,67 @@ on:
 
 jobs:
   checks:
-    # Hosted runner by design: the cheap checks never need the box.
-    runs-on: ubuntu-latest
+    # A push to main in the private repository runs on the box's runner, so the
+    # hosted minutes go to pull requests. A pull request stays hosted, since its
+    # code never runs on the persistent runner, and the public export stays
+    # hosted because its repository is not private. Each step carries an if on
+    # the runner's kind, so no step can run on the wrong one.
+    # The gate uses the box's second runner instance, leaving the previous run's box jobs free.
+    # A pull request runs the reduced gate so it returns inside the limit; its
+    # whole-suite verdict is the box gate at its landing and the push gate on main.
+    runs-on: ${{ github.event_name == 'push' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "checks"]') || 'ubuntu-latest' }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
+        if: runner.environment == 'github-hosted'
         with:
           python-version: "3.14" # the box's Ubuntu 26.04 system Python
       - name: Install dev tools
+        if: runner.environment == 'github-hosted'
         # The development and CI toolchain is pinned in requirements-dev.txt.
         run: python -m pip install -r requirements-dev.txt
       - name: Host import boundary (stdlib + yaml only)
+        if: runner.environment == 'github-hosted'
         run: pytest tests/test_host_import_boundary.py
       - name: Gate
-        # Environment comparison, then ruff, mypy, and pytest, stopping at the first failure (tools/gate.py);
-        # --all runs the cases marked slow that the local default skips.
+        if: runner.environment == 'github-hosted' && github.event_name != 'pull_request'
+        # Environment comparison, ruff, mypy, and the whole suite, including slow cases.
         run: python -m tools.gate --all
+      - name: Gate over the pin selection
+        if: runner.environment == 'github-hosted' && github.event_name == 'pull_request'
+        # Environment comparison, ruff, mypy, and the pin selection, including slow cases.
+        run: python -m tools.gate --all --pin-selection
+      - name: Build dev environment on the box
+        if: runner.environment == 'self-hosted'
+        # A fresh venv in the clean checkout from the pushed pin file, with no
+        # pip cache left in the runner's home; the gate's first child compares it.
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --no-cache-dir -r requirements-dev.txt
+      - name: Host import boundary on the box
+        if: runner.environment == 'self-hosted'
+        run: .venv/bin/python -m tools.mask -- .venv/bin/pytest tests/test_host_import_boundary.py
+      - name: Gate on the box
+        if: runner.environment == 'self-hosted'
+        # --masked runs pytest where the box's own paths read as empty and only
+        # loopback is reachable, so the run sees what a hosted runner sees.
+        run: .venv/bin/python -m tools.gate --all --masked
 
   mirror-images:
     # The one CI step only the box can perform: copy every images.lock pin into
     # the loopback release registry by digest. Runs only for code already on
-    # main, after the hosted checks — never pull-request code:
+    # main, after checks — never pull-request code:
     # the runner is persistent and holds Docker access, and untrusted PR code
     # could compromise it (runner hardening is deferred to the public flip; the
     # private flag keeps the box jobs off the public export).
+    # One runner instance takes all four box jobs, one at a time. A box job from
+    # another run queues behind this run's jobs and waits its turn; the shared
+    # loopback port and Docker socket are never held by two jobs. No concurrency
+    # group is needed; a group would cancel a queued job instead.
     if: github.event_name == 'push' && github.event.repository.private
     needs: checks
     runs-on: [self-hosted, linux, x64, gpu, dl385-gen11]
-    concurrency: mirror-images
     steps:
       - uses: actions/checkout@v7
       - name: Mirror images.lock into the release registry
@@ -56,7 +89,6 @@ jobs:
     if: github.event_name == 'push' && github.event.repository.private
     needs: mirror-images
     runs-on: [self-hosted, linux, x64, gpu, dl385-gen11]
-    concurrency: frontend-contract
     steps:
       - uses: actions/checkout@v7
       - name: Frontend contract (stdlib unittest, no pip)
@@ -65,11 +97,11 @@ jobs:
   search-sentinel:
     # The search sentinel proves the query marker is absent from every log the
     # throwaway stack writes. It shares the frontend contract's loopback port
-    # and concurrency group; the hosted pytest never collects this module.
+    # on the one runner instance; pytest never collects this module on either
+    # runner.
     if: github.event_name == 'push' && github.event.repository.private
     needs: frontend-contract
     runs-on: [self-hosted, linux, x64, gpu, dl385-gen11]
-    concurrency: frontend-contract
     steps:
       - uses: actions/checkout@v7
       - name: Search sentinel contract (stdlib unittest, no pip)
@@ -80,22 +112,37 @@ jobs:
     # the standing gideon-ci sibling, which the tool first converges from this
     # pushed tree, gating on a guardrail positive unblocked, a leak, an error,
     # a frontend sample disagreeing, or a case regressed against its committed
-    # reference. It takes the engine lock first, so a busy engine is a skip
-    # (exit 0, the sibling untouched), never a red push or a disrupted run.
-    # -B keeps root's bytecode out of the runner's checkout, which its next
-    # clean could not remove; the transcript sits in the runner's temporary
+    # reference. It skips when the engine lock is held elsewhere, the backup
+    # lock is held by a backup or restore, a sample job is live on the sibling,
+    # or the production stack is down with a network absent. Each skip exits 0
+    # with the sibling untouched. The Skipped on a busy engine step keeps its
+    # name because the dispatcher reads it by name. It concludes success on a
+    # skip and skipped otherwise, so the run's jobs tell a skip from an
+    # evaluated smoke without reading its log, and a reader of the run takes
+    # its verdict from the newest evaluated one. The run still concludes success.
+    # The provision-owned wrapper is pinned to this instance's checkout and
+    # carries -B, keeping root's bytecode out of it, which its next clean
+    # could not remove; the transcript sits in the runner's temporary
     # directory, so the checkout reads clean, and it holds ids, classes, and
     # verdicts alone.
     if: github.event_name == 'push' && github.event.repository.private
     needs: search-sentinel
     runs-on: [self-hosted, linux, x64, gpu, dl385-gen11]
-    concurrency: frontend-contract
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Smoke on the sibling
+        id: smoke
         shell: bash
-        run: sudo python3 -B -m tools.cistack smoke 2>&1 | tee "$RUNNER_TEMP/smoke.txt"
+        run: |
+          sudo /usr/local/sbin/gideon-ci-smoke 2>&1 | tee "$RUNNER_TEMP/smoke.txt"
+          if grep -q '^skipped: ok' "$RUNNER_TEMP/smoke.txt"; then
+            echo 'skipped=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Skipped on a busy engine
+        if: steps.smoke.outputs.skipped == 'true'
+        shell: bash
+        run: echo 'Smoke skipped — the engine busy, a sample job live, the backup lock held, or the stack down; the verdict stands on the newest evaluated run.'
       - name: Job summary
         if: always()
         shell: bash

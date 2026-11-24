@@ -1,13 +1,28 @@
 # Model pins and hardware profiles. A hardware profile is a named, evaluated
 # configuration within a release: a `requires` block preflight checks against
 # the host as minimums, and the model set with its GPU assignment and the
-# engine baseline each model is served with. The site file's
+# engine baseline each model is served with. Two profiles ship: the reference
+# and the trial profile `1x32v-120d`, whose quality claim is its own eval
+# and never the reference's. The site file's
 # `hardware_profile` selects one; an unknown name refuses, a non-reference one
 # warns. Model facts live here and nowhere else. The pin watch proposes a
-# newer revision as a pull request; a person merges and tags. Not here: site
-# facts, corpus membership, product behaviour constants, host facts read at
-# install (GPU UUIDs); OS and driver pins are host.lock's, image digests
-# images.lock's.
+# newer revision as a pull request; a person merges and tags. A `candidates:`
+# map may name A/B weights for the build box, each in the model grammar
+# without `gpu` plus the `role` it stands in for: `models pull <candidate>`
+# pulls one, the bare pull retires it once its block is gone, the pin watch
+# never moves it, and a shipped lock has no map. Not here: site facts, corpus
+# membership (a profile's `corpus_line` names a line of lockfiles, the default
+# line when absent), product behaviour constants, host facts read at install
+# (GPU UUIDs); OS and driver pins are host.lock's, image digests images.lock's.
+#
+# Each requires.gpu block has a non-empty cards list, with exactly model,
+# architecture, and a quoted compute_capability per entry. The count and
+# vram_gb minimums apply to the whole block. Each model is listed once and
+# no entry is an edition of another. A card passes the list check when its
+# reported name equals an entry's model or begins with it and exactly one
+# space, and it reads that entry's architecture and compute capability.
+# The list admits NVIDIA cards alone. A card from another vendor needs its
+# own readings, container device access, and image.
 version: 1
 # The reference build: the one profile TNMD runs and evaluates against.
 reference: 2x96v-256d
@@ -19,18 +34,24 @@ profiles:
   2x96v-256d:
     # Minimums preflight checks against the host.  The memory figures are
     # decimal gigabytes (10^9 bytes), compared with the kernel's
-    # MemTotal and nvidia-smi's memory.total converted to bytes; the GPU model
-    # is nvidia-smi's spelling. The data-volume floor is a capacity starting
-    # value under the corpus footprint rule, corrected by the measured
-    # footprint once the corpus lands.
+    # MemTotal and nvidia-smi's memory.total converted to bytes. An entry's
+    # model is the card's name as the driver leads with it and admits every
+    # edition of that card. The suffix names its cooler and power limit.
+    # The Max-Q's lower clocks are accepted, since nothing the profile
+    # fixes depends on clocks. The data-volume floor is
+    # a capacity starting value under the corpus footprint rule, corrected
+    # by the measured footprint once the corpus lands. Confirmed 2026-11-21
+    # by M31, the footprint measured after the first promoted generation,
+    # a part of the corpus too small to restate the floor from.
     requires:
       platform: x86_64
       gpu:
-        architecture: Blackwell
-        compute_capability: "12.0"
-        model: NVIDIA RTX PRO 6000 Blackwell Server Edition
         count: 2
         vram_gb: 96
+        cards:
+          - model: NVIDIA RTX PRO 6000 Blackwell
+            architecture: Blackwell
+            compute_capability: "12.0"
       dram_gb: 256
       data_volume_gb: 4000
     # The memory table gives Compose mem_limit starting values in decimal
@@ -38,14 +59,18 @@ profiles:
     # service the site turns off or the no-GPU marker removes still has its
     # row — and E9 corrects every row from measured RSS. Render emits each
     # value as an exact byte count, never a suffix (Compose reads a
-    # `g` suffix as binary, 7.4 % over this lock's unit); mem_limit alone,
-    # Docker's default swap allowance standing until slice 3's stores rule on
-    # it. The kernel keeps a cgroup limit in whole 4 KiB pages, so a row that
-    # is not a multiple of 4,096 bytes reads back up to 4,095 bytes lower in
-    # the container's memory.max and in cAdvisor's limit series, while docker
-    # inspect reports the request. The footprint rule names Postgres, the
-    # frontend, the generator, and the ~2 GB Caddy+registry+SearXNG group,
-    # with Caddy and SearXNG as its halves; the registry is a host service.
+    # `g` suffix as binary, 7.4 % over this lock's unit). A store's block
+    # carries a swap ceiling one 4 KiB page above its memory limit, so it
+    # swaps no more than that page; every other service keeps Docker's
+    # default swap allowance. The kernel keeps a cgroup limit
+    # in whole 4 KiB pages, so a row that is not a multiple of 4,096 bytes
+    # reads back up to 4,095 bytes lower in the container's memory.max and
+    # in cAdvisor's limit series, while docker inspect reports the request.
+    # The OpenSearch heap is half its row capped at 31 GiB and is touched at
+    # start, so the row is held, not merely allowed.
+    # The footprint rule names Postgres, Qdrant, the frontend, the generator,
+    # and the ~2 GB Caddy+registry+SearXNG group, with Caddy and SearXNG as
+    # its halves; the registry is a host service.
     # The reserve rule gives every other row the smallest whole gigabyte at
     # least four times its service's fourteen-day working-set peak, with a
     # 1 GB floor. Peaks were measured 2026-09-07 from the box's cAdvisor series
@@ -53,10 +78,13 @@ profiles:
     # max_over_time(container_memory_working_set_bytes[14d]) on loopback port
     # 9090. The generator keeps 32 despite a far lower peak because a limit
     # counts the page cache a container is first to touch and its weights are
-    # about 31 GB of file pages. A row's `role` names the model the service
-    # loads, which is the subject of the size-change rule. Slice 3's
-    # services (Qdrant, OpenSearch, the workers) land their rows with their
-    # services. Every scalar is a value-only patch for the pin watch.
+    # about 31 GB of file pages. The embedding server's 16 is a ruled
+    # starting value on the same basis: its weights are about 15.1 GB of file
+    # pages, and E9 corrects the row from its measured cold start. The egress
+    # service's 1 GB is the reserve rule's floor, held until its working set
+    # is first read after a transfer through it. A row's
+    # `role` names the model the service loads, which is the subject of the
+    # size-change rule. Every scalar is a value-only patch for the pin watch.
     memory:
       caddy:
         gb: 1
@@ -68,11 +96,18 @@ profiles:
         gb: 3
       postgres:
         gb: 20
+      qdrant:
+        gb: 110
+      opensearch:
+        gb: 48
       open-webui:
         gb: 4
       gideon-generator:
         gb: 32
         role: generator
+      gideon-embed:
+        gb: 16
+        role: embed
       searxng:
         gb: 1
       dcgm-exporter:
@@ -85,7 +120,65 @@ profiles:
         gb: 1
       gideon-api:
         gb: 1
-    # The chunk guards arrive with index build.
+      gideon-worker:
+        gb: 12
+      gideon-egress:
+        gb: 1
+    # The co-tenant reserve is memory GIDEON leaves unclaimed on each card
+    # for whatever other application an office installs. It belongs to the
+    # profile, never to a named application. A test holds the model servers'
+    # budgets plus this reserve within each card. GPU 1's starting figure is
+    # the shared box ledger's line; E6 corrects it from measurement. A card
+    # not named here reserves nothing, and the pin watch patches nothing here.
+    cotenant_reserve_gb:
+      0: 0
+      1: 24
+    # The client reserve is the share of the generator's sequence cap
+    # (`max-num-seqs` below) GIDEON leaves for whatever client an office
+    # connects to the engine. It belongs to the profile, never to a named
+    # application. GIDEON's widest batch is the turn harness's --concurrent
+    # ceiling, gideon/host/engine.py's CONCURRENT_SESSIONS_CEILING; the nightly
+    # and a decision run each have one request in flight, below that ceiling.
+    # The starting value is the cap less that ceiling, an E46 starting value
+    # with the cap it is cut from, read against the eval record's
+    # engine-condition columns when they land. A test holds the ceiling plus
+    # this reserve within the cap. An absent key reserves nothing. Nothing
+    # enforces the reserve on a client: the scheduler and counters stand
+    # until a front of the engine exists. The pin watch patches nothing here.
+    client_reserve_seqs: 81
+    # The embedding space: the one vector space every stored chunk and every
+    # query is embedded into. Its id names the model, the dimension, and the
+    # precision together, and is the third part of a generation's name and
+    # the embedding ledger's key, so vectors of two spaces never meet in one
+    # index. A person moves the id whenever the embedding model, any of its
+    # weight files, the dimension, or the precision changes; the pin watch
+    # patches nothing in this block. `role` names the model in `models` that
+    # embeds into the space, and `dimensions` is the width its server returns.
+    # `revision` is the `embed` pin's revision the id was typed for; the
+    # committed-lock test holds the two equal, so a pin-watch bump of the pin
+    # is red on its pull request until a person moves the id and this revision
+    # together on the branch.
+    embedding_space:
+      id: qwen3-embedding-8b-1024-bf16
+      role: embed
+      revision: "1d8ad4ca9b3dd8059ad90a75d4983776a23d44af"
+      dimensions: 1024
+    # The chunk guards are hardware-profile values derived from the memory
+    # table's Qdrant row, never from corpus size or scaled down to a smaller
+    # corpus. The serving ceiling is the Qdrant row divided by the resident
+    # bytes per chunk; the build refusal is the ceiling divided by 1.5.
+    # Here 110 GB / 1,200 bytes per chunk is about 91.7 M, stated as 90 M;
+    # 90 / 1.5 = 60 M. The per-chunk figure starts from the vector store's
+    # RAM wall: 1024 d int8 holds about 1.2 GB resident per million chunks.
+    # E9 corrects it from the first promoted generation's
+    # measured Qdrant RSS divided by its chunk count. The loader reads each
+    # guard as an upper bound: ceiling at most the row / the per-chunk
+    # figure, refusal at most ceiling / 1.5, so a non-whole formula result
+    # still loads. Every scalar is a value-only patch for the pin watch.
+    chunk_guards:
+      serving_ceiling_million_chunks: 90
+      build_refusal_million_chunks: 60
+      resident_bytes_per_chunk: 1200
     models:
       # The generator: GPU 0, whole card, one deployment at the native window.
       # Pinned by Hugging Face repo + revision commit + per-file sha256 and
@@ -100,8 +193,11 @@ profiles:
         revision: "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a"
         gpu: 0
         # The shipped baseline, verbatim. Flag keys are vLLM's without their
-        # `--` prefix (render restores it); `true` is a bare flag. Not set, by
-        # decision: enable-prefix-caching / mamba-cache-mode (E39),
+        # `--` prefix (render restores it); `true` is a bare flag. Prefix
+        # caching is set off by decision (E39): vLLM v0.32.0 (#50991) defaults
+        # it on for hybrid Mamba/GDN models, so no-enable-prefix-caching keeps
+        # it off. mamba-cache-mode stays unset: a deprecated no-op from
+        # v0.33.0, moot while caching is off. Not set, by decision:
         # default-chat-template-kwargs (thinking stays the model's default,
         # E40), any speculative-decoding flag (E44); sampling is the model's
         # generation_config.json, the engine's default. The three scheduler
@@ -110,13 +206,17 @@ profiles:
         # else is a decision. Render adds what is host-, secret-, or
         # image-derived: the GPU by UUID through CDI; the API key as VLLM_API_KEY
         # read inside the container from the Compose secret, never as --api-key;
-        # the access-log filter for the tier's two probes. No value moves from
-        # this lock. The image comes from images.lock.
+        # the access-log filter for the tier's two probes; the route guard's
+        # rendered module, mounted read-only at a fixed path and named by
+        # --middleware, with PYTHONPATH naming its directory. No value moves
+        # from this lock. The image comes from images.lock.
         serve:
           served_name: gideon-generator
           env:
             # Mandatory on SM120: block-scaled FP8 crashes through DeepGEMM
-            # (vLLM #47436).
+            # (vLLM #47436); v0.33.0 excludes qwen3_5_text from DeepGEMM on
+            # SM120 by code, but the switch stays until a run without it is
+            # measured.
             VLLM_USE_DEEP_GEMM: "0"
             HF_HUB_OFFLINE: "1"
             HF_HOME: /data/models
@@ -130,6 +230,7 @@ profiles:
             kv-cache-dtype: fp8
             gpu-memory-utilization: 0.92
             reasoning-parser: qwen3
+            no-enable-prefix-caching: true
         files:
           LICENSE:
             sha256: sha256:bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a
@@ -371,3 +472,332 @@ profiles:
           vocab.json:
             sha256: sha256:ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003
             size: 6722759
+      # The embedding model: GPU 1, a fixed share of the card beside other
+      # work, every chunk and query embedded into the embedding space above.
+      # Pinned and pulled as the generator is.
+      embed:
+        repo: Qwen/Qwen3-Embedding-8B
+        revision: "1d8ad4ca9b3dd8059ad90a75d4983776a23d44af"
+        gpu: 1
+        # The shipped baseline, verbatim, under the generator's conventions.
+        # runner and convert: the engine resolves both from the repository's
+        # sentence-transformers files; stated, they do not hang on a file's
+        # presence. dtype: the weights' own precision, part of the space's id.
+        # max-model-len: the decided input window. The tokenizer appends one
+        # end token to every input, so the longest text accepted is 8,191
+        # tokens; a longer one is refused with a 400, never truncated.
+        # no-enable-chunked-prefill: chunked prefill, the engine's default for
+        # this model, can leave a request exactly at the window unanswered
+        # (an upstream scheduler bug fixed at v0.33.0, vLLM #48039). Measured
+        # on the reference box, a text at the edge hung past two minutes with
+        # it on, alone and among concurrent requests, and never with it off,
+        # where every step then takes a whole prompt, the default step budget
+        # being the window.
+        # gpu-memory-utilization: the per-process budget a start is judged
+        # against, of the card's total as the process reports it; 0.25 reads
+        # as 24 GB of a 96 GB card in the convention that reads the
+        # generator's 0.92 as about 88, and a start refuses when less than
+        # the budget is free on the card. It is preflight's budget and the
+        # card's line, and it holds nothing after the start: measured on the
+        # reference box, the first batched request takes about a gigabyte of
+        # working memory the start's profile does not count, and the hold
+        # then stays flat through a bulk embed's load and at idle.
+        # kv-cache-memory-bytes: E6's byte bound, which replaces the
+        # fraction-sized cache and skips the start's memory profile. It is a
+        # whole number of 8,192-token windows at the engine's 147,456 bytes
+        # per token for this model, sized so the hold's high-water mark
+        # through a bulk embed, that first-use growth included, sits a
+        # gigabyte under the line. With chunked prefill off a step takes at
+        # most one window and the bulk embed keeps two requests in flight,
+        # so the pool needs no more than a few windows.
+        # hf-overrides and pooler-config, two settings that only work
+        # together: the width list turns the model's variable widths on and
+        # refuses every width but 1024, so no client leaves the space, and the
+        # pooler's default dimension makes a request that names no width
+        # return 1024 values. Without the list every request is refused;
+        # without the default a request returns 4,096 values. Each is one
+        # JSON string, passed to the server as one argument. Not set, by
+        # decision: kv-cache-dtype, scheduling-policy, reasoning-parser, and
+        # the three scheduler numbers (max-num-seqs, max-num-batched-tokens,
+        # long-prefill-token-threshold), engine defaults until the bulk
+        # embed's throughput is measured; the DeepGEMM switch, which touches
+        # FP8 paths alone.
+        serve:
+          served_name: gideon-embed
+          env:
+            HF_HUB_OFFLINE: "1"
+            HF_HOME: /data/models
+          flags:
+            runner: pooling
+            convert: embed
+            dtype: bfloat16
+            max-model-len: 8192
+            no-enable-chunked-prefill: true
+            gpu-memory-utilization: 0.25
+            kv-cache-memory-bytes: 6039797760
+            hf-overrides: '{"matryoshka_dimensions": [1024]}'
+            pooler-config: '{"dimensions": 1024}'
+        files:
+          1_Pooling/config.json:
+            sha256: sha256:2e1da26b3fd65cf7e370d2fabf28a8c59efa7edb525d1b8b50be8e5ca1048ea6
+            size: 313
+          LICENSE:
+            sha256: sha256:832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e
+            size: 11343
+          README.md:
+            sha256: sha256:1fd6f3583d642a3319efb3eb8c22b6aa6320e6ab92263447bd84fd92615206d4
+            size: 17253
+          config.json:
+            sha256: sha256:dcccf7c7890c8debc4af8dace8d6acd8dd50bd56d50d4d8b60529381ba3de3d7
+            size: 729
+          config_sentence_transformers.json:
+            sha256: sha256:10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961
+            size: 215
+          generation_config.json:
+            sha256: sha256:28396d421a2108acce96383f6a7de78008f7f1b17f807958f3c14c51dbfb65fb
+            size: 117
+          merges.txt:
+            sha256: sha256:8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5
+            size: 1671853
+          model-00001-of-00004.safetensors:
+            sha256: sha256:99b343597fe840706146144699a8b9188dd3387e43eb61faf0231b70b249d451
+            size: 4900037024
+          model-00002-of-00004.safetensors:
+            sha256: sha256:dff635b0f6dbbaad2a2d633ef037ec0a39bc165cc1806c712fbd6fcbcb4526c0
+            size: 4915959512
+          model-00003-of-00004.safetensors:
+            sha256: sha256:30b1d4c53d84eb018f642cad7b373f0aabf79699872d8702c1f38577c0a59a2f
+            size: 4983067656
+          model-00004-of-00004.safetensors:
+            sha256: sha256:36cbc9c60375693629f25743c1e77ebb1724af58e671b2376463193c7fd21ef6
+            size: 335570376
+          model.safetensors.index.json:
+            sha256: sha256:ceaf1429bfa18eecc75d079737e8d1fe8dc0627f5ec7e6a985514626d1ac6a77
+            size: 30432
+          modules.json:
+            sha256: sha256:84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf
+            size: 349
+          tokenizer.json:
+            sha256: sha256:83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d
+            size: 11422947
+          tokenizer_config.json:
+            sha256: sha256:2f58f4bbd7bbce15d683f525954ef3a92cd82f5e06415a9c513859bf8ab72436
+            size: 7256
+          vocab.json:
+            sha256: sha256:ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910
+            size: 2776833
+  # The trial profile admits one NVIDIA RTX PRO 4500 Blackwell or NVIDIA
+  # GeForce RTX 5090 shared by the generator and embedder. The GeForce RTX
+  # 5090's driver and CDI behaviour are unread. The figures are derived
+  # starting values, evaluated on the owned card's capped split. Host-memory
+  # and footprint proofs and acceptance on an admitted card are owed before
+  # an install is offered.
+  1x32v-120d:
+    # Minimums in decimal gigabytes. The host-memory and data-volume floors
+    # are proxies derived from recorded SCOTUS counts and tranche footprints.
+    # The first entry's family name admits its Workstation and Server editions.
+    requires:
+      platform: x86_64
+      gpu:
+        count: 1
+        vram_gb: 32
+        cards:
+          - model: NVIDIA RTX PRO 4500 Blackwell
+            architecture: Blackwell
+            compute_capability: "12.0"
+          - model: NVIDIA GeForce RTX 5090
+            architecture: Blackwell
+            compute_capability: "12.0"
+      dram_gb: 120
+      data_volume_gb: 600
+    # E9 starting values in decimal gigabytes, corrected from measured RSS.
+    # Reserve rows carry the reference's measured working-set allowances.
+    # Qdrant's row derives from the recorded SCOTUS chunk count and the empty
+    # store's peak; OpenSearch keeps its held heap and off-heap allowance.
+    # Each model row covers its pinned file bytes plus the reference row's
+    # page-cache slack. Retake working-set peaks with max by (compose project,
+    # compose service) of max_over_time(container_memory_working_set_bytes[14d])
+    # on loopback port 9090; read model rows again at a cold start.
+    memory:
+      caddy:
+        gb: 1
+      prometheus:
+        gb: 2
+      node-exporter:
+        gb: 1
+      grafana:
+        gb: 3
+      postgres:
+        gb: 20
+      qdrant:
+        gb: 4
+      opensearch:
+        gb: 13
+      open-webui:
+        gb: 4
+      gideon-generator:
+        gb: 12
+        role: generator
+      gideon-embed:
+        gb: 3
+        role: embed
+      searxng:
+        gb: 1
+      dcgm-exporter:
+        gb: 2
+      postgres-exporter:
+        gb: 1
+      cadvisor:
+        gb: 5
+      blackbox-exporter:
+        gb: 1
+      gideon-api:
+        gb: 1
+      gideon-worker:
+        gb: 12
+      gideon-egress:
+        gb: 1
+    # The trial designates no co-tenant memory on its shared card. E6
+    # corrects the two server budgets from measured card holdings.
+    cotenant_reserve_gb:
+      0: 0
+    # The cap less gideon/host/engine.py's CONCURRENT_SESSIONS_CEILING,
+    # the same rule as the reference; E46 corrects both cap and reserve
+    # against the eval record's engine-condition columns when they land.
+    client_reserve_seqs: 5
+    # The SCOTUS-only corpus line; the lockfiles carry its membership.
+    corpus_line: scotus
+    # This model's own vector space, typed for the embed pin's revision.
+    # Move the id and revision together when its weights or precision change.
+    embedding_space:
+      id: qwen3-embedding-0-6b-1024-bf16
+      role: embed
+      revision: "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+      dimensions: 1024
+    # E9 starting guards derived from the Qdrant row: 4 GB / 1,200 bytes
+    # is about 3.33 M, stated as 3 M; 3 / 1.5 = 2 M. The recorded SCOTUS
+    # cut's 1.388 M chunks fit under the refusal with the build's margin.
+    # Correct the per-chunk figure from the first promoted generation's
+    # measured Qdrant RSS divided by its chunk count.
+    chunk_guards:
+      serving_ceiling_million_chunks: 3
+      build_refusal_million_chunks: 2
+      resident_bytes_per_chunk: 1200
+    models:
+      generator:
+        repo: google/gemma-4-12B-it-qat-w4a16-ct
+        revision: "1d2c2d7f2466070e69d6fb3fd5ce9a7d75f2f6ee"
+        gpu: 0
+        # The native window with BF16 KV (no kv-cache-dtype override).
+        # The cap is E46's starting value: the reference's 1,766,022-token
+        # pool / 96 sequences gives about 18,396 tokens per sequence;
+        # the capped split's measured 385,619 / 18,396 = 20.96, floored.
+        # The batched-token and long-prefill numbers carry the reference's
+        # starting values. E39 keeps prefix caching off by the same decision.
+        # The gemma4 parser name was read on v0.32.0 and v0.33.0.
+        serve:
+          served_name: gideon-generator
+          env:
+            # The DeepGEMM switch touches FP8 paths alone; W4A16 has none.
+            HF_HUB_OFFLINE: "1"
+            HF_HOME: /data/models
+          flags:
+            max-model-len: 262144
+            max-num-seqs: 20
+            max-num-batched-tokens: 8192
+            enable-chunked-prefill: true
+            long-prefill-token-threshold: 4096
+            scheduling-policy: priority
+            gpu-memory-utilization: 0.7709
+            reasoning-parser: gemma4
+            no-enable-prefix-caching: true
+        files:
+          README.md:
+            sha256: sha256:68c5824b37ace62bab0bc556ab593cd6a949f1e6d4b80eb9ceb27ca85cbf6cd2
+            size: 29372
+          chat_template.jinja:
+            sha256: sha256:ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4
+            size: 18683
+          config.json:
+            sha256: sha256:aa3ba82096a857e8b9a157df21a50df15a67e889a84b7580a4eb4f2b86c28d78
+            size: 6183
+          generation_config.json:
+            sha256: sha256:c70f87dc2995fc43406c0bcfb41b69c6d31c2d0c033fa09e536ffabc091ae24c
+            size: 255
+          model.safetensors:
+            sha256: sha256:60b6e3989502969d8ae04185d72ecbbc7db63978d5af747a493d53895aa6bfa3
+            size: 10264229896
+          processor_config.json:
+            sha256: sha256:6b938e76555b3e9946890770e1abcd442a4718f34041a58e8139dc8ad34545c9
+            size: 1382
+          recipe.yaml:
+            sha256: sha256:6630bfb0a1138a6e4fcf77da1ab6566241589fed68c155f913a264e11ce75fa7
+            size: 884
+          tokenizer.json:
+            sha256: sha256:cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f
+            size: 32169626
+          tokenizer_config.json:
+            sha256: sha256:13c6e1a5abadc12374393fa5fa352682f7326d8091b60cc66d9cb90e640da9b9
+            size: 3761
+      embed:
+        repo: Qwen/Qwen3-Embedding-0.6B
+        revision: "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+        gpu: 0
+        # The input window is reduced from the reference's; an over-window
+        # input is refused, never truncated. The hidden width is already
+        # 1,024; both dimension settings stay so no client leaves the space.
+        # E6's byte bound sizes the cache for the 4,096-token window at the
+        # reference embedder's measured 48,032 tokens in 6.6 GiB, rounded up
+        # to whole bytes; it replaces the fraction-sized cache while the
+        # fraction remains preflight's budget.
+        # kv-cache-memory-bytes is the canonical flag; kv-cache-memory worked
+        # only as an argparse abbreviation on v0.32.0.
+        serve:
+          served_name: gideon-embed
+          env:
+            HF_HUB_OFFLINE: "1"
+            HF_HOME: /data/models
+          flags:
+            runner: pooling
+            convert: embed
+            dtype: bfloat16
+            max-model-len: 4096
+            no-enable-chunked-prefill: true
+            gpu-memory-utilization: 0.1491
+            kv-cache-memory-bytes: 604328510
+            hf-overrides: '{"matryoshka_dimensions": [1024]}'
+            pooler-config: '{"dimensions": 1024}'
+        files:
+          1_Pooling/config.json:
+            sha256: sha256:37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd
+            size: 313
+          README.md:
+            sha256: sha256:c34d9b7e5a267ad3fdd13227a253686bc90844ff4744a2a6a86c7c905e3d06f3
+            size: 17237
+          config.json:
+            sha256: sha256:b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9
+            size: 727
+          config_sentence_transformers.json:
+            sha256: sha256:10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961
+            size: 215
+          generation_config.json:
+            sha256: sha256:28396d421a2108acce96383f6a7de78008f7f1b17f807958f3c14c51dbfb65fb
+            size: 117
+          merges.txt:
+            sha256: sha256:8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5
+            size: 1671853
+          model.safetensors:
+            sha256: sha256:0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd
+            size: 1191586416
+          modules.json:
+            sha256: sha256:84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf
+            size: 349
+          tokenizer.json:
+            sha256: sha256:def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a
+            size: 11423705
+          tokenizer_config.json:
+            sha256: sha256:253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0
+            size: 9706
+          vocab.json:
+            sha256: sha256:ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910
+            size: 2776833

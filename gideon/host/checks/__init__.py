@@ -1,8 +1,12 @@
 """Contracts shared by the host preflight checks."""
 
+import re
 from dataclasses import dataclass
 from enum import Enum
+from subprocess import CompletedProcess
 
+from gideon.host import nogpu
+from gideon.host.corpus.lockfile import Lockfile
 from gideon.host.courts import CourtMap
 from gideon.host.egress import EgressAllowlist
 from gideon.host.lock import HostLock
@@ -13,12 +17,23 @@ from gideon.host.site import SiteConfig
 from gideon.host.sysio import Host
 
 read_secret_file = read_secret
+MEBIBYTE = 2**20
 
 
 def format_gb(byte_count: int) -> str:
     """Render a byte count as decimal gigabytes with one decimal place."""
 
     return f"{byte_count / GIGABYTE:.1f} GB"
+
+
+def meminfo_kb(output: str, field: str) -> int | None:
+    """Read a /proc/meminfo field in kB with the grammar shared by both checks."""
+
+    for line in output.splitlines():
+        match = re.fullmatch(rf"\s*{re.escape(field)}:\s*([0-9]+)\s+kB\s*", line)
+        if match is not None:
+            return int(match.group(1))
+    return None
 
 
 class Severity(Enum):
@@ -39,6 +54,22 @@ class CheckReport:
     fix: str = ""
 
 
+def nvidia_failure(result: CompletedProcess[str]) -> CheckReport:
+    """Render a failed NVIDIA probe with the driver repair action."""
+
+    returncode = result.returncode
+    stderr = result.stderr.strip()
+    if returncode == 127:
+        detail = "nvidia-smi is not available"
+    else:
+        detail = "nvidia-smi failed"
+        if stderr:
+            detail += f": {stderr}"
+        else:
+            detail += f" with exit code {returncode}"
+    return CheckReport(Severity.REFUSE, detail, nogpu.GPU_DRIVER_FIX)
+
+
 @dataclass(frozen=True, slots=True)
 class PreflightContext:
     """Inputs shared by every install-time preflight check."""
@@ -51,6 +82,7 @@ class PreflightContext:
     courts: CourtMap
     no_gpu: bool = False
     build_box: bool = False
+    lockfile: Lockfile | None = None
 
 
 class PreflightCheck:
@@ -75,8 +107,13 @@ def _registered_checks() -> tuple[PreflightCheck, ...]:
         JurisdictionCheck,
         OsKernelCheck,
     )
-    from gideon.host.checks.capacity import DataVolumeCheck
+    from gideon.host.checks.capacity import (
+        DataVolumeCheck,
+        GpuMemoryCheck,
+        HostMemoryCheck,
+    )
     from gideon.host.checks.network import (
+        DockerNetworksCheck,
         EgressCheck,
         HostnameCheck,
         NtpCheck,
@@ -89,12 +126,15 @@ def _registered_checks() -> tuple[PreflightCheck, ...]:
         PortsCheck(),
         HostnameCheck(),
         NtpCheck(),
+        DockerNetworksCheck(),
         LdapCheck(),
         BackupSshCheck(),
         SmtpCheck(),
         DataVolumeCheck(),
+        HostMemoryCheck(),
         JurisdictionCheck(),
         HardwareProfileCheck(),
+        GpuMemoryCheck(),
         DriverTestedCheck(),
         OsKernelCheck(),
     )

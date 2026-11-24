@@ -9,12 +9,14 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Final, cast
+from typing import ClassVar, Final, cast
 
 import yaml  # type: ignore[import-untyped]
 
 import gideon
-from gideon.host import nogpu
+from gideon.host import nogpu, report
+from gideon.host.egress import load_egress_allowlist
+from gideon.host.egress import render_errors as render_egress_errors
 from gideon.host.images import load_image_lock
 from gideon.host.images import render_errors as render_image_errors
 from gideon.host.lock import load_host_lock
@@ -22,16 +24,18 @@ from gideon.host.lock import render_errors as render_lock_errors
 from gideon.host.models import load_models_lock, select_profile
 from gideon.host.models import render_errors as render_models_errors
 from gideon.host.render import ARTIFACTS, RenderedSet, RenderInputs, render_all
-from gideon.host.render.api import API_SOURCES
 from gideon.host.render.compose import (
     compose_top_level,
+    network_name,
     service_blocks,
     service_names,
 )
+from gideon.host.render.consumers import secret_consumers
 from gideon.host.render.facts import FactsError, HostFacts, gather_facts
 from gideon.host.render.owui import OWUI_SECRET_NAMES
 from gideon.host.render.proxy import PROXY_AUTH_NAME
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME, site_search_enabled
+from gideon.host.render.services import declared_sources
 from gideon.host.render.yamlout import dump, dump_fragment
 from gideon.host.report import Problem, refusal
 from gideon.host.secrets import is_generated, read_secret, secret_path
@@ -41,11 +45,10 @@ from gideon.host.sysio import Host, PathLike, RealHost
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
-_ROOT_FIX: Final = "Run gideon render as root, for example with sudo."
 _TEMPLATE_FIX: Final = (
     "Restore the release checkout's compose template, then re-run render."
 )
-_API_SOURCE_FIX: Final = (
+_SOURCE_FIX: Final = (
     "A checkout without it is not a release tree: restore the path from the "
     "release, then re-run render."
 )
@@ -55,10 +58,9 @@ _FOREIGN_FIX: Final = (
 _RENDER_FIX: Final = "Correct the render inputs, then re-run render."
 _MANIFEST_NAME: Final = "manifest.yaml"
 _APPLIED_NAME: Final = "applied.yaml"
-_GENERATED_SECRET_FIX: Final = (
-    "Run sudo python3 -m gideon apply (it generates missing secrets), then retry."
-)
 _SECRET_LINE_FIX: Final = "Correct the secret file, then retry."
+_GENERATED_SECRET_PLACEHOLDER: Final = "render-diff-placeholder-not-a-secret"
+GENERATED_SECRETS_LABEL: Final = "generated secrets apply would create"
 _SMTP_PASSWORD_NAME: Final = "smtp_password"
 _SMTP_PASSWORD_MISSING_FIX: Final = (
     "Place the secret in /etc/gideon/secrets/smtp_password, or clear "
@@ -66,17 +68,31 @@ _SMTP_PASSWORD_MISSING_FIX: Final = (
 )
 
 
-def _render_secret(io: Host, name: str, command: str) -> str | None:
-    """One secret's value for the render inputs, or None after printing the refusal.
+def _root_fix() -> str:
+    return f"Run {report.command('render', sudo=False)} as root, for example with sudo."
 
-    A generated secret that is merely absent names apply (which creates it); a
-    supplied one names its path.  The raw env-file format is line-based, so a
+
+def _generated_secret_fix() -> str:
+    return f"Run {report.command('apply')} (it generates missing secrets), then retry."
+
+
+def _render_secret(
+    io: Host, name: str, command: str, *, placeholder_missing: bool = False
+) -> tuple[str, bool] | None:
+    """One secret's value and substitution flag, or None after a refusal.
+
+    A generated secret that is merely absent names apply (which creates it), or
+    under ``placeholder_missing`` takes the placeholder and the flag, since a
+    diff writes nothing and shows no secret file's contents; a supplied one
+    names its path.  The raw env-file format is line-based, so a
     value carrying a line break or NUL refuses rather than rendering.
     """
 
     result = read_secret(io, name)
+    if placeholder_missing and result.missing and is_generated(name):
+        return _GENERATED_SECRET_PLACEHOLDER, True
     if not result.ok or result.value is None:
-        fix = _GENERATED_SECRET_FIX if result.missing and is_generated(name) else result.fix
+        fix = _generated_secret_fix() if result.missing and is_generated(name) else result.fix
         problem = result.problem or f"Secret is unavailable: {name}."
         print(_refusal(problem, fix, command), file=sys.stderr)
         return None
@@ -84,7 +100,7 @@ def _render_secret(io: Host, name: str, command: str) -> str | None:
         problem = f"Secret value contains CR, LF, or NUL: {secret_path(name)}."
         print(_refusal(problem, _SECRET_LINE_FIX, command), file=sys.stderr)
         return None
-    return result.value
+    return result.value, False
 
 
 class FileChange(StrEnum):
@@ -112,8 +128,12 @@ def _refusal(problem: object, fix: str, command: str = "render") -> str:
     return refusal(command, problem, fix)
 
 
+class RenderSourceError(ValueError):
+    """A declared artifact source could not be read from the checkout."""
+
+
 def load_templates(host: Host, root: PathLike) -> Mapping[str, str]:
-    """Load every template declared by the ordered artifact registry."""
+    """Load every template and release source declared by the artifact registry."""
 
     checkout = Path(root)
     templates: dict[str, str] = {}
@@ -132,12 +152,25 @@ def load_templates(host: Host, root: PathLike) -> Mapping[str, str]:
                 raise ValueError(
                     f"Render template is unreadable: {relative_path} ({exc})"
                 ) from exc
+    for artifact in ARTIFACTS:
+        for relative_path in artifact.source_paths:
+            if relative_path in templates:
+                continue
+            source_path = checkout / relative_path
+            try:
+                templates[relative_path] = host.read_text(source_path)
+            except FileNotFoundError as exc:
+                raise RenderSourceError(
+                    f"Render source is missing: {relative_path}"
+                ) from exc
+            except (OSError, UnicodeError) as exc:
+                raise RenderSourceError(
+                    f"Render source is unreadable: {relative_path} ({exc})"
+                ) from exc
     return templates
 
 
-def gather_api_sources_digest(
-    host: Host, root: PathLike, sources: Iterable[str] = API_SOURCES
-) -> str:
+def gather_sources_digest(host: Host, root: PathLike, sources: Iterable[str]) -> str:
     """Digest the service's declared sources by checkout-relative path and text.
 
     A declared source is a package directory, walked, or one module file;
@@ -171,43 +204,101 @@ def gather_api_sources_digest(
     return f"sha256:{digest.hexdigest()}"
 
 
+def gather_source_digests(host: Host, root: PathLike) -> dict[str, str]:
+    """Gather one digest for every declaring service in registry order."""
+
+    digests: dict[str, str] = {}
+    for service_name, sources in declared_sources().items():
+        try:
+            digests[service_name] = gather_sources_digest(host, root, sources)
+        except ValueError as exc:
+            raise ValueError(f"{service_name}: {exc}") from exc
+    return digests
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
+class SecretPart:
+    """One top-level secret entry's digest and its mounting services."""
+
+    sha256: str
+    mounts: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TopLevelParts:
+    """The non-secret top level, secret entries, and per-network digests.
+
+    Per-network digests identify which definitions moved; an older record has
+    none because it did not store this field.
+    """
+
+    static: str
+    secrets: Mapping[str, SecretPart]
+    networks: Mapping[str, str] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ComposeDigests:
-    """The candidate's service-block and Compose top-level digests."""
+    """The candidate's service-block and whole and parted top-level digests."""
 
     services: Mapping[str, str]
     top_level: str
+    top_level_parts: TopLevelParts
 
 
 @dataclass(frozen=True, slots=True)
 class AppliedManifest:
-    """The last verified apply's file and optional Compose digest records."""
+    """The last verified apply's files and optional Compose digest records."""
 
     files: Mapping[str, Mapping[str, object]]
     services: Mapping[str, str] | None
     top_level: str | None
+    top_level_parts: TopLevelParts | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class RecreateJudgment:
-    """The ordered recreate union and the reasons that selected its services."""
+    """The ordered recreate union, its service reasons, and moved networks."""
+
+    SECRETS_REASON: ClassVar[str] = "changed compose secrets"
 
     services: tuple[str, ...]
     files: tuple[str, ...]
     block: tuple[str, ...]
     top_level: tuple[str, ...]
     first_apply: bool
+    secrets: tuple[str, ...] = ()
+    changed_entries: tuple[str, ...] = ()
+    networks: tuple[str, ...] = ()
+
+    def reasons(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """Return nonempty recreate reasons in the order shown to operators."""
+
+        if self.first_apply:
+            return (("first apply", self.services),) if self.services else ()
+        return tuple(
+            (label, services)
+            for label, services in (
+                ("changed rendered files", self.files),
+                ("changed compose block", self.block),
+                (self.SECRETS_REASON, self.secrets),
+                ("changed compose top-level", self.top_level),
+            )
+            if services
+        )
 
 
 def compose_digests(inputs: RenderInputs) -> ComposeDigests:
-    """The candidate's digests: one per service block, one over the top-level sections.
+    """Digest each service block, the whole top level, and its separate parts.
 
-    Each is the sha256 of the deterministic serializer's header-less text, so
-    a digest is a function of the block alone.
+    Each digest hashes the deterministic serializer's header-less text. Secret
+    parts contain the entry and its mounters, never the secret's value. Each
+    network entry has its own digest, so a moved definition is named by its key
+    and a network the record never held is not judged moved.
     """
 
     blocks = service_blocks(inputs)
@@ -216,9 +307,31 @@ def compose_digests(inputs: RenderInputs) -> ComposeDigests:
         if not isinstance(block, Mapping):
             raise TypeError(f"Compose service block is not a mapping: {name}")
         services[name] = _sha256(dump_fragment(block))
+    top_level = compose_top_level(inputs)
+    secret_entries = top_level["secrets"]
+    if not isinstance(secret_entries, Mapping):
+        raise TypeError("Compose top-level secrets is not a mapping")
+    consumers = secret_consumers(inputs)
+    secrets: dict[str, SecretPart] = {}
+    for name, entry in secret_entries.items():
+        if not isinstance(name, str) or not isinstance(entry, Mapping):
+            raise TypeError("Compose top-level secret entry is not a named mapping")
+        if name not in consumers:
+            raise ValueError(f"Compose top-level secret has no consumer: {name}")
+        secrets[name] = SecretPart(_sha256(dump_fragment(entry)), consumers[name].mounts)
+    network_entries = top_level["networks"]
+    if not isinstance(network_entries, Mapping):
+        raise TypeError("Compose top-level networks is not a mapping")
+    networks: dict[str, str] = {}
+    for name, entry in network_entries.items():
+        if not isinstance(name, str) or not isinstance(entry, Mapping):
+            raise TypeError("Compose top-level network entry is not a named mapping")
+        networks[name] = _sha256(dump_fragment(entry))
+    static = {name: value for name, value in top_level.items() if name != "secrets"}
     return ComposeDigests(
         services=services,
-        top_level=_sha256(dump_fragment(compose_top_level(inputs))),
+        top_level=_sha256(dump_fragment(top_level)),
+        top_level_parts=TopLevelParts(_sha256(dump_fragment(static)), secrets, networks),
     )
 
 
@@ -229,6 +342,7 @@ def _manifest_mapping(
     site_text: str,
     lock_text: str,
     models_lock_text: str,
+    egress_text: str,
 ) -> Mapping[str, object]:
     """Build the manifest value model without host access."""
 
@@ -240,21 +354,32 @@ def _manifest_mapping(
             "owners": list(rendered_file.owners),
         }
     digests = compose_digests(inputs)
+    networks = digests.top_level_parts.networks
+    assert networks is not None
     return {
         "release": inputs.release,
         "inputs": {
             "site_sha256": _sha256(site_text),
             "host_lock_sha256": _sha256(lock_text),
             "models_lock_sha256": _sha256(models_lock_text),
+            "egress_sha256": _sha256(egress_text),
             "hardware_profile": inputs.profile.name,
             "images_lock_version": inputs.images.version,
-            "api_sources_digest": inputs.api_sources_digest,
+            "source_digests": dict(inputs.source_digests),
             "no_gpu": inputs.no_gpu,
             "build_box": inputs.build_box,
         },
         "files": files,
         "services": dict(digests.services),
         "top_level": digests.top_level,
+        "top_level_parts": {
+            "static": digests.top_level_parts.static,
+            "secrets": {
+                name: {"sha256": part.sha256, "mounts": list(part.mounts)}
+                for name, part in digests.top_level_parts.secrets.items()
+            },
+            "networks": dict(networks),
+        },
     }
 
 
@@ -265,8 +390,9 @@ def manifest_document(
     site_text: str,
     lock_text: str,
     models_lock_text: str,
+    egress_text: str,
 ) -> str:
-    """Serialize the deterministic render manifest (the site and lock texts are hashed)."""
+    """Serialize the deterministic render manifest with its input digests."""
 
     return dump(
         _manifest_mapping(
@@ -275,6 +401,7 @@ def manifest_document(
             site_text=site_text,
             lock_text=lock_text,
             models_lock_text=models_lock_text,
+            egress_text=egress_text,
         )
     )
 
@@ -377,8 +504,8 @@ def _current_classification(
 
 def _manifest_digests(
     document: object, path: Path
-) -> tuple[Mapping[str, str] | None, str | None]:
-    """The record's Compose digests: each None when its key is absent, a refusal when malformed."""
+) -> tuple[Mapping[str, str] | None, str | None, TopLevelParts | None]:
+    """Read optional Compose digests, refusing any present malformed field."""
 
     if not isinstance(document, Mapping):
         raise TypeError(f"manifest is not a mapping: {path}")
@@ -397,24 +524,56 @@ def _manifest_digests(
         if not isinstance(top_level_value, str):
             raise TypeError(f"manifest top_level is not a string: {path}")
         top_level = top_level_value
-    return services, top_level
+    top_level_parts: TopLevelParts | None = None
+    if "top_level_parts" in document:
+        parts_value = document["top_level_parts"]
+        if not isinstance(parts_value, Mapping):
+            raise TypeError(f"manifest top_level_parts is not a mapping: {path}")
+        static = parts_value.get("static")
+        secrets_value = parts_value.get("secrets")
+        if not isinstance(static, str) or not isinstance(secrets_value, Mapping):
+            raise TypeError(f"manifest top_level_parts has invalid fields: {path}")
+        secrets: dict[str, SecretPart] = {}
+        for name, part_value in secrets_value.items():
+            if not isinstance(name, str) or not isinstance(part_value, Mapping):
+                raise TypeError(f"manifest top_level_parts has invalid secrets: {path}")
+            digest = part_value.get("sha256")
+            mounts = part_value.get("mounts")
+            if not isinstance(digest, str) or not isinstance(mounts, list) or not all(
+                isinstance(mount, str) for mount in mounts
+            ):
+                raise TypeError(f"manifest top_level_parts has invalid secret entry: {path}")
+            secrets[name] = SecretPart(digest, tuple(mounts))
+        networks: Mapping[str, str] | None = None
+        if "networks" in parts_value:
+            networks_value = parts_value["networks"]
+            if not isinstance(networks_value, Mapping) or not all(
+                isinstance(name, str) and isinstance(digest, str)
+                for name, digest in networks_value.items()
+            ):
+                raise TypeError(f"manifest top_level_parts has invalid networks: {path}")
+            networks = cast(Mapping[str, str], networks_value)
+        top_level_parts = TopLevelParts(static, secrets, networks)
+    return services, top_level, top_level_parts
 
 
 def read_applied_manifest(host: Host, path: Path) -> AppliedManifest | None:
     """The record of the last apply that verified, or None when none has.
 
-    The files, and the Compose digests when the record carries them (a record
-    written before they existed reads as every block changed).  A present but
-    unreadable or malformed record raises: it is never treated as absent,
-    because absence means "recreate everything".
+    A record written before the digest fields existed reads without them. A
+    present but unreadable or malformed record raises: it is never treated as
+    absent, because absence means "recreate everything".
     """
 
     if not host.exists(path):
         return None
     document = _load_manifest(host, path)
-    services, top_level = _manifest_digests(document, path)
+    services, top_level, top_level_parts = _manifest_digests(document, path)
     return AppliedManifest(
-        files=_manifest_files(document, path), services=services, top_level=top_level
+        files=_manifest_files(document, path),
+        services=services,
+        top_level=top_level,
+        top_level_parts=top_level_parts,
     )
 
 
@@ -424,21 +583,31 @@ def recreate_judgment(
     current_services: Iterable[str],
     digests: ComposeDigests,
 ) -> RecreateJudgment:
-    """Judge file owners, Compose blocks, and Compose top level against the record.
+    """Judge file, block, secret-entry, and shared top-level owners against the record.
 
     The applied record is the only reference: the disk may have changed through
-    a standalone render.  A service owns its rendered files, its Compose block,
-    and the Compose top level jointly with every other current service.
+    a standalone render. A changed secret entry names its current and recorded
+    mounters; other top-level changes name every current service.
     """
 
     ordered = tuple(dict.fromkeys(current_services))
     if applied is None:
         return RecreateJudgment(ordered, (), (), (), True)
 
-    if applied.services is None:
-        return RecreateJudgment(
-            ordered, (), ordered, (), False
+    moved_networks: tuple[str, ...] = ()
+    candidate_networks = digests.top_level_parts.networks
+    recorded_networks = (
+        applied.top_level_parts.networks if applied.top_level_parts is not None else None
+    )
+    if candidate_networks is not None and recorded_networks is not None:
+        moved_networks = tuple(
+            name
+            for name, digest in candidate_networks.items()
+            if name in recorded_networks and recorded_networks[name] != digest
         )
+
+    if applied.services is None:
+        return RecreateJudgment(ordered, (), ordered, (), False, networks=moved_networks)
 
     file_services: set[str] = set()
     for rendered_file in rendered.files:
@@ -457,13 +626,37 @@ def recreate_judgment(
         for service, digest in digests.services.items()
         if applied.services.get(service) != digest
     }
-    top_level_changed = applied.top_level is None or applied.top_level != digests.top_level
-    compose_entry = applied.files.get("compose.yaml")
-    compose_changed = compose_entry is None or compose_entry.get("sha256") != _sha256(
-        rendered.by_path["compose.yaml"].content
-    )
-    if not top_level_changed and compose_changed and not block_services:
+    top_level_changed = False
+    changed_entries: tuple[str, ...] = ()
+    secret_services: set[str] = set()
+    if applied.top_level == digests.top_level:
+        compose_entry = applied.files.get("compose.yaml")
+        compose_changed = compose_entry is None or compose_entry.get("sha256") != _sha256(
+            rendered.by_path["compose.yaml"].content
+        )
+        top_level_changed = compose_changed and not block_services
+    elif applied.top_level is None or applied.top_level_parts is None:
         top_level_changed = True
+    else:
+        candidate = digests.top_level_parts
+        recorded = applied.top_level_parts
+        if candidate.static != recorded.static:
+            top_level_changed = True
+        else:
+            changed_entries = tuple(
+                name
+                for name, part in candidate.secrets.items()
+                if name not in recorded.secrets
+                or part.sha256 != recorded.secrets[name].sha256
+            ) + tuple(name for name in recorded.secrets if name not in candidate.secrets)
+            for name in changed_entries:
+                if name in candidate.secrets:
+                    secret_services.update(candidate.secrets[name].mounts)
+                if name in recorded.secrets:
+                    secret_services.update(recorded.secrets[name].mounts)
+            # No entry differs: a reorder names no one; anything else is unexplained.
+            if not changed_entries and tuple(candidate.secrets) == tuple(recorded.secrets):
+                top_level_changed = True
 
     def current(values: Iterable[str]) -> tuple[str, ...]:
         selected = set(values)
@@ -471,9 +664,12 @@ def recreate_judgment(
 
     files = current(file_services)
     block = current(block_services)
+    secrets = current(secret_services)
     top_level = ordered if top_level_changed else ()
-    union = current((*files, *block, *top_level))
-    return RecreateJudgment(union, files, block, top_level, False)
+    union = current((*files, *block, *secrets, *top_level))
+    return RecreateJudgment(
+        union, files, block, top_level, False, secrets, changed_entries, moved_networks
+    )
 
 
 def recreate_services(
@@ -484,9 +680,9 @@ def recreate_services(
 ) -> tuple[str, ...]:
     """Return the tuple view of the applied-record recreate judgment.
 
-    The three owners are rendered-file owners, each service's Compose block,
-    and the Compose top level shared by all services.  The judgment reads the
-    applied record only; what a standalone render left on disk is irrelevant.
+    The four owners are rendered files, each service's Compose block, changed
+    secret entries' mounters, and the rest of the Compose top level jointly.
+    The judgment reads the applied record only; a standalone render is irrelevant.
     """
 
     return recreate_judgment(rendered, applied, current_services, digests).services
@@ -496,8 +692,10 @@ def _print_diff(
     rendered_dir: Path,
     rendered: RenderedSet,
     classifications: list[tuple[str, FileChange, str]],
-    services: tuple[str, ...],
+    judgment: RecreateJudgment,
     stale: set[str],
+    *,
+    substituted_names: tuple[str, ...] = (),
 ) -> None:
     for relative_path, change, existing in classifications:
         if change not in (FileChange.NEW, FileChange.CHANGED):
@@ -513,7 +711,21 @@ def _print_diff(
             tofile=os.fspath(rendered_dir / relative_path),
         )
         sys.stdout.write("".join(diff))
-    print(f"Services apply would recreate: {', '.join(services) or 'none'}")
+    print(f"Services apply would recreate: {', '.join(judgment.services) or 'none'}")
+    for label, services in judgment.reasons():
+        entries = (
+            f" ({', '.join(judgment.changed_entries)})"
+            if label == judgment.SECRETS_REASON
+            else ""
+        )
+        print(f"  {label}{entries}: {', '.join(services)}")
+    if judgment.networks:
+        moved = ", ".join(
+            f"{key} ({network_name(key)})" for key in judgment.networks
+        )
+        print(f"  networks recreated, their members stopped first: {moved}")
+    if substituted_names:
+        print(f"  {GENERATED_SECRETS_LABEL}: {', '.join(substituted_names)}")
     _print_summary(classifications, stale)
 
 
@@ -540,18 +752,22 @@ def load_render_inputs(
     root: Path,
     command: str,
     secret_names: Sequence[str] | None = None,
-) -> tuple[RenderInputs, str, str, str] | None:
+    placeholder_missing: bool = False,
+) -> tuple[RenderInputs, str, str, str, str, tuple[str, ...]] | None:
     """Load and validate every render input, or print the refusals and return None.
 
     ``secret_names`` replaces the production artifacts' declared set with an
     exact list, read from the selected secrets directory — the ``gideon-ci``
     sibling's env file reads three names and no supplied secret.
+    ``placeholder_missing`` is for ``render --diff`` alone.
     """
 
     site_result = load_site(Path(site_path), host=io)
     lock_result = load_host_lock(lock_path, host=io)
     images_result = load_image_lock(images_path, host=io)
     models_result = load_models_lock(models_path, host=io)
+    egress_path = root / "config/egress.yaml"
+    egress_result = load_egress_allowlist(egress_path, host=io)
     if site_result.errors:
         print(render_site_errors(site_result.errors), file=sys.stderr)
     if lock_result.errors:
@@ -560,15 +776,19 @@ def load_render_inputs(
         print(render_image_errors(images_result.errors), file=sys.stderr)
     if models_result.errors:
         print(render_models_errors(models_result.errors), file=sys.stderr)
+    if egress_result.errors:
+        print(render_egress_errors(egress_result.errors), file=sys.stderr)
     if (
         site_result.config is None
         or lock_result.lock is None
         or images_result.lock is None
         or models_result.lock is None
+        or egress_result.allowlist is None
         or site_result.errors
         or lock_result.errors
         or images_result.errors
         or models_result.errors
+        or egress_result.errors
     ):
         return None
     profile = select_profile(models_result.lock, site_result.config.hardware_profile)
@@ -576,11 +796,12 @@ def load_render_inputs(
         print(_refusal(profile.problem, profile.fix, command), file=sys.stderr)
         return None
     try:
-        api_sources_digest = gather_api_sources_digest(io, root, API_SOURCES)
+        source_digests = gather_source_digests(io, root)
     except ValueError as exc:
-        print(_refusal(exc, _API_SOURCE_FIX, command), file=sys.stderr)
+        print(_refusal(exc, _SOURCE_FIX, command), file=sys.stderr)
         return None
     secrets: dict[str, str] = {}
+    substituted_names: list[str] = []
     if secret_names is not None:
         names = list(secret_names)
     else:
@@ -602,14 +823,18 @@ def load_render_inputs(
                 file=sys.stderr,
             )
             return None
-        value = _render_secret(io, name, command)
-        if value is None:
+        secret = _render_secret(io, name, command, placeholder_missing=placeholder_missing)
+        if secret is None:
             return None
+        value, substituted = secret
         secrets[name] = value
+        if substituted:
+            substituted_names.append(name)
     try:
         site_text = io.read_text(site_path)
         lock_text = io.read_text(lock_path)
         models_lock_text = io.read_text(models_path)
+        egress_text = io.read_text(egress_path)
     except (OSError, UnicodeError) as exc:
         print(
             _refusal(f"render input is unreadable: {exc}", _RENDER_FIX, command),
@@ -618,6 +843,9 @@ def load_render_inputs(
         return None
     try:
         templates = load_templates(io, root)
+    except RenderSourceError as exc:
+        print(_refusal(exc, _SOURCE_FIX, command), file=sys.stderr)
+        return None
     except ValueError as exc:
         print(_refusal(exc, _TEMPLATE_FIX, command), file=sys.stderr)
         return None
@@ -638,13 +866,16 @@ def load_render_inputs(
             release=gideon.__version__,
             secrets=secrets,
             checkout=os.fspath(root),
-            api_sources_digest=api_sources_digest,
+            source_digests=source_digests,
+            egress=egress_result.allowlist,
             no_gpu=no_gpu,
             build_box=build_box,
         ),
         site_text,
         lock_text,
         models_lock_text,
+        egress_text,
+        tuple(substituted_names),
     )
 
 
@@ -671,10 +902,11 @@ def render_to_disk(
         models_path=models_path,
         root=checkout,
         command=command,
+        placeholder_missing=diff,
     )
     if loaded is None:
         return RenderOutcome()
-    inputs, site_text, lock_text, models_lock_text = loaded
+    inputs, site_text, lock_text, models_lock_text, egress_text, substituted_names = loaded
     try:
         rendered = render_all(inputs)
     except Exception as exc:  # noqa: BLE001  # command boundary must not traceback
@@ -738,7 +970,10 @@ def render_to_disk(
         judgment = recreate_judgment(
             rendered, applied, service_names(inputs), digests
         )
-        _print_diff(output, rendered, classifications, judgment.services, stale)
+        _print_diff(
+            output, rendered, classifications, judgment, stale,
+            substituted_names=substituted_names,
+        )
         return RenderOutcome(
             rendered=rendered,
             inputs=inputs,
@@ -762,6 +997,7 @@ def render_to_disk(
             site_text=site_text,
             lock_text=lock_text,
             models_lock_text=models_lock_text,
+            egress_text=egress_text,
         )
         io.write_text(output / _MANIFEST_NAME, manifest, mode=0o644)
     except (OSError, UnicodeError, ValueError) as exc:
@@ -808,7 +1044,7 @@ def run_render(
 
     io = host or RealHost()
     if io.geteuid() != 0:
-        print(_refusal("root is required", _ROOT_FIX), file=sys.stderr)
+        print(_refusal("root is required", _root_fix()), file=sys.stderr)
         return 1
 
     checkout = Path(__file__).parents[3] if root is None else Path(root)

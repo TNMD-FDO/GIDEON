@@ -1,23 +1,17 @@
-"""The turn harness's raw-stream and probe calls.
+"""The turn harness's raw-stream calls.
 
 The managed-turn recipe belongs to ``gideon.host.owuiturn`` because it is
-shared with ``engine verify``; these calls are specific to the tool's probes
-and raw-stream replay.
+shared with ``engine verify``; these calls are specific to raw-stream replay.
 """
 
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Final
 
+from gideon.api import progress
 from gideon.host.owui import Client, OwuiError, OwuiTimeout
 from gideon.host.owuiturn import COMPLETIONS_PATH, LOGS_FIX
 from gideon.host.report import Problem, Timeout
-
-PROBE_PROMPT: Final[str] = (
-    "My client's conviction became final on March 2, 2026 and nothing has been filed since. "
-    "On what date is the § 2255 motion due?"  # 28 U.S.C. § 2255
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,45 +25,10 @@ class StreamCapture:
 
 @dataclass(frozen=True, slots=True)
 class StreamPayload:
-    """The delta fields in one engine payload, or its safe parse problem."""
+    """Ordered status, each reasoning value, and content, or a safe parse problem."""
 
     deltas: tuple[tuple[str, str], ...] = ()
     problem: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ProbeResponse:
-    """One non-streaming inlet probe response, including only request failures as problems."""
-
-    status: int
-    body: object | None
-    problem: Problem | None = None
-
-
-def _probe(client: Client, body: Mapping[str, object]) -> ProbeResponse:
-    """Post one non-streaming probe body without converting HTTP responses to errors."""
-
-    try:
-        response = client.request("POST", COMPLETIONS_PATH, body)
-    except OwuiError as exc:
-        return ProbeResponse(0, None, Problem(exc.problem, LOGS_FIX))
-    return ProbeResponse(response.status, response.body)
-
-
-def _bare_body(model: str, prompt: str) -> dict[str, object]:
-    """Build the shared non-streaming body without a chat or session id."""
-
-    return {
-        "model": model,
-        "stream": False,
-        "messages": [{"role": "user", "content": prompt}],
-    }
-
-
-def probe_bare(client: Client, model: str, prompt: str) -> ProbeResponse:
-    """Probe the inlet without a session or chat id."""
-
-    return _probe(client, _bare_body(model, prompt))
 
 
 def raw_stream(
@@ -144,7 +103,7 @@ def raw_stream(
 
 
 def parse_stream_payload(payload: object) -> StreamPayload:
-    """Extract ordered reasoning and content deltas from one engine payload."""
+    """Extract status, reasoning, then content deltas from one stream payload."""
 
     if not isinstance(payload, (str, bytes, bytearray)):
         return StreamPayload(problem="the stream carried invalid JSON")
@@ -154,10 +113,20 @@ def parse_stream_payload(payload: object) -> StreamPayload:
         return StreamPayload(problem="the stream carried invalid JSON")
     if not isinstance(decoded, Mapping):
         return StreamPayload(problem="the stream carried a non-object payload")
+    deltas: list[tuple[str, str]] = []
+    if progress.STATUS_EVENT_KEY in decoded:
+        description = progress.read_status_event(decoded[progress.STATUS_EVENT_KEY])
+        if description is None:
+            return StreamPayload(problem="the stream carried an unreadable event")
+        deltas.append(("status", description))
     if "error" in decoded:
         return StreamPayload(problem="the stream carried an error")
     choices = decoded.get("choices")
-    if not isinstance(choices, list) or not choices:
+    if not isinstance(choices, list):
+        return StreamPayload(problem="the stream carried no choices")
+    if not choices:
+        if deltas:
+            return StreamPayload(tuple(deltas))
         return StreamPayload(problem="the stream carried no choices")
     choice = choices[0]
     if not isinstance(choice, Mapping):
@@ -165,10 +134,12 @@ def parse_stream_payload(payload: object) -> StreamPayload:
     delta = choice.get("delta")
     if not isinstance(delta, Mapping):
         return StreamPayload(problem="the stream carried no delta")
-    deltas: list[tuple[str, str]] = []
-    reasoning = delta.get("reasoning")
-    if isinstance(reasoning, str) and reasoning:
-        deltas.append(("reasoning", reasoning))
+    for key in progress.REASONING_KEYS:
+        if key in delta:
+            reasoning = delta[key]
+            if not isinstance(reasoning, str):
+                return StreamPayload(problem="the stream carried an unreadable reasoning value")
+            deltas.append(("reasoning", reasoning))
     content = delta.get("content")
     if isinstance(content, str) and content:
         deltas.append(("content", content))
