@@ -15,7 +15,7 @@ inputs:
   build_box: true
 files:
   compose.yaml:
-    sha256: "80100f24794b864d6f3c2dc75c94881f7fdec8ceca1bc23bbed1ebdee67e3d78"
+    sha256: "2319c0c77a028bbb65755e253623faabad33c7dd119d0482d602a1936ad85c8d"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -290,9 +290,9 @@ services:
   open-webui: "f88eb45cf0e11080dfb94d23261581ac5cb2a37d12de4d6054d93476dca49895"
   gideon-generator: "5568bee6e672194e56c419842484b9039c037e7902e04191e944c23e7d55fd1e"
   gideon-embed: "9d97e4fac9021e9e397b98608972b30f723bd6bed9a75828002f02d1b3bb2979"
-  gideon-rerank-2: "d5f943278918cbd98728d2211b1812313a8e89ef611f2e88d37d45d1a0e51c5d"
+  gideon-rerank-2: "8a8dc702bea95b6c1898c5aa3c9f468b7f006678b3720f42370b004707a89dd0"
   gideon-api: "aaa4ea8da5d334c8957fefaca7414cef82ee6c99b080847bf216f6bfcc07d0a5"
-  gideon-worker: "01a50e5fb2088fdf111a7982ea30fc0582be559a4263ad2314187ee582d026f3"
+  gideon-worker: "b9256035ab6db2349da75ce21f5c76cc839e92fa6ef807edd160a1a4f4b3fa40"
   gideon-egress: "d961fa13530a157ee903e72d7e505dc032d5fa0e658054b6e698cbf11d35bae8"
   searxng: "a4f26a7f67d7b3093a5544861716df0768127e22091bf4c84c7b2bccb99644bf"
   dcgm-exporter: "8048bb2be7cfd75a6498d527c36fb75243296a47a1a64580158506e56e86002c"

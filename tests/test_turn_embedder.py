@@ -1,10 +1,12 @@
 """Embedding-space validation, request failures, and key rotation."""
 
 import asyncio
+import json
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import httpx
 from test_turn_legs import turn_fixture
@@ -17,6 +19,7 @@ from gideon.turn.embedder import (
     listing_repository,
     parse_embedding,
 )
+from gideon.turn.instruction import INSTRUCTED_FORM, RETRIEVAL_INSTRUCTION
 from gideon.turn.states import TurnFailure
 
 MESSAGE = "Fictitious embedding question"
@@ -33,11 +36,11 @@ class Embedder(unittest.TestCase):
         self.key_file.write_text("fixture-initial-key\n", encoding="utf-8")
 
     def test_space_check_names_each_mismatch(self) -> None:
-        matching = EmbeddedQuery(self.space.repository, self.vector)
+        matching = EmbeddedQuery(self.space.repository, (self.vector,))
         cases = (
             ("generation", "fixture-other-space", matching),
             ("repository", self.space.space_id, replace(matching, repository="fixture-owner/other-model")),
-            ("width", self.space.space_id, replace(matching, vector=self.vector[:-1])),
+            ("width", self.space.space_id, replace(matching, vectors=(self.vector[:-1],))),
             ("listing", self.space.space_id, replace(matching, repository=None)),
         )
         self.assertIsNone(check_space(self.space, self.space.space_id, matching))
@@ -68,17 +71,81 @@ class Embedder(unittest.TestCase):
             base_url="http://embedder.example.invalid", transport=httpx.MockTransport(respond),
         ) as client:
             with self.assertRaises(TurnFailure) as raised:
-                await embed_query(client, self.key_file, self.space, MESSAGE)
+                await embed_query(client, self.key_file, self.space, (MESSAGE,))
         self.assertEqual(raised.exception.state, state)
         self.assertNotIn(message, str(raised.exception.to_body()))
 
     def test_non_finite_vector_components_refuse(self) -> None:
-        self.assertEqual(parse_embedding(self.embedding), self.vector)
+        self.assertEqual(parse_embedding(self.embedding, 1), (self.vector,))
+        item, = self.embedding["data"]
         for component in (float("inf"), float("-inf"), float("nan")):
             with self.subTest(component=component):
                 with self.assertRaises(TurnFailure) as raised:
-                    parse_embedding({"data": [{"embedding": [self.vector[0], component]}]})
+                    parse_embedding({"data": [{**item, "embedding": [self.vector[0], component]}]}, 1)
                 self.assertEqual(raised.exception.state, "embedder_unavailable")
+
+    def test_embedding_request_keeps_single_input_bytes_and_batches_in_order(self) -> None:
+        """The embedder sends every instructed input in one request in input order."""
+
+        batch = turn_fixture("embedding-batch.json")
+        batch_texts = tuple(f"Fictitious café question {index}" for index, _ in enumerate(batch["data"]))
+        for texts, reply in (((MESSAGE,), self.embedding), (batch_texts, batch)):
+            with self.subTest(inputs=len(texts)):
+                asyncio.run(self._assert_embedding_request(texts, reply))
+
+    async def _assert_embedding_request(self, texts: tuple[str, ...], reply: dict[str, Any]) -> None:
+        vectors = tuple(tuple(item["embedding"]) for item in reply["data"])
+        space = replace(self.space, width=len(vectors[0]))
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json=self.listing)
+            requests.append(request)
+            return httpx.Response(200, json=reply)
+
+        async with httpx.AsyncClient(
+            base_url="http://embedder.example.invalid", transport=httpx.MockTransport(respond),
+        ) as client:
+            result = await embed_query(client, self.key_file, space, texts)
+
+        request, = requests
+        self.assertEqual((request.method, request.url.path), ("POST", "/v1/embeddings"))
+        expected = {
+            "model": space.served_name,
+            "input": [INSTRUCTED_FORM.format(task=RETRIEVAL_INSTRUCTION, query=text) for text in texts],
+            "dimensions": space.width,
+        }
+        self.assertEqual(request.content, json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode())
+        self.assertEqual(result, EmbeddedQuery(space.repository, vectors))
+
+    def test_batch_reply_requires_one_vector_per_input_in_index_order(self) -> None:
+        """The embedder refuses an incomplete or misaligned embedding batch."""
+
+        batch = turn_fixture("embedding-batch.json")
+        items = batch["data"]
+        count = len(items)
+        for kind, data in (
+            ("short", items[:-1]),
+            ("long", [*items, {**items[-1], "index": count}]),
+            ("reordered", [items[1], items[0], *items[2:]]),
+            ("repeated index", [items[0], {**items[1], "index": items[0]["index"]}, *items[2:]]),
+        ):
+            with self.subTest(kind=kind):
+                with self.assertRaises(TurnFailure) as raised:
+                    parse_embedding({**batch, "data": data}, count)
+                self.assertEqual(raised.exception.state, "embedder_unavailable")
+
+    def test_space_check_holds_every_batch_vector_to_the_width(self) -> None:
+        """The space check holds each query vector in the generation's embedding space."""
+
+        vectors = tuple(tuple(item["embedding"]) for item in turn_fixture("embedding-batch.json")["data"])
+        space = replace(self.space, width=len(vectors[0]))
+        self.assertIsNone(check_space(space, space.space_id, EmbeddedQuery(space.repository, vectors)))
+        for index, vector in enumerate(vectors):
+            with self.subTest(index=index):
+                shortened = (*vectors[:index], vector[:-1], *vectors[index + 1:])
+                self.assertEqual(check_space(space, space.space_id, EmbeddedQuery(space.repository, shortened)), "width")
 
     def test_each_call_reads_the_key_for_both_requests(self) -> None:
         asyncio.run(self._rotate_key())
@@ -98,8 +165,8 @@ class Embedder(unittest.TestCase):
                 with self.subTest(key=key):
                     credentials.clear()
                     self.key_file.write_text(f"{key}\n", encoding="utf-8")
-                    result = await embed_query(client, self.key_file, self.space, MESSAGE)
-                    self.assertEqual(result, EmbeddedQuery(self.space.repository, self.vector))
+                    result = await embed_query(client, self.key_file, self.space, (MESSAGE,))
+                    self.assertEqual(result, EmbeddedQuery(self.space.repository, (self.vector,)))
                     self.assertCountEqual(credentials, [(path, f"Bearer {key}") for path in replies])
 
     def test_missing_served_name_outranks_the_embedding_refusal(self) -> None:
@@ -116,7 +183,7 @@ class Embedder(unittest.TestCase):
         async with httpx.AsyncClient(
             base_url="http://embedder.example.invalid", transport=httpx.MockTransport(respond),
         ) as client:
-            result = await embed_query(client, self.key_file, self.space, MESSAGE)
+            result = await embed_query(client, self.key_file, self.space, (MESSAGE,))
         self.assertEqual(result, EmbeddedQuery(None, ()))
         self.assertEqual(check_space(self.space, self.space.space_id, result), "listing")
 
@@ -134,7 +201,7 @@ class Embedder(unittest.TestCase):
             base_url="http://embedder.example.invalid", transport=httpx.MockTransport(respond),
         ) as client:
             with self.assertRaises(TurnFailure) as raised:
-                await embed_query(client, self.key_file, self.space, MESSAGE, timeout=30.0)
+                await embed_query(client, self.key_file, self.space, (MESSAGE,), timeout=30.0)
         self.assertEqual(raised.exception.state, "embedder_unavailable")
 
     def test_a_matching_listing_keeps_the_embedding_refusal(self) -> None:
@@ -150,5 +217,5 @@ class Embedder(unittest.TestCase):
             base_url="http://embedder.example.invalid", transport=httpx.MockTransport(respond),
         ) as client:
             with self.assertRaises(TurnFailure) as raised:
-                await embed_query(client, self.key_file, self.space, MESSAGE)
+                await embed_query(client, self.key_file, self.space, (MESSAGE,))
         self.assertEqual(raised.exception.state, "embedder_unavailable")

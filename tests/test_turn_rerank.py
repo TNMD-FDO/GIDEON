@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 import httpx
 from test_turn_endpoint import (
     COMPLETIONS_ROUTE,
+    MODELS_ROUTE,
     RETRIEVE,
     TurnEndpointFixture,
     scrape_metrics,
@@ -21,6 +22,7 @@ from test_turn_endpoint import (
 from test_turn_legs import turn_fixture
 
 from gideon import guardrail
+from gideon.casecite.found import CaseCiteExtraction
 from gideon.extraction import ExactObject
 from gideon.turn import endpoint, measures, rerank
 from gideon.turn.config import RETRIEVAL_CONFIG
@@ -55,7 +57,7 @@ class TurnRerank(TurnEndpointFixture):
         message = f"Find the fictitious case at {citation}."
         start = message.index(citation)
         exact = ExactObject("case_cite", start, start + len(citation), citation)
-        self.case_extractor = Mock(return_value=((exact, "444 U.S. 987"),))
+        self.case_extractor = Mock(return_value=CaseCiteExtraction(((exact, "444 U.S. 987"),), ()))
         objects = turn_fixture("objects-msearch.json")
         self.upstream_replies[self.msearch_path] = objects
         pinned = [hit["_id"] for response in objects["responses"] for hit in response["hits"]["hits"]]
@@ -170,7 +172,8 @@ class TurnRerank(TurnEndpointFixture):
         self.assertEqual(emitted[:len(passage_events)], passage_events)
         self.assertEqual(emitted[len(passage_events)][1]["retrieval"]["final_set"], body["final_set"])
         self.assertEqual(json.loads(self.requests[self.mget_path].content), read)
-        (generation_request,) = [request for request in self.engine_requests if request.url.path == COMPLETIONS_ROUTE]
+        self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
+        _, generation_request = self.engine_requests
         self.assertEqual(json.loads(generation_request.content)["messages"], messages(
             message, [("", texts[chunk_id]) for chunk_id in ordered_ids], support_level="ok",
         ))

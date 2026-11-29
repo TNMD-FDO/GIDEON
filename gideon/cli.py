@@ -37,7 +37,7 @@ _ROOT_LINE: Final = (
 )
 # The eval run's named baselines, held equal to the evaluation registry by the CLI
 # surface test, so the parser stays free of evaluation imports.
-BASELINE_CHOICES: Final = ("off",)
+BASELINE_CHOICES: Final = ("off", "plan-off")
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,6 +431,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="sweep the standing CI sibling's stores instead of production's",
     )
     gc.set_defaults(handler=host_cli.run_index_gc, command_path="index gc")
+    reseed = index_sub.add_parser(
+        "reseed", help="reload the lexical store's users and roles while keeping its indices",
+        description=(
+            "The lexical store reads its users and roles only when it first starts on empty data. "
+            "Take a snapshot, set the old data aside, start the store empty, and restore its "
+            "indices from the snapshot."
+        ),
+    )
+    reseed.add_argument(
+        "--rollback", action="store_true", help="put the old data back after a reseed that stopped",
+    )
+    reseed.set_defaults(handler=host_cli.run_index_reseed, command_path="index reseed")
     index_report = index_sub.add_parser(
         "report", help="print the corpus inventory from the record",
         description=(
@@ -511,7 +523,7 @@ def build_parser() -> argparse.ArgumentParser:
     eval_run.add_argument(
         "--baseline",
         choices=BASELINE_CHOICES,
-        help="run through /turn with each model-driven stage in its off setting",
+        help="off runs with every model-driven stage off. plan-off runs with only the query plan off.",
     )
     eval_run.add_argument(
         "--thinking-budget",

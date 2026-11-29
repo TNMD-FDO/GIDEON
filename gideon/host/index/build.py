@@ -18,6 +18,7 @@ from typing import Protocol
 from gideon.host import (
     backuplock,
     caselaw,
+    derivedstores,
     engine,
     models,
     report,
@@ -134,6 +135,10 @@ def check_services(
 ) -> Problem | None:
     """Require the lexical store, vector store, and embedding server to be healthy."""
 
+    if Path(rendered_dir) != Path(CI_ROOT):
+        problem = derivedstores.unfinished_reseed(host, command_path=command_path)
+        if problem is not None:
+            return problem
     for service, words in ((OPENSEARCH_SERVICE_NAME, "lexical store"),
                            (QDRANT_SERVICE_NAME, "vector store"), (EMBED.service_name, EMBED.words)):
         service_dir = embed_dir if service == EMBED.service_name and embed_dir is not None else rendered_dir

@@ -101,7 +101,7 @@ RERANK: Final = ModelServerMember(
     RERANK_READY_SECONDS,
     "reranker",
     joins_integration_network=False,
-    joins_internal_network=False,
+    joins_internal_network=True,
     optional=True,
     score_template=True,
 )

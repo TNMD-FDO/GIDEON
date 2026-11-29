@@ -14,6 +14,7 @@ from test_render import (
     artifact_source_files,
     declared_source_files,
     inputs,
+    trial_inputs,
 )
 
 from gideon.egress import settings
@@ -45,7 +46,7 @@ from gideon.host.render.egress import (
     PORT_ENV,
     EgressEnvArtifact,
 )
-from gideon.host.render.engine import EMBED_SERVICE_NAME
+from gideon.host.render.engine import EMBED_SERVICE_NAME, RERANK_SERVICE_NAME
 from gideon.host.render.services import SERVICES, image_pin
 from gideon.host.render.services.egress import EgressService
 from gideon.host.render.worker import WORKER_SERVICE_NAME
@@ -70,18 +71,30 @@ def _applied(rendered_inputs: RenderInputs) -> AppliedManifest:
 
 class Identity(unittest.TestCase):
     def test_no_proxy_hosts_follow_the_rendered_internal_peers(self) -> None:
-        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
-            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+        """The worker's proxy exemptions follow the internal network."""
+
+        cases = (
+            (inputs(), (), 7),
+            (inputs(SECOND), (), 7),
+            (inputs(no_gpu=True), (EMBED_SERVICE_NAME, RERANK_SERVICE_NAME), 5),
+            (trial_inputs(), (RERANK_SERVICE_NAME,), 6),
+        )
+        for rendered_inputs, absent, count in cases:
+            with self.subTest(
+                site=rendered_inputs.site.hostname,
+                profile=rendered_inputs.profile.name,
+                no_gpu=rendered_inputs.no_gpu,
+            ):
                 peers = tuple(
-                    name for name, block in service_blocks(inputs(site_path, no_gpu=no_gpu)).items()
+                    name for name, block in service_blocks(rendered_inputs).items()
                     if name != WORKER_SERVICE_NAME and isinstance(block, Mapping)
                     and INTERNAL_NETWORK_NAME in block["networks"]
                 )
                 self.assertEqual(
-                    tuple(name for name in INTERNAL_NO_PROXY_HOSTS if name != EMBED_SERVICE_NAME or not no_gpu),
+                    tuple(name for name in INTERNAL_NO_PROXY_HOSTS if name not in absent),
                     peers,
                 )
-                self.assertEqual(len(peers), 5 if no_gpu else 6)
+                self.assertEqual(len(peers), count)
 
     def test_environment_names_match_the_runtime_and_network_names_match(self) -> None:
         self.assertEqual(

@@ -118,7 +118,7 @@ OBJECT_LABELS: Final[Mapping[str, str]] = MappingProxyType({
 _SCOPE_LINE: Final = "The GIDEON corpus snapshots searched were {lockfiles}."
 _PLAN_LINES: Final[Mapping[str, str]] = MappingProxyType({
     "off": "Search plan mode was off. The question was searched as written.",
-    "on": "A search plan was made and not used. The question was searched as written.",
+    "on": "A search plan was made. The question was searched as search queries written from it and the user's earlier messages.",
     "fallback": "The search plan failed. The question was searched as written.",
 })
 _OBJECT_STATUS: Final[Mapping[str, str]] = MappingProxyType({

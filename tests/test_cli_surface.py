@@ -191,6 +191,20 @@ class Help(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("drop retired generations past their hold, never-promoted ones at once", collapsed(out.getvalue()))
 
+    def test_index_reseed_help_describes_the_snapshot_and_rollback(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            main(["index", "reseed", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = collapsed(out.getvalue())
+        for phrase in (
+            "reads its users and roles only when it first starts on empty data",
+            "Take a snapshot", "set the old data aside", "start the store empty",
+            "restore its indices from the snapshot", "--rollback", "put the old data back",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, help_text)
+
     def test_index_retire_help_names_the_never_promoted_generation(self) -> None:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
@@ -294,7 +308,8 @@ class Help(unittest.TestCase):
         run_help = collapsed(command.getvalue())
         self.assertIn("--ranked FILE ranked-list JSONL file to score in place of calling /turn", run_help)
         self.assertIn(
-            f"--baseline {choices} run through /turn with each model-driven stage in its off setting",
+            f"--baseline {choices} off runs with every model-driven stage off. "
+            "plan-off runs with only the query plan off.",
             run_help,
         )
         self.assertIn(
@@ -625,6 +640,32 @@ class IndexBuild(unittest.TestCase):
         with patch("gideon.host.index.build.run_index_build", side_effect=ValueError("fictitious defect")), contextlib.redirect_stderr(err):
             self.assertEqual(main(["index", "build", COLLECTIONS[0].name]), 1)
         self.assertIn("gideon index build: internal error", err.getvalue())
+        self.assertIn("Fix:", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+
+class IndexReseed(unittest.TestCase):
+    def test_both_forms_dispatch_to_the_host_handler(self) -> None:
+        for options, rollback in (([], False), (["--rollback"], True)):
+            with self.subTest(rollback=rollback), patch(
+                "gideon.host.index.reseed.run_index_reseed", return_value=3,
+            ) as run:
+                self.assertEqual(main(["index", "reseed", *options]), 3)
+                run.assert_called_once()
+                args = run.call_args.args[0]
+                self.assertEqual(args.command_path, "index reseed")
+                self.assertIs(args.rollback, rollback)
+
+    def test_reseed_rejects_the_sibling_flag(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            main(["index", "reseed", "--stack", "ci"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_handler_guards_unexpected_errors(self) -> None:
+        err = io.StringIO()
+        with patch("gideon.host.index.reseed.run_index_reseed", side_effect=ValueError("fictitious defect")), contextlib.redirect_stderr(err):
+            self.assertEqual(main(["index", "reseed"]), 1)
+        self.assertIn("gideon index reseed: internal error", err.getvalue())
         self.assertIn("Fix:", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
 

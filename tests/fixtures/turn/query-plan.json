@@ -1,5 +1,5 @@
 {
-  "version": "query-plan@1",
+  "version": "query-plan@2",
   "history": [
     "For a fictitious exercise, consider Quillfin v. Paperwharf and the moonbell notice rule.",
     "I'm interested in whether the rule applies when a harbor closes at night."
@@ -10,14 +10,14 @@
     "messages": [
       {
         "role": "system",
-        "content": "Prepare a search plan for the current message. Use earlier messages only to resolve what the current message refers to. Write one to four search queries. Each query must make sense on its own and include the context it needs.\n\nChoose lookup when the user wants a specific case or other authority. Choose doctrinal when the user asks how the law applies to an issue or set of facts. Choose standard when the user asks for the governing test, rule, or standard of review. Choose existence when the user asks whether any authority has addressed an issue or reached a particular holding.\n\nList a case name only if it appears in a user message, and copy it exactly as typed. Return only the search plan. Do not answer the question or add citations of your own."
+        "content": "Prepare a search plan for the current message. Use earlier messages only to resolve what the current message refers to. Write one to four search queries. Each query must make sense on its own and include the context it needs. Keep each query short, a phrase of its key terms rather than a full sentence.\n\nChoose lookup when the user wants a specific case or other authority. Choose doctrinal when the user asks how the law applies to an issue or set of facts. Choose standard when the user asks for the governing test, rule, or standard of review. Choose existence when the user asks whether any authority has addressed an issue or reached a particular holding.\n\nList a case name only if it appears in a user message, and copy it exactly as typed. Return only the search plan. Do not answer the question or add citations of your own."
       },
       {
         "role": "user",
         "content": "Earlier user messages:\n1. For a fictitious exercise, consider Quillfin v. Paperwharf and the moonbell notice rule.\n\n2. I'm interested in whether the rule applies when a harbor closes at night.\n\nCurrent user message:\nWhat about in the Sixth Circuit?"
       }
     ],
-    "max_tokens": 600,
+    "max_tokens": 160,
     "temperature": 0,
     "stream": false,
     "response_format": {
@@ -43,7 +43,7 @@
               "items": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 300
+                "maxLength": 170
               }
             },
             "case_names": {

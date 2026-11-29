@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from gideon.turn.finalset import FinalSet
     from gideon.turn.objectleg import ObjectLegResult
     from gideon.turn.objects import TurnObject
-    from gideon.turn.plan import PlanOutcome
+    from gideon.turn.plan import PlanIntent, PlanOutcome
     from gideon.turn.scope import StatedScope
 
 
@@ -61,16 +61,25 @@ class RequestSpan:
         return self.end - self.start
 
 
-def retrieval_milliseconds(spans: Sequence[RequestSpan | None], fusion_seconds: float) -> float:
-    """Return elapsed store time, counting overlap once, plus fusion time."""
+def span_union_seconds(spans: Sequence[RequestSpan | None]) -> float:
+    """Return the duration covered by the request spans, counting overlap once."""
 
-    first, *rest = sorted((span for span in spans if span is not None), key=lambda span: span.start)
+    ordered = sorted((span for span in spans if span is not None), key=lambda span: span.start)
+    if not ordered:
+        return 0.0
+    first, *rest = ordered
     store_seconds = first.seconds
     covered_until = first.end
     for span in rest:
         store_seconds += max(0.0, span.end - max(covered_until, span.start))
         covered_until = max(covered_until, span.end)
-    return (store_seconds + fusion_seconds) * 1000
+    return store_seconds
+
+
+def retrieval_milliseconds(spans: Sequence[RequestSpan | None], fusion_seconds: float) -> float:
+    """Return elapsed store time, counting overlap once, plus fusion time."""
+
+    return (span_union_seconds(spans) + fusion_seconds) * 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,9 +90,9 @@ class TurnTimings:
     extraction: float
     plan: float
     embedding: float
-    dense: RequestSpan
+    dense: Sequence[RequestSpan]
     controlling: RequestSpan | None
-    lexical: RequestSpan
+    lexical: Sequence[RequestSpan]
     objects: RequestSpan | None
     fusion: float
     rerank_passages: float
@@ -98,16 +107,16 @@ class TurnTimings:
             "extraction": self.extraction * 1000,
             "plan": self.plan * 1000,
             "embedding": self.embedding * 1000,
-            "dense": self.dense.seconds * 1000,
+            "dense": span_union_seconds(self.dense) * 1000,
             "controlling": self.controlling.seconds * 1000 if self.controlling is not None else 0.0,
-            "lexical": self.lexical.seconds * 1000,
+            "lexical": span_union_seconds(self.lexical) * 1000,
             "objects": self.objects.seconds * 1000 if self.objects is not None else 0.0,
             "fusion": self.fusion * 1000,
             "rerank_passages": self.rerank_passages * 1000,
             "rerank_queue": self.rerank_queue * 1000,
             "rerank": self.rerank * 1000,
             "passages": self.passages * 1000,
-            "retrieval": retrieval_milliseconds((self.dense, self.controlling, self.lexical, self.objects), self.fusion),
+            "retrieval": retrieval_milliseconds((*self.dense, self.controlling, *self.lexical, self.objects), self.fusion),
             "total": self.total * 1000,
         }
 
@@ -122,6 +131,8 @@ def plan_provenance(outcome: PlanOutcome | None) -> dict[str, object] | None:
         fields = {
             "intent": outcome.intent,
             "sub_queries": len(outcome.sub_queries),
+            "longest_sub_query_chars": max(map(len, outcome.sub_queries)),
+            "completion_tokens": outcome.completion_tokens,
             "case_names": len(outcome.case_names),
             "case_names_dropped": outcome.case_names_dropped,
             "fallback": None,
@@ -131,6 +142,8 @@ def plan_provenance(outcome: PlanOutcome | None) -> dict[str, object] | None:
         fields = {
             "intent": None,
             "sub_queries": 0,
+            "longest_sub_query_chars": 0,
+            "completion_tokens": None,
             "case_names": 0,
             "case_names_dropped": 0,
             "fallback": outcome.reason,
@@ -142,9 +155,9 @@ def plan_provenance(outcome: PlanOutcome | None) -> dict[str, object] | None:
 def retrieval_provenance(
     *, config: RetrievalConfig, collection: str, legs: Mapping[str, LegRun], fusion: FusionResult,
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet,
-    plan_outcome: PlanOutcome | None,
+    plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
 ) -> dict[str, object]:
-    """Describe how the message's one sub-query produced the pool and final set."""
+    """Describe how the turn's search queries produced the pool and final set."""
 
     seats = Counter(entry.object for entry in fusion.entries if entry.pinned)
     object_entries: list[dict[str, object]] = []
@@ -185,7 +198,8 @@ def retrieval_provenance(
     return {
         "plan_mode": "off" if plan_outcome is None else plan_outcome.mode,
         "plan": plan_provenance(plan_outcome),
-        "sub_queries": [{"source": "message"}],
+        "route": route,
+        "sub_queries": list(sub_queries),
         "objects": object_entries,
         "out_of_corpus_objects": out_of_corpus_objects,
         "filters": {
@@ -241,7 +255,8 @@ def retrieval_provenance(
 def reply_body(
     generation: _Generation, fusion: FusionResult, final_set: FinalSet, *, config: RetrievalConfig,
     legs: Mapping[str, LegRun], objects: Sequence[TurnObject], object_leg: ObjectLegResult,
-    stated_scope: StatedScope | None, retrieval_config_hash: str, timings: TurnTimings, plan_outcome: PlanOutcome | None,
+    stated_scope: StatedScope | None, retrieval_config_hash: str, timings: TurnTimings,
+    plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
 ) -> dict[str, object]:
     """Build the JSON-ready reply for a turn that reached retrieval."""
 
@@ -259,7 +274,7 @@ def reply_body(
         "provenance": retrieval_provenance(
             config=config, collection=generation.collection, legs=legs, fusion=fusion,
             objects=objects, object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
-            plan_outcome=plan_outcome,
+            plan_outcome=plan_outcome, route=route, sub_queries=sub_queries,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),

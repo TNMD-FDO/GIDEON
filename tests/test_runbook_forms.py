@@ -26,6 +26,8 @@ LONG_FORM_ENTRIES = (
     ("model-upgrade.md", "From the proposal checkout at the tag, `sudo python3 -B -m gideon render --diff`", "the tagged proposal is rendered before the installed release moves"),
     ("backup-restore.md", "sudo python3 -m gideon host provision` installs", "the first provision installs the command and prints the identity"),
     ("backup-restore.md", "sudo python3 -m gideon host provision` to print", "the rebuilt box has not yet installed the command"),
+    ("backup-restore.md", "sudo python3 -B -m gideon index reseed`", "the checkout applying the release supplies the reseed command"),
+    ("backup-restore.md", "sudo python3 -B -m gideon index reseed --rollback`", "the checkout that ran the reseed supplies its rollback"),
     ("install-upgrade.md", "sudo python3 -m gideon host provision --no-gpu", "the first provision declares the no-GPU mode"),
     ("install-upgrade.md", "Run sudo python3 -m gideon backup drill", "the install script prints its phase fix in the long form"),
     ("install-upgrade.md", "# On a first-provision box, use instead: sudo python3 -m gideon host provision", "the first provision has no installed command"),
@@ -195,6 +197,17 @@ class CommittedTree(unittest.TestCase):
         findings = [*rule_long_form(ROOT), *rule_upgrade_script(ROOT)]
         if findings:
             self.fail(render_findings(findings))
+
+    def test_reseed_section_gives_each_command_in_both_forms(self) -> None:
+        lines = (ROOT / RUNBOOKS / "backup-restore.md").read_text(encoding="utf-8").splitlines()
+        bounds = _section(lines, 8)
+        assert bounds is not None
+        section = "\n".join(lines[bounds[0]:bounds[1]])
+        for prefix in ("gideon", "sudo python3 -B -m gideon"):
+            for suffix in ("", " --rollback"):
+                command = f"`{prefix} index reseed{suffix}`"
+                with self.subTest(command=command):
+                    self.assertEqual(section.count(command), 1)
 
 
 class SeededTrees(unittest.TestCase):

@@ -254,7 +254,7 @@ class Legs(unittest.TestCase):
                 _, controlling_span = self.search("controlling", vector, ticks=controlling_ticks)
                 metrics = TurnTimings(
                     record=1, extraction=0.75, plan=0.5, embedding=5,
-                    dense=dense_span, lexical=lexical_span, controlling=controlling_span, objects=objects_span,
+                    dense=(dense_span,), lexical=(lexical_span,), controlling=controlling_span, objects=objects_span,
                     fusion=fusion_seconds, rerank_passages=rerank_timings["rerank_passages"],
                     rerank_queue=rerank_timings["rerank_queue"], rerank=rerank_timings["rerank"], passages=0.0, total=total,
                 ).to_milliseconds()
@@ -264,6 +264,7 @@ class Legs(unittest.TestCase):
                 self.assertEqual(metrics["objects"], 0 if objects_span is None else objects_span.seconds * 1000)
                 self.assertEqual(metrics["extraction"], 750)
                 self.assertEqual(metrics["plan"], 500)
+                self.assertEqual(metrics["retrieval"], expected)
                 self.assertEqual(
                     retrieval_milliseconds((dense_span, controlling_span, lexical_span, objects_span), fusion_seconds),
                     expected,
@@ -272,3 +273,18 @@ class Legs(unittest.TestCase):
                 for stage, seconds in rerank_timings.items():
                     self.assertEqual(metrics[stage], seconds * 1000)
                 self.assertEqual(metrics["passages"], 0.0)
+
+    def test_multi_leg_timings_report_the_union_by_kind_and_across_stores(self) -> None:
+        """The timings count elapsed retrieval time once even when requests overlap."""
+
+        timings = TurnTimings(
+            record=0, extraction=0, plan=0, embedding=0,
+            dense=(RequestSpan(7, 9), RequestSpan(1, 4), RequestSpan(2, 3), RequestSpan(3, 5)),
+            lexical=(RequestSpan(8, 12), RequestSpan(4, 6), RequestSpan(5, 7)),
+            controlling=RequestSpan(13, 14), objects=RequestSpan(0, 1.5),
+            fusion=0.25, rerank_passages=0, rerank_queue=0, rerank=0, passages=0, total=15,
+        ).to_milliseconds()
+
+        self.assertEqual(timings["dense"], 6000)  # [1, 5] and [7, 9]
+        self.assertEqual(timings["lexical"], 7000)  # [4, 7] and [8, 12]
+        self.assertEqual(timings["retrieval"], 13250)  # [0, 12] and [13, 14] plus fusion

@@ -232,15 +232,20 @@ A pre-restore set this release takes records its boundary after its own backup a
 
 For a lost box, the model weights' fetch and a replacement machine's arrival are outside the recovery time. Staging shares the lost volume, so only a finished off-box push supplies the recovery point: nightly pushes are a day apart by design, but overruns have left the newest finished push two days behind. A push that did not finish does not count, and a target restore's `select:` row names the snapshot it takes (§4).
 
-## 8. Recovering when the lexical store's turn reader cannot sign in
+## 8. Reseeding the lexical store
 
-This restore returns Postgres and the file roots to the minute recorded in the backup set, so anything written after the backup is lost. Keep users off the box and pause other writes throughout the procedure. Run the backup and restore back to back and allow about thirty minutes.
+Reseed when `apply` reports that the turn reader cannot sign in, or when a release note calls for reseeding to load changed users, roles, or mappings. OpenSearch, the lexical store, loads its rendered security files only when it first starts with an empty data directory. Reseeding snapshots the live indexes, starts OpenSearch on a fresh directory, and restores the indexes there. For a lost OpenSearch data directory, see [the restore procedure in section 4](#4-restoring) and [the recovery point and time in section 7](#7-what-a-failure-costs-recovery-point-and-recovery-time).
 
-OpenSearch, the lexical store, reads its users, roles, and mappings from the rendered security files only when it first starts with an empty data directory. A store that started before the release added the turn reader refuses that user's sign-in. A command to restore only the lexical store is still pending.
+A timed run on 2026-11-29, on the tree after `v0.4.6`, kept OpenSearch down for 134.1 s: its first start on the empty directory took 17.4 s, and the put-back of the live 2,619,450-document generation, 4,769,450,665 bytes (4.8 GB) of primary index data, took 114.6 s. The whole command took 136.1 s. A rollback after a run interrupted during its put-back took 18.8 s. The data volume needs room for a second copy of the indexes while the original directory is set aside. The command checks free space before and after the snapshot because the repository can share the data volume.
 
-1. Run `gideon backup run --full` to capture the lexical indexes in the backup set. Record the label the successful backup prints.
-2. Stop the lexical store with `sudo docker compose -f /etc/gideon/rendered/compose.yaml stop opensearch`. Move `/data/fast/opensearch` to an unused path on the same filesystem and keep it for recovery. Create an empty directory at the original path with the same owner and mode, UID `1000`, GID `1000`, and mode `0700`.
-3. Run `gideon apply` so the lexical store starts with the empty directory and loads the rendered security files.
-4. Follow the restore prerequisites in §4, including taking the CI sibling down if it is running. Run `gideon restore --from staging --set <label>` with the label from step 1 to put back the indexes from that set.
-5. Run the `gideon apply` that restore prints in its `Next:` line to bring the frontend and ingress back up.
-6. Search a restored lexical index. Once the search returns results, remove the directory set aside in step 2.
+Once GIDEON is in use, run this procedure during an [announced maintenance window](install-upgrade.md#2-upgrading-gideon-upgrade-tag). The command raises its own unavailability banner before it stops OpenSearch and clears the banner on exit. If the frontend cannot answer, the announcement sync timer reconciles the banner when it is reachable again.
+
+1. Run `gideon index reseed`. If you run GIDEON from a separate checkout, use `sudo python3 -B -m gideon index reseed` from that checkout.
+2. Read `reading` for index counts, primary bytes, and free space. The `snapshot` row confirms that the newest snapshot is complete and contains the indexes just listed. The `stop`, `swap`, `start`, and `recover` rows show the handoff to the fresh directory and the index recovery. For an empty store, `snapshot` and `recover` report that they were skipped.
+3. Check `compare` for matching document counts and alias targets and a successful turn reader sign-in. The `remove` row confirms deletion of the old directory, `clear` reports announcement cleanup, and `summary` gives the downtime from stop through verification. Follow the `Next:` line to run apply.
+
+If a refusal names rollback or a stopped run leaves `/data/fast/opensearch.reseed-aside`, run `gideon index reseed --rollback`. For a run from a separate checkout, use `sudo python3 -B -m gideon index reseed --rollback` from that checkout. Rollback puts the old directory back and starts OpenSearch. Check `verify` for the service user's sign-in, index counts, and aliases. The discard directory is removed after verification. If rollback is interrupted, repeat the rollback command. Its `Next:` line gives the command for a fresh reseed attempt.
+
+If `remove` reports that reseeding is complete and cleanup is pending, repeat the bare reseed command to finish removing the old directory. If a refusal leaves the original directory in place, follow the fix on the refused row before retrying.
+
+While the old directory is set aside or the discard directory is left from a rollback, production `apply`, `secrets rotate`, `index build`, `corpus install`, `index promote`, and `index gc` refuse. So do `upgrade --rollback` and a full `backup run`. Finish the reseed rollback before retrying them. Restore waits until the old directory is back at its original path.

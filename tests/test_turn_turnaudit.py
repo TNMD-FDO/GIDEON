@@ -110,7 +110,7 @@ class TurnAudit(unittest.TestCase):
 
 class GateCounts(TurnEndpointFixture):
     def test_a_full_turn_leaves_gate_report_null_until_counts_are_projected(self) -> None:
-        with patch.object(objects, "extract_objects", return_value=()):
+        with patch.object(objects, "extract_objects", return_value=objects.TurnExtraction((), ())):
             response = self.request(payload=FULL_TURN)
         self.assertEqual(response.status_code, 200, response.text)
         row = self.turn_row()

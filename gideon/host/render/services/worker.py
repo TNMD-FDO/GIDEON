@@ -17,7 +17,7 @@ from gideon.host.render.egress import (
     INTERNAL_NO_PROXY_HOSTS,
     egress_proxy_url,
 )
-from gideon.host.render.engine import EMBED, EMBED_SECRET_NAME
+from gideon.host.render.engine import EMBED, EMBED_SECRET_NAME, RERANK_SERVICE_NAME
 from gideon.host.render.opensearch import (
     OPENSEARCH_PASSWORD_SECRET_NAME,
     OPENSEARCH_REST_PORT,
@@ -26,6 +26,7 @@ from gideon.host.render.opensearch import (
 )
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME, qdrant_rest_url
 from gideon.host.render.services import ServiceDefinition, image_pin, source_digest
+from gideon.host.render.services.model_server import has_reranker
 from gideon.host.render.worker import (
     CONCURRENCY_ENV,
     CORPUS_DATABASE_HOST_ENV,
@@ -66,6 +67,17 @@ WORKER_HEALTHCHECK: Final[Mapping[str, object]] = {
     "retries": 3,
     "start_period": "30s",
 }
+
+
+def _no_proxy_hosts(inputs: RenderInputs) -> tuple[str, ...]:
+    """Return the host's rendered internal peers in document order."""
+
+    excluded: set[str] = set()
+    if inputs.no_gpu:
+        excluded.add(EMBED.service_name)
+    if not has_reranker(inputs.profile, no_gpu=inputs.no_gpu):
+        excluded.add(RERANK_SERVICE_NAME)
+    return tuple(name for name in INTERNAL_NO_PROXY_HOSTS if name not in excluded)
 
 
 class WorkerService(ServiceDefinition):
@@ -125,10 +137,7 @@ class WorkerService(ServiceDefinition):
                 EMBED_KEY_FILE_ENV: f"/run/secrets/{EMBED_SECRET_NAME}",
                 "HTTPS_PROXY": egress_proxy_url(),
                 "HTTP_PROXY": egress_proxy_url(),
-                "NO_PROXY": ",".join(
-                    name for name in INTERNAL_NO_PROXY_HOSTS
-                    if name != EMBED.service_name or not inputs.no_gpu
-                ),
+                "NO_PROXY": ",".join(_no_proxy_hosts(inputs)),
                 "TZ": inputs.site.office.timezone,
             },
             "labels": {

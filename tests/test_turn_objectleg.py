@@ -14,7 +14,7 @@ from test_turn_legs import invalid_court_metadata, turn_fixture
 from gideon.extraction import ExactObject
 from gideon.turn import lexical, objectleg
 from gideon.turn.fusion import LegHit
-from gideon.turn.objects import TurnObject, object_leg
+from gideon.turn.objects import TurnExtraction, TurnObject, add_captions, object_leg
 from gideon.turn.provenance import RequestSpan
 from gideon.turn.states import State, TurnFailure
 
@@ -53,12 +53,12 @@ class ObjectLeg(unittest.TestCase):
 
     def search(
         self, transport: httpx.MockTransport, *, objects: tuple[TurnObject, ...] | None = None,
-        timeout: float = objectleg.OBJECT_LEG_TIMEOUT_SECONDS,
+        message: str = MESSAGE, timeout: float = objectleg.OBJECT_LEG_TIMEOUT_SECONDS,
     ) -> objectleg.ObjectLegResult:
         async def run() -> objectleg.ObjectLegResult:
             async with httpx.AsyncClient(base_url="http://store.example.invalid", transport=transport) as client:
                 return await objectleg.search(
-                    client, USER, self.secret, INDEX, MESSAGE, (self.cite,) if objects is None else objects,
+                    client, USER, self.secret, INDEX, message, (self.cite,) if objects is None else objects,
                     RESERVATION, collapse=True, clock=iter((4.0, 5.5)).__next__, timeout=timeout,
                 )
         return asyncio.run(run())
@@ -166,8 +166,9 @@ class ObjectLeg(unittest.TestCase):
 
     def test_no_leg_needs_no_password_or_request(self) -> None:
         self.secret.unlink()
-        start = MESSAGE.index(TYPED)
-        unsupported = TurnObject(0, ExactObject("caption", start, start + len(TYPED), TYPED), None)
+        typed = "ZZ"
+        message = f"Fictitious appeal in {typed}"
+        unsupported = TurnObject(0, ExactObject("state_code", message.index(typed), len(message), typed), None)
 
         def unexpected(_: httpx.Request) -> httpx.Response:
             self.fail("The store should not receive a request.")
@@ -175,9 +176,42 @@ class ObjectLeg(unittest.TestCase):
         for objects in ((), (unsupported,)):
             with self.subTest(objects=objects):
                 self.assertEqual(
-                    self.search(httpx.MockTransport(unexpected), objects=objects),
+                    self.search(httpx.MockTransport(unexpected), message=message, objects=objects),
                     objectleg.ObjectLegResult({}, None, RESERVATION, returned=0, searches=0, owners={}),
                 )
+
+    def test_caption_spellings_send_distinct_phrases_under_the_request_byte_bound(self) -> None:
+        """The object request preserves each caption spelling and its byte bound."""
+
+        spellings = ("Moonbell v. Paperwharf", "MOONBELL V. PAPERWHARF", "Moonbell\tv. Paperwharf")
+        message = "[FICTIONAL TEST ONLY] " + "; ".join(spellings)
+        captions = add_captions(message, spellings[:1], TurnExtraction((), ()))
+        requests: list[httpx.Request] = []
+        empty = turn_fixture("objects-msearch-empty.json")["responses"][0]
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json={"responses": [empty] * len(spellings)})
+
+        result = self.search(httpx.MockTransport(respond), message=message, objects=captions)
+
+        self.assertEqual(result.searches, len(spellings))
+        self.assertEqual(result.owners, {index: index for index in range(len(spellings))})
+        request, = requests
+        self.assertEqual((request.method, request.url.path), ("POST", f"/{INDEX}/_msearch"))
+        lines = list(map(json.loads, request.content.splitlines()))
+        self.assertTrue(lines[::2] == [{}] * len(spellings), "Expected one empty header per caption search.")
+        for body, typed in zip(lines[1::2], spellings, strict=True):
+            query = body["query"]["bool"]
+            self.assertTrue(query["filter"] == [{"match_phrase": {"caption": typed}}])
+            self.assertTrue(query["should"] == [{"match": {"text": message}}])
+
+        searches = tuple(result.by_object[index][0].search for index in range(len(spellings)))
+        bound = len(request.content)
+        self.assertTrue(objectleg.query_body(searches, message, RESERVATION, collapse=True, max_bytes=bound) == request.content)
+        with self.assertRaises(TurnFailure) as raised:
+            objectleg.query_body(searches, message, RESERVATION, collapse=True, max_bytes=bound - 1)
+        self.assertEqual((raised.exception.state, raised.exception.word), (State.INVALID_REQUEST, "message"))
 
     def test_invalid_items_refuse_an_otherwise_successful_reply(self) -> None:
         for label, reply in invalid_msearch_replies(self.reply).items():

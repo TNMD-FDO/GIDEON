@@ -1,4 +1,4 @@
-"""Snapshot, recovery, count, and sign-in clients for the derived stores."""
+"""Snapshot, recovery, inventory, count, and sign-in clients for the derived stores."""
 
 import json
 import re
@@ -12,6 +12,7 @@ from typing import Final
 
 from gideon.host import report, secrets, stack
 from gideon.host.render.opensearch import (
+    OPENSEARCH_DATA_ROOT,
     OPENSEARCH_PASSWORD_SECRET_NAME,
     OPENSEARCH_REPOSITORY,
     OPENSEARCH_REST_PORT,
@@ -51,6 +52,9 @@ STORE_REQUEST_MARGIN_SECONDS: Final = 10
 # exempt: a rate, not a threshold; the first full run measures this starting value.
 OPENSEARCH_SNAPSHOT_RATE: Final = "200mb"
 OPENSEARCH_SNAPSHOT_PREFIX: Final = "gideon-"
+OPENSEARCH_RESEED_ASIDE: Final = Path(f"{OPENSEARCH_DATA_ROOT}.reseed-aside")
+OPENSEARCH_RESEED_REMOVING: Final = Path(f"{OPENSEARCH_DATA_ROOT}.reseed-removing")
+OPENSEARCH_RESEED_DISCARD: Final = Path(f"{OPENSEARCH_DATA_ROOT}.reseed-discard")
 INDEXES_INCREMENTAL_DETAIL: Final = (
     "skipped (incremental run; the stores snapshot on a full run)"
 )
@@ -85,9 +89,68 @@ class StoreRecovery:
 
 
 @dataclass(frozen=True, slots=True)
+class OpenSearchSnapshot:
+    """A repository snapshot's state, shard counts, and index names."""
+
+    name: str
+    state: str
+    total_shards: int
+    successful_shards: int
+    failed_shards: int
+    indices: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OpenSearchIndex:
+    """An index's name and primary bytes, which can be unavailable when closed."""
+
+    name: str
+    primary_bytes: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class _Reply:
     status: int
     data: object
+
+
+def _reseed_problem(io: Host, paths: tuple[Path, ...], command_path: str) -> report.Problem | None:
+    directory = paths[0].parent
+    retry = report.command(command_path)
+    try:
+        # Directory entries include symlinks, even when their targets are absent.
+        entries = io.listdir(directory)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return report.Problem(
+            f"could not read reseed paths in {directory}",
+            f"Restore read access to {directory}, then run {retry} again.",
+        )
+    present = [str(path) for path in paths if path.name in entries]
+    if not present:
+        return None
+    return report.Problem(
+        f"an unfinished OpenSearch reseed left {', '.join(present)}",
+        f"Run {report.command('index reseed --rollback')}, then run {retry} again.",
+    )
+
+
+def unfinished_reseed(
+    io: Host, *, command_path: str,
+    aside: Path = OPENSEARCH_RESEED_ASIDE, discard: Path = OPENSEARCH_RESEED_DISCARD,
+) -> report.Problem | None:
+    """Refuse while either of the sibling rollback paths is present."""
+
+    return _reseed_problem(io, (aside, discard), command_path)
+
+
+def reseed_aside_problem(
+    io: Host, *, command_path: str, aside: Path = OPENSEARCH_RESEED_ASIDE,
+) -> report.Problem | None:
+    """Refuse while the original OpenSearch data root is still set aside."""
+
+    return _reseed_problem(io, (aside,), command_path)
 
 
 def _problem(rendered_dir: PathLike, store: str, detail: str) -> report.Problem:
@@ -378,7 +441,7 @@ def verify_opensearch_turn_reader(
     io: Host,
     rendered_dir: PathLike,
     *,
-    unauthorized_fix: str = "Follow docs/runbooks/backup-restore.md §8 to reseed the lexical store, then retry.",
+    unauthorized_fix: str | None = None,
 ) -> report.Problem | None:
     """Check that the lexical store accepts the turn reader's credential."""
 
@@ -394,6 +457,8 @@ def verify_opensearch_turn_reader(
     if isinstance(reply, report.Problem):
         return reply
     if reply.status == 401:
+        if unauthorized_fix is None:
+            unauthorized_fix = f"Run {report.command('index reseed')}, then run {report.command('apply')} again."
         return report.Problem("the lexical store's turn reader cannot sign in", unauthorized_fix)
     return None
 
@@ -421,6 +486,118 @@ def opensearch_document_count(
             "opensearch returned an invalid document count",
         )
     return count
+
+
+def _closed_opensearch_primary_bytes(
+    io: Host, rendered_dir: PathLike, password: str, names: Sequence[str],
+) -> dict[str, int] | report.Problem:
+    reply = opensearch_request(
+        io, rendered_dir, password, "GET",
+        "/_stats/store?expand_wildcards=all&forbid_closed_indices=false",
+    )
+    if isinstance(reply, report.Problem):
+        return reply
+    stats = reply.data.get("indices") if isinstance(reply.data, Mapping) else None
+    malformed = "opensearch index stats are malformed"
+    if not isinstance(stats, Mapping):
+        return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, malformed)
+    sizes: dict[str, int] = {}
+    for name in names:
+        if name not in stats:
+            continue
+        entry = stats[name]
+        primaries = entry.get("primaries") if isinstance(entry, Mapping) else None
+        if not isinstance(primaries, Mapping):
+            return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, malformed)
+        if not primaries:
+            continue
+        store = primaries.get("store")
+        size = store.get("size_in_bytes") if isinstance(store, Mapping) else None
+        if type(size) is not int or size < 0:
+            return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, malformed)
+        sizes[name] = size
+    return sizes
+
+
+def opensearch_indices(
+    io: Host, rendered_dir: PathLike,
+) -> tuple[OpenSearchIndex, ...] | report.Problem:
+    """Read non-dot indices with their primary bytes, including closed indices."""
+
+    password = store_secret(io, OPENSEARCH_PASSWORD_SECRET_NAME)
+    if isinstance(password, report.Problem):
+        return password
+    reply = opensearch_request(
+        io, rendered_dir, password, "GET",
+        "/_cat/indices?format=json&expand_wildcards=all&h=index,status,pri.store.size&bytes=b",
+    )
+    if isinstance(reply, report.Problem):
+        return reply
+    if not isinstance(reply.data, list):
+        return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, "opensearch index listing is not a list")
+    indices: dict[str, int | None] = {}
+    unmeasured: list[str] = []
+    for entry in reply.data:
+        name = _plain_name(
+            entry.get("index") if isinstance(entry, Mapping) else None,
+            rendered_dir, OPENSEARCH_SERVICE_NAME,
+        )
+        if isinstance(name, report.Problem):
+            return name
+        if name.startswith("."):
+            continue
+        if name in indices:
+            return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, "opensearch index listing repeats an index")
+        size = entry.get("pri.store.size")
+        if isinstance(size, str) and size.isascii() and size.isdecimal() and len(size) <= 19:
+            indices[name] = int(size)
+        elif size is None and "pri.store.size" in entry and entry.get("status") == "close":
+            indices[name] = None
+            unmeasured.append(name)
+        else:
+            return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, "opensearch returned an invalid primary size")
+    if unmeasured:
+        # CAT omits closed-index sizes even where the stats API still has them.
+        sizes = _closed_opensearch_primary_bytes(io, rendered_dir, password, unmeasured)
+        if isinstance(sizes, report.Problem):
+            return sizes
+        indices.update(sizes)
+    return tuple(OpenSearchIndex(name, size) for name, size in sorted(indices.items()))
+
+
+def opensearch_aliases(
+    io: Host, rendered_dir: PathLike,
+) -> dict[str, tuple[str, ...]] | report.Problem:
+    """Read every non-dot index's aliases, each with its sorted target indices."""
+
+    password = store_secret(io, OPENSEARCH_PASSWORD_SECRET_NAME)
+    if isinstance(password, report.Problem):
+        return password
+    reply = opensearch_request(io, rendered_dir, password, "GET", "/_alias?expand_wildcards=all")
+    if isinstance(reply, report.Problem):
+        return reply
+    malformed = "opensearch alias listing is malformed"
+    if not isinstance(reply.data, Mapping):
+        return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, malformed)
+    targets: dict[str, list[str]] = {}
+    for index, entry in reply.data.items():
+        name = _plain_name(index, rendered_dir, OPENSEARCH_SERVICE_NAME)
+        if isinstance(name, report.Problem):
+            return name
+        if name.startswith("."):
+            # A snapshot never carries a dot-named index, so neither does its alias.
+            continue
+        aliases = entry.get("aliases") if isinstance(entry, Mapping) else None
+        if not isinstance(aliases, Mapping):
+            return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, malformed)
+        for alias, metadata in aliases.items():
+            alias_name = _plain_name(alias, rendered_dir, OPENSEARCH_SERVICE_NAME)
+            if isinstance(alias_name, report.Problem):
+                return alias_name
+            if not isinstance(metadata, Mapping):
+                return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, malformed)
+            targets.setdefault(alias_name, []).append(name)
+    return {alias: tuple(sorted(names)) for alias, names in sorted(targets.items())}
 
 
 def qdrant_collection_names(
@@ -687,6 +864,62 @@ def _opensearch_snapshot_names(
     return tuple(sorted(set(names)))
 
 
+def newest_opensearch_snapshot(
+    io: Host, rendered_dir: PathLike,
+) -> OpenSearchSnapshot | None | report.Problem:
+    """Read the latest snapshot by start time, including unusable snapshots."""
+
+    password = store_secret(io, OPENSEARCH_PASSWORD_SECRET_NAME)
+    if isinstance(password, report.Problem):
+        return password
+    reply = opensearch_request(
+        io, rendered_dir, password, "GET", f"/_snapshot/{OPENSEARCH_REPOSITORY}/_all",
+    )
+    if isinstance(reply, report.Problem):
+        return reply
+    snapshots = reply.data.get("snapshots") if isinstance(reply.data, Mapping) else None
+    malformed = "opensearch snapshot listing is malformed"
+    if not isinstance(snapshots, list):
+        return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, malformed)
+    newest: Mapping[str, object] | None = None
+    newest_key = (-1, "")
+    for entry in snapshots:
+        if not isinstance(entry, Mapping):
+            return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, malformed)
+        name = _plain_name(entry.get("snapshot"), rendered_dir, OPENSEARCH_SERVICE_NAME)
+        if isinstance(name, report.Problem):
+            return name
+        started = entry.get("start_time_in_millis")
+        if type(started) is not int or started < 0:
+            return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, malformed)
+        if (started, name) > newest_key:
+            newest = entry
+            newest_key = (started, name)
+    if newest is None:
+        return None
+    state = newest.get("state")
+    indices = newest.get("indices")
+    shards = newest.get("shards")
+    if not isinstance(state, str) or not state or not isinstance(indices, list) or not isinstance(shards, Mapping):
+        return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, malformed)
+    total = shards.get("total")
+    successful = shards.get("successful")
+    failed = shards.get("failed")
+    if (
+        type(total) is not int or total < 0
+        or type(successful) is not int or successful < 0
+        or type(failed) is not int or failed < 0
+    ):
+        return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, malformed)
+    names: list[str] = []
+    for candidate in indices:
+        index = _plain_name(candidate, rendered_dir, OPENSEARCH_SERVICE_NAME)
+        if isinstance(index, report.Problem):
+            return index
+        names.append(index)
+    return OpenSearchSnapshot(newest_key[1], state, total, successful, failed, tuple(sorted(names)))
+
+
 def _register_repository(
     io: Host, rendered_dir: PathLike, password: str
 ) -> report.Problem | None:
@@ -717,9 +950,17 @@ def _register_repository(
     return None
 
 
-def _snapshot_opensearch(
+def opensearch_snapshot_name(now: datetime) -> str:
+    """Name an OpenSearch snapshot for an instant with a UTC offset."""
+
+    return OPENSEARCH_SNAPSHOT_PREFIX + now.astimezone(UTC).strftime("%Y%m%dt%H%M%Sz")
+
+
+def snapshot_opensearch(
     io: Host, rendered_dir: PathLike, now: datetime, clock: Callable[[], float]
 ) -> StoreSnapshot | report.Problem:
+    """Snapshot the lexical store and retire its older snapshots."""
+
     password = store_secret(io, OPENSEARCH_PASSWORD_SECRET_NAME)
     if isinstance(password, report.Problem):
         return password
@@ -766,9 +1007,7 @@ def _snapshot_opensearch(
             return _problem(
                 rendered_dir, OPENSEARCH_SERVICE_NAME, "snapshot time has no UTC offset"
             )
-        created_name = OPENSEARCH_SNAPSHOT_PREFIX + now.astimezone(UTC).strftime(
-            "%Y%m%dt%H%M%Sz"
-        )
+        created_name = opensearch_snapshot_name(now)
         created = opensearch_request(
             io,
             rendered_dir,
@@ -875,7 +1114,7 @@ def snapshot_all(
     qdrant = _snapshot_qdrant(io, rendered_dir, qdrant_root, clock)
     if isinstance(qdrant, report.Problem):
         return qdrant
-    opensearch = _snapshot_opensearch(io, rendered_dir, now, clock)
+    opensearch = snapshot_opensearch(io, rendered_dir, now, clock)
     if isinstance(opensearch, report.Problem):
         return opensearch
     return qdrant, opensearch
@@ -1013,9 +1252,11 @@ def _recovery_snapshots(
     return tuple(parsed)
 
 
-def _recover_opensearch(
+def recover_opensearch(
     io: Host, rendered_dir: PathLike, clock: Callable[[], float]
 ) -> StoreRecovery | report.Problem:
+    """Reset the lexical store's repository and recover its newest usable snapshot."""
+
     password = store_secret(io, OPENSEARCH_PASSWORD_SECRET_NAME)
     if isinstance(password, report.Problem):
         return password
@@ -1086,7 +1327,7 @@ def recover_all(
     if isinstance(qdrant, report.Problem):
         return qdrant
     opensearch = (
-        _recover_opensearch(io, rendered_dir, clock)
+        recover_opensearch(io, rendered_dir, clock)
         if str(opensearch_root) in present_sources
         else StoreRecovery(OPENSEARCH_SERVICE_NAME, (), 0.0, True)
     )

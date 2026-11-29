@@ -646,7 +646,7 @@ class Compose(unittest.TestCase):
                 self.assertEqual(
                     set(internal),
                     {"prometheus", "postgres", QDRANT_SERVICE_NAME, OPENSEARCH_SERVICE_NAME, "gideon-worker", "gideon-egress"}
-                    | (set() if no_gpu else {EMBED_SERVICE_NAME}),
+                    | (set() if no_gpu else {EMBED_SERVICE_NAME, RERANK.service_name}),
                 )
                 self.assertEqual(
                     internal, tuple(name for name in blocks if name in internal)

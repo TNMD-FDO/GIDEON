@@ -1,5 +1,6 @@
 """Measure data-volume free space and judge the generation reserve lines."""
 
+import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -7,7 +8,7 @@ from fractions import Fraction
 from typing import Final
 
 from gideon.host.report import Problem
-from gideon.host.sysio import Host
+from gideon.host.sysio import Host, PathLike
 
 # exempt: starting reserve ratios, corrected from measured generation footprints.
 BUILD_RESERVE_RATIO: Final = Fraction(5, 4)
@@ -57,19 +58,26 @@ def parse_size_and_available(output: str) -> tuple[int, int] | None:
     return size, available
 
 
-def read_free_bytes(host: Host) -> tuple[int, int] | Problem:
-    """Read the size and available bytes of the mounted data volume."""
+def read_free_bytes(host: Host, *, path: PathLike = DATA_DF_ARGV[-1]) -> tuple[int, int] | Problem:
+    """Read the size and available bytes of the filesystem containing the path."""
 
-    fix = "Ensure /data is mounted and readable."
+    target = os.fspath(path)
+    fix = (
+        "Ensure /data is mounted and readable."
+        if target == DATA_DF_ARGV[-1]
+        else f"Ensure the filesystem containing {target} is mounted and readable."
+    )
     try:
-        result = host.run(DATA_DF_ARGV)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return Problem(f"data-volume measurement could not run ({type(exc).__name__})", fix)
+        result = host.run((*DATA_DF_ARGV[:-1], target))
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        return Problem(f"data-volume measurement could not run ({type(exc).__name__})", f"Restore a working df. {fix}")
     if result.returncode != 0:
+        if result.returncode == 127:
+            fix = f"Restore a working df. {fix}"
         return Problem(f"data-volume measurement failed (exit {result.returncode})", fix)
     measurements = parse_size_and_available(result.stdout)
     if measurements is None:
-        return Problem("could not measure /data's size and free space", fix)
+        return Problem(f"could not measure {target}'s size and free space", fix)
     return measurements
 
 

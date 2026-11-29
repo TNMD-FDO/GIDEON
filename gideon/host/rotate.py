@@ -20,6 +20,7 @@ from typing import Final
 from gideon.host import (
     apply,
     backuplock,
+    derivedstores,
     grafana,
     owui,
     report,
@@ -532,9 +533,12 @@ def run_secrets_rotate(
         f"{preconditions.detail}; {lock_claim.detail}",
         preconditions.fix,
     )
-    print_stage(preconditions)
-
     try:
+        problem = derivedstores.unfinished_reseed(io, command_path=f"secrets rotate {name}")
+        if problem is not None:
+            print_stage(StageResult("preconditions", False, problem.problem, problem.fix))
+            return 1
+        print_stage(preconditions)
         consumers = context.consumers
         print_stage(_plan(name, entry, consumers))
         if entry.rotation == "rewrite" and not consumers.mounts and not consumers.carried:

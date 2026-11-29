@@ -5,7 +5,7 @@ from typing import Final
 
 from gideon.host.images import proxy_url
 from gideon.host.render import Artifact, RenderInputs
-from gideon.host.render.engine import EMBED_SERVICE_NAME
+from gideon.host.render.engine import EMBED_SERVICE_NAME, RERANK_SERVICE_NAME
 from gideon.host.render.opensearch import OPENSEARCH_SERVICE_NAME
 from gideon.host.render.proxy import PROXY_AUTH_NAME, proxy_credentials
 from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
@@ -16,7 +16,7 @@ EGRESS_GROUP: Final = "corpus"
 INTERNAL_NETWORK_NAME: Final = "internal"
 INTERNAL_NO_PROXY_HOSTS: Final = (
     "prometheus", "postgres", QDRANT_SERVICE_NAME, OPENSEARCH_SERVICE_NAME,
-    EMBED_SERVICE_NAME, EGRESS_SERVICE_NAME,
+    EMBED_SERVICE_NAME, RERANK_SERVICE_NAME, EGRESS_SERVICE_NAME,
 )
 HOSTS_ENV: Final = "GIDEON_EGRESS_HOSTS"
 PORT_ENV: Final = "GIDEON_EGRESS_PORT"

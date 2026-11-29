@@ -77,6 +77,7 @@ from gideon.host.steps.disk import (
     DiskLayoutStep,
     _owner_ids,
     data_directories,
+    opensearch_data_root_permissions,
 )
 from gideon.host.steps.docker import (
     _ARCHITECTURE,
@@ -945,6 +946,12 @@ def populate_data_directories(host: FakeHost) -> None:
 
 
 class DiskLayoutStepTests(unittest.TestCase):
+    def test_opensearch_data_root_permissions_match_the_layout(self) -> None:
+        row = next(directory for directory in _DATA_DIRS
+                   if DATA_MOUNT / directory.relative_path == Path(OPENSEARCH_DATA_ROOT))
+        uid, gid = _owner_ids(_GIDEON_UID, _GIDEON_GID)[row.owner]
+        self.assertEqual(opensearch_data_root_permissions(), (uid, gid, row.mode))
+
     def test_sibling_project_directories_are_root_owned(self) -> None:
         layout = {
             str(DATA_MOUNT / directory.relative_path): (directory.owner, directory.mode)

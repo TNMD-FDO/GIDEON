@@ -617,6 +617,7 @@ services:
       start_period: "600s"
     networks:
       - "gideon"
+      - "internal"
     mem_limit: 9000000000
   gideon-api:
     image: "ghcr.io/tnmd-fdo/gideon@sha256:591c1d032ee6bb03c122c93f11f46897f6169e547c9da14f8f22d634dbbaee89"
@@ -742,7 +743,7 @@ services:
       GIDEON_WORKER_EMBED_KEY_FILE: "/run/secrets/embed_api_key"
       HTTPS_PROXY: "http://gideon-egress:3128"
       HTTP_PROXY: "http://gideon-egress:3128"
-      NO_PROXY: "prometheus,postgres,qdrant,opensearch,gideon-embed,gideon-egress"
+      NO_PROXY: "prometheus,postgres,qdrant,opensearch,gideon-embed,gideon-rerank-2,gideon-egress"
       TZ: "America/Chicago"
     labels:
       org.gideon.worker-sources-digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"

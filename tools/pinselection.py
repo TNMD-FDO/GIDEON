@@ -35,6 +35,7 @@ SELECTED = (
     "test_imagestore",
     "test_index_gc",
     "test_index_promote",
+    "test_index_reseed",
     "test_index_retire",
     "test_install",
     "test_install_sequence",

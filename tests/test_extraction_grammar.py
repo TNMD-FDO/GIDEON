@@ -20,6 +20,7 @@ from gideon.extraction import (
 )
 from gideon.extraction.contract import (
     EYECITE_TYPES,
+    PLAN_GUARD_TYPES,
     combine_extractions,
     object_from_wire,
     object_to_wire,
@@ -100,6 +101,13 @@ class Contract(unittest.TestCase):
         self.assertEqual(EYECITE_TYPES, ("case_cite",))
         self.assertTrue(set(EYECITE_TYPES) <= set(OBJECT_TYPES))
         self.assertTrue(set(EYECITE_TYPES).isdisjoint(registry_types()))
+
+    def test_plan_guard_types_are_declared_and_separate_from_other_extractors(self) -> None:
+        self.assertEqual(PLAN_GUARD_TYPES, ("caption",))
+        plan_types = set(PLAN_GUARD_TYPES)
+        self.assertLessEqual(plan_types, set(OBJECT_TYPES))
+        self.assertTrue(plan_types.isdisjoint(registry_types()))
+        self.assertTrue(plan_types.isdisjoint(EYECITE_TYPES))
 
     def test_combination_keeps_first_objects_and_orders_disjoint_additions(self) -> None:
         first = ExactObject("statute", 20, 29, "18 U.S.C.", "/us/usc/t18/s1")

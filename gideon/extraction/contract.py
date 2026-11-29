@@ -4,7 +4,7 @@ An :class:`ExactObject` is an object present verbatim in the user's message:
 its ``text`` is exactly the source's ``[start:end]`` slice, the offsets
 half-open code points of the string; nothing is respelled or normalized away.
 The objects of one extraction never overlap and are ordered by ``start``.
-The type vocabulary is closed and written once, for both extractors and both
+The type vocabulary is closed and written once, for all extractors and both
 halves of the grammar, so a label never renames.
 
 A keyed type always carries its authority's permanent key, at section level,
@@ -28,7 +28,13 @@ A ``case_cite`` spans eyecite's ``span()``: the volume, reporter, and first
 page. A reporter abbreviation's trailing period is inside the span when typed
 before the page, and an apostrophe stays as typed. It carries no key or
 subsections. A short-form cite, an ``Id.``, a ``supra``, and a reference by
-party name alone are no object: none states a first page.
+party name alone do not state a first page and produce no ``case_cite``.
+The library reads the text with each whitespace run as one ASCII space; the
+span is the typed text's, the whitespace inside it as typed.
+
+A ``caption`` is a party name as typed, listed by the query plan and found
+in the user's message outside every full or short case citation's name span.
+It carries no key or subsections.
 
 The parenthesised designators after a section (``(b)(1)``) are inside the
 span and carried beside the key as ``subsections`` (``("b", "1")``), in order
@@ -68,6 +74,7 @@ type ObjectType = Literal[
 OBJECT_TYPES: Final[tuple[ObjectType, ...]] = get_args(ObjectType.__value__)
 
 EYECITE_TYPES: Final[tuple[ObjectType, ...]] = ("case_cite",)
+PLAN_GUARD_TYPES: Final[tuple[ObjectType, ...]] = ("caption",)
 
 KEYED_TYPES: Final[frozenset[ObjectType]] = frozenset(
     {

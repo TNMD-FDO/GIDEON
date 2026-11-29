@@ -29,6 +29,7 @@ from gideon.host import (
     announcements,
     announcesync,
     backuplock,
+    derivedstores,
     grafana,
     imagestore,
     nogpu,
@@ -752,6 +753,30 @@ def argv_calls(host: ApplyHost) -> list[tuple[str, ...]]:
 
 
 class HappyPath(unittest.TestCase):
+    def test_unfinished_reseed_refuses_after_the_engine_claim_and_before_convergence(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        marker = derivedstores.OPENSEARCH_RESEED_ASIDE
+        host.files[os.fspath(marker / "fictitious-preserved-data")] = "fictitious contents"
+        before = dict(host.files)
+        listdir = host.listdir
+
+        def read(path: PathLike) -> list[str]:
+            self.assertEqual(Path(path), marker.parent)
+            self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
+            self.assertEqual(argv_calls(host), [VERSION])
+            return listdir(path)
+
+        with patch.object(host, "listdir", side_effect=read) as checked:
+            code, out, err = apply(host)
+        checked.assert_called_once_with(marker.parent)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual(stages(out), ["preconditions"])
+        self.assertIn(f"preconditions: refuse — an unfinished OpenSearch reseed left {marker}", out)
+        self.assertIn(f"Run {report.command('index reseed --rollback')}, then run {report.command('apply')} again.", out)
+        self.assertEqual((host.files, host.writes, host.locks), (before, [], {}))
+        self.assertEqual(argv_calls(host), [VERSION])
+        self.assertEqual(host.lock_log, [("take", backuplock.ENGINE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path)])
+
     def test_apply_claim_uses_command_and_clock_then_releases_last(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
         instant = datetime(2026, 9, 3, 1, 0, tzinfo=UTC)
@@ -1873,7 +1898,9 @@ class Refusals(unittest.TestCase):
 
         self.assertEqual((code, err), (1, ""), out)
         self.assertIn("verify: refuse — the lexical store's turn reader cannot sign in", out)
-        self.assertIn("docs/runbooks/backup-restore.md §8", out)
+        self.assertIn(
+            f"Fix: Run {report.command('index reseed')}, then run {report.command('apply')} again.", out,
+        )
         self.assertNotIn("Unauthorized", out)
         password = host.files[str(secrets.secret_path(OPENSEARCH_TURN_SECRET_NAME))].strip()
         self.assertNotIn(password, out + err)

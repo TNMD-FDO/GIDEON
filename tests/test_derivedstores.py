@@ -1,4 +1,4 @@
-"""Derived-store requests, replies, counts, cleanup, and refusal contracts."""
+"""Derived-store requests, replies, inventories, counts, and refusals."""
 
 import json
 import os
@@ -7,25 +7,30 @@ import unittest
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from derivedstores_fake import OPENSEARCH_AUTHINFO_PATH
+from derivedstores_fake import OPENSEARCH_AUTHINFO_PATH, opensearch_snapshot_entry
 
 from gideon.host import derivedstores, report, secrets, stack
 from gideon.host.render.opensearch import (
     OPENSEARCH_PASSWORD_SECRET_NAME,
     OPENSEARCH_REPOSITORY,
+    OPENSEARCH_REST_PORT,
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_SNAPSHOTS_MOUNT,
     OPENSEARCH_SNAPSHOTS_ROOT,
     OPENSEARCH_TURN_SECRET_NAME,
     OPENSEARCH_TURN_USER,
+    OPENSEARCH_USER,
 )
 from gideon.host.render.qdrant import (
     QDRANT_SECRET_NAME,
     QDRANT_SERVICE_NAME,
     QDRANT_SNAPSHOTS_TEMP_DIR,
 )
-from gideon.host.sysio import Command, PathLike
+from gideon.host.sysio import Command, PathLike, RealHost
 
 RENDERED = "/etc/gideon/rendered"
 Q_ROOT = "/data/fast/qdrant-snapshots"
@@ -109,7 +114,7 @@ class FakeHost:
                 assert input.startswith(f"{step.method} {step.path} HTTP/1.0\r\n")
             else:
                 assert f'request = "{step.method}"' in input
-                assert f"127.0.0.1:9200{step.path}" in input
+                assert f'127.0.0.1:{OPENSEARCH_REST_PORT}{step.path}"' in input
         elif step.service == "find":
             assert command[:2] == ("find", Q_ROOT)
             assert command[-2:] in (("-printf", "%f\\0"), ("-printf", "%P\\0"))
@@ -178,6 +183,216 @@ def q_step(method: str, path: str, data: object, status: int = 200) -> Step:
 
 def os_step(method: str, path: str, data: object, status: int = 200) -> Step:
     return Step(OPENSEARCH_SERVICE_NAME, method, path, os_reply(data, status))
+
+
+class OpenSearchInventory(unittest.TestCase):
+    SNAPSHOTS = f"/_snapshot/{OPENSEARCH_REPOSITORY}/_all"
+    INDICES = "/_cat/indices?format=json&expand_wildcards=all&h=index,status,pri.store.size&bytes=b"
+    STATS = "/_stats/store?expand_wildcards=all&forbid_closed_indices=false"
+    ALIASES = "/_alias?expand_wildcards=all"
+
+    def assert_service_user(self, host: FakeHost) -> None:
+        self.assertEqual(host.steps, [])
+        self.assertEqual(host.reads, [os.fspath(secrets.secret_path(OPENSEARCH_PASSWORD_SECRET_NAME))])
+        for argv, request, _ in host.calls:
+            self.assertEqual(argv, tuple(stack.exec_argv(
+                RENDERED, OPENSEARCH_SERVICE_NAME, "curl", "-s", "-S", "-K", "-",
+            )))
+            assert request is not None
+            options = dict(line.split(" = ", 1) for line in request.splitlines())
+            self.assertEqual(json.loads(options["user"]), f"{OPENSEARCH_USER}:{OS_PASSWORD}")
+            self.assertNotIn("data", options)
+            self.assertNotIn(OS_PASSWORD, str(argv))
+
+    def test_newest_snapshot_includes_unusable_states_and_uses_start_time(self) -> None:
+        older = opensearch_snapshot_entry(
+            "fictitious-z", 100, "SUCCESS", total=2, successful=2, failed=0,
+            indices=["fictitious-old"],
+        )
+        for state in ("PARTIAL", "FAILED", "IN_PROGRESS"):
+            with self.subTest(state=state):
+                newest = opensearch_snapshot_entry(
+                    "fictitious-a", 200, state, total=3, successful=1, failed=2,
+                    indices=["fictitious-z", ".fictitious-dot", "fictitious-a"],
+                )
+                host = FakeHost([os_step("GET", self.SNAPSHOTS, {"snapshots": [newest, older]})])
+                self.assertEqual(derivedstores.newest_opensearch_snapshot(host, RENDERED),
+                    derivedstores.OpenSearchSnapshot(
+                        "fictitious-a", state, 3, 1, 2,
+                        (".fictitious-dot", "fictitious-a", "fictitious-z"),
+                    ),
+                )
+                self.assert_service_user(host)
+
+    def test_indices_include_closed_indices_and_exclude_dot_names(self) -> None:
+        host = FakeHost([
+            os_step("GET", self.INDICES, [
+                {"index": "fictitious-z", "status": "open", "pri.store.size": "392"},
+                {"index": ".fictitious-hidden", "status": "open", "pri.store.size": "111"},
+                {"index": "fictitious-unmeasured", "status": "close", "pri.store.size": None},
+                {"index": "fictitious-a", "status": "close", "pri.store.size": None},
+                {"index": "fictitious-empty", "status": "open", "pri.store.size": "0"},
+            ]),
+            os_step("GET", self.STATS, {"indices": {
+                "fictitious-a": {"primaries": {"store": {"size_in_bytes": 784}}},
+            }}),
+        ])
+        self.assertEqual(derivedstores.opensearch_indices(host, RENDERED), (
+            derivedstores.OpenSearchIndex("fictitious-a", 784),
+            derivedstores.OpenSearchIndex("fictitious-empty", 0),
+            derivedstores.OpenSearchIndex("fictitious-unmeasured", None),
+            derivedstores.OpenSearchIndex("fictitious-z", 392),
+        ))
+        self.assert_service_user(host)
+
+    def test_aliases_group_non_dot_targets_in_sorted_order(self) -> None:
+        host = FakeHost([os_step("GET", self.ALIASES, {
+            "fictitious-z": {"aliases": {"fictitious-live": {"is_write_index": True}}},
+            "fictitious-a": {"aliases": {"fictitious-live": {}, "fictitious-other": {}}},
+            ".fictitious-hidden": {"aliases": {".fictitious-alias": {"is_hidden": True}}},
+            "fictitious-no-alias": {"aliases": {}},
+        })])
+        self.assertEqual(derivedstores.opensearch_aliases(host, RENDERED), {
+            "fictitious-live": ("fictitious-a", "fictitious-z"),
+            "fictitious-other": ("fictitious-a",),
+        })
+        self.assert_service_user(host)
+
+    def test_empty_listings_and_failed_children(self) -> None:
+        for reader, path, body, expected in (
+            (derivedstores.newest_opensearch_snapshot, self.SNAPSHOTS, {"snapshots": []}, None),
+            (derivedstores.opensearch_indices, self.INDICES, [], ()),
+            (derivedstores.opensearch_aliases, self.ALIASES, {}, {}),
+        ):
+            with self.subTest(reader=reader.__name__):
+                host = FakeHost([os_step("GET", path, body)])
+                self.assertEqual(reader(host, RENDERED), expected)
+                self.assert_service_user(host)
+                failed = FakeHost([Step(OPENSEARCH_SERVICE_NAME, "GET", path,
+                                        os_reply(body), returncode=127)])
+                problem = reader(failed, RENDERED)
+                self.assertIsInstance(problem, report.Problem)
+                assert isinstance(problem, report.Problem)
+                self.assertIn("exit 127", problem.problem)
+                self.assertEqual(problem.fix, stack.logs_fix(RENDERED, OPENSEARCH_SERVICE_NAME))
+                self.assert_service_user(failed)
+                missing = FakeHost([], secrets_present=False)
+                self.assertIsInstance(reader(missing, RENDERED), report.Problem)
+                self.assertEqual(missing.calls, [])
+
+    def test_malformed_snapshot_replies_refuse(self) -> None:
+        valid = opensearch_snapshot_entry(
+            "fictitious-snapshot", 100, "SUCCESS", total=1, successful=1, failed=0,
+            indices=["fictitious-a"],
+        )
+        for body in (
+            {}, {"snapshots": [None, valid]},
+            {"snapshots": [valid, {**valid, "start_time_in_millis": False}]},
+            {"snapshots": [{**valid, "indices": "fictitious-a"}]},
+            {"snapshots": [{**valid, "state": None}]},
+            {"snapshots": [{**valid, "shards": {"total": 1, "successful": True, "failed": 0}}]},
+        ):
+            with self.subTest(body=body):
+                host = FakeHost([os_step("GET", self.SNAPSHOTS, body)])
+                result = derivedstores.newest_opensearch_snapshot(host, RENDERED)
+                self.assertIsInstance(result, report.Problem)
+                self.assert_service_user(host)
+
+    def test_malformed_index_and_alias_replies_refuse(self) -> None:
+        index_bodies: tuple[object, ...] = (
+            {}, [None], [{"index": "fictitious-a", "status": "close"}],
+            [{"index": "fictitious-a", "status": "open", "pri.store.size": None}],
+            [{"index": "fictitious-a", "pri.store.size": "4kb"}],
+        )
+        for body in index_bodies:
+            with self.subTest(body=body):
+                host = FakeHost([os_step("GET", self.INDICES, body)])
+                self.assertIsInstance(derivedstores.opensearch_indices(host, RENDERED), report.Problem)
+                self.assert_service_user(host)
+        for body in ([], {"fictitious-a": {}}, {"fictitious-a": {"aliases": {"fictitious-live": []}}}):
+            with self.subTest(body=body):
+                host = FakeHost([os_step("GET", self.ALIASES, body)])
+                self.assertIsInstance(derivedstores.opensearch_aliases(host, RENDERED), report.Problem)
+                self.assert_service_user(host)
+
+    def test_malformed_closed_index_stats_refuse(self) -> None:
+        host = FakeHost([
+            os_step("GET", self.INDICES, [
+                {"index": "fictitious-a", "status": "close", "pri.store.size": None},
+            ]),
+            os_step("GET", self.STATS, {"indices": {
+                "fictitious-a": {"primaries": {"store": {"size_in_bytes": False}}},
+            }}),
+        ])
+        self.assertIsInstance(derivedstores.opensearch_indices(host, RENDERED), report.Problem)
+        self.assert_service_user(host)
+
+
+class UnfinishedReseed(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.aside = self.root / derivedstores.OPENSEARCH_RESEED_ASIDE.name
+        self.discard = self.root / derivedstores.OPENSEARCH_RESEED_DISCARD.name
+        self.host = RealHost()
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+
+    def test_unfinished_reader_names_present_paths_and_orders_both_commands_in_the_run_form(self) -> None:
+        retry = "index promote fictitious-generation"
+        for installed, prefix in ((False, "sudo python3 -m gideon"), (True, "gideon")):
+            report.set_installed_form(installed)
+            for present in ((self.aside,), (self.discard,), (self.aside, self.discard)):
+                with self.subTest(installed=installed, present=present):
+                    for path in present:
+                        path.mkdir()
+                    try:
+                        self.assertEqual(
+                            derivedstores.unfinished_reseed(self.host, command_path=retry, aside=self.aside, discard=self.discard),
+                            report.Problem(
+                                f"an unfinished OpenSearch reseed left {', '.join(map(str, present))}",
+                                f"Run {prefix} index reseed --rollback, then run {prefix} {retry} again.",
+                            ),
+                        )
+                    finally:
+                        for path in present:
+                            path.rmdir()
+
+    def test_a_dangling_symlink_at_either_path_counts_as_present(self) -> None:
+        for path in (self.aside, self.discard):
+            with self.subTest(path=path):
+                path.symlink_to(self.root / "fictitious-missing-target", target_is_directory=True)
+                self.assertFalse(path.exists())
+                problem = derivedstores.unfinished_reseed(self.host, command_path="apply", aside=self.aside, discard=self.discard)
+                assert problem is not None
+                self.assertIn(str(path), problem.problem)
+                aside = derivedstores.reseed_aside_problem(self.host, command_path="restore --from staging", aside=self.aside)
+                self.assertEqual(aside is not None, path == self.aside)
+                self.assertTrue(path.is_symlink())
+                path.unlink()
+
+    def test_aside_reader_passes_a_discard_alone_and_ignores_removing(self) -> None:
+        (self.root / derivedstores.OPENSEARCH_RESEED_REMOVING.name).mkdir()
+        self.assertIsNone(derivedstores.unfinished_reseed(self.host, command_path="apply", aside=self.aside, discard=self.discard))
+        self.discard.mkdir()
+        retry = "restore --from staging"
+        self.assertIsNone(derivedstores.reseed_aside_problem(self.host, command_path=retry, aside=self.aside))
+        self.aside.mkdir()
+        problem = derivedstores.reseed_aside_problem(self.host, command_path=retry, aside=self.aside)
+        assert problem is not None
+        self.assertIn(str(self.aside), problem.problem)
+        self.assertNotIn(str(self.discard), problem.problem)
+        self.assertEqual(problem.fix, f"Run {report.command('index reseed --rollback')}, then run {report.command(retry)} again.")
+
+    def test_absent_parent_passes_and_unreadable_parent_refuses(self) -> None:
+        missing = self.root / "fictitious-missing-directory"
+        self.assertIsNone(derivedstores.unfinished_reseed(
+            self.host, command_path="apply", aside=missing / self.aside.name, discard=missing / self.discard.name,
+        ))
+        with patch.object(self.host, "listdir", side_effect=PermissionError):
+            problem = derivedstores.unfinished_reseed(self.host, command_path="apply", aside=self.aside, discard=self.discard)
+        assert problem is not None
+        self.assertIn(str(self.root), problem.problem)
+        self.assertIn(f"Restore read access to {self.root}", problem.fix)
+        self.assertIn(report.command("apply"), problem.fix)
 
 
 class Counts(unittest.TestCase):
@@ -559,16 +774,21 @@ class TurnReaderSignIn(unittest.TestCase):
         self.assertNotIn("data =", request)
         self.assertEqual(len(host.calls), 1)
 
-    def test_plain_text_401_has_the_reseed_fix(self) -> None:
-        host = FakeHost([
-            Step(OPENSEARCH_SERVICE_NAME, "GET", OPENSEARCH_AUTHINFO_PATH,
-                 "Unauthorized\ngideon-status:401\n"),
-        ])
-        result = derivedstores.verify_opensearch_turn_reader(host, RENDERED)
-        assert isinstance(result, report.Problem)
-        self.assertEqual(result.problem, "the lexical store's turn reader cannot sign in")
-        self.assertIn("docs/runbooks/backup-restore.md §8", result.fix)
-        self.assertNotIn(TURN_PASSWORD, repr(result))
+    def test_plain_text_401_has_the_reseed_fix_in_both_command_forms(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed, prefix in ((False, "sudo python3 -m gideon"), (True, "gideon")):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                host = FakeHost([
+                    Step(OPENSEARCH_SERVICE_NAME, "GET", OPENSEARCH_AUTHINFO_PATH,
+                         "Unauthorized\ngideon-status:401\n"),
+                ])
+                result = derivedstores.verify_opensearch_turn_reader(host, RENDERED)
+                self.assertEqual(result, report.Problem(
+                    "the lexical store's turn reader cannot sign in",
+                    f"Run {prefix} index reseed, then run {prefix} apply again.",
+                ))
+                self.assertNotIn(TURN_PASSWORD, repr(result))
 
     def test_other_statuses_use_the_logs_fix_without_decoding_the_body(self) -> None:
         for status, body in (
@@ -736,6 +956,13 @@ class SnapshotAll(unittest.TestCase):
         create_input = host.calls[10][1]
         assert create_input is not None
         self.assertIn('\\"indices\\":\\"*,-.*\\"', create_input)
+
+        lexical = FakeHost([step for step in steps if step.service == OPENSEARCH_SERVICE_NAME])
+        times = iter((20.0, 25.5))
+        self.assertEqual(derivedstores.snapshot_opensearch(
+            lexical, RENDERED, NOW, lambda: next(times),
+        ), result[1])
+        self.assertEqual(lexical.steps, [])
 
     def test_refused_qdrant_snapshot_never_runs_cleanup_or_next_store(self) -> None:
         host = FakeHost(
@@ -991,6 +1218,13 @@ class RecoverAll(unittest.TestCase):
             "qdrant": {"names": ["a", "b"], "seconds": 2.25},
             "opensearch": {"names": ["a", "z"], "seconds": 3.5},
         })
+
+        lexical = FakeHost([step for step in steps if step.service == OPENSEARCH_SERVICE_NAME])
+        times = iter((20.0, 23.5))
+        self.assertEqual(derivedstores.recover_opensearch(
+            lexical, RENDERED, lambda: next(times),
+        ), result[1])
+        self.assertEqual(lexical.steps, [])
 
     def test_an_unusable_newer_snapshot_never_costs_a_live_index(self) -> None:
         repository = f"/_snapshot/{OPENSEARCH_REPOSITORY}"

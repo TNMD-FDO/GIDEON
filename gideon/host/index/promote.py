@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from gideon.host import backuplock, report, secrets, stack
+from gideon.host import backuplock, derivedstores, report, secrets, stack
 from gideon.host.index import (
     aliases,
     build,
@@ -173,6 +173,9 @@ def run_index_promote(
                     "a corpus command is already running in this process",
                     f"Wait, then run {report.command(command_path)} again.",
                 ), command_path)
+            reseed_problem = derivedstores.unfinished_reseed(io, command_path=command_path)
+            if reseed_problem is not None:
+                return _refuse(active_stage, reseed_problem, command_path)
             lock_detail = claim.detail
         for prefix, subject in lexical.JOB_SUBJECTS.items():
             job = lexical.live_job(io, rendered_dir, f"{prefix}{name}", prefix=prefix, command_path=command_path)

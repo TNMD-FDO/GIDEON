@@ -51,10 +51,12 @@ from gideon.host.render.ci import (
     EMBED_RELAY_SERVICE_NAME,
     RECORD_RELAY_SERVICE_NAME,
     RELAY_SERVICE_NAME,
+    RERANK_RELAY_SERVICE_NAME,
     ci_compose_document,
     ci_env_file,
     ci_instruction,
     ci_manifest,
+    ci_relays,
 )
 from gideon.host.render.command import load_render_inputs
 from gideon.host.render.compose import (
@@ -88,9 +90,6 @@ CI_SERVICES: Final[tuple[str, ...]] = (
     OPENSEARCH_SERVICE_NAME,
     API_SERVICE_NAME,
     WORKER_SERVICE_NAME,
-    RELAY_SERVICE_NAME,
-    RECORD_RELAY_SERVICE_NAME,
-    EMBED_RELAY_SERVICE_NAME,
 )
 _ROOT_FIX: Final = "Run sudo python3 -m tools.cistack <up|smoke|down|status>, then retry."
 _UP_ROOT_FIX: Final = "Run sudo python3 -m tools.cistack up, then retry."
@@ -608,6 +607,7 @@ def _manifest_stage(
 def _verify_stage(
     ci_stack: CiStack,
     io: Host,
+    inputs: render.RenderInputs,
     *,
     client_factory: Callable[..., owui.Client],
     sleep: Callable[[float], None],
@@ -615,7 +615,7 @@ def _verify_stage(
     ready, detail, service = apply.wait_for_services(
         io,
         ci_stack.project_dir,
-        CI_SERVICES,
+        (*CI_SERVICES, *(row.service_name for row in ci_relays(inputs))),
         sleep,
         exact=True,
         require_healthy=True,
@@ -714,6 +714,7 @@ def _up_stages(
     verify_result = _verify_stage(
         ci_stack,
         io,
+        inputs,
         client_factory=factory,
         sleep=sleep,
     )
@@ -999,6 +1000,12 @@ def status(ci_stack: CiStack, io: Host) -> int:
         return 1
     preconditions = StageResult("preconditions", True, "CI project is available" if present else "CI project is absent", "")
     print_stage(preconditions)
+    # The document is read before Compose is asked, since Compose cannot read
+    # an invalid one either and its logs fix would name the same file.
+    declared = stack.declared_services(io, ci_stack.project_dir) if present else ()
+    if isinstance(declared, Problem):
+        print_stage(StageResult("services", False, declared.problem, _UP_ROOT_FIX))
+        return 1
     if not present:
         services_result = StageResult("services", True, "CI stack is down", "")
     else:
@@ -1026,7 +1033,10 @@ def status(ci_stack: CiStack, io: Host) -> int:
         (RELAY_SERVICE_NAME, INTEGRATION_NETWORK_NAME),
         (RECORD_RELAY_SERVICE_NAME, INTERNAL_NETWORK_NAME),
         (EMBED_RELAY_SERVICE_NAME, INTERNAL_NETWORK_NAME),
+        (RERANK_RELAY_SERVICE_NAME, INTERNAL_NETWORK_NAME),
     ):
+        if service not in declared:
+            continue
         attached = _relay_attached(io, service, network)
         if isinstance(attached, str):
             print_stage(StageResult("relay", False, attached, _NETWORK_FIX))
@@ -1034,7 +1044,10 @@ def status(ci_stack: CiStack, io: Host) -> int:
         any_attached = any_attached or attached[0]
         details.append(attached[1])
     relay_result = StageResult(
-        "relay", True, "; ".join(details) + (_RELAY_REMINDER if any_attached else ""), "",
+        "relay",
+        True,
+        ("; ".join(details) or "no relay is declared") + (_RELAY_REMINDER if any_attached else ""),
+        "",
     )
     print_stage(relay_result)
     return int(not relay_result.ok)

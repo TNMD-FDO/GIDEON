@@ -53,7 +53,8 @@ class QueryPlan(unittest.TestCase):
         fixture = turn_fixture("query-plan.json")
         _, shown = plan.plan_messages(fixture["history"], fixture["message"])
         reply = (FIXTURES / "plan-completion.json").read_bytes()
-        expected = json.loads(json.loads(reply)["choices"][0]["message"]["content"])
+        envelope = json.loads(reply)
+        expected = json.loads(envelope["choices"][0]["message"]["content"])
 
         outcome = plan.read_plan(reply, shown, fixture["message"])
 
@@ -64,6 +65,7 @@ class QueryPlan(unittest.TestCase):
         self.assertEqual(outcome.case_names, tuple(expected["case_names"]))
         self.assertEqual(outcome.case_names_dropped, 0)
         self.assertEqual(outcome.history_messages, len(shown))
+        self.assertEqual(outcome.completion_tokens, envelope["usage"]["completion_tokens"])
 
     def test_imports_are_standard_library_or_turn_config(self) -> None:
         assert plan.__file__ is not None
@@ -76,6 +78,35 @@ class QueryPlan(unittest.TestCase):
                         self.assertTrue(
                             target.partition(".")[0] in sys.stdlib_module_names or target == "gideon.turn.config",
                         )
+
+
+class CaseNameOccurrences(unittest.TestCase):
+    """The verbatim rule finds original message spans for caption objects."""
+
+    def test_occurrences_fold_case_and_spacing_and_keep_code_point_offsets(self) -> None:
+        name = "Strasse v. Moonbell"
+        spellings = ("Straße\t v.\nMoonbell", "STRASSE V. MOONBELL", "strasse v.  moonbell")
+        for count in (2, 3):
+            with self.subTest(count=count):
+                typed = spellings[:count]
+                message = "[FICTIONAL TEST ONLY] ⚖️ " + "; ".join(f"({span})" for span in typed)
+                spans = plan.case_name_occurrences(message, name)
+                starts = tuple(message.index(span) for span in typed)
+                self.assertEqual(spans, tuple((start, start + len(span)) for start, span in zip(starts, typed, strict=True)))
+                self.assertTrue(tuple(message[start:end] for start, end in spans) == typed)
+
+    def test_occurrences_resume_after_each_match(self) -> None:
+        name = "Moonbell Moonbell"
+        prefix = "[FICTIONAL TEST ONLY] "
+        message = f"{prefix}{name} Moonbell; {name}"
+        first, last = len(prefix), message.rindex(name)
+        self.assertEqual(plan.case_name_occurrences(message, name), ((first, first + len(name)), (last, len(message))))
+
+    def test_embedded_and_absent_names_have_no_occurrences(self) -> None:
+        message = "[FICTIONAL TEST ONLY] Bellamy met Paperwharf."
+        for name in ("Bell", "Moonbell"):
+            with self.subTest(name=name):
+                self.assertEqual(plan.case_name_occurrences(message, name), ())
 
 
 class PlanReply(unittest.TestCase):
@@ -91,6 +122,25 @@ class PlanReply(unittest.TestCase):
     def with_content(self, content: object) -> bytes:
         choice = {**self.choice, "message": {**self.choice["message"], "content": content}}
         return json.dumps({**self.completion, "choices": [choice]}).encode()
+
+    def test_missing_or_malformed_completion_token_counts_keep_the_plan(self) -> None:
+        no_usage = {key: value for key, value in self.completion.items() if key != "usage"}
+        cases = (
+            ("no usage", no_usage, None),
+            ("no count", {**no_usage, "usage": {}}, None),
+            ("negative", {**no_usage, "usage": {"completion_tokens": -1}}, None),
+            ("float", {**no_usage, "usage": {"completion_tokens": 4.0}}, None),
+            ("boolean", {**no_usage, "usage": {"completion_tokens": True}}, None),
+            ("string", {**no_usage, "usage": {"completion_tokens": "4"}}, None),
+            ("zero", {**no_usage, "usage": {"completion_tokens": 0}}, 0),
+        )
+        for label, completion, expected in cases:
+            with self.subTest(label=label):
+                outcome = plan.read_plan(json.dumps(completion).encode(), self.shown, self.message)
+                assert isinstance(outcome, plan.QueryPlan)
+                self.assertEqual(outcome.completion_tokens, expected)
+                self.assertEqual(outcome.intent, self.document["intent"])
+                self.assertEqual(outcome.sub_queries, tuple(self.document["sub_queries"]))
 
     def test_unreadable_completion_shapes(self) -> None:
         no_content = dict(self.choice["message"])

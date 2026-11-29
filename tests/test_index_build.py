@@ -40,6 +40,7 @@ from gideon.cli import build_parser
 from gideon.host import (
     backuplock,
     caselaw,
+    derivedstores,
     models,
     report,
     secrets,
@@ -318,6 +319,8 @@ class Build(unittest.TestCase):
         label = self.fixture.labels[0]
         base = self.inputs(label)
         selection = self.sample_inputs()
+        marker = derivedstores.OPENSEARCH_RESEED_DISCARD
+        self.host.reseed_entries.append(marker.name)
         self.host.smoke_row = None
         self.host.caselaw_anchor_counts = {
             court: {"ready": 1, "anchored": 1, "by_text_source": {
@@ -327,6 +330,8 @@ class Build(unittest.TestCase):
         production_rows = copy.deepcopy(self.host.record_rows)
         code, out, err = self.run_build(label, sample=selection)
         self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(self.host.reseed_lock_reads, [])
+        self.assertEqual(self.host.reseed_entries, [marker.name])
         self.assertEqual(self.host.lock_paths, [backuplock.ENGINE_LOCK.path])
         self.assertEqual((self.host.engine_holder, self.host.engine_releases, self.host.lock_releases), (None, 1, 0))
         self.assertEqual(self.host.record_rows, production_rows)
@@ -394,6 +399,28 @@ class Build(unittest.TestCase):
         self.assertEqual(len(reads), 1)
         self.assertEqual(reads[0][0], RENDERED)
         self.assertIn(worker.bind("v_label", label), reads[0][1])
+
+    def test_unfinished_reseed_refuses_production_build_under_the_corpus_lock(self) -> None:
+        marker = derivedstores.OPENSEARCH_RESEED_DISCARD
+        self.host.reseed_entries.append(marker.name)
+        self.host.health[OPENSEARCH_SERVICE_NAME] = "unhealthy"
+        label = self.fixture.labels[0]
+        before = copy.deepcopy(self.host.record_rows)
+
+        code, out, err = self.run_build(label)
+
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertIn(f"preconditions: refuse — an unfinished OpenSearch reseed left {marker}", err)
+        retry = report.command(f"index build {generations.COLLECTIONS[0].name} --lockfile {label}")
+        self.assertIn(f"Run {report.command('index reseed --rollback')}, then run {retry} again.", err)
+        [held] = self.host.reseed_lock_reads
+        assert held is not None
+        self.assertEqual(backuplock.parse(held), backuplock.Record("gideon index build", os.getpid(), NOW))
+        self.assertEqual(self.host.reseed_entries, [marker.name])
+        self.assertEqual(self.host.record_rows, before)
+        self.assertEqual((self.host.generations, self.host.deferred, self.host.reports, self.host.seed_writes), ({}, [], [], []))
+        self.assertIsNone(self.host.lock_holder)
+        self.assertEqual(self.host.lock_releases, 1)
 
     def test_sample_records_sorted_gold_before_jobs_and_a_larger_refill_adds_to_it(self) -> None:
         label = self.fixture.labels[0]

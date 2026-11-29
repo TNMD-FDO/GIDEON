@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import yaml  # type: ignore[import-untyped]
 from regenerate_render_fixtures import fixture_lockfile_courts
-from test_render import render_templates
+from test_render import render_templates, trial_inputs
 from test_secrets import FakeHost
 
 from gideon.host.cas import ROOT as CAS_ROOT
@@ -75,10 +75,13 @@ from gideon.host.render.ci import (
     RELAY_MEMORY_LIMIT,
     RELAY_SERVICE_NAME,
     RELAY_SOURCE,
+    RERANK_RELAY_SERVICE_NAME,
+    RelayRow,
     ci_compose_document,
     ci_env_file,
     ci_instruction,
     ci_manifest,
+    ci_relays,
 )
 from gideon.host.render.compose import (
     INTERNAL_NETWORK_NAME,
@@ -89,7 +92,6 @@ from gideon.host.render.compose import (
     memory_limit_bytes,
     mounted_secret_names,
     network_name,
-    service_blocks,
     service_names,
 )
 from gideon.host.render.courts import api_courts_text
@@ -100,6 +102,7 @@ from gideon.host.render.engine import (
     ENGINE_SECRET_NAME,
     ENGINE_SERVICE_NAME,
     INTEGRATION_NETWORK_NAME,
+    RERANK,
     RERANK_SECRET_NAME,
 )
 from gideon.host.render.facts import HostFacts
@@ -216,6 +219,7 @@ class Compose(unittest.TestCase):
             RELAY_SERVICE_NAME: RELAY_MEMORY_LIMIT,
             RECORD_RELAY_SERVICE_NAME: RELAY_MEMORY_LIMIT,
             EMBED_RELAY_SERVICE_NAME: RELAY_MEMORY_LIMIT,
+            RERANK_RELAY_SERVICE_NAME: RELAY_MEMORY_LIMIT,
         }
         for name, limit in expected.items():
             with self.subTest(service=name):
@@ -348,7 +352,7 @@ class Compose(unittest.TestCase):
             f"-Xms{heap}m -Xmx{heap}m -XX:-HeapDumpOnOutOfMemoryError",
         )
 
-    def test_has_the_nine_isolated_services_and_expected_networks(self) -> None:
+    def test_has_the_ten_isolated_services_and_expected_networks(self) -> None:
         render_inputs = inputs()
         document = ci_compose_document(render_inputs)
         self.assertEqual(document["name"], CI_PROJECT)
@@ -365,6 +369,7 @@ class Compose(unittest.TestCase):
                 RELAY_SERVICE_NAME,
                 RECORD_RELAY_SERVICE_NAME,
                 EMBED_RELAY_SERVICE_NAME,
+                RERANK_RELAY_SERVICE_NAME,
             ),
         )
         networks = mapping(document["networks"])
@@ -444,34 +449,54 @@ class Compose(unittest.TestCase):
                          memory_limit_bytes(render_inputs.profile, WORKER_SERVICE_NAME) + SWAP_CEILING_BYTES)
 
     def test_relays_use_their_production_targets_and_only_the_required_networks(self) -> None:
+        """The sibling reaches production services through its relay table."""
+
         render_inputs = inputs()
         document = ci_compose_document(render_inputs)
         services = mapping(document["services"])
         production_services = service_names(render_inputs)
-        for name, host, port, network in (
-            (RELAY_SERVICE_NAME, ENGINE_SERVICE_NAME, ENGINE_PORT, INTEGRATION_NETWORK_NAME),
-            (RECORD_RELAY_SERVICE_NAME, container_name(PostgresService.name), worker.WORKER_DATABASE_PORT, INTERNAL_NETWORK_NAME),
-            (EMBED_RELAY_SERVICE_NAME, container_name(EMBED.service_name), EMBED.port, INTERNAL_NETWORK_NAME),
-        ):
-            with self.subTest(relay=name):
-                relay = mapping(services[name])
-                self.assertEqual(relay["environment"], {"RELAY_TARGET": f"{host}:{port}", "RELAY_PORT": str(port)})
-                self.assertEqual(relay["networks"], [NETWORK_NAME, network])
+        internal_networks = (NETWORK_NAME, INTERNAL_NETWORK_NAME)
+        expected = (
+            RelayRow(
+                RELAY_SERVICE_NAME, ENGINE_SERVICE_NAME, ENGINE_PORT,
+                (NETWORK_NAME, INTEGRATION_NETWORK_NAME),
+            ),
+            RelayRow(
+                RECORD_RELAY_SERVICE_NAME, container_name(PostgresService.name),
+                worker.WORKER_DATABASE_PORT, internal_networks,
+            ),
+            RelayRow(EMBED_RELAY_SERVICE_NAME, container_name(EMBED.service_name), EMBED.port, internal_networks),
+            RelayRow(RERANK_RELAY_SERVICE_NAME, container_name(RERANK.service_name), RERANK.port, internal_networks),
+        )
+        self.assertEqual(ci_relays(render_inputs), expected)
+        for row in expected:
+            with self.subTest(relay=row.service_name):
+                relay = mapping(services[row.service_name])
+                self.assertEqual(relay["environment"], {
+                    "RELAY_TARGET": f"{row.target_host}:{row.target_port}",
+                    "RELAY_PORT": str(row.target_port),
+                })
+                self.assertEqual(relay["networks"], list(row.networks))
                 self.assertEqual(relay["volumes"], [f"{render_inputs.checkout}/{RELAY_SOURCE}:/relay/relay.py:ro"])
                 self.assertNotIn("ports", relay)
                 self.assertNotIn("secrets", relay)
-                self.assertNotIn(name, production_services)
+                self.assertNotIn(row.service_name, production_services)
         internal_joiners = []
         for name, block in services.items():
             networks = mapping(block)["networks"]
             assert isinstance(networks, list)
             if INTERNAL_NETWORK_NAME in networks:
                 internal_joiners.append(name)
-        self.assertEqual(internal_joiners, [RECORD_RELAY_SERVICE_NAME, EMBED_RELAY_SERVICE_NAME])
+        self.assertEqual(
+            internal_joiners,
+            [RECORD_RELAY_SERVICE_NAME, EMBED_RELAY_SERVICE_NAME, RERANK_RELAY_SERVICE_NAME],
+        )
 
     def test_relay_health_requires_both_its_listener_and_target(self) -> None:
         services = mapping(ci_compose_document(inputs())["services"])
-        for name in (RELAY_SERVICE_NAME, RECORD_RELAY_SERVICE_NAME, EMBED_RELAY_SERVICE_NAME):
+        for name in (
+            RELAY_SERVICE_NAME, RECORD_RELAY_SERVICE_NAME, EMBED_RELAY_SERVICE_NAME, RERANK_RELAY_SERVICE_NAME,
+        ):
             relay = mapping(services[name])
             environment = {
                 **mapping(relay["environment"]),
@@ -567,25 +592,28 @@ class Compose(unittest.TestCase):
                 path.startswith(f"{CI_ROOT}/")
                 or path in {
                     f"/etc/gideon/secrets/{name}"
-                    for name in (ENGINE_SECRET_NAME, EMBED_SECRET_NAME, METRICS_SECRET_NAME, TURN_READER_SECRET_NAME)
+                    for name in (
+                        ENGINE_SECRET_NAME, EMBED_SECRET_NAME, RERANK_SECRET_NAME,
+                        METRICS_SECRET_NAME, TURN_READER_SECRET_NAME,
+                    )
                 }
             )
 
-    def test_sibling_api_omits_reranker_settings_and_the_key_mount(self) -> None:
-        base = inputs()
-        production = service_blocks(base)
+    def test_sibling_without_a_reranker_pin_has_three_relays_and_no_reranker_settings(self) -> None:
+        """A sibling follows its profile's reranker membership."""
+
+        base = trial_inputs()
         sibling = ci_compose_document(base)
         sibling_services = mapping(sibling["services"])
-        production_api = mapping(production[API_SERVICE_NAME])
+        expected = (RELAY_SERVICE_NAME, RECORD_RELAY_SERVICE_NAME, EMBED_RELAY_SERVICE_NAME)
+        self.assertEqual(tuple(name for name in sibling_services if name.endswith("-relay")), expected)
+        self.assertEqual(tuple(row.service_name for row in ci_relays(base)), expected)
         api = mapping(sibling_services[API_SERVICE_NAME])
         for name in (API_RERANK_URL_ENV, API_RERANK_KEY_FILE_ENV):
             with self.subTest(variable=name):
-                self.assertIn(name, mapping(production_api["environment"]))
                 self.assertNotIn(name, mapping(api["environment"]))
-        production_secrets = production_api["secrets"]
         sibling_secrets = api["secrets"]
-        assert isinstance(production_secrets, list) and isinstance(sibling_secrets, list)
-        self.assertIn(RERANK_SECRET_NAME, production_secrets)
+        assert isinstance(sibling_secrets, list)
         self.assertNotIn(RERANK_SECRET_NAME, sibling_secrets)
         self.assertNotIn(RERANK_SECRET_NAME, mapping(sibling["secrets"]))
 
@@ -637,26 +665,20 @@ class Compose(unittest.TestCase):
         self.assertEqual(
             environment,
             {
-                **{
-                    name: value for name, value in mapping(definition["environment"]).items()
-                    if name not in (API_RERANK_URL_ENV, API_RERANK_KEY_FILE_ENV)
-                },
+                **mapping(definition["environment"]),
                 API_ENGINE_URL_ENV: f"http://{RELAY_SERVICE_NAME}:{ENGINE_PORT}/v1",
                 API_CORPUS_DATABASE_HOST_ENV: RECORD_RELAY_SERVICE_NAME,
                 API_CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_API_CORPUS_SECRET_NAME}",
                 API_EMBED_URL_ENV: f"http://{EMBED_RELAY_SERVICE_NAME}:{EMBED.port}",
+                API_RERANK_URL_ENV: f"http://{RERANK_RELAY_SERVICE_NAME}:{RERANK.port}",
+                API_RERANK_KEY_FILE_ENV: f"/run/secrets/{RERANK_SECRET_NAME}",
             },
         )
         original_secrets = definition["secrets"]
         assert isinstance(original_secrets, list)
         self.assertIn(OPENSEARCH_TURN_SECRET_NAME, original_secrets)
-        self.assertEqual(
-            api["secrets"],
-            [
-                *(name for name in original_secrets if name != RERANK_SECRET_NAME),
-                CI_API_CORPUS_SECRET_NAME,
-            ],
-        )
+        self.assertIn(RERANK_SECRET_NAME, original_secrets)
+        self.assertEqual(api["secrets"], [*original_secrets, CI_API_CORPUS_SECRET_NAME])
         self.assertEqual(
             relay["environment"],
             {
@@ -690,7 +712,10 @@ class Compose(unittest.TestCase):
                 mapping(services[name])["image"],
                 reference(target, image_pin(render_inputs, name)),
             )
-        for name in (API_SERVICE_NAME, WORKER_SERVICE_NAME, RELAY_SERVICE_NAME, RECORD_RELAY_SERVICE_NAME, EMBED_RELAY_SERVICE_NAME):
+        for name in (
+            API_SERVICE_NAME, WORKER_SERVICE_NAME, RELAY_SERVICE_NAME,
+            RECORD_RELAY_SERVICE_NAME, EMBED_RELAY_SERVICE_NAME, RERANK_RELAY_SERVICE_NAME,
+        ):
             self.assertEqual(
                 mapping(services[name])["image"],
                 reference(target, image_pin(render_inputs, "gideon")),
@@ -745,6 +770,7 @@ class Compose(unittest.TestCase):
         shared = {
             ENGINE_SECRET_NAME: ENGINE_SECRET_NAME,
             EMBED_SECRET_NAME: EMBED_SECRET_NAME,
+            RERANK_SECRET_NAME: RERANK_SECRET_NAME,
             CI_CORPUS_SECRET_NAME: METRICS_SECRET_NAME,
             CI_API_CORPUS_SECRET_NAME: TURN_READER_SECRET_NAME,
         }
@@ -762,6 +788,7 @@ class Compose(unittest.TestCase):
             },
         )
         self.assertIn(ENGINE_SECRET_NAME, names)
+        self.assertIn(RERANK_SECRET_NAME, names)
         self.assertIn(OPENSEARCH_TURN_SECRET_NAME, names)
 
     def test_sibling_mints_its_own_metrics_and_turn_reader_passwords(self) -> None:
@@ -776,7 +803,7 @@ class Compose(unittest.TestCase):
             ):
                 self.assertIn(local, result.created)
                 self.assertIn(f"{CI_SECRETS_DIR}/{local}", host.files)
-            for shared in (ENGINE_SECRET_NAME, EMBED_SECRET_NAME):
+            for shared in (ENGINE_SECRET_NAME, EMBED_SECRET_NAME, RERANK_SECRET_NAME):
                 self.assertIn(shared, CI_SKIPPED_SECRETS)
                 self.assertNotIn(shared, result.created)
                 self.assertNotIn(f"{CI_SECRETS_DIR}/{shared}", host.files)

@@ -29,6 +29,7 @@ from gideon.host import (
     backuproots,
     backupset,
     cas,
+    derivedstores,
     nogpu,
     report,
     restore,
@@ -310,6 +311,8 @@ class FakeHost:
             self.files[backupset.listing_path(backupset.set_dir(LOCAL_SET), STORE_ROOT.name)] = store_listing
         self.secrets_present = secrets_present
         self.locks: dict[str, str] = {}
+        self.reseed_entries: list[str] = []
+        self.reseed_lock_reads: list[set[str]] = []
 
     def _local_path(self, path: str) -> str:
         """Use the local fixture for a fetched set's identical listing."""
@@ -622,6 +625,9 @@ class FakeHost:
 
     def listdir(self, path: PathLike) -> list[str]:
         key = os.fspath(path)
+        if key == os.fspath(derivedstores.OPENSEARCH_RESEED_ASIDE.parent):
+            self.reseed_lock_reads.append(set(self.locks))
+            return list(self.reseed_entries)
         if key == os.path.dirname(backupset.STAGING):
             return list(self.staging_siblings)
         if key == backupset.SETS_DIR:
@@ -971,6 +977,53 @@ class RestoreContracts(RenderedRestoreCase):
         self.assertIn(holder.started.isoformat(), err.getvalue())
         self.assertEqual(fake.calls, [])
         self.assertEqual(fake.locks[backuplock.BACKUP_LOCK.path], stored)
+
+    def test_aside_root_refuses_every_restore_form_before_select(self) -> None:
+        aside = derivedstores.OPENSEARCH_RESEED_ASIDE
+        at = "2026-09-02 10:30:00+00"
+        for source, options, suffix in (
+            ("staging", {}, ""),
+            ("target", {}, ""),
+            ("staging", {"at": at}, f" --at '{at}'"),
+            ("target", {"at": at}, f" --at '{at}'"),
+            ("staging", {"set": LOCAL_SET}, f" --set {LOCAL_SET}"),
+            ("staging", {"archive_end": True}, " --archive-end"),
+        ):
+            with self.subTest(source=source, options=options):
+                fake = make_host(source=source, running=True)
+                fake.reseed_entries.append(aside.name)
+                files = dict(fake.files)
+
+                code, out, err = self.run_restore(fake, **options)
+
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(str(aside), err)
+                self.assertIn(
+                    f"Run {report.command('index reseed --rollback')}, then run "
+                    f"{report.command(f'restore --from {source}{suffix}')} again.",
+                    err,
+                )
+                self.assertEqual(fake.reseed_lock_reads, [{backuplock.BACKUP_LOCK.path}])
+                self.assertEqual(fake.locks, {})
+                self.assertEqual(fake.calls, [])
+                self.assertEqual(fake.events, [])
+                self.assertEqual(fake.files, files)
+                self.assertEqual(fake.reseed_entries, [aside.name])
+
+    def test_discard_root_alone_allows_restore(self) -> None:
+        fake = make_host()
+        fake.files[os.fspath(nogpu.BUILD_BOX_PATH)] = "declared\n"
+        discard = derivedstores.OPENSEARCH_RESEED_DISCARD
+        fake.reseed_entries.append(discard.name)
+
+        code, out, err = self.run_restore(fake)
+
+        self.assertEqual(code, 0, out + err)
+        for name in ("select", "stop", "swap", "stores"):
+            self.assertIn(f"{name}: ok", self._row(out, name))
+        self.assertEqual(fake.reseed_lock_reads, [{backuplock.BACKUP_LOCK.path}])
+        self.assertEqual(fake.reseed_entries, [discard.name])
+        self.assertEqual(fake.locks, {})
 
     def test_staging_restore_verifies_before_down_and_prints_next_steps(self) -> None:
         fake = make_host()

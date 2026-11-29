@@ -46,7 +46,9 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "rrf.k": 60,
     "collapse": "on",
     "boilerplate_weight": 0.5,
-    "query_plan": "off",  # E14 reads the switch; the release turns it on once sub-queries are search legs.
+    # E14's paired plan-on and plan-off reading lost recall@50 with planning on.
+    # The release keeps planning off. An eval override runs the planned legs.
+    "query_plan": "off",
     "rerank.stage1": "off",  # E5 and E22 govern when stage 1 is built.
     "rerank.stage2": "on",  # E22's judgments and the M2 latency reading correct this starting switch.
     "stage2_depth": 40,  # E22 corrects the unpinned depth.

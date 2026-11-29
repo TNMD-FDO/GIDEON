@@ -13,6 +13,7 @@ from gideon.turn.tier import AUTHORITY_TIERS, CONTROLLING_TIERS
 if TYPE_CHECKING:
     from gideon.turn.config import RetrievalConfig
     from gideon.turn.fusion import PoolEntry
+    from gideon.turn.plan import PlanIntent
 
 SupportLevel = Literal["none", "thin", "ok"]
 SUPPORT_LEVELS: Final[tuple[SupportLevel, ...]] = get_args(SupportLevel)
@@ -57,7 +58,7 @@ class FinalSet:
 
 def choose(
     entries: Sequence[PoolEntry], passages: Mapping[str, _PassageMetadata], config: RetrievalConfig,
-    held_chunk_ids: Mapping[int, Set[str]], *, stage_scored: bool,
+    held_chunk_ids: Mapping[int, Set[str]], *, stage_scored: bool, route: PlanIntent | None = None,
 ) -> FinalSet:
     """Select from the candidates whose passages were read.
 
@@ -85,19 +86,26 @@ def choose(
         candidates = eligible
         under_floor.sort(key=lambda entry: (-raw_score(entry), entry.chunk_id))
 
+    cap = config["per_document_cap"]
     exempt_documents: set[str] = set()
-    for held_ids in held_chunk_ids.values():
-        held_documents = Counter(passages[entry.chunk_id].doc_id for entry in candidates if entry.chunk_id in held_ids)
-        if held_documents:
-            # Counter keeps the order of first encounter for equal counts.
-            (document, _), = held_documents.most_common(1)
-            exempt_documents.add(document)
+    if route == "lookup":
+        cap = 0
+        document_cap_exemption = "turn"
+    elif route is None:
+        document_cap_exemption = "cite"
+        for held_ids in held_chunk_ids.values():
+            held_documents = Counter(passages[entry.chunk_id].doc_id for entry in candidates if entry.chunk_id in held_ids)
+            if held_documents:
+                # Counter keeps the order of first encounter for equal counts.
+                (document, _), = held_documents.most_common(1)
+                exempt_documents.add(document)
+    else:
+        document_cap_exemption = "none"
 
     unpinned = [entry for entry in candidates if not entry.pinned]
     if stage_scored:
         unpinned.sort(key=raw_score, reverse=True)
 
-    cap = config["per_document_cap"]
     document_counts: Counter[str] = Counter()
     capped: set[str] = set()
 
@@ -199,6 +207,7 @@ def choose(
         "by_tier": dict(Counter(hit.authority_tier for hit in hits)),
         "tokens": tokens,
         "document_capped": len(capped - chosen),  # A replacement can recover an earlier cap refusal.
+        "document_cap_exemption": document_cap_exemption,
         "exempt_documents": len(exempt_documents),
         "budget_dropped": len(dropped),
         "objects_unseated": sorted(index for index, chunk_id in protected.items() if chunk_id in dropped),

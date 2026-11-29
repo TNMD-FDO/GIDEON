@@ -30,6 +30,7 @@ from gideon.api.upstream import (
     UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS,
     UPSTREAM_READ_TIMEOUT_SECONDS,
 )
+from gideon.casecite.found import CaseCiteExtraction
 from gideon.host.render.api import (
     API_CHAT_HEADER,
     API_USER_EMAIL_HEADER,
@@ -584,7 +585,7 @@ class ApiCompletions(unittest.TestCase):
     ) -> ASGIResponse:
         async def run() -> ASGIResponse:
             # A stub extractor keeps the dev venv's missing eyecite out of the logs counted here.
-            app = create_app(self.settings(), transport=handler, case_extractor=lambda _: ())
+            app = create_app(self.settings(), transport=handler, case_extractor=lambda _: CaseCiteExtraction((), ()))
             async with ASGISession(
                 app, method, path, body, headers, spec_version
             ) as session:

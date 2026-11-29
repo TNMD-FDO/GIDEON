@@ -24,7 +24,15 @@ from test_index_record import LABEL, NAME, RENDERED, SPACE, row_for
 from test_index_report import report_for
 from test_index_treatment import treatment_for
 
-from gideon.host import backuplock, models, report, secrets, stack, worker
+from gideon.host import (
+    backuplock,
+    derivedstores,
+    models,
+    report,
+    secrets,
+    stack,
+    worker,
+)
 from gideon.host.index import buildreport, generations, lexical, promote, record, sample
 from gideon.host.render.ci import CI_ROOT, CI_SECRETS_DIR, CI_STACK, PRODUCTION_STACK
 from gideon.host.render.opensearch import (
@@ -86,6 +94,8 @@ class FakeHost(RealHost):
             self.files[str(Path(CI_SECRETS_DIR) / secret_name)] = f"fictitious-ci-{secret_name}\n"
         self.reads: list[str] = []
         self.locks: dict[str, str] = {}
+        self.reseed_entries: list[str] = []
+        self.reseed_locks: list[set[str]] = []
         self.lock_paths: list[str] = []
         self.releases: list[str] = []
         self.lock_error = False
@@ -100,6 +110,11 @@ class FakeHost(RealHost):
 
     def exists(self, path: PathLike) -> bool:
         return os.fspath(path) in self.files
+
+    def listdir(self, path: PathLike) -> list[str]:
+        assert Path(path) == derivedstores.OPENSEARCH_RESEED_ASIDE.parent
+        self.reseed_locks.append(set(self.locks))
+        return list(self.reseed_entries)
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         key = os.fspath(path)
@@ -670,8 +685,12 @@ class Promote(unittest.TestCase):
 
     def test_sibling_route_uses_its_record_secrets_lock_and_namespace_without_next_line(self) -> None:
         self.host = FakeHost(sibling=True)
+        marker = derivedstores.OPENSEARCH_RESEED_ASIDE
+        self.host.reseed_entries.append(marker.name)
         code, out, err = self.run_promote()
         self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(self.host.reseed_locks, [])
+        self.assertEqual(self.host.reseed_entries, [marker.name])
         self.assertEqual(self.host.lock_paths, [backuplock.ENGINE_LOCK.path])
         self.assertEqual(self.host.releases, [backuplock.ENGINE_LOCK.path])
         self.assertEqual(self.gates[0].stack, CI_STACK)
@@ -687,6 +706,20 @@ class Promote(unittest.TestCase):
         self.assertEqual(self.host.rows[self.host.old].state, "retired")
         self.assertIn("outside every backup set", out)
         self.assertNotIn("Next:", out)
+
+    def test_unfinished_reseed_refuses_promotion_under_the_corpus_lock_before_any_flip(self) -> None:
+        marker = derivedstores.OPENSEARCH_RESEED_ASIDE
+        self.host.reseed_entries.append(marker.name)
+        before = copy.deepcopy((self.host.rows, self.host.targets))
+
+        out = self.refuse("preconditions", f"an unfinished OpenSearch reseed left {marker}")
+
+        retry = report.command(f"index promote {self.host.name}")
+        self.assertIn(f"Run {report.command('index reseed --rollback')}, then run {retry} again.", out)
+        self.assertEqual(self.host.reseed_locks, [{backuplock.CORPUS_LOCK.path}])
+        self.assertEqual(self.host.reseed_entries, [marker.name])
+        self.assertEqual(self.host.calls, [])
+        self.assert_untouched(before)
 
     def test_first_promotion_with_no_live_row_and_absent_aliases(self) -> None:
         del self.host.rows[OLD]

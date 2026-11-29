@@ -177,6 +177,9 @@ def run_index_gc(
                     "a corpus command is already running in this process",
                     f"Wait, then run {report.command(command_path)} again.",
                 ), command_path)
+            reseed_problem = derivedstores.unfinished_reseed(io, command_path=command_path)
+            if reseed_problem is not None:
+                return _refuse(active_stage, reseed_problem, command_path)
             try:
                 backup_lock = backuplock.take(
                     io, command=report.command_name(command_path), now=clock(), lock=backuplock.BACKUP_LOCK,

@@ -1,10 +1,12 @@
 """Pure Compose and Open WebUI artifacts for the standing CI sibling stack.
 
-Relays reach production's model servers and corpus record on their networks.
+Four relays reach production's engine, corpus record, embedder, and reranker
+on their networks. The reranker relay follows the profile's pin.
 """
 
 import hashlib
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 from gideon.host.cas import ROOT as CAS_ROOT
@@ -16,7 +18,6 @@ from gideon.host.render.api import (
     API_CORPUS_PASSWORD_FILE_ENV,
     API_EMBED_URL_ENV,
     API_ENGINE_URL_ENV,
-    API_RERANK_KEY_FILE_ENV,
     API_RERANK_URL_ENV,
     API_SECRET_NAME,
     API_SERVICE_NAME,
@@ -40,6 +41,7 @@ from gideon.host.render.engine import (
     ENGINE_SECRET_NAME,
     ENGINE_SERVICE_NAME,
     INTEGRATION_NETWORK_NAME,
+    RERANK,
     RERANK_SECRET_NAME,
 )
 from gideon.host.render.opensearch import (
@@ -61,6 +63,7 @@ from gideon.host.render.qdrant import (
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME
 from gideon.host.render.services import image_pin
 from gideon.host.render.services.api import ApiService, api_service
+from gideon.host.render.services.model_server import has_reranker
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.opensearch import OpensearchService, opensearch_service
 from gideon.host.render.services.postgres import PostgresService
@@ -93,9 +96,11 @@ CI_CORPUS_SECRET_NAME: Final[str] = "postgres_corpus_password"
 CI_API_CORPUS_SECRET_NAME: Final[str] = "postgres_turn_corpus_password"
 CI_PORT: Final[int] = 18100
 CI_BASE_URL: Final[str] = f"http://127.0.0.1:{CI_PORT}"
+# The sibling's four relays, with the reranker relay present under its pin.
 RELAY_SERVICE_NAME: Final[str] = "engine-relay"
 RECORD_RELAY_SERVICE_NAME: Final[str] = "record-relay"
 EMBED_RELAY_SERVICE_NAME: Final[str] = "embed-relay"
+RERANK_RELAY_SERVICE_NAME: Final[str] = "rerank-relay"
 RELAY_SOURCE: Final[str] = "tools/cistack/relay.py"
 RELAY_CONTAINER_PATH: Final[str] = "/relay/relay.py"
 RELAY_MEMORY_LIMIT: Final[int] = 128 * 1024 * 1024
@@ -153,10 +158,10 @@ CI_SECRET_NAMES: Final[tuple[str, ...]] = (
     API_SECRET_NAME,
     QDRANT_READ_ONLY_SECRET_NAME,
 )
-# The sibling mints its own lexical-store password and transport pair. It skips
-# the two model-server keys it mounts from production by path, the reranker's
-# key, since its API reads no reranker, Grafana's password, and SearXNG's key;
-# the last three have no sibling consumer.
+# The sibling mints its own lexical-store password and transport pair. It
+# skips the three model-server keys, which it mounts from production by path,
+# the reranker's where the profile pins it, and Grafana's password and
+# SearXNG's key, which have no sibling consumer.
 CI_SKIPPED_SECRETS: Final[tuple[str, ...]] = (
     ENGINE_SECRET_NAME,
     EMBED_SECRET_NAME,
@@ -179,6 +184,44 @@ CI_WIPE_PATHS: Final[tuple[str, ...]] = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class RelayRow:
+    """One sibling relay's service name, production endpoint, and networks."""
+
+    service_name: str
+    target_host: str
+    target_port: int
+    networks: tuple[str, ...]
+
+
+def ci_relays(inputs: RenderInputs) -> tuple[RelayRow, ...]:
+    """Return the ordered relay table read by the document and tools.cistack."""
+
+    internal_networks = (NETWORK_NAME, INTERNAL_NETWORK_NAME)
+    rows: tuple[RelayRow, ...] = (
+        RelayRow(
+            RELAY_SERVICE_NAME, ENGINE_SERVICE_NAME,
+            ENGINE_PORT, (NETWORK_NAME, INTEGRATION_NETWORK_NAME),
+        ),
+        RelayRow(
+            RECORD_RELAY_SERVICE_NAME, container_name(PostgresService.name),
+            WORKER_DATABASE_PORT, internal_networks,
+        ),
+        RelayRow(
+            EMBED_RELAY_SERVICE_NAME, container_name(EMBED.service_name),
+            EMBED.port, internal_networks,
+        ),
+    )
+    if has_reranker(inputs.profile, no_gpu=inputs.no_gpu):
+        rows += (
+            RelayRow(
+                RERANK_RELAY_SERVICE_NAME, container_name(RERANK.service_name),
+                RERANK.port, internal_networks,
+            ),
+        )
+    return rows
+
+
 def _relay_base_url() -> str:
     return f"http://{RELAY_SERVICE_NAME}:{ENGINE_PORT}/v1"
 
@@ -187,6 +230,7 @@ def _ci_secret_file(name: str) -> str:
     shared = {
         ENGINE_SECRET_NAME: ENGINE_SECRET_NAME,
         EMBED_SECRET_NAME: EMBED_SECRET_NAME,
+        RERANK_SECRET_NAME: RERANK_SECRET_NAME,
         CI_CORPUS_SECRET_NAME: METRICS_SECRET_NAME,
         CI_API_CORPUS_SECRET_NAME: TURN_READER_SECRET_NAME,
     }
@@ -277,6 +321,10 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         f"{CI_OPENSEARCH_RENDERED_DIR}/security:{OPENSEARCH_SECURITY_PATH}:ro",
     ]
 
+    relays = ci_relays(inputs)
+    rerank_relay = next(
+        (row for row in relays if row.service_name == RERANK_RELAY_SERVICE_NAME), None
+    )
     embed_relay_url = f"http://{EMBED_RELAY_SERVICE_NAME}:{EMBED.port}"
     api = dict(api_service(inputs, target, rendered_root=CI_ROOT))
     api_labels = api["labels"]
@@ -292,24 +340,23 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     }
     api_environment = api["environment"]
     assert isinstance(api_environment, Mapping)
-    # The sibling has no relay to the reranker, so its API starts with
-    # the rerank stage off and needs no reranker key.
-    api["environment"] = {
-        **{
-            name: value for name, value in api_environment.items()
-            if name not in (API_RERANK_URL_ENV, API_RERANK_KEY_FILE_ENV)
-        },
+    environment = {
+        **api_environment,
         API_ENGINE_URL_ENV: _relay_base_url(),
         API_CORPUS_DATABASE_HOST_ENV: RECORD_RELAY_SERVICE_NAME,
         API_CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_API_CORPUS_SECRET_NAME}",
         API_EMBED_URL_ENV: embed_relay_url,
     }
+    # The API builder includes the rerank pair and key mount under the same
+    # profile pin as the relay. The sibling points the URL at that relay.
+    if rerank_relay is not None:
+        environment[API_RERANK_URL_ENV] = (
+            f"http://{rerank_relay.service_name}:{rerank_relay.target_port}"
+        )
+    api["environment"] = environment
     api_secrets = api["secrets"]
     assert isinstance(api_secrets, list)
-    api["secrets"] = [
-        *(name for name in api_secrets if name != RERANK_SECRET_NAME),
-        CI_API_CORPUS_SECRET_NAME,
-    ]
+    api["secrets"] = [*api_secrets, CI_API_CORPUS_SECRET_NAME]
     api["depends_on"] = {
         "postgres": {"condition": "service_healthy"},
         RELAY_SERVICE_NAME: {"condition": "service_started"},
@@ -372,16 +419,10 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
             swap=WorkerService.swap,
         ),
     }
-    services.update((
-        _relay_service(inputs, target, RELAY_SERVICE_NAME, ENGINE_SERVICE_NAME,
-                       ENGINE_PORT, (NETWORK_NAME, INTEGRATION_NETWORK_NAME)),
-        _relay_service(inputs, target, RECORD_RELAY_SERVICE_NAME,
-                       container_name(PostgresService.name), WORKER_DATABASE_PORT,
-                       (NETWORK_NAME, INTERNAL_NETWORK_NAME)),
-        _relay_service(inputs, target, EMBED_RELAY_SERVICE_NAME,
-                       container_name(EMBED.service_name), EMBED.port,
-                       (NETWORK_NAME, INTERNAL_NETWORK_NAME)),
-    ))
+    services.update(
+        _relay_service(inputs, target, row.service_name, row.target_host, row.target_port, row.networks)
+        for row in relays
+    )
 
     secrets = {
         name: {"file": _ci_secret_file(name)} for name in mounted_secret_names(services)

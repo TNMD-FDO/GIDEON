@@ -20,7 +20,7 @@ from test_derivedstores import os_reply, q_reply
 from test_index_record import RENDERED, SPACE, row_for
 
 from gideon.cli import build_parser
-from gideon.host import backuplock, report, secrets, stack, worker
+from gideon.host import backuplock, derivedstores, report, secrets, stack, worker
 from gideon.host.index import gc, generations, lexical, record, sample
 from gideon.host.render.ci import CI_ROOT, CI_SECRETS_DIR, CI_STACK, PRODUCTION_STACK
 from gideon.host.render.opensearch import (
@@ -79,6 +79,8 @@ class FakeHost(RealHost):
         self.euid = 0
         self.reads: list[str] = []
         self.locks: dict[str, str] = {}
+        self.reseed_entries: list[str] = []
+        self.reseed_locks: list[set[str]] = []
         self.lock_paths: list[str] = []
         self.lock_errors: set[str] = set()
         self.releases: list[str] = []
@@ -95,6 +97,11 @@ class FakeHost(RealHost):
 
     def exists(self, path: PathLike) -> bool:
         return os.fspath(path) in self.files
+
+    def listdir(self, path: PathLike) -> list[str]:
+        assert Path(path) == derivedstores.OPENSEARCH_RESEED_ASIDE.parent
+        self.reseed_locks.append(set(self.locks))
+        return list(self.reseed_entries)
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         key = os.fspath(path)
@@ -264,6 +271,28 @@ class Sweep(unittest.TestCase):
 
     def assert_no_deletes(self) -> None:
         self.assertFalse(any(method == "DELETE" for _, method, _, _ in self.host.requests))
+
+    def test_unfinished_reseed_refuses_production_gc_under_corpus_lock_but_passes_the_sibling(self) -> None:
+        marker = derivedstores.OPENSEARCH_RESEED_DISCARD
+        self.host.reseed_entries.append(marker.name)
+        before = copy.deepcopy(self.host.objects)
+
+        out = self.refuse("preconditions", f"an unfinished OpenSearch reseed left {marker}")
+
+        self.assertIn(f"Run {report.command('index reseed --rollback')}, then run {report.command('index gc')} again.", out)
+        self.assertEqual(self.host.reseed_locks, [{backuplock.CORPUS_LOCK.path}])
+        self.assertEqual(self.host.reseed_entries, [marker.name])
+        self.assertEqual(self.host.objects, before)
+        self.assertEqual(self.host.calls, [])
+
+        self.host = FakeHost(sibling=True)
+        self.host.reseed_entries.append(marker.name)
+        code, out, err = self.run_gc()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(self.host.reseed_locks, [])
+        self.assertEqual(self.host.reseed_entries, [marker.name])
+        for objects in self.host.objects.values():
+            self.assertNotIn(self.host.expired, objects)
 
     def test_clock_drops_never_promoted_and_expired_retired_rows_and_reports_the_partition(self) -> None:
         for sibling in (False, True):

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -747,16 +748,22 @@ def wait_for_services(
     exact: bool,
     require_healthy: bool,
     attempts: int = _VERIFY_ATTEMPTS,
+    wait_seconds: float | None = None,
+    fail_on_command_error: bool = False,
 ) -> tuple[bool, str, str]:
     """Poll ``compose ps`` until *expected* services are running (and healthy).
 
     ``exact`` demands the running set equal *expected* (verify's contract);
     otherwise other services are ignored (the store tier is judged alone).
     ``require_healthy`` refuses a service without a healthcheck verdict.
+    ``wait_seconds`` sets the number of attempts from the polling interval.
+    ``fail_on_command_error`` ends the wait on a failed Compose invocation.
     """
 
     if not expected:
         return False, "no services are expected", ""
+    if wait_seconds is not None:
+        attempts = max(1, math.ceil(wait_seconds / _VERIFY_SLEEP_SECONDS))
     last_detail = "service state could not be read"
     last_service = expected[0]
     for attempt in range(attempts):
@@ -766,15 +773,21 @@ def wait_for_services(
                     rendered_dir, "ps", "--all", "--format", _PS_FORMAT
                 )
             )
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            if not fail_on_command_error and not isinstance(exc, OSError):
+                raise
             ready = False
             detail = f"Compose service check failed: {exc}"
             service = expected[0]
+            if fail_on_command_error:
+                return False, detail, service
         else:
             if result.returncode != 0:
                 ready = False
                 detail = f"Compose service check failed: {command_detail(result)}"
                 service = expected[0]
+                if fail_on_command_error:
+                    return False, f"{detail} (exit {result.returncode})", service
             else:
                 rows = stack.parse_ps(result.stdout)
                 if rows is None:
@@ -808,7 +821,7 @@ def wait_for_store_tier(
         sleep,
         exact=False,
         require_healthy=True,
-        attempts=math.ceil(STORE_TIER_WAIT_SECONDS / _VERIFY_SLEEP_SECONDS),
+        wait_seconds=STORE_TIER_WAIT_SECONDS,
     )
 
 
@@ -1468,8 +1481,6 @@ def run_apply(
         f"{preconditions_result.detail}; {lock_claim.detail}",
         preconditions_result.fix,
     )
-    print_stage(preconditions_result)
-
     checkout = Path(__file__).parents[2] if root is None else Path(root)
     actual_lock = checkout / "host.lock" if lock_path is None else lock_path
     actual_images = checkout / "images.lock" if images_path is None else images_path
@@ -1496,6 +1507,11 @@ def run_apply(
         return StageResult(row.name, row.ok, f"{row.detail} (disrupted services: {', '.join(disrupted)})", row.fix)
 
     try:
+        problem = derivedstores.unfinished_reseed(io, command_path="apply")
+        if problem is not None:
+            print_stage(StageResult("preconditions", False, problem.problem, problem.fix))
+            return 1
+        print_stage(preconditions_result)
         return converge(
             io,
             rendered_dir=rendered_dir,

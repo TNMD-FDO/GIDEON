@@ -9,6 +9,7 @@ from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_confi
 from gideon.turn.finalset import choose
 from gideon.turn.fusion import PoolEntry
 from gideon.turn.passages import Passage
+from gideon.turn.plan import PlanIntent
 
 
 def entry(
@@ -56,7 +57,7 @@ class FinalSet(unittest.TestCase):
         self.assertEqual(result.counts, {
             "candidates": len(entries), "size": limit, "pinned": 0, "by_tier": {"persuasive": limit},
             "tokens": sum(passages[item.chunk_id].token_count for item in expected),
-            "controlling_seated": 0, "document_capped": 0, "exempt_documents": 0,
+            "controlling_seated": 0, "document_capped": 0, "document_cap_exemption": "cite", "exempt_documents": 0,
             "budget_dropped": 0, "objects_unseated": [],
             "floor": floor, "floor_dropped": 0, "best_under_floor": None,
         })
@@ -84,7 +85,8 @@ class FinalSet(unittest.TestCase):
         self.assertEqual(result.floor_dropped, (tied.chunk_id, home.chunk_id, weakest.chunk_id))
         self.assertEqual(result.counts, {
             "candidates": len(entries), "size": 2, "pinned": 0, "controlling_seated": 0, "by_tier": {"persuasive": 2},
-            "tokens": config["context_budget_tokens"], "document_capped": 1, "exempt_documents": 0,
+            "tokens": config["context_budget_tokens"], "document_capped": 1, "document_cap_exemption": "cite",
+            "exempt_documents": 0,
             "budget_dropped": 0, "objects_unseated": [],
             "floor": floor, "floor_dropped": 3, "best_under_floor": tied.stage2_score,
         })
@@ -202,6 +204,38 @@ class FinalSet(unittest.TestCase):
                 self.assertEqual(result.counts["exempt_documents"], exemptions)
                 self.assertEqual(result.counts["document_capped"], capped)
 
+    def test_route_controls_document_exemptions_and_the_cap_counts_only_unpinned_hits(self) -> None:
+        cap = 3
+        pin = entry("fixture-pin", 1, 1.0, pinned=True)
+        cited = [entry(f"fixture-cited-{rank}", rank, 1 / rank) for rank in range(2, cap + 3)]
+        other = [entry(f"fixture-other-{rank}", rank, 1 / rank) for rank in range(cap + 3, 2 * cap + 4)]
+        entries = [pin, *cited, *other]
+        passages = documents(entries, {
+            **dict.fromkeys((item.chunk_id for item in [pin, *cited]), "fixture-cited-opinion"),
+            **dict.fromkeys((item.chunk_id for item in other), "fixture-other-opinion"),
+        })
+        config = config_for({
+            "per_document_cap": cap, "final_k": len(cited) + len(other),
+            "final_reserved_controlling": 0, "abstention.floor": 0,
+        }, stage_scored=True)
+        held = {0: {pin.chunk_id}}
+        capped_hits = [pin, *cited[:cap], *other[:cap]]
+        cases: tuple[tuple[PlanIntent | None, list[PoolEntry], str, int, int], ...] = (
+            ("lookup", entries, "turn", 0, 0),
+            (None, [pin, *cited, *other[:cap]], "cite", 1, 1),
+            ("doctrinal", capped_hits, "none", 0, 2),
+            ("standard", capped_hits, "none", 0, 2),
+            ("existence", capped_hits, "none", 0, 2),
+        )
+        for route, kept, rule, exempt_documents, document_capped in cases:
+            with self.subTest(route=route):
+                result = choose(entries, passages, config, held, stage_scored=True, route=route)
+                self.assertEqual([hit.chunk_id for hit in result.hits], [item.chunk_id for item in kept])
+                self.assertEqual(result.hits[0].seat, "pin")
+                self.assertEqual(result.counts["document_cap_exemption"], rule)
+                self.assertEqual(result.counts["exempt_documents"], exempt_documents)
+                self.assertEqual(result.counts["document_capped"], document_capped)
+
     def test_controlling_seats_displace_the_lowest_unpinned_hits_and_admit_state_home(self) -> None:
         pin = entry("fixture-pin", 1, 1.0, pinned=True, tier="scotus")
         best = entry("fixture-best", 2, 0.9)
@@ -250,6 +284,13 @@ class FinalSet(unittest.TestCase):
             blocked.chunk_id: "controlling", from_same_doc.chunk_id: "controlling", from_new_doc.chunk_id: "controlling",
         })
         self.assertEqual(result.counts["document_capped"], 0)
+
+        lookup = choose(entries, passages, config, {}, stage_scored=True, route="lookup")
+        self.assertEqual({hit.chunk_id: hit.seat for hit in lookup.hits}, {
+            best.chunk_id: "score", blocked.chunk_id: "controlling", from_same_doc.chunk_id: "controlling",
+        })
+        self.assertEqual(lookup.counts["document_cap_exemption"], "turn")
+        self.assertEqual(lookup.counts["document_capped"], 0)
 
     def test_circuit_split_keeps_the_out_of_circuit_hits_that_outrank_marginal_home_hits(self) -> None:
         config = config_for(stage_scored=True)
@@ -388,7 +429,8 @@ class FinalSet(unittest.TestCase):
                     "by_tier": {tier: sum(item.authority_tier == tier for item in expected)
                                 for tier in {item.authority_tier for item in expected}},
                     "tokens": sum(passages[item.chunk_id].token_count for item in expected),
-                    "document_capped": 0, "exempt_documents": 0, "budget_dropped": dropped, "objects_unseated": [],
+                    "document_capped": 0, "document_cap_exemption": "cite", "exempt_documents": 0,
+                    "budget_dropped": dropped, "objects_unseated": [],
                     "floor": config["abstention.floor"], "floor_dropped": 0, "best_under_floor": None,
                 })
                 self.assertEqual(result.support_level, level)

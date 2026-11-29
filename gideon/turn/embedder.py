@@ -1,4 +1,4 @@
-"""Read the served embedder's repository and embed a query in the release space."""
+"""Read the served embedder's repository and embed texts in the release space."""
 
 import asyncio
 import math
@@ -29,10 +29,10 @@ class EmbeddingSpace:
 
 @dataclass(frozen=True, slots=True)
 class EmbeddedQuery:
-    """The repository found in the listing and the query's vector."""
+    """The repository found in the listing and the vectors in input order."""
 
     repository: str | None
-    vector: tuple[float, ...]
+    vectors: tuple[tuple[float, ...], ...]
 
 
 def check_space(space: EmbeddingSpace, generation_space: str, query: EmbeddedQuery) -> ReasonWord | None:
@@ -44,7 +44,7 @@ def check_space(space: EmbeddingSpace, generation_space: str, query: EmbeddedQue
         return "listing"
     if query.repository != space.repository:
         return "repository"
-    if len(query.vector) != space.width:
+    if not query.vectors or any(len(vector) != space.width for vector in query.vectors):
         return "width"
     return None
 
@@ -62,16 +62,21 @@ def listing_repository(reply: object, served_name: str) -> str | None:
     return root if isinstance(root, str) and root.strip() else None
 
 
-def parse_embedding(reply: object) -> tuple[float, ...]:
-    """Decode exactly one nonempty vector of finite numbers."""
+def parse_embedding(reply: object, expected_count: int) -> tuple[tuple[float, ...], ...]:
+    """Decode one nonempty vector of finite numbers per input, in input order."""
 
     items = reply.get("data") if isinstance(reply, dict) else None
-    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+    if not isinstance(items, list) or len(items) != expected_count:
         raise TurnFailure(State.EMBEDDER_UNAVAILABLE)
-    components = items[0].get("embedding")
-    if not isinstance(components, list) or not components:
-        raise TurnFailure(State.EMBEDDER_UNAVAILABLE)
-    return _finite_vector(components)
+    vectors = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict) or type(item.get("index")) is not int or item["index"] != index:
+            raise TurnFailure(State.EMBEDDER_UNAVAILABLE)
+        components = item.get("embedding")
+        if not isinstance(components, list) or not components:
+            raise TurnFailure(State.EMBEDDER_UNAVAILABLE)
+        vectors.append(_finite_vector(components))
+    return tuple(vectors)
 
 
 def _finite_vector(components: Sequence[object]) -> tuple[float, ...]:
@@ -114,22 +119,22 @@ async def _list_repository(client: httpx.AsyncClient, headers: dict[str, str], s
 
 
 async def _embed(
-    client: httpx.AsyncClient, headers: dict[str, str], space: EmbeddingSpace, message: str,
-) -> tuple[float, ...]:
+    client: httpx.AsyncClient, headers: dict[str, str], space: EmbeddingSpace, texts: Sequence[str],
+) -> tuple[tuple[float, ...], ...]:
     response = await client.post("/v1/embeddings", headers=headers, json={
         "model": space.served_name,
-        "input": [instructed(message)],
+        "input": [instructed(text) for text in texts],
         "dimensions": space.width,
     })
     if response.status_code == HTTPStatus.BAD_REQUEST and outside_window(_json(response)):
         raise TurnFailure(State.MESSAGE_OUTSIDE_WINDOW)
     if response.status_code != HTTPStatus.OK:
         raise TurnFailure(State.EMBEDDER_UNAVAILABLE)
-    return parse_embedding(_json(response))
+    return parse_embedding(_json(response), len(texts))
 
 
 async def embed_query(
-    client: httpx.AsyncClient, key_file: Path, space: EmbeddingSpace, message: str, *,
+    client: httpx.AsyncClient, key_file: Path, space: EmbeddingSpace, texts: Sequence[str], *,
     timeout: float = EMBED_TIMEOUT_SECONDS,
 ) -> EmbeddedQuery:
     """Read the mounted key once and issue the listing and embedding requests together."""
@@ -140,7 +145,7 @@ async def embed_query(
             raise TurnFailure(State.EMBEDDER_UNAVAILABLE)
         headers = {"Authorization": f"Bearer {key}"}
         listing = asyncio.create_task(_list_repository(client, headers, space.served_name))
-        embedding = asyncio.create_task(_embed(client, headers, space, message))
+        embedding = asyncio.create_task(_embed(client, headers, space, texts))
         try:
             async with asyncio.timeout(timeout):
                 repository = await listing
@@ -148,7 +153,7 @@ async def embed_query(
                 # answers, so its request is cancelled rather than awaited.
                 if repository != space.repository:
                     return EmbeddedQuery(repository, ())
-                vector = await embedding
+                vectors = await embedding
         finally:
             for task in (listing, embedding):
                 if not task.done():
@@ -158,4 +163,4 @@ async def embed_query(
         raise TurnFailure(State.RETRIEVAL_TIMEOUT, "embedding") from None
     except (OSError, UnicodeError, httpx.RequestError):
         raise TurnFailure(State.EMBEDDER_UNAVAILABLE) from None
-    return EmbeddedQuery(repository, vector)
+    return EmbeddedQuery(repository, vectors)

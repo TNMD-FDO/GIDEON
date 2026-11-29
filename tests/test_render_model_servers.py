@@ -87,6 +87,8 @@ class Family(unittest.TestCase):
         self.assertFalse(EMBED.joins_integration_network)
         self.assertFalse(GENERATOR.joins_internal_network)
         self.assertTrue(EMBED.joins_internal_network)
+        self.assertFalse(RERANK.joins_integration_network)
+        self.assertTrue(RERANK.joins_internal_network)
         for field in ("role", "service_name", "secret_name", "job_name", "words"):
             with self.subTest(field=field):
                 values = [getattr(member, field) for member in MODEL_SERVERS]
@@ -150,7 +152,7 @@ class RerankRender(unittest.TestCase):
                 device = f"nvidia.com/gpu={base.facts.gpu_uuids[1]}"
                 self.assertEqual(block["devices"], [device])
                 self.assertNotIn("ports", block)
-                self.assertEqual(block["networks"], ["gideon"])
+                self.assertEqual(block["networks"], ["gideon", INTERNAL_NETWORK_NAME])
                 self.assertEqual(
                     block["volumes"],
                     [

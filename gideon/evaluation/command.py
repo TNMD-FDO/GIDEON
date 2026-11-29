@@ -1166,18 +1166,16 @@ def _prepare_research(
             retry = report.command(request_with_file.retry_command(slice_spec=slice_spec, flags=flags))
             fix = f"Run {promote}, then retry, or score a ranked file with {retry}."
         return Problem(f"generation {resolved.name} is {resolved.state} and /turn requires a live generation", fix)
-    # The CI sibling reaches no reranker, so its turns run the stage off. The
-    # no-GPU marker was refused above, so production's membership is the profile's.
-    reranker = False
-    if request.paths.name == PRODUCTION_STACK:
-        loaded_models = models.load_models_lock(seams.models_path, host=seams.host)
-        if loaded_models.errors:
-            return Problem(models.render_errors(loaded_models.errors), loaded_models.errors[0].fix)
-        assert loaded_models.lock is not None
-        profile = models.select_profile(loaded_models.lock, profile_name)
-        if isinstance(profile, Problem):
-            return profile
-        reranker = has_reranker(profile, no_gpu=False)
+    # The sibling renders from the same site file and models lock as production,
+    # so the profile's reranker pin determines membership on both stacks.
+    loaded_models = models.load_models_lock(seams.models_path, host=seams.host)
+    if loaded_models.errors:
+        return Problem(models.render_errors(loaded_models.errors), loaded_models.errors[0].fix)
+    assert loaded_models.lock is not None
+    profile = models.select_profile(loaded_models.lock, profile_name)
+    if isinstance(profile, Problem):
+        return profile
+    reranker = has_reranker(profile, no_gpu=False)
     expected_hash = baselines.expected_config_hash(retrieval_overrides, reranker=reranker)
     if isinstance(expected_hash, Problem):
         return expected_hash

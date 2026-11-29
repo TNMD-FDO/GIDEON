@@ -1,7 +1,8 @@
 """Build the bounded query plan request and read the engine's reply."""
 
 import json
-from collections.abc import Sequence
+from bisect import bisect_right
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import ClassVar, Final, Literal, cast, get_args
 
@@ -12,19 +13,19 @@ type PlanInvalidDetail = Literal[
     "case_name_count", "case_name_length", "type",
 ]
 
-PLAN_VERSION: Final = "query-plan@1"
+PLAN_VERSION: Final = "query-plan@2"
 PLAN_INTENTS: Final[tuple[PlanIntent, ...]] = get_args(PlanIntent.__value__)
 
 PLAN_TIMEOUT_SECONDS: Final = 4  # E14 and E15's latency reading.
-PLAN_MAX_TOKENS: Final = 600  # E15's latency reading corrects the token bound.
+PLAN_MAX_TOKENS: Final = 160  # E15: the legs-live reading's plans used at most 138 completion tokens.
 PLAN_HISTORY_LIMIT: Final = 6  # E14 reads the starting window of earlier user messages.
 PLAN_MIN_SUB_QUERIES: Final = 1  # exempt: a plan supplies at least one search query.
 PLAN_MAX_SUB_QUERIES: Final = 4  # E16 compares the sub-query cap.
 PLAN_SUB_QUERY_MIN_CHARS: Final = 1  # exempt: a search query has text.
+PLAN_SUB_QUERY_MAX_CHARS: Final = 170  # E15: the legs-live reading's longest sub-query held 168 characters.
 
 # exempt: request bounds corrected by the fallback reading.
 PLAN_HISTORY_MAX_CHARS: Final = 12_000
-PLAN_SUB_QUERY_MAX_CHARS: Final = 300
 PLAN_MAX_CASE_NAMES: Final = 8
 PLAN_CASE_NAME_MAX_CHARS: Final = 120
 
@@ -51,7 +52,7 @@ PLAN_SCHEMA: Final[dict[str, object]] = {
 PLAN_SYSTEM: Final = (
     "Prepare a search plan for the current message. Use earlier messages only to resolve what the current "
     "message refers to. Write one to four search queries. Each query must make sense on its own and include "
-    "the context it needs.\n\n"
+    "the context it needs. Keep each query short, a phrase of its key terms rather than a full sentence.\n\n"
     "Choose lookup when the user wants a specific case or other authority. Choose doctrinal when the user "
     "asks how the law applies to an issue or set of facts. Choose standard when the user asks for the governing "
     "test, rule, or standard of review. Choose existence when the user asks whether any authority has addressed "
@@ -66,7 +67,7 @@ _CURRENT_MESSAGE_LABEL: Final = "Current user message:"
 
 @dataclass(frozen=True, slots=True)
 class QueryPlan:
-    """The selected intent and search text, with counts of dropped names and shown history."""
+    """The selected intent and search text, with counts for the plan summary."""
 
     mode: ClassVar[Literal["on"]] = "on"
     intent: PlanIntent
@@ -74,6 +75,7 @@ class QueryPlan:
     case_names: tuple[str, ...] = field(repr=False)
     case_names_dropped: int
     history_messages: int
+    completion_tokens: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,16 +194,25 @@ def _fold_with_offsets(message: str) -> tuple[str, list[int]]:
     return "".join(pieces), offsets
 
 
-def _verbatim_span(name: str, messages: Sequence[tuple[str, str, list[int]]]) -> str | None:
+def _verbatim_offsets(name: str, folded: str, offsets: Sequence[int]) -> Iterator[tuple[int, int]]:
     if not name:
-        return None
+        return
+    cursor = 0
+    while (start := folded.find(name, cursor)) != -1:
+        end = start + len(name)
+        if (start == 0 or not folded[start - 1].isalnum()) and (end == len(folded) or not folded[end].isalnum()):
+            yield offsets[start], offsets[end - 1] + 1
+            # Resume after the original span if its last character expanded during folding.
+            cursor = bisect_right(offsets, offsets[end - 1], lo=end)
+        else:
+            cursor = start + 1
+
+
+def _verbatim_span(name: str, messages: Sequence[tuple[str, str, list[int]]]) -> str | None:
     for original, folded, offsets in messages:
-        start = folded.find(name)
-        while start != -1:
-            end = start + len(name)
-            if (start == 0 or not folded[start - 1].isalnum()) and (end == len(folded) or not folded[end].isalnum()):
-                return original[offsets[start]:offsets[end - 1] + 1]
-            start = folded.find(name, start + 1)
+        if (span := next(_verbatim_offsets(name, folded, offsets), None)) is not None:
+            start, end = span
+            return original[start:end]
     return None
 
 
@@ -218,6 +229,12 @@ def _guard_case_names(names: Sequence[str], shown: Sequence[str], message: str) 
         else:
             kept.setdefault(_fold(span), span)
     return tuple(kept.values()), dropped
+
+
+def case_name_occurrences(message: str, name: str) -> tuple[tuple[int, int], ...]:
+    """Return the non-overlapping code-point spans of a name in message order."""
+
+    return tuple(_verbatim_offsets(_fold(name), *_fold_with_offsets(message)))
 
 
 def read_plan(reply: bytes, shown: Sequence[str], message: str) -> PlanOutcome:
@@ -244,4 +261,9 @@ def read_plan(reply: bytes, shown: Sequence[str], message: str) -> PlanOutcome:
     for query in cast(list[str], document["sub_queries"]):
         queries.setdefault(_fold(query), query.strip())
     names, dropped = _guard_case_names(cast(list[str], document.get("case_names", [])), shown, message)
-    return QueryPlan(cast(PlanIntent, document["intent"]), tuple(queries.values()), names, dropped, history_messages)
+    usage = completion.get("usage")
+    tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+    return QueryPlan(
+        cast(PlanIntent, document["intent"]), tuple(queries.values()), names, dropped, history_messages,
+        completion_tokens=tokens if type(tokens) is int and tokens >= 0 else None,
+    )

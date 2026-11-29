@@ -14,10 +14,16 @@ from eyecite.models import (
     SupraCitation,
 )
 
-from gideon.casecite.found import CiteForm, CiteKind, FoundCitation
+from gideon.casecite.found import (
+    CaseCiteExtraction,
+    CiteForm,
+    CiteKind,
+    FoundCitation,
+    fold_whitespace,
+)
 from gideon.extraction.contract import ExactObject, combine_extractions
 
-PATTERN_ID: Final = "eyecite/full-case@1"
+PATTERN_ID: Final = "eyecite/full-case@2"
 
 
 def extract_case_cites(text: str) -> tuple[ExactObject, ...]:
@@ -37,14 +43,35 @@ def _reporter_cite(citation: FullCaseCitation) -> str | None:
 def extract_indexed_case_cites(text: str) -> tuple[tuple[ExactObject, str | None], ...]:
     """Return each verbatim full case citation with its indexed spelling."""
 
+    return extract_turn_case_cites(text).cites
+
+
+def extract_turn_case_cites(text: str) -> CaseCiteExtraction:
+    """Read indexed full case cites and the name spans of full and short forms.
+
+    The library reads the text with each whitespace run folded to one space,
+    since it reads a full cite over single spaces alone; every span it returns
+    is mapped back to the typed text, and one outside the folded copy is dropped.
+    """
+
+    folded = fold_whitespace(text)
     cites: dict[ExactObject, str | None] = {}
-    for citation in get_citations(text):
+    name_spans: list[tuple[int, int]] = []
+    for citation in get_citations(folded.text):
+        if isinstance(citation, (FullCaseCitation, ShortCaseCitation)):
+            name_start, name_end = citation.full_span()
+            if 0 <= name_start < name_end <= len(folded.text):
+                name_spans.append(folded.typed_span(name_start, name_end))
         if not isinstance(citation, FullCaseCitation):
             continue
         start, end = citation.span()
+        if not 0 <= start < end <= len(folded.text):
+            continue
+        start, end = folded.typed_span(start, end)
         obj = ExactObject("case_cite", start, end, text[start:end], pattern_id=PATTERN_ID)
         cites.setdefault(obj, _reporter_cite(citation))
-    return tuple((obj, cites[obj]) for obj in combine_extractions((), tuple(cites)))
+    indexed = tuple((obj, cites[obj]) for obj in combine_extractions((), tuple(cites)))
+    return CaseCiteExtraction(indexed, tuple(sorted(name_spans)))
 
 
 _FORMS: Final[tuple[tuple[type, CiteForm], ...]] = (

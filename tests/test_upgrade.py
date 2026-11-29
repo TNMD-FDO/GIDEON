@@ -29,6 +29,7 @@ from gideon.host import (
     audit,
     backuplock,
     backupset,
+    derivedstores,
     nogpu,
     owui,
     report,
@@ -237,6 +238,8 @@ class FakeHost:
         self.files: dict[str, str] = {str(EXAMPLE): EXAMPLE.read_text()}
         self.held_files: dict[str, str] = {}
         self.lock_log: list[tuple[str, str]] = []
+        self.reseed_entries: list[str] = []
+        self.reseed_lock_reads: list[set[str]] = []
         self.files[f"{CHECKOUT}/config/release-signers"] = "# Fictitious release signers.\n"
         for path in (
             ROOT / "host.lock",
@@ -411,6 +414,9 @@ class FakeHost:
         self.files.pop(os.fspath(path), None)
 
     def listdir(self, path: PathLike) -> list[str]:
+        if os.fspath(path) == os.fspath(derivedstores.OPENSEARCH_RESEED_ASIDE.parent):
+            self.reseed_lock_reads.append(set(self.held_files))
+            return list(self.reseed_entries)
         if os.fspath(path) == backupset.SETS_DIR and self.sets:
             return list(self.sets)
         raise FileNotFoundError(os.fspath(path))
@@ -1487,7 +1493,10 @@ class AnnouncementLifecycle(CommandRunner):
         stage = getattr(upgrade, first)
 
         def at_disruption(*args: Any) -> report.StageResult:
-            self.assertEqual(host.held_files, {backuplock.UNAVAILABLE_LOCK.path: record.to_json()})
+            expected = {backuplock.UNAVAILABLE_LOCK.path: record.to_json()}
+            if rollback:
+                expected[backuplock.BACKUP_LOCK.path] = record.to_json()
+            self.assertEqual(host.held_files, expected)
             self.assertEqual([row["id"] for row in frontend.banners], [banner.id])
             return stage(*args)
 
@@ -1501,9 +1510,12 @@ class AnnouncementLifecycle(CommandRunner):
         self.assertEqual(rows_of(out), ROLLBACK_ROWS if rollback else FORWARD_ROWS)
         self.assertIn(f"announce: ok — raised {banner.id}\n", out)
         self.assertTrue(out.endswith(f"clear: ok — cleared {banner.id}\n"), out)
-        self.assertEqual(host.lock_log, [
-            ("take", backuplock.UNAVAILABLE_LOCK.path), ("release", backuplock.UNAVAILABLE_LOCK.path),
-        ])
+        expected_log = [("take", backuplock.UNAVAILABLE_LOCK.path)]
+        if rollback:
+            expected_log.insert(0, ("take", backuplock.BACKUP_LOCK.path))
+            expected_log.append(("release", backuplock.BACKUP_LOCK.path))
+        expected_log.append(("release", backuplock.UNAVAILABLE_LOCK.path))
+        self.assertEqual(host.lock_log, expected_log)
         self.assertEqual(host.held_files, {})
         self.assertEqual(frontend.banners, [])
 
@@ -1554,12 +1566,192 @@ class AnnouncementLifecycle(CommandRunner):
                 self.assertEqual(rows_of(out)[-1], expected_last)
                 raise_notice.assert_not_called()
                 clear_notice.assert_not_called()
-                self.assertEqual(host.lock_log, [])
+                expected_log = [
+                    ("take", backuplock.BACKUP_LOCK.path), ("release", backuplock.BACKUP_LOCK.path),
+                ] if rollback else []
+                self.assertEqual(host.lock_log, expected_log)
+                self.assertEqual(host.held_files, {})
                 self.assertEqual(backend.rows, [])
 
 
 class RollbackTests(CommandRunner):
     """``upgrade --rollback [<tag>]``: the pre-upgrade set restored, the previous release applied."""
+
+    def test_unfinished_reseed_refuses_before_the_marker_safety_or_disruption(self) -> None:
+        cases = (
+            (HIGHER.removeprefix("v"), derivedstores.OPENSEARCH_RESEED_ASIDE, None),
+            (PREVIOUS, derivedstores.OPENSEARCH_RESEED_DISCARD, HIGHER),
+        )
+        for render_release, path, tag in cases:
+            with self.subTest(render_release=render_release, path=path):
+                host = rollback_host(render_release=render_release)
+                host.reseed_entries.append(path.name)
+                with patch.object(announcesync, "raise_announcement") as announce:
+                    code, out, err, runners, backend = self.run_rollback(host, tag=tag)
+
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual(rows_of(out), ["preconditions"])
+                row = out.splitlines()[-1]
+                self.assertIn(f"preconditions: refuse — an unfinished OpenSearch reseed left {path}", row)
+                self.assertNotIn(MARKER, host.files)
+                self.assertFalse(any(written == MARKER for written, _ in host.writes))
+                retry = report.command("upgrade --rollback" if tag is None else f"upgrade --rollback {tag}")
+                self.assertIn(f"Run {report.command('index reseed --rollback')}, then run {retry} again.", row)
+                self.assertEqual(runners.calls, [])
+                self.assertEqual(backend.rows, [])
+                announce.assert_not_called()
+                self.assertFalse(any(command[-1] == "down" for command, _, _ in host.calls))
+                self.assertFalse(any("checkout" in command for command in host.git_calls()))
+                self.assertFalse(any(command[:3] == (PYTHON, "-m", "gideon") for command, _, _ in host.calls))
+                self.assertEqual(host.reseed_lock_reads, [{backuplock.BACKUP_LOCK.path}])
+                self.assertEqual(host.reseed_entries, [path.name])
+                self.assertEqual(host.held_files, {})
+
+    def test_restoring_rollback_holds_backup_lock_through_stop(self) -> None:
+        host = rollback_host()
+        locking_host = cast(sysio.LockingHost, host)
+        path = backuplock.BACKUP_LOCK.path
+        runners = FakeRunners()
+        mapping = runners.mapping()
+        run_backup = mapping["backup"]
+        run_command = host.run
+        observations: list[str] = []
+
+        def safety(child: argparse.Namespace) -> int:
+            holder = host.held_files[path]
+            nested = backuplock.take(locking_host, command=report.command_name("backup run"), now=NOW)
+            self.assertIs(nested.state, backuplock.State.NESTED)
+            code = run_backup(child)
+            self.assertEqual(host.held_files[path], holder)
+            observations.append("safety")
+            return code
+
+        def run(argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            command = tuple(argv)
+            if command[:2] == ("docker", "compose") and command[-1] == "down":
+                self.assertIn(path, host.held_files)
+                result = run_command(argv, **kwargs)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn(path, host.held_files)
+                observations.append("stop")
+                return result
+            if command[:4] == (PYTHON, "-m", "gideon", "restore"):
+                self.assertNotIn(path, host.held_files)
+                outcome = backuplock.take(locking_host, command=report.command_name("restore"), now=NOW)
+                self.assertIs(outcome.state, backuplock.State.HELD)
+                backuplock.release(locking_host)
+                observations.append("restore")
+            return run_command(argv, **kwargs)
+
+        mapping["backup"] = safety
+        with patch.object(runners, "mapping", return_value=mapping), patch.object(host, "run", side_effect=run):
+            code, out, err, _, _ = self.run_rollback(host, runners=runners)
+
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(host.reseed_lock_reads, [{path}])
+        self.assertEqual(observations, ["safety", "stop", "restore"])
+        self.assertEqual(host.held_files, {})
+
+    def test_checkout_only_holds_backup_lock_until_apply_returns(self) -> None:
+        for failing_child in (None, "apply"):
+            with self.subTest(failing_child=failing_child):
+                self.assert_checkout_only_backup_lock(failing_child)
+
+    def assert_checkout_only_backup_lock(self, failing_child: str | None) -> None:
+        path = backuplock.BACKUP_LOCK.path
+        host = rollback_host(render_release=PREVIOUS, failing_child=failing_child)
+        locking_host = cast(sysio.LockingHost, host)
+        run_command = host.run
+        competing_pid = os.getpid() + 1
+        observations: list[str] = []
+
+        def run(argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            command = tuple(argv)
+            if command == git_as_owner("checkout", "--detach", LOWER_PRE):
+                with patch.object(backuplock.os, "getpid", return_value=competing_pid):
+                    outcome = backuplock.take(locking_host, command=report.command_name("backup run"), now=NOW)
+                self.assertIs(outcome.state, backuplock.State.REFUSED)
+                self.assertEqual(
+                    outcome.holder, backuplock.Record(report.command_name("upgrade --rollback"), os.getpid(), NOW),
+                )
+                observations.append("checkout")
+            if command == (PYTHON, "-m", "gideon", "apply"):
+                self.assertIn(path, host.held_files)
+                observations.append("apply")
+            return run_command(argv, **kwargs)
+
+        def print_row(row: report.StageResult) -> None:
+            if row.name == "apply":
+                self.assertNotIn(path, host.held_files)
+                observations.append("apply returned")
+            report.print_stage(row)
+
+        with patch.object(host, "run", side_effect=run), patch.object(upgrade, "print_stage", side_effect=print_row):
+            code, out, err, _, _ = self.run_rollback(host)
+
+        self.assertEqual(code, int(failing_child is not None), out + err)
+        self.assertIn("stop: ok — skipped", out)
+        self.assertEqual(host.reseed_lock_reads, [{path}])
+        self.assertEqual(observations, ["checkout", "apply", "apply returned"])
+        self.assertEqual(host.held_files, {})
+
+    def test_rollback_releases_backup_lock_when_stop_or_checkout_refuses(self) -> None:
+        for stage in ("stop", "checkout"):
+            with self.subTest(stage=stage):
+                self.assert_failed_rollback_releases_backup_lock(stage)
+
+    def assert_failed_rollback_releases_backup_lock(self, stage: str) -> None:
+        host = rollback_host() if stage == "stop" else rollback_host(render_release=PREVIOUS)
+        run_command = host.run
+
+        def run(argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            command = tuple(argv)
+            if command[-1] == "down" or command == git_as_owner("checkout", "--detach", LOWER_PRE):
+                self.assertIn(backuplock.BACKUP_LOCK.path, host.held_files)
+                return completed(command, returncode=7, stderr=f"example {stage} failure")
+            return run_command(argv, **kwargs)
+
+        with patch.object(host, "run", side_effect=run):
+            code, out, err, _, _ = self.run_rollback(host)
+
+        self.assertEqual(code, 1, out + err)
+        self.assertIn(f"{stage}: refuse", out)
+        self.assertEqual(host.held_files, {})
+
+    def test_resumed_rollback_reads_unfinished_reseed_again(self) -> None:
+        host = rollback_host(failing_child="apply")
+        path = backuplock.BACKUP_LOCK.path
+        code, out, err, _, _ = self.run_rollback(host)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("apply: refuse", out)
+        self.assertTrue(json.loads(host.files[MARKER])["restored"])
+        self.assertEqual(host.reseed_lock_reads, [{path}])
+        self.assertEqual(host.held_files, {})
+        host.failing_child = None
+        host.calls.clear()
+        host.reseed_entries.append(derivedstores.OPENSEARCH_RESEED_DISCARD.name)
+
+        with patch.object(gideon, "__version__", PREVIOUS):
+            code, out, err, runners, _ = self.run_rollback(host)
+
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(rows_of(out), ["preconditions"])
+        self.assertIn("preconditions: refuse — an unfinished OpenSearch reseed", out)
+        self.assertTrue(json.loads(host.files[MARKER])["restored"])
+        self.assertEqual(host.reseed_lock_reads, [{path}, {path}])
+        self.assertEqual(runners.calls, [])
+        self.assertFalse(any(command[:3] == (PYTHON, "-m", "gideon") for command, _, _ in host.calls))
+        self.assertEqual(host.held_files, {})
+
+    def test_forward_upgrade_has_no_reseed_guard_of_its_own(self) -> None:
+        host = FakeHost()
+        host.reseed_entries.append(derivedstores.OPENSEARCH_RESEED_ASIDE.name)
+
+        code, out, err, _, _ = self.run_upgrade(host)
+
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(host.reseed_lock_reads, [])
+        self.assertNotIn(("take", backuplock.BACKUP_LOCK.path), host.lock_log)
 
     def test_disruption_acknowledgment_does_not_change_rollback_children_or_rows(self) -> None:
         plain_host = rollback_host()

@@ -1017,7 +1017,8 @@ class ResearchRunner(unittest.TestCase):
             with self.subTest(stack=stack_name, baseline=baseline):
                 self.host.calls.clear()
                 self.events.clear()
-                reranker = stack_name == PRODUCTION_STACK and profile.model(RERANK.role) is not None
+                # Both stacks take the profile's pin; the sibling renders from the same lock.
+                reranker = profile.model(RERANK.role) is not None
                 name = sample_name(self.generation.name) if stack_name == CI_STACK else self.generation.name
                 overrides = None if baseline is None else baselines.BASELINES[baseline]
                 effective = effective_config(overrides, reranker=reranker)

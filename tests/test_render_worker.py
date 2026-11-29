@@ -14,6 +14,7 @@ from test_render import (
     artifact_source_files,
     declared_source_files,
     inputs,
+    trial_inputs,
 )
 
 from gideon.casecite.found import CITE_FORMS
@@ -38,7 +39,6 @@ from gideon.host.render.command import (
 from gideon.host.render.compose import service_blocks, service_names
 from gideon.host.render.egress import (
     INTERNAL_NETWORK_NAME,
-    INTERNAL_NO_PROXY_HOSTS,
     egress_proxy_url,
 )
 from gideon.host.render.engine import EMBED, EMBED_SECRET_NAME
@@ -397,9 +397,13 @@ class WorkerBlock(unittest.TestCase):
             "Fix: register the worker directly after the API.",
         )
 
-        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
-            rendered_inputs = inputs(site_path, no_gpu=no_gpu)
-            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+        cases = ((inputs(), 7), (inputs(SECOND), 7), (inputs(no_gpu=True), 5), (trial_inputs(), 6))
+        for rendered_inputs, peer_count in cases:
+            with self.subTest(
+                site=rendered_inputs.site.hostname,
+                profile=rendered_inputs.profile.name,
+                no_gpu=rendered_inputs.no_gpu,
+            ):
                 self.assertTrue(
                     definition.applies(rendered_inputs),
                     "Fix: render the worker on every host kind.",
@@ -410,10 +414,18 @@ class WorkerBlock(unittest.TestCase):
                 )
                 target = parse_registry(rendered_inputs.site.registry)
                 assert target is not None
-                block = service_blocks(rendered_inputs)[worker.WORKER_SERVICE_NAME]
+                blocks = service_blocks(rendered_inputs)
+                block = blocks[worker.WORKER_SERVICE_NAME]
                 assert isinstance(block, Mapping)
                 row = rendered_inputs.profile.memory_row(worker.WORKER_SERVICE_NAME)
                 assert row is not None
+                internal_peers = tuple(
+                    name for name, candidate in blocks.items()
+                    if name != worker.WORKER_SERVICE_NAME and isinstance(candidate, Mapping)
+                    and INTERNAL_NETWORK_NAME in candidate.get("networks", ())
+                )
+                self.assertEqual(len(internal_peers), peer_count)
+                self.assertIn("prometheus", internal_peers)
                 self.assertEqual(
                     block,
                     {
@@ -461,10 +473,7 @@ class WorkerBlock(unittest.TestCase):
                             worker.EMBED_KEY_FILE_ENV: f"/run/secrets/{EMBED_SECRET_NAME}",
                             "HTTPS_PROXY": egress_proxy_url(),
                             "HTTP_PROXY": egress_proxy_url(),
-                            "NO_PROXY": ",".join(
-                                name for name in INTERNAL_NO_PROXY_HOSTS
-                                if name != EMBED.service_name or not rendered_inputs.no_gpu
-                            ),
+                            "NO_PROXY": ",".join(internal_peers),
                             "TZ": rendered_inputs.site.office.timezone,
                         },
                         "labels": {
@@ -479,18 +488,6 @@ class WorkerBlock(unittest.TestCase):
                     },
                     "Fix: restore the worker's reviewed Compose block.",
                 )
-                internal_peers = tuple(
-                    name
-                    for name, candidate in service_blocks(rendered_inputs).items()
-                    if name != worker.WORKER_SERVICE_NAME
-                    and isinstance(candidate, Mapping)
-                    and INTERNAL_NETWORK_NAME in candidate.get("networks", ())
-                )
-                self.assertEqual(len(internal_peers), 5 if rendered_inputs.no_gpu else 6)
-                self.assertIn("prometheus", internal_peers)
-                environment = block["environment"]
-                assert isinstance(environment, Mapping)
-                self.assertEqual(environment["NO_PROXY"], ",".join(internal_peers))
                 self.assertEqual(
                     block["healthcheck"],
                     {

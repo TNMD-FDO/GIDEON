@@ -24,6 +24,21 @@ from gideon.host.sysio import PathLike
 OPENSEARCH_AUTHINFO_PATH = "/_plugins/_security/authinfo"
 
 
+def opensearch_snapshot_entry(
+    name: str, started: int, state: str, *,
+    total: int, successful: int, failed: int, indices: Sequence[str],
+) -> dict[str, object]:
+    """Build a verbose repository listing entry for a fictitious snapshot."""
+
+    return {
+        "snapshot": name,
+        "start_time_in_millis": started,
+        "state": state,
+        "shards": {"total": total, "successful": successful, "failed": failed},
+        "indices": list(indices),
+    }
+
+
 def opensearch_authinfo_result(
     command: Sequence[str], request: str | None, rendered_dir: PathLike, *,
     authorized: bool = True,

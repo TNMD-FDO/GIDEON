@@ -219,7 +219,7 @@ def _artifact_preconditions(
                 f"{report.command(f'{COMMAND_PATH} {label}')} again.",
             ), None, None, ()
         base_text = f"; base {lockfile.base} {base_row.state}"
-    problem = build.check_services(host, rendered_dir, COMMAND_PATH)
+    problem = build.check_services(host, rendered_dir, f"{COMMAND_PATH} {label}")
     if problem is not None:
         return _build_refusal(problem), None, None, ()
     target = build.embed_target(host, checkout, site_path, COMMAND_PATH, profile=profile)

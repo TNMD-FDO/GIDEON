@@ -1109,7 +1109,23 @@ class ResearchPreparation(unittest.TestCase):
                     self.assertIsNone(context.judge_retry)
                 self.assertEqual(host.locks, {})
 
-    def test_production_without_a_reranker_and_ci_prepare_the_off_stage_hash(self) -> None:
+    def test_ci_with_a_reranker_prepares_the_shipped_hash(self) -> None:
+        self.assertTrue(self.production_reranker)
+        expected_hash = baselines.expected_config_hash(None, reranker=self.production_reranker)
+        assert isinstance(expected_hash, str)
+        row = _generation_row()
+        with patch.object(baselines, "expected_config_hash", wraps=baselines.expected_config_hash) as config_hash:
+            (code, stdout, stderr), contexts, _ = _invoke_planted(
+                EvalHost(), self.checkout, self.checkout / "fictitious-ranked.json",
+                _ENGINE_RESEARCH_SURFACES - {CallSurface.ENGINE},
+                site_path=self.site_path, stack_name=CI_STACK, generation_name=row["gen_id"],
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        config_hash.assert_called_once_with(None, reranker=self.production_reranker)
+        context, = contexts
+        self.assertEqual(context.expected_config_hash, expected_hash)
+
+    def test_both_stacks_without_a_reranker_prepare_the_off_stage_hash(self) -> None:
         profile = next(profile for profile in self.profiles if profile.model(RERANK.role) is None)
         site_document = yaml.safe_load(self.site_path.read_text(encoding="utf-8"))
         path = self.checkout / "fictitious-site.yaml"
@@ -1119,13 +1135,13 @@ class ResearchPreparation(unittest.TestCase):
         surfaces = _ENGINE_RESEARCH_SURFACES - {CallSurface.ENGINE}
         expected_hash = baselines.expected_config_hash(None, reranker=False)
         assert isinstance(expected_hash, str)
-        for stack_name, site_path in ((PRODUCTION_STACK, path), (CI_STACK, self.site_path)):
+        for stack_name in (PRODUCTION_STACK, CI_STACK):
             with self.subTest(stack=stack_name), patch.object(
                 baselines, "expected_config_hash", wraps=baselines.expected_config_hash,
             ) as config_hash:
                 (code, stdout, stderr), contexts, _ = _invoke_planted(
                     EvalHost(), self.checkout, self.checkout / "fictitious-ranked.json", surfaces,
-                    site_path=site_path, stack_name=stack_name, generation_name=row["gen_id"],
+                    site_path=path, stack_name=stack_name, generation_name=row["gen_id"],
                 )
                 self.assertEqual((code, stderr), (0, ""), stdout)
                 config_hash.assert_called_once_with(None, reranker=False)
@@ -1158,20 +1174,28 @@ class ResearchPreparation(unittest.TestCase):
                     binding = next(line for line in write.splitlines() if line.startswith("\\set generation_id "))
                     self.assertEqual(read_psql_set(binding, "generation_id"), name)
 
-    def test_no_gpu_refuses_after_generation_resolution_and_before_the_probe(self) -> None:
-        host = EvalHost()
-        host.generation_output = json.dumps(_generation_row()) + "\n"
-        with (
-            patch.object(command.nogpu, "is_no_gpu_host", return_value=True),
-            patch.object(command.research_door, "probe") as probe,
-        ):
-            code, stdout, stderr = self.run_judgments(host)
-        probe.assert_not_called()
-        self.assertEqual((code, stderr), (1, ""), stdout)
-        self.assertIn("this host carries the no-GPU marker and serves no /turn", stdout)
-        self.assertIn("Run the evaluation on a GPU host", stdout)
-        (_argv, sql), = host.calls
-        self.assertIn("FROM public.index_generations", sql or "")
+    def test_no_gpu_refuses_both_stacks_after_generation_and_before_the_hash(self) -> None:
+        row = _generation_row()
+        for stack_name in (PRODUCTION_STACK, CI_STACK):
+            with self.subTest(stack=stack_name):
+                host = EvalHost()
+                host.generation_output = json.dumps(row) + "\n"
+                flags = ("--generation", row["gen_id"]) if stack_name == CI_STACK else ()
+                with (
+                    patch.object(command.nogpu, "is_no_gpu_host", return_value=True),
+                    patch.object(command.stacks.secrets, "select_directory"),
+                    patch.object(baselines, "expected_config_hash") as config_hash,
+                    patch.object(command.research_door, "probe") as probe,
+                ):
+                    code, stdout, stderr = self.run_judgments(host, "--stack", stack_name, *flags)
+                config_hash.assert_not_called()
+                probe.assert_not_called()
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertIn("this host carries the no-GPU marker and serves no /turn", stdout)
+                self.assertIn("Run the evaluation on a GPU host", stdout)
+                self.assertEqual(len(host.calls), 2 if stack_name == CI_STACK else 1)
+                _argv, sql = host.calls[-1]
+                self.assertIn("FROM public.index_generations", sql or "")
 
     def test_expected_hash_refusal_precedes_the_research_probe(self) -> None:
         host = EvalHost()
@@ -1229,7 +1253,7 @@ class ResearchPreparation(unittest.TestCase):
         host = EvalHost()
         generation = _generation_row()
         checks: list[str] = []
-        shipped_hash = baselines.expected_config_hash(None, reranker=False)
+        shipped_hash = baselines.expected_config_hash(None, reranker=self.production_reranker)
         assert isinstance(shipped_hash, str)
 
         def marker(io: EvalHost) -> bool:
@@ -1246,7 +1270,7 @@ class ResearchPreparation(unittest.TestCase):
 
         def config_hash(turn_overrides: object, *, reranker: bool) -> str:
             self.assertIsNone(turn_overrides)
-            self.assertIs(reranker, False)
+            self.assertIs(reranker, self.production_reranker)
             self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
             checks.append("config hash")
             return shipped_hash

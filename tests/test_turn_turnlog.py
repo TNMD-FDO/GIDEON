@@ -13,8 +13,9 @@ from unittest.mock import Mock, patch
 
 from gideon import __version__, guardrail
 from gideon.evaluation import evalset
-from gideon.turn import turnlog
+from gideon.turn import plan, turnlog
 from gideon.turn.finalset import SUPPORT_LEVELS, FinalHit, SupportLevel
+from gideon.turn.provenance import plan_provenance
 
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATION = ROOT / "migrations/0034_turn_log.sql"
@@ -64,7 +65,16 @@ class TurnLog(unittest.TestCase):
     def test_projects_the_row_without_free_text(self) -> None:
         self.turn.chat_id = SENTINEL
         self.turn.message_id = "x" * 129
-        provenance = {"plan_mode": self.turn.plan_mode, "legs": {"dense": {"returned": 2}}}
+        planned = plan.QueryPlan(
+            intent="doctrinal", sub_queries=(SENTINEL, "Fictitious second query"), case_names=(),
+            case_names_dropped=0, history_messages=0, completion_tokens=None,
+        )
+        self.turn.plan_mode = planned.mode
+        provenance = {
+            "plan_mode": planned.mode, "route": planned.intent, "plan": plan_provenance(planned),
+            "sub_queries": [{"source": "plan", "index": index} for index, _ in enumerate(planned.sub_queries, start=1)],
+            "legs": {"dense_1": {"returned": 2}},
+        }
         objects = [
             {"index": 0, "type": "reporter", "resolved": "fixture-court", "hits": 2, "text": SENTINEL},
             {"index": 1, "type": SENTINEL, "resolved": {"text": SENTINEL}},
@@ -73,7 +83,7 @@ class TurnLog(unittest.TestCase):
         ]
         self.turn.provenance = {**provenance, "out_of_corpus_objects": objects}
         entry = {
-            "chunk_id": "fixture-chunk", "pool_rank": 1, "score": 0.25, "leg_ranks": {"dense": 1, "lexical": 2},
+            "chunk_id": "fixture-chunk", "pool_rank": 1, "score": 0.25, "leg_ranks": {"dense_1": 1, "lexical_2": 2},
             "dupe_cluster": "fixture-cluster", "boilerplate": False, "pinned": True, "object": 0,
             "authority_tier": "circuit_published",
             "reserved": "controlling", "controlling_rank": 2,

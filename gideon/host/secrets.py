@@ -534,8 +534,8 @@ def ensure_generated(host: Host, *, skip: Collection[str] = ()) -> EnsureResult:
     """Create absent passwords and keys, and repair certificates from their keys.
 
     ``skip`` names entries a selected directory never holds. The ``gideon-ci``
-    sibling mounts production's engine key and skips the two model-server
-    keys, Grafana's password, and SearXNG's key.
+    sibling skips the engine, embedder, and reranker keys it mounts from
+    production when used, plus Grafana's password and SearXNG's key.
     """
 
     if host.geteuid() != 0:

@@ -28,7 +28,9 @@ import gideon
 from gideon.host import (
     announcesync,
     backup,
+    backuplock,
     backupset,
+    derivedstores,
     owui,
     preflight,
     report,
@@ -1357,6 +1359,33 @@ def _rollback_safety_stage(
     return StageResult("safety", True, f"whole stack running; safety set {label} taken", "")
 
 
+def _rollback_backup_lock(
+    io: UpgradeHost, held: contextlib.ExitStack, *, command_path: str, now: datetime,
+) -> StageResult | None:
+    try:
+        outcome = backuplock.take(io, command=report.command_name(command_path), now=now)
+    except OSError as exc:
+        return StageResult(
+            "preconditions", False, f"the backup lock could not be taken: {exc}",
+            f"Repair access to the backup lock, then run {report.command(command_path)} again.",
+        )
+    if outcome.problem is not None:
+        return StageResult(
+            "preconditions", False, outcome.problem.problem,
+            f"{outcome.problem.fix} Then run {report.command(command_path)} again.",
+        )
+    if outcome.state is backuplock.State.NESTED:
+        return StageResult(
+            "preconditions", False, "the backup lock is already held by this process",
+            f"Wait for the current backup operation to finish, then run {report.command(command_path)} again.",
+        )
+    held.callback(backuplock.release, io)
+    problem = derivedstores.unfinished_reseed(io, command_path=command_path)
+    if problem is not None:
+        return StageResult("preconditions", False, problem.problem, problem.fix)
+    return None
+
+
 def _rollback_stop_stage(io: Host, rendered_dir: PathLike) -> StageResult:
     try:
         result = io.run(stack.compose_argv(rendered_dir, "down"))
@@ -1578,6 +1607,7 @@ def _run_rollback(
     now: datetime | None,
     audit_api: Any,
     client_factory: Callable[..., owui.Client] | None,
+    backup_lock: contextlib.ExitStack,
 ) -> int:
     """Restore the pre-upgrade set and re-apply the release it describes."""
 
@@ -1595,6 +1625,13 @@ def _run_rollback(
     timer = _StageTimer()
     with timer.timed("preconditions"):
         preconditions, owner = _preconditions(io, checkout=checkout, retry=_rollback())
+        if preconditions.ok and owner is not None:
+            # Read before the marker is read or written, so a refused run leaves
+            # no restore verdict for a later run to resume from.
+            command_path = "upgrade --rollback" if tag is None else f"upgrade --rollback {tag}"
+            guard = _rollback_backup_lock(io, backup_lock, command_path=command_path, now=effective_now)
+            if guard is not None:
+                preconditions = guard
     print_stage(preconditions)
     if not preconditions.ok or owner is None:
         return 1
@@ -1715,6 +1752,8 @@ def _run_rollback(
         print_stage(stop_result)
         if not stop_result.ok:
             return failed("stop")
+        if plan.restore_needed:
+            backup_lock.close()
 
         with timer.timed("identity"):
             identity_result = _rollback_identity_stage(io, plan)
@@ -1770,6 +1809,7 @@ def _run_rollback(
                 arguments=("apply",),
                 fix=_rollback_fix(),
             )
+        backup_lock.close()
         print_stage(apply_result)
         if not apply_result.ok:
             return failed("apply")
@@ -1872,19 +1912,21 @@ def run_upgrade(
     root = Path(__file__).parents[2] if checkout is None else Path(checkout)
     executable = sys.executable if python is None else python
     if rollback:
-        return _run_rollback(
-            args,
-            io=io,
-            config=config,
-            site_path=site_path,
-            rendered_dir=rendered_dir,
-            checkout=root,
-            runners=runners,
-            executable=executable,
-            now=now,
-            audit_api=audit_api,
-            client_factory=client_factory,
-        )
+        with contextlib.ExitStack() as backup_lock:
+            return _run_rollback(
+                args,
+                io=io,
+                config=config,
+                site_path=site_path,
+                rendered_dir=rendered_dir,
+                checkout=root,
+                runners=runners,
+                executable=executable,
+                now=now,
+                audit_api=audit_api,
+                client_factory=client_factory,
+                backup_lock=backup_lock,
+            )
     acknowledge_disruption = bool(getattr(args, "acknowledge_disruption", False))
     if not isinstance(tag, str) or not tag:
         return _refuse("a target tag is required.", _tag_fix())

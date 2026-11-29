@@ -119,16 +119,29 @@ def data_directories() -> tuple[str, ...]:
     )
 
 
+_FIXED_OWNER_IDS: Final[Mapping[str, tuple[int, int]]] = {
+    "root": (0, 0),
+    "prometheus": (PROMETHEUS_UID, PROMETHEUS_GID),
+    "grafana": (GRAFANA_UID, GRAFANA_GID),
+    "opensearch": (OPENSEARCH_UID, OPENSEARCH_GID),
+}
+
+
 def _owner_ids(uid: int, gid: int) -> Mapping[str, tuple[int, int]]:
     """The uid/gid pair behind each ``_DataDirectory.owner`` name."""
 
-    return {
-        "root": (0, 0),
-        "gideon": (uid, gid),
-        "prometheus": (PROMETHEUS_UID, PROMETHEUS_GID),
-        "grafana": (GRAFANA_UID, GRAFANA_GID),
-        "opensearch": (OPENSEARCH_UID, OPENSEARCH_GID),
-    }
+    return {**_FIXED_OWNER_IDS, "gideon": (uid, gid)}
+
+
+def opensearch_data_root_permissions() -> tuple[int, int, int]:
+    """Return the OpenSearch data root's uid, gid, and mode from the layout."""
+
+    relative = str(Path(OPENSEARCH_DATA_ROOT).relative_to(DATA_MOUNT))
+    directory = next(row for row in _DATA_DIRS if row.relative_path == relative)
+    uid, gid = _FIXED_OWNER_IDS[directory.owner]
+    return uid, gid, directory.mode
+
+
 _BEGIN = "# GIDEON BEGIN provision:disk-layout"
 _END = "# GIDEON END provision:disk-layout"
 _RESERVE_BYTES = 2**40

@@ -23,6 +23,7 @@ from gideon.host import (
     cas,
     derivedstores,
     pgbackrest,
+    report,
     secrets,
     stack,
     stages,
@@ -41,6 +42,7 @@ RECIPIENT = "age1" + "a" * 58
 IDENTITY = "AGE-SECRET-KEY-1" + "A" * 58
 GIDEON_IDS = backupset.AccountIds(999, 983)
 OLD_LABEL = "20260901T120000Z"
+RESEED_ROOTS = (derivedstores.OPENSEARCH_RESEED_ASIDE, derivedstores.OPENSEARCH_RESEED_DISCARD)
 BACKUP_INFO = {
     "backup": [
         {
@@ -161,6 +163,8 @@ class FakeHost:
         self.calls: list[tuple[tuple[str, ...], str | None, float | None]] = []
         self.mkdir_calls: list[str] = []
         self.locks: dict[str, str] = {}
+        self.reseed_entries: list[str] = []
+        self.reseed_lock_reads: list[set[str]] = []
 
     def run(
         self,
@@ -226,6 +230,9 @@ class FakeHost:
         return os.fspath(path) in self.files
 
     def listdir(self, path: PathLike) -> list[str]:
+        if os.fspath(path) == os.fspath(derivedstores.OPENSEARCH_RESEED_ASIDE.parent):
+            self.reseed_lock_reads.append(set(self.locks))
+            return list(self.reseed_entries)
         if os.fspath(path) == backupset.SETS_DIR:
             return list(self.names)
         return []
@@ -272,8 +279,14 @@ class FakeHost:
         return self.euid
 
 
-def _commands(*, old: backupset.Manifest | None = None) -> dict[tuple[str, ...], list[subprocess.CompletedProcess[str]]]:
+def _commands(
+    *, old: backupset.Manifest | None = None, pre_restore: bool = False,
+) -> dict[tuple[str, ...], list[subprocess.CompletedProcess[str]]]:
     info_argv = tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json"))
+    label = backupset.pre_restore_label(NOW) if pre_restore else backupset.nightly_label(NOW)
+    partial = backupset.partial_dir(label)
+    final = backupset.set_dir(label)
+    tarball = os.path.join(partial, backupset.TARBALL_NAME)
     commands: dict[tuple[str, ...], list[subprocess.CompletedProcess[str]]] = {
         ("getent", "passwd", backupset.SERVICE_ACCOUNT): [
             result(
@@ -287,7 +300,7 @@ def _commands(*, old: backupset.Manifest | None = None) -> dict[tuple[str, ...],
         tuple(stack.exec_argv(RENDERED, "postgres", "pg_isready")): [result(())],
         info_argv: [result(info_argv, stdout=json.dumps(BACKUP_INFO)), result(info_argv, stdout=json.dumps(FRESH_INFO))],
         tuple(stack.exec_argv(RENDERED, "postgres", "psql", "-U", "gideon_audit", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-")): [result(())] * 3,
-        tuple(pgbackrest.backup_argv(RENDERED, "full")): [result(())],
+        tuple(pgbackrest.backup_argv(RENDERED, "full", expire_auto=not pre_restore)): [result(())],
         tuple(pgbackrest.backup_argv(RENDERED, "incr")): [result(())],
         tuple(pgbackrest.exec_argv(RENDERED, "check")): [result(())],
         ("age-keygen", "-y", os.fspath(AGE_IDENTITY_PATH)): [
@@ -301,20 +314,18 @@ def _commands(*, old: backupset.Manifest | None = None) -> dict[tuple[str, ...],
             result((), stdout="main.chats\n"),
             result((), stdout="main.chats|4\n"),
         ],
-        ("sha256sum", os.path.join(backupset.partial_dir("20260902T120000Z"), backupset.TARBALL_NAME)): [
-            result((), stdout="" + "c" * 64 + "  " + os.path.join(backupset.partial_dir("20260902T120000Z"), backupset.TARBALL_NAME) + "\n")
-        ],
+        ("sha256sum", tarball): [result((), stdout=f"{'c' * 64}  {tarball}\n")],
         ("git", "-c", f"safe.directory={CHECKOUT}", "-C", CHECKOUT, "rev-parse", "HEAD"): [result((), stdout="new-commit\n")],
         ("find", "/etc/gideon/secrets", "-type", "f", "-exec", "sha256sum", "{}", "+"): [
             result((), stdout=f"{'1' * 64}  /etc/gideon/secrets/webui_secret_key\n{'2' * 64}  /etc/gideon/secrets/ldap_bind_password\n")
         ],
-        ("mv", backupset.partial_dir("20260902T120000Z"), backupset.set_dir("20260902T120000Z")): [result(())],
+        ("mv", partial, final): [result(())],
     }
     for inventory_root in backupset.inventory_roots(CHECKOUT):
         if inventory_root.kind is backupset.RootKind.STORE:
             continue
         directory = (
-            os.path.join(backupset.partial_dir("20260902T120000Z"), backupset.FILES_DIR, inventory_root.name)
+            os.path.join(backupset.files_dir(partial), inventory_root.name)
             if inventory_root.snapshotted
             else inventory_root.source
         )
@@ -353,7 +364,6 @@ def _commands(*, old: backupset.Manifest | None = None) -> dict[tuple[str, ...],
                 )
             ]
     store = next(root for root in backupset.inventory_roots(CHECKOUT) if root.kind is backupset.RootKind.STORE)
-    partial = backupset.partial_dir("20260902T120000Z")
     copy = backupset.store_copy_dir(backupset.STAGING, store.name)
     listing_path = backupset.listing_path(partial, store.name)
     for number, arrived in ((1, 1), (2, 0)):
@@ -386,7 +396,7 @@ def _commands(*, old: backupset.Manifest | None = None) -> dict[tuple[str, ...],
         f"{partial}/{store.name}.pass1.listing", f"{partial}/{store.name}.pass2.listing",
     )] = [result(())]
     commands[("sha256sum", listing_path)] = [result((), stdout=f"{'d' * 64}  {listing_path}\n")]
-    final_listing = backupset.listing_path(backupset.set_dir("20260902T120000Z"), store.name)
+    final_listing = backupset.listing_path(final, store.name)
     commands[("sha256sum", final_listing)] = [result((), stdout=f"{'d' * 64}  {final_listing}\n")]
     commands[("awk", "-F", "\t", '{n++; b+=$2} END {printf "%.0f %.0f\\n", n, b}', listing_path)] = [result((), stdout="1 7\n")]
     if old is not None:
@@ -394,7 +404,7 @@ def _commands(*, old: backupset.Manifest | None = None) -> dict[tuple[str, ...],
     return commands
 
 
-def _host(*, previous: bool = False, euid: int = 0) -> FakeHost:
+def _host(*, previous: bool = False, euid: int = 0, pre_restore: bool = False) -> FakeHost:
     files = {
         **empty_store_secrets(),
         SITE_PATH: SITE,
@@ -405,11 +415,13 @@ def _host(*, previous: bool = False, euid: int = 0) -> FakeHost:
     }
     names: list[str] = []
     stats: dict[str, os.stat_result] = {}
+    label = backupset.pre_restore_label(NOW) if pre_restore else backupset.nightly_label(NOW)
+    partial = backupset.partial_dir(label)
     old = previous_manifest() if previous else None
     if old is not None:
         names.append(OLD_LABEL)
         files[os.path.join(backupset.set_dir(OLD_LABEL), backupset.MANIFEST_NAME)] = old.to_json()
-        stats[os.path.join(backupset.partial_dir("20260902T120000Z"), backupset.FILES_DIR, "etc-gideon", "unchanged")] = stat_result(7)
+        stats[os.path.join(backupset.files_dir(partial), "etc-gideon", "unchanged")] = stat_result(7)
         stats[os.path.join(backupset.set_dir(OLD_LABEL), backupset.FILES_DIR, "etc-gideon", "unchanged")] = stat_result(7)
     for path in ("/usr/bin/bash", "/usr/bin/age", "/usr/bin/age-keygen", "/usr/bin/rsync"):
         files[path] = ""
@@ -417,8 +429,11 @@ def _host(*, previous: bool = False, euid: int = 0) -> FakeHost:
         9, mode=0o400, uid=0, gid=0
     )
     store = next(root for root in backupset.inventory_roots(CHECKOUT) if root.kind is backupset.RootKind.STORE)
-    stats[backupset.listing_path(backupset.partial_dir("20260902T120000Z"), store.name)] = stat_result(10, size=70)
-    return FakeHost(files=files, names=names, commands=_commands(old=old), stats=stats, euid=euid)
+    stats[backupset.listing_path(partial, store.name)] = stat_result(10, size=70)
+    return FakeHost(
+        files=files, names=names, commands=_commands(old=old, pre_restore=pre_restore),
+        stats=stats, euid=euid,
+    )
 
 
 class Preconditions(unittest.TestCase):
@@ -995,6 +1010,8 @@ class BackupRun(unittest.TestCase):
 
     def test_incremental_rule_and_link_dest(self) -> None:
         host = _host(previous=True)
+        entries = [path.name for path in RESEED_ROOTS]
+        host.reseed_entries.extend(entries)
         # The previous repository is useful to carry forward, while the one
         # unchanged snapshotted file proves --link-dest and the verdict.
         for path in (
@@ -1017,6 +1034,8 @@ class BackupRun(unittest.TestCase):
         self.assertEqual(code, 0)
         decide.assert_called_once()
         self.assertIn(f"indexes: ok — {derivedstores.INDEXES_INCREMENTAL_DETAIL}", out.getvalue())
+        self.assertEqual(host.reseed_lock_reads, [])
+        self.assertEqual(host.reseed_entries, entries)
         self.assertFalse(any("qdrant" in call[0] or "opensearch" in call[0] for call in host.calls))
         rsync = [call[0] for call in host.calls if call[0][0] == "rsync"]
         self.assertTrue(any("--link-dest=/data/backup-staging/sets/20260901T120000Z" in value for value in rsync[0]))
@@ -1034,26 +1053,66 @@ class BackupRun(unittest.TestCase):
         )
 
     def test_pre_restore_skips_store_snapshot_before_files(self) -> None:
-        host = _host()
+        host = _host(pre_restore=True)
+        entries = [path.name for path in RESEED_ROOTS]
+        host.reseed_entries.extend(entries)
         out = io.StringIO()
-        with (
-            mock.patch.object(
-                backup, "_files_stage",
-                return_value=(StageResult("files", False, "stopped", ""), backupset.LinkVerdict(0, 0)),
-            ),
-            contextlib.redirect_stdout(out),
-        ):
+        with contextlib.redirect_stdout(out):
             code = backup.run_backup_run(
                 argparse.Namespace(full=True, label=None), host=host, root=CHECKOUT,
                 now=NOW, pre_restore=True,
             )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0, out.getvalue())
         self.assertEqual(
-            [line.split(":", 1)[0] for line in out.getvalue().splitlines()],
+            [line.split(":", 1)[0] for line in out.getvalue().splitlines()[:3]],
             ["intent", "indexes", "files"],
         )
         self.assertIn(f"indexes: ok — {derivedstores.INDEXES_PRE_RESTORE_DETAIL}", out.getvalue())
+        self.assertEqual(host.reseed_lock_reads, [])
+        self.assertEqual(host.reseed_entries, entries)
         self.assertFalse(any("qdrant" in argv or "opensearch" in argv for argv, _, _ in host.calls))
+        label = backupset.pre_restore_label(NOW)
+        manifest = backupset.parse_manifest(host.files[os.path.join(backupset.set_dir(label), backupset.MANIFEST_NAME)])
+        assert isinstance(manifest, backupset.Manifest)
+        self.assertEqual(manifest.kind, backupset.Kind.PRE_RESTORE)
+
+    def test_full_backup_refuses_unfinished_reseed_before_any_snapshot(self) -> None:
+        for path in RESEED_ROOTS:
+            for full, label, suffix in (
+                (False, None, ""),
+                (True, None, " --full"),
+                (False, "pre-example-release", " --label pre-example-release"),
+            ):
+                with self.subTest(path=path, full=full, label=label):
+                    host = _host()
+                    host.reseed_entries.append(path.name)
+                    if not full and label is None:
+                        info_argv = tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json"))
+                        host.commands[info_argv] = [result(info_argv, stdout='[{"backup": []}]')]
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        code = backup.run_backup_run(
+                            argparse.Namespace(full=full, label=label),
+                            host=host, root=CHECKOUT, now=NOW,
+                        )
+
+                    self.assertEqual(code, 1, out.getvalue())
+                    rows = out.getvalue().splitlines()
+                    self.assertEqual(len(rows), 2, out.getvalue())
+                    intent, indexes = rows
+                    self.assertTrue(intent.startswith("intent: ok"), intent)
+                    self.assertTrue(indexes.startswith("indexes: refuse"), indexes)
+                    self.assertIn(str(path), indexes)
+                    self.assertIn(
+                        f"Run {report.command('index reseed --rollback')}, then run "
+                        f"{report.command('backup run' + suffix)} again.",
+                        indexes,
+                    )
+                    self.assertFalse(any("qdrant" in argv or "opensearch" in argv for argv, _, _ in host.calls))
+                    self.assertFalse(any(argv[0] == "rsync" for argv, _, _ in host.calls))
+                    self.assertEqual(host.reseed_lock_reads, [{backuplock.BACKUP_LOCK.path}])
+                    self.assertEqual(host.reseed_entries, [path.name])
+                    self.assertEqual(host.locks, {})
 
     def test_snapshot_refusal_stops_before_files_with_store_fix(self) -> None:
         host = _host()

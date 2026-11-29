@@ -33,17 +33,23 @@ def assert_import_boundary(test: unittest.TestCase, module: ModuleType, allowed:
 
 class Baselines(unittest.TestCase):
     def test_every_named_baseline_is_accepted_and_hashed_by_the_turn(self) -> None:
-        self.assertEqual(set(baselines.BASELINES), {"off"})
+        self.assertEqual(set(baselines.BASELINES), {"off", "plan-off"})
         self.assertEqual(baselines.BASELINES["off"], {
             "query_plan": "off", "rerank.stage1": "off", "rerank.stage2": "off", "abstention.floor": 0,
         })
+        self.assertEqual(baselines.BASELINES["plan-off"], {"query_plan": "off"})
         for name, overrides in baselines.BASELINES.items():
             for reranker in (True, False):
                 with self.subTest(name=name, reranker=reranker):
                     self.assertLessEqual(overrides.keys(), RETRIEVAL_CONFIG.keys())
+                    shipped = effective_config(reranker=reranker)
                     effective = effective_config(overrides, reranker=reranker)
                     assert not isinstance(effective, OverrideRefusal)
-                    self.assertEqual(baselines.expected_config_hash(overrides, reranker=reranker), config_hash(effective))
+                    assert not isinstance(shipped, OverrideRefusal)
+                    self.assertEqual(effective, {**shipped, **overrides})
+                    expected_hash = baselines.expected_config_hash(overrides, reranker=reranker)
+                    self.assertEqual(expected_hash, config_hash(effective))
+                    self.assertEqual(expected_hash != config_hash(shipped), name == "off" and reranker)
 
     def test_no_overrides_uses_the_configuration_shipped_for_the_stack(self) -> None:
         self.assertEqual(baselines.expected_config_hash(None, reranker=True), config_hash(RETRIEVAL_CONFIG))

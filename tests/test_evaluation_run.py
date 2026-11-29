@@ -3228,35 +3228,37 @@ class BaselineFlags(unittest.TestCase):
             (
                 ("--slice", "extraction", "--stack", "ci"),
                 "--baseline is not valid for slice 'extraction'",
-                ["extraction"], None, False,
+                ["extraction"], False, False,
             ),
             (
                 ("--slice", "judgments", "--stack", "ci", "--ranked", "/tmp/fictitious-ranked-file"),
                 "--baseline cannot be combined with --ranked",
-                ["judgments"], "off", False,
+                ["judgments"], True, False,
             ),
             (
                 ("--challenger", "--stack", "ci"),
                 "--challenger cannot be combined with --baseline",
-                None, None, True,
+                None, False, True,
             ),
         )
-        for flags, detail, names, baseline, challenger_flag in cases:
-            with self.subTest(flags=flags):
-                host = ChallengerHost()
-                with patch.object(command.stacks.secrets, "select_directory") as select_directory:
-                    code, stdout, stderr = _invoke(["eval", "run", "--baseline", "off", *flags], **_run_kwargs(host))
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn(detail, stderr)
-                self.assertNotIn("/tmp/fictitious-ranked-file", stderr)
-                select_directory.assert_not_called()
-                self.assertEqual((host.calls, host.reads, host.exists_calls, host.lock_records), ([], [], [], []))
-                match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stderr)
-                assert match is not None, stderr
-                retry = build_parser().parse_args(shlex.split(match.group(1)))
-                self.assertEqual((retry.slice, retry.baseline, retry.challenger), (names, baseline, challenger_flag))
-                self.assertEqual(retry.stack, "ci")
-                self.assertIsNone(retry.ranked)
+        for flags, detail, names, keeps_baseline, challenger_flag in cases:
+            for baseline in command.baselines.BASELINES:
+                with self.subTest(flags=flags, baseline=baseline):
+                    host = ChallengerHost()
+                    with patch.object(command.stacks.secrets, "select_directory") as select_directory:
+                        code, stdout, stderr = _invoke(["eval", "run", "--baseline", baseline, *flags], **_run_kwargs(host))
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn(detail, stderr)
+                    self.assertNotIn("/tmp/fictitious-ranked-file", stderr)
+                    select_directory.assert_not_called()
+                    self.assertEqual((host.calls, host.reads, host.exists_calls, host.lock_records), ([], [], [], []))
+                    match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stderr)
+                    assert match is not None, stderr
+                    retry = build_parser().parse_args(shlex.split(match.group(1)))
+                    self.assertEqual((retry.slice, retry.challenger), (names, challenger_flag))
+                    self.assertEqual(retry.baseline, baseline if keeps_baseline else None)
+                    self.assertEqual(retry.stack, "ci")
+                    self.assertIsNone(retry.ranked)
 
     def test_nightly_checks_every_slice_before_printing_a_suite_row(self) -> None:
         for names in (("judgments", "extraction"), ("extraction", "judgments")):
@@ -3531,6 +3533,29 @@ class SelectionFlags(unittest.TestCase):
                     name = case_binding.split()[1].removesuffix("_case_id") + "_metrics"
                     metrics = next(line for line in sql.splitlines() if line.startswith(f"\\set {name} "))
                     self.assertEqual(json.loads(read_psql_set(metrics, name)), {"unsigned": True})
+
+    def test_plan_off_baseline_sends_and_records_only_the_plan_override(self) -> None:
+        response = SliceResult(True, "Fictitious baseline report\n", (CaseResult(self.counted, 1, "pass", {}),))
+        code, stdout, stderr, shipped = self.run_results(EvalHost(), response)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        shipped_context, = shipped["contexts"]
+        self.assertIsNone(shipped_context.turn_overrides)
+
+        host = EvalHost()
+        code, stdout, stderr, observed = self.run_results(host, response, "--baseline", "plan-off")
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn("baseline plan-off", stdout)
+        context, = observed["contexts"]
+        self.assertEqual(context.turn_overrides, {"query_plan": "off"})
+        self.assertIsNotNone(context.expected_config_hash)
+        self.assertEqual(context.expected_config_hash, shipped_context.expected_config_hash)
+        sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
+        line = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
+        facts = json.loads(read_psql_set(line, "overrides"))["research"]
+        self.assertEqual(facts["door"], "turn")
+        self.assertEqual(facts["baseline"], "plan-off")
+        self.assertEqual(facts["turn_overrides"], {"query_plan": "off"})
+        self.assertEqual(facts["config_hash"], context.expected_config_hash)
 
     def test_unsigned_run_stopped_before_first_turn_counts_zero_marked_rows(self) -> None:
         host = EvalHost()

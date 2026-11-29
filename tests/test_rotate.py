@@ -28,6 +28,7 @@ from test_secrets import (
 
 from gideon.host import (
     backuplock,
+    derivedstores,
     grafana,
     nogpu,
     owui,
@@ -1153,6 +1154,7 @@ class GrafanaRotation(RealStack):
             with self.subTest(installed=installed):
                 report.set_installed_form(installed)
                 host = self.ready_host()
+                host.files[str(derivedstores.OPENSEARCH_RESEED_DISCARD / "fictitious-preserved-data")] = "fictitious contents"
                 before_files = dict(host.files)
                 before = host.files[f"{RENDERED}/applied.yaml"]
                 host.lock_holder = backuplock.Record(
@@ -1161,10 +1163,12 @@ class GrafanaRotation(RealStack):
                 with (
                     patch.object(rotate, "_recreate") as recreate,
                     patch.object(rotate.apply, "converge") as converge,
+                    patch.object(derivedstores, "unfinished_reseed", wraps=derivedstores.unfinished_reseed) as checked,
                     patch.object(rotate.grafana, "administrator", wraps=grafana.administrator) as administrator,
                 ):
                     code, out, err = run_rotate(host, self.name)
                 self.assertEqual((code, err), (0, ""), out)
+                checked.assert_not_called()
                 self.assertEqual(stages(out), ["preconditions", "plan", "reset", "rotate", "verify", "Next"])
                 self.assertIn("no engine lock taken — nothing is recreated", out)
                 self.assertIn(f"{self.name}: seeded", out)
@@ -1453,6 +1457,34 @@ class RefusalClasses(RealStack):
 
 
 class Preconditions(RealStack):
+    def test_unfinished_reseed_refuses_nonseeded_rotation_under_the_engine_lock(self) -> None:
+        host = self.applied_host()
+        marker = derivedstores.OPENSEARCH_RESEED_DISCARD
+        host.files[str(marker / "fictitious-preserved-data")] = "fictitious contents"
+        before = dict(host.files)
+        host.calls.clear()
+        host.writes.clear()
+        host.lock_log.clear()
+        listdir = host.listdir
+
+        def read(path: PathLike) -> list[str]:
+            if Path(path) == marker.parent:
+                self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
+                self.assertEqual([call for call in argv_calls(host) if call[:2] == VERSION[:2]], [VERSION])
+            return listdir(path)
+
+        name = "engine_api_key"
+        with patch.object(host, "listdir", side_effect=read) as checked:
+            code, out, err = run_rotate(host, name)
+        self.assertEqual(checked.call_args_list[-1].args, (marker.parent,))
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual(stages(out), ["preconditions"])
+        self.assertIn(f"preconditions: refuse — an unfinished OpenSearch reseed left {marker}", out)
+        self.assertIn(f"Run {report.command('index reseed --rollback')}, then run {report.command(f'secrets rotate {name}')} again.", out)
+        self.assertEqual((host.files, host.writes, host.locks), (before, [], {}))
+        self.assertEqual([call for call in argv_calls(host) if call[:2] == VERSION[:2]], [VERSION])
+        self.assertEqual(host.lock_log, [("take", backuplock.ENGINE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path)])
+
     def test_no_applied_record_refuses_after_only_the_version_check(self) -> None:
         host = self.new_host()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):

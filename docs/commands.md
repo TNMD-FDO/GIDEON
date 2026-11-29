@@ -260,6 +260,13 @@ Index gc keeps retired generations' records while dropping their indexes and vec
 **Command.** `gideon index gc [--stack ci]`.\
 **Steps.** [docs/runbooks/release-files.md §10](runbooks/release-files.md).
 
+### gideon index reseed
+
+Index reseed loads the rendered users, roles, and mappings into OpenSearch by starting it on a fresh data directory and restoring a snapshot of its live indexes. Use it when apply reports that the turn reader cannot sign in or when a release note calls for a reseed. Use `--rollback` if an interrupted reseed leaves the old directory set aside.
+
+**Command.** `gideon index reseed [--rollback]`.\
+**Steps.** [Reseeding and rolling back the lexical store](runbooks/backup-restore.md#8-reseeding-the-lexical-store).
+
 ### gideon eval run --slice <name>
 
 Eval run scores an evaluation set, compares per-case verdicts with the committed reference, and records the run and results with the gate's verdict as its exit code. A developer runs it with the system Python; a proposal's run uses `sudo python3 -B -m gideon eval run …` from the proposal checkout. Engine-reaching runs take the engine lock and obey their time window.
@@ -269,7 +276,7 @@ Eval run scores an evaluation set, compares per-case verdicts with the committed
 
 The quiet window covers weeknights 19:00 to 06:00 and Friday 19:00 to Monday 06:00 in the site's timezone. The account used for evaluation turns through the frontend is called the eval identity.
 
-`extraction` scores the set's labelled exact objects. `judgments` sends each query to the Research service's `/turn` endpoint and scores the retrieved passages against attorneys' grades. Research uses the selected stack's live index generation, unless `--generation <name>` names a built or live one, which is sent to the Research service by name. Use `--baseline off` to score the same queries with each model-driven stage in its off setting. To score a saved ranked list, supply `--ranked <file>` and use `--generation <name>` to select the generation it came from. Without a name, a file run selects the same generation as `gold-drop` below.
+`extraction` scores the set's labelled exact objects. `judgments` sends each query to the Research service's `/turn` endpoint and scores the retrieved passages against attorneys' grades. Research uses the selected stack's live index generation, unless `--generation <name>` names a built or live one, which is sent to the Research service by name. Use `--baseline off` to score the same queries with every model-driven stage off, or `--baseline plan-off` to turn off only the query plan. To score a saved ranked list, supply `--ranked <file>` and use `--generation <name>` to select the generation it came from. Without a name, a file run selects the same generation as `gold-drop` below.
 
 The report gives nDCG@10, recall@50, and Hole@10. Coverage and input validity decide whether the run passes. The report lists graded passages the generation lacks under their graded text by query ID and excludes them from the figures. A failed Research request, an unresolved retrieved passage, or a ranked entry the generation does not hold fails the affected query and the run. The run records the generation and its corpus lockfile. With `--assessed <file>`, the report also shows the passages in each top ten that no attorney graded, the model's grade counts for them, and the model's disagreement with the attorneys' grades as a rate and Cohen's κ. The run records the assessment file's SHA-256, prompt, and model alongside the measures computed from the attorneys' grades.
 

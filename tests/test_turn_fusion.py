@@ -44,6 +44,33 @@ class Fusion(unittest.TestCase):
         })
         self.assertEqual([entry.authority_tier for entry in result.entries[1:]], ["circuit_published", "persuasive"])
 
+    def test_all_eight_planned_legs_have_an_equal_voice(self) -> None:
+        """Fusion gives a chunk one reciprocal-rank term per voting leg."""
+
+        shared = LegHit("fixture-shared", 2, "fixture-shared-cluster", False, "fixture-scotus", "published")
+        legs = {}
+        for kind in ("dense", "lexical"):
+            for index in range(1, 5):
+                name = f"{kind}_{index}"
+                legs[name] = (
+                    replace(shared, chunk_id=f"fixture-{name}", dupe_cluster=f"fixture-cluster-{name}", rank=1),
+                    replace(shared, rank=index + 1),
+                )
+        rrf_k = 5
+        result = fuse(legs, tier_for=tier_for, rrf_k=rrf_k, boilerplate_weight=1, collapse=False, pool_cap=len(legs) + 1)
+
+        shared_entry, *single_entries = result.entries
+        self.assertEqual(shared_entry.chunk_id, shared.chunk_id)
+        self.assertEqual(dict(shared_entry.leg_ranks), {name: hit.rank for name, (_, hit) in legs.items()})
+        self.assertAlmostEqual(shared_entry.score, sum(1 / (rrf_k + hit.rank) for _, hit in legs.values()))
+        self.assertEqual(len(single_entries), len(legs))
+        for entry in single_entries:
+            (name, rank), = entry.leg_ranks
+            with self.subTest(leg=name):
+                hit, _ = legs[name]
+                self.assertEqual((entry.chunk_id, rank), (hit.chunk_id, hit.rank))
+                self.assertAlmostEqual(entry.score, 1 / (rrf_k + hit.rank))
+
     def test_collapse_keeps_the_higher_ranked_member_before_applying_the_cap(self) -> None:
         legs = CROSS_LEG_CLUSTER
         result = fuse(legs, tier_for=tier_for, rrf_k=5, boilerplate_weight=1, collapse=True, pool_cap=2)

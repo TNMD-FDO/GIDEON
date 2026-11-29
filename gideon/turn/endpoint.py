@@ -72,6 +72,7 @@ from gideon.turn.provenance import (
     plan_provenance,
     reply_body,
     retrieval_milliseconds,
+    span_union_seconds,
 )
 from gideon.turn.research import ThinkingArm
 from gideon.turn.scope import LockfileOutsideRelease
@@ -282,43 +283,50 @@ class TurnEndpoint:
 
                     case_extractor: objects.CaseExtractor | None = request.app.state.case_extractor
 
-                    async def extract_message() -> tuple[tuple[objects.TurnObject, ...], float]:
+                    async def extract_message() -> tuple[objects.TurnExtraction, float]:
                         extraction_started = self._clock()
-                        extracted = await objects.extract_objects(turn.message, case_extractor)
+                        extraction = await objects.extract_objects(turn.message, case_extractor)
                         extraction_seconds = self._clock() - extraction_started
                         turn_log.timings_ms["extraction"] = extraction_seconds * 1000
-                        return extracted, extraction_seconds
+                        return extraction, extraction_seconds
 
                     extraction_task = asyncio.create_task(extract_message())
                     record_task = asyncio.create_task(pin_generation())
                     try:
-                        (extracted, extraction_seconds), record_seconds = await asyncio.gather(extraction_task, record_task)
+                        (extraction, extraction_seconds), record_seconds = await asyncio.gather(extraction_task, record_task)
                     finally:
                         with anyio.CancelScope(shield=True):
                             await _cancel_pending(extraction_task, record_task)
 
                     assert generation is not None
-                    named = self._court_file.match(turn.message, tuple(obj.exact for obj in extracted))
-                    try:
-                        stated_scope = self._court_file.resolve(named, generation.lockfiles)
-                    except LockfileOutsideRelease:
-                        raise TurnFailure(State.LOCKFILE_OUTSIDE_RELEASE) from None
+                    extracted = extraction.objects
+                    stated_scope = self._resolve_stated_scope(turn.message, extracted, generation)
                     plan_outcome = None
+                    route: plan.PlanIntent | None = None
                     plan_seconds = 0.0
                     if config["query_plan"] == "on":
                         plan_outcome, plan_seconds = await self._plan(request, generation, turn.history or (), turn.message)
+                        route = plan_outcome.intent if isinstance(plan_outcome, plan.QueryPlan) else None
                         turn_log.timings_ms["plan"] = plan_seconds * 1000
                         turn_log.plan_mode = plan_outcome.mode
-                        # A turn failing later keeps the plan's summary; a retrieval reply replaces it whole.
-                        turn_log.provenance = {"plan_mode": plan_outcome.mode, "plan": plan_provenance(plan_outcome)}
+                        # Keep the plan's summary if retrieval fails before a reply replaces it.
+                        turn_log.provenance = {
+                            "plan_mode": plan_outcome.mode, "plan": plan_provenance(plan_outcome), "route": route,
+                        }
+                    if isinstance(plan_outcome, plan.QueryPlan) and plan_outcome.case_names:
+                        completed = objects.add_captions(turn.message, plan_outcome.case_names, extraction)
+                        if len(completed) > len(extracted):
+                            stated_scope = self._resolve_stated_scope(turn.message, completed, generation)
+                        extracted = completed
                     retrieval, selected, through_rerank_ms, support_level = await self._retrieve(
                         clients, generation, turn.message, extracted, config, started, record_seconds,
                         extraction_seconds, turn_log, rerank_gate=request.app.state.rerank_gate,
-                        stated_scope=stated_scope, plan_outcome=plan_outcome, plan_seconds=plan_seconds,
+                        stated_scope=stated_scope, plan_outcome=plan_outcome, route=route, plan_seconds=plan_seconds,
                     )
                     if turn.stop_after == "retrieve":
                         response = JSONResponse(retrieval)
                     elif support_level == "none":
+                        # The turn may have planned earlier. Abstention sends no answer request.
                         turn_log.outcome = "abstained"
                         courts = [
                             self._court_file.court_name(court_id) for court_id in stated_scope.out_of_corpus
@@ -378,6 +386,15 @@ class TurnEndpoint:
                 except Exception:  # noqa: BLE001 - an unexpected writer failure leaves confirmation unknown.
                     _LOG.error(auditlog.error_line(row.kind, row.log_reason, "unknown", row.run_id))
 
+    def _resolve_stated_scope(
+        self, message: str, extracted: tuple[objects.TurnObject, ...], generation: PinnedGeneration,
+    ) -> scope.StatedScope | None:
+        named = self._court_file.match(message, tuple(obj.exact for obj in extracted))
+        try:
+            return self._court_file.resolve(named, generation.lockfiles)
+        except LockfileOutsideRelease:
+            raise TurnFailure(State.LOCKFILE_OUTSIDE_RELEASE) from None
+
     async def _plan(
         self, request: Request, generation: PinnedGeneration, history: Sequence[str], message: str,
     ) -> tuple[plan.PlanOutcome, float]:
@@ -423,7 +440,8 @@ class TurnEndpoint:
         self, clients: TurnClients, generation: PinnedGeneration, message: str,
         extracted: tuple[objects.TurnObject, ...], config: RetrievalConfig, started: float, record_seconds: float,
         extraction_seconds: float, turn_log: TurnLog, *, rerank_gate: rerank.Gate,
-        stated_scope: scope.StatedScope | None, plan_outcome: plan.PlanOutcome | None, plan_seconds: float,
+        stated_scope: scope.StatedScope | None, plan_outcome: plan.PlanOutcome | None, route: plan.PlanIntent | None,
+        plan_seconds: float,
     ) -> tuple[dict[str, object], tuple[passages.Passage, ...], float | None, finalset.SupportLevel]:
         settings = self._settings
         limit = config["leg_limit"]
@@ -434,20 +452,32 @@ class TurnEndpoint:
         if courts is not None:
             controlling_courts = controlling_courts.intersection(courts)
         collapse = config["collapse"] == "on"
+        planned = plan_outcome if isinstance(plan_outcome, plan.QueryPlan) else None
+        queries = (message,) if planned is None else planned.sub_queries
+        texts = queries if planned is None else (message, *queries)
+        query_indices = range(1, len(queries) + 1)
+        suffixes = ("",) if planned is None else tuple(f"_{index}" for index in query_indices)
+        leg_spans: dict[LegWord, list[RequestSpan]] = {"dense": [], "lexical": []}
 
         async def measure_leg(
             leg: LegWord, search: Callable[[], Awaitable[tuple[tuple[LegHit, ...], RequestSpan]]],
-        ) -> tuple[tuple[LegHit, ...], RequestSpan]:
+        ) -> tuple[LegHit, ...]:
             hits, span = await search()
-            turn_log.timings_ms[leg] = span.seconds * 1000
-            return hits, span
+            spans = leg_spans[leg]
+            spans.append(span)
+            turn_log.timings_ms[leg] = span_union_seconds(spans) * 1000
+            return hits
 
-        lexical_task = asyncio.create_task(measure_leg(
-            "lexical", lambda: lexical.search(
-                clients.lexical, settings.opensearch_user, settings.opensearch_password_file,
-                generation.stores.lexical_index, message, limit, collapse=collapse, courts=courts, clock=self._clock,
-            ),
-        ))
+        lexical_tasks = {
+            f"lexical{suffix}": asyncio.create_task(measure_leg(
+                "lexical", partial(
+                    lexical.search, clients.lexical, settings.opensearch_user, settings.opensearch_password_file,
+                    generation.stores.lexical_index, text, limit, collapse=collapse, courts=courts, clock=self._clock,
+                ),
+            ))
+            for suffix, text in zip(suffixes, queries, strict=True)
+        }
+
         async def measure_objects() -> objectleg.ObjectLegResult:
             result = await objectleg.search(
                 clients.lexical, settings.opensearch_user, settings.opensearch_password_file,
@@ -459,45 +489,53 @@ class TurnEndpoint:
             return result
 
         objects_task = asyncio.create_task(measure_objects())
-        store_tasks: list[asyncio.Task[Any]] = [lexical_task, objects_task]
+        store_tasks: list[asyncio.Task[Any]] = [*lexical_tasks.values(), objects_task]
         try:
             # The embedder and the space check are awaited first, so their refusal wins over a store's.
             embedding_started = self._clock()
-            query = await embed_query(clients.embedder, settings.embed_key_file, self._space, message)
+            embedded = await embed_query(clients.embedder, settings.embed_key_file, self._space, texts)
             embedding_seconds = self._clock() - embedding_started
             turn_log.timings_ms["embedding"] = embedding_seconds * 1000
-            reason = check_space(self._space, generation.embedding_space, query)
+            reason = check_space(self._space, generation.embedding_space, embedded)
             if reason is not None:
                 raise TurnFailure(State.EMBEDDER_OUTSIDE_SPACE, reason)
 
-            dense_task = asyncio.create_task(measure_leg(
-                "dense", lambda: dense.search(
-                    clients.dense, settings.qdrant_key_file, generation.stores.dense_collection,
-                    query.vector, limit, collapse=collapse,
-                    courts=frozenset(courts) if courts is not None else None, clock=self._clock,
-                ),
-            ))
+            message_vector = embedded.vectors[0]
+            query_vectors = embedded.vectors if planned is None else embedded.vectors[1:]
+            dense_courts = frozenset(courts) if courts is not None else None
+            dense_tasks = {
+                f"dense{suffix}": asyncio.create_task(measure_leg(
+                    "dense", partial(
+                        dense.search, clients.dense, settings.qdrant_key_file, generation.stores.dense_collection,
+                        vector, limit, collapse=collapse, courts=dense_courts, leg="dense", clock=self._clock,
+                    ),
+                ))
+                for suffix, vector in zip(suffixes, query_vectors, strict=True)
+            }
+            store_tasks.extend(dense_tasks.values())
 
             async def measure_controlling() -> tuple[tuple[LegHit, ...], RequestSpan | None]:
                 if courts is not None and not controlling_courts:
                     return (), None
-                return await measure_leg(
-                    "controlling", lambda: dense.search(
-                        clients.dense, settings.qdrant_key_file, generation.stores.dense_collection,
-                        query.vector, controlling_reservation, collapse=collapse, courts=controlling_courts,
-                        leg="controlling", clock=self._clock,
-                    ),
+                hits, span = await dense.search(
+                    clients.dense, settings.qdrant_key_file, generation.stores.dense_collection,
+                    message_vector, controlling_reservation, collapse=collapse, courts=controlling_courts,
+                    leg="controlling", clock=self._clock,
                 )
+                turn_log.timings_ms["controlling"] = span.seconds * 1000
+                return hits, span
 
             controlling_task = asyncio.create_task(measure_controlling())
-            store_tasks.extend((dense_task, controlling_task))
-            (dense_hits, dense_span), (lexical_hits, lexical_span), object_leg, (controlling_hits, controlling_span) = (
-                await asyncio.gather(dense_task, lexical_task, objects_task, controlling_task)
-            )
+            store_tasks.append(controlling_task)
+            await asyncio.gather(*dense_tasks.values(), *lexical_tasks.values(), objects_task, controlling_task)
         finally:
             with anyio.CancelScope(shield=True):
                 await _cancel_pending(*store_tasks)
 
+        object_leg = objects_task.result()
+        controlling_hits, controlling_span = controlling_task.result()
+        dense_legs = {name: task.result() for name, task in dense_tasks.items()}
+        lexical_legs = {name: task.result() for name, task in lexical_tasks.items()}
         fusion_started = self._clock()
         # A leg two objects share is seated once, by the first object that names it.
         pins = tuple(
@@ -508,7 +546,7 @@ class TurnEndpoint:
             for hit in result.hits
         )
         fusion = fuse(
-            {"dense": dense_hits, "lexical": lexical_hits}, rrf_k=config["rrf.k"],
+            {**dense_legs, **lexical_legs}, rrf_k=config["rrf.k"],
             boilerplate_weight=config["boilerplate_weight"], collapse=collapse, pool_cap=config["pool_cap"],
             pins=pins, reservation=reservation,
             controlling_hits=controlling_hits, controlling_reservation=controlling_reservation,
@@ -516,8 +554,9 @@ class TurnEndpoint:
         )
         fusion_seconds = self._clock() - fusion_started
         turn_log.timings_ms["fusion"] = fusion_seconds * 1000
+        dense_spans, lexical_spans = tuple(leg_spans["dense"]), tuple(leg_spans["lexical"])
         turn_log.timings_ms["retrieval"] = retrieval_milliseconds(
-            (dense_span, controlling_span, lexical_span, object_leg.span), fusion_seconds,
+            (*dense_spans, controlling_span, *lexical_spans, object_leg.span), fusion_seconds,
         )
 
         ranked = fusion
@@ -567,7 +606,7 @@ class TurnEndpoint:
             for obj in extracted if obj.exact.type == "case_cite"
         }
         by_chunk_id = {document.chunk_id: document for document in documents}
-        final_set = finalset.choose(ranked.entries, by_chunk_id, config, held_chunk_ids, stage_scored=stage_scored)
+        final_set = finalset.choose(ranked.entries, by_chunk_id, config, held_chunk_ids, stage_scored=stage_scored, route=route)
         turn_log.evidence = final_set.hits
         turn_log.support_level = final_set.support_level
         if final_set.support_level == "none":
@@ -579,10 +618,13 @@ class TurnEndpoint:
 
         finished = self._clock()
         body = reply_body(
-            generation, ranked, final_set, config=config, plan_outcome=plan_outcome,
+            generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route,
+            sub_queries=[{"source": "message"}] if planned is None else [
+                {"source": "plan", "index": index} for index in query_indices
+            ],
             legs={
-                "dense": LegRun("qdrant", limit, len(dense_hits)),
-                "lexical": LegRun("opensearch", limit, len(lexical_hits)),
+                **{name: LegRun("qdrant", limit, len(hits)) for name, hits in dense_legs.items()},
+                **{name: LegRun("opensearch", limit, len(hits)) for name, hits in lexical_legs.items()},
                 "controlling": ControllingLegRun(
                     "qdrant", controlling_reservation, len(controlling_hits), tuple(sorted(controlling_courts)),
                 ),
@@ -591,7 +633,7 @@ class TurnEndpoint:
             retrieval_config_hash=turn_log.retrieval_config_hash,
             timings=TurnTimings(
                 record=record_seconds, extraction=extraction_seconds, embedding=embedding_seconds,
-                dense=dense_span, lexical=lexical_span, objects=object_leg.span, controlling=controlling_span,
+                dense=dense_spans, lexical=lexical_spans, objects=object_leg.span, controlling=controlling_span,
                 fusion=fusion_seconds, rerank_passages=rerank_passages, rerank_queue=rerank_queue,
                 rerank=rerank_seconds, passages=passages_seconds, total=finished - started, plan=plan_seconds,
             ),

@@ -110,7 +110,7 @@ Every step can be re-run. A refusal prints its fix and exits non-zero; make the 
 
    Rotating `qdrant_api_key` recreates the vector store in seconds. Nothing else consumes that key yet. A `qdrant_read_only_api_key` rotation recreates the store and `gideon-api` in seconds, then the frontend. Signed-in sessions stay because the session key does not move.
 
-   On the build box, the `gideon-ci` sibling mounts four of production's files by path: the engine key, the embedding key, and the metrics-reader and turn-reader passwords. A file secret is a bind mount, and `tools.cistack up` recreates nothing that stands, so after rotating either key run `sudo python3 -m tools.cistack down`, then `sudo python3 -m tools.cistack up`.
+   On the build box, the `gideon-ci` sibling mounts four of production's files by path: the engine key, the embedding key, and the metrics-reader and turn-reader passwords. Where the hardware profile pins the reranker it mounts a fifth, the reranker key. A file secret is a bind mount, and `tools.cistack up` recreates nothing that stands, so after rotating any of these keys run `sudo python3 -m tools.cistack down`, then `sudo python3 -m tools.cistack up`.
 
    For `opensearch_password`, the lexical store is recreated and takes about ten seconds to become healthy. Rotating `opensearch_metrics_password` recreates the lexical store and Prometheus, and the scrape resumes within a minute. Rotating `opensearch_turn_password` recreates the lexical store and `gideon-api`.
 

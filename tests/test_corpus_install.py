@@ -29,6 +29,7 @@ from test_engine_verify import models_text
 from gideon.host import (
     backuplock,
     courts,
+    derivedstores,
     fetch,
     models,
     report,
@@ -99,6 +100,8 @@ class FakeHost(RealHost):
         self.supersede_on_write = False
         self.lock_holder: str | None = None
         self.lock_releases = 0
+        self.reseed_entries: list[str] = []
+        self.reseed_lock_reads: list[str | None] = []
         self.calls: list[list[str]] = []
         self.snapshots = Path("/unused")
         self.work = Path("/unused-work")
@@ -259,6 +262,9 @@ class FakeHost(RealHost):
         self.seed_writes.append(Path(path))
 
     def listdir(self, path: PathLike) -> list[str]:
+        if Path(path) == derivedstores.OPENSEARCH_RESEED_ASIDE.parent:
+            self.reseed_lock_reads.append(self.lock_holder)
+            return list(self.reseed_entries)
         if self.unreadable_root and Path(path) == self.snapshots:
             raise OSError("unreadable snapshots root")
         return super().listdir(path)
@@ -1923,6 +1929,26 @@ class Install(unittest.TestCase):
         self.assertEqual(self.host.deferred, [])
         self.assertEqual(self.host.record_writes, 0)
         self.assertIsNone(self.host.lock_holder)
+
+    def test_unfinished_reseed_refuses_install_under_the_corpus_lock_before_writes(self) -> None:
+        marker = derivedstores.OPENSEARCH_RESEED_ASIDE
+        self.host.reseed_entries.append(marker.name)
+        self.host.health[OPENSEARCH_SERVICE_NAME] = "unhealthy"
+        label = self.labels[0]
+
+        code, out, err = self.run_install(label)
+
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertIn(f"preconditions: refuse — an unfinished OpenSearch reseed left {marker}", err)
+        self.assertIn(f"Run {report.command('index reseed --rollback')}, then run {report.command(f'corpus install {label}')} again.", err)
+        [held] = self.host.reseed_lock_reads
+        assert held is not None
+        self.assertEqual(backuplock.parse(held), backuplock.Record("gideon corpus install", os.getpid(), NOW))
+        self.assertEqual(self.host.reseed_entries, [marker.name])
+        self.assertEqual(self.host.record_writes, 0)
+        self.assertEqual((self.host.deferred_urls, self.host.deferred, self.host.seed_writes, self.host.removed_dirs), ([], [], [], []))
+        self.assertIsNone(self.host.lock_holder)
+        self.assertEqual(self.host.lock_releases, 1)
 
     def test_preconditions_refuse_a_missing_embed_pin_with_the_install_fix(self) -> None:
         path = self.checkout / "models.lock"

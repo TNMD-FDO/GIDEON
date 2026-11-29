@@ -18,7 +18,7 @@ from unittest.mock import patch
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import opensearch_authinfo_result
 from regenerate_render_fixtures import fixture_lockfile_courts
-from test_render import artifact_source_files
+from test_render import artifact_source_files, trial_inputs
 from test_render_ci import inputs
 
 from gideon.host import nogpu, owui
@@ -40,6 +40,10 @@ from gideon.host.render.ci import (
     CI_SKIPPED_SECRETS,
     CI_WIPE_PATHS,
     CI_WORK_ROOT,
+    EMBED_RELAY_SERVICE_NAME,
+    RECORD_RELAY_SERVICE_NAME,
+    RELAY_SERVICE_NAME,
+    RERANK_RELAY_SERVICE_NAME,
     ci_compose_document,
     ci_instruction,
 )
@@ -168,9 +172,12 @@ class FakeHost:
                 stderr="record unavailable\n" if self.job_returncode else "",
             )
         if command[:2] == ("docker", "compose") and "ps" in command:
+            declared = host_stack.declared_services(self, command[3])
+            if not isinstance(declared, tuple):
+                return completed(command, returncode=1, stderr=declared.problem)
             rows = "\n".join(
                 f'{{"Service":"{name}","State":"running","Health":"healthy"}}'
-                for name in cistack_run.CI_SERVICES
+                for name in declared
             )
             return completed(command, stdout=rows + "\n")
         if command and command[0] == "rm" and len(command) == 3:
@@ -967,11 +974,42 @@ class SmokeCommand(unittest.TestCase):
 
 
 class Stages(unittest.TestCase):
-    def test_service_list_matches_the_rendered_document_order(self) -> None:
-        services = ci_compose_document(inputs())["services"]
-        assert isinstance(services, Mapping)
-        self.assertEqual(cistack_run.CI_SERVICES, tuple(services))
-        self.assertEqual(len(cistack_run.CI_SERVICES), 9)
+    def test_up_waits_for_every_rendered_service_to_be_healthy(self) -> None:
+        always_relays = (RELAY_SERVICE_NAME, RECORD_RELAY_SERVICE_NAME, EMBED_RELAY_SERVICE_NAME)
+        success = StageResult("fixture-stage", True, "fixture ready", "")
+        for render_inputs, relays in (
+            (inputs(), (*always_relays, RERANK_RELAY_SERVICE_NAME)),
+            (trial_inputs(), always_relays),
+        ):
+            with self.subTest(profile=render_inputs.profile.name):
+                sibling = ci_stack()
+                host = FakeHost()
+                output = io.StringIO()
+
+                def sleep(_seconds: float) -> None:
+                    self.fail("verify unexpectedly slept")
+
+                with (
+                    patch.object(cistack_run, "_secrets_stage", return_value=(success, render_inputs)),
+                    patch.object(cistack_run, "_stores_stage", return_value=success),
+                    patch.object(cistack_run, "_manifest_stage", return_value=success),
+                    patch.object(cistack_run.apply, "wait_for_services", return_value=(
+                        False, "fictitious relay is unhealthy", relays[-1],
+                    )) as wait,
+                    contextlib.redirect_stdout(output),
+                ):
+                    code = cistack_run.up(sibling, host, site_path=SITE_PATH, sleep=sleep)
+
+                self.assertEqual(code, 1, output.getvalue())
+                self.assertIn("verify: refuse — fictitious relay is unhealthy", output.getvalue())
+                self.assertIn(f"logs {relays[-1]}", output.getvalue())
+                declared = host_stack.declared_services(host, sibling.project_dir)
+                assert isinstance(declared, tuple)
+                self.assertEqual(declared[:6], cistack_run.CI_SERVICES)
+                self.assertEqual(declared[6:], relays)
+                wait.assert_called_once_with(
+                    host, sibling.project_dir, declared, sleep, exact=True, require_healthy=True,
+                )
 
     def test_up_stage_order_stops_after_first_refusal(self) -> None:
         host = FakeHost()
@@ -1062,7 +1100,7 @@ class Stages(unittest.TestCase):
             patch.object(cistack_run.apply, "wait_for_services", return_value=(True, "", "")),
         ):
             result = cistack_run._verify_stage(
-                sibling, host, client_factory=lambda **_: cast(owui.Client, client), sleep=lambda _: None
+                sibling, host, inputs(), client_factory=lambda **_: cast(owui.Client, client), sleep=lambda _: None
             )
         self.assertTrue(result.ok)
         authinfo = tuple(
@@ -1091,13 +1129,15 @@ class Stages(unittest.TestCase):
         sibling = ci_stack()
         password = "fictitious-sibling-turn-password"
         host.files[str(sibling.secrets_dir / OPENSEARCH_TURN_SECRET_NAME)] = password + "\n"
+        render_inputs = inputs()
+        host.files[str(sibling.project_dir / "compose.yaml")] = yaml.safe_dump(ci_compose_document(render_inputs))
 
         def unexpected_frontend() -> owui.Client:
             self.fail("frontend readiness ran after the reader refusal")
 
         with patch.object(cistack_run.secrets, "SECRETS_DIR", sibling.secrets_dir):
             result = cistack_run._verify_stage(
-                sibling, host, client_factory=unexpected_frontend, sleep=lambda _: None,
+                sibling, host, render_inputs, client_factory=unexpected_frontend, sleep=lambda _: None,
             )
 
         self.assertEqual((result.name, result.ok), ("verify", False))
@@ -1260,7 +1300,7 @@ class DownAndSecrets(unittest.TestCase):
             },
         )
 
-    def test_written_sibling_secret_set_omits_the_reranker_key(self) -> None:
+    def test_written_sibling_secret_set_mounts_production_model_keys_by_path(self) -> None:
         host = FakeHost()
         result = cistack_run._render_stage(ci_stack(), host, inputs())
 
@@ -1268,8 +1308,7 @@ class DownAndSecrets(unittest.TestCase):
         document = yaml.safe_load(host.files[f"{CI_ROOT}/compose.yaml"])
         mounted = {name for service in document["services"].values() for name in service.get("secrets", ())}
         self.assertEqual(set(document["secrets"]), mounted)
-        self.assertNotIn(RERANK_SECRET_NAME, mounted)
-        for name in (ENGINE_SECRET_NAME, EMBED_SECRET_NAME):
+        for name in (ENGINE_SECRET_NAME, EMBED_SECRET_NAME, RERANK_SECRET_NAME):
             with self.subTest(secret=name):
                 self.assertEqual(document["secrets"][name], {"file": f"/etc/gideon/secrets/{name}"})
 
@@ -1425,49 +1464,85 @@ class DownAndSecrets(unittest.TestCase):
 
 class Status(unittest.TestCase):
     def test_relay_row_names_each_relay_on_its_production_network(self) -> None:
-        """Status reads every relay and names both networks it keeps in use."""
-        relays = (
-            (cistack_run.RELAY_SERVICE_NAME, INTEGRATION_NETWORK_NAME),
-            (cistack_run.RECORD_RELAY_SERVICE_NAME, INTERNAL_NETWORK_NAME),
-            (cistack_run.EMBED_RELAY_SERVICE_NAME, INTERNAL_NETWORK_NAME),
+        """Status reads the rendered relay names and reports their attachments."""
+        always_relays = (
+            (RELAY_SERVICE_NAME, INTEGRATION_NETWORK_NAME),
+            (RECORD_RELAY_SERVICE_NAME, INTERNAL_NETWORK_NAME),
+            (EMBED_RELAY_SERVICE_NAME, INTERNAL_NETWORK_NAME),
         )
-        for identity in ("absent", "name", "labels"):
-            with self.subTest(identity=identity):
-                host = FakeHost()
-                host.files[f"{CI_ROOT}/compose.yaml"] = "services: {}\n"
-                if identity != "absent":
-                    for service, network in relays:
-                        container = {
-                            "Name": container_name(service, project=cistack_run.CI_PROJECT),
-                        } if identity == "name" else {
-                            "Name": f"fixture-{service}",
-                            "Labels": {
-                                "com.docker.compose.project": cistack_run.CI_PROJECT,
-                                "com.docker.compose.service": service,
-                            },
-                        }
-                        host.network_containers.setdefault(network_name(network), {})[service] = container
-                output = io.StringIO()
+        all_relays = (*always_relays, (RERANK_RELAY_SERVICE_NAME, INTERNAL_NETWORK_NAME))
+        for render_inputs, relays in ((inputs(), all_relays), (trial_inputs(), always_relays)):
+            document = yaml.safe_dump(ci_compose_document(render_inputs), sort_keys=False)
+            for identity in ("absent", "name", "labels"):
+                with self.subTest(profile=render_inputs.profile.name, identity=identity):
+                    host = FakeHost()
+                    host.files[f"{CI_ROOT}/compose.yaml"] = document
+                    if identity != "absent":
+                        for service, network in all_relays:
+                            container = {
+                                "Name": container_name(service, project=cistack_run.CI_PROJECT),
+                            } if identity == "name" else {
+                                "Name": f"fixture-{service}",
+                                "Labels": {
+                                    "com.docker.compose.project": cistack_run.CI_PROJECT,
+                                    "com.docker.compose.service": service,
+                                },
+                            }
+                            host.network_containers.setdefault(network_name(network), {})[service] = container
+                    output = io.StringIO()
 
-                with contextlib.redirect_stdout(output):
-                    code = cistack_run.status(ci_stack(), host)
+                    with contextlib.redirect_stdout(output):
+                        code = cistack_run.status(ci_stack(), host)
 
-                self.assertEqual(code, 0)
-                state = "absent from" if identity == "absent" else "attached to"
-                self.assertIn("relay: ok —", output.getvalue())
-                for service, network in relays:
-                    self.assertIn(
-                        f"{service} is {state} the {network} network", output.getvalue(),
+                    self.assertEqual(code, 0)
+                    state = "absent from" if identity == "absent" else "attached to"
+                    relay_row, = (line for line in output.getvalue().splitlines() if line.startswith("relay: ok — "))
+                    details = "; ".join(f"{service} is {state} the {network} network" for service, network in relays)
+                    if identity == "absent":
+                        self.assertEqual(relay_row, f"relay: ok — {details}")
+                    else:
+                        self.assertTrue(relay_row.startswith(f"relay: ok — {details}; the relays keep"), relay_row)
+                        self.assertIn("integration and internal networks in use", relay_row)
+                        self.assertIn("tools.cistack down before a restore or upgrade --rollback", relay_row)
+                    self.assertEqual(
+                        [command for command in host.commands if command[:3] == ("docker", "network", "inspect")],
+                        [("docker", "network", "inspect", network_name(network)) for _, network in relays],
                     )
-                if identity != "absent":
-                    self.assertIn("integration and internal networks in use", output.getvalue())
-                    self.assertIn("tools.cistack down before a restore or upgrade --rollback", output.getvalue())
-                else:
-                    self.assertNotIn("networks in use", output.getvalue())
+
+    def test_a_down_sibling_declares_no_relay_and_inspects_no_network(self) -> None:
+        host = FakeHost()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cistack_run.status(ci_stack(), host)
+        self.assertEqual(code, 0)
+        lines = output.getvalue().splitlines()
+        self.assertIn("services: ok — CI stack is down", lines)
+        self.assertEqual(lines[-1], "relay: ok — no relay is declared")
+        self.assertEqual(host.commands, [])
+
+    def test_unreadable_compose_refuses_before_compose_is_asked(self) -> None:
+        sibling = ci_stack()
+        path = str(sibling.project_dir / "compose.yaml")
+        cases = (
+            (None, "rendered Compose file is invalid."),
+            (PermissionError("fictitious unreadable Compose"),
+             "rendered Compose file is unavailable: fictitious unreadable Compose."),
+        )
+        for error, detail in cases:
+            with self.subTest(detail=detail):
+                host = FakeHost()
+                host.files[path] = "services: [\n"
+                if error is not None:
+                    host.read_errors[path] = error
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = cistack_run.status(sibling, host)
+                self.assertEqual(code, 1)
                 self.assertEqual(
-                    {command for command in host.commands if command[:3] == ("docker", "network", "inspect")},
-                    {("docker", "network", "inspect", network_name(network)) for _, network in relays},
+                    output.getvalue().splitlines()[-1],
+                    f"services: refuse — {detail} Fix: Run sudo python3 -m tools.cistack up, then retry.",
                 )
+                self.assertEqual(host.commands, [])
 
 
 class Cli(unittest.TestCase):

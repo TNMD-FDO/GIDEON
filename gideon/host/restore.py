@@ -7,6 +7,7 @@ Store recovery and levelling run with the worker down, so no job races a demotio
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -200,6 +201,17 @@ def _reach_detail(reach: _Reach) -> str:
 def _refuse(problem: str, fix: str) -> int:
     print(refusal("restore", problem, fix), file=sys.stderr)
     return 1
+
+
+def _command_path(args: object) -> str:
+    words = ["restore"]
+    for name, option in (("source", "--from"), ("at", "--at"), ("set", "--set")):
+        value = getattr(args, name, None)
+        if value is not None:
+            words.extend((option, str(value)))
+    if getattr(args, "archive_end", False):
+        words.append("--archive-end")
+    return shlex.join(words)
 
 
 def _preconditions(
@@ -1680,6 +1692,9 @@ def _restore_body(
     effective_now: datetime,
     sleep: Callable[[float], None],
 ) -> int:
+    reseed_problem = derivedstores.reseed_aside_problem(io, command_path=_command_path(args))
+    if reseed_problem is not None:
+        return _refuse(reseed_problem.problem, reseed_problem.fix)
     build_box = nogpu.is_build_box(io)
     prerequisites = _preconditions(
         io,

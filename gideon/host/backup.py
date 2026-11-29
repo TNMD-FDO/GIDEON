@@ -599,11 +599,15 @@ def _indexes_stage(
     backup_type: str,
     pre_restore: bool,
     now: datetime,
+    command_path: str,
 ) -> tuple[StageResult, tuple[derivedstores.StoreSnapshot, derivedstores.StoreSnapshot] | None]:
     if pre_restore:
         return StageResult("indexes", True, derivedstores.INDEXES_PRE_RESTORE_DETAIL, ""), None
     if backup_type == "incr":
         return StageResult("indexes", True, derivedstores.INDEXES_INCREMENTAL_DETAIL, ""), None
+    reseed_problem = derivedstores.unfinished_reseed(io, command_path=command_path)
+    if reseed_problem is not None:
+        return StageResult("indexes", False, reseed_problem.problem, reseed_problem.fix), None
     snapshots = derivedstores.snapshot_all(io, rendered_dir, now=now)
     if isinstance(snapshots, Problem):
         return StageResult("indexes", False, snapshots.problem, snapshots.fix), None
@@ -1070,11 +1074,14 @@ def _backup_run_body(
     if chosen is None:
         return 1
     label, kind = chosen
-    full_requested = (
-        pre_restore
-        or bool(getattr(args, "full", False))
-        or getattr(args, "label", None) is not None
-    )
+    words = ["backup", "run"]
+    full = bool(getattr(args, "full", False))
+    requested_label = getattr(args, "label", None)
+    if full:
+        words.append("--full")
+    if requested_label is not None:
+        words.extend(("--label", str(requested_label)))
+    full_requested = pre_restore or full or requested_label is not None
     backup_type = _backup_type(info.infos, full_requested=full_requested, now=started)
     previous = next((ref for ref in sets if ref.complete), None)
     checkout = Path(__file__).parents[2] if root is None else Path(root)
@@ -1100,7 +1107,8 @@ def _backup_run_body(
 
     with _timed(stage_seconds, "indexes", measured=measured, clock=clock):
         indexes, snapshots = _indexes_stage(
-            io, rendered_dir, backup_type=backup_type, pre_restore=pre_restore, now=started
+            io, rendered_dir, backup_type=backup_type, pre_restore=pre_restore, now=started,
+            command_path=shlex.join(words),
         )
     print_stage(indexes)
     if not indexes.ok:

@@ -1,4 +1,4 @@
-"""Account for literal product commands in package source strings."""
+"""Account for literal product commands and check how fixes render."""
 
 import argparse
 import ast
@@ -6,7 +6,11 @@ import re
 import unittest
 from pathlib import Path
 
+import test_apply
+import test_index_reseed
+
 from gideon.cli import build_parser
+from gideon.host import derivedstores, report
 
 ROOT = Path(__file__).resolve().parent.parent
 ENTRIES = {
@@ -155,6 +159,68 @@ class CommandForms(unittest.TestCase):
                 for line in visitor.lines
             )
         self.assertFalse(findings, "\n".join(findings))
+
+
+class ReseedCommandForms(test_index_reseed.ReseedTestCase):
+    def test_root_refusal_names_the_requested_reseed_form(self) -> None:
+        self.host.euid = 42
+        for installed, prefix in ((False, "sudo python3 -m gideon"), (True, "gideon")):
+            report.set_installed_form(installed)
+            for rollback, suffix in ((False, ""), (True, " --rollback")):
+                with self.subTest(installed=installed, rollback=rollback):
+                    code, out, err = self.run_reseed(rollback=rollback)
+
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertIn("root privileges are required.", err)
+                    self.assertTrue(err.rstrip().endswith(f"Fix: Run {prefix} index reseed{suffix}."), err)
+
+    def test_reseed_refusals_and_next_lines_follow_the_run_form(self) -> None:
+        for installed, prefix in ((False, "sudo python3 -m gideon"), (True, "gideon")):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                self.host = host = test_index_reseed.FakeHost(self.root)
+                host.job = 73
+
+                code, out, err = self.run_reseed()
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertTrue(out.startswith("preconditions: refuse"), out)
+                self.assertTrue(out.rstrip().endswith(
+                    f"Fix: Wait for the job to finish. Run {prefix} index reseed again."
+                ), out)
+
+                host.job = None
+                host.reader_authorized = False
+                code, out, err = self.run_reseed()
+                self.assertEqual((code, err), (1, ""), out)
+                compare = next(row for row in out.splitlines() if row.startswith("compare: refuse"))
+                self.assertTrue(compare.endswith(
+                    f"Fix: Run {prefix} index reseed --rollback. Then run {prefix} apply."
+                ), compare)
+
+                code, out, err = self.run_reseed(rollback=True)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertEqual(out.splitlines()[-1], f"Next: {prefix} index reseed")
+
+                self.host = test_index_reseed.FakeHost(self.root)
+                code, out, err = self.run_reseed()
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertEqual(out.splitlines()[-1], f"Next: {prefix} apply")
+
+    def test_blocked_apply_names_rollback_and_then_the_retry(self) -> None:
+        marker = derivedstores.OPENSEARCH_RESEED_ASIDE
+        for installed, prefix in ((False, "sudo python3 -m gideon"), (True, "gideon")):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                host = test_apply.ApplyHost(test_apply.healthy_commands(), test_apply.base_files())
+                host.files[str(marker / "fictitious-preserved-data")] = "fictitious contents"
+
+                code, out, err = test_apply.apply(host)
+
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual(out.splitlines(), [
+                    f"preconditions: refuse — an unfinished OpenSearch reseed left {marker} "
+                    f"Fix: Run {prefix} index reseed --rollback, then run {prefix} apply again.",
+                ])
 
 
 if __name__ == "__main__":
