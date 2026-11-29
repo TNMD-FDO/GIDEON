@@ -47,6 +47,7 @@ LegWord = Literal["dense", "lexical", "objects", "controlling"]
 ReasonWord = Literal["generation", "repository", "width", "listing"]
 RequestWord = Literal[
     "message", "message_id", "history", "kb_ids", "session_token", "stop_after", "evidence", "overrides", "generation",
+    "thinking_budget",
     "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling",
     "rrf.k", "collapse", "boilerplate_weight", "query_plan",
     "rerank.stage1", "rerank.stage2", "stage2_depth", "rerank.semaphore", "rerank.timeout_s", "final_k",
@@ -63,8 +64,8 @@ _ERRORS: Final[dict[State, tuple[HTTPStatus, str]]] = {
     State.SESSION_NOT_VERIFIED: (HTTPStatus.UNAUTHORIZED, "The session could not be verified."),
     State.FRONTEND_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The frontend is unavailable."),
     State.KB_ACCESS_DENIED: (HTTPStatus.FORBIDDEN, "Knowledge-base access was denied."),
-    State.OVERRIDE_NOT_ALLOWED: (HTTPStatus.BAD_REQUEST, "The retrieval override is not allowed."),
-    State.OVERRIDE_INVALID: (HTTPStatus.BAD_REQUEST, "The retrieval override value is invalid."),
+    State.OVERRIDE_NOT_ALLOWED: (HTTPStatus.BAD_REQUEST, "The override is not allowed."),
+    State.OVERRIDE_INVALID: (HTTPStatus.BAD_REQUEST, "The override value is invalid."),
     State.STAGE_NOT_BUILT: (HTTPStatus.NOT_IMPLEMENTED, "The requested turn stage is unavailable."),
     State.KB_IDS_NOT_BUILT: (HTTPStatus.NOT_IMPLEMENTED, "Knowledge-base retrieval is unavailable."),
     State.NO_LIVE_GENERATION: (HTTPStatus.SERVICE_UNAVAILABLE, "The collection has no live generation."),

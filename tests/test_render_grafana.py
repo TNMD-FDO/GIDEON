@@ -36,7 +36,7 @@ from gideon.host.models import (
     select_profile,
 )
 from gideon.host.render import ARTIFACTS, RenderInputs, VerbatimArtifact
-from gideon.host.render.api import API_JOB_NAME
+from gideon.host.render.api import API_JOB_NAME, API_METRICS_JOB_NAME
 from gideon.host.render.compose import PROJECT_NAME, service_blocks
 from gideon.host.render.engine import ENGINE_JOB_NAME
 from gideon.host.render.facts import HostFacts
@@ -63,21 +63,29 @@ from gideon.host.render.grafana import (
     PASSING_DRILL_AGE_TITLE,
     PLUGINS_TEMPLATE,
     PUBLIC_REPOSITORY_URL,
+    RERANK_TIMEOUTS_WINDOW_MINUTES,
     START_HERE_CARD,
     START_HERE_TITLE,
+    TURN_SLO_MEASURES,
+    TURN_SLO_PENDING_PERIOD,
+    TURN_SLO_SHARE,
+    TURN_SLO_WINDOW_MINUTES,
     UPSTREAM_NOTICE_DAYS,
     UPSTREAM_REPEAT,
     GrafanaContactPointsArtifact,
     GrafanaDashboardsProviderArtifact,
     GrafanaDatasourcesArtifact,
     GrafanaEvalArtifact,
+    GrafanaGenerationArtifact,
     GrafanaLdapArtifact,
     GrafanaOverviewArtifact,
     GrafanaPluginsArtifact,
     GrafanaPoliciesArtifact,
+    GrafanaRetrievalArtifact,
     GrafanaRulesArtifact,
     GrafanaTimeIntervalsArtifact,
     export_tree_url,
+    turn_slo_share_expression,
 )
 from gideon.host.render.prometheus import DCGM_JOB_NAME, PrometheusConfigArtifact
 from gideon.host.render.searxng import search_enabled
@@ -88,6 +96,7 @@ from gideon.host.site import load_site
 from gideon.host.steps.command import INSTALL_HOME
 from gideon.improvement import tally
 from gideon.status import attention
+from gideon.turn import measures
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
@@ -533,13 +542,13 @@ class Overview(unittest.TestCase):
         )
 
     def test_start_here_links_follow_applicable_registered_boards(self) -> None:
-        registered = {
-            artifact.name
+        registered = tuple(
+            artifact
             for artifact in ARTIFACTS
             if artifact.relative_path.startswith("grafana/dashboards/")
             and artifact.name != GrafanaOverviewArtifact.name
-        }
-        self.assertEqual({board.name for board in FRONT_DOOR_BOARDS}, registered)
+        )
+        self.assertEqual(FRONT_DOOR_BOARDS, registered)
         for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
             with self.subTest(site=site_path.name, no_gpu=no_gpu):
                 site_inputs = inputs(site_path, no_gpu=no_gpu)
@@ -557,7 +566,11 @@ class Overview(unittest.TestCase):
                         document = json.loads((ROOT / "compose" / board.template_paths[0]).read_text(encoding="utf-8"))
                         expected.append((document["title"], GRAFANA_SUB_PATH + "d/" + document["uid"]))
                 self.assertEqual(links, expected)
-                self.assertEqual(len(links), 2 if no_gpu else 4)
+                self.assertEqual(len(links), 2 if no_gpu else 6)
+                for board in (GrafanaRetrievalArtifact, GrafanaGenerationArtifact):
+                    document = json.loads(board.emit(site_inputs))
+                    link = (document["title"], GRAFANA_SUB_PATH + "d/" + document["uid"])
+                    self.assertEqual(link in links, not no_gpu)
                 self.assertFalse(GRAFANA_SILENCES_ROUTE.startswith("/"))
                 self.assertTrue(GRAFANA_SUB_PATH.endswith("/"))
                 self.assertFalse(GRAFANA_SUB_PATH.endswith("//"))
@@ -684,7 +697,7 @@ class Overview(unittest.TestCase):
                     ("Last drill result", 18),
                 ):
                     with self.subTest(panel=title):
-                        self.assertEqual(panels[title]["gridPos"], {"h": 7, "w": 6, "x": column, "y": OVERVIEW_TOP_ROW_HEIGHT + 15})
+                        self.assertEqual(panels[title]["gridPos"], {"h": 7, "w": 6, "x": column, "y": OVERVIEW_TOP_ROW_HEIGHT + 18})
 
                 drill = panels["Last drill result"]
                 self.assertEqual(drill["targets"][0]["format"], "table")
@@ -769,6 +782,7 @@ class Overview(unittest.TestCase):
                 site_inputs = inputs(site_path, no_gpu=no_gpu)
                 panels = json.loads(GrafanaOverviewArtifact().emit(site_inputs))["panels"]
                 panel = next(item for item in panels if item["title"] == "Services and probes")
+                self.assertEqual(panel["gridPos"], {"h": 11, "w": 24, "x": 0, "y": OVERVIEW_TOP_ROW_HEIGHT})
                 self.assertEqual(panel["type"], "stat")
                 self.assertEqual(panel["options"]["colorMode"], "background")
                 self.assertEqual(panel["options"]["graphMode"], "none")
@@ -836,7 +850,7 @@ class Overview(unittest.TestCase):
                 self.assertEqual(row["title"], HOST_DETAIL_TITLE)
                 self.assertNotIn("$", row["title"])
                 self.assertTrue(row["collapsed"])
-                self.assertEqual(row["gridPos"], {"h": 1, "w": 24, "x": 0, "y": OVERVIEW_TOP_ROW_HEIGHT + 29})
+                self.assertEqual(row["gridPos"], {"h": 1, "w": 24, "x": 0, "y": OVERVIEW_TOP_ROW_HEIGHT + 32})
                 self.assertEqual(
                     [panel["title"] for panel in row["panels"]],
                     ["Host load", "Host memory", CONTAINER_MEMORY_TITLE, CONTAINER_SHARE_TITLE],
@@ -844,10 +858,10 @@ class Overview(unittest.TestCase):
                 self.assertEqual(
                     [panel["gridPos"] for panel in row["panels"]],
                     [
-                        {"h": 8, "w": 6, "x": 0, "y": OVERVIEW_TOP_ROW_HEIGHT + 30},
-                        {"h": 8, "w": 6, "x": 6, "y": OVERVIEW_TOP_ROW_HEIGHT + 30},
-                        {"h": CONTAINER_MEMORY_HEIGHT, "w": 12, "x": 12, "y": OVERVIEW_TOP_ROW_HEIGHT + 30},
-                        {"h": CONTAINER_SHARE_HEIGHT, "w": 12, "x": 0, "y": OVERVIEW_TOP_ROW_HEIGHT + 38},
+                        {"h": 8, "w": 6, "x": 0, "y": OVERVIEW_TOP_ROW_HEIGHT + 33},
+                        {"h": 8, "w": 6, "x": 6, "y": OVERVIEW_TOP_ROW_HEIGHT + 33},
+                        {"h": CONTAINER_MEMORY_HEIGHT, "w": 12, "x": 12, "y": OVERVIEW_TOP_ROW_HEIGHT + 33},
+                        {"h": CONTAINER_SHARE_HEIGHT, "w": 12, "x": 0, "y": OVERVIEW_TOP_ROW_HEIGHT + 41},
                     ],
                 )
                 for panel in row["panels"]:
@@ -1167,6 +1181,8 @@ class Alerting(unittest.TestCase):
             "gideon-proposals-waiting",
             "gideon-upstream-watch-notice",
             "gideon-api-probe-failing",
+            "gideon-rerank-timeouts",
+            "gideon-turn-slo-breach",
             "gideon-nightly-run-failed",
             "gideon-nightly-run-aborted",
             "gideon-nightly-run-overdue",
@@ -1442,6 +1458,79 @@ class Alerting(unittest.TestCase):
         )
         self.assertGreater(seconds(UPSTREAM_REPEAT), UPSTREAM_NOTICE_DAYS * 86400)
 
+    def test_turn_rules_grade_the_prometheus_queries_as_pages(self) -> None:
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
+        rules = {rule["uid"]: rule for group in groups if group["name"] == "metrics" for rule in group["rules"]}
+        for uid, pending, window, operator, threshold in (
+            ("gideon-rerank-timeouts", "0s", RERANK_TIMEOUTS_WINDOW_MINUTES, "gt", 0),
+            ("gideon-turn-slo-breach", TURN_SLO_PENDING_PERIOD, TURN_SLO_WINDOW_MINUTES, "lt", TURN_SLO_SHARE),
+        ):
+            with self.subTest(rule=uid):
+                rule = rules[uid]
+                self.assertEqual(rule["for"], pending)
+                self.assertEqual(rule["noDataState"], "OK")
+                self.assertEqual(rule["execErrState"], "OK")
+                self.assertEqual(rule["labels"], {"class": "page"})
+                self.assertEqual(rule["annotations"]["runbook"], "docs/runbooks/observability.md §4")
+                self.assertFalse(rule["isPaused"])
+                query, condition = rule["data"]
+                self.assertEqual(query["datasourceUid"], "prometheus")
+                self.assertTrue(query["model"]["instant"])
+                self.assertEqual(query["relativeTimeRange"], {"from": window * 60, "to": 0})
+                self.assertEqual(condition["refId"], rule["condition"])
+                self.assertEqual(condition["datasourceUid"], "__expr__")
+                model = condition["model"]
+                self.assertEqual(model["type"], "threshold")
+                self.assertEqual(model["expression"], query["refId"])
+                self.assertEqual(
+                    [item["evaluator"] for item in model["conditions"]],
+                    [{"params": [threshold], "type": operator}],
+                )
+        rerank_query = rules["gideon-rerank-timeouts"]["data"][0]["model"]["expr"]
+        self.assertEqual(
+            rerank_query,
+            f'sum(increase({measures.RERANK_QUEUE_TIMEOUTS_METRIC}{{job="{API_METRICS_JOB_NAME}"}}'
+            f'[{RERANK_TIMEOUTS_WINDOW_MINUTES}m]))',
+        )
+        self.assertIn("{{ $labels.measure }}", rules["gideon-turn-slo-breach"]["annotations"]["summary"])
+
+    def test_turn_slo_query_uses_exact_user_buckets_and_guards_empty_windows(self) -> None:
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
+        rule = next(rule for group in groups for rule in group["rules"] if rule["uid"] == "gideon-turn-slo-breach")
+        branches = rule["data"][0]["model"]["expr"].split(" or ")
+        histograms = {
+            "M1": (measures.RETRIEVAL_METRIC, measures.RETRIEVAL_BUCKETS),
+            "M2": (measures.THROUGH_RERANK_METRIC, measures.THROUGH_RERANK_BUCKETS),
+        }
+        self.assertCountEqual([entry.name for entry in TURN_SLO_MEASURES], histograms)
+        for branch, entry in zip(branches, TURN_SLO_MEASURES, strict=True):
+            with self.subTest(measure=entry.name):
+                wrapper = re.fullmatch(r'\(label_replace\((.+), "measure", "(M\d+)", "", ""\)\)', branch)
+                assert wrapper is not None, branch
+                share, name = wrapper.groups()
+                self.assertEqual(name, entry.name)
+                self.assertEqual(share, turn_slo_share_expression(entry))
+                # The guard must use the same ungrouped count as the division.
+                expression = re.fullmatch(
+                    r'\(sum\(increase\((?P<series>\w+)_bucket'
+                    r'\{job="(?P<job>[^"]+)",source="(?P<source>[^"]+)",le="(?P<edge>[^"]+)"\}'
+                    r'\[(?P<window>\d+)m\]\)\) / '
+                    r'(?P<count>sum\(increase\((?P=series)_count'
+                    r'\{job="(?P=job)",source="(?P=source)"\}\[(?P=window)m\]\)\))\)'
+                    r' and (?P=count) > 0',
+                    share,
+                )
+                assert expression is not None, share
+                series, edges = histograms[name]
+                self.assertEqual(expression["series"], series)
+                self.assertEqual(expression["job"], API_METRICS_JOB_NAME)
+                self.assertEqual(expression["source"], "user")
+                self.assertIn(expression["source"], measures.SOURCE_VOCABULARY)
+                self.assertIn(expression["edge"], {str(edge) for edge in edges})
+                self.assertEqual(float(expression["edge"]), entry.bound_seconds)
+                self.assertEqual(int(expression["window"]), TURN_SLO_WINDOW_MINUTES)
+                self.assertLess(int(expression["window"]), int(rule["for"].removesuffix("m")))
+
     def test_nightly_rules_cover_each_suite_and_only_gpu_hosts(self) -> None:
         nightly_uids = {
             "gideon-nightly-run-failed",
@@ -1513,6 +1602,8 @@ class Alerting(unittest.TestCase):
             "gideon-memory-under-profile",
             "gideon-gpu-count-under-profile",
             "gideon-api-probe-failing",
+            "gideon-rerank-timeouts",
+            "gideon-turn-slo-breach",
         }
         self.assertEqual(uids_by_host[True], uids_by_host[False] - gpu_only_rules)
 

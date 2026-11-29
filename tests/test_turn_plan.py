@@ -1,0 +1,218 @@
+"""Hold the query plan artifact to its recorded request and completion."""
+
+import ast
+import json
+import sys
+import unittest
+from pathlib import Path
+
+from test_host_import_boundary import absolute_targets
+from test_turn_legs import FIXTURES, turn_fixture
+
+from gideon.turn import plan
+
+
+class QueryPlan(unittest.TestCase):
+    def test_request_matches_the_versioned_fixture(self) -> None:
+        fixture = turn_fixture("query-plan.json")
+        messages, shown = plan.plan_messages(fixture["history"], fixture["message"])
+
+        self.assertEqual(plan.PLAN_VERSION, fixture["version"])
+        self.assertEqual(shown, tuple(fixture["history"]))
+        self.assertEqual(plan.request_body(fixture["request"]["model"], messages), fixture["request"])
+
+    def test_schema_uses_only_supported_keywords_and_the_planner_bounds(self) -> None:
+        allowed = {
+            "type", "properties", "required", "additionalProperties", "enum", "items",
+            "minItems", "maxItems", "minLength", "maxLength",
+        }
+        pending = [plan.PLAN_SCHEMA]
+        while pending:
+            schema = pending.pop()
+            self.assertLessEqual(schema.keys(), allowed)
+            properties = schema.get("properties")
+            if isinstance(properties, dict):
+                pending.extend(properties.values())
+            items = schema.get("items")
+            if isinstance(items, dict):
+                pending.append(items)
+
+        properties = plan.PLAN_SCHEMA["properties"]
+        assert isinstance(properties, dict)
+        self.assertEqual(properties["intent"]["enum"], list(plan.PLAN_INTENTS))
+        queries = properties["sub_queries"]
+        self.assertEqual(queries["minItems"], plan.PLAN_MIN_SUB_QUERIES)
+        self.assertEqual(queries["maxItems"], plan.PLAN_MAX_SUB_QUERIES)
+        self.assertEqual(queries["items"]["minLength"], plan.PLAN_SUB_QUERY_MIN_CHARS)
+        self.assertEqual(queries["items"]["maxLength"], plan.PLAN_SUB_QUERY_MAX_CHARS)
+        names = properties["case_names"]
+        self.assertEqual(names["maxItems"], plan.PLAN_MAX_CASE_NAMES)
+        self.assertEqual(names["items"]["maxLength"], plan.PLAN_CASE_NAME_MAX_CHARS)
+
+    def test_valid_completion_reads_the_recorded_plan(self) -> None:
+        fixture = turn_fixture("query-plan.json")
+        _, shown = plan.plan_messages(fixture["history"], fixture["message"])
+        reply = (FIXTURES / "plan-completion.json").read_bytes()
+        expected = json.loads(json.loads(reply)["choices"][0]["message"]["content"])
+
+        outcome = plan.read_plan(reply, shown, fixture["message"])
+
+        assert isinstance(outcome, plan.QueryPlan)
+        self.assertEqual(outcome.mode, "on")
+        self.assertEqual(outcome.intent, expected["intent"])
+        self.assertEqual(outcome.sub_queries, tuple(expected["sub_queries"]))
+        self.assertEqual(outcome.case_names, tuple(expected["case_names"]))
+        self.assertEqual(outcome.case_names_dropped, 0)
+        self.assertEqual(outcome.history_messages, len(shown))
+
+    def test_imports_are_standard_library_or_turn_config(self) -> None:
+        assert plan.__file__ is not None
+        path = Path(plan.__file__)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for target in absolute_targets(node, path):
+                    with self.subTest(line=node.lineno, target=target):
+                        self.assertTrue(
+                            target.partition(".")[0] in sys.stdlib_module_names or target == "gideon.turn.config",
+                        )
+
+
+class PlanReply(unittest.TestCase):
+    def setUp(self) -> None:
+        request = turn_fixture("query-plan.json")
+        self.shown = tuple(request["history"])
+        self.message = request["message"]
+        self.completion = turn_fixture("plan-completion.json")
+        self.choice, = self.completion["choices"]
+        self.content = self.choice["message"]["content"]
+        self.document = json.loads(self.content)
+
+    def with_content(self, content: object) -> bytes:
+        choice = {**self.choice, "message": {**self.choice["message"], "content": content}}
+        return json.dumps({**self.completion, "choices": [choice]}).encode()
+
+    def test_unreadable_completion_shapes(self) -> None:
+        no_content = dict(self.choice["message"])
+        del no_content["content"]
+        cases: tuple[tuple[str, object, plan.PlanFallbackReason], ...] = (
+            ("length finish", {**self.completion, "choices": [{**self.choice, "finish_reason": "length"}]}, "truncated"),
+            ("other finish", {**self.completion, "choices": [{**self.choice, "finish_reason": "tool_calls"}]}, "unparsable"),
+            ("no content", {**self.completion, "choices": [{**self.choice, "message": no_content}]}, "unparsable"),
+            ("two choices", {**self.completion, "choices": [self.choice, self.choice]}, "unparsable"),
+            ("non-object completion", [self.completion], "unparsable"),
+        )
+        for label, completion, reason in cases:
+            with self.subTest(label=label):
+                reply = json.dumps(completion).encode()
+                self.assertEqual(plan.read_plan(reply, self.shown, self.message), plan.PlanFallback(reason, len(self.shown)))
+
+    def test_unreadable_plan_content(self) -> None:
+        intent = json.dumps(self.document["intent"])
+        for label, content in (
+            ("non-JSON", "Fictitious reply about the moonbell notice rule"),
+            ("non-string content", self.document),
+            ("non-object JSON", json.dumps([self.document])),
+            ("repeated key", self.content.removesuffix("}") + f', "intent": {intent}}}'),
+            ("NaN", json.dumps({**self.document, "case_names": [float("nan")]})),
+            ("Infinity", json.dumps({**self.document, "case_names": [float("inf")]})),
+            ("negative Infinity", json.dumps({**self.document, "case_names": [float("-inf")]})),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(
+                    plan.read_plan(self.with_content(content), self.shown, self.message),
+                    plan.PlanFallback("unparsable", len(self.shown)),
+                )
+
+    def test_invalid_plans_report_the_first_failed_rule(self) -> None:
+        query = self.document["sub_queries"][0]
+        name = self.document["case_names"][0]
+        overlong_query = query.ljust(plan.PLAN_SUB_QUERY_MAX_CHARS + 1)
+        overlong_name = name.ljust(plan.PLAN_CASE_NAME_MAX_CHARS + 1)
+        cases: tuple[tuple[str, dict[str, object], plan.PlanInvalidDetail], ...] = (
+            ("missing intent", {key: value for key, value in self.document.items() if key != "intent"}, "keys"),
+            ("tools", {**self.document, "tools": []}, "keys"),
+            ("scope before type", {**self.document, "scope": "Fictitious Moonbell Court", "intent": True}, "keys"),
+            ("route field", {**self.document, "route": self.document["intent"]}, "keys"),
+            ("bool intent", {**self.document, "intent": False}, "type"),
+            ("non-list queries", {**self.document, "sub_queries": query}, "type"),
+            ("bool query before intent", {**self.document, "sub_queries": [True], "intent": "moonbell"}, "type"),
+            ("non-list names", {**self.document, "case_names": name}, "type"),
+            ("bool name", {**self.document, "case_names": [False]}, "type"),
+            ("unknown intent", {**self.document, "intent": "moonbell"}, "intent"),
+            ("reserved matter route", {**self.document, "intent": "matter_facts"}, "intent"),
+            ("reserved drafting route", {**self.document, "intent": "drafting"}, "intent"),
+            ("no queries", {**self.document, "sub_queries": []}, "sub_query_count"),
+            ("too many queries", {**self.document, "sub_queries": [query] * (plan.PLAN_MAX_SUB_QUERIES + 1)},
+             "sub_query_count"),
+            ("empty before length", {**self.document, "sub_queries": [overlong_query, " \t\n"]}, "sub_query_empty"),
+            ("raw query length", {**self.document, "sub_queries": [overlong_query]}, "sub_query_length"),
+            ("too many names", {**self.document, "case_names": [name] * (plan.PLAN_MAX_CASE_NAMES + 1)}, "case_name_count"),
+            ("raw name length", {**self.document, "case_names": [overlong_name]}, "case_name_length"),
+        )
+        for label, document, detail in cases:
+            with self.subTest(label=label):
+                reply = self.with_content(json.dumps(document))
+                self.assertEqual(
+                    plan.read_plan(reply, self.shown, self.message), plan.PlanFallback("invalid", len(self.shown), detail),
+                )
+
+    def test_sub_queries_are_stripped_and_duplicates_keep_the_first(self) -> None:
+        first, other = self.document["sub_queries"]
+        duplicate = " \t ".join(first.swapcase().split())
+        content = json.dumps({"intent": self.document["intent"], "sub_queries": [f" \n{first}\t ", duplicate, other]})
+
+        outcome = plan.read_plan(self.with_content(content), self.shown, self.message)
+
+        assert isinstance(outcome, plan.QueryPlan)
+        self.assertEqual(outcome.sub_queries, (first, other))
+        self.assertEqual(outcome.case_names, ())
+
+    def test_case_names_keep_the_most_recent_user_span_and_count_guard_failures(self) -> None:
+        earlier = "STRASSE v. Laterne"
+        recent = "Straße\t v.\nLaterne"
+        current = "straße V. LATERNE"
+        shown = (f"Fictitious question about {earlier}.", f"Fictitious follow-up about {recent}.")
+        name = " \tstrasse V.  laterne "
+        content = json.dumps({
+            **self.document, "case_names": [name, earlier, "Bell", "Quillfin v. Nobody", " \n "],
+        })
+        reply = self.with_content(content)
+
+        for message, expected in (
+            (f"Could Bellamy distinguish ({current}) in this fictitious example?", current),
+            ("Could Bellamy distinguish it in this fictitious example?", recent),
+        ):
+            with self.subTest(message=message):
+                outcome = plan.read_plan(reply, shown, message)
+                assert isinstance(outcome, plan.QueryPlan)
+                self.assertEqual(outcome.case_names, (expected,))
+                self.assertEqual(outcome.case_names_dropped, 3)
+
+    def test_case_name_with_closing_punctuation_keeps_a_standalone_match(self) -> None:
+        name = "Acme, Inc."
+        reply = self.with_content(json.dumps({**self.document, "case_names": [name]}))
+        for message in (
+            f"Does {name} apply in the fictitious harbor case?",
+            f"The fictitious case names {name}",
+            f"The fictitious caption ({name}) is in the question.",
+        ):
+            with self.subTest(message=message):
+                outcome = plan.read_plan(reply, (), message)
+                assert isinstance(outcome, plan.QueryPlan)
+                self.assertEqual(outcome.case_names, (name,))
+                self.assertEqual(outcome.case_names_dropped, 0)
+
+    def test_outcome_reprs_hide_reply_and_user_text(self) -> None:
+        sentinel = "Fictitious Cobalt Kestrel"
+        content = {**self.document, "sub_queries": [sentinel], "case_names": [sentinel]}
+        message = f"What about {sentinel}?"
+
+        outcome = plan.read_plan(self.with_content(json.dumps(content)), (), message)
+        fallback = plan.read_plan(self.with_content(json.dumps({**content, "tools": [sentinel]})), (), message)
+
+        assert isinstance(outcome, plan.QueryPlan) and isinstance(fallback, plan.PlanFallback)
+        self.assertEqual(outcome.sub_queries, (sentinel,))
+        self.assertEqual(outcome.case_names, (sentinel,))
+        self.assertNotIn(sentinel, repr(outcome))
+        self.assertNotIn(sentinel, repr(fallback))

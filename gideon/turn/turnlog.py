@@ -87,13 +87,14 @@ class _EvidenceHit(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class AttemptCounters:
-    """The thinking mode, finish reason, and last token counts of one attempt."""
+    """The thinking mode and budget, finish reason, and last token counts of one attempt."""
 
     thinking: bool
     finish_reason: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     reasoning_tokens: int | None = None
+    thinking_budget: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +222,7 @@ def _evidence_entry(hit: _EvidenceHit) -> dict[str, object]:
 def _attempt_entry(attempt: AttemptCounters) -> dict[str, object]:
     return {
         "thinking": attempt.thinking,
+        "thinking_budget": _positive_int(attempt.thinking_budget),
         "finish_reason": guardrail.bounded_id(attempt.finish_reason),
         "prompt_tokens": _nonnegative_int(attempt.prompt_tokens),
         "completion_tokens": _nonnegative_int(attempt.completion_tokens),

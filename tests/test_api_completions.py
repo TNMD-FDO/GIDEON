@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import importlib
 import json
 import logging
 import sys
@@ -332,6 +333,10 @@ class RecordingThread(threading.Thread):
 def trip_driver(connect: Callable[..., object]) -> Iterator[None]:
     """Install the driver and password file without outliving their patches."""
 
+    # httpx imports httpcore lazily. A first import inside the sys.modules patch
+    # would be dropped at its exit while httpx's cached exception map kept the
+    # dropped classes, so a later test's httpcore error would escape unmapped.
+    importlib.import_module("httpcore")
     with tempfile.TemporaryDirectory() as directory:
         password_path = Path(directory) / "password"
         password_path.write_text("fixture-trip-password\n", encoding="utf-8")

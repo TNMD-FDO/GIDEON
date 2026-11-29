@@ -14,7 +14,7 @@ from gideon.turn.admission import (
     parse,
     settle,
 )
-from gideon.turn.config import RETRIEVAL_CONFIG
+from gideon.turn.config import RETRIEVAL_CONFIG, config_hash
 from gideon.turn.states import TurnFailure
 
 IDENTITY = "eval@example.invalid"
@@ -66,7 +66,7 @@ class Admission(unittest.TestCase):
 
     def test_claim_refuses_the_first_eval_field_for_a_user(self) -> None:
         body: dict[str, object] = {
-            **MESSAGE, "overrides": {"fixture_unknown": True}, "evidence": [], "stop_after": "",
+            **MESSAGE, "overrides": {"thinking_budget": "off"}, "evidence": [], "stop_after": "",
             "generation": "fixture-generation",
         }
         sources = ("reader@example.invalid",)
@@ -119,7 +119,7 @@ class Admission(unittest.TestCase):
         self.assertIsNone(request.generation)
         self.assertEqual(request.message, MESSAGE["message"])
         self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
-        self.assertEqual(settle(request, reranker=True), RETRIEVAL_CONFIG)
+        self.assertEqual(settle(request, reranker=True).retrieval_config, RETRIEVAL_CONFIG)
 
     def test_eval_request_keeps_valid_fields_and_uses_the_release_config(self) -> None:
         history = ["Fictitious earlier question"] * 6
@@ -135,14 +135,44 @@ class Admission(unittest.TestCase):
         self.assertEqual(request.session_token, body["session_token"])
         self.assertEqual(request.stop_after, body["stop_after"])
         self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
-        self.assertEqual(settle(request, reranker=True), RETRIEVAL_CONFIG)
+        self.assertEqual(settle(request, reranker=True).retrieval_config, RETRIEVAL_CONFIG)
 
     def test_stage2_override_requires_a_reranker(self) -> None:
         request = _request({**MESSAGE, "overrides": {"rerank.stage2": "on"}})
-        self.assertEqual(settle(request, reranker=True)["rerank.stage2"], "on")
+        self.assertEqual(settle(request, reranker=True).retrieval_config["rerank.stage2"], "on")
         with self.assert_refused("override_invalid", "rerank.stage2"):
             settle(request, reranker=False)
-        self.assertEqual(settle(_request(MESSAGE), reranker=False)["rerank.stage2"], "off")
+        self.assertEqual(settle(_request(MESSAGE), reranker=False).retrieval_config["rerank.stage2"], "off")
+
+    def test_thinking_budget_settles_separately_from_retrieval(self) -> None:
+        """Admit the research override without changing the retrieval hash."""
+        baseline = settle(_request(MESSAGE), reranker=True)
+        for arm in (23, "off"):
+            with self.subTest(arm=arm):
+                overrides = {"thinking_budget": arm}
+                request = _request({**MESSAGE, "overrides": overrides})
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                settled = settle(request, reranker=True)
+                self.assertEqual(settled.thinking_arm, arm)
+                self.assertEqual(settled.retrieval_config, baseline.retrieval_config)
+                self.assertEqual(config_hash(settled.retrieval_config), config_hash(baseline.retrieval_config))
+                self.assertEqual(request.overrides, overrides)
+
+    def test_thinking_budget_refusals_keep_the_retrieval_and_stage_checks(self) -> None:
+        overrides = {"thinking_budget": "off"}
+        body = {**MESSAGE, "overrides": overrides}
+        for request_fields, state, word in (
+            ({**body, "overrides": {**overrides, "fixture_unknown": True}}, "override_not_allowed", "overrides"),
+            ({**body, "overrides": {"thinking_budget": None}}, "override_invalid", "thinking_budget"),
+            ({**body, "overrides": {"thinking_budget": True}}, "override_invalid", "thinking_budget"),
+            ({**body, "stop_after": "retrieve"}, "override_invalid", "thinking_budget"),
+            ({**body, "stop_after": "retrieve", "evidence": []}, "stage_not_built", "evidence"),
+        ):
+            with self.subTest(request_fields=request_fields):
+                request = _request(request_fields)
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                with self.assert_refused(state, word):
+                    settle(request, reranker=True)
 
     def test_repr_has_no_fields_and_the_copy_has_no_token(self) -> None:
         token = "fixture.session.token"

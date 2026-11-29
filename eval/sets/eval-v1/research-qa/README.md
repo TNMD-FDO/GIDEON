@@ -1513,6 +1513,14 @@ With `--dry-run`, the first line instead says
 are still calculated from the bytes that would result. The line-count/SHA-256
 pair is the byte pin the first committed-file test will want.
 
+## Omission
+
+`omission@1` measures the retrieval pool and final set against each
+`research-qa` case's own held gold. An unsigned case carries no gold figure,
+so its row has no `omission` key. The counts, shares, and
+treatment of abstentions follow the [omission definition for judgment
+queries](../judgments/README.md#omission).
+
 ## The unsigned rule
 
 A case is **unsigned** when its shape takes a sign-off, it carries no expected

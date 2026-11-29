@@ -19,7 +19,7 @@ files:
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
-    sha256: "f9fe7006dd0366d7c41596f3afef5b65f84479c7bfbea372cc33296c832c380d"
+    sha256: "c056873a5337fba3914353392e4277b0f14d6cd1f639f7438748674148f89fc0"
     mode: "0644"
     owners:
       - "prometheus"
@@ -59,7 +59,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "94f97d296be2c2f7cb3245b73a99f5921bd872854fd50307e0e28ce494031949"
+    sha256: "5c3d301fd7a79f50de1f1a2b0d07d8cf0ead25461e9eeb2171d6a503ee061b81"
     mode: "0644"
     owners:
       - "grafana"
@@ -69,7 +69,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/overview.json":
-    sha256: "caf5f706258367fe2d36f6071397d1c1e80e8512a8854c83a0c8cfd203c5453d"
+    sha256: "10ebbbc10e507bb7871a9bf8becc88c09d325fe651397981b8a3e9eebaa7fdc1"
     mode: "0644"
     owners:
       - "grafana"
@@ -83,8 +83,18 @@ files:
     mode: "0644"
     owners:
       - "grafana"
+  "grafana/dashboards/retrieval.json":
+    sha256: "ef96a05146c0b17cc5446acc828d6ddd706a98a6dd4e5bd9e3492e2d5a35533b"
+    mode: "0644"
+    owners:
+      - "grafana"
+  "grafana/dashboards/generation.json":
+    sha256: "973fb7ce9aa79e01549ec1fc0707aa005f67a00d26d0789d335fe690d9d4c798"
+    mode: "0644"
+    owners:
+      - "grafana"
   "grafana/dashboards/evaluation.json":
-    sha256: "e02775fbd7dcd7f08cc7979db63f5d93fb5788776ca9f1d2b9e38a37abc282ca"
+    sha256: "d44433a5ed7827e2b373d060beef82f1ee8024a2dc7a9e29cff860a1be5f2106"
     mode: "0644"
     owners:
       - "grafana"

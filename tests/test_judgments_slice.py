@@ -30,7 +30,14 @@ from test_evaluation_run import (
 from test_golddrop_slice import GoldDropHost, _context
 from test_research_door import envelope, turn_pool_fixture, turn_pool_reply
 
-from gideon.evaluation import baselines, record, research_door
+from gideon.evaluation import (
+    baselines,
+    command,
+    omission,
+    pool_coordinates,
+    record,
+    research_door,
+)
 from gideon.evaluation.assessments import Assessments
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, load_set
 from gideon.evaluation.generation import GenerationAccess
@@ -45,6 +52,7 @@ from gideon.evaluation.rankmetrics import (
 from gideon.evaluation.rankmetrics2 import DEFINITION_ID
 from gideon.evaluation.record import POSTGRES_SERVICE
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
+from gideon.evaluation.slices import SLICE_RUNNERS
 from gideon.host import models, report, secrets, site, stack
 from gideon.host.index.sample import sample_name
 from gideon.host.render.api import API_SERVICE_NAME
@@ -55,6 +63,7 @@ from gideon.turn.states import State, TurnFailure
 
 SENTINEL = "[FICTIONAL TEST ONLY] this question must never enter a stream"
 FIGURE_KEYS = ("ndcg_at_10", "recall_at_50", "hole_at_10")
+RANKED_FILE_OMISSION = "omission: not read from a ranked file"
 
 
 def _case(case_id: str) -> dict[str, object]:
@@ -254,6 +263,7 @@ class Command(unittest.TestCase):
         self.assertIn("ndcg_at_10 mean 0.666667 count 3", stdout)
         self.assertIn("recall_at_50 mean 0.500000 count 2", stdout)
         self.assertIn("hole_at_10 mean 0.000000 count 3", stdout)
+        self.assertEqual(_summary_line(stdout, "omission:"), RANKED_FILE_OMISSION)
         self.assertEqual(
             _summary_line(stdout, "no relevant passage:"),
             "no relevant passage: judgments-002 judgments-003",
@@ -291,6 +301,7 @@ class Command(unittest.TestCase):
             [metric["hole_at_10"] for metric in metrics],
             [0.0, 0.0, 0.0, None, None],
         )
+        self.assertEqual([metric["omission"] for metric in metrics], [None] * len(ids))
         for variable, expected in (
             ("generation_id", generation["gen_id"]),
             ("corpus_lockfile", generation["corpus_lockfile"]),
@@ -357,6 +368,7 @@ class Command(unittest.TestCase):
         self.assertEqual((code, stderr), (0, ""), stdout)
         generation = _generation_row()
         hole_line = f"hole_at_10 mean {2 / HOLE_DEPTH:.6f} count 1\n"
+        omission_line = f"{RANKED_FILE_OMISSION}\n"
         drop_source, drop_sha, drop_start, drop_end = _coordinate(2)
         legacy_report = (
             "judged queries 2 of 2, definition judgments@2, "
@@ -364,6 +376,7 @@ class Command(unittest.TestCase):
             "ndcg_at_10 mean 1.000000 count 1\n"
             "recall_at_50 mean 1.000000 count 1\n"
             f"{hole_line}"
+            f"{omission_line}"
             "dropped passages 1 (absent 1, changed 0) across 1 queries\n"
             f"{dropped}: {drop_source}@{drop_sha}:{drop_start}-{drop_end}\n"
             f"dropped queries: {dropped}\n"
@@ -381,7 +394,7 @@ class Command(unittest.TestCase):
             "assessor disagreement 2 pairs across 2 queries, four-grade differing 1 "
             "rate 0.500000 kappa 0.333333, relevant differing 1 rate 0.500000 kappa 0.000000\n"
         )
-        assessed_report = legacy_report.replace(hole_line, hole_line + assessor_lines)
+        assessed_report = legacy_report.replace(omission_line, omission_line + assessor_lines)
         self.assertEqual(_report_bytes(stdout), assessed_report.encode())
         self.assertNotIn("assessed:", base_stdout)
         self.assertNotIn("_judge ", base_sql)
@@ -460,6 +473,7 @@ class Command(unittest.TestCase):
             self.assertEqual(_binding(sql, f"result_{index}_verdict"), verdict)
             metrics = _result_metrics(sql, index)
             self.assertEqual(tuple(metrics[key] for key in FIGURE_KEYS), figures)
+            self.assertIsNone(metrics["omission"])
         self.assertIn("gate: refuse", stdout)
         self.assertEqual(
             _summary_line(stdout, "judged and not ranked:"),
@@ -528,7 +542,8 @@ class Command(unittest.TestCase):
         self.assertEqual(_summary_line(stdout, "hole_at_10 mean"), "hole_at_10 mean 0.250000 count 2")
         lines = stdout.splitlines()
         means_end = lines.index(_summary_line(stdout, "hole_at_10 mean")) + 1
-        self.assertEqual(lines[means_end:means_end + 4], [
+        self.assertEqual(lines[means_end:means_end + 5], [
+            RANKED_FILE_OMISSION,
             "dropped passages 3 (absent 1, changed 2) across 2 queries",
             f"{partial}: {' '.join(changed_spans)}",
             f"{wholly_dropped}: {absent_span}",
@@ -763,12 +778,13 @@ class RunnerRefusals(unittest.TestCase):
                 result = run_judgments(loaded, "judgments", run_context)
                 self.assertFalse(result.verdict)
                 self.assertEqual(result.results, tuple(
-                    CaseResult(case_id, 1, "fail", {"problem": problem}) for case_id in ids
+                    CaseResult(case_id, 1, "fail", {"omission": None, "problem": problem}) for case_id in ids
                 ))
                 self.assertEqual(result.report.splitlines(), [
                     f"{len(ids)} counted, 0 unsigned excluded, door ranked-file",
                     f"{problem}: {detail}",
                     f"Fix: {fix}",
+                    RANKED_FILE_OMISSION,
                     "judgments: fail",
                 ])
                 self.assertEqual(len(host.calls), reads)
@@ -793,6 +809,7 @@ class ResearchRunner(unittest.TestCase):
         records = turn_pool_fixture("coordinates.json")
         self.chunks = {row["chunk_id"]: row for row in records["chunks"]}
         self.documents = {row["doc_id"]: row for row in records["manifest"]}
+        self.courts: dict[str, str] = {}
         self.ranked: tuple[Coordinates, ...] = tuple(
             (document["source_id"], document["canonical_text_sha256"], chunk["char_start"], chunk["char_end"])
             for entry in self.pool
@@ -807,19 +824,29 @@ class ResearchRunner(unittest.TestCase):
         self.host.manifest = {row["source_id"]: row["canonical_text_sha256"] for row in self.documents.values()}
         self.events: list[str] = []
         self.progress: list[str] = []
+        self.minted_ids: list[str] = []
+        self.sent_ids: list[tuple[str, str]] = []
         self.context = replace(
             _context(self.host), generation=self.generation, progress=self.progress.append,
             checkpoint=lambda: self.events.append("checkpoint"),
             expected_config_hash=self.reply["retrieval_config_hash"],
+            message_id_factory=self._mint_message_id,
         )
+
+    def _mint_message_id(self) -> str:
+        self.assertEqual(self.events[-1:], ["checkpoint"])
+        message_id = f"fictitious-judgments-message-{len(self.minted_ids) + 1}"
+        self.minted_ids.append(message_id)
+        return message_id
 
     @contextmanager
     def _serve(
         self, loaded: LoadedSet, context: RunContext,
         replies: Mapping[str, subprocess.CompletedProcess[str] | subprocess.SubprocessError],
-        *, chunk_exit: int = 0, probe_reply: subprocess.CompletedProcess[str] | None = None,
+        *, chunk_exit: int = 0, court_exit: int = 0, probe_reply: subprocess.CompletedProcess[str] | None = None,
     ) -> Iterator[None]:
         host_run = self.host.run
+        self.sent_ids.clear()
 
         def respond(
             argv: list[str], *, input: str | None = None, **kwargs: Any,
@@ -842,6 +869,10 @@ class ResearchRunner(unittest.TestCase):
                 self.assertEqual(question, loaded.cases_by_id[case_id]["question"])
                 self.assertEqual(body.get("overrides"), context.turn_overrides)
                 self.assertEqual(body.get("generation"), context.turn_generation)
+                message_id = body["message_id"]
+                self.assertIsInstance(message_id, str)
+                self.assertTrue(message_id)
+                self.sent_ids.append((case_id, message_id))
                 self.events.append(case_id)
                 response = replies[case_id]
                 if isinstance(response, subprocess.SubprocessError):
@@ -849,7 +880,9 @@ class ResearchRunner(unittest.TestCase):
                 return response
 
             self.assertNotIn(SENTINEL, input or "")
-            if input is None or not any(table in input for table in ("FROM public.chunks", "FROM public.generation_documents")):
+            if input is None or not any(table in input for table in (
+                "FROM public.chunks", "FROM public.generation_documents", "FROM public.opinions",
+            )):
                 return host_run(argv, input=input, **kwargs)
             batches = [
                 json.loads(read_psql_set(line, "v_ids"))
@@ -863,11 +896,24 @@ class ResearchRunner(unittest.TestCase):
                 stdout = "\n".join(json.dumps({
                     "source_id": source_id, "canonical_text_sha256": self.host.manifest[source_id],
                 }) for source_id in source_ids if source_id in self.host.manifest)
-                return subprocess.CompletedProcess(argv, 0, stdout, SENTINEL)
+                return subprocess.CompletedProcess(argv, self.host.manifest_code, stdout, SENTINEL)
             if "FROM public.chunks" in input:
                 self.assertEqual(argv, record.reader_argv(context.production_dir))
                 self.events.append("pool chunks")
                 rows, returncode = self.chunks, chunk_exit
+            elif "FROM public.opinions" in input:
+                self.assertEqual(argv, record.reader_argv(context.production_dir))
+                self.events.append("opinion courts")
+                rows = {doc_id: {"doc_id": doc_id, "court": court} for doc_id, court in self.courts.items()}
+                returncode = court_exit
+            elif "SELECT source_id, doc_id" in input:
+                self.assertEqual(argv, record.reader_argv(context.turns_dir))
+                self.events.append("court manifest")
+                rows = {
+                    row["source_id"]: {"source_id": row["source_id"], "doc_id": doc_id}
+                    for doc_id, row in self.documents.items()
+                }
+                returncode = 0
             else:
                 self.assertIn("FROM public.generation_documents", input)
                 self.assertEqual(argv, record.reader_argv(context.turns_dir))
@@ -882,21 +928,42 @@ class ResearchRunner(unittest.TestCase):
     def _run(
         self, loaded: LoadedSet, context: RunContext,
         replies: Mapping[str, subprocess.CompletedProcess[str] | subprocess.SubprocessError],
-        *, chunk_exit: int = 0,
+        *, chunk_exit: int = 0, court_exit: int = 0,
     ) -> SliceResult:
         stdout, stderr = io.StringIO(), io.StringIO()
-        with self._serve(loaded, context, replies, chunk_exit=chunk_exit), redirect_stdout(stdout), redirect_stderr(stderr):
+        minted_before = len(self.minted_ids)
+        with (
+            self._serve(loaded, context, replies, chunk_exit=chunk_exit, court_exit=court_exit),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
             result = run_judgments(loaded, "judgments", context)
+        minted = self.minted_ids[minted_before:]
+        self.assertEqual(len(minted), len(replies))
+        self.assertEqual(self.sent_ids, list(zip(sorted(replies), minted, strict=True)))
+        if self.sent_ids:
+            self.assertEqual([(row.case_id, row.provenance_ref) for row in result.results], self.sent_ids)
+        else:
+            self.assertTrue(all(row.provenance_ref is None for row in result.results))
         for index, event in enumerate(self.events):
             if event in replies:
                 self.assertGreater(index, 0)
                 self.assertEqual(self.events[index - 1], "checkpoint")
         self.assertNotIn(SENTINEL, stdout.getvalue() + stderr.getvalue() + "\n".join(self.progress))
         self.assertNotIn(SENTINEL, result.report)
+        for message_id in minted:
+            self.assertNotIn(message_id, result.report)
         for row in result.results:
             self.assertNotIn(SENTINEL, repr(row))
             self.assertNotIn(SENTINEL, json.dumps(asdict(row)))
         return result
+
+    def _scoped_reply(self, courts: tuple[str, ...], *, out_of_corpus: tuple[str, ...] = ()) -> dict[str, Any]:
+        reply = turn_pool_reply()
+        reply["provenance"]["filters"]["user_stated_scope"] = {
+            "courts": list(courts), "out_of_corpus": list(out_of_corpus),
+        }
+        return reply
 
     def _command(
         self, probe_reply: subprocess.CompletedProcess[str],
@@ -921,6 +988,19 @@ class ResearchRunner(unittest.TestCase):
             argv.extend(("--baseline", baseline))
         with self._serve(self.loaded, context, replies, probe_reply=probe_reply), patch.object(secrets, "select_directory"):
             return _invoke(argv, **kwargs)
+
+    def _assert_recorded_message_ids(self, sql: str, stdout: str) -> None:
+        self.assertEqual([case_id for case_id, _ in self.sent_ids], list(self.ids))
+        self.assertEqual(len({message_id for _, message_id in self.sent_ids}), len(self.ids))
+        inserts = [line for line in sql.splitlines() if line.startswith("INSERT INTO eval_results")]
+        for index, (insert, (case_id, message_id)) in enumerate(zip(inserts, self.sent_ids, strict=True)):
+            columns, values = insert.removeprefix("INSERT INTO eval_results (").removesuffix(");").split(") VALUES (")
+            bound = dict(zip(columns.split(", "), values.split(", "), strict=True))
+            variable = f"result_{index}_provenance_ref"
+            self.assertEqual(bound["provenance_ref"], f":'{variable}'")
+            self.assertEqual(_binding(sql, f"result_{index}_case_id"), case_id)
+            self.assertEqual(_binding(sql, variable), message_id)
+            self.assertNotIn(message_id, stdout)
 
     def test_command_records_research_rows_and_overrides_without_a_ranked_stage(self) -> None:
         path_for(self.checkout / SET_ROOT).write_text(
@@ -984,11 +1064,16 @@ class ResearchRunner(unittest.TestCase):
                     "definition": DEFINITION_ID, "door": "turn", "config_hash": expected_hash,
                     **additional,
                 }})
-                for index, case_id in enumerate(self.ids):
-                    self.assertEqual(_binding(sql, f"result_{index}_case_id"), case_id)
+                for index in range(len(self.ids)):
                     self.assertEqual(_binding(sql, f"result_{index}_verdict"), "pass")
                     self.assertEqual(float(_binding(sql, f"result_{index}_latency_ms")), self.reply["timings_ms"]["total"])
-                    self.assertEqual(_result_metrics(sql, index)["ranked_passages"], len(self.pool))
+                    metrics = _result_metrics(sql, index)
+                    self.assertEqual(metrics["ranked_passages"], len(self.pool))
+                    omission_metrics = metrics["omission"]
+                    assert isinstance(omission_metrics, dict)
+                    self.assertEqual(omission_metrics["definition"], omission.DEFINITION_ID)
+                    self.assertEqual(omission_metrics["depth"], wire_reply["provenance"]["rerank"]["depth"])
+                self._assert_recorded_message_ids(sql, stdout)
                 self.assertNotIn(SENTINEL, stdout + stderr + sql)
 
                 if baseline is None:
@@ -1003,7 +1088,10 @@ class ResearchRunner(unittest.TestCase):
                     self.assertEqual((code, stderr), (1, ""), stdout)
                     self.assertEqual(_summary_line(stdout, "failed turns:"), f"failed turns: {self.ids[-1]}")
                     sql = _write_sql(self.host)
-                    self.assertEqual(_result_metrics(sql, len(self.ids) - 1)["problem"], "config-differs")
+                    metrics = _result_metrics(sql, len(self.ids) - 1)
+                    self.assertEqual(metrics["problem"], "config-differs")
+                    self.assertIsNone(metrics["omission"])
+                    self._assert_recorded_message_ids(sql, stdout)
 
     def test_command_routes_refused_probes_to_the_sibling_and_prints_their_fixes(self) -> None:
         for status, fix in (
@@ -1038,7 +1126,7 @@ class ResearchRunner(unittest.TestCase):
         self.assertTrue(file_run.verdict, file_run.report)
         self.assertTrue(file_run.report.splitlines()[0].endswith("door ranked-file"))
         self.assertTrue(any(row.metrics["ndcg_at_10"] for row in file_run.results))
-        empty = {**self.reply, "pool": []}
+        empty = {**self.reply, "pool": [], "final_set": [], "support_level": "none"}
         options: tuple[tuple[str, Mapping[str, JSONValue] | None], ...] = (
             ("shipped", None), *((word, dict(overrides)) for word, overrides in baselines.BASELINES.items()),
         )
@@ -1058,9 +1146,14 @@ class ResearchRunner(unittest.TestCase):
                 self.assertEqual([event for event in self.events if event != "checkpoint"], [
                     first, second, "pool chunks", "pool manifest", "scoring manifest",
                 ])
-                self.assertEqual(run.results, tuple(
-                    replace(row, latency_ms=self.reply["timings_ms"]["total"]) for row in file_run.results
-                ))
+                self.assertEqual(tuple(
+                    replace(row, metrics={**row.metrics, "omission": None}, latency_ms=None, provenance_ref=None)
+                    for row in run.results
+                ), file_run.results)
+                self.assertTrue(all(row.latency_ms == self.reply["timings_ms"]["total"] for row in run.results))
+                self.assertEqual(
+                    [(row.case_id, row.provenance_ref) for row in run.results], self.sent_ids,
+                )
                 header, *lines = run.report.splitlines()
                 self.assertEqual(header, file_run.report.splitlines()[0].replace(
                     "door ranked-file", f"door {research_door.TURN_PATH}, config hash {expected_hash}, baseline {baseline}",
@@ -1068,9 +1161,244 @@ class ResearchRunner(unittest.TestCase):
                 self.assertIn("failed turns: none", lines)
                 self.assertIn("unresolved pools: none", lines)
                 self.assertEqual(
-                    [line for line in lines if line not in ("failed turns: none", "unresolved pools: none")],
-                    file_run.report.splitlines()[1:],
+                    [line for line in lines
+                     if not line.startswith(("omission ", f"{omission.DEFINITION_ID} "))
+                     and line not in ("failed turns: none", "unresolved pools: none")],
+                    [line for line in file_run.report.splitlines()[1:] if line != RANKED_FILE_OMISSION],
                 )
+
+    def test_unscoped_omission_uses_held_relevant_gold_and_fused_order(self) -> None:
+        mixed, all_absent, abstained, zero_gold = self.ids[:4]
+        depth, floor = 2, 0.75
+        overrides = {"stage2_depth": depth, "abstention.floor": floor}
+        reply = turn_pool_reply(overrides)
+        final, within, beyond = reply["pool"][:3]
+        reply["pool"] = [
+            {**beyond, "rank": 2},
+            {**final, "rank": 1, "stage2_score": 1},
+            {**within, "rank": 3, "stage2_score": floor / 2},
+        ]
+        reply["final_set"] = reply["final_set"][:1]
+        reply["support_level"] = "thin"
+        reply["provenance"]["support"]["dropped"] = 1
+        answer = envelope(reply, HTTPStatus.OK)
+        stop = envelope({**reply, "support_level": "none", "final_set": []}, HTTPStatus.OK)
+        within_coordinates, final_coordinates, beyond_coordinates = self.ranked[:3]
+        absent = _coordinate(100)
+        self.host.manifest[absent[0]] = absent[1]
+        loaded = replace(
+            self.loaded, slices={"judgments": (mixed, all_absent, abstained, zero_gold)},
+            judgments=tuple(
+                Judgment(case_id, *coordinates, grade, "CHU-attorney-1", "primary")
+                for case_id, coordinates, grade in (
+                    (mixed, final_coordinates, RELEVANT_GRADE),
+                    (mixed, beyond_coordinates, RELEVANT_GRADE),
+                    (all_absent, absent, RELEVANT_GRADE),
+                    (abstained, within_coordinates, RELEVANT_GRADE),
+                    (zero_gold, within_coordinates, RELEVANT_GRADE - 1),
+                    (zero_gold, _coordinate(101), RELEVANT_GRADE),
+                )
+            ),
+        )
+        context = replace(self.context, turn_overrides=overrides, expected_config_hash=reply["retrieval_config_hash"])
+
+        run = self._run(loaded, context, {mixed: answer, all_absent: answer, abstained: stop, zero_gold: answer})
+
+        self.assertTrue(run.verdict, run.report)
+        self.assertEqual([event for event in self.events if event != "checkpoint"], [
+            mixed, all_absent, abstained, zero_gold, "pool chunks", "pool manifest", "scoring manifest",
+        ])
+        empty = {
+            "definition": omission.DEFINITION_ID,
+            "depth": depth,
+            "counted_gold": 0,
+            "out_of_scope": 0,
+            "court_unknown": 0,
+            "absent_from_pool": 0,
+            "absent_from_final_set": 0,
+            "outside_final_set_within_depth": 0,
+            "outside_final_set_beyond_depth": 0,
+            "outside_final_set_under_floor": 0,
+            "pool_share": None,
+            "final_set_share": None,
+            "scoped": False,
+            "scope_out_of_corpus": False,
+            "abstained": False,
+        }
+        expected = {
+            mixed: {
+                **empty, "counted_gold": 2, "absent_from_final_set": 1,
+                "outside_final_set_beyond_depth": 1, "pool_share": 0.0, "final_set_share": 0.5,
+            },
+            all_absent: {
+                **empty, "counted_gold": 1, "absent_from_pool": 1, "absent_from_final_set": 1,
+                "pool_share": 1.0, "final_set_share": 1.0,
+            },
+            abstained: {
+                **empty, "counted_gold": 1, "absent_from_final_set": 1,
+                "outside_final_set_within_depth": 1, "outside_final_set_under_floor": 1,
+                "pool_share": 0.0, "final_set_share": 1.0, "abstained": True,
+            },
+            zero_gold: empty,
+        }
+        self.assertEqual({row.case_id: row.metrics["omission"] for row in run.results}, expected)
+        self.assertTrue(all(row.verdict == "pass" for row in run.results))
+        self.assertEqual(run.results[-1].metrics["dropped_passages"], 1)
+        lines = run.report.splitlines()
+        means_end = lines.index(_summary_line(run.report, "hole_at_10 mean")) + 1
+        self.assertEqual(lines[means_end:means_end + 2], [
+            f"{omission.DEFINITION_ID} depth {depth}",
+            "omission all: counted gold 3, out of scope 0, court unknown 0, absent from pool 1, "
+            "absent from final set 2, within depth 0, beyond depth 1, under the floor 0, "
+            "pool share 0.333333, final set share 0.666667",
+        ])
+        self.assertEqual(
+            _summary_line(run.report, "omission abstained "),
+            "omission abstained 1: counted gold 1, absent from pool 0, within depth 1, "
+            f"beyond depth 0, under the floor 1, ids {abstained}",
+        )
+
+    def test_courts_read_once_for_scoped_held_gold_and_report_harvest(self) -> None:
+        unscoped, harvest, stopped, empty_harvest, other_scoped = self.ids[:5]
+        common, inside, unknown, unscoped_only, lower_grade = self.ranked[:5]
+        in_scope_court, outside_court, out_of_corpus = "fictitious1", "fictitious2", "fictitious3"
+        document_ids = {row["source_id"]: doc_id for doc_id, row in self.documents.items()}
+        self.courts = {document_ids[common[0]]: outside_court, document_ids[inside[0]]: in_scope_court}
+        cases = dict(self.loaded.cases_by_id)
+        for case_id, seed in ((harvest, "fictitious-seed"), (stopped, "fictitious-stopped"), (empty_harvest, None)):
+            cases[case_id] = {**cases[case_id], "seed": seed}
+        counted = (unscoped, harvest, stopped, empty_harvest, other_scoped)
+        loaded = replace(
+            self.loaded, cases_by_id=cases, slices={"judgments": counted},
+            judgments=tuple(
+                Judgment(case_id, *coordinates, grade, "CHU-attorney-1", "primary")
+                for case_id, coordinates, grade in (
+                    (unscoped, common, RELEVANT_GRADE),
+                    (unscoped, unscoped_only, RELEVANT_GRADE),
+                    (harvest, common, RELEVANT_GRADE),
+                    (harvest, inside, RELEVANT_GRADE),
+                    (harvest, lower_grade, RELEVANT_GRADE - 1),
+                    (harvest, _coordinate(100), RELEVANT_GRADE),
+                    (stopped, inside, RELEVANT_GRADE),
+                    (other_scoped, unknown, RELEVANT_GRADE),
+                )
+            ),
+        )
+        answer = envelope(self.reply, HTTPStatus.OK)
+        harvest_reply = self._scoped_reply((in_scope_court, out_of_corpus), out_of_corpus=(out_of_corpus,))
+        scoped_reply = self._scoped_reply((in_scope_court,))
+        stopped_reply = {**scoped_reply, "pool": [], "final_set": [], "support_level": "none"}
+        replies = {
+            unscoped: answer, empty_harvest: answer, harvest: envelope(harvest_reply, HTTPStatus.OK),
+            stopped: envelope(stopped_reply, HTTPStatus.OK), other_scoped: envelope(scoped_reply, HTTPStatus.OK),
+        }
+        with patch.object(pool_coordinates, "read_courts", wraps=pool_coordinates.read_courts) as read_courts:
+            alone = self._run(replace(loaded, slices={"judgments": (unscoped,)}), self.context, {unscoped: answer})
+            read_courts.assert_not_called()
+            self.events.clear()
+            run = self._run(loaded, self.context, replies)
+            read_courts.assert_called_once_with(self.generation.name, {common[0], inside[0], unknown[0]}, self.context)
+
+        self.assertTrue(run.verdict, run.report)
+        self.assertEqual(replace(run.results[0], provenance_ref=None), replace(alone.results[0], provenance_ref=None))
+        self.assertEqual([event for event in self.events if event != "checkpoint"], [
+            *counted, "pool chunks", "pool manifest", "scoring manifest", "court manifest", "opinion courts",
+        ])
+        court_read = self.events.index("court manifest")
+        self.assertEqual(self.events[court_read - 2:court_read], ["scoring manifest", "checkpoint"])
+        rows = {row.case_id: row.metrics["omission"] for row in run.results}
+        harvest_row = rows[harvest]
+        assert isinstance(harvest_row, Mapping)
+        self.assertEqual(
+            (harvest_row["scoped"], harvest_row["scope_out_of_corpus"], harvest_row["counted_gold"],
+             harvest_row["out_of_scope"], harvest_row["court_unknown"], harvest_row["pool_share"],
+             harvest_row["final_set_share"]),
+            (True, True, 1, 1, 0, 0.0, 0.0),
+        )
+        unknown_row = rows[other_scoped]
+        assert isinstance(unknown_row, Mapping)
+        self.assertEqual((unknown_row["scope_out_of_corpus"], unknown_row["counted_gold"], unknown_row["court_unknown"]),
+                         (False, 1, 1))
+        lines = run.report.splitlines()
+        all_line = lines.index(_summary_line(run.report, "omission all:"))
+        self.assertEqual(lines[all_line + 1:all_line + 7], [
+            "omission unscoped: counted gold 2, out of scope 0, court unknown 0, absent from pool 0, "
+            "absent from final set 0, within depth 0, beyond depth 0, under the floor 0, "
+            "pool share 0.000000, final set share 0.000000",
+            "omission scoped: counted gold 2, out of scope 1, court unknown 1, absent from pool 0, "
+            "absent from final set 0, within depth 0, beyond depth 0, under the floor 0, "
+            "pool share 0.000000, final set share 0.000000",
+            "omission harvest: counted gold 1, out of scope 1, court unknown 0, absent from pool 0, "
+            "absent from final set 0, within depth 0, beyond depth 0, under the floor 0, "
+            "pool share 0.000000, final set share 0.000000",
+            "omission abstained 1: counted gold 1, absent from pool 1, within depth 0, "
+            f"beyond depth 0, under the floor 0, ids {stopped}",
+            f"omission out-of-corpus scope: {harvest}",
+            f"omission harvest with no relevant gold: {empty_harvest}",
+        ])
+        for identifier in (in_scope_court, outside_court, out_of_corpus, "fictitious-seed", "fictitious-stopped"):
+            self.assertNotIn(identifier, run.report + json.dumps(rows))
+
+    def test_refused_court_read_fails_every_counted_query_with_its_fix(self) -> None:
+        scoped, unscoped = self.ids[:2]
+        loaded = replace(self.loaded, slices={"judgments": (scoped, unscoped)})
+        replies = {
+            scoped: envelope(self._scoped_reply(("fictitious1",)), HTTPStatus.OK),
+            unscoped: envelope(self.reply, HTTPStatus.OK),
+        }
+        exit_code = 23
+
+        run = self._run(loaded, self.context, replies, court_exit=exit_code)
+
+        self.assertFalse(run.verdict)
+        self.assertEqual(run.results, tuple(
+            CaseResult(
+                case_id, 1, "fail", {"omission": None, "problem": "record-unreachable"},
+                latency_ms=self.reply["timings_ms"]["total"], provenance_ref=message_id,
+            )
+            for case_id, message_id in self.sent_ids
+        ))
+        self.assertEqual([case_id for case_id, _ in self.sent_ids], [scoped, unscoped])
+        self.assertIn(f"record-unreachable: opinion court read failed (exit {exit_code})", run.report)
+        self.assertIn(f"Fix: Run {stack.logs_fix(self.context.production_dir, POSTGRES_SERVICE)}, then retry.", run.report)
+
+    def test_foreign_scoped_turn_skips_courts_and_leaves_omission_undefined(self) -> None:
+        case_id = self.ids[0]
+        loaded = replace(self.loaded, slices={"judgments": (case_id,)})
+        foreign_source = self.ranked[0][0]
+        del self.host.manifest[foreign_source]
+
+        with patch.object(pool_coordinates, "read_courts", wraps=pool_coordinates.read_courts) as read_courts:
+            run = self._run(loaded, self.context, {case_id: envelope(self._scoped_reply(("fictitious1",)), HTTPStatus.OK)})
+        read_courts.assert_not_called()
+
+        row, = run.results
+        self.assertFalse(run.verdict)
+        self.assertEqual(row.verdict, "fail")
+        self.assertEqual(row.metrics["foreign_ranked"], sum(entry[0] == foreign_source for entry in self.ranked))
+        self.assertIsNone(row.metrics["omission"])
+        self.assertIn(f"{omission.DEFINITION_ID} depth none", run.report.splitlines())
+
+    def test_second_repeat_mints_fresh_message_ids(self) -> None:
+        replies = dict.fromkeys(self.ids, envelope(self.reply, HTTPStatus.OK))
+        with (
+            self._serve(self.loaded, self.context, replies),
+            patch.object(command.decision_stats, "DECISION_REPEATS", 2),
+        ):
+            repeats = command._run_repeats(
+                SLICE_RUNNERS["judgments"], self.loaded, "judgments", self.context,
+                mode=command._Mode(command._DECISION_KIND, False),
+            )
+        self.assertEqual(repeats.completed_repeats, 2)
+        self.assertTrue(repeats.result.verdict, repeats.result.report)
+        self.assertEqual(self.sent_ids, list(zip(self.ids * 2, self.minted_ids, strict=True)))
+        self.assertEqual(len(set(self.minted_ids)), 2 * len(self.ids))
+        self.assertEqual(
+            [(row.repeat, row.case_id, row.provenance_ref) for row in repeats.result.results],
+            [(repeat, case_id, message_id) for (repeat, case_id), message_id in zip(
+                product((1, 2), self.ids), self.minted_ids, strict=True,
+            )],
+        )
 
     def test_turn_refusals_fail_the_named_queries_without_figures(self) -> None:
         good, failed, cut, invalid, generation, lockfile, config, unresolved = self.ids
@@ -1107,6 +1435,7 @@ class ResearchRunner(unittest.TestCase):
             with self.subTest(case_id=row.case_id):
                 self.assertEqual(row.verdict, "fail")
                 self.assertTrue(all(row.metrics[key] is None for key in FIGURE_KEYS))
+                self.assertIsNone(row.metrics["omission"])
                 expected_latency = None if row.case_id in (failed, cut, invalid) else self.reply["timings_ms"]["total"]
                 self.assertEqual(row.latency_ms, expected_latency)
                 if row.case_id == failed:
@@ -1122,12 +1451,35 @@ class ResearchRunner(unittest.TestCase):
         run = self._run(self.loaded, self.context, dict.fromkeys(self.ids, reply), chunk_exit=exit_code)
         self.assertFalse(run.verdict)
         self.assertEqual(run.results, tuple(
-            CaseResult(case_id, 1, "fail", {"problem": "record-unreachable"}, latency_ms=self.reply["timings_ms"]["total"])
-            for case_id in self.ids
+            CaseResult(
+                case_id, 1, "fail", {"omission": None, "problem": "record-unreachable"},
+                latency_ms=self.reply["timings_ms"]["total"], provenance_ref=message_id,
+            )
+            for case_id, message_id in self.sent_ids
         ))
         self.assertIn(f"pool chunk read failed (exit {exit_code})", run.report)
         self.assertIn(stack.logs_fix(self.context.production_dir, POSTGRES_SERVICE), run.report)
         self.assertEqual([event for event in self.events if event != "checkpoint"], [*self.ids, "pool chunks"])
+
+    def test_failed_manifest_read_keeps_message_ids_even_without_reply_latency(self) -> None:
+        cut = self.ids[-1]
+        replies: dict[str, subprocess.CompletedProcess[str] | subprocess.SubprocessError] = dict.fromkeys(
+            self.ids, envelope(self.reply, HTTPStatus.OK),
+        )
+        replies[cut] = subprocess.TimeoutExpired("fixture", research_door.TURN_TIMEOUT_SECONDS)
+        self.host.manifest_code = 23
+        run = self._run(self.loaded, self.context, replies)
+        self.assertFalse(run.verdict)
+        self.assertEqual(run.results, tuple(
+            CaseResult(
+                case_id, 1, "fail", {"omission": None, "problem": "record-unreachable"},
+                latency_ms=None if case_id == cut else self.reply["timings_ms"]["total"],
+                provenance_ref=message_id,
+            )
+            for case_id, message_id in self.sent_ids
+        ))
+        self.assertIn(f"generation manifest read failed (exit {self.host.manifest_code})", run.report)
+        self.assertIn(stack.logs_fix(self.context.turns_dir, POSTGRES_SERVICE), run.report)
 
     def test_a_counted_case_of_another_suite_stops_the_run_before_any_turn(self) -> None:
         stray = self.ids[2]
@@ -1135,7 +1487,7 @@ class ResearchRunner(unittest.TestCase):
         cases[stray] = {"id": stray, "suite": "segmenter", "category": "segmenter"}
         run = self._run(replace(self.loaded, cases_by_id=cases), self.context, {})
         self.assertFalse(run.verdict)
-        self.assertTrue(all(row.metrics == {"problem": "case-not-judgments"} for row in run.results))
+        self.assertTrue(all(row.metrics == {"omission": None, "problem": "case-not-judgments"} for row in run.results))
         self.assertIn(f"counted cases outside the judgments queries: {stray}", run.report)
         self.assertIn("List only judgments queries in the set's judgments slice", run.report)
         self.assertEqual([event for event in self.events if event != "checkpoint"], [])
@@ -1146,7 +1498,15 @@ class ResearchRunner(unittest.TestCase):
         retry = report.command("eval run --slice judgments --generation <name>")
         self.assertIn(retry, run.report)
         self.assertNotIn("--ranked", run.report)
-        self.assertTrue(all(row.metrics == {"problem": "generation-unresolved"} for row in run.results))
+        self.assertTrue(all(row.metrics == {"omission": None, "problem": "generation-unresolved"} for row in run.results))
+        self.assertEqual(self.events, [])
+
+    def test_missing_prepared_hash_refuses_before_minting_or_sending(self) -> None:
+        run = self._run(self.loaded, replace(self.context, expected_config_hash=None), {})
+        self.assertFalse(run.verdict)
+        self.assertEqual(run.results, tuple(
+            CaseResult(case_id, 1, "fail", {"omission": None, "problem": "config-differs"}) for case_id in self.ids
+        ))
         self.assertEqual(self.events, [])
 
 

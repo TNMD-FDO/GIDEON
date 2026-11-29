@@ -312,6 +312,54 @@ has a ranked list and every ranked entry is held by the generation, a dropped
 query passing with its null figures, and fails when a judged query has no
 ranked list or a list holds a foreign entry.
 
+### Omission
+
+`omission@1` measures how much relevant gold a turn leaves out of its candidate
+pool and final set. The pool contains the retrieved chunks, and the final set
+contains the chunks selected as evidence for the answer. Relevant gold consists
+of held passages with a primary grade of 2 or 3. If a turn has a stated court
+scope, `out_of_scope` counts gold from known courts outside that scope.
+`counted_gold` counts the remaining passages. Gold whose court is unknown stays
+in that total and is also tallied in `court_unknown` on scoped turns. In the
+result row's `omission` mapping, `scoped` marks turns with a stated court scope,
+and `scope_out_of_corpus` marks scopes that name a court outside the corpus.
+
+`absent_from_pool` and `absent_from_final_set` count the gold passages with no
+matching chunk in the respective sets. `pool_share` and `final_set_share`
+divide those counts by `counted_gold`. Both shares are null when the total is
+zero. For a passage missing from the final set that has a match in the pool,
+the rank of its first match in the combined retrieval order determines whether
+it contributes to `outside_final_set_within_depth` or
+`outside_final_set_beyond_depth`. The boundary is the turn's stage-2 reranking
+`depth`, and a match at that rank counts within depth. The separate
+`outside_final_set_under_floor` count records passages in this group matched
+by an unpinned chunk with a reranker score below the turn's score floor. The
+depth counts also cover passages lost to the document cap or token budget.
+
+The report pools answered turns across the judgment set and gives separate
+lines for scoped turns, unscoped turns, and the harvest subset. Each pooled
+share divides the group's total missing passages by its total counted gold.
+A query's `seed` identifies the matching harvest case, which asks the same
+question. The harvest line uses the judgment query's grades because they
+record passage relevance for that question. The report lists harvest queries
+that hold no relevant gold and measured queries whose scopes name a court
+outside the corpus.
+
+A row marked `abstained` still carries its counts. The abstained line gives
+the case IDs, counted gold, pool misses, and the depth and floor counts.
+Because an abstained turn produced no answer, the pooled shares cover answered
+turns alone, and no line adds omission to an abstention count or averages
+the two. Omission is reported and never gates: coverage and input validity
+determine the verdict. A ranked file
+provides a ranked list alone, so the report marks omission as unavailable.
+
+The stage-1 reranker trigger reads `outside_final_set_beyond_depth` across
+every measured row, including abstained turns, to track gold that reached the
+pool past the reranking depth and was left out of the final set. The bounded
+re-plan trigger reads individual rows where `abstained` is true and
+`absent_from_pool` is above zero. Those rows identify unanswered turns whose
+pool missed relevant gold held by the generation.
+
 ### The model assessor
 
 The model assessor supplements the Hole@10 report with relevance grades for

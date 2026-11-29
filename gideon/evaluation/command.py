@@ -75,6 +75,12 @@ from gideon.host.render.owui import GENERAL_MODEL_ID
 from gideon.host.render.services.model_server import has_reranker
 from gideon.host.report import Problem, StageResult, print_stage, refusal
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+from gideon.turn.research import (
+    RESEARCH_CONFIG,
+    THINKING_BUDGET,
+    ThinkingArm,
+    valid_thinking_budget,
+)
 
 _COMMAND: Final[str] = "eval run"
 _MANUAL_KIND: Final[str] = "manual"
@@ -174,6 +180,7 @@ class _Request:
     baseline: str | None = None
     unsigned: bool = False
     tuning: bool = False
+    thinking_budget: ThinkingArm = None
 
     def retry_command(
         self, *, slice_spec: SliceSpec | None = None, flags: str | None = None,
@@ -828,7 +835,7 @@ def _selection_flag_problem(
 ) -> Problem | None:
     """Refuse selection flags before a slice or nightly suite starts.
 
-    ``flags`` are the run's baseline, stack, and engine flags. A fix keeps the
+    ``flags`` are the run's override, stack, and engine flags. A fix keeps the
     selection flag and reprints one manual run per slice, so following it never
     reads a held-out case or an unsigned case the run did not ask for.
     """
@@ -929,6 +936,44 @@ def _baseline_flag_problem(
             "--baseline cannot be combined with --ranked",
             f"Run {report.command(retry + baseline_flag + flags)}, then retry.",
         )
+    return None
+
+
+def _thinking_budget_flag_problem(
+    args: argparse.Namespace, names: tuple[str, ...], budget: object, flags: str,
+) -> Problem | None:
+    """Validate the thinking arm before any stage and offer manual retries."""
+
+    supported = tuple(name for name, spec in SLICE_RUNNERS.items() if spec.accepts_thinking_budget)
+    wanted = tuple(dict.fromkeys(names))
+    retry_names = tuple(name for name in wanted if name in supported) or supported[:1]
+    set_flag = " --set <dir>" if getattr(args, "set", None) is not None else ""
+    valid = valid_thinking_budget(budget)
+    retry_budget = budget if valid else "off"
+    retry = " and ".join(
+        report.command(f"eval run --slice {name}{set_flag} --thinking-budget {retry_budget}{flags}")
+        for name in retry_names
+    )
+    fix = f"Run {retry}, then retry."
+    if not valid:
+        return Problem(f"--thinking-budget requires an integer from 1 to {RESEARCH_CONFIG['max_tokens']} or off", fix)
+    for name in ("ranked", "baseline", "challenger", "decision"):
+        value = getattr(args, name, None)
+        if value is not None and value is not False:
+            return Problem(f"--thinking-budget cannot be combined with --{name}", fix)
+    denied = next((name for name in names if name not in supported), None)
+    if denied is not None:
+        return Problem(f"--thinking-budget is not valid for slice {denied!r}, which does not accept it", fix)
+    if getattr(args, "kind", _MANUAL_KIND) != _MANUAL_KIND:
+        return Problem("--thinking-budget requires --kind manual", fix)
+    if getattr(args, "against", None) is not None:
+        return Problem("--against requires --decision", fix)
+    if not names:
+        return Problem("--thinking-budget requires a slice", fix)
+    if len(wanted) != len(names):
+        return Problem("a slice was named more than once", fix)
+    if len(names) > 1:
+        return Problem("--thinking-budget runs one slice at a time", fix)
     return None
 
 
@@ -1100,7 +1145,7 @@ def _generation_detail(resolved: GenerationAccess | None, *, named_to_turn: bool
 
 def _prepare_research(
     request: _Request, seams: _Seams, slice_spec: SliceSpec, resolved: GenerationAccess | None,
-    turn_overrides: Mapping[str, JSONValue] | None, *, profile_name: str,
+    retrieval_overrides: Mapping[str, JSONValue] | None, *, profile_name: str,
 ) -> str | Problem:
     """Check the Research door and return the retrieval configuration hash to record."""
 
@@ -1110,7 +1155,10 @@ def _prepare_research(
     if request.generation_name is None and resolved is not None and resolved.state != "live":
         promote = report.command(f"index promote {resolved.name}")
         fix = f"Run {promote}, then retry."
-        if slice_spec.accepts_ranked:
+        if request.thinking_budget is not None:
+            retry = report.command(request.retry_command(slice_spec=slice_spec))
+            fix = f"Run {promote}, then {retry}."
+        elif slice_spec.accepts_ranked:
             request_with_file = replace(request, ranked_path="<file>", baseline=None)
             flags = request.command_flags
             if request.baseline is not None:
@@ -1130,7 +1178,7 @@ def _prepare_research(
         if isinstance(profile, Problem):
             return profile
         reranker = has_reranker(profile, no_gpu=False)
-    expected_hash = baselines.expected_config_hash(turn_overrides, reranker=reranker)
+    expected_hash = baselines.expected_config_hash(retrieval_overrides, reranker=reranker)
     if isinstance(expected_hash, Problem):
         return expected_hash
     problem = research_door.probe(seams.host, request.paths.turns_dir, sibling=request.paths.name == CI_STACK)
@@ -1143,14 +1191,22 @@ def _research_preconditions(
 ) -> tuple[Mapping[str, JSONValue] | None, str, dict[str, object], str] | Problem:
     """Check the Research door and prepare its run facts and stage detail."""
 
-    turn_overrides = None if request.baseline is None else baselines.BASELINES[request.baseline]
-    expected_hash = _prepare_research(request, seams, slice_spec, resolved, turn_overrides, profile_name=profile_name)
+    retrieval_overrides = None if request.baseline is None else baselines.BASELINES[request.baseline]
+    expected_hash = _prepare_research(request, seams, slice_spec, resolved, retrieval_overrides, profile_name=profile_name)
     if isinstance(expected_hash, Problem):
         return expected_hash
     facts: dict[str, object] = {**door_overrides, "door": "turn", "config_hash": expected_hash}
+    turn_overrides: Mapping[str, JSONValue] | None = retrieval_overrides
+    if request.baseline is not None:
+        facts["baseline"] = request.baseline
+    if request.thinking_budget is not None:
+        turn_overrides = {**(retrieval_overrides or {}), THINKING_BUDGET: request.thinking_budget}
     if turn_overrides is not None:
-        facts.update(baseline=request.baseline, turn_overrides=dict(turn_overrides))
-    detail = f", door {research_door.TURN_PATH} probed, baseline {request.baseline or 'shipped'}"
+        facts["turn_overrides"] = dict(turn_overrides)
+    detail = (
+        f", door {research_door.TURN_PATH} probed, baseline {request.baseline or 'shipped'}"
+        f"{research_qa_slice.thinking_budget_detail(request.thinking_budget)}"
+    )
     return turn_overrides, expected_hash, facts, detail
 
 
@@ -1488,12 +1544,14 @@ def _prepare_on_box(
             return None
         turn_overrides, expected_config_hash, door_facts, door_detail = research
         overrides = {**overrides, "research": door_facts}
-    if slice_spec.accepts_selection:
+    if slice_spec.accepts_selection or request.thinking_budget is not None:
         selection_facts: dict[str, object] = {"definition": research_qa_slice.DEFINITION_ID}
         if request.unsigned:
             selection_facts["unsigned"] = True
         if request.tuning:
             selection_facts["tuning"] = True
+        if request.thinking_budget is not None:
+            selection_facts[THINKING_BUDGET] = request.thinking_budget
         overrides = {**overrides, research_qa_slice.RUN_KEY: selection_facts}
     record_facts = _on_box_record_facts(request, seams, target.profile_name)
     if isinstance(record_facts, StageResult):
@@ -1833,12 +1891,16 @@ def _run_body(
         return _RunBodyOutcome(1)
     if slice_name not in loaded.slices:
         available = ", ".join(sorted(loaded.slices)) or "none"
+        fix = _slice_fix()
+        if request.thinking_budget is not None:
+            retry = report.command(request.retry_command(slice_spec=slice_spec))
+            fix = f"Use an eval set containing {slice_name}, then run {retry}."
         print_stage(
             StageResult(
                 "load",
                 False,
                 f"unknown slice {slice_name!r}; available: {available}",
-                _slice_fix(),
+                fix,
             )
         )
         return _RunBodyOutcome(1)
@@ -2163,6 +2225,27 @@ def run_eval(
     new_run_id = (lambda: str(uuid4())) if run_id_factory is None else run_id_factory
     names = _slice_names(getattr(args, "slice", None))
     mode, paired_problem = _resolve_mode(args, names[0] if names else None)
+    stack_name = getattr(args, "stack", PRODUCTION_STACK)
+    stack_flag = stacks.flag_fragment(stack_name)
+    force_flag = " --force" if getattr(args, "force", False) else ""
+    generation_name = getattr(args, "generation", None)
+    generation_flag = "" if generation_name is None else f" --generation {generation_name}"
+    engine_flags = force_flag + generation_flag
+    unsigned = bool(getattr(args, "unsigned", False))
+    tuning = bool(getattr(args, "tuning", False))
+    selection_flags = (" --unsigned" if unsigned else "") + (" --tuning" if tuning else "")
+    thinking_budget = getattr(args, "thinking_budget", None)
+    budget_flag = ""
+    if thinking_budget is not None:
+        retry_selection = " --tuning" if unsigned and tuning else selection_flags
+        budget_problem = _thinking_budget_flag_problem(
+            args, names, thinking_budget, stack_flag + engine_flags + retry_selection,
+        )
+        if budget_problem is not None:
+            print(refusal(_COMMAND, budget_problem.problem, budget_problem.fix), file=sys.stderr)
+            return 1
+        budget_flag = f" --thinking-budget {thinking_budget}"
+
     entry: challenger.ChallengerEntry | None = None
     subject: challenger.ChallengerSubject | None = None
     if mode.challenger:
@@ -2217,32 +2300,23 @@ def run_eval(
                 "",
             )
         )
-    stack_name = getattr(args, "stack", PRODUCTION_STACK)
-    stack_flag = stacks.flag_fragment(stack_name)
     mode_flags = ("" if mode.challenger else stack_flag) + mode.kind_flags
     against = getattr(args, "against", None)
     decision_flags = ""
     if mode.pairs and isinstance(against, str) and against:
         decision_flags = f" --decision --against {against}"
-    force_flag = " --force" if getattr(args, "force", False) else ""
-    generation_name = getattr(args, "generation", None)
-    generation_flag = "" if generation_name is None else f" --generation {generation_name}"
-    engine_flags = force_flag + generation_flag
-    unsigned = bool(getattr(args, "unsigned", False))
-    tuning = bool(getattr(args, "tuning", False))
-    selection_flags = (" --unsigned" if unsigned else "") + (" --tuning" if tuning else "")
     baseline = getattr(args, "baseline", None)
     baseline_flag = "" if baseline is None else f" --baseline {baseline}"
     supplied_root = getattr(args, "set", None)
     flag_problem = _selection_flag_problem(
-        names, mode, baseline_flag + ("" if mode.challenger else stack_flag) + engine_flags,
+        names, mode, baseline_flag + budget_flag + ("" if mode.challenger else stack_flag) + engine_flags,
         unsigned=unsigned, tuning=tuning,
         supplied_set=supplied_root is not None,
     )
     if flag_problem is not None:
         print(refusal(_COMMAND, flag_problem.problem, flag_problem.fix), file=sys.stderr)
         return 1
-    command_flags = mode_flags + decision_flags + engine_flags + selection_flags
+    command_flags = budget_flag + mode_flags + decision_flags + engine_flags + selection_flags
     if baseline is not None:
         baseline_problem = _baseline_flag_problem(args, names, command_flags, baseline_flag)
         if baseline_problem is not None:
@@ -2277,6 +2351,7 @@ def run_eval(
         assessed_path=getattr(args, "assessed", None),
         generation_name=generation_name,
         baseline=baseline,
+        thinking_budget=thinking_budget,
         unsigned=unsigned,
         tuning=tuning,
         set_root=set_root,

@@ -1,4 +1,4 @@
-"""Pool coordinates resolve through separate metrics-role record reads."""
+"""Pool coordinates and courts resolve through separate metrics-role record reads."""
 
 import json
 import subprocess
@@ -212,6 +212,98 @@ class CoordinateReads(unittest.TestCase):
                 result = pool_coordinates.read_coordinates(self.name, {"fictitious": (chunk_id,)}, self.context)
                 self.assert_problem(result, directory, detail)
                 self.assertEqual(run.call_count, len(outputs))
+
+    def test_courts_read_selected_manifest_then_production_opinions_in_bounded_batches(self) -> None:
+        known, no_opinion, shared, no_document = (f"fictitious:source-{index}" for index in range(4))
+        known_doc, other_doc = "a" * 64, "b" * 64
+        court = "fictitious1"
+        documents = {known: known_doc, no_opinion: other_doc, shared: known_doc}
+        source_ids = {known, no_opinion, shared, no_document}
+        batch_size = 1
+        with (
+            patch.object(pool_coordinates, "BATCH_SIZE", batch_size),
+            patch.object(self.host, "run", side_effect=(
+                completed(*({"source_id": source, "doc_id": doc} for source, doc in documents.items())),
+                completed({"doc_id": known_doc, "court": court}),
+            )) as run,
+        ):
+            result = pool_coordinates.read_courts(self.name, source_ids, self.context)
+
+        self.assertEqual(result, {known: court, shared: court})
+        manifest, opinions = run.call_args_list
+        self.assertEqual(manifest.args[0], record.reader_argv(SIBLING))
+        self.assertEqual(opinions.args[0], record.reader_argv(PRODUCTION))
+        manifest_sql = manifest.kwargs["input"]
+        opinions_sql = opinions.kwargs["input"]
+        generation, = (line for line in manifest_sql.splitlines() if line.startswith("\\set v_name "))
+        self.assertEqual(read_psql_set(generation, "v_name"), self.name)
+        self.assertNotIn(self.name, manifest.args[0])
+        self.assertNotIn("v_name", opinions_sql)
+        reads = (
+            (manifest, manifest_sql, source_ids, "SELECT source_id, doc_id FROM public.generation_documents",
+             "WHERE gen_id = :'v_name' AND source_id IN"),
+            (opinions, opinions_sql, {known_doc, other_doc}, "SELECT doc_id, court FROM public.opinions",
+             "WHERE doc_id IN"),
+        )
+        for call, sql, ids, select, where in reads:
+            batches = [
+                json.loads(read_psql_set(line, "v_ids"))
+                for line in sql.splitlines() if line.startswith("\\set v_ids ")
+            ]
+            self.assertFalse(ids.intersection(call.args[0]))
+            self.assertEqual(batches, [[identifier] for identifier in sorted(ids)])
+            self.assertEqual(sql.count(select), len(batches))
+            self.assertEqual(sql.count(where), len(batches))
+            self.assertEqual(sql.count("jsonb_array_elements_text(:'v_ids'::jsonb)"), len(batches))
+            self.assertNotIn("JOIN", sql.upper())
+
+    def test_courts_skip_reads_without_source_or_document_ids(self) -> None:
+        with patch.object(self.host, "run", return_value=completed()) as run:
+            self.assertEqual(pool_coordinates.read_courts(self.name, set(), self.context), {})
+            run.assert_not_called()
+            self.assertEqual(pool_coordinates.read_courts(self.name, {"fictitious:missing"}, self.context), {})
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], record.reader_argv(SIBLING))
+
+    def test_courts_refuse_malformed_duplicate_and_unrequested_rows_on_both_stacks(self) -> None:
+        source_id = "fictitious:source"
+        doc_id, other_doc = "a" * 64, "b" * 64
+        document = {"source_id": source_id, "doc_id": doc_id}
+        opinion = {"doc_id": doc_id, "court": "fictitious1"}
+        cases = (
+            ((), SIBLING, "generation manifest", (
+                completed({"source_id": source_id}),
+                completed({**document, "source_id": SENTINEL}),
+                completed({**document, "doc_id": SENTINEL}),
+                completed({**document, "extra": SENTINEL}),
+                completed({**document, "source_id": "fictitious:other-source"}),
+                completed(document, {**document, "doc_id": other_doc}),
+            )),
+            ((completed(document),), PRODUCTION, "opinion court", (
+                completed({"doc_id": doc_id}),
+                completed({**opinion, "doc_id": SENTINEL}),
+                completed({**opinion, "court": SENTINEL}),
+                completed({**opinion, "court": 1}),
+                completed({**opinion, "extra": SENTINEL}),
+                completed({**opinion, "doc_id": other_doc}),
+                completed(opinion, opinion),
+            )),
+        )
+        for preceding, directory, label, outputs in cases:
+            for index, output in enumerate(outputs):
+                with (
+                    self.subTest(label=label, index=index),
+                    patch.object(self.host, "run", side_effect=(*preceding, output)) as run,
+                ):
+                    result = pool_coordinates.read_courts(self.name, {source_id}, self.context)
+                    self.assert_problem(result, directory, f"{label} row is invalid")
+                    self.assertEqual(run.call_count, len(preceding) + 1)
+
+    def test_courts_refuse_invalid_generation_before_any_read(self) -> None:
+        with patch.object(self.host, "run") as run:
+            result = pool_coordinates.read_courts(SENTINEL, {"fictitious:source"}, self.context)
+        run.assert_not_called()
+        self.assertEqual(result, Problem("generation name is invalid", "Select a recorded generation, then retry."))
 
     def test_imports_stay_within_record_coordinates_context_and_host_seams(self) -> None:
         assert_import_boundary(self, pool_coordinates, {

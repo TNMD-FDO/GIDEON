@@ -1,16 +1,20 @@
-"""The release research configuration, its validation, and the combined turn hash."""
+"""The release research configuration, thinking arms, and the combined turn hash."""
 
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal, TypeGuard
 
 from gideon.turn.config import config_hash
+
+THINKING_BUDGET: Final = "thinking_budget"
+type ThinkingArm = int | Literal["off"] | None
 
 RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "tag_grammar": "off",  # E27 measures structured source tags.
     "release_unit": "paragraph",  # E28 measures the unit released after verification.
     "repair_bound": 1,  # E31 measures the bounded repair attempt count.
     "max_tokens": 16_384,  # E30 measures space for reasoning and the answer in one stream.
+    THINKING_BUDGET: 2_600,  # E40 measures the Legal turn reasoning budget.
     "evidence_order": "tier",  # E29 measures the order of evidence in the prompt.
     "history_form": "name_only",  # exempt: the prompt carries earlier answers without citation strings.
     "analysis_marker": "on",  # exempt: the gate marks the sentences it classifies as analysis.
@@ -23,17 +27,43 @@ def _positive_int(value: object) -> bool:
     return type(value) is int and value > 0
 
 
+def valid_thinking_budget(value: object) -> TypeGuard[int | Literal["off"]]:
+    """Allow off or a budget through max_tokens. A budget of 1 leaves no reasoning."""
+
+    max_tokens = RESEARCH_CONFIG["max_tokens"]
+    assert type(max_tokens) is int
+    return (type(value) is int and 1 <= value <= max_tokens) or (isinstance(value, str) and value == "off")
+
+
+def _released_thinking_budget(value: object) -> bool:
+    return (isinstance(value, str) and value == "unset") or valid_thinking_budget(value)
+
+
 ADMITTED_VALUES: Final[Mapping[str, tuple[str | int, ...] | Callable[[object], bool]]] = MappingProxyType({
     "tag_grammar": ("off",),
     "release_unit": ("paragraph",),
     "repair_bound": (1,),
     "max_tokens": _positive_int,
+    THINKING_BUDGET: _released_thinking_budget,
     "evidence_order": ("tier",),
     "history_form": ("name_only",),
     "analysis_marker": ("on",),
     "chip_document": ("chunk",),
     "nested_citations": ("strict",),
 })
+
+
+def thinking_arm(override: ThinkingArm) -> ThinkingArm:
+    """Use the admitted override or the release's setting, if set."""
+
+    if override is not None:
+        return override
+    released = RESEARCH_CONFIG.get(THINKING_BUDGET, "unset")
+    if released == "unset":
+        return None
+    if valid_thinking_budget(released):
+        return released
+    raise ValueError("unsupported thinking_budget")
 
 
 def check_research_config(config: Mapping[str, object]) -> str | None:

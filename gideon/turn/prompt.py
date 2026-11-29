@@ -116,7 +116,11 @@ OBJECT_LABELS: Final[Mapping[str, str]] = MappingProxyType({
 })
 
 _SCOPE_LINE: Final = "The GIDEON corpus snapshots searched were {lockfiles}."
-_PLAN_OFF_LINE: Final = "Search plan mode was off. The question was searched as written."
+_PLAN_LINES: Final[Mapping[str, str]] = MappingProxyType({
+    "off": "Search plan mode was off. The question was searched as written.",
+    "on": "A search plan was made and not used. The question was searched as written.",
+    "fallback": "The search plan failed. The question was searched as written.",
+})
 _OBJECT_STATUS: Final[Mapping[str, str]] = MappingProxyType({
     "unresolved": "is not in GIDEON's corpus",
     "unresolved_in_scope": "was not found in the courts searched",
@@ -189,12 +193,13 @@ def _evidence_block(hits: Sequence[EvidenceHit]) -> str:
 
 
 def _provenance_block(provenance: PromptProvenance) -> str:
-    if provenance.plan_mode != "off":
+    plan_line = _PLAN_LINES.get(provenance.plan_mode)
+    if plan_line is None:
         raise ValueError("unsupported plan mode")
     lines = [
         "Retrieval provenance",
         _SCOPE_LINE.format(lockfiles=", ".join(provenance.lockfiles)),
-        _PLAN_OFF_LINE,
+        plan_line,
         *provenance.filter_lines,
     ]
     for entry in provenance.out_of_corpus_objects:

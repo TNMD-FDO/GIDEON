@@ -17,7 +17,7 @@ RetrievalConfig = TypedDict(
         "rrf.k": int,
         "collapse": Literal["on", "off"],
         "boilerplate_weight": float,
-        "query_plan": Literal["off"],
+        "query_plan": Literal["on", "off"],
         "rerank.stage1": Literal["off"],
         "rerank.stage2": Literal["on", "off"],
         "stage2_depth": int,
@@ -46,7 +46,7 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "rrf.k": 60,
     "collapse": "on",
     "boilerplate_weight": 0.5,
-    "query_plan": "off",
+    "query_plan": "off",  # E14 reads the switch; the release turns it on once sub-queries are search legs.
     "rerank.stage1": "off",  # E5 and E22 govern when stage 1 is built.
     "rerank.stage2": "on",  # E22's judgments and the M2 latency reading correct this starting switch.
     "stage2_depth": 40,  # E22 corrects the unpinned depth.
@@ -100,7 +100,9 @@ def _valid_override(key: str, value: object, *, reranker: bool) -> bool:
             return isinstance(value, str) and (value == "off" or (reranker and value == "on"))
         case "boilerplate_weight" | "abstention.floor":
             return (type(value) is int or type(value) is float) and 0 <= value <= 1
-        case "query_plan" | "rerank.stage1":
+        case "query_plan":
+            return isinstance(value, str) and value in ("on", "off")
+        case "rerank.stage1":
             return isinstance(value, str) and value == "off"
         case "rerank.semaphore" | "per_hit_chunks":
             return type(value) is int and value == RETRIEVAL_CONFIG[key]

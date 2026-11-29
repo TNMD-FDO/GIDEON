@@ -10,13 +10,13 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from sys import float_info
 from types import MappingProxyType
-from typing import Final, Literal, cast, get_args
+from typing import Final, Literal, TypeGuard, cast, get_args
 
 from gideon.evaluation.turns import door
 from gideon.host import report, stack
 from gideon.host.render.api import API_SECRET_NAME, API_SERVICE_NAME
 from gideon.host.render.engine import ENGINE_PORT
-from gideon.host.render.worker import GENERATION_PATTERN
+from gideon.host.render.worker import COURT_PATTERN, GENERATION_PATTERN
 from gideon.host.report import Problem, Timeout
 from gideon.host.staging import DIGEST_PATTERN, LABEL_PATTERN
 from gideon.host.sysio import Host, PathLike
@@ -27,7 +27,7 @@ from gideon.turn.states import State
 TURN_PATH: Final = "/turn"
 # exempt: a starting bound, corrected by the M1 reading.
 TURN_TIMEOUT_SECONDS: Final = 60.0
-# exempt: a starting bound, corrected by the M5 reading.
+# M5: twice the greater of the 240 s target and the 421 s p95 at 15 sessions, rounded up to a whole minute.
 FULL_TURN_TIMEOUT_SECONDS: Final = 900.0
 # An override key no release configuration holds, so the turn refuses it at admission,
 # before it reads the record or a store.
@@ -40,7 +40,7 @@ _END_WORDS: Final = get_args(events.EndWord)
 
 @dataclass(frozen=True, slots=True)
 class Reply:
-    """The checked generation, configuration, ordered chunk ids, support, and total milliseconds."""
+    """The checked retrieval facts used to score the pool and final set."""
 
     generation_id: str
     lockfiles: tuple[str, ...]
@@ -48,6 +48,12 @@ class Reply:
     chunk_ids: tuple[str, ...]
     latency_ms: float
     support_level: SupportLevel
+    fused_chunk_ids: tuple[str, ...]
+    floor_dropped_chunk_ids: frozenset[str]
+    final_set_chunk_ids: tuple[str, ...]
+    stage2_depth: int
+    scope_courts: tuple[str, ...] | None
+    scope_out_of_corpus: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,9 +82,11 @@ class Failure:
 
 def _retrieve(
     io: Host, rendered_dir: PathLike, message: str, overrides: Mapping[str, object] | None,
-    *, generation: str | None = None,
+    *, message_id: str | None = None, generation: str | None = None,
 ) -> door.DoorReply:
     body: dict[str, object] = {"message": message, "stop_after": "retrieve"}
+    if message_id is not None:
+        body["message_id"] = message_id
     if overrides:
         body["overrides"] = dict(overrides)
     if generation is not None:
@@ -108,31 +116,95 @@ def _state(text: str) -> State | Literal["unknown"]:
     return "unknown"
 
 
-def _chunk_ids(pool: object) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+def _unit_number(value: object) -> TypeGuard[int | float]:
+    return (type(value) is int or type(value) is float) and 0 <= value <= 1
+
+
+def _chunk_ids(
+    pool: object, floor: int | float,
+) -> tuple[tuple[str, ...], tuple[str, ...], frozenset[str]] | None:
+    """Validate both pool orders and identify the chunks dropped by the floor."""
+
     if not isinstance(pool, list):
         return None
     by_rank: dict[int, str] = {}
     by_pool_rank: dict[int, str] = {}
     seen: set[str] = set()
+    floor_dropped: set[str] = set()
     for entry in pool:
         if not isinstance(entry, dict):
             return None
         rank, pool_rank, chunk_id = entry.get("rank"), entry.get("pool_rank"), entry.get("chunk_id")
+        score, pinned = entry.get("stage2_score"), entry.get("pinned")
         if (
             type(rank) is not int or not 1 <= rank <= len(pool) or rank in by_rank
             or type(pool_rank) is not int or not 1 <= pool_rank <= len(pool) or pool_rank in by_pool_rank
             or not isinstance(chunk_id, str) or DIGEST_PATTERN.fullmatch(chunk_id) is None
             or chunk_id in seen
+            or type(pinned) is not bool
+            or "stage2_score" not in entry or (score is not None and not _unit_number(score))
         ):
             return None
         by_rank[rank] = chunk_id
         by_pool_rank[pool_rank] = chunk_id
         seen.add(chunk_id)
+        if not pinned and score is not None and score < floor:
+            floor_dropped.add(chunk_id)
     ranks = range(1, len(pool) + 1)
-    return tuple(by_rank[rank] for rank in ranks), tuple(by_pool_rank[rank] for rank in ranks)
+    return (
+        tuple(by_rank[rank] for rank in ranks), tuple(by_pool_rank[rank] for rank in ranks),
+        frozenset(floor_dropped),
+    )
 
 
-def _parse_reply(body: str | dict[str, object]) -> tuple[Reply, tuple[str, ...]] | Failure:
+def _final_set_chunk_ids(final_set: object, fused_chunk_ids: tuple[str, ...]) -> tuple[str, ...] | None:
+    """Require numbered hits that identify distinct chunks at their fused ranks."""
+
+    if not isinstance(final_set, list):
+        return None
+    seen: set[str] = set()
+    chunk_ids: list[str] = []
+    for position, hit in enumerate(final_set, start=1):
+        if not isinstance(hit, dict):
+            return None
+        number, chunk_id, pool_rank = hit.get("number"), hit.get("chunk_id"), hit.get("pool_rank")
+        if (
+            type(number) is not int or number != position
+            or not isinstance(chunk_id, str) or chunk_id in seen
+            or type(pool_rank) is not int or not 1 <= pool_rank <= len(fused_chunk_ids)
+            or fused_chunk_ids[pool_rank - 1] != chunk_id
+        ):
+            return None
+        seen.add(chunk_id)
+        chunk_ids.append(chunk_id)
+    return tuple(chunk_ids)
+
+
+def _court_list(value: object) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(
+        isinstance(court, str) and re.fullmatch(COURT_PATTERN, court) is not None
+        for court in value
+    )
+
+
+def _scope(provenance: Mapping[str, object]) -> tuple[tuple[str, ...] | None, tuple[str, ...]] | None:
+    """Read the two court lists and distinguish an unscoped turn from an invalid reply."""
+
+    filters = provenance.get("filters")
+    if not isinstance(filters, dict) or "user_stated_scope" not in filters:
+        return None
+    scope = filters["user_stated_scope"]
+    if scope is None:
+        return None, ()
+    if not isinstance(scope, dict):
+        return None
+    courts, out_of_corpus = scope.get("courts"), scope.get("out_of_corpus")
+    if not _court_list(courts) or not _court_list(out_of_corpus):
+        return None
+    return tuple(courts), tuple(out_of_corpus)
+
+
+def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
     data = _read_object(body) if isinstance(body, str) else body
     generation = data.get("generation")
     timings = data.get("timings_ms")
@@ -150,11 +222,43 @@ def _parse_reply(body: str | dict[str, object]) -> tuple[Reply, tuple[str, ...]]
         or support_level not in SUPPORT_LEVELS
     ):
         return Failure("turn-reply-invalid")
-    chunk_ids = _chunk_ids(data.get("pool"))
-    if chunk_ids is None:
+    provenance = data.get("provenance")
+    if not isinstance(provenance, dict):
         return Failure("turn-reply-invalid")
-    ranked, fused = chunk_ids
-    return Reply(gen_id, tuple(lockfiles), digest, ranked, float(total), cast(SupportLevel, support_level)), fused
+    rerank, support = provenance.get("rerank"), provenance.get("support")
+    if not isinstance(rerank, dict) or not isinstance(support, dict):
+        return Failure("turn-reply-invalid")
+    depth, floor, dropped = rerank.get("depth"), support.get("floor"), support.get("dropped")
+    if type(depth) is not int or depth <= 0 or not _unit_number(floor) or type(dropped) is not int or dropped < 0:
+        return Failure("turn-reply-invalid")
+    scope = _scope(provenance)
+    if scope is None:
+        return Failure("turn-reply-invalid")
+    scope_courts, scope_out_of_corpus = scope
+
+    pool = _chunk_ids(data.get("pool"), floor)
+    if pool is None:
+        return Failure("turn-reply-invalid")
+    chunk_ids, fused_chunk_ids, floor_dropped_chunk_ids = pool
+    if len(floor_dropped_chunk_ids) != dropped:
+        return Failure("turn-reply-invalid")
+    final_set_chunk_ids = _final_set_chunk_ids(data.get("final_set"), fused_chunk_ids)
+    if final_set_chunk_ids is None or (support_level == "none") != (not final_set_chunk_ids):
+        return Failure("turn-reply-invalid")
+    return Reply(
+        generation_id=gen_id,
+        lockfiles=tuple(lockfiles),
+        config_hash=digest,
+        chunk_ids=chunk_ids,
+        latency_ms=float(total),
+        support_level=cast(SupportLevel, support_level),
+        fused_chunk_ids=fused_chunk_ids,
+        floor_dropped_chunk_ids=floor_dropped_chunk_ids,
+        final_set_chunk_ids=final_set_chunk_ids,
+        stage2_depth=depth,
+        scope_courts=scope_courts,
+        scope_out_of_corpus=scope_out_of_corpus,
+    )
 
 
 def _parse_answer(
@@ -219,10 +323,9 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
                 parsed = _parse_reply(body)
                 if isinstance(parsed, Failure):
                     return parsed
-                retrieval, fused = parsed
-                # Passage events carry fused ranks.
+                retrieval = parsed
                 if any(
-                    rank > len(fused) or fused[rank - 1] != chunk_id
+                    rank > len(retrieval.fused_chunk_ids) or retrieval.fused_chunk_ids[rank - 1] != chunk_id
                     for rank, chunk_id in passages
                 ):
                     return Failure("turn-reply-invalid")
@@ -258,16 +361,15 @@ def _refusal(reply: door.DoorReply) -> Failure | None:
 
 def send(
     io: Host, rendered_dir: PathLike, message: str, overrides: Mapping[str, object] | None = None,
-    *, generation: str | None = None,
+    *, message_id: str | None = None, generation: str | None = None,
 ) -> Reply | Failure:
     """Run one retrieval turn and retain only checked facts or a fixed failure."""
 
-    reply = _retrieve(io, rendered_dir, message, overrides, generation=generation)
+    reply = _retrieve(io, rendered_dir, message, overrides, message_id=message_id, generation=generation)
     refused = _refusal(reply)
     if refused is not None:
         return refused
-    parsed = _parse_reply(reply.body_text)
-    return parsed if isinstance(parsed, Failure) else parsed[0]
+    return _parse_reply(reply.body_text)
 
 
 def send_full(

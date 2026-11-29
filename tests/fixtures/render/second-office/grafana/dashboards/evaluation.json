@@ -342,10 +342,36 @@
       "type": "table"
     },
     {
+      "description": "M17 shows p95 user-turn latency and the number of answered turns in eval hours and normal hours. An eval hour is a clock hour that any eval run's start-to-finish span overlaps on either stack. Every other hour is normal. Each turn counts once. Higher latency in eval hours can signal contention for the engine. The panel is empty when the selected range has no answered user turns with a recorded total. See docs/runbooks/observability.md §3.",
+      "datasource": {"type": "postgres", "uid": "gideon-rows"},
+      "fieldConfig": {
+        "defaults": {"unit": "none", "decimals": 0},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "eval_p95_seconds"}, "properties": [{"id": "displayName", "value": "Eval p95"}, {"id": "unit", "value": "s"}, {"id": "decimals", "value": 1}]},
+          {"matcher": {"id": "byName", "options": "eval_turns"}, "properties": [{"id": "displayName", "value": "Eval turns"}]},
+          {"matcher": {"id": "byName", "options": "normal_p95_seconds"}, "properties": [{"id": "displayName", "value": "Normal p95"}, {"id": "unit", "value": "s"}, {"id": "decimals", "value": 1}]},
+          {"matcher": {"id": "byName", "options": "normal_turns"}, "properties": [{"id": "displayName", "value": "Normal turns"}]}
+        ]
+      },
+      "gridPos": {"h": 5, "w": 16, "x": 0, "y": 56},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "none", "graphMode": "none", "textMode": "value_and_name", "text": {"valueSize": 28, "titleSize": 14}},
+      "targets": [
+        {
+          "datasource": {"type": "postgres", "uid": "gideon-rows"},
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "WITH answered_turns AS (\n    SELECT date_trunc('hour', t.at) AS hour_start,\n           (t.timings_ms->>'total')::double precision AS total_ms\n    FROM turn_log AS t\n    WHERE $__timeFilter(t.at)\n      AND t.source = 'user'\n      AND t.outcome IN ('complete', 'truncated', 'tripped')\n      AND t.timings_ms->>'total' IS NOT NULL\n), classified AS (\n    SELECT t.total_ms,\n           EXISTS (\n               SELECT 1\n               FROM eval_runs AS r\n               WHERE r.started_at < t.hour_start + interval '1 hour'\n                 AND r.finished_at > t.hour_start\n           ) AS eval_hour\n    FROM answered_turns AS t\n)\nSELECT (percentile_cont(0.95) WITHIN GROUP (ORDER BY total_ms)\n           FILTER (WHERE eval_hour)) / 1000.0 AS eval_p95_seconds,\n       count(*) FILTER (WHERE eval_hour) AS eval_turns,\n       (percentile_cont(0.95) WITHIN GROUP (ORDER BY total_ms)\n           FILTER (WHERE NOT eval_hour)) / 1000.0 AS normal_p95_seconds,\n       count(*) FILTER (WHERE NOT eval_hour) AS normal_turns\nFROM classified\nHAVING count(*) > 0",
+          "refId": "A"
+        }
+      ],
+      "title": "User-turn latency: eval hours and normal hours",
+      "type": "stat"
+    },
+    {
       "description": "This shows time since the last deliberate guardrail check, from its recorded trip. A recent value after engine verification is good; a stale value may mean the trip writer stopped. Check docs/runbooks/guardrail.md §2.",
       "datasource": {"type": "postgres", "uid": "gideon-rows"},
       "fieldConfig": {"defaults": {"unit": "dtdurations", "decimals": 1}, "overrides": []},
-      "gridPos": {"h": 5, "w": 8, "x": 0, "y": 56},
+      "gridPos": {"h": 5, "w": 8, "x": 16, "y": 56},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "none", "graphMode": "none", "textMode": "auto"},
       "targets": [{"format": "table", "rawSql": "SELECT EXTRACT(EPOCH FROM (now() - max(at))) AS age_seconds FROM guardrail_trips WHERE source = 'eval'", "refId": "A"}],
       "title": "Last eval trip",

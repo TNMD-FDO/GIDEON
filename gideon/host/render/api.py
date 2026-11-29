@@ -1,6 +1,6 @@
 """The ``gideon-api`` service's identity as its clients see it.
 
-The Compose block in ``render/services/api.py``, the blackbox job in
+The Compose block in ``render/services/api.py``, the scrape jobs in
 ``render/prometheus.py``, and the probe rule in ``render/grafana.py`` share
 these names, as ``render/engine.py`` holds the engine's, so neither observer
 imports the document builder. The service listens on the engine's port number
@@ -40,6 +40,8 @@ API_RERANK_URL_ENV: Final[str] = "GIDEON_API_RERANK_URL"
 API_RERANK_KEY_FILE_ENV: Final[str] = "GIDEON_API_RERANK_KEY_FILE"
 API_JOB_NAME: Final[str] = "api"
 API_HEALTH_PATH: Final[str] = "/health"
+API_METRICS_JOB_NAME: Final[str] = "api-metrics"
+API_METRICS_PATH: Final[str] = "/metrics"
 API_USER_NAME_HEADER: Final[str] = "X-OpenWebUI-User-Name"
 API_USER_EMAIL_HEADER: Final[str] = "X-OpenWebUI-User-Email"
 API_USER_ROLE_HEADER: Final[str] = "X-OpenWebUI-User-Role"
@@ -65,6 +67,12 @@ def api_health_url() -> str:
     """Return the API's Compose-network health endpoint."""
 
     return f"http://{API_SERVICE_NAME}:{ENGINE_PORT}{API_HEALTH_PATH}"
+
+
+def api_metrics_target() -> str:
+    """Return the metrics listener as a Compose host and port."""
+
+    return f"{API_SERVICE_NAME}:{ENGINE_PORT}"
 
 
 def api_enabled(no_gpu: bool) -> bool:

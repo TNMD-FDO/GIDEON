@@ -8,12 +8,14 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from gideon.turn.fusion import FusionResult
+from gideon.turn.plan import PLAN_VERSION, QueryPlan
 
 if TYPE_CHECKING:
     from gideon.turn.config import RetrievalConfig
     from gideon.turn.finalset import FinalSet
     from gideon.turn.objectleg import ObjectLegResult
     from gideon.turn.objects import TurnObject
+    from gideon.turn.plan import PlanOutcome
     from gideon.turn.scope import StatedScope
 
 
@@ -77,6 +79,7 @@ class TurnTimings:
 
     record: float
     extraction: float
+    plan: float
     embedding: float
     dense: RequestSpan
     controlling: RequestSpan | None
@@ -93,6 +96,7 @@ class TurnTimings:
         return {
             "record": self.record * 1000,
             "extraction": self.extraction * 1000,
+            "plan": self.plan * 1000,
             "embedding": self.embedding * 1000,
             "dense": self.dense.seconds * 1000,
             "controlling": self.controlling.seconds * 1000 if self.controlling is not None else 0.0,
@@ -108,9 +112,37 @@ class TurnTimings:
         }
 
 
+def plan_provenance(outcome: PlanOutcome | None) -> dict[str, object] | None:
+    """Summarize a plan outcome by its version, words, and counts, or None when no step ran."""
+
+    if outcome is None:
+        return None
+    fields: dict[str, object]
+    if isinstance(outcome, QueryPlan):
+        fields = {
+            "intent": outcome.intent,
+            "sub_queries": len(outcome.sub_queries),
+            "case_names": len(outcome.case_names),
+            "case_names_dropped": outcome.case_names_dropped,
+            "fallback": None,
+            "fallback_detail": None,
+        }
+    else:
+        fields = {
+            "intent": None,
+            "sub_queries": 0,
+            "case_names": 0,
+            "case_names_dropped": 0,
+            "fallback": outcome.reason,
+            "fallback_detail": outcome.detail if outcome.reason == "invalid" else None,
+        }
+    return {"version": PLAN_VERSION, "history_messages": outcome.history_messages, **fields}
+
+
 def retrieval_provenance(
     *, config: RetrievalConfig, collection: str, legs: Mapping[str, LegRun], fusion: FusionResult,
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet,
+    plan_outcome: PlanOutcome | None,
 ) -> dict[str, object]:
     """Describe how the message's one sub-query produced the pool and final set."""
 
@@ -151,7 +183,8 @@ def retrieval_provenance(
     mode = config["hierarchy.mode"]
     ordered_by = "rank" if config["rerank.stage2"] == "off" else "score" if mode == "off" else mode
     return {
-        "plan_mode": config["query_plan"],
+        "plan_mode": "off" if plan_outcome is None else plan_outcome.mode,
+        "plan": plan_provenance(plan_outcome),
         "sub_queries": [{"source": "message"}],
         "objects": object_entries,
         "out_of_corpus_objects": out_of_corpus_objects,
@@ -208,7 +241,7 @@ def retrieval_provenance(
 def reply_body(
     generation: _Generation, fusion: FusionResult, final_set: FinalSet, *, config: RetrievalConfig,
     legs: Mapping[str, LegRun], objects: Sequence[TurnObject], object_leg: ObjectLegResult,
-    stated_scope: StatedScope | None, retrieval_config_hash: str, timings: TurnTimings,
+    stated_scope: StatedScope | None, retrieval_config_hash: str, timings: TurnTimings, plan_outcome: PlanOutcome | None,
 ) -> dict[str, object]:
     """Build the JSON-ready reply for a turn that reached retrieval."""
 
@@ -226,6 +259,7 @@ def reply_body(
         "provenance": retrieval_provenance(
             config=config, collection=generation.collection, legs=legs, fusion=fusion,
             objects=objects, object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
+            plan_outcome=plan_outcome,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),

@@ -1,5 +1,6 @@
 """Release sampling, streamed request fields, and the closed-book prompt."""
 
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -58,11 +59,22 @@ class TurnGenerator(unittest.TestCase):
                     "stream": True,
                     "stream_options": {"include_usage": True, "continuous_usage_stats": True},
                 }
-                self.assertEqual(request_body(served_name, prompt, sampling), expected)
+                default = request_body(served_name, prompt, sampling, thinking_budget=None)
+                self.assertEqual(
+                    json.dumps(default, separators=(",", ":")).encode(),
+                    json.dumps(expected, separators=(",", ":")).encode(),
+                )
                 self.assertEqual(
                     request_body(served_name, prompt, sampling, thinking_off=True),
                     {**expected, "chat_template_kwargs": {"enable_thinking": False}},
                 )
+                budget = 23
+                self.assertEqual(
+                    request_body(served_name, prompt, sampling, thinking_budget=budget),
+                    {**expected, "thinking_token_budget": budget},
+                )
+                with self.assertRaises(ValueError):
+                    request_body(served_name, prompt, sampling, thinking_off=True, thinking_budget=budget)
         self.assertEqual(set(GENERATOR_SAMPLING), covered)
 
     def test_request_reads_the_research_config(self) -> None:

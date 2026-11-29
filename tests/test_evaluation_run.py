@@ -95,6 +95,7 @@ from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.render.owui import GENERAL_MODEL_ID
 from gideon.host.render.services.prometheus import PROMETHEUS_LOOPBACK_ADDRESS
 from gideon.host.sysio import Host, PathLike
+from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -3277,6 +3278,73 @@ class BaselineFlags(unittest.TestCase):
                 self.assertEqual((retry.baseline, retry.kind, retry.stack), (None, "nightly", "ci"))
 
 
+class ThinkingBudgetFlags(unittest.TestCase):
+    """The full-turn eval arm is checked before any stage, so a refused run sends no turn."""
+
+    def test_incompatible_thinking_budget_refusals_offer_a_parseable_retry(self) -> None:
+        max_tokens = RESEARCH_CONFIG["max_tokens"]
+        assert type(max_tokens) is int
+        budget = 29
+        selected = ("--slice", "research-qa-synthesis")
+        range_problem = f"--thinking-budget requires an integer from 1 to {max_tokens} or off"
+        cases = (
+            (0, selected, range_problem, "off"),
+            (max_tokens + 1, selected, range_problem, "off"),
+            (budget, ("--slice", "judgments"), "--thinking-budget is not valid for slice 'judgments'", budget),
+            (budget, (*selected, "--ranked", "/tmp/fictitious-ranked-list", "--tuning"),
+             "--thinking-budget cannot be combined with --ranked", budget),
+            (budget, (*selected, "--baseline", "off"), "--thinking-budget cannot be combined with --baseline", budget),
+            (budget, ("--challenger",), "--thinking-budget cannot be combined with --challenger", budget),
+            (budget, (*selected, "--decision", "--against", RUN_ID),
+             "--thinking-budget cannot be combined with --decision", budget),
+            (budget, (*selected, "--kind", "nightly"), "--thinking-budget requires --kind manual", budget),
+            (budget, (*selected, "--kind", "smoke"), "--thinking-budget requires --kind manual", budget),
+            (budget, (*selected, "--kind", "nightly", "--slice", "judgments"),
+             "--thinking-budget is not valid for slice 'judgments'", budget),
+        )
+        for value, flags, problem, retry_budget in cases:
+            with self.subTest(value=value, flags=flags):
+                host = ChallengerHost()
+                with patch.object(command.stacks.secrets, "select_directory") as select_directory:
+                    code, stdout, stderr = _invoke(
+                        ["eval", "run", "--stack", "ci", "--thinking-budget", str(value), *flags],
+                        **_run_kwargs(host),
+                    )
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(problem, stderr)
+                self.assertNotIn("/tmp/fictitious-ranked-list", stderr)
+                select_directory.assert_not_called()
+                self.assertEqual((host.calls, host.reads, host.exists_calls, host.lock_records), ([], [], [], []))
+
+                match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stderr)
+                assert match is not None, stderr
+                retry = build_parser().parse_args(shlex.split(match.group(1)))
+                self.assertEqual((retry.kind, retry.stack, retry.thinking_budget), ("manual", "ci", retry_budget))
+                self.assertEqual(len(retry.slice), 1)
+                self.assertTrue(SLICE_RUNNERS[retry.slice[0]].accepts_thinking_budget)
+                if flags[:2] == selected:
+                    self.assertEqual(retry.slice, [selected[1]])
+                self.assertEqual((retry.ranked, retry.baseline, retry.against), (None, None, None))
+                self.assertFalse(retry.challenger or retry.decision)
+                self.assertEqual(retry.tuning, "--tuning" in flags)
+
+    def test_preconditions_retry_keeps_the_thinking_budget_and_tuning(self) -> None:
+        budget = 29
+        slice_name = "research-qa-synthesis"
+        generation_name = _generation_row()["gen_id"]
+        host = EvalHost(effective_uid=1)
+        code, stdout, stderr = _invoke([
+            "eval", "run", "--slice", slice_name, "--thinking-budget", str(budget),
+            "--generation", generation_name, "--tuning",
+        ], **_run_kwargs(host))
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stdout)
+        assert match is not None, stdout
+        retry = build_parser().parse_args(shlex.split(match.group(1)))
+        self.assertEqual((retry.slice, retry.thinking_budget, retry.generation), ([slice_name], budget, generation_name))
+        self.assertTrue(retry.tuning)
+
+
 class SelectionFlags(unittest.TestCase):
     """Selection flags and the command's record guard over planted runners."""
 
@@ -3473,10 +3541,17 @@ class SelectionFlags(unittest.TestCase):
         self.assertIn("1 run row, 0 result rows", stdout)
         self.assertNotIn("unsigned excluded", stdout)
 
-    def assert_registered_runner_selection(self, flag: str, expected: tuple[str, ...]) -> None:
+    def assert_registered_runner_selection(
+        self, flag: str, expected: tuple[str, ...], *, thinking_budget: int | None = None,
+    ) -> tuple[ResearchQAHost, str]:
         host = EvalHost()
         kwargs = _run_kwargs(host)
-        research = ResearchQAHost(command.baselines.BASELINES["off"])
+        if thinking_budget is None:
+            research = ResearchQAHost(command.baselines.BASELINES["off"])
+            override_flags = ("--baseline", "off")
+        else:
+            research = ResearchQAHost()
+            override_flags = ("--thinking-budget", str(thinking_budget))
         research.production_dir = research.turns_dir = Path(kwargs["rendered_dir"])
         generation = research.generation
         host.generation_output = json.dumps({
@@ -3509,12 +3584,13 @@ class SelectionFlags(unittest.TestCase):
             patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=loaded)),
             patch.object(command.nogpu, "is_no_gpu_host", return_value=False),
             patch.object(command.research_door, "probe", return_value=None),
+            patch.object(command, "has_reranker", return_value=True),
             patch.object(command.engine, "resolve_engine_target", return_value=command.engine.EngineTarget(
                 "fictitious-profile", "fictitious-model", 1000,
             )),
         ):
             code, stdout, stderr = _invoke(
-                ["eval", "run", "--slice", self.slice_name, flag, "--baseline", "off"], **kwargs,
+                ["eval", "run", "--slice", self.slice_name, flag, *override_flags], **kwargs,
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
         self.assertEqual(research.turn_questions(), [planted[case_id]["question"] for case_id in expected])
@@ -3535,6 +3611,7 @@ class SelectionFlags(unittest.TestCase):
             self.assertIn("1 unsigned run and marked", stdout)
         else:
             self.assertIn("tuning run read the tuning cases and no held-out case", stdout)
+        return research, sql
 
     def test_registered_runner_records_unsigned_and_tuning_runs(self) -> None:
         for flag, expected in (
@@ -3543,6 +3620,23 @@ class SelectionFlags(unittest.TestCase):
         ):
             with self.subTest(flag=flag):
                 self.assert_registered_runner_selection(flag, expected)
+
+    def test_tuning_with_a_thinking_budget_keeps_the_shipped_hash_and_sends_the_arm(self) -> None:
+        budget = 29
+        research, sql = self.assert_registered_runner_selection("--tuning", (self.counted,), thinking_budget=budget)
+        line = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
+        facts = json.loads(read_psql_set(line, "overrides"))
+        self.assertEqual(facts[research_qa_slice.RUN_KEY], {
+            "definition": research_qa_slice.DEFINITION_ID, "tuning": True, THINKING_BUDGET: budget,
+        })
+        self.assertEqual(facts["research"]["config_hash"], research.config_hash)
+        self.assertEqual(facts["research"]["turn_overrides"], {THINKING_BUDGET: budget})
+
+        request, = research.requests
+        body = request["body"]
+        assert isinstance(body, dict)
+        self.assertNotIn("stop_after", body)
+        self.assertEqual(body["overrides"], {THINKING_BUDGET: budget})
 
     def test_valid_selection_flags_are_reprinted_on_preconditions_refusal(self) -> None:
         generation_name = _generation_row()["gen_id"]

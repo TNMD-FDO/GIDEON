@@ -297,6 +297,10 @@ class Help(unittest.TestCase):
             f"--baseline {choices} run through /turn with each model-driven stage in its off setting",
             run_help,
         )
+        self.assertIn(
+            "--thinking-budget <n>|off run through /turn with the generator's reasoning bounded to this many tokens, or off",
+            run_help,
+        )
         self.assertIn("--unsigned also run the slice's unsigned cases, marked and counted in no gate", run_help)
         self.assertIn("--tuning run the tuning cases alone; a held-out case is never read", run_help)
         self.assertIn(
@@ -334,6 +338,20 @@ class Help(unittest.TestCase):
             parser.parse_args([*argv, "fictitious-baseline"])
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("invalid choice", stderr.getvalue())
+
+    def test_eval_thinking_budget_parses_off_and_decimal_integers(self) -> None:
+        """Keep the eval request's thinking flag to an integer or off."""
+        parser = build_parser()
+        argv = ["eval", "run", "--slice", "research-qa-synthesis", "--thinking-budget"]
+        for value in ("off", 29):
+            with self.subTest(value=value):
+                self.assertEqual(parser.parse_args([*argv, str(value)]).thinking_budget, value)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            main([*argv, "fictitious-budget"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--thinking-budget", stderr.getvalue())
+        self.assertIn("expected a decimal integer or off", stderr.getvalue())
 
     def test_status_help_names_its_blocks_and_front_door_contract(self) -> None:
         out = io.StringIO()

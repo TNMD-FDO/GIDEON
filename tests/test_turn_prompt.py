@@ -142,6 +142,19 @@ class LegalPrompt(unittest.TestCase):
         self.assertEqual(tuple(filter_lines), filters)
         self.assertEqual(question, f"Question\n{self.question}")
 
+    def test_each_plan_mode_reports_that_the_question_was_searched_as_written(self) -> None:
+        _, recorded_provenance, _ = self.recorded[-1]["content"].rsplit("\n\n", 2)
+        recorded_line = recorded_provenance.splitlines()[2]
+        lines = {
+            mode: self.user_content((), replace(self.provenance, plan_mode=mode)).splitlines()[2]
+            for mode in ("off", "on", "fallback")
+        }
+        self.assertEqual(lines[self.provenance.plan_mode], recorded_line)
+        self.assertEqual(len(set(lines.values())), len(lines))
+        for mode, line in lines.items():
+            with self.subTest(mode=mode):
+                self.assertTrue(line.endswith(" The question was searched as written."))
+
     def test_object_wording_follows_type_resolution_and_citing_evidence(self) -> None:
         self.assertEqual(OBJECT_LABELS.keys(), set(OBJECT_TYPES))
         for object_type in OBJECT_TYPES:

@@ -1,4 +1,4 @@
-"""The API service, probes, alert, and service-source digest contracts."""
+"""The API service, scrapes, alert, and service-source digest contracts."""
 
 import hashlib
 import json
@@ -45,6 +45,8 @@ from gideon.host.render.api import (
     API_INSTRUCTION_MOUNT,
     API_INSTRUCTION_PATH,
     API_JOB_NAME,
+    API_METRICS_JOB_NAME,
+    API_METRICS_PATH,
     API_MOUNT_TARGET,
     API_RERANK_KEY_FILE_ENV,
     API_RERANK_URL_ENV,
@@ -67,6 +69,7 @@ from gideon.host.render.courts import ApiCourtsArtifact, api_courts_text
 from gideon.host.render.engine import (
     EMBED,
     EMBED_SERVICE_NAME,
+    ENGINE_PORT,
     ENGINE_SECRET_NAME,
     ENGINE_SERVICE_NAME,
     RERANK,
@@ -77,6 +80,7 @@ from gideon.host.render.opensearch import (
     opensearch_rest_url,
 )
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
+from gideon.host.render.prometheus import PrometheusConfigArtifact
 from gideon.host.render.qdrant import QDRANT_READ_ONLY_SECRET_NAME, qdrant_rest_url
 from gideon.host.render.services import declared_sources
 from gideon.host.render.services.api import api_service
@@ -170,16 +174,19 @@ class ApiRender(unittest.TestCase):
         )
 
         gpu_prometheus = gpu_rendered.by_path["prometheus/prometheus.yml"].content
-        self.assertIn(f"job_name: {API_JOB_NAME}", gpu_prometheus)
+        self.assertIn(f"  - job_name: {API_JOB_NAME}", gpu_prometheus.splitlines())
         self.assertIn(API_HEALTH_PATH, gpu_prometheus)
         gpu_rules = yaml.safe_load(
             gpu_rendered.by_path["grafana/provisioning/alerting/rules.yaml"].content
         )
-        gpu_rule = {
+        gpu_by_uid = {
             rule["uid"]: rule
             for group in gpu_rules["groups"]
             for rule in group["rules"]
-        }["gideon-api-probe-failing"]
+        }
+        turn_rule_uids = {"gideon-rerank-timeouts", "gideon-turn-slo-breach"}
+        self.assertLessEqual(turn_rule_uids, gpu_by_uid.keys())
+        gpu_rule = gpu_by_uid["gideon-api-probe-failing"]
         self.assertIn('probe_success{job="api"}', gpu_rule["data"][0]["model"]["expr"])
         self.assertIn("gideon-api", gpu_rule["annotations"]["summary"])
         self.assertNotIn("General", gpu_rule["annotations"]["summary"])
@@ -195,20 +202,41 @@ class ApiRender(unittest.TestCase):
         self.assertNotIn(API_SECRET_NAME, no_gpu_document["secrets"])
         self.assertNotIn("postgres_gideon_audit_password", no_gpu_document["secrets"])
         self.assertNotIn(
-            f"job_name: {API_JOB_NAME}",
-            no_gpu_rendered.by_path["prometheus/prometheus.yml"].content,
+            f"  - job_name: {API_JOB_NAME}",
+            no_gpu_rendered.by_path["prometheus/prometheus.yml"].content.splitlines(),
         )
         no_gpu_rules = yaml.safe_load(
             no_gpu_rendered.by_path["grafana/provisioning/alerting/rules.yaml"].content
         )
-        self.assertNotIn(
-            "gideon-api-probe-failing",
-            {
-                rule["uid"]
-                for group in no_gpu_rules["groups"]
-                for rule in group["rules"]
-            },
-        )
+        no_gpu_uids = {
+            rule["uid"]
+            for group in no_gpu_rules["groups"]
+            for rule in group["rules"]
+        }
+        self.assertNotIn("gideon-api-probe-failing", no_gpu_uids)
+        self.assertTrue(turn_rule_uids.isdisjoint(no_gpu_uids))
+
+    def test_metrics_scrape_follows_the_gpu_marker(self) -> None:
+        self.assertNotEqual(API_METRICS_JOB_NAME, API_JOB_NAME)
+        expected_job = {
+            "job_name": API_METRICS_JOB_NAME,
+            "static_configs": [{"targets": [f"{API_SERVICE_NAME}:{ENGINE_PORT}"]}],
+        }
+        for no_gpu in (False, True):
+            with self.subTest(no_gpu=no_gpu):
+                config = yaml.safe_load(PrometheusConfigArtifact().emit(inputs(no_gpu=no_gpu)))
+                metrics_jobs = [
+                    job
+                    for job in config["scrape_configs"]
+                    if job["job_name"] == API_METRICS_JOB_NAME
+                ]
+                self.assertEqual(metrics_jobs, [] if no_gpu else [expected_job])
+
+    def test_metrics_path_matches_the_service_route_and_prometheus_default(self) -> None:
+        app = (ROOT / "gideon/api/app.py").read_text(encoding="utf-8")
+        self.assertIn(f"_METRICS_PATH = {json.dumps(API_METRICS_PATH)}", app.splitlines())
+        self.assertIn('Route(_METRICS_PATH, metrics, methods=["GET"])', app)
+        self.assertEqual(API_METRICS_PATH, "/metrics")
 
     def test_reranker_settings_and_mount_follow_the_selected_profile(self) -> None:
         reference = yaml.safe_load(render_all(inputs()).by_path["compose.yaml"].content)

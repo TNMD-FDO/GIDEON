@@ -48,6 +48,19 @@ class TurnLog(unittest.TestCase):
         self.assertEqual((table, function, names), (ddl[1], partition[1], tuple(columns)))
         self.assertEqual(len(values), len(columns))
 
+    def test_plan_mode_is_kept_in_the_dispatched_row(self) -> None:
+        for mode in ("on", "fallback"):
+            with self.subTest(mode=mode):
+                self.dispatch.reset_mock()
+                self.turn.plan_mode = mode
+                self.turn.provenance = {"plan_mode": mode}
+                turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+                self.dispatch.assert_called_once()
+                _, _, columns, values = self.dispatch.call_args.args
+                row = dict(zip(columns, values, strict=True))
+                self.assertEqual(row["plan_mode"], mode)
+                self.assertEqual(json.loads(row["provenance"]), self.turn.provenance)
+
     def test_projects_the_row_without_free_text(self) -> None:
         self.turn.chat_id = SENTINEL
         self.turn.message_id = "x" * 129
@@ -78,8 +91,9 @@ class TurnLog(unittest.TestCase):
             number=0, chunk_id=SENTINEL, pool_rank=True, rank=-1, stage2_score=float("nan"), authority_tier=SENTINEL,
             seat=SENTINEL, object=False, doc_id=SENTINEL, tokens=0, caption=SENTINEL, text=SENTINEL,
         )]
+        budget = 23
         self.turn.engine_counters = [
-            turnlog.AttemptCounters(True, "length", 12, 7, 3),
+            turnlog.AttemptCounters(True, "length", 12, 7, 3, thinking_budget=budget),
             turnlog.AttemptCounters(False, SENTINEL, -1, 4),
         ]
 
@@ -108,8 +122,10 @@ class TurnLog(unittest.TestCase):
             with self.subTest(column=column):
                 self.assertEqual(kept[column], json.loads(row[column]))
         self.assertEqual(json.loads(row["engine_counters"]), [
-            {"thinking": True, "finish_reason": "length", "prompt_tokens": 12, "completion_tokens": 7, "reasoning_tokens": 3},
-            {"thinking": False, "finish_reason": None, "prompt_tokens": None, "completion_tokens": 4, "reasoning_tokens": None},
+            {"thinking": True, "thinking_budget": budget, "finish_reason": "length",
+             "prompt_tokens": 12, "completion_tokens": 7, "reasoning_tokens": 3},
+            {"thinking": False, "thinking_budget": None, "finish_reason": None,
+             "prompt_tokens": None, "completion_tokens": 4, "reasoning_tokens": None},
         ])
         self.assertEqual((row["support_level"], row["gate_report"], row["misses"]), (None, None, None))
 

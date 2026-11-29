@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import warnings
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from itertools import count
@@ -49,6 +50,7 @@ from gideon.turn import (
     notice,
     objectleg,
     objects,
+    plan,
     provenance,
     turnaudit,
     turnlog,
@@ -454,6 +456,182 @@ class TurnEndpoint(TurnEndpointFixture):
                     readings.append((measures.THROUGH_RERANK_METRIC, measures.THROUGH_RERANK_BUCKETS, timings["total"]))
                 self.assert_turn_metrics(row, readings)
 
+    def test_plan_override_records_the_valid_plan_in_the_reply_and_row(self) -> None:
+        fixture = turn_fixture("query-plan.json")
+        reply = (FIXTURES / "plan-completion.json").read_bytes()
+        document = json.loads(json.loads(reply)["choices"][0]["message"]["content"])
+        stream = FixtureStream(reply)
+        self.completions = [completion(stream, content_type="application/json")]
+        payload = {
+            **RETRIEVE, "message": fixture["message"], "history": fixture["history"],
+        }
+        baseline = self.request(payload=payload)
+        self.assertEqual(baseline.status_code, 200, baseline.text)
+        self.assertEqual(self.engine_requests, [])
+
+        response = self.request(payload={**payload, "overrides": {"query_plan": "on"}})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.engine_paths(), [COMPLETIONS_ROUTE])
+        request, = self.engine_requests
+        self.assertEqual(json.loads(request.content), {**fixture["request"], "model": self.settings.engine_model})
+        self.assertTrue(stream.closed)
+        body = response.json()
+        for key in ("pool", "final_set"):
+            self.assertEqual(body[key], baseline.json()[key])
+        row = self.turn_row()
+        self.assertEqual((body["provenance"]["plan_mode"], row["plan_mode"]), ("on", "on"))
+        self.assert_research_audit(row, sent_count=len(body["final_set"]))
+        expected = {
+            "version": fixture["version"],
+            "intent": document["intent"],
+            "sub_queries": len(document["sub_queries"]),
+            "case_names": len(document["case_names"]),
+            "case_names_dropped": 0,
+            "history_messages": len(fixture["history"]),
+            "fallback": None,
+            "fallback_detail": None,
+        }
+        self.assertEqual(body["provenance"]["plan"], expected)
+        self.assertEqual(json.loads(row["provenance"])["plan"], expected)
+        self.assertEqual(body["provenance"]["sub_queries"], [{"source": "message"}])
+        self.assertGreater(body["timings_ms"]["plan"], 0)
+        self.assertEqual(json.loads(row["timings_ms"])["plan"], body["timings_ms"]["plan"])
+
+    def test_plan_fallbacks_keep_the_off_pool_and_final_set(self) -> None:
+        fixture = turn_fixture("query-plan.json")
+        payload = {**RETRIEVE, "message": fixture["message"], "history": fixture["history"]}
+        baseline = self.request(payload=payload)
+        self.assertEqual(baseline.status_code, 200, baseline.text)
+        off = baseline.json()
+
+        envelope = turn_fixture("plan-completion.json")
+        choice, = envelope["choices"]
+        document = json.loads(choice["message"]["content"])
+        sentinel = "Fictitious malformed Cobalt-Moonbell reply"
+        stalled = WaitingStream(json.dumps(envelope).encode()[:12])
+        cases = (
+            ("timeout", None, completion(stalled, content_type="application/json")),
+            ("unparsable", None, httpx.Response(200, content=sentinel)),
+            ("truncated", None, httpx.Response(200, json={**envelope, "choices": [{**choice, "finish_reason": "length"}]})),
+            ("invalid", "keys", httpx.Response(200, json={**envelope, "choices": [{
+                **choice, "message": {**choice["message"], "content": json.dumps({**document, "tools": [sentinel]})},
+            }]})),
+            ("unavailable", None, httpx.ConnectError(sentinel)),
+            ("unavailable", None, completion(FixtureStream(b"", failure=httpx.ReadError(sentinel)))),
+            ("unavailable", None, completion(FixtureStream(sentinel.encode()), status=503)),
+        )
+        for reason, detail, upstream in cases:
+            with self.subTest(reason=reason, detail=detail, upstream=upstream):
+                self.completions = [upstream]
+                deadline = patch.object(plan, "PLAN_TIMEOUT_SECONDS", 0.05) if reason == "timeout" else nullcontext()
+                with deadline:
+                    response = self.request(
+                        payload={**payload, "overrides": {"query_plan": "on"}}, private_values=(sentinel,),
+                    )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(self.engine_paths(), [COMPLETIONS_ROUTE])
+                if isinstance(upstream, httpx.Response):
+                    self.assertTrue(upstream.is_closed)
+                body = response.json()
+                for key in ("pool", "final_set"):
+                    self.assertEqual(body[key], off[key])
+                row = self.turn_row()
+                expected = {
+                    "version": fixture["version"], "intent": None, "sub_queries": 0, "case_names": 0,
+                    "case_names_dropped": 0, "history_messages": len(fixture["history"]),
+                    "fallback": reason, "fallback_detail": detail,
+                }
+                for provenance in (body["provenance"], json.loads(row["provenance"])):
+                    self.assertEqual(provenance["plan_mode"], "fallback")
+                    self.assertEqual(provenance["plan"], expected)
+                self.assertEqual(row["plan_mode"], "fallback")
+                self.assert_research_audit(row, sent_count=len(body["final_set"]))
+                line, = self.turn_logs
+                self.assertEqual(line.levelno, logging.WARNING)
+                self.assertEqual(line.getMessage(), f"plan fallback reason={reason} detail={detail or '-'} generation={self.generation}")
+                self.assertIsNone(line.exc_info)
+        self.assertTrue(stalled.waiting.is_set())
+        self.assertTrue(stalled.closed)
+
+    def test_plan_receives_all_user_messages_before_stores_and_keeps_text_private(self) -> None:
+        fixture = turn_fixture("query-plan.json")
+        sub_query = "Fictitious Cobalt-Moonbell sub-query"
+        name = "Fictitious Kestrel v. Paperwharf"
+        passage = "Fictitious violet harbor passage sentinel"
+        self.passage_doc["_source"]["text"] = passage
+        history = [f"Fictitious earlier question {index} about {name}." for index in range(plan.PLAN_HISTORY_LIMIT)]
+        envelope = turn_fixture("plan-completion.json")
+        choice, = envelope["choices"]
+        document = {**json.loads(choice["message"]["content"]), "sub_queries": [sub_query], "case_names": [name]}
+        choice["message"]["content"] = json.dumps(document)
+        self.completions = [httpx.Response(200, json=envelope)]
+        engine_upstream = self.engine_upstream
+
+        def before_stores(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(self.requests, {})
+            self.cursor.execute.assert_awaited_once()
+            return engine_upstream(request)
+
+        with patch.object(self, "engine_upstream", side_effect=before_stores):
+            response = self.request(
+                payload={**RETRIEVE, "message": fixture["message"], "history": history, "overrides": {"query_plan": "on"}},
+                private_values=(sub_query, name, passage),
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        request, = self.engine_requests
+        content = json.loads(request.content)["messages"][-1]["content"]
+        self.assertNotIn(passage, request.content.decode())
+        self.assertEqual(content.splitlines()[1:-2:2], [f"{index}. {text}" for index, text in enumerate(history, start=1)])
+        self.assertEqual(content.splitlines()[-1], fixture["message"])
+        self.assertIn(self.mget_path, self.requests)
+        body = response.json()
+        result = body["provenance"]["plan"]
+        self.assertEqual((result["case_names"], result["sub_queries"], result["history_messages"]), (1, 1, len(history)))
+        audit = self.assert_research_audit(self.turn_row(), sent_count=len(body["final_set"]))
+        for sentinel in (sub_query, name, passage):
+            self.assertNotIn(sentinel, repr(audit))
+
+    def test_planner_hang_up_closes_the_body_and_keeps_the_mode_off(self) -> None:
+        async def run() -> None:
+            reply = (FIXTURES / "plan-completion.json").read_bytes()
+            stream = WaitingStream(reply[:12])
+            self.completions = [completion(stream, content_type="application/json")]
+            payload = {**RETRIEVE, "overrides": {"query_plan": "on"}}
+            async with ASGISession(
+                self.app(self.settings), "POST", "/turn", json.dumps(payload).encode(), self.headers(self.settings), "2.4",
+            ) as session:
+                await asyncio.wait_for(stream.waiting.wait(), timeout=1)
+                session.disconnect()
+                await session.wait_for_application()
+                self.assertTrue(stream.closed)
+                self.assertTrue(session.outgoing.empty())
+
+        with self.assertNoLogs("gideon.turn", level="WARNING"):
+            asyncio.run(run())
+        self.assertEqual(self.requests, {})
+        row = self.turn_row()
+        self.assertEqual((row["outcome"], row["plan_mode"], row["provenance"]), ("disconnected", "off", None))
+        self.assertNotIn("plan", json.loads(row["timings_ms"]))
+        self.assert_research_audit(row)
+
+    def test_full_turn_keeps_the_plan_mode_through_generation(self) -> None:
+        fixture = turn_fixture("query-plan.json")
+        payload = {**FULL_TURN, "message": fixture["message"], "history": fixture["history"], "overrides": {"query_plan": "on"}}
+        for mode, planned in (
+            ("on", httpx.Response(200, content=(FIXTURES / "plan-completion.json").read_bytes())),
+            ("fallback", httpx.Response(200, content="Fictitious malformed planner reply")),
+        ):
+            with self.subTest(mode=mode):
+                self.completions = [planned, completion(FixtureStream(self.capture))]
+                emitted = self.read_events(self.request(payload=payload))
+                self.assertEqual(self.engine_paths(), [COMPLETIONS_ROUTE, MODELS_ROUTE, COMPLETIONS_ROUTE])
+                retrieval = next(data["retrieval"] for kind, data in emitted if kind == "phase" and data["stage"] == "retrieve")
+                row = self.assert_answer_row(emitted, "complete")
+                self.assertEqual((retrieval["provenance"]["plan_mode"], row["plan_mode"]), (mode, mode))
+                self.assertEqual(json.loads(row["provenance"])["plan"], retrieval["provenance"]["plan"])
+
     def test_eval_retrieve_returns_the_fused_pool_and_provenance(self) -> None:
         reranker = Mock()
         self.rerank_transport = httpx.MockTransport(reranker)
@@ -487,7 +665,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(body["stage"], "retrieve")
         self.assertEqual(body["timings_ms"]["objects"], 0)
         self.assertEqual(body["timings_ms"]["passages"], 1000.0)
-        for stage in ("rerank_passages", "rerank_queue", "rerank"):
+        for stage in ("plan", "rerank_passages", "rerank_queue", "rerank"):
             self.assertEqual(body["timings_ms"][stage], 0.0)
         self.assertGreater(body["timings_ms"]["extraction"], 0)
         self.assertGreater(body["timings_ms"]["controlling"], 0)
@@ -500,6 +678,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(body["retrieval_config_hash"], config_hash(config))
         row = self.turn_row()
         self.assertEqual(row["outcome"], "reply")
+        self.assertEqual(row["plan_mode"], "off")
         audit = self.assert_research_audit(row, sent_count=len(body["final_set"]))
         self.assertIsNone(audit["user_id"])
         self.assertEqual(audit["kb_ids"], [])
@@ -548,7 +727,8 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(json.loads(row["evidence"]), body["final_set"])
         self.assertEqual(
             body["provenance"], {
-                "plan_mode": RETRIEVAL_CONFIG["query_plan"],
+                "plan_mode": "off",
+                "plan": None,
                 "sub_queries": [{"source": "message"}],
                 "objects": [],
                 "out_of_corpus_objects": [],
@@ -1159,6 +1339,32 @@ class TurnEndpoint(TurnEndpointFixture):
         ):
             self.assert_refused(self.request(), 504, "retrieval_timeout", "record")
         self.assert_failed_row("retrieval_timeout", "record")
+
+    def test_a_plan_fallback_before_a_later_failure_keeps_its_summary_in_the_row(self) -> None:
+        fixture = turn_fixture("query-plan.json")
+        self.completions = [httpx.Response(200, content="Fictitious malformed planner reply")]
+        payload = {**RETRIEVE, "message": fixture["message"], "history": fixture["history"], "overrides": {"query_plan": "on"}}
+
+        with patch.dict(self.upstream_replies, {"/v1/embeddings": {}}):
+            response = self.request(payload=payload)
+
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual(response.json()["error"]["code"], "embedder_unavailable")
+        self.assertEqual([line.getMessage() for line in self.turn_logs], [
+            f"plan fallback reason=unparsable detail=- generation={self.generation}",
+            f"state=embedder_unavailable word=- generation={self.generation}",
+        ])
+        row = self.assert_failed_row("embedder_unavailable")
+        self.assertEqual(row["plan_mode"], "fallback")
+        self.assertEqual(json.loads(row["provenance"]), {
+            "plan_mode": "fallback",
+            "plan": {
+                "version": fixture["version"], "intent": None, "sub_queries": 0, "case_names": 0,
+                "case_names_dropped": 0, "history_messages": len(fixture["history"]),
+                "fallback": "unparsable", "fallback_detail": None,
+            },
+        })
+        self.assertIsNone(row["out_of_corpus_objects"])
 
     def test_embedder_refusals_write_failed_rows(self) -> None:
         cases: tuple[tuple[object, int, str], ...] = (
@@ -1852,6 +2058,7 @@ class TurnEndpoint(TurnEndpointFixture):
     def test_abstention_streams_only_retrieval_and_notice_and_keeps_the_row_pool(self) -> None:
         fixture = turn_fixture("rerank-under-floor.json")
         settings = self.reranker_settings(lambda _: httpx.Response(200, json=fixture))
+        overrides = {"thinking_budget": 23}
         source = self.passage_doc["_source"]
         assert settings.rerank_key_file is not None
         private_values = (source["caption"], source["text"], settings.rerank_key_file.read_text(encoding="utf-8"))
@@ -1862,7 +2069,10 @@ class TurnEndpoint(TurnEndpointFixture):
 
         with patch.object(self, "engine_upstream", side_effect=fail_on_engine_request) as engine:
             retrieved = self.request(settings=settings, payload=RETRIEVE, private_values=private_values)
-            response = self.request(settings=settings, payload=FULL_TURN, on_send=sent.append, private_values=private_values)
+            response = self.request(
+                settings=settings, payload={**FULL_TURN, "overrides": overrides},
+                on_send=sent.append, private_values=private_values,
+            )
         engine.assert_not_called()
         self.assertEqual(retrieved.status_code, 200, retrieved.text)
         retrieval = retrieved.json()
@@ -1884,6 +2094,7 @@ class TurnEndpoint(TurnEndpointFixture):
 
         row = self.turn_row()
         self.assertEqual((row["outcome"], row["support_level"]), ("abstained", "none"))
+        self.assertEqual(json.loads(row["overrides"]), overrides)
         audit = self.assert_research_audit(row)
         self.assertEqual((audit["detail"]["outcome"], audit["detail"]["support_level"], audit["detail"]["returned"]), ("abstained", "none", []))
         self.assertEqual(json.loads(row["pool"]), retrieval["pool"])
@@ -2076,9 +2287,10 @@ class TurnEndpoint(TurnEndpointFixture):
         row = self.assert_answer_row(emitted, "complete")
         self.assertEqual(json.loads(row["pool"]), retrieval_phase["pool"])
         self.assertEqual(json.loads(row["evidence"]), final_set)
+        self.assertIsNone(row["overrides"])
         self.assertEqual(row["generator_repository"], self.generator_listing["data"][0]["root"])
         self.assertEqual(json.loads(row["engine_counters"]), [{
-            "thinking": True, "finish_reason": finish_reason,
+            "thinking": True, "thinking_budget": RESEARCH_CONFIG["thinking_budget"], "finish_reason": finish_reason,
             "prompt_tokens": 48, "completion_tokens": 23, "reasoning_tokens": 5,
         }])
 
@@ -2114,7 +2326,33 @@ class TurnEndpoint(TurnEndpointFixture):
             **sampling.fields,
             "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+            "thinking_token_budget": RESEARCH_CONFIG["thinking_budget"],
         })
+
+    def test_thinking_overrides_reach_the_generator_and_the_turn_row(self) -> None:
+        """Send and record the first attempt's thinking controls in its request and its row."""
+        budget = 23
+        thinking_off_capture = (FIXTURES / "generator-thinking-off.sse").read_bytes()
+        for arm, capture, controls, thinking, sent_budget in (
+            (budget, self.capture, {"thinking_token_budget": budget}, True, budget),
+            ("off", thinking_off_capture, {"chat_template_kwargs": {"enable_thinking": False}}, False, None),
+        ):
+            with self.subTest(arm=arm):
+                stream = FixtureStream(capture)
+                self.completions = [completion(stream)]
+                overrides = {"thinking_budget": arm}
+                response = self.request(payload={**FULL_TURN, "overrides": overrides})
+                emitted = self.read_events(response)
+                self.assertTrue(stream.closed)
+                self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
+                body = json.loads(self.engine_requests[-1].content)
+                self.assertEqual({
+                    key: body[key] for key in ("thinking_token_budget", "chat_template_kwargs") if key in body
+                }, controls)
+                row = self.assert_answer_row(emitted, "complete")
+                self.assertEqual(json.loads(row["overrides"]), overrides)
+                attempt, = json.loads(row["engine_counters"])
+                self.assertEqual((attempt["thinking"], attempt["thinking_budget"]), (thinking, sent_budget))
 
     def test_length_with_visible_text_writes_one_truncated_row(self) -> None:
         text = "The fictitious harbor stayed open."
@@ -2235,6 +2473,8 @@ class TurnEndpoint(TurnEndpointFixture):
         ))
 
     def test_length_without_text_retries_once_with_thinking_off_and_a_fresh_window(self) -> None:
+        budget = 73
+        overrides = {"thinking_budget": budget}
         first = FixtureStream(with_finishing_usage(
             (FIXTURES / "generator-truncated.sse").read_bytes(),
             {"prompt_tokens": 51, "completion_tokens": 44, "completion_tokens_details": {"reasoning_tokens": 39}},
@@ -2247,12 +2487,13 @@ class TurnEndpoint(TurnEndpointFixture):
             if b'"stage":"generate","attempt":2' in message.get("body", b""):
                 retry_closed.append(first.closed)
 
-        emitted = self.read_events(self.request(payload=FULL_TURN, on_send=observe))
+        emitted = self.read_events(self.request(payload={**FULL_TURN, "overrides": overrides}, on_send=observe))
         self.assertEqual(retry_closed, [True])
         self.assertTrue(second.closed)
         self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE, COMPLETIONS_ROUTE])
         first_request, retry_request = (json.loads(request.content) for request in self.engine_requests[1:])
         self.assertNotIn("chat_template_kwargs", first_request)
+        self.assertEqual(first_request.pop("thinking_token_budget"), budget)
         self.assertEqual(retry_request, {**first_request, "chat_template_kwargs": {"enable_thinking": False}})
         phases = [body for kind, body in emitted if kind == "phase" and body["stage"] == "generate"]
         self.assertEqual([body["attempt"] for body in phases], [1, 2])
@@ -2265,12 +2506,32 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual([kind for kind, _ in emitted if kind in {"answer", "failure"}], ["answer"])
         self.assertEqual((emitted[-1][1]["text"], emitted[-1][1]["end"]), (expected, "complete"))
         row = self.assert_answer_row(emitted, "complete")
+        self.assertEqual(json.loads(row["overrides"]), overrides)
         self.assertEqual(json.loads(row["engine_counters"]), [
-            {"thinking": True, "finish_reason": "length", "prompt_tokens": 51, "completion_tokens": 44, "reasoning_tokens": 39},
-            {"thinking": False, "finish_reason": finish, "prompt_tokens": None, "completion_tokens": None, "reasoning_tokens": None},
+            {"thinking": True, "thinking_budget": budget, "finish_reason": "length",
+             "prompt_tokens": 51, "completion_tokens": 44, "reasoning_tokens": 39},
+            {"thinking": False, "thinking_budget": None, "finish_reason": finish,
+             "prompt_tokens": None, "completion_tokens": None, "reasoning_tokens": None},
         ])
         self.assertEqual(self.turn_logs, [])
         self.assertEqual(self.trips, [])
+
+    def test_length_without_text_with_thinking_off_fails_without_retry(self) -> None:
+        stream = FixtureStream(sse(payload({}, finish_reason="length")))
+        self.completions = [completion(stream)]
+        overrides = {"thinking_budget": "off"}
+
+        emitted = self.read_events(self.request(payload={**FULL_TURN, "overrides": overrides}))
+
+        row = self.assert_stream_failure(emitted, "generation_empty")
+        self.assertTrue(stream.closed)
+        self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
+        self.assertEqual([body["attempt"] for kind, body in emitted if kind == "phase" and body["stage"] == "generate"], [1])
+        self.assertEqual(json.loads(row["overrides"]), overrides)
+        self.assertEqual(json.loads(row["engine_counters"]), [{
+            "thinking": False, "thinking_budget": None, "finish_reason": "length",
+            "prompt_tokens": None, "completion_tokens": None, "reasoning_tokens": None,
+        }])
 
     def test_empty_stop_fails_on_either_attempt(self) -> None:
         truncated = (FIXTURES / "generator-truncated.sse").read_bytes()
@@ -2460,7 +2721,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 row = self.turn_row()
                 self.assertEqual(row["outcome"], "disconnected")
                 self.assertEqual(json.loads(row["engine_counters"]), [{
-                    "thinking": True, "finish_reason": None,
+                    "thinking": True, "thinking_budget": RESEARCH_CONFIG["thinking_budget"], "finish_reason": None,
                     "prompt_tokens": 48, "completion_tokens": 16, "reasoning_tokens": None,
                 }])
                 timings = json.loads(row["timings_ms"])

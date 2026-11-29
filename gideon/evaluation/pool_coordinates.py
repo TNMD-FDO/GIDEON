@@ -1,4 +1,4 @@
-"""Resolve ranked pool chunks through the corpus record and generation manifest."""
+"""Resolve pool coordinates and gold documents' courts across the record and manifest."""
 
 import json
 import re
@@ -11,7 +11,7 @@ from gideon.evaluation.rankmetrics import Coordinates
 from gideon.evaluation.results import RunContext
 from gideon.host import stack
 from gideon.host.index.sample import SOURCE_ID_MAX_LENGTH, SOURCE_ID_PATTERN
-from gideon.host.render.worker import GENERATION_PATTERN
+from gideon.host.render.worker import COURT_PATTERN, GENERATION_PATTERN
 from gideon.host.report import Problem
 from gideon.host.staging import DIGEST_PATTERN
 from gideon.host.sysio import Host, PathLike
@@ -29,10 +29,27 @@ _MANIFEST_SQL: Final = """SELECT row_to_json(manifest) FROM (
     WHERE gen_id = :'v_name' AND doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
     ORDER BY doc_id, source_id
 ) AS manifest;"""
+_DOCUMENT_IDS_SQL: Final = """SELECT row_to_json(manifest) FROM (
+    SELECT source_id, doc_id FROM public.generation_documents
+    WHERE gen_id = :'v_name' AND source_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY source_id
+) AS manifest;"""
+_COURTS_SQL: Final = """SELECT row_to_json(opinion) FROM (
+    SELECT doc_id, court FROM public.opinions
+    WHERE doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY doc_id
+) AS opinion;"""
 
 
 def _digest(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and DIGEST_PATTERN.fullmatch(value) is not None
+
+
+def _source_id(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str) and 1 <= len(value) <= SOURCE_ID_MAX_LENGTH
+        and re.fullmatch(SOURCE_ID_PATTERN, value) is not None
+    )
 
 
 def _chunk_row(row: dict[str, object]) -> tuple[str, tuple[str, int, int]] | None:
@@ -51,12 +68,27 @@ def _manifest_row(row: dict[str, object]) -> tuple[str, tuple[str, str]] | None:
     doc_id, source_id, digest = row.get("doc_id"), row.get("source_id"), row.get("canonical_text_sha256")
     if (
         row.keys() != {"doc_id", "source_id", "canonical_text_sha256"}
-        or not _digest(doc_id) or not _digest(digest)
-        or not isinstance(source_id, str) or not 1 <= len(source_id) <= SOURCE_ID_MAX_LENGTH
-        or re.fullmatch(SOURCE_ID_PATTERN, source_id) is None
+        or not _digest(doc_id) or not _digest(digest) or not _source_id(source_id)
     ):
         return None
     return doc_id, (source_id, digest)
+
+
+def _document_id_row(row: dict[str, object]) -> tuple[str, str] | None:
+    source_id, doc_id = row.get("source_id"), row.get("doc_id")
+    if row.keys() != {"source_id", "doc_id"} or not _source_id(source_id) or not _digest(doc_id):
+        return None
+    return source_id, doc_id
+
+
+def _court_row(row: dict[str, object]) -> tuple[str, str] | None:
+    doc_id, court = row.get("doc_id"), row.get("court")
+    if (
+        row.keys() != {"doc_id", "court"} or not _digest(doc_id)
+        or not isinstance(court, str) or re.fullmatch(COURT_PATTERN, court) is None
+    ):
+        return None
+    return doc_id, court
 
 
 def _read_rows[T](
@@ -126,3 +158,24 @@ def read_coordinates(
             source_id, digest = document
             resolved[chunk_id] = (source_id, digest, start, end)
     return {query: tuple(resolved.get(chunk_id) for chunk_id in pool) for query, pool in pools.items()}
+
+
+def read_courts(name: str, source_ids: set[str], context: RunContext) -> dict[str, str] | Problem:
+    """Map held source ids to courts via the selected manifest and production's opinions."""
+
+    if re.fullmatch(GENERATION_PATTERN, name) is None:
+        return Problem("generation name is invalid", "Select a recorded generation, then retry.")
+
+    documents = _read_rows(
+        context.host, context.turns_dir, source_ids,
+        label="generation manifest", statement=_DOCUMENT_IDS_SQL, parse=_document_id_row, header=bind("v_name", name),
+    )
+    if isinstance(documents, Problem):
+        return documents
+    courts = _read_rows(
+        context.host, context.production_dir, set(documents.values()),
+        label="opinion court", statement=_COURTS_SQL, parse=_court_row,
+    )
+    if isinstance(courts, Problem):
+        return courts
+    return {source_id: courts[doc_id] for source_id, doc_id in documents.items() if doc_id in courts}

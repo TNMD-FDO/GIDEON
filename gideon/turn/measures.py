@@ -40,8 +40,8 @@ TURNS_HELP: Final = "Turns observed by source, outcome, and failure state."
 # M1 and M2 include their bounds. Other edges are exempt: histogram resolution.
 RETRIEVAL_BUCKETS: Final = (0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0, 10.0)
 THROUGH_RERANK_BUCKETS: Final = (0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 20.0, 30.0)
-# M4 and M5. Exempt: histogram resolution.
-ANSWER_BUCKETS: Final = (1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 300.0, 600.0)
+# The M4 target of 120 s and the M5 target of 240 s are bounds. Other edges are exempt: histogram resolution.
+ANSWER_BUCKETS: Final = (1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 240.0, 300.0, 600.0)
 
 _HISTOGRAMS: Final[dict[str, tuple[str, tuple[float, ...]]]] = {
     RETRIEVAL_METRIC: (RETRIEVAL_HELP, RETRIEVAL_BUCKETS),

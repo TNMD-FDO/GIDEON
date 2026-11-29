@@ -1,0 +1,69 @@
+{
+  "annotations": {"list": []},
+  "editable": false,
+  "graphTooltip": 1,
+  "links": [{"type": "dashboards", "tags": ["GIDEON"], "asDropdown": false, "title": "GIDEON boards", "includeVars": false, "keepTime": false, "targetBlank": false}],
+  "panels": [
+    {
+      "description": "M4 shows estimated median (p50) and p95 time to the first paragraph, split by user and eval turns. A rise means people are waiting longer for answer text. The chart interpolates within histogram buckets and draws no line, since no page grades this measure yet. See docs/runbooks/observability.md §3.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {
+        "defaults": {"unit": "s", "min": 0},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "user p50"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "light-blue"}}]},
+          {"matcher": {"id": "byName", "options": "user p95"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "semi-dark-blue"}}]},
+          {"matcher": {"id": "byName", "options": "eval p50"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "light-purple"}}]},
+          {"matcher": {"id": "byName", "options": "eval p95"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "semi-dark-purple"}}]}
+        ]
+      },
+      "gridPos": {"h": 11, "w": 12, "x": 0, "y": 0},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {"expr": "histogram_quantile(0.5, sum by (le, source) (rate(gideon_turn_first_paragraph_seconds_bucket{job=\"api-metrics\"}[$__rate_interval])))", "legendFormat": "{{source}} p50", "refId": "A"},
+        {"expr": "histogram_quantile(0.95, sum by (le, source) (rate(gideon_turn_first_paragraph_seconds_bucket{job=\"api-metrics\"}[$__rate_interval])))", "legendFormat": "{{source}} p95", "refId": "B"}
+      ],
+      "title": "Time to first paragraph",
+      "type": "timeseries"
+    },
+    {
+      "description": "M5 shows estimated median (p50) and p95 time to the end of an answer, split by user and eval turns. A rise means answers are taking longer to finish. The chart interpolates within histogram buckets and draws no line, since no page grades this measure yet. See docs/runbooks/observability.md §3.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {
+        "defaults": {"unit": "s", "min": 0},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "user p50"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "light-blue"}}]},
+          {"matcher": {"id": "byName", "options": "user p95"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "semi-dark-blue"}}]},
+          {"matcher": {"id": "byName", "options": "eval p50"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "light-purple"}}]},
+          {"matcher": {"id": "byName", "options": "eval p95"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "semi-dark-purple"}}]}
+        ]
+      },
+      "gridPos": {"h": 11, "w": 12, "x": 12, "y": 0},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {"expr": "histogram_quantile(0.5, sum by (le, source) (rate(gideon_turn_complete_seconds_bucket{job=\"api-metrics\"}[$__rate_interval])))", "legendFormat": "{{source}} p50", "refId": "A"},
+        {"expr": "histogram_quantile(0.95, sum by (le, source) (rate(gideon_turn_complete_seconds_bucket{job=\"api-metrics\"}[$__rate_interval])))", "legendFormat": "{{source}} p95", "refId": "B"}
+      ],
+      "title": "Time to complete answer",
+      "type": "timeseries"
+    },
+    {
+      "description": "This shows the estimated count of answers measured by M5, by source over the selected range. Fewer answers during expected activity can mean turns are ending before an answer is recorded. See docs/runbooks/observability.md §3.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}, "overrides": []},
+      "gridPos": {"h": 7, "w": 24, "x": 0, "y": 11},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "none", "graphMode": "none", "textMode": "value_and_name"},
+      "targets": [{"expr": "sum by (source) (increase(gideon_turn_complete_seconds_count{job=\"api-metrics\"}[$__range]))", "instant": true, "range": false, "legendFormat": "{{source}}", "refId": "A"}],
+      "title": "Answers observed by source",
+      "type": "stat"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 41,
+  "tags": ["GIDEON", "generation"],
+  "templating": {"list": []},
+  "time": {"from": "now-6h", "to": "now"},
+  "timezone": "browser",
+  "title": "GIDEON Generation",
+  "uid": "gideon-generation",
+  "version": 1
+}

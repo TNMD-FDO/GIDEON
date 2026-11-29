@@ -32,12 +32,14 @@ def sampling_for(repository: str) -> GeneratorSampling | None:
 
 def request_body(
     served_model_name: str, messages: Sequence[Mapping[str, str]], sampling: GeneratorSampling,
-    *, thinking_off: bool = False,
+    *, thinking_off: bool = False, thinking_budget: int | None = None,
 ) -> dict[str, object]:
-    """Build the request with the model's defaults and an optional thinking-off switch."""
+    """Build the request with the model's defaults and the attempt's thinking control."""
 
     if RESEARCH_CONFIG["tag_grammar"] != "off":
         raise ValueError("unsupported tag_grammar")
+    if thinking_off and thinking_budget is not None:
+        raise ValueError("thinking_budget requires thinking to be enabled")
 
     body: dict[str, object] = {
         "model": served_model_name,
@@ -49,4 +51,6 @@ def request_body(
     }
     if thinking_off:
         body["chat_template_kwargs"] = {"enable_thinking": False}
+    if thinking_budget is not None:
+        body["thinking_token_budget"] = thinking_budget
     return body

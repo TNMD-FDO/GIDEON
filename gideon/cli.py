@@ -20,7 +20,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 import gideon
 from gideon.host import cli as host_cli
@@ -129,6 +129,15 @@ def _run_eval(args: argparse.Namespace) -> int:
     from gideon.evaluation import command
 
     return host_cli._guarded("eval run", command.run_eval, args)
+
+
+def _parse_thinking_budget(value: str) -> int | Literal["off"]:
+    if value == "off":
+        return "off"
+    digits = value[1:] if value.startswith(("+", "-")) else value
+    if not digits.isdecimal():
+        raise argparse.ArgumentTypeError("expected a decimal integer or off")
+    return int(value)
 
 
 def _index_build(args: argparse.Namespace) -> int:
@@ -503,6 +512,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--baseline",
         choices=BASELINE_CHOICES,
         help="run through /turn with each model-driven stage in its off setting",
+    )
+    eval_run.add_argument(
+        "--thinking-budget",
+        type=_parse_thinking_budget,
+        metavar="<n>|off",
+        help="run through /turn with the generator's reasoning bounded to this many tokens, or off",
     )
     eval_run.add_argument(
         "--unsigned",

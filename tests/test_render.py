@@ -43,6 +43,7 @@ from gideon.host.render import ARTIFACTS, RenderInputs, compose, render_all, sys
 from gideon.host.render.api import (
     API_COURTS_PATH,
     API_JOB_NAME,
+    API_METRICS_JOB_NAME,
     API_SERVICE_NAME,
     api_base_url,
     api_health_url,
@@ -143,7 +144,7 @@ from gideon.host.render.services.node_exporter import (
 )
 from gideon.host.render.services.open_webui import OWUI_COMMAND
 from gideon.host.render.services.postgres import POSTGRES_SHM_SIZE_BYTES
-from gideon.host.render.worker import WORKER_SERVICE_NAME
+from gideon.host.render.worker import WORKER_JOB_NAME, WORKER_SERVICE_NAME
 from gideon.host.render.yamlout import dump_fragment
 from gideon.host.site import SiteConfig, load_site
 from gideon.host.sysio import Command, PathLike
@@ -467,6 +468,8 @@ class Registry(unittest.TestCase):
                 "grafana/dashboards/overview.json",
                 "grafana/dashboards/backup.json",
                 "grafana/dashboards/gpu.json",
+                "grafana/dashboards/retrieval.json",
+                "grafana/dashboards/generation.json",
                 "grafana/dashboards/evaluation.json",
                 "grafana/dashboards/corpus.json",
                 "postgres/pgbackrest.conf",
@@ -530,38 +533,40 @@ class Registry(unittest.TestCase):
         self.assertEqual(ARTIFACTS[13].owners, ("grafana",))
         self.assertEqual(ARTIFACTS[14].owners, ("grafana",))
         self.assertEqual(ARTIFACTS[15].owners, ("grafana",))
-        self.assertEqual(ARTIFACTS[16].owners, ("postgres",))
-        self.assertEqual(ARTIFACTS[17].owners, ("caddy",))
-        self.assertEqual(ARTIFACTS[18].owners, ("open-webui",))
-        self.assertTrue(ARTIFACTS[18].secret)
-        self.assertEqual(ARTIFACTS[18].mode, 0o600)
-        self.assertEqual(ARTIFACTS[19].owners, ())
-        self.assertEqual(ARTIFACTS[20].owners, (API_SERVICE_NAME,))
-        self.assertEqual(ARTIFACTS[20].mode, 0o644)
-        self.assertFalse(ARTIFACTS[20].secret)
-        self.assertEqual(ARTIFACTS[21].owners, (API_SERVICE_NAME,))
-        self.assertEqual(ARTIFACTS[21].mode, 0o644)
-        self.assertFalse(ARTIFACTS[21].secret)
+        self.assertEqual(ARTIFACTS[16].owners, ("grafana",))
+        self.assertEqual(ARTIFACTS[17].owners, ("grafana",))
+        self.assertEqual(ARTIFACTS[18].owners, ("postgres",))
+        self.assertEqual(ARTIFACTS[19].owners, ("caddy",))
+        self.assertEqual(ARTIFACTS[20].owners, ("open-webui",))
+        self.assertTrue(ARTIFACTS[20].secret)
+        self.assertEqual(ARTIFACTS[20].mode, 0o600)
+        self.assertEqual(ARTIFACTS[21].owners, ())
+        self.assertEqual(ARTIFACTS[22].owners, (API_SERVICE_NAME,))
+        self.assertEqual(ARTIFACTS[22].mode, 0o644)
+        self.assertFalse(ARTIFACTS[22].secret)
+        self.assertEqual(ARTIFACTS[23].owners, (API_SERVICE_NAME,))
+        self.assertEqual(ARTIFACTS[23].mode, 0o644)
+        self.assertFalse(ARTIFACTS[23].secret)
         self.assertEqual(
-            ARTIFACTS[22].owners,
+            ARTIFACTS[24].owners,
             tuple(member.service_name for member in MODEL_SERVERS),
         )
-        self.assertEqual(ARTIFACTS[22].mode, 0o644)
-        self.assertEqual(ARTIFACTS[23].owners, (RERANK.service_name,))
-        self.assertEqual(ARTIFACTS[23].mode, 0o644)
-        self.assertEqual(ARTIFACTS[24].owners, ("searxng",))
         self.assertEqual(ARTIFACTS[24].mode, 0o644)
-        self.assertEqual(ARTIFACTS[25].owners, ("searxng",))
-        self.assertTrue(ARTIFACTS[25].secret)
-        self.assertEqual(ARTIFACTS[25].mode, 0o600)
-        self.assertEqual(ARTIFACTS[26].relative_path, "gideon-egress/env")
-        self.assertEqual(ARTIFACTS[26].owners, ("gideon-egress",))
-        self.assertTrue(ARTIFACTS[26].secret)
-        self.assertEqual(ARTIFACTS[26].mode, 0o600)
-        self.assertEqual(ARTIFACTS[27].relative_path, "searxng/logging.json")
+        self.assertEqual(ARTIFACTS[25].owners, (RERANK.service_name,))
+        self.assertEqual(ARTIFACTS[25].mode, 0o644)
+        self.assertEqual(ARTIFACTS[26].owners, ("searxng",))
+        self.assertEqual(ARTIFACTS[26].mode, 0o644)
         self.assertEqual(ARTIFACTS[27].owners, ("searxng",))
-        self.assertFalse(ARTIFACTS[27].secret)
-        self.assertEqual(ARTIFACTS[27].mode, 0o644)
+        self.assertTrue(ARTIFACTS[27].secret)
+        self.assertEqual(ARTIFACTS[27].mode, 0o600)
+        self.assertEqual(ARTIFACTS[28].relative_path, "gideon-egress/env")
+        self.assertEqual(ARTIFACTS[28].owners, ("gideon-egress",))
+        self.assertTrue(ARTIFACTS[28].secret)
+        self.assertEqual(ARTIFACTS[28].mode, 0o600)
+        self.assertEqual(ARTIFACTS[29].relative_path, "searxng/logging.json")
+        self.assertEqual(ARTIFACTS[29].owners, ("searxng",))
+        self.assertFalse(ARTIFACTS[29].secret)
+        self.assertEqual(ARTIFACTS[29].mode, 0o644)
         self.assertEqual(ARTIFACTS[-1].owners, ("dcgm-exporter",))
         self.assertEqual(ARTIFACTS[-1].mode, 0o644)
         self.assertTrue(
@@ -1345,6 +1350,12 @@ class PrometheusConfig(unittest.TestCase):
             self.assertIn(f"targets: [{target}]", text)
         self.assertEqual(text.count("target_label: __param_target"), 5)
         self.assertEqual(text.count("replacement: blackbox-exporter:9115"), 5)
+        job_names = [job["job_name"] for job in yaml.safe_load(text)["scrape_configs"]]
+        probe_index = job_names.index(API_JOB_NAME)
+        self.assertEqual(
+            job_names[probe_index:probe_index + 3],
+            [API_JOB_NAME, API_METRICS_JOB_NAME, WORKER_JOB_NAME],
+        )
 
     def test_missing_template_is_named(self) -> None:
         with self.assertRaises(ValueError) as ctx:
@@ -1395,7 +1406,13 @@ class Core(unittest.TestCase):
         )
         self.assertEqual(
             [artifact.name for artifact in ARTIFACTS if not artifact.applies(no_gpu)],
-            ["grafana-gpu", "grafana-eval", "api-instruction", "api-courts", "model-servers-route-guard", "model-servers-score-template", "gideon-egress-env", "gideon-eval-nightly-service", "gideon-eval-nightly-timer", "gideon-archive-push-service", "gideon-archive-push-timer", "dcgm-counters"],
+            [
+                "grafana-gpu", "grafana-retrieval", "grafana-generation", "grafana-eval",
+                "api-instruction", "api-courts", "model-servers-route-guard",
+                "model-servers-score-template", "gideon-egress-env", "gideon-eval-nightly-service",
+                "gideon-eval-nightly-timer", "gideon-archive-push-service",
+                "gideon-archive-push-timer", "dcgm-counters",
+            ],
         )
         build_box = inputs(build_box=True)
         self.assertEqual(
@@ -1716,6 +1733,8 @@ class Core(unittest.TestCase):
                 "grafana/dashboards/overview.json",
                 "grafana/dashboards/backup.json",
                 "grafana/dashboards/gpu.json",
+                "grafana/dashboards/retrieval.json",
+                "grafana/dashboards/generation.json",
                 "grafana/dashboards/evaluation.json",
                 "grafana/dashboards/corpus.json",
                 "postgres/pgbackrest.conf",

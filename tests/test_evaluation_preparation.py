@@ -104,6 +104,16 @@ class SliceSurfaces(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "accepting --unsigned and --tuning must name the Research surface"):
             replace(SLICE_RUNNERS["extraction"], accepts_selection=True)
 
+    def test_accepting_a_thinking_budget_without_research_is_refused_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "accepting --thinking-budget must name the Research surface"):
+            replace(SLICE_RUNNERS["extraction"], accepts_thinking_budget=True)
+
+    def test_only_the_full_research_qa_slices_accept_a_thinking_budget(self) -> None:
+        self.assertEqual(
+            {name for name, spec in SLICE_RUNNERS.items() if spec.accepts_thinking_budget},
+            {"research-qa-retrieval", "research-qa-synthesis"},
+        )
+
     def test_replacing_a_runner_keeps_the_surfaces(self) -> None:
         for name, original in SLICE_RUNNERS.items():
             with self.subTest(slice_name=name):

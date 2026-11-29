@@ -880,6 +880,74 @@ groups:
         labels: {class: page}
         isPaused: false
 
+      - uid: gideon-rerank-timeouts
+        title: Rerank timeouts
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 900, to: 0}
+            datasourceUid: prometheus
+            model:
+              datasource: {type: prometheus, uid: prometheus}
+              expr: 'sum(increase(gideon_turn_rerank_queue_timeouts_total{job="api-metrics"}[15m]))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [0], type: gt}, operator: {type: and}, query: {params: [A, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        annotations:
+          summary: A Research turn timed out waiting for a rerank seat
+          runbook: docs/runbooks/observability.md §4
+        labels: {class: page}
+        isPaused: false
+      - uid: gideon-turn-slo-breach
+        title: Turn SLO breach
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              datasource: {type: prometheus, uid: prometheus}
+              expr: '(label_replace((sum(increase(gideon_turn_retrieval_seconds_bucket{job="api-metrics",source="user",le="1.0"}[10m])) / sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M1", "", "")) or (label_replace((sum(increase(gideon_turn_through_rerank_seconds_bucket{job="api-metrics",source="user",le="6.0"}[10m])) / sum(increase(gideon_turn_through_rerank_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_through_rerank_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M2", "", ""))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [0.95], type: lt}, operator: {type: and}, query: {params: [A, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        for: 15m
+        noDataState: OK
+        execErrState: OK
+        annotations:
+          summary: 'Research turn latency exceeded the {{ $labels.measure }} objective'
+          runbook: docs/runbooks/observability.md §4
+        labels: {class: page}
+        isPaused: false
       - uid: gideon-engine-down
         title: Engine down
         condition: B

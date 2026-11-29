@@ -3,14 +3,14 @@
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
 at document level. Coordinate gold is held by the generation's manifest
-under the ``rankmetrics2.held_passages`` rule and met by a chunk under
-``rankmetrics.meets``. Document gold is held when its id is in the manifest
-and met by a chunk of that source.
+under the ``rankmetrics2.held_passages`` rule. Document gold is held when its
+id is in the manifest. Both forms use ``omission.matches_gold`` to match chunks.
 
 The figures are the first rank meeting any held gold, how many held gold
 entries are met at ranks 1 to 10 and 1 to 50, how many are met in the evidence,
 and the first evidence passage number that meets any. Cases with no held gold
 are listed by id and contribute nothing to the recall denominators.
+The separate omission measure is defined in ``omission.py``.
 
 The retrieval decision metric, ``in-evidence``, is the share of held gold
 entries met in the evidence. The synthesis decision metric,
@@ -44,6 +44,7 @@ from gideon.evaluation import (
     baselines,
     golddrop_slice,
     judge,
+    omission,
     pool_coordinates,
     research_door,
 )
@@ -61,13 +62,13 @@ from gideon.evaluation.rankmetrics import (
     RECALL_DEPTH,
     RELEVANT_GRADE,
     Coordinates,
-    meets,
 )
 from gideon.evaluation.rankmetrics2 import DROP_KINDS, DropKind, Manifest, held_passages
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
 from gideon.host import report
 from gideon.host.report import Problem
 from gideon.turn.events import EndWord
+from gideon.turn.research import THINKING_BUDGET
 
 DEFINITION_ID: Final[str] = "research-qa@1"
 RUN_KEY: Final[str] = "research-qa"
@@ -81,8 +82,6 @@ PROBLEMS: Final[frozenset[str]] = frozenset({
 
 _UNGRADED_ENDS: Final[tuple[EndWord, ...]] = ("truncated", "tripped", "abstained")
 _UNGRADED_REASONS: Final[tuple[str, ...]] = (*_UNGRADED_ENDS, "problem", "no-reference")
-
-type _Gold = Coordinates | str
 
 
 def _in_evidence(metrics: Mapping[str, JSONValue]) -> float | None:
@@ -120,7 +119,7 @@ class _Turn:
     """The content-free outcome of one full turn."""
 
     message_id: str
-    chunk_ids: tuple[str, ...] = ()
+    retrieval: research_door.Reply | None = None
     evidence: tuple[str, ...] = ()
     end: EndWord | None = None
     attempts: int = 0
@@ -143,6 +142,15 @@ class _Figures:
     met_in_pool: int
     met_in_evidence: int
     least_passage_number: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Measurement:
+    """The gold figures and omission counts for one measured turn."""
+
+    figures: _Figures
+    omission: omission.CaseCounts
+    scope_out_of_corpus: bool
 
 
 def _run_turns(
@@ -172,7 +180,7 @@ def _run_turns(
                 problem = "config-differs"
             turn = _Turn(
                 message_id,
-                chunk_ids=retrieval.chunk_ids,
+                retrieval=retrieval,
                 evidence=reply.evidence,
                 end=reply.end,
                 attempts=reply.attempts,
@@ -181,8 +189,9 @@ def _run_turns(
             )
             if reply.elapsed is not None:
                 seconds = f"{reply.elapsed:.2f}"
+        pool_size = 0 if turn.retrieval is None else len(turn.retrieval.chunk_ids)
         context.progress(
-            f"research-qa {case_id}: {turn.problem or turn.end}, pool {len(turn.chunk_ids)}, "
+            f"research-qa {case_id}: {turn.problem or turn.end}, pool {pool_size}, "
             f"evidence {len(turn.evidence)}, attempts {turn.attempts}, seconds {seconds}"
         )
         if prompt is not None and isinstance(reply, research_door.FullReply) and turn.problem is None and reply.end == "complete":
@@ -205,7 +214,7 @@ def _run_turns(
     return turns
 
 
-def _gold(case: Case, must_cite: Mapping[str, tuple[str, ...]], case_id: str) -> tuple[_Gold, ...]:
+def _gold(case: Case, must_cite: Mapping[str, tuple[str, ...]], case_id: str) -> tuple[omission.GoldEntry, ...]:
     if "gold" not in case:
         # A counted case without gold or a sign-off holds no gold and fails its row.
         return must_cite.get(case_id, ())
@@ -216,23 +225,26 @@ def _gold(case: Case, must_cite: Mapping[str, tuple[str, ...]], case_id: str) ->
     )
 
 
-def _first_match(chunks: tuple[Coordinates, ...], gold: _Gold) -> int | None:
+def _source_id(gold: omission.GoldEntry) -> str:
+    return gold if isinstance(gold, str) else gold[0]
+
+
+def _first_match(chunks: tuple[Coordinates, ...], gold: omission.GoldEntry) -> int | None:
     return next(
         (position for position, chunk in enumerate(chunks, start=1)
-         if (chunk[0] == gold if isinstance(gold, str) else meets(chunk, gold))),
+         if omission.matches_gold(chunk, gold)),
         None,
     )
 
 
-def _figures(
-    gold: tuple[_Gold, ...], ranked: tuple[Coordinates, ...],
-    evidence: tuple[Coordinates, ...], manifest: Manifest,
-) -> _Figures:
+def _held_gold(
+    gold: tuple[omission.GoldEntry, ...], manifest: Manifest,
+) -> tuple[tuple[omission.GoldEntry, ...], tuple[tuple[str, DropKind], ...]]:
     # The shared manifest check takes graded coordinates. All case gold is relevant.
     coordinates, coordinate_drops = held_passages(
         ((entry, RELEVANT_GRADE) for entry in gold if not isinstance(entry, str)), manifest,
     )
-    held: list[_Gold] = [coordinate for coordinate, _grade in coordinates]
+    held: list[omission.GoldEntry] = [coordinate for coordinate, _grade in coordinates]
     dropped: list[tuple[str, DropKind]] = [
         (drop.passage[0][0], drop.kind) for drop in coordinate_drops
     ]
@@ -242,14 +254,21 @@ def _figures(
                 held.append(entry)
             else:
                 dropped.append((entry, "absent"))
+    return tuple(held), tuple(dropped)
+
+
+def _figures(
+    gold_passages: int, held: tuple[omission.GoldEntry, ...], dropped: tuple[tuple[str, DropKind], ...],
+    ranked: tuple[Coordinates, ...], evidence: tuple[Coordinates, ...],
+) -> _Figures:
     ranks = tuple(rank for entry in held if (rank := _first_match(ranked, entry)) is not None)
     passages = tuple(
         number for entry in held if (number := _first_match(evidence, entry)) is not None
     )
     return _Figures(
-        gold_passages=len(gold),
+        gold_passages=gold_passages,
         held_gold_passages=len(held),
-        dropped=tuple(dropped),
+        dropped=dropped,
         least_rank=min(ranks, default=None),
         met_at_10=sum(rank <= RECALL_DEPTH_10 for rank in ranks),
         met_at_50=sum(rank <= RECALL_DEPTH for rank in ranks),
@@ -261,8 +280,12 @@ def _figures(
 
 def _measure(
     eval_set: LoadedSet, turns: Mapping[str, _Turn], generation: GenerationAccess, context: RunContext,
-) -> tuple[dict[str, _Figures], dict[str, str], Problem | None]:
-    pools = {case_id: turn.chunk_ids for case_id, turn in turns.items() if turn.problem is None}
+) -> tuple[dict[str, _Measurement], dict[str, str], Problem | None]:
+    replies = {
+        case_id: turn.retrieval for case_id, turn in turns.items()
+        if turn.problem is None and turn.retrieval is not None
+    }
+    pools = {case_id: reply.chunk_ids for case_id, reply in replies.items()}
     if not pools:
         return {}, {}, None
     context.checkpoint()
@@ -280,27 +303,57 @@ def _measure(
             ranked[case_id] = coordinates_at_rank
     must_cite = {signoff.case_id: signoff.must_cite for signoff in eval_set.signoffs}
     gold = {case_id: _gold(eval_set.cases_by_id[case_id], must_cite, case_id) for case_id in pools}
-    source_ids = {entry if isinstance(entry, str) else entry[0] for entries in gold.values() for entry in entries}
+    source_ids = {_source_id(entry) for entries in gold.values() for entry in entries}
     context.checkpoint()
     manifest = golddrop_slice.read_manifest(generation.name, tuple(sorted(source_ids)), context)
     if isinstance(manifest, Problem):
         return {}, problems | dict.fromkeys(ranked, "record-unreachable"), manifest
 
-    figures: dict[str, _Figures] = {}
+    held_by_case = {case_id: _held_gold(gold[case_id], manifest) for case_id in ranked}
+    scoped_gold = tuple(
+        held for case_id, (held, _) in held_by_case.items() if replies[case_id].scope_courts is not None
+    )
+    courts_by_source: dict[str, str] = {}
+    if scoped_gold:
+        scoped_sources = {_source_id(entry) for held in scoped_gold for entry in held}
+        context.checkpoint()
+        courts = pool_coordinates.read_courts(generation.name, scoped_sources, context)
+        if isinstance(courts, Problem):
+            return {}, problems | dict.fromkeys(ranked, "record-unreachable"), courts
+        courts_by_source = courts
+
+    measurements: dict[str, _Measurement] = {}
     for case_id, ranking in ranked.items():
         context.checkpoint()
-        turn = turns[case_id]
-        by_chunk_id = dict(zip(turn.chunk_ids, ranking, strict=True))
-        evidence = tuple(by_chunk_id[chunk_id] for chunk_id in turn.evidence)
-        figures[case_id] = _figures(gold[case_id], ranking, evidence, manifest)
-    return figures, problems, None
+        reply = replies[case_id]
+        held, dropped = held_by_case[case_id]
+        by_chunk_id = dict(zip(reply.chunk_ids, ranking, strict=True))
+        evidence = tuple(by_chunk_id[chunk_id] for chunk_id in turns[case_id].evidence)
+        counts = omission.count(
+            held,
+            (
+                (by_chunk_id[chunk_id], chunk_id in reply.floor_dropped_chunk_ids)
+                for chunk_id in reply.fused_chunk_ids
+            ),
+            (by_chunk_id[chunk_id] for chunk_id in reply.final_set_chunk_ids),
+            depth=reply.stage2_depth, scope_courts=reply.scope_courts, courts_by_source=courts_by_source,
+        )
+        measurements[case_id] = _Measurement(
+            _figures(len(gold[case_id]), held, dropped, ranking, evidence),
+            omission.CaseCounts(
+                case_id, counts, reply.stage2_depth,
+                scoped=reply.scope_courts is not None, abstained=reply.support_level == "none",
+            ),
+            scope_out_of_corpus=bool(reply.scope_out_of_corpus),
+        )
+    return measurements, problems, None
 
 
 def _result(
-    case_id: str, turn: _Turn, figures: _Figures | None, problem: str | None,
+    case_id: str, turn: _Turn, measurement: _Measurement | None, problem: str | None,
     *, requires_complete: bool = False, unsigned: bool = False,
 ) -> CaseResult:
-    metrics: dict[str, JSONValue] = {"unsigned": True} if unsigned else {}
+    metrics: dict[str, JSONValue] = {"unsigned": True} if unsigned else {"omission": None}
     if problem is not None:
         metrics["problem"] = problem
         if turn.turn_state is not None:
@@ -309,7 +362,9 @@ def _result(
     else:
         passed = True
         if not unsigned:
-            assert figures is not None
+            assert measurement is not None
+            figures = measurement.figures
+            case_counts = measurement.omission
             metrics.update({
                 "gold_passages": figures.gold_passages,
                 "held_gold_passages": figures.held_gold_passages,
@@ -319,13 +374,18 @@ def _result(
                 "met_at_50": figures.met_at_50,
                 "met_in_evidence": figures.met_in_evidence,
                 "least_passage_number": figures.least_passage_number,
+                "omission": omission.row_mapping(
+                    case_counts.counts, depth=case_counts.depth, scoped=case_counts.scoped,
+                    scope_out_of_corpus=measurement.scope_out_of_corpus, abstained=case_counts.abstained,
+                ),
             })
             passed = (
                 0 < figures.held_gold_passages == figures.met_in_evidence
                 and (not requires_complete or turn.end == "complete")
             )
+        assert turn.retrieval is not None
         metrics.update(
-            pool_size=len(turn.chunk_ids), evidence_size=len(turn.evidence),
+            pool_size=len(turn.retrieval.chunk_ids), evidence_size=len(turn.evidence),
             end=turn.end, attempts=turn.attempts,
         )
     judge_field = (
@@ -335,6 +395,14 @@ def _result(
         case_id, 1, "pass" if passed else "fail", metrics, judge=judge_field,
         latency_ms=turn.latency_ms, provenance_ref=turn.message_id,
     )
+
+
+def thinking_budget_detail(budget: object) -> str:
+    """The thinking arm's clause in the preconditions and slice report."""
+
+    if budget == "off":
+        return ", thinking off"
+    return f", thinking budget {budget}" if type(budget) is int else ""
 
 
 def _head(
@@ -348,11 +416,12 @@ def _head(
     target = "unavailable" if generation is None else f"{generation.name} ({generation.corpus_lockfile})"
     mode = "tuning run, " if context.tuning else ""
     unsigned = f"{unsigned_run} unsigned run" if context.unsigned else f"{len(selected.unsigned)} unsigned excluded"
+    budget = (context.turn_overrides or {}).get(THINKING_BUDGET)
     return (
         f"{slice_name}: {mode}{counted} counted, {len(selected.tuning)} tuning, "
         f"{len(selected.held_out)} held-out, {unsigned}, "
         f"definition {DEFINITION_ID}, generation {target}, door {research_door.TURN_PATH}, "
-        f"config hash {context.expected_config_hash or 'unavailable'}, baseline {baseline}"
+        f"config hash {context.expected_config_hash or 'unavailable'}, baseline {baseline}{thinking_budget_detail(budget)}"
     )
 
 
@@ -403,10 +472,11 @@ def _unsigned_line(results: tuple[CaseResult, ...]) -> str:
 
 
 def _report(
-    slice_name: str, head: str, turns: Mapping[str, _Turn], figures: Mapping[str, _Figures],
+    slice_name: str, head: str, turns: Mapping[str, _Turn], measurements: Mapping[str, _Measurement],
     problems: Mapping[str, str], read_problem: Problem | None, verdict: bool,
     *, prompt: judge.JudgePrompt | None, unsigned_results: tuple[CaseResult, ...] | None,
 ) -> str:
+    figures = {case_id: measurement.figures for case_id, measurement in measurements.items()}
     held = sum(case.held_gold_passages for case in figures.values())
     ends = Counter(turn.end for turn in turns.values() if turn.end is not None)
     end_counts = ", ".join(f"{word} {ends[word]}" for word in get_args(EndWord))
@@ -427,6 +497,10 @@ def _report(
         f"recall@{RECALL_DEPTH} {sum(case.met_at_50 for case in figures.values())}/{held}",
         f"recall in evidence {sum(case.met_in_evidence for case in figures.values())}/{held}",
         f"answer ends: {end_counts}",
+        *omission.report_lines(measurement.omission for measurement in measurements.values()),
+        omission.out_of_corpus_line(
+            case_id for case_id, measurement in measurements.items() if measurement.scope_out_of_corpus
+        ),
         f"failed turns: {failed_turns or 'none'}",
         f"unresolved pools: {unresolved or 'none'}",
         f"dropped gold {dropped.total()} ({kinds})",
@@ -458,7 +532,7 @@ def _failed(
     rows of any unsigned turns already sent are returned beside the failures.
     """
 
-    results = tuple(CaseResult(case_id, 1, "fail", {"problem": code}) for case_id in case_ids)
+    results = tuple(CaseResult(case_id, 1, "fail", {"omission": None, "problem": code}) for case_id in case_ids)
     grading = () if prompt is None else _grading_lines(prompt, (), stopped=len(case_ids))
     lines = (
         head,
@@ -531,10 +605,10 @@ def _run(
         head = _head(
             slice_name, selected, generation, context, counted=len(case_ids), unsigned_run=len(unsigned_results),
         )
-    figures, problems, read_problem = _measure(eval_set, turns, generation, context)
+    measurements, problems, read_problem = _measure(eval_set, turns, generation, context)
     results = tuple(
         _result(
-            case_id, turn, figures.get(case_id), turn.problem or problems.get(case_id),
+            case_id, turn, measurements.get(case_id), turn.problem or problems.get(case_id),
             requires_complete=prompt is not None,
         )
         for case_id, turn in turns.items()
@@ -543,7 +617,7 @@ def _run(
     return SliceResult(
         verdict,
         _report(
-            slice_name, head, turns, figures, problems, read_problem, verdict,
+            slice_name, head, turns, measurements, problems, read_problem, verdict,
             prompt=prompt, unsigned_results=unsigned_results,
         ),
         results + (unsigned_results or ()),

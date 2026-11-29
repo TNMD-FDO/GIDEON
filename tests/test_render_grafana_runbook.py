@@ -11,6 +11,7 @@ import yaml  # type: ignore[import-untyped]
 from test_render_grafana import EXAMPLE, ROOT, SECOND, inputs
 
 from gideon.host.render import RenderInputs
+from gideon.host.render.api import API_METRICS_JOB_NAME
 from gideon.host.render.compose import service_blocks
 from gideon.host.render.grafana import (
     GrafanaOverviewArtifact,
@@ -380,6 +381,11 @@ class ServiceTileTable(unittest.TestCase):
         for render in self.renders:
             self.assertEqual(render.findings, (), render.label)
         self.assertEqual(service_tile_findings(self.rows, self.rule_rows, self.renders), ())
+
+    def test_api_metrics_has_its_own_gpu_only_tile_row(self) -> None:
+        rows = [row for row in self.rows if API_METRICS_JOB_NAME in row.tiles]
+        self.assertEqual([row.tiles for row in rows], [(API_METRICS_JOB_NAME,)])
+        self.assertIn(GPU_ONLY, rows[0].description)
 
     def test_card_description_cites_the_tile_table_and_pages(self) -> None:
         dashboard = json.loads(GrafanaOverviewArtifact().emit(inputs()))

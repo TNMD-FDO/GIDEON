@@ -1,6 +1,7 @@
 """Pure Grafana configuration and dashboard rendering."""
 
 import json
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Final
 
@@ -14,7 +15,7 @@ from gideon.host.render import (
     template_text,
     unfilled_placeholder,
 )
-from gideon.host.render.api import API_JOB_NAME, api_enabled
+from gideon.host.render.api import API_JOB_NAME, API_METRICS_JOB_NAME, api_enabled
 from gideon.host.render.engine import ENGINE_JOB_NAME
 from gideon.host.render.opensearch import OPENSEARCH_JOB_NAME
 from gideon.host.render.prometheus import DCGM_JOB_NAME
@@ -31,6 +32,8 @@ OVERVIEW_PATH: Final = "grafana/dashboards/overview.json"
 OVERVIEW_TEMPLATE: Final = OVERVIEW_PATH
 BACKUP_TEMPLATE: Final = "grafana/dashboards/backup.json"
 GPU_TEMPLATE: Final = "grafana/dashboards/gpu.json"
+RETRIEVAL_TEMPLATE: Final = "grafana/dashboards/retrieval.json"
+GENERATION_TEMPLATE: Final = "grafana/dashboards/generation.json"
 EVAL_TEMPLATE: Final = "grafana/dashboards/evaluation.json"
 CORPUS_TEMPLATE: Final = "grafana/dashboards/corpus.json"
 CONTACT_POINTS_TEMPLATE: Final = "grafana/provisioning/alerting/contact-points.yaml.tmpl"
@@ -55,6 +58,7 @@ HOST_UNIT_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/host-unit-rule.y
 SEARCH_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/search-probe-rule.yaml.tmpl"
 # The API probe's rule, rendered while the GPU-only API service is present.
 API_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/api-probe-rule.yaml.tmpl"
+TURN_RULES_TEMPLATE: Final = "grafana/provisioning/alerting/turn-rules.yaml.tmpl"
 NIGHTLY_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/nightly-run-rules.yaml.tmpl"
 ARCHIVE_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/archive-push-rule.yaml.tmpl"
 # The local break-glass administrator; the password is the generated
@@ -150,6 +154,57 @@ FILESYSTEM_LOW_PERCENT: Final = 15
 # "TLS certificate expiring": two weeks' lead time, since a renewal comes from
 # the office CA.
 CERTIFICATE_EXPIRING_SECONDS: Final = 14 * 86400
+# The queue is shared by all callers, so the timeout rule reads every source.
+RERANK_QUEUE_TIMEOUTS_METRIC: Final = "gideon_turn_rerank_queue_timeouts_total"
+# exempt: sampling window, a starting value for observing rerank timeouts.
+RERANK_TIMEOUTS_WINDOW_MINUTES: Final = 15
+# The SLO grades users' turns so eval traffic cannot page.
+TURN_SLO_SOURCE: Final = "user"
+# M1 and M2 grade p95 by requiring at least this share within the bound.
+TURN_SLO_SHARE: Final = 0.95
+# exempt: sampling window, a starting value shorter than the pending period
+# so a single slow turn cannot sustain a breach.
+TURN_SLO_WINDOW_MINUTES: Final = 10
+# fixed by rule: an SLO breach pages once it has held for fifteen minutes.
+TURN_SLO_PENDING_PERIOD: Final = "15m"
+
+
+@dataclass(frozen=True, slots=True)
+class TurnSloMeasure:
+    """A latency histogram and its bucket at the SLO bound."""
+
+    name: str
+    series: str
+    bound_seconds: int
+    edge: str
+
+
+TURN_SLO_MEASURES: Final = (
+    # M1: use the stored bucket edge at the retrieval latency bound.
+    TurnSloMeasure("M1", "gideon_turn_retrieval_seconds", 1, "1.0"),
+    # M2: use the stored bucket edge at the through-rerank latency bound.
+    TurnSloMeasure("M2", "gideon_turn_through_rerank_seconds", 6, "6.0"),
+)
+
+
+def turn_slo_share_expression(measure: TurnSloMeasure) -> str:
+    """Return the share of users' turns at or under one measure's bound."""
+
+    labels = f'job="{API_METRICS_JOB_NAME}",source="{TURN_SLO_SOURCE}"'
+    window = f"[{TURN_SLO_WINDOW_MINUTES}m]"
+    # Sum both sides to drop their labels, including the bucket's le.
+    bucket = f'sum(increase({measure.series}_bucket{{{labels},le="{measure.edge}"}}{window}))'
+    count = f"sum(increase({measure.series}_count{{{labels}}}{window}))"
+    return f"({bucket} / {count}) and {count} > 0"
+
+
+def turn_slo_query() -> str:
+    """Return the alert query with one labelled result per measure."""
+
+    return " or ".join(
+        f'(label_replace({turn_slo_share_expression(measure)}, "measure", "{measure.name}", "", ""))'
+        for measure in TURN_SLO_MEASURES
+    )
 
 
 def drill_overdue_seconds(interval: str) -> int:
@@ -274,6 +329,7 @@ class GrafanaRulesArtifact(Artifact):
         HOST_UNIT_RULE_TEMPLATE,
         SEARCH_RULE_TEMPLATE,
         API_RULE_TEMPLATE,
+        TURN_RULES_TEMPLATE,
         NIGHTLY_RULE_TEMPLATE,
         ARCHIVE_RULE_TEMPLATE,
         PROFILE_FLOOR_RULE_TEMPLATE,
@@ -328,6 +384,24 @@ class GrafanaRulesArtifact(Artifact):
             if api_enabled(inputs.no_gpu)
             else ""
         )
+        turn_rules = (
+            substitute_template(
+                inputs,
+                TURN_RULES_TEMPLATE,
+                {
+                    "api_metrics_job": API_METRICS_JOB_NAME,
+                    "rerank_timeouts_metric": RERANK_QUEUE_TIMEOUTS_METRIC,
+                    "rerank_timeouts_window_minutes": RERANK_TIMEOUTS_WINDOW_MINUTES,
+                    "rerank_timeouts_window_seconds": RERANK_TIMEOUTS_WINDOW_MINUTES * 60,
+                    "slo_query": turn_slo_query(),
+                    "slo_window_seconds": TURN_SLO_WINDOW_MINUTES * 60,
+                    "slo_share": TURN_SLO_SHARE,
+                    "slo_pending_period": TURN_SLO_PENDING_PERIOD,
+                },
+            ).removesuffix("\n")
+            if api_enabled(inputs.no_gpu)
+            else ""
+        )
         # The placeholder's own line ends the block; other hosts carry an empty line.
         host_unit_rule = (
             substitute_template(
@@ -370,6 +444,7 @@ class GrafanaRulesArtifact(Artifact):
                 "certificate_days": CERTIFICATE_EXPIRING_SECONDS // 86400,
                 "search_rules": search_rule,
                 "api_rules": api_rule,
+                "turn_rules": turn_rules,
                 "gpu_rules": engine_rule + driver_rule + profile_rules,
                 "host_unit_rules": host_unit_rule,
                 "nightly_rules": nightly_rules,
@@ -387,7 +462,10 @@ class GrafanaOverviewArtifact(Artifact):
     name = "grafana-overview"
     relative_path = OVERVIEW_PATH
     owners = ("grafana",)
-    template_paths = (OVERVIEW_TEMPLATE, BACKUP_TEMPLATE, GPU_TEMPLATE, EVAL_TEMPLATE, CORPUS_TEMPLATE)
+    template_paths = (
+        OVERVIEW_TEMPLATE, BACKUP_TEMPLATE, GPU_TEMPLATE, RETRIEVAL_TEMPLATE,
+        GENERATION_TEMPLATE, EVAL_TEMPLATE, CORPUS_TEMPLATE,
+    )
 
     def emit(self, inputs: RenderInputs) -> str:
         # Defer the compose -> services.grafana -> grafana import cycle.
@@ -467,6 +545,22 @@ GrafanaGpuArtifact = VerbatimArtifact(
     applies=lambda inputs: not inputs.no_gpu,
 )
 
+GrafanaRetrievalArtifact = VerbatimArtifact(
+    name="grafana-retrieval",
+    relative_path=RETRIEVAL_TEMPLATE,
+    template_path=RETRIEVAL_TEMPLATE,
+    owners=("grafana",),
+    applies=lambda inputs: not inputs.no_gpu,
+)
+
+GrafanaGenerationArtifact = VerbatimArtifact(
+    name="grafana-generation",
+    relative_path=GENERATION_TEMPLATE,
+    template_path=GENERATION_TEMPLATE,
+    owners=("grafana",),
+    applies=lambda inputs: not inputs.no_gpu,
+)
+
 GrafanaEvalArtifact = VerbatimArtifact(
     name="grafana-eval",
     relative_path="grafana/dashboards/evaluation.json",
@@ -488,6 +582,8 @@ GrafanaCorpusArtifact = VerbatimArtifact(
 FRONT_DOOR_BOARDS: Final = (
     GrafanaBackupArtifact,
     GrafanaGpuArtifact,
+    GrafanaRetrievalArtifact,
+    GrafanaGenerationArtifact,
     GrafanaEvalArtifact,
     GrafanaCorpusArtifact,
 )

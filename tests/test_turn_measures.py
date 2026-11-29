@@ -5,7 +5,7 @@ import re
 import sys
 import unittest
 from importlib.util import resolve_name
-from itertools import product
+from itertools import pairwise, product
 from pathlib import Path
 from typing import get_args
 
@@ -168,6 +168,11 @@ class TurnMeasuresTests(unittest.TestCase):
         bounds = dict(re.findall(r"^\| (M[12]) \| [^|\n]*≤ ([\d.]+) s\b", register, re.MULTILINE))
         self.assertIn(float(bounds["M1"]), measures.RETRIEVAL_BUCKETS)
         self.assertIn(float(bounds["M2"]), measures.THROUGH_RERANK_BUCKETS)
+
+    def test_answer_buckets_are_strictly_increasing_and_include_m4_and_m5_targets(self) -> None:
+        self.assertTrue(all(lower < upper for lower, upper in pairwise(measures.ANSWER_BUCKETS)))
+        self.assertIn(120.0, measures.ANSWER_BUCKETS)
+        self.assertIn(240.0, measures.ANSWER_BUCKETS)
 
     def test_imports_are_standard_library_and_turn_states(self) -> None:
         tree = ast.parse((ROOT / "gideon/turn/measures.py").read_text(encoding="utf-8"))

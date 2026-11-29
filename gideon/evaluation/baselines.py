@@ -2,7 +2,8 @@
 
 Section 18.5's off states are rerank off/off, abstention floor zero, and query
 planning off. Each ticket adding an LLM-touching key to the turn's whitelist
-adds its off value here.
+adds its off value here. The research-side ``thinking_budget`` key is outside
+the retrieval whitelist, so the off baseline keeps the release thinking.
 """
 
 from collections.abc import Mapping

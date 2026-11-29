@@ -38,6 +38,13 @@ class Config(unittest.TestCase):
             OverrideRefusal("rerank.stage2", "override_invalid"),
         )
 
+    def test_query_plan_is_off_in_the_release_and_the_on_override_changes_the_hash(self) -> None:
+        self.assertEqual(RETRIEVAL_CONFIG["query_plan"], "off")
+        enabled = effective_config({"query_plan": "on"}, reranker=True)
+        assert not isinstance(enabled, OverrideRefusal)
+        self.assertEqual(enabled, {**RETRIEVAL_CONFIG, "query_plan": "on"})
+        self.assertNotEqual(config_hash(enabled), config_hash(RETRIEVAL_CONFIG))
+
     def test_stage2_off_accepts_only_a_zero_floor(self) -> None:
         key: Final = "abstention.floor"
         expected = {**RETRIEVAL_CONFIG, "rerank.stage2": "off", key: 0.0}
@@ -121,7 +128,7 @@ class Config(unittest.TestCase):
             ("rrf.k", (1, 1001), (0, -1, True, 1.0)),
             ("collapse", ("on", "off"), (True, "ON", "fixture-mode")),
             ("boilerplate_weight", *unit_interval_cases),
-            ("query_plan", ("off",), ("on", False, None)),
+            ("query_plan", ("on", "off"), ("fallback", "ON", False, None)),
             ("rerank.stage1", ("off",), ("on", False, None)),
             ("rerank.stage2", ("on",), (True, "ON", "fixture-mode")),
             ("stage2_depth", (1, _HARD_CAP), (0, -1, _HARD_CAP + 1, True, 1.0, "1")),

@@ -26,7 +26,12 @@ from gideon.host.render.api import (
 )
 from gideon.host.render.owui import EVAL_IDENTITY
 from gideon.turn import events
-from gideon.turn.config import RETRIEVAL_CONFIG
+from gideon.turn.config import (
+    RETRIEVAL_CONFIG,
+    OverrideRefusal,
+    config_hash,
+    effective_config,
+)
 from gideon.turn.finalset import SUPPORT_LEVELS
 from gideon.turn.states import State, TurnFailure
 
@@ -43,16 +48,26 @@ def turn_pool_reply(overrides: Mapping[str, object] | None = None, *, reranker: 
     """Use the recorded ranking in a reply for the current retrieval config."""
 
     recorded = turn_pool_fixture("reply.json")
-    digest = baselines.expected_config_hash(overrides, reranker=reranker)
-    assert isinstance(digest, str)
+    config = effective_config(overrides, reranker=reranker)
+    assert not isinstance(config, OverrideRefusal)
+    pool = [
+        {**entry, "rank": entry["pool_rank"], "stage2_score": None, "pinned": False, "object": None}
+        for entry in recorded["pool"]
+    ]
     return {
         **recorded,
-        "retrieval_config_hash": digest,
+        "retrieval_config_hash": config_hash(config),
         "support_level": "ok",
-        "pool": [
-            {**entry, "rank": entry["pool_rank"], "stage2_score": None, "pinned": False, "object": None}
-            for entry in recorded["pool"]
+        "pool": pool,
+        "final_set": [
+            {"number": number, "chunk_id": entry["chunk_id"], "pool_rank": entry["pool_rank"]}
+            for number, entry in enumerate(pool[:config["final_k"]], start=1)
         ],
+        "provenance": {
+            **recorded["provenance"],
+            "rerank": {"depth": config["stage2_depth"]},
+            "support": {"floor": config["abstention.floor"], "dropped": 0},
+        },
     }
 
 
@@ -75,16 +90,25 @@ class ResearchDoor(unittest.TestCase):
         run.assert_called_once()
         return result
 
+    def assert_invalid_reply(self, body: object) -> None:
+        failure = self.send(body)
+        self.assertEqual(failure, research_door.Failure("turn-reply-invalid"))
+        self.assertNotIn(MESSAGE, repr(failure))
+
     def test_send_uses_the_eval_identity_and_includes_only_supplied_options(self) -> None:
         options: tuple[Mapping[str, object] | None, ...] = (None, {}, baselines.BASELINES["off"])
         name = turn_pool_fixture("reply.json")["generation"]["gen_id"]
-        for overrides, generation in product(options, (None, name)):
+        for message_id, overrides, generation in product(
+            (None, "fictitious-retrieve-message-id"), options, (None, name),
+        ):
             fixture = turn_pool_reply(overrides)
             with (
-                self.subTest(overrides=overrides, generation=generation),
+                self.subTest(message_id=message_id, overrides=overrides, generation=generation),
                 patch.object(self.host, "run", return_value=envelope(fixture, HTTPStatus.OK)) as run,
             ):
-                result = research_door.send(self.host, RENDERED, MESSAGE, overrides, generation=generation)
+                result = research_door.send(
+                    self.host, RENDERED, MESSAGE, overrides, message_id=message_id, generation=generation,
+                )
                 run.assert_called_once()
                 argv = run.call_args.args[0]
                 target = urlsplit(argv[-2])
@@ -94,39 +118,59 @@ class ResearchDoor(unittest.TestCase):
                 ))
                 self.assertIsNotNone(api.port)
                 self.assertEqual(float(argv[-1]), research_door.TURN_TIMEOUT_SECONDS)
-                request = json.loads(run.call_args.kwargs["input"])
-                self.assertEqual(request["headers"][API_SOURCE_HEADER], EVAL_IDENTITY.email)
+                request = run.call_args.kwargs["input"]
+                headers = door.identity_headers()
+                self.assertEqual(headers[API_SOURCE_HEADER], EVAL_IDENTITY.email)
                 expected: dict[str, object] = {"message": MESSAGE, "stop_after": fixture["stage"]}
+                if message_id is not None:
+                    expected["message_id"] = message_id
                 if overrides:
                     expected["overrides"] = dict(overrides)
                 if generation is not None:
                     expected["generation"] = generation
-                self.assertEqual(request["body"], expected)
+                self.assertEqual(request, json.dumps({"headers": headers, "body": expected}))
                 self.assertNotIn(MESSAGE, repr(argv))
                 self.assertNotIn(MESSAGE, repr(result))
                 self.assertIsInstance(result, research_door.Reply)
 
-    def test_reply_uses_reranked_order_and_allows_an_empty_pool(self) -> None:
+    def test_reply_reads_the_recorded_pool_in_both_orders_and_the_numbered_final_set(self) -> None:
         fixture = turn_pool_reply()
         fused = sorted(fixture["pool"], key=lambda entry: entry["pool_rank"])
         ranked = [
             {**entry, "rank": rank} for rank, entry in enumerate(reversed(fused), start=1)
         ]
+        first, second, *rest = fixture["final_set"]
+        fixture["final_set"] = [{**second, "number": 1}, {**first, "number": 2}, *rest]
         expected = research_door.Reply(
-            fixture["generation"]["gen_id"], tuple(fixture["generation"]["lockfiles"]),
-            fixture["retrieval_config_hash"], tuple(entry["chunk_id"] for entry in ranked),
-            fixture["timings_ms"]["total"], fixture["support_level"],
+            generation_id=fixture["generation"]["gen_id"],
+            lockfiles=tuple(fixture["generation"]["lockfiles"]),
+            config_hash=fixture["retrieval_config_hash"],
+            chunk_ids=tuple(entry["chunk_id"] for entry in ranked),
+            latency_ms=fixture["timings_ms"]["total"],
+            support_level=fixture["support_level"],
+            fused_chunk_ids=tuple(entry["chunk_id"] for entry in fused),
+            floor_dropped_chunk_ids=frozenset(),
+            final_set_chunk_ids=tuple(entry["chunk_id"] for entry in fixture["final_set"]),
+            stage2_depth=fixture["provenance"]["rerank"]["depth"],
+            scope_courts=None,
+            scope_out_of_corpus=(),
         )
         self.assertEqual(self.send({**fixture, "pool": ranked[1:] + ranked[:1]}), expected)
-        reply = self.send({**fixture, "pool": []})
+
+    def test_allows_an_empty_pool(self) -> None:
+        fixture = turn_pool_reply()
+        reply = self.send({**fixture, "pool": [], "final_set": [], "support_level": "none"})
         assert isinstance(reply, research_door.Reply)
         self.assertEqual(reply.chunk_ids, ())
+        self.assertEqual(reply.fused_chunk_ids, ())
+        self.assertEqual(reply.final_set_chunk_ids, ())
 
     def test_retrieval_reply_requires_a_support_level_from_the_shared_vocabulary(self) -> None:
         fixture = turn_pool_reply()
         for level in SUPPORT_LEVELS:
             with self.subTest(level=level):
-                reply = self.send({**fixture, "support_level": level})
+                final_set = [] if level == "none" else fixture["final_set"]
+                reply = self.send({**fixture, "support_level": level, "final_set": final_set})
                 assert isinstance(reply, research_door.Reply)
                 self.assertEqual(reply.support_level, level)
 
@@ -168,6 +212,142 @@ class ResearchDoor(unittest.TestCase):
                 self.assertNotIn(MESSAGE, repr(failure))
         self.assertEqual(self.send(MESSAGE), research_door.Failure("turn-reply-invalid"))
 
+    def test_pool_requires_valid_scores_and_pin_flags(self) -> None:
+        fixture = turn_pool_reply()
+        first, *rest = fixture["pool"]
+        for key, invalid in (
+            ("stage2_score", (MESSAGE, True, -0.1, 1.1, float("nan"), float("inf"))),
+            ("pinned", (None, MESSAGE, 0, 1)),
+        ):
+            with self.subTest(missing=key):
+                entry = {name: value for name, value in first.items() if name != key}
+                self.assert_invalid_reply({**fixture, "pool": [entry, *rest]})
+            for value in invalid:
+                with self.subTest(key=key, value=value):
+                    self.assert_invalid_reply({**fixture, "pool": [{**first, key: value}, *rest]})
+
+    def test_provenance_requires_valid_depth_floor_and_floor_drop_count(self) -> None:
+        fixture = turn_pool_reply()
+        provenance = fixture["provenance"]
+        self.assert_invalid_reply({**fixture, "provenance": None})
+        for section in ("rerank", "support"):
+            with self.subTest(section=section):
+                self.assert_invalid_reply({**fixture, "provenance": {**provenance, section: []}})
+        for section, key, invalid in (
+            ("rerank", "depth", (None, "1", True, 1.0, 0, -1)),
+            ("support", "floor", (None, "0", False, -0.1, 1.1, float("nan"), float("inf"))),
+            ("support", "dropped", (None, "0", False, 0.0, -1)),
+        ):
+            with self.subTest(missing=key):
+                missing = {name: value for name, value in provenance[section].items() if name != key}
+                self.assert_invalid_reply({**fixture, "provenance": {**provenance, section: missing}})
+            for value in invalid:
+                with self.subTest(key=key, value=value):
+                    changed = {**provenance[section], key: value}
+                    self.assert_invalid_reply({**fixture, "provenance": {**provenance, section: changed}})
+
+    def test_effective_depth_and_floor_identify_only_scored_unpinned_drops(self) -> None:
+        depth, floor = 9, 0.75
+        fixture = turn_pool_reply({"stage2_depth": depth, "abstention.floor": floor})
+        pin, at_floor, below_floor, above_floor, *tail = fixture["pool"]
+        fixture["pool"] = [
+            {**pin, "stage2_score": 0, "pinned": True},
+            {**at_floor, "stage2_score": floor},
+            {**below_floor, "stage2_score": floor / 2},
+            {**above_floor, "stage2_score": 1},
+            *tail,
+        ]
+        first_hit, second_hit, _, fourth_hit, *_ = fixture["final_set"]
+        fixture["final_set"] = [first_hit, second_hit, {**fourth_hit, "number": 3}]
+        fixture["provenance"]["support"]["dropped"] = 1
+        reply = self.send(fixture)
+        assert isinstance(reply, research_door.Reply)
+        self.assertEqual(reply.stage2_depth, depth)
+        self.assertEqual(reply.floor_dropped_chunk_ids, frozenset({below_floor["chunk_id"]}))
+
+        fixture["provenance"]["support"]["dropped"] = 0
+        self.assert_invalid_reply(fixture)
+        fixture["provenance"]["support"]["floor"] = floor / 2
+        reply = self.send(fixture)
+        assert isinstance(reply, research_door.Reply)
+        self.assertEqual(reply.floor_dropped_chunk_ids, frozenset())
+
+    def test_final_set_requires_ordered_numbers_and_distinct_chunks_at_their_fused_ranks(self) -> None:
+        fixture = turn_pool_reply()
+        first, second, *rest = fixture["final_set"]
+        outside_pool = "f" * 64
+        self.assertNotIn(outside_pool, {entry["chunk_id"] for entry in fixture["pool"]})
+        cases: dict[str, object] = {
+            "object": {},
+            "non-object hit": [MESSAGE],
+            "number gap": [{**first, "number": 2}],
+            "number out of order": [second, first, *rest],
+            "boolean number": [{**first, "number": True}],
+            "outside pool": [{**first, "chunk_id": outside_pool}],
+            "wrong pool rank": [{**first, "pool_rank": second["pool_rank"]}],
+            "boolean pool rank": [{**first, "pool_rank": True}],
+            "repeat": [first, {**first, "number": 2}],
+        }
+        for label, final_set in cases.items():
+            with self.subTest(label=label):
+                self.assert_invalid_reply({**fixture, "final_set": final_set})
+        fixture.pop("final_set")
+        self.assert_invalid_reply(fixture)
+
+    def test_final_set_agrees_with_the_support_level(self) -> None:
+        fixture = turn_pool_reply()
+        self.assert_invalid_reply({**fixture, "support_level": "none"})
+        for level in ("thin", "ok"):
+            with self.subTest(level=level):
+                self.assert_invalid_reply({**fixture, "support_level": level, "final_set": []})
+
+    def test_scope_keeps_ordered_court_ids_and_distinguishes_null_from_empty(self) -> None:
+        fixture = turn_pool_reply()
+        filters = fixture["provenance"]["filters"]
+        courts = ("fictitious3", "fictitious1", "fictitious2")
+        out_of_corpus = (courts[2], courts[0])
+        cases: tuple[tuple[object, tuple[str, ...] | None, tuple[str, ...]], ...] = (
+            (None, None, ()),
+            ({"courts": [], "out_of_corpus": []}, (), ()),
+            ({"courts": list(courts), "out_of_corpus": list(out_of_corpus), "named": [MESSAGE]},
+             courts, out_of_corpus),
+        )
+        for scope, expected_courts, expected_out_of_corpus in cases:
+            with self.subTest(scope=scope):
+                filters["user_stated_scope"] = scope
+                reply = self.send(fixture)
+                assert isinstance(reply, research_door.Reply)
+                self.assertEqual(reply.scope_courts, expected_courts)
+                self.assertEqual(reply.scope_out_of_corpus, expected_out_of_corpus)
+                self.assertNotIn(MESSAGE, repr(reply))
+
+    def test_malformed_scope_is_refused(self) -> None:
+        fixture = turn_pool_reply()
+        provenance = fixture["provenance"]
+        filters = provenance.pop("filters")
+        self.assert_invalid_reply(fixture)
+        invalid_filters: tuple[object, ...] = (None, [], MESSAGE, {})
+        for malformed in invalid_filters:
+            with self.subTest(filters=malformed):
+                provenance["filters"] = malformed
+                self.assert_invalid_reply(fixture)
+        provenance["filters"] = filters
+        valid = {"courts": ["fictitious1"], "out_of_corpus": []}
+        invalid_scopes: tuple[object, ...] = ([], MESSAGE, False, {})
+        for malformed in invalid_scopes:
+            with self.subTest(scope=malformed):
+                filters["user_stated_scope"] = malformed
+                self.assert_invalid_reply(fixture)
+        invalid_lists: tuple[object, ...] = (None, {}, MESSAGE, [None], [True], [123], [""], ["A1"], ["court-1"], ["a" * 33])
+        for key in valid:
+            with self.subTest(missing=key):
+                filters["user_stated_scope"] = {name: value for name, value in valid.items() if name != key}
+                self.assert_invalid_reply(fixture)
+            for malformed in invalid_lists:
+                with self.subTest(key=key, value=malformed):
+                    filters["user_stated_scope"] = {**valid, key: malformed}
+                    self.assert_invalid_reply(fixture)
+
     def test_http_failure_keeps_only_a_known_state(self) -> None:
         refused = TurnFailure(State.OVERRIDE_INVALID, "overrides")
         body = refused.to_body()
@@ -202,10 +382,16 @@ class ResearchDoor(unittest.TestCase):
         with patch.object(self.host, "run", return_value=envelope(refused.to_body(), refused.status)) as run:
             self.assertIsNone(research_door.probe(self.host, RENDERED))
         run.assert_called_once()
-        request = json.loads(run.call_args.kwargs["input"])
-        self.assertEqual(request["headers"][API_SOURCE_HEADER], EVAL_IDENTITY.email)
-        self.assertTrue(request["body"].pop("message").strip())
-        self.assertEqual(request["body"], {"stop_after": "retrieve", "overrides": {research_door.PROBE_KEY: True}})
+        headers = door.identity_headers()
+        self.assertEqual(headers[API_SOURCE_HEADER], EVAL_IDENTITY.email)
+        self.assertTrue(research_door.PROBE_MESSAGE.strip())
+        self.assertEqual(run.call_args.kwargs["input"], json.dumps({
+            "headers": headers,
+            "body": {
+                "message": research_door.PROBE_MESSAGE, "stop_after": "retrieve",
+                "overrides": {research_door.PROBE_KEY: True},
+            },
+        }))
 
     def test_probe_refusals_name_the_fix_for_the_response(self) -> None:
         cases = (
@@ -362,12 +548,18 @@ class FullResearchTurn(unittest.TestCase):
                     reply = self.send(stream_envelope(frames, self.elapsed))
                     assert isinstance(reply, research_door.FullReply)
                     self.assertEqual(reply.retrieval, research_door.Reply(
-                        self.retrieval["generation"]["gen_id"],
-                        tuple(self.retrieval["generation"]["lockfiles"]),
-                        self.retrieval["retrieval_config_hash"],
-                        tuple(entry["chunk_id"] for entry in self.ranked_pool),
-                        self.retrieval["timings_ms"]["total"],
-                        self.retrieval["support_level"],
+                        generation_id=self.retrieval["generation"]["gen_id"],
+                        lockfiles=tuple(self.retrieval["generation"]["lockfiles"]),
+                        config_hash=self.retrieval["retrieval_config_hash"],
+                        chunk_ids=tuple(entry["chunk_id"] for entry in self.ranked_pool),
+                        latency_ms=self.retrieval["timings_ms"]["total"],
+                        support_level=self.retrieval["support_level"],
+                        fused_chunk_ids=tuple(entry["chunk_id"] for entry in reversed(self.ranked_pool)),
+                        floor_dropped_chunk_ids=frozenset(),
+                        final_set_chunk_ids=tuple(entry["chunk_id"] for entry in self.retrieval["final_set"]),
+                        stage2_depth=self.retrieval["provenance"]["rerank"]["depth"],
+                        scope_courts=None,
+                        scope_out_of_corpus=(),
                     ))
                     self.assertEqual(reply.evidence, tuple(entry["chunk_id"] for entry in self.selected))
                     self.assertEqual(reply.answer, self.answer)
@@ -382,7 +574,7 @@ class FullResearchTurn(unittest.TestCase):
                         self.assertNotIn(sentinel, repr(reply))
 
     def test_abstained_stream_returns_the_notice_with_zero_evidence_and_attempts(self) -> None:
-        retrieve = events.phase("retrieve", {**self.retrieval, "support_level": "none"})
+        retrieve = events.phase("retrieve", {**self.retrieval, "support_level": "none", "final_set": []})
         timings = {"total": self.timings["total"]}
         answer = events.answer(self.answer, "abstained", timings)
 
@@ -399,7 +591,7 @@ class FullResearchTurn(unittest.TestCase):
         self.assertNotIn(self.answer, repr(reply))
 
     def test_malformed_abstention_streams_return_the_invalid_reply_code(self) -> None:
-        unsupported = {**self.retrieval, "support_level": "none"}
+        unsupported = {**self.retrieval, "support_level": "none", "final_set": []}
         retrieve = events.phase("retrieve", unsupported)
         abstained = events.answer(self.answer, "abstained", {"total": self.timings["total"]})
         complete = events.answer(self.answer, "complete", self.timings)
@@ -409,8 +601,8 @@ class FullResearchTurn(unittest.TestCase):
             "text event": (retrieve, events.text(self.delta), abstained),
             "complete at none": (retrieve, self.generate, complete),
             "complete with no attempt": (self.retrieve, complete),
-            "abstained at ok": (events.phase("retrieve", {**unsupported, "support_level": "ok"}), abstained),
-            "abstained at thin": (events.phase("retrieve", {**unsupported, "support_level": "thin"}), abstained),
+            "abstained at ok": (self.retrieve, abstained),
+            "abstained at thin": (events.phase("retrieve", {**self.retrieval, "support_level": "thin"}), abstained),
         }
         for label, stream in frames.items():
             with self.subTest(label=label):

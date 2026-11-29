@@ -8,7 +8,9 @@ from gideon.turn.research import (
     ADMITTED_VALUES,
     RESEARCH_CONFIG,
     check_research_config,
+    thinking_arm,
     turn_hash,
+    valid_thinking_budget,
 )
 
 PENDING_READERS = {
@@ -24,7 +26,7 @@ class TurnResearch(unittest.TestCase):
     def test_artifact_has_the_exact_research_keys_and_admitted_values(self) -> None:
         self.assertEqual(set(RESEARCH_CONFIG), {
             "tag_grammar", "release_unit", "repair_bound", "max_tokens", "evidence_order",
-            "history_form", "analysis_marker", "chip_document", "nested_citations",
+            "history_form", "analysis_marker", "chip_document", "nested_citations", "thinking_budget",
         })
         self.assertIsInstance(RESEARCH_CONFIG, MappingProxyType)
         self.assertEqual(ADMITTED_VALUES.keys(), RESEARCH_CONFIG.keys())
@@ -33,7 +35,7 @@ class TurnResearch(unittest.TestCase):
             with self.subTest(key=key):
                 value = RESEARCH_CONFIG[key]
                 if callable(admitted):
-                    self.assertEqual(key, "max_tokens")
+                    self.assertIn(key, {"max_tokens", "thinking_budget"})
                     self.assertTrue(admitted(value))
                 else:
                     self.assertEqual(admitted, (value,))
@@ -59,6 +61,30 @@ class TurnResearch(unittest.TestCase):
                 self.assertEqual(check_research_config({**RESEARCH_CONFIG, "max_tokens": value}), "max_tokens")
         self.assertEqual(check_research_config({**RESEARCH_CONFIG, "repair_bound": True}), "repair_bound")
 
+    def test_thinking_budget_accepts_off_and_integers_through_max_tokens(self) -> None:
+        """Hold the eval-only thinking arm to the generator token bound."""
+        max_tokens = RESEARCH_CONFIG["max_tokens"]
+        assert type(max_tokens) is int
+        for value in (1, max_tokens, "off"):
+            with self.subTest(value=value):
+                self.assertTrue(valid_thinking_budget(value))
+        for invalid in (None, True, False, 0, -1, max_tokens + 1, 1.0, "1", "unset", "OFF", "fixture-arm"):
+            with self.subTest(value=invalid):
+                self.assertFalse(valid_thinking_budget(invalid))
+
+    def test_release_thinking_budget_admits_the_unset_word_and_override_values(self) -> None:
+        for value in ("unset", "off", 1):
+            with self.subTest(value=value):
+                self.assertIsNone(check_research_config({**RESEARCH_CONFIG, "thinking_budget": value}))
+        self.assertEqual(check_research_config({**RESEARCH_CONFIG, "thinking_budget": 0}), "thinking_budget")
+
+    def test_thinking_arm_reads_the_override_or_falls_back_to_the_release_budget(self) -> None:
+        released = RESEARCH_CONFIG["thinking_budget"]
+        self.assertIs(type(released), int)
+        self.assertEqual(thinking_arm(None), released)
+        self.assertEqual(thinking_arm(1), 1)
+        self.assertEqual(thinking_arm("off"), "off")
+
     def test_turn_hash_covers_both_artifacts_and_each_research_key(self) -> None:
         digest = turn_hash(RETRIEVAL_CONFIG)
         self.assertEqual(digest, config_hash({
@@ -82,5 +108,5 @@ class TurnResearch(unittest.TestCase):
     def test_pending_readers_cover_the_keys_without_reader_tests(self) -> None:
         self.assertEqual(
             PENDING_READERS.keys(),
-            RESEARCH_CONFIG.keys() - {"tag_grammar", "max_tokens", "history_form", "evidence_order"},
+            RESEARCH_CONFIG.keys() - {"tag_grammar", "max_tokens", "history_form", "evidence_order", "thinking_budget"},
         )

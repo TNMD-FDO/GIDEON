@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-fictitious-moonbell",
+  "object": "chat.completion",
+  "created": 1,
+  "model": "gideon-generator",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\"intent\": \"doctrinal\", \"sub_queries\": [\"Sixth Circuit application of the moonbell notice rule to night harbor closures\", \"Quillfin v. Paperwharf moonbell notice rule for night closures in the Sixth Circuit\"], \"case_names\": [\"Quillfin v. Paperwharf\"]}",
+        "reasoning": null,
+        "tool_calls": []
+      },
+      "logprobs": null,
+      "finish_reason": "stop",
+      "stop_reason": null
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 217,
+    "completion_tokens": 68,
+    "total_tokens": 285
+  }
+}

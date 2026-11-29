@@ -1,0 +1,131 @@
+{
+  "annotations": {"list": []},
+  "editable": false,
+  "graphTooltip": 1,
+  "links": [{"type": "dashboards", "tags": ["GIDEON"], "asDropdown": false, "title": "GIDEON boards", "includeVars": false, "keepTime": false, "targetBlank": false}],
+  "panels": [
+    {
+      "description": "M1 shows estimated median (p50) and p95 retrieval latency for the stores and fusion, split by user and eval turns. A p95 above the 1-second line signals slow retrieval. The chart interpolates within histogram buckets. The page reads the exact share at the bound. Follow docs/runbooks/observability.md §4.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {"axisSoftMax": 1.25, "thresholdsStyle": {"mode": "line"}},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}
+        },
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "user p50"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "light-blue"}}]},
+          {"matcher": {"id": "byName", "options": "user p95"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "semi-dark-blue"}}]},
+          {"matcher": {"id": "byName", "options": "eval p50"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "light-purple"}}]},
+          {"matcher": {"id": "byName", "options": "eval p95"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "semi-dark-purple"}}]}
+        ]
+      },
+      "gridPos": {"h": 11, "w": 12, "x": 0, "y": 0},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {"expr": "histogram_quantile(0.5, sum by (le, source) (rate(gideon_turn_retrieval_seconds_bucket{job=\"api-metrics\"}[$__rate_interval])))", "legendFormat": "{{source}} p50", "refId": "A"},
+        {"expr": "histogram_quantile(0.95, sum by (le, source) (rate(gideon_turn_retrieval_seconds_bucket{job=\"api-metrics\"}[$__rate_interval])))", "legendFormat": "{{source}} p95", "refId": "B"}
+      ],
+      "title": "Retrieval latency",
+      "type": "timeseries"
+    },
+    {
+      "description": "M2 shows estimated median (p50) and p95 retrieval latency through rerank, split by user and eval turns. A p95 above the 6-second line signals slow retrieval through rerank. The chart interpolates within histogram buckets. The page reads the exact share at the bound. Follow docs/runbooks/observability.md §4.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {"axisSoftMax": 7.5, "thresholdsStyle": {"mode": "line"}},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 6}]}
+        },
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "user p50"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "light-blue"}}]},
+          {"matcher": {"id": "byName", "options": "user p95"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "semi-dark-blue"}}]},
+          {"matcher": {"id": "byName", "options": "eval p50"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "light-purple"}}]},
+          {"matcher": {"id": "byName", "options": "eval p95"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "semi-dark-purple"}}]}
+        ]
+      },
+      "gridPos": {"h": 11, "w": 12, "x": 12, "y": 0},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {"expr": "histogram_quantile(0.5, sum by (le, source) (rate(gideon_turn_through_rerank_seconds_bucket{job=\"api-metrics\"}[$__rate_interval])))", "legendFormat": "{{source}} p50", "refId": "A"},
+        {"expr": "histogram_quantile(0.95, sum by (le, source) (rate(gideon_turn_through_rerank_seconds_bucket{job=\"api-metrics\"}[$__rate_interval])))", "legendFormat": "{{source}} p95", "refId": "B"}
+      ],
+      "title": "Retrieval latency through rerank",
+      "type": "timeseries"
+    },
+    {
+      "description": "This shows the share of users' turns at or under each latency bound over the last ten minutes. A share below 95% turns red and pages if the breach holds for fifteen minutes. Each share is empty when no users' turns were measured in its window. Follow docs/runbooks/observability.md §4.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "decimals": 1, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 0.95}]}, "mappings": [{"type": "special", "options": {"match": "null+nan", "result": {"text": "No user latency measurements", "color": "transparent", "index": 0}}}]}, "overrides": []},
+      "gridPos": {"h": 6, "w": 24, "x": 0, "y": 11},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "background", "graphMode": "none", "textMode": "value_and_name"},
+      "targets": [
+        {"expr": "(sum(increase(gideon_turn_retrieval_seconds_bucket{job=\"api-metrics\",source=\"user\",le=\"1.0\"}[10m])) / sum(increase(gideon_turn_retrieval_seconds_count{job=\"api-metrics\",source=\"user\"}[10m]))) and sum(increase(gideon_turn_retrieval_seconds_count{job=\"api-metrics\",source=\"user\"}[10m])) > 0", "instant": true, "range": false, "legendFormat": "M1", "refId": "A"},
+        {"expr": "(sum(increase(gideon_turn_through_rerank_seconds_bucket{job=\"api-metrics\",source=\"user\",le=\"6.0\"}[10m])) / sum(increase(gideon_turn_through_rerank_seconds_count{job=\"api-metrics\",source=\"user\"}[10m]))) and sum(increase(gideon_turn_through_rerank_seconds_count{job=\"api-metrics\",source=\"user\"}[10m])) > 0", "instant": true, "range": false, "legendFormat": "M2", "refId": "B"}
+      ],
+      "title": "Users' turns within bounds",
+      "type": "stat"
+    },
+    {
+      "description": "M3 shows the most rerank seats in use in each chart interval. Sustained high occupancy alongside waiting turns signals that the reranker is at capacity. See docs/runbooks/observability.md §3.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "min": 0, "custom": {"axisSoftMax": 1}, "color": {"mode": "fixed", "fixedColor": "blue"}}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 17},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [{"expr": "max_over_time(gideon_turn_rerank_in_flight{job=\"api-metrics\"}[$__interval])", "legendFormat": "seats taken", "refId": "A"}],
+      "title": "Rerank seats taken",
+      "type": "timeseries"
+    },
+    {
+      "description": "M3 shows the largest number of turns waiting for a rerank seat in each chart interval. A queue that keeps growing means turns risk timing out before rerank starts. See docs/runbooks/observability.md §3.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "min": 0, "custom": {"axisSoftMax": 1}, "color": {"mode": "fixed", "fixedColor": "orange"}}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 17},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [{"expr": "max_over_time(gideon_turn_rerank_waiting{job=\"api-metrics\"}[$__interval])", "legendFormat": "turns waiting", "refId": "A"}],
+      "title": "Rerank turns waiting",
+      "type": "timeseries"
+    },
+    {
+      "description": "This shows the estimated increase in rerank queue timeouts over the last fifteen minutes. Any increase turns red and pages because a turn could not get a rerank seat in time. Follow docs/runbooks/observability.md §4.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 1,
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}]},
+          "mappings": [{"type": "value", "options": {"0": {"text": "0", "color": "green", "index": 0}}}]
+        },
+        "overrides": []
+      },
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 25},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "value", "graphMode": "none", "textMode": "value"},
+      "targets": [{"expr": "sum(increase(gideon_turn_rerank_queue_timeouts_total{job=\"api-metrics\"}[15m]))", "instant": true, "range": false, "legendFormat": "timeouts", "refId": "A"}],
+      "title": "Rerank queue timeouts",
+      "type": "stat"
+    },
+    {
+      "description": "This shows the estimated count of observed Research turns by source over the selected range. An unexpectedly low count during active use can mean requests are failing before the service records a turn. See docs/runbooks/observability.md §3.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}, "overrides": []},
+      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 25},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "none", "graphMode": "none", "textMode": "value_and_name"},
+      "targets": [{"expr": "sum by (source) (increase(gideon_turn_turns_total{job=\"api-metrics\"}[$__range]))", "instant": true, "range": false, "legendFormat": "{{source}}", "refId": "A"}],
+      "title": "Turns observed by source",
+      "type": "stat"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 41,
+  "tags": ["GIDEON", "retrieval"],
+  "templating": {"list": []},
+  "time": {"from": "now-6h", "to": "now"},
+  "timezone": "browser",
+  "title": "GIDEON Retrieval",
+  "uid": "gideon-retrieval",
+  "version": 1
+}

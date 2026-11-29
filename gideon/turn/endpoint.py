@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -40,6 +40,7 @@ from gideon.turn import (
     objectleg,
     objects,
     passages,
+    plan,
     prompt,
     rerank,
     scope,
@@ -68,9 +69,11 @@ from gideon.turn.provenance import (
     LegRun,
     RequestSpan,
     TurnTimings,
+    plan_provenance,
     reply_body,
     retrieval_milliseconds,
 )
+from gideon.turn.research import ThinkingArm
 from gideon.turn.scope import LockfileOutsideRelease
 from gideon.turn.states import LegWord, State, TurnFailure
 from gideon.turn.tier import Jurisdiction, authority_tier
@@ -90,6 +93,20 @@ class TurnClients:
     lexical: httpx.AsyncClient
     frontend: httpx.AsyncClient
     reranker: httpx.AsyncClient | None = None
+
+
+class _PlanStream(httpx.AsyncByteStream):
+    """Shield the stream close that HTTPX performs at the end of a whole-body read."""
+
+    def __init__(self, stream: httpx.AsyncByteStream) -> None:
+        self._stream = stream
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._stream.__aiter__()
+
+    async def aclose(self) -> None:
+        with anyio.CancelScope(shield=True):
+            await self._stream.aclose()
 
 
 async def _cancel_pending(*tasks: asyncio.Task[Any]) -> None:
@@ -209,7 +226,7 @@ class TurnEndpoint:
             claimed = claim(turn, request.headers.getlist(settings.source_header), settings.eval_identity)
             clients: TurnClients = request.app.state.turn_clients
             caller = await admit_caller(claimed, turn.session_token, turn.kb_ids, clients.frontend)
-            config = settle(turn, reranker=settings.rerank_url is not None)
+            settled = settle(turn, reranker=settings.rerank_url is not None)
             turn = turn.without_token()
         except ClientDisconnect:
             return
@@ -231,11 +248,12 @@ class TurnEndpoint:
             await JSONResponse(refusal.to_body(), status_code=refusal.status)(scope, receive, send)
             return
 
+        config = settled.retrieval_config
         turn_log = TurnLog(
             source=caller.kind,
             chat_id=judged.id_for_header(request.headers.getlist(settings.chat_header)),
             message_id=turn.message_id, stop_after=turn.stop_after, retrieval_config_hash=config_hash(config),
-            overrides=turn.overrides, plan_mode=config["query_plan"],
+            overrides=turn.overrides, plan_mode="off",
         )
         through_rerank_ms: float | None = None
 
@@ -285,10 +303,18 @@ class TurnEndpoint:
                         stated_scope = self._court_file.resolve(named, generation.lockfiles)
                     except LockfileOutsideRelease:
                         raise TurnFailure(State.LOCKFILE_OUTSIDE_RELEASE) from None
+                    plan_outcome = None
+                    plan_seconds = 0.0
+                    if config["query_plan"] == "on":
+                        plan_outcome, plan_seconds = await self._plan(request, generation, turn.history or (), turn.message)
+                        turn_log.timings_ms["plan"] = plan_seconds * 1000
+                        turn_log.plan_mode = plan_outcome.mode
+                        # A turn failing later keeps the plan's summary; a retrieval reply replaces it whole.
+                        turn_log.provenance = {"plan_mode": plan_outcome.mode, "plan": plan_provenance(plan_outcome)}
                     retrieval, selected, through_rerank_ms, support_level = await self._retrieve(
                         clients, generation, turn.message, extracted, config, started, record_seconds,
                         extraction_seconds, turn_log, rerank_gate=request.app.state.rerank_gate,
-                        stated_scope=stated_scope,
+                        stated_scope=stated_scope, plan_outcome=plan_outcome, plan_seconds=plan_seconds,
                     )
                     if turn.stop_after == "retrieve":
                         response = JSONResponse(retrieval)
@@ -302,7 +328,7 @@ class TurnEndpoint:
                     else:
                         stream = await self._prepare_answer(
                             request, generation, turn.message, selected, retrieval, started, send_message, turn_log,
-                            support_level=support_level,
+                            support_level=support_level, thinking_arm=settled.thinking_arm,
                         )
                 except ClientDisconnect:
                     raise
@@ -352,11 +378,52 @@ class TurnEndpoint:
                 except Exception:  # noqa: BLE001 - an unexpected writer failure leaves confirmation unknown.
                     _LOG.error(auditlog.error_line(row.kind, row.log_reason, "unknown", row.run_id))
 
+    async def _plan(
+        self, request: Request, generation: PinnedGeneration, history: Sequence[str], message: str,
+    ) -> tuple[plan.PlanOutcome, float]:
+        started = self._clock()
+        messages, shown = plan.plan_messages(history, message)
+        body = plan.request_body(self._settings.engine_model, messages)
+        encoded = json.dumps(body, separators=(",", ":")).encode()
+        engine: EngineClient = request.app.state.engine
+        upstream = None
+        reply = None
+        deadline = anyio.move_on_after(plan.PLAN_TIMEOUT_SECONDS)
+        try:
+            with deadline:
+                upstream = await engine.completion(encoded, "application/json")
+                if upstream is not None and upstream.status_code == HTTPStatus.OK:
+                    upstream.stream = _PlanStream(cast(httpx.AsyncByteStream, upstream.stream))
+                    reply = await upstream.aread()
+        except httpx.HTTPError:
+            reply = None
+        finally:
+            if upstream is not None:
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await upstream.aclose()
+                    except httpx.HTTPError:
+                        reply = None
+        await anyio.lowlevel.checkpoint_if_cancelled()
+
+        outcome: plan.PlanOutcome
+        if deadline.cancelled_caught:
+            outcome = plan.PlanFallback("timeout", len(shown))
+        elif reply is None:
+            outcome = plan.PlanFallback("unavailable", len(shown))
+        else:
+            outcome = plan.read_plan(reply, shown, message)
+        if isinstance(outcome, plan.PlanFallback):
+            _LOG.warning(
+                "plan fallback reason=%s detail=%s generation=%s", outcome.reason, outcome.detail or "-", generation.gen_id,
+            )
+        return outcome, self._clock() - started
+
     async def _retrieve(
         self, clients: TurnClients, generation: PinnedGeneration, message: str,
         extracted: tuple[objects.TurnObject, ...], config: RetrievalConfig, started: float, record_seconds: float,
         extraction_seconds: float, turn_log: TurnLog, *, rerank_gate: rerank.Gate,
-        stated_scope: scope.StatedScope | None,
+        stated_scope: scope.StatedScope | None, plan_outcome: plan.PlanOutcome | None, plan_seconds: float,
     ) -> tuple[dict[str, object], tuple[passages.Passage, ...], float | None, finalset.SupportLevel]:
         settings = self._settings
         limit = config["leg_limit"]
@@ -512,7 +579,7 @@ class TurnEndpoint:
 
         finished = self._clock()
         body = reply_body(
-            generation, ranked, final_set, config=config,
+            generation, ranked, final_set, config=config, plan_outcome=plan_outcome,
             legs={
                 "dense": LegRun("qdrant", limit, len(dense_hits)),
                 "lexical": LegRun("opensearch", limit, len(lexical_hits)),
@@ -526,7 +593,7 @@ class TurnEndpoint:
                 record=record_seconds, extraction=extraction_seconds, embedding=embedding_seconds,
                 dense=dense_span, lexical=lexical_span, objects=object_leg.span, controlling=controlling_span,
                 fusion=fusion_seconds, rerank_passages=rerank_passages, rerank_queue=rerank_queue,
-                rerank=rerank_seconds, passages=passages_seconds, total=finished - started,
+                rerank=rerank_seconds, passages=passages_seconds, total=finished - started, plan=plan_seconds,
             ),
         )
         # A copy: later stages add their timings here, never to the reply's own mapping.
@@ -562,7 +629,7 @@ class TurnEndpoint:
     async def _prepare_answer(
         self, request: Request, generation: PinnedGeneration, question: str,
         selected: tuple[passages.Passage, ...], retrieval: dict[str, object], started: float, send: Send, turn_log: TurnLog,
-        *, support_level: finalset.SupportLevel,
+        *, support_level: finalset.SupportLevel, thinking_arm: ThinkingArm,
     ) -> Callable[[], Awaitable[None]]:
         settings = self._settings
         engine: EngineClient = request.app.state.engine
@@ -572,20 +639,25 @@ class TurnEndpoint:
             question, [(passage.caption, passage.text) for passage in selected], support_level=support_level,
         )
 
-        def make_attempt(thinking_off: bool) -> tuple[bytes, AnswerMechanics]:
-            body = request_body(settings.engine_model, messages, sampling, thinking_off=thinking_off)
+        def make_attempt(thinking_off: bool, thinking_budget: int | None) -> tuple[bytes, AnswerMechanics]:
+            body = request_body(
+                settings.engine_model, messages, sampling, thinking_off=thinking_off, thinking_budget=thinking_budget,
+            )
             mechanics = AnswerMechanics(stream_state(question, turn_log.source, turn_log.chat_id))
             return json.dumps(body, separators=(",", ":")).encode(), mechanics
 
         async def work() -> None:
-            await self._generate(engine, generation, make_attempt, selected, retrieval, turn_log, started, send)
+            await self._generate(
+                engine, generation, make_attempt, selected, retrieval, turn_log, started, send, thinking_arm=thinking_arm,
+            )
 
         return work
 
     async def _generate(
-        self, engine: EngineClient, generation: PinnedGeneration, make_attempt: Callable[[bool], tuple[bytes, AnswerMechanics]],
+        self, engine: EngineClient, generation: PinnedGeneration,
+        make_attempt: Callable[[bool, int | None], tuple[bytes, AnswerMechanics]],
         selected: tuple[passages.Passage, ...], retrieval: dict[str, object], turn_log: TurnLog, started: float,
-        send: Send,
+        send: Send, *, thinking_arm: ThinkingArm,
     ) -> None:
         async def send_event(event: bytes) -> None:
             await send({"type": "http.response.body", "body": event, "more_body": True})
@@ -609,9 +681,11 @@ class TurnEndpoint:
             await send_event(events.phase("generate", 1))
             generating = self._clock()
 
-            for attempt in (1, 2):
-                thinking_off = attempt == 2
-                body, mechanics = make_attempt(thinking_off)
+            # The first attempt takes the turn's arm; the one retry is thinking off with no budget.
+            for arm in (thinking_arm, "off"):
+                thinking_off = arm == "off"
+                thinking_budget = arm if isinstance(arm, int) else None
+                body, mechanics = make_attempt(thinking_off, thinking_budget)
                 finish_reason: str | None = None
                 try:
                     try:
@@ -638,6 +712,7 @@ class TurnEndpoint:
                         prompt_tokens=usage.prompt_tokens if usage is not None else None,
                         completion_tokens=usage.completion_tokens if usage is not None else None,
                         reasoning_tokens=usage.reasoning_tokens if usage is not None else None,
+                        thinking_budget=thinking_budget,
                     ))
 
                 if mechanics.failure is not None:
@@ -656,7 +731,7 @@ class TurnEndpoint:
                     break
                 if failure_state is not None:
                     raise TurnFailure(failure_state, "generate")
-                if attempt == 1 and step.outcome == "empty" and step.finish_reason == "length":
+                if not thinking_off and step.outcome == "empty" and step.finish_reason == "length":
                     await send_event(events.phase("generate", 2))
                     continue
                 raise TurnFailure(State.GENERATION_EMPTY, "generate")

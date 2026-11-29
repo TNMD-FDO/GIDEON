@@ -1,4 +1,4 @@
-"""Parse research turn requests, decide the caller's claim, and settle retrieval."""
+"""Parse research turn requests, decide the caller's claim, and settle the turn settings."""
 
 import json
 from collections.abc import Sequence
@@ -8,6 +8,12 @@ from typing import Final, Self, cast
 from gideon.api.judged import source_for_header
 from gideon.guardrail.writer import EVAL_SOURCE, bounded_id
 from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_config
+from gideon.turn.research import (
+    THINKING_BUDGET,
+    ThinkingArm,
+    thinking_arm,
+    valid_thinking_budget,
+)
 from gideon.turn.states import RequestWord, State, TurnFailure
 
 _EVAL_FIELDS: Final = ("stop_after", "evidence", "overrides", "generation")
@@ -112,9 +118,20 @@ def claim(request: TurnRequest, source_values: Sequence[str], eval_identity: str
     return source
 
 
-def settle(request: TurnRequest, *, reranker: bool) -> RetrievalConfig:
+@dataclass(frozen=True, slots=True)
+class SettledTurn:
+    """The effective retrieval config and thinking arm of an admitted request."""
+
+    retrieval_config: RetrievalConfig
+    thinking_arm: ThinkingArm
+
+
+def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
     """Validate the overrides and requested stage after caller admission."""
-    config = effective_config(request.overrides, reranker=reranker)
+    overrides = dict(request.overrides or {})
+    has_budget = THINKING_BUDGET in overrides
+    budget = overrides.pop(THINKING_BUDGET, None)
+    config = effective_config(overrides, reranker=reranker)
     if isinstance(config, OverrideRefusal):
         if config.state == State.OVERRIDE_NOT_ALLOWED:
             raise TurnFailure(State.OVERRIDE_NOT_ALLOWED, "overrides")
@@ -126,4 +143,9 @@ def settle(request: TurnRequest, *, reranker: bool) -> RetrievalConfig:
         raise TurnFailure(State.STAGE_NOT_BUILT, "evidence")
     if request.kb_ids:
         raise TurnFailure(State.KB_IDS_NOT_BUILT, "kb_ids")
-    return config
+    override: ThinkingArm = None
+    if has_budget:
+        if request.stop_after == "retrieve" or not valid_thinking_budget(budget):
+            raise TurnFailure(State.OVERRIDE_INVALID, THINKING_BUDGET)
+        override = budget
+    return SettledTurn(config, thinking_arm(override))

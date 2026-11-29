@@ -253,7 +253,7 @@ class Legs(unittest.TestCase):
                 _, lexical_span = self.search("lexical", text, ticks=lexical_ticks)
                 _, controlling_span = self.search("controlling", vector, ticks=controlling_ticks)
                 metrics = TurnTimings(
-                    record=1, extraction=0.75, embedding=5,
+                    record=1, extraction=0.75, plan=0.5, embedding=5,
                     dense=dense_span, lexical=lexical_span, controlling=controlling_span, objects=objects_span,
                     fusion=fusion_seconds, rerank_passages=rerank_timings["rerank_passages"],
                     rerank_queue=rerank_timings["rerank_queue"], rerank=rerank_timings["rerank"], passages=0.0, total=total,
@@ -263,6 +263,7 @@ class Legs(unittest.TestCase):
                 self.assertEqual(metrics["controlling"], (controlling_ticks[1] - controlling_ticks[0]) * 1000)
                 self.assertEqual(metrics["objects"], 0 if objects_span is None else objects_span.seconds * 1000)
                 self.assertEqual(metrics["extraction"], 750)
+                self.assertEqual(metrics["plan"], 500)
                 self.assertEqual(
                     retrieval_milliseconds((dense_span, controlling_span, lexical_span, objects_span), fusion_seconds),
                     expected,

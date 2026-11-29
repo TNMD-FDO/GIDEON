@@ -5,7 +5,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final, cast
 
-from gideon.evaluation import baselines, pool_coordinates, research_door
+from gideon.evaluation import baselines, omission, pool_coordinates, research_door
 from gideon.evaluation.assessments import Assessments, agreement
 from gideon.evaluation.evalset import LoadedSet, select_cases
 from gideon.evaluation.generation import GenerationAccess
@@ -40,29 +40,35 @@ PROBLEMS: Final[frozenset[str]] = frozenset({
 _JUDGMENTS_CATEGORY: Final[tuple[str, str]] = ("judgments", "judgments")
 _FIGURE_KEYS: Final[tuple[str, ...]] = ("ndcg_at_10", "recall_at_50", "hole_at_10")
 _GRADES: Final = range(4)
+_RANKED_FILE_OMISSION: Final = "omission: not read from a ranked file"
 
 
 @dataclass(frozen=True, slots=True)
 class _RankedTurns:
-    """The resolved rankings, per-query refusals, and reply latencies."""
+    """The resolved rankings and checked replies used to score each query, with each query's message id."""
 
     ranked: dict[str, tuple[Coordinates, ...]] | Problem
+    replies: dict[str, research_door.Reply]
     failures: dict[str, dict[str, JSONValue]]
     latencies: dict[str, float]
+    message_ids: dict[str, str]
 
 
 def _rank_turns(
     eval_set: LoadedSet, case_ids: tuple[str, ...], generation: GenerationAccess,
     expected_hash: str, context: RunContext,
 ) -> _RankedTurns:
-    pools: dict[str, tuple[str, ...]] = {}
+    replies: dict[str, research_door.Reply] = {}
     failures: dict[str, dict[str, JSONValue]] = {}
     latencies: dict[str, float] = {}
+    message_ids: dict[str, str] = {}
     for case_id in case_ids:
         context.checkpoint()
+        message_id = context.message_id_factory()
+        message_ids[case_id] = message_id
         reply = research_door.send(
             context.host, context.turns_dir, cast(str, eval_set.cases_by_id[case_id]["question"]),
-            context.turn_overrides, generation=context.turn_generation,
+            context.turn_overrides, message_id=message_id, generation=context.turn_generation,
         )
         if isinstance(reply, research_door.Failure):
             failure: dict[str, JSONValue] = {"problem": reply.code}
@@ -76,12 +82,13 @@ def _rank_turns(
         elif reply.config_hash != expected_hash:
             failures[case_id] = {"problem": "config-differs"}
         else:
-            pools[case_id] = reply.chunk_ids
+            replies[case_id] = reply
 
+    pools = {case_id: reply.chunk_ids for case_id, reply in replies.items()}
     context.checkpoint()
     resolved = pool_coordinates.read_coordinates(generation.name, pools, context)
     if isinstance(resolved, Problem):
-        return _RankedTurns(resolved, failures, latencies)
+        return _RankedTurns(resolved, replies, failures, latencies, message_ids)
     ranked: dict[str, tuple[Coordinates, ...]] = {}
     for case_id, entries in resolved.items():
         coordinates_at_rank = tuple(entry for entry in entries if entry is not None)
@@ -89,7 +96,25 @@ def _rank_turns(
             failures[case_id] = {"problem": "pool-unresolved"}
         else:
             ranked[case_id] = coordinates_at_rank
-    return _RankedTurns(ranked, failures, latencies)
+    return _RankedTurns(ranked, replies, failures, latencies, message_ids)
+
+
+def _count_omission(
+    reply: research_door.Reply, ranked: tuple[Coordinates, ...], gold: tuple[Coordinates, ...],
+    courts_by_source: Mapping[str, str],
+) -> omission.Counts:
+    """Reuse the ranked pool's coordinates to measure gold in fused order."""
+
+    by_chunk_id = dict(zip(reply.chunk_ids, ranked, strict=True))
+    return omission.count(
+        gold,
+        (
+            (by_chunk_id[chunk_id], chunk_id in reply.floor_dropped_chunk_ids)
+            for chunk_id in reply.fused_chunk_ids
+        ),
+        (by_chunk_id[chunk_id] for chunk_id in reply.final_set_chunk_ids),
+        depth=reply.stage2_depth, scope_courts=reply.scope_courts, courts_by_source=courts_by_source,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +236,7 @@ def _report(
     drop_counts: Counter[DropKind],
     assessment_lines: tuple[str, ...],
     *,
+    omission_lines: tuple[str, ...],
     door_detail: str,
     uses_turn: bool,
 ) -> str:
@@ -247,6 +273,7 @@ def _report(
             if isinstance(result.metrics[key], float)
         )
         lines.append(f"{key} mean {_render_figure(_mean(values))} count {len(values)}")
+    lines.extend(omission_lines)
     lines.extend(assessment_lines)
     touched = tuple(result for result in results if result.metrics["dropped_passages"])
     kinds = ", ".join(f"{kind} {drop_counts[kind]}" for kind in DROP_KINDS)
@@ -290,18 +317,24 @@ def _report(
 
 def _failed(
     case_ids: tuple[str, ...], unsigned: int, code: str, problem: Problem,
-    *, door_detail: str, latencies: Mapping[str, float] | None = None,
+    *, door_detail: str, uses_turn: bool = True, latencies: Mapping[str, float] | None = None,
+    message_ids: Mapping[str, str] | None = None,
 ) -> SliceResult:
     """Fail every counted query and report the problem with its fix."""
 
     reply_latencies = {} if latencies is None else latencies
+    message_ids = {} if message_ids is None else message_ids
     results = tuple(
-        CaseResult(case_id, 1, "fail", {"problem": code}, latency_ms=reply_latencies.get(case_id))
+        CaseResult(
+            case_id, 1, "fail", {"omission": None, "problem": code}, latency_ms=reply_latencies.get(case_id),
+            provenance_ref=message_ids.get(case_id),
+        )
         for case_id in case_ids
     )
     lines = (
         f"{len(case_ids)} counted, {unsigned} unsigned excluded, {door_detail}",
         *report.failure_lines(problem.fix, f"{code}: {problem.problem}"),
+        *(() if uses_turn else (_RANKED_FILE_OMISSION,)),
         "judgments: fail",
     )
     return SliceResult(False, "\n".join(lines) + "\n", results)
@@ -334,10 +367,12 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
         return _failed(case_ids, len(selected.unsigned), "generation-unresolved", Problem(
             "the stores generation was not resolved",
             f"Run {retry} through the command's stores preconditions, then retry.",
-        ), door_detail=door_detail)
+        ), door_detail=door_detail, uses_turn=uses_turn)
 
     failures: dict[str, dict[str, JSONValue]] = {}
     latencies: dict[str, float] = {}
+    replies: dict[str, research_door.Reply] = {}
+    message_ids: dict[str, str] = {}
     if ranked_lists is None:
         if expected_hash is None:
             return _failed(case_ids, len(selected.unsigned), "config-differs", Problem(
@@ -358,12 +393,14 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
             ), door_detail=door_detail)
         turn_inputs = _rank_turns(eval_set, case_ids, generation, expected_hash, context)
         latencies = turn_inputs.latencies
+        message_ids = turn_inputs.message_ids
         if isinstance(turn_inputs.ranked, Problem):
             return _failed(
                 case_ids, len(selected.unsigned), "record-unreachable", turn_inputs.ranked,
-                door_detail=door_detail, latencies=latencies,
+                door_detail=door_detail, latencies=latencies, message_ids=message_ids,
             )
         ranked_lists = turn_inputs.ranked
+        replies = turn_inputs.replies
         failures = turn_inputs.failures
 
     source_ids = {entry[0] for ranked in ranked_lists.values() for entry in ranked}
@@ -380,19 +417,46 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
     if isinstance(manifest, Problem):
         return _failed(
             case_ids, len(selected.unsigned), "record-unreachable", manifest,
-            door_detail=door_detail, latencies=latencies,
+            door_detail=door_detail, uses_turn=uses_turn, latencies=latencies, message_ids=message_ids,
         )
+
+    gold_by_query = {case_id: held_passages(grouped.get(case_id, ()), manifest) for case_id in case_ids}
+    relevant_by_query = {
+        case_id: tuple(coordinate for coordinate, grade in held if grade >= RELEVANT_GRADE)
+        for case_id, (held, _) in gold_by_query.items()
+    }
+    foreign_by_query = {
+        case_id: foreign_entries(ranked, manifest)
+        for case_id, ranked in ranked_lists.items() if case_id in active
+    }
+    measured_replies = {
+        case_id: replies[case_id]
+        for case_id, foreign in foreign_by_query.items()
+        if not foreign and case_id in replies and case_id not in failures
+    }
+    scoped_ids = tuple(case_id for case_id, reply in measured_replies.items() if reply.scope_courts is not None)
+    courts_by_source: dict[str, str] = {}
+    if scoped_ids:
+        scoped_sources = {coordinate[0] for case_id in scoped_ids for coordinate in relevant_by_query[case_id]}
+        context.checkpoint()
+        courts = pool_coordinates.read_courts(generation.name, scoped_sources, context)
+        if isinstance(courts, Problem):
+            return _failed(
+                case_ids, len(selected.unsigned), "record-unreachable", courts,
+                door_detail=door_detail, latencies=latencies, message_ids=message_ids,
+            )
+        courts_by_source = courts
 
     case_results: list[CaseResult] = []
     query_assessments: list[_QueryAssessment] = []
-    held_by_query: dict[str, tuple[GradedPassage, ...]] = {}
+    omission_cases: list[omission.CaseCounts] = []
+    held_by_query = {case_id: held for case_id, (held, _) in gold_by_query.items() if held}
     drop_counts: Counter[DropKind] = Counter()
     for case_id in case_ids:
         context.checkpoint()
         passages = grouped.get(case_id, [])
-        held, dropped = held_passages(passages, manifest)
-        if held:
-            held_by_query[case_id] = held
+        held, dropped = gold_by_query[case_id]
+        relevant = relevant_by_query[case_id]
         dropped_coordinates: list[str] = []
         for drop in dropped:
             source_id, sha256, start, end = drop.passage[0]
@@ -400,7 +464,7 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
             drop_counts[drop.kind] += 1
         ranked = ranked_lists.get(case_id, ())
         covered = case_id in ranked_lists
-        foreign = foreign_entries(ranked, manifest)
+        foreign = foreign_by_query.get(case_id, ())
         failure = failures.get(case_id, {})
         can_score = bool(held and covered and not foreign and not failure)
         if can_score:
@@ -411,18 +475,28 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
             )
         else:
             figures = (None, None, None)
+        omission_metrics: JSONValue = None
+        reply = measured_replies.get(case_id)
+        if reply is not None:
+            counts = _count_omission(reply, ranked, relevant, courts_by_source)
+            scoped = reply.scope_courts is not None
+            abstained = reply.support_level == "none"
+            omission_cases.append(omission.CaseCounts(case_id, counts, reply.stage2_depth, scoped, abstained))
+            omission_metrics = omission.row_mapping(
+                counts, depth=reply.stage2_depth, scoped=scoped,
+                scope_out_of_corpus=bool(reply.scope_out_of_corpus), abstained=abstained,
+            )
         metrics: Mapping[str, JSONValue] = {
             "ndcg_at_10": figures[0],
             "recall_at_50": figures[1],
             "hole_at_10": figures[2],
             "graded_passages": len(passages),
-            "relevant_passages": sum(
-                grade >= RELEVANT_GRADE for _coordinate, grade in held
-            ),
+            "relevant_passages": len(relevant),
             "ranked_passages": len(ranked),
             "dropped_passages": len(dropped),
             "dropped": list[JSONValue](sorted(dropped_coordinates)),
             "foreign_ranked": len(foreign),
+            "omission": omission_metrics,
             **failure,
         }
         judge = None
@@ -440,6 +514,7 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
                 metrics,
                 judge=judge,
                 latency_ms=latencies.get(case_id),
+                provenance_ref=message_ids.get(case_id),
             )
         )
 
@@ -447,6 +522,23 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
     assessment_lines = (
         () if assessments is None else _assessment_lines(assessments, query_assessments)
     )
+    if uses_turn:
+        harvest_ids = tuple(case_id for case_id in case_ids if "seed" in eval_set.cases_by_id[case_id])
+        harvest_line = omission.pooled_line(
+            "harvest", (case.counts for case in omission_cases if not case.abstained and case.case_id in harvest_ids),
+        )
+        out_of_corpus = (
+            case_id for case_id in case_ids
+            if case_id in measured_replies and measured_replies[case_id].scope_out_of_corpus
+        )
+        harvest_without_gold = " ".join(case_id for case_id in harvest_ids if not relevant_by_query[case_id])
+        omission_lines = (
+            *omission.report_lines(omission_cases, extra_pooled_lines=(harvest_line,)),
+            omission.out_of_corpus_line(out_of_corpus),
+            f"omission harvest with no relevant gold: {harvest_without_gold or 'none'}",
+        )
+    else:
+        omission_lines = (_RANKED_FILE_OMISSION,)
     # The verdict is coverage and input validity, never a metric: a row fails
     # exactly when its turn failed, its pool did not resolve, a judged query had
     # no ranked list, or its list holds an entry the generation does not hold.
@@ -454,6 +546,7 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
         all(result.verdict == "pass" for result in results),
         _report(
             results, held_by_query, ranked_lists, generation, drop_counts, assessment_lines,
+            omission_lines=omission_lines,
             door_detail=door_detail, uses_turn=uses_turn,
         ),
         results,

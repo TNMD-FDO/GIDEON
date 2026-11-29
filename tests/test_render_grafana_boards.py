@@ -7,6 +7,7 @@ import unittest
 from itertools import combinations, pairwise
 from typing import Any
 
+import test_render
 import yaml  # type: ignore[import-untyped]
 from test_render_grafana import EXAMPLE, ROOT, SECOND, _datasource_uids, inputs
 from test_render_grafana_runbook import render_tile_facts
@@ -16,6 +17,7 @@ from gideon.evaluation.evalset import SHAPE_REGISTRY, TIER_2_CATEGORY
 from gideon.evaluation.window import QUIET_WINDOW_END_HOUR
 from gideon.host.index.generations import COLLECTIONS
 from gideon.host.render import ARTIFACTS, VerbatimArtifact, render_all
+from gideon.host.render.api import API_METRICS_JOB_NAME
 from gideon.host.render.engine import ENGINE_JOB_NAME
 from gideon.host.render.grafana import (
     BACKUP_TEMPLATE,
@@ -23,16 +25,23 @@ from gideon.host.render.grafana import (
     DATASOURCES_TEMPLATE,
     DRILL_MAX_GAP_DAYS,
     EVAL_TEMPLATE,
+    TURN_SLO_MEASURES,
+    TURN_SLO_SHARE,
     GrafanaBackupArtifact,
     GrafanaCorpusArtifact,
     GrafanaEvalArtifact,
+    GrafanaGenerationArtifact,
     GrafanaGpuArtifact,
     GrafanaOverviewArtifact,
+    GrafanaRetrievalArtifact,
+    GrafanaRulesArtifact,
+    turn_slo_share_expression,
 )
 from gideon.host.render.systemd import NIGHTLY_CALENDAR
 from gideon.host.site import FIELD_REGISTRY
 from gideon.improvement import tally
 from gideon.improvement.triggers import load_trigger_registry, render_errors
+from gideon.turn import measures
 from gideon.worker.metrics import KNOWN_QUEUES
 from tools.boards.page import GRID_CELL_HEIGHT, GRID_CELL_MARGIN, VIEWPORT_WIDTH
 
@@ -344,6 +353,8 @@ class Dashboards(unittest.TestCase):
                 self.assertIn("titleSize", text)
                 self.assertEqual(text["titleSize"], 14)
                 grid = stat_tiles(panel["gridPos"]["w"], panel["gridPos"]["h"], len(facts.tiles))
+                if label == "example":
+                    self.assertEqual(grid["rows"], 3)
                 # Every name must fit the ordinary tile, whichever row gets it;
                 # a short last row only gives its tiles more room.
                 room = title_room(grid["width"], grid["height"])
@@ -911,7 +922,7 @@ class EvalBoard(unittest.TestCase):
             ).by_path,
         )
 
-    def test_eight_panels_show_only_recorded_fields(self) -> None:
+    def test_nine_panels_show_only_recorded_fields(self) -> None:
         board = json.loads(GrafanaEvalArtifact.emit(inputs()))
         gpu_board = json.loads(GrafanaGpuArtifact.emit(inputs()))
         self.assertEqual(board["uid"], "gideon-eval")
@@ -931,6 +942,7 @@ class EvalBoard(unittest.TestCase):
                 "Run duration against the night",
                 "Failed cases of newest nightly runs",
                 "Proposals waiting",
+                "User-turn latency: eval hours and normal hours",
                 "Last eval trip",
             },
         )
@@ -986,14 +998,80 @@ class EvalBoard(unittest.TestCase):
             self.assertIn(column, failed)
 
         trip = panels["Last eval trip"]
+        self.assertEqual(board["panels"][-1], trip)
         self.assertEqual(trip["type"], "stat")
-        self.assertEqual(trip["gridPos"], {"h": 5, "w": 8, "x": 0, "y": 56})
+        self.assertEqual(trip["gridPos"], {"h": 5, "w": 8, "x": 16, "y": 56})
         self.assertEqual(trip["options"]["colorMode"], "none")
         self.assertEqual(
             trip["targets"][0]["rawSql"],
             "SELECT EXTRACT(EPOCH FROM (now() - max(at))) AS age_seconds "
             "FROM guardrail_trips WHERE source = 'eval'",
         )
+
+    def test_m17_classifies_answered_user_turns_by_hour_once(self) -> None:
+        board = json.loads(GrafanaEvalArtifact.emit(inputs()))
+        panel = next(
+            panel for panel in board["panels"]
+            if panel["title"] == "User-turn latency: eval hours and normal hours"
+        )
+        self.assertEqual(panel["type"], "stat")
+        self.assertEqual(panel["datasource"], {"type": "postgres", "uid": "gideon-rows"})
+        target, = panel["targets"]
+        self.assertEqual(target["datasource"], panel["datasource"])
+        self.assertEqual(target["format"], "table")
+        self.assertTrue(target["rawQuery"])
+        sql = " ".join(target["rawSql"].split())
+        ctes = set(re.findall(r"(?:\bWITH|,)\s+(\w+)\s+AS\s*\(", sql, re.IGNORECASE))
+        sources = set(re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql, re.IGNORECASE))
+        self.assertEqual(sources - ctes, {"turn_log", "eval_runs"})
+        self.assertNotRegex(sql, r"(?i)\b(?:join|stack)\b")
+        self.assertNotRegex(sql, r"(?i)\b(?:question|answer|candidate|reason|prompt|text|(?:\w+_)?id)\b")
+        self.assertNotRegex(sql, r"(?i)\b(?:metrics|judge)\b(?!\s*->)")
+        self.assertIn("date_trunc('hour', t.at) AS hour_start", sql)
+        self.assertIn(
+            "WHERE $__timeFilter(t.at) AND t.source = 'user' "
+            "AND t.outcome IN ('complete', 'truncated', 'tripped') "
+            "AND t.timings_ms->>'total' IS NOT NULL",
+            sql,
+        )
+        self.assertIn("(t.timings_ms->>'total')::double precision AS total_ms", sql)
+        self.assertIn(
+            "EXISTS ( SELECT 1 FROM eval_runs AS r "
+            "WHERE r.started_at < t.hour_start + interval '1 hour' "
+            "AND r.finished_at > t.hour_start ) AS eval_hour",
+            sql,
+        )
+        self.assertTrue(sql.endswith("HAVING count(*) > 0"))
+        columns = outer_select_columns(sql)
+        self.assertEqual(columns, ["eval_p95_seconds", "eval_turns", "normal_p95_seconds", "normal_turns"])
+        for group, condition in (("eval", "eval_hour"), ("normal", "NOT eval_hour")):
+            with self.subTest(group=group):
+                self.assertIn(
+                    "(percentile_cont(0.95) WITHIN GROUP (ORDER BY total_ms) "
+                    f"FILTER (WHERE {condition})) / 1000.0 AS {group}_p95_seconds",
+                    sql,
+                )
+                self.assertIn(f"count(*) FILTER (WHERE {condition}) AS {group}_turns", sql)
+
+        defaults = panel["fieldConfig"]["defaults"]
+        overrides = column_overrides(panel)
+        self.assertEqual(list(overrides), columns)
+        options = panel["options"]
+        self.assertEqual(options["colorMode"], "none")
+        self.assertEqual(options["textMode"], "value_and_name")
+        position = panel["gridPos"]
+        tiles = stat_tiles(position["w"], position["h"], len(columns))
+        room = title_room(tiles["width"], tiles["height"])
+        for column, name, unit in zip(
+            columns, ("Eval p95", "Eval turns", "Normal p95", "Normal turns"),
+            ("s", "none", "s", "none"), strict=True,
+        ):
+            with self.subTest(column=column):
+                self.assertEqual(overrides[column]["displayName"], name)
+                self.assertEqual(overrides[column].get("unit", defaults["unit"]), unit)
+                self.assertLessEqual(len(name) * TITLE_CHAR_WIDTH_BOUND, room)
+        self.assertIn("M17", panel["description"])
+        self.assertIn("docs/runbooks/observability.md §3", panel["description"])
 
     def test_last_run_bound_requires_a_passing_run_and_positive_count(self) -> None:
         board = json.loads(GrafanaEvalArtifact.emit(inputs()))
@@ -1047,12 +1125,12 @@ class EvalBoard(unittest.TestCase):
 
     def test_proposals_panel_reads_the_newest_tally_and_keeps_empty_lists_visible(self) -> None:
         board = json.loads(GrafanaEvalArtifact.emit(inputs()))
-        panel = board["panels"][-2]
-        self.assertEqual(panel["title"], "Proposals waiting")
+        panels = {panel["title"]: panel for panel in board["panels"]}
+        panel = panels["Proposals waiting"]
         self.assertEqual(panel["type"], "table")
         self.assertEqual(panel["datasource"], {"type": "postgres", "uid": "gideon-rows"})
-        sixth = board["panels"][-3]["gridPos"]
-        self.assertEqual(panel["gridPos"]["y"], sixth["y"] + sixth["h"])
+        failed_cases = panels["Failed cases of newest nightly runs"]["gridPos"]
+        self.assertEqual(panel["gridPos"]["y"], failed_cases["y"] + failed_cases["h"])
         self.assertEqual(panel["gridPos"]["w"], 24)
         self.assertEqual(panel["gridPos"]["x"], 0)
         self.assertEqual(len(panel["targets"]), 1)
@@ -1193,6 +1271,7 @@ class EvalBoard(unittest.TestCase):
         last = by_title["Last run per suite and kind"]
         failed = by_title["Failed cases of newest nightly runs"]
         proposals = by_title["Proposals waiting"]
+        latency = by_title["User-turn latency: eval hours and normal hours"]
         trip = by_title["Last eval trip"]
         self.assertEqual(last["y"], 0)
         self.assertEqual(nightly["y"], last["y"] + last["h"])
@@ -1204,7 +1283,11 @@ class EvalBoard(unittest.TestCase):
         self.assertEqual(refusal["y"], gate["y"] + gate["h"])
         self.assertEqual(failed["y"], refusal["y"] + refusal["h"])
         self.assertEqual(proposals["y"], failed["y"] + failed["h"])
-        self.assertEqual(trip["y"], proposals["y"] + proposals["h"])
+        self.assertEqual(latency["y"], proposals["y"] + proposals["h"])
+        self.assertEqual((latency["y"], latency["h"]), (trip["y"], trip["h"]))
+        self.assertEqual(latency["x"], 0)
+        self.assertEqual(trip["x"], latency["w"])
+        self.assertEqual(latency["w"] + trip["w"], GRID_COLUMNS)
         self.assertEqual(
             [panel["title"] for panel in panels],
             [panel["title"] for panel in sorted(panels, key=lambda panel: (panel["gridPos"]["y"], panel["gridPos"]["x"]))],
@@ -1820,6 +1903,153 @@ class CorpusBoard(unittest.TestCase):
             override["properties"],
             [{"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 10]}}],
         )
+
+
+class TurnBoards(unittest.TestCase):
+    def test_boards_render_verbatim_on_gpu_hosts(self) -> None:
+        for path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
+            site_inputs = test_render.inputs(path, no_gpu=no_gpu)
+            rendered = render_all(site_inputs)
+            for artifact, tag, title, panels in (
+                (GrafanaRetrievalArtifact, "retrieval", "GIDEON Retrieval", [
+                    "Retrieval latency", "Retrieval latency through rerank", "Users' turns within bounds",
+                    "Rerank seats taken", "Rerank turns waiting", "Rerank queue timeouts", "Turns observed by source",
+                ]),
+                (GrafanaGenerationArtifact, "generation", "GIDEON Generation", [
+                    "Time to first paragraph", "Time to complete answer", "Answers observed by source",
+                ]),
+            ):
+                with self.subTest(board=tag, site=path.name, no_gpu=no_gpu):
+                    if no_gpu:
+                        self.assertNotIn(artifact.relative_path, rendered.by_path)
+                        continue
+                    output = rendered.by_path[artifact.relative_path]
+                    self.assertEqual(output.owners, ("grafana",))
+                    self.assertEqual(output.content, site_inputs.templates[artifact.template_paths[0]])
+                    board = json.loads(output.content)
+                    self.assertEqual(board["uid"], f"gideon-{tag}")
+                    self.assertEqual(board["title"], title)
+                    self.assertEqual(board["tags"], ["GIDEON", tag])
+                    self.assertEqual(board["time"], {"from": "now-6h", "to": "now"})
+                    self.assertEqual([panel["title"] for panel in board["panels"]], panels)
+
+    def test_queries_select_the_api_job_and_series_the_service_exposes(self) -> None:
+        class Gate:
+            in_flight = 0
+            waiters = 0
+            timeouts = 0
+
+        exposition = measures.format_metrics(measures.TurnMeasures(), Gate())
+        series = set(re.findall(r"(?m)^(gideon_turn_\w+)[{ ]", exposition))
+        job = f'job="{API_METRICS_JOB_NAME}"'
+        page_panels = {
+            "Retrieval latency", "Retrieval latency through rerank",
+            "Users' turns within bounds", "Rerank queue timeouts",
+        }
+        site_inputs = inputs()
+        for artifact in (GrafanaRetrievalArtifact, GrafanaGenerationArtifact):
+            board = json.loads(artifact.emit(site_inputs))
+            for panel in board["panels"]:
+                with self.subTest(board=board["uid"], panel=panel["title"]):
+                    self.assertEqual(panel["datasource"], {"type": "prometheus", "uid": "prometheus"})
+                    self.assertEqual(_datasource_uids(panel), {"prometheus"})
+                    section = 4 if panel["title"] in page_panels else 3
+                    self.assertIn(f"docs/runbooks/observability.md §{section}.", panel["description"])
+                    for target in panel["targets"]:
+                        selectors = re.findall(r'\b(gideon_turn_\w+)(?:\{([^}]+)\})?', target["expr"])
+                        self.assertTrue(selectors, target["expr"])
+                        for metric, labels in selectors:
+                            self.assertIn(metric, series)
+                            self.assertIn(job, labels.split(","))
+
+    def test_latency_charts_show_both_percentiles_by_source(self) -> None:
+        site_inputs = inputs()
+        retrieval = json.loads(GrafanaRetrievalArtifact.emit(site_inputs))
+        generation = json.loads(GrafanaGenerationArtifact.emit(site_inputs))
+        bounds = {entry.series: entry.bound_seconds for entry in TURN_SLO_MEASURES}
+        panels = {panel["title"]: panel for board in (retrieval, generation) for panel in board["panels"]}
+        for title, series in (
+            ("Retrieval latency", measures.RETRIEVAL_METRIC),
+            ("Retrieval latency through rerank", measures.THROUGH_RERANK_METRIC),
+            ("Time to first paragraph", measures.FIRST_PARAGRAPH_METRIC),
+            ("Time to complete answer", measures.COMPLETE_METRIC),
+        ):
+            with self.subTest(panel=title):
+                panel = panels[title]
+                self.assertEqual(panel["type"], "timeseries")
+                defaults = panel["fieldConfig"]["defaults"]
+                self.assertEqual(defaults["unit"], "s")
+                if series in bounds:
+                    self.assertEqual(defaults["custom"]["thresholdsStyle"], {"mode": "line"})
+                    self.assertEqual(
+                        defaults["thresholds"]["steps"],
+                        [{"color": "green", "value": None}, {"color": "red", "value": bounds[series]}],
+                    )
+                else:
+                    self.assertNotIn("thresholds", defaults)
+                selector = f'{series}_bucket{{job="{API_METRICS_JOB_NAME}"}}'
+                self.assertEqual(
+                    [(target["expr"], target["legendFormat"]) for target in panel["targets"]],
+                    [
+                        (f"histogram_quantile({p}, sum by (le, source) (rate({selector}[$__rate_interval])))",
+                         f"{{{{source}}}} p{p * 100:.0f}")
+                        for p in (0.5, 0.95)
+                    ],
+                )
+
+    def test_share_and_timeout_cards_follow_the_page_queries(self) -> None:
+        site_inputs = inputs()
+        board = json.loads(GrafanaRetrievalArtifact.emit(site_inputs))
+        panels = {panel["title"]: panel for panel in board["panels"]}
+        share = panels["Users' turns within bounds"]
+        self.assertEqual(
+            [(target["legendFormat"], target["expr"]) for target in share["targets"]],
+            [(entry.name, turn_slo_share_expression(entry)) for entry in TURN_SLO_MEASURES],
+        )
+        defaults = share["fieldConfig"]["defaults"]
+        self.assertEqual(defaults["unit"], "percentunit")
+        self.assertEqual(defaults["thresholds"]["steps"], [
+            {"color": "red", "value": None}, {"color": "green", "value": TURN_SLO_SHARE},
+        ])
+        self.assertEqual(share["options"]["colorMode"], "background")
+        # No measured user turn, an idle box or turns failing before retrieval,
+        # leaves no share; it must not read as a red breach or claim no one came.
+        self.assertEqual(defaults["mappings"], [{"type": "special", "options": {
+            "match": "null+nan", "result": {"text": "No user latency measurements", "color": "transparent", "index": 0},
+        }}])
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(site_inputs))["groups"]
+        timeout_rule = next(rule for group in groups for rule in group["rules"] if rule["uid"] == "gideon-rerank-timeouts")
+        timeouts = panels["Rerank queue timeouts"]
+        self.assertEqual([target["expr"] for target in timeouts["targets"]], [timeout_rule["data"][0]["model"]["expr"]])
+        timeout_defaults = timeouts["fieldConfig"]["defaults"]
+        self.assertEqual(timeout_defaults["thresholds"]["steps"], [{"color": "red", "value": None}])
+        self.assertEqual(timeout_defaults["mappings"][0]["options"], {"0": {"text": "0", "color": "green", "index": 0}})
+        self.assertEqual(timeouts["options"]["colorMode"], "value")
+
+    def test_rerank_depth_and_observation_counts_use_their_own_series(self) -> None:
+        site_inputs = inputs()
+        retrieval = json.loads(GrafanaRetrievalArtifact.emit(site_inputs))
+        generation = json.loads(GrafanaGenerationArtifact.emit(site_inputs))
+        panels = {panel["title"]: panel for board in (retrieval, generation) for panel in board["panels"]}
+        job = f'{{job="{API_METRICS_JOB_NAME}"}}'
+        for title, series in (
+            ("Rerank seats taken", measures.RERANK_IN_FLIGHT_METRIC),
+            ("Rerank turns waiting", measures.RERANK_WAITING_METRIC),
+        ):
+            with self.subTest(panel=title):
+                self.assertEqual(
+                    [target["expr"] for target in panels[title]["targets"]],
+                    [f"max_over_time({series}{job}[$__interval])"],
+                )
+        for title, series in (
+            ("Turns observed by source", measures.TURNS_METRIC),
+            ("Answers observed by source", f"{measures.COMPLETE_METRIC}_count"),
+        ):
+            with self.subTest(panel=title):
+                target, = panels[title]["targets"]
+                self.assertTrue(target["instant"])
+                self.assertEqual(target["legendFormat"], "{{source}}")
+                self.assertEqual(target["expr"], f"sum by (source) (increase({series}{job}[$__range]))")
 
 
 class GpuBoard(unittest.TestCase):

@@ -61,7 +61,8 @@ class SliceSpec:
     model assessor's grades file, for the slice. ``accepts_ranked`` admits
     ``--ranked``, a ranked-list file that replaces the Research surface for
     that run. ``accepts_selection`` admits ``--unsigned`` and ``--tuning`` for
-    a slice naming the Research surface.
+    a slice naming the Research surface. ``accepts_thinking_budget`` admits
+    ``--thinking-budget`` for a slice that sends full Research turns.
     A slice names at least one surface on the box, and the ranked-list file
     alone is not one: a set naming nothing on the box is refused at
     construction.
@@ -89,6 +90,7 @@ class SliceSpec:
     accepts_assessments: bool = False
     accepts_ranked: bool = False
     accepts_selection: bool = False
+    accepts_thinking_budget: bool = False
 
     def __post_init__(self) -> None:
         if CallSurface.TURNS in self.surfaces and CallSurface.ENGINE not in self.surfaces:
@@ -112,6 +114,8 @@ class SliceSpec:
             raise ValueError(
                 "a slice accepting --unsigned and --tuning must name the Research surface"
             )
+        if self.accepts_thinking_budget and CallSurface.RESEARCH not in self.surfaces:
+            raise ValueError("a slice accepting --thinking-budget must name the Research surface")
 
     def run_surfaces(self, *, has_ranked: bool) -> frozenset[CallSurface]:
         """Replace Research with the ranked-list surface when an accepted file is given."""
@@ -216,6 +220,7 @@ _RESEARCH_QA_RETRIEVAL: Final[SliceSpec] = SliceSpec(
     turn_calls=None,
     decision=research_qa_slice.IN_EVIDENCE,
     accepts_selection=True,
+    accepts_thinking_budget=True,
 )
 _SYNTHESIS_CATEGORY: Final = ("research-qa", "synthesis")
 _RESEARCH_QA_SYNTHESIS: Final[SliceSpec] = replace(
