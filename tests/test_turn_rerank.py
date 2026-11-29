@@ -29,7 +29,7 @@ from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.fusion import PoolEntry
 from gideon.turn.instruction import RETRIEVAL_INSTRUCTION
 from gideon.turn.passages import Passage
-from gideon.turn.prompt import messages
+from gideon.turn.prompt import PromptProvenance, legal_messages
 from gideon.turn.states import State, TurnFailure
 from gideon.turn.turnlog import record_turn
 
@@ -106,10 +106,11 @@ class TurnRerank(TurnEndpointFixture):
             chunk_id: f"Fictitious passage {'very ' * length}long."
             for length, chunk_id in enumerate(reversed(selected), start=1)
         }
+        source = self.passage_doc["_source"]
         self.upstream_replies[self.mget_path] = {
             "docs": [
                 {**self.passage_doc, "_id": chunk_id, "_source": {
-                    "text": text, "doc_id": f"fixture-opinion-{index}", "token_count": len(text.split()),
+                    **source, "text": text, "doc_id": f"fixture-opinion-{index}", "token_count": len(text.split()),
                 }}
                 for index, (chunk_id, text) in enumerate(texts.items())
             ],
@@ -174,8 +175,9 @@ class TurnRerank(TurnEndpointFixture):
         self.assertEqual(json.loads(self.requests[self.mget_path].content), read)
         self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
         _, generation_request = self.engine_requests
-        self.assertEqual(json.loads(generation_request.content)["messages"], messages(
-            message, [("", texts[chunk_id]) for chunk_id in ordered_ids], support_level="ok",
+        hits = [self.prompt_hit(hit, {**source, "text": texts[hit["chunk_id"]]}) for hit in body["final_set"]]
+        self.assertEqual(json.loads(generation_request.content)["messages"], legal_messages(
+            message, hits, PromptProvenance(body["generation"]["lockfiles"], "off"), support_level="ok",
         ))
         self.assertEqual(json.loads(self.turn_row()["evidence"]), body["final_set"])
 
@@ -489,7 +491,9 @@ class RerankGate(unittest.IsolatedAsyncioTestCase):
         ) as client:
             async def call() -> None:
                 async with self.gate.seat(5):
-                    passage = Passage("fixture-chunk", 1, "", "Fictitious passage.", doc_id="fixture-opinion", token_count=3)
+                    passage = Passage(
+                        "fixture-chunk", 1, "majority", "Fictitious passage.", doc_id="fixture-opinion", token_count=3,
+                    )
                     await rerank.score(client, key_file, QUERY, (passage,))
 
             bound = 0.02
@@ -520,7 +524,7 @@ class RerankClient(unittest.IsolatedAsyncioTestCase):
         self.reply = turn_fixture("rerank.json")
         self.passages = tuple(
             Passage(
-                f"fixture-chunk-{item['index']}", rank, "", item["document"]["text"],
+                f"fixture-chunk-{item['index']}", rank, "majority", item["document"]["text"],
                 doc_id=f"fixture-opinion-{rank}", token_count=len(item["document"]["text"].split()),
             )
             for rank, item in enumerate(self.reply["results"], start=1)

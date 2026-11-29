@@ -1,11 +1,11 @@
-"""The observability runbook tables held to the render."""
+"""The observability runbook held to the render."""
 
 import json
 import re
 import unittest
 from collections import Counter
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, get_args
 
 import yaml  # type: ignore[import-untyped]
 from test_render_grafana import EXAMPLE, ROOT, SECOND, inputs
@@ -14,11 +14,17 @@ from gideon.host.render import RenderInputs
 from gideon.host.render.api import API_METRICS_JOB_NAME
 from gideon.host.render.compose import service_blocks
 from gideon.host.render.grafana import (
+    INCIDENT_REPEAT,
+    INCIDENT_WINDOW_DAYS,
+    TURN_SLO_MEASURES,
+    GrafanaGenerationArtifact,
     GrafanaOverviewArtifact,
+    GrafanaRetrievalArtifact,
     GrafanaRulesArtifact,
 )
 from gideon.host.render.prometheus import PrometheusConfigArtifact
 from gideon.host.render.searxng import search_enabled
+from gideon.turn import caller
 
 OBSERVABILITY_RUNBOOK = ROOT / "docs/runbooks/observability.md"
 TILE_TABLE_HEADING = "### The tiles on *Services and probes*"
@@ -540,6 +546,49 @@ class RuleTable(unittest.TestCase):
         title_sets = {frozenset(rule.title for rule in render.rules) for render in self.renders}
         self.assertEqual(len(title_sets), 5)
         self.assertEqual(rule_table_findings(self.rows, self.renders), ())
+
+    def test_conflicts_wall_incident_row_matches_reasons_window_and_repeat(self) -> None:
+        text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
+        rows, findings = markdown_table(text, SECTION_FOUR_HEADING)
+        self.assertEqual(findings, ())
+        _, fires_when, _ = next(row.cells for row in rows if row.cells[0] == "`Conflicts-wall incident`")
+        self.assertTrue(fires_when.startswith("On a GPU host, "))
+        for reason in get_args(caller.DenialReason.__value__):
+            with self.subTest(reason=reason):
+                self.assertIn(f"`{reason}`", fires_when)
+        self.assertIn(f"within the last {INCIDENT_WINDOW_DAYS} days", fires_when)
+        repeat_days = INCIDENT_REPEAT.removesuffix("d")
+        self.assertIn(f"every {repeat_days} days while it lasts", fires_when)
+
+    def test_turn_slo_bounds_match_the_rule_row_and_board_bullets(self) -> None:
+        text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
+        rows, findings = markdown_table(text, SECTION_FOUR_HEADING)
+        self.assertEqual(findings, ())
+        _, fires_when, _ = next(row.cells for row in rows if row.cells[0] == "`Turn SLO breach`")
+        self.assertCountEqual(
+            [(name, int(seconds)) for name, seconds in re.findall(
+                r"\b(M\d+) for [^,.;]+? within (\d+) seconds?\b", fires_when,
+            )],
+            [(entry.name, entry.bound_seconds) for entry in TURN_SLO_MEASURES],
+        )
+
+        section_three = text.split("## 3. ", 1)[1].split(SECTION_FOUR_HEADING, 1)[0]
+        site_inputs = inputs()
+        for name, artifact in (("Retrieval", GrafanaRetrievalArtifact), ("Generation", GrafanaGenerationArtifact)):
+            with self.subTest(board=name):
+                bullet = re.search(rf"(?ms)^- \*\*{name}\.\*\*(.*?)(?=^- |\Z)", section_three)
+                assert bullet is not None, f"Missing {name} bullet in section 3"
+                board = json.loads(artifact.emit(site_inputs))
+                chart_series = {
+                    series
+                    for panel in board["panels"] if panel["type"] == "timeseries"
+                    for target in panel["targets"]
+                    for series in re.findall(r"\b(\w+)_bucket\{", target["expr"])
+                }
+                self.assertCountEqual(
+                    [int(seconds) for seconds in re.findall(r"\b(\d+)-second\b", bullet[1])],
+                    [entry.bound_seconds for entry in TURN_SLO_MEASURES if entry.series in chart_series],
+                )
 
     def test_each_seeded_variant_names_its_title(self) -> None:
         rows, renders = self.rows, self.renders

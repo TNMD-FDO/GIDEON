@@ -17,6 +17,10 @@ routes, survive their panel edits only until the frontend restarts, and return
 to the rendered values after restart. The banner list follows the supplied set
 and starts empty after a restart.
 
+The session reader retains socket access to GIDEON, lacks access to the frontend
+database, creates no large object, and can only set a password that stays expired
+until reconvergence clears it.
+
 Environment: ``GIDEON_CONTRACT_REGISTRY`` (default ``127.0.0.1:5000``),
 ``GIDEON_CONTRACT_PORT`` (default ``18081``), and ``GIDEON_CONTRACT_LOCK_WAIT``
 (seconds, default 900). The caller needs Docker access.
@@ -33,6 +37,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -136,12 +141,15 @@ class ContractStack:
         self.secrets.mkdir(mode=0o700)
         self.site_path = self.directory / "site.yaml"
         shutil.copy(EXAMPLE_SITE, self.site_path)
-        # Every role the stores stage converges needs its password file, so the
-        # set is derived from the release's role table — a new role (v0.0.22's
-        # metrics reader) must never leave this harness behind.
+        # Derive the password files from the release's role table so the
+        # harness covers every role with a file.
         self.passwords = {
             "postgres_superuser_password": token_secrets.token_urlsafe(24),
-            **{spec.secret_name: token_secrets.token_urlsafe(24) for spec in stores.ROLE_SPECS},
+            **{
+                spec.secret_name: token_secrets.token_urlsafe(24)
+                for spec in stores.ROLE_SPECS
+                if spec.secret_name is not None
+            },
             "webui_secret_key": token_secrets.token_urlsafe(24),
             "gideon_admin_password": token_secrets.token_urlsafe(24),
             "gideon_eval_password": token_secrets.token_urlsafe(24),
@@ -173,9 +181,19 @@ class ContractStack:
             f"STUB_MODEL_ID={stub_model_id()}\n"
         )
 
-    def compose(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def compose(
+        self, *args: str, input: str | None = None, env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
         argv = ["docker", "compose", "--project-directory", str(self.directory), "-f", str(self.directory / "compose.yaml"), *args]
-        return subprocess.run(argv, capture_output=True, text=True, check=False, pass_fds=(self.guard.fd,))
+        return subprocess.run(
+            argv,
+            input=input,
+            env=None if env is None else {**os.environ, **env},
+            capture_output=True,
+            text=True,
+            check=False,
+            pass_fds=(self.guard.fd,),
+        )
 
     def wait_healthy(self, service: str) -> None:
         for _ in range(HEALTHY_ATTEMPTS):
@@ -662,6 +680,78 @@ class ApplyManifestContract(unittest.TestCase):
             "GET", "/api/v1/evaluations/feedbacks/all/export"
         )
         self.assertEqual(exported.status, 403)
+
+    def test_session_reader_stays_off_the_network_after_setting_a_password(self) -> None:
+        password_env = {"PGPASSWORD": token_secrets.token_urlsafe(24)}
+        session_args = ("-U", "gideon_ro_session", "-d", "gideon", "-X", "-v", "ON_ERROR_STOP=1")
+        socket = ("exec", "-T", "postgres", "psql", *session_args)
+        set_password = self.stack.compose(
+            "exec", "-T", "-e", "PGPASSWORD", "postgres", "psql", *session_args, "-f", "-",
+            input=(
+                "\\getenv session_password PGPASSWORD\n"
+                "ALTER ROLE gideon_ro_session PASSWORD :'session_password';\n"
+            ),
+            env=password_env,
+        )
+        self.assertEqual(set_password.returncode, 0, "The session reader could not set its password over the socket.")
+
+        set_validity = self.stack.compose(
+            *socket, "-v", "VERBOSITY=sqlstate", "-f", "-",
+            input="ALTER ROLE gideon_ro_session VALID UNTIL 'infinity';\n",
+        )
+        self.assertNotEqual(set_validity.returncode, 0, "The session reader changed its password validity.")
+        self.assertIn("42501", set_validity.stderr)
+
+        network = self.stack.compose(
+            "exec", "-T", "-e", "PGPASSWORD", "postgres", "sh", "-c",
+            'address=$(hostname -i) || exit 1\n'
+            'address=${address%% *}\n'
+            'case "$address" in ""|127.*|::1) exit 1;; esac\n'
+            'export LC_ALL=C\n'
+            'exec psql -h "$address" -w "$@"',
+            "sh", *session_args, "-f", "-", input="SELECT 1;\n", env=password_env,
+        )
+        self.assertNotEqual(network.returncode, 0, "The session reader authenticated over the network.")
+        self.assertTrue(
+            "password authentication failed for user" in network.stderr,
+            "The network probe did not reach Postgres password authentication.",
+        )
+
+        large_object = self.stack.compose(
+            *socket, "-v", "VERBOSITY=sqlstate", "-f", "-", input="SELECT lo_from_bytea(0, 'x');\n",
+        )
+        self.assertNotEqual(large_object.returncode, 0, "The session reader created a large object.")
+        self.assertIn("42501", large_object.stderr)
+
+        read = self.stack.compose(*socket, "-tA", "-f", "-", input="SELECT 1;\n")
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertEqual(read.stdout.strip(), "1")
+
+        admin_query = (
+            "exec", "-T", "postgres", "psql", "-U", "postgres", "-d", "postgres",
+            "-X", "-v", "ON_ERROR_STOP=1", "-tA", "-f", "-",
+        )
+        access = self.stack.compose(
+            *admin_query,
+            input=(
+                "SELECT has_database_privilege('gideon_ro_session', 'openwebui', 'CONNECT'), "
+                "has_database_privilege('openwebui', 'openwebui', 'CONNECT');\n"
+            ),
+        )
+        self.assertEqual(access.returncode, 0, access.stderr)
+        self.assertEqual(access.stdout.strip(), "f|t")
+
+        again = stores.converge(ContractHost(), self.stack.directory, root=ROOT)
+        self.assertEqual(again, stores.ConvergeReport())
+        password_state = self.stack.compose(
+            *admin_query,
+            input=(
+                "SELECT rolpassword IS NULL, rolvaliduntil < now() "
+                "FROM pg_authid WHERE rolname = 'gideon_ro_session';\n"
+            ),
+        )
+        self.assertEqual(password_state.returncode, 0, password_state.stderr)
+        self.assertEqual(password_state.stdout.strip(), "t|t")
 
     def test_store_convergence_is_idempotent_and_the_audit_role_is_insert_only(self) -> None:
         again = stores.converge(ContractHost(), self.stack.directory, root=ROOT)

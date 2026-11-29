@@ -25,13 +25,12 @@ def pool_entry(chunk_id: str, rank: int) -> PoolEntry:
 
 
 class PassageRecord(unittest.TestCase):
-    def test_passage_is_frozen_and_repr_excludes_caption_and_text(self) -> None:
+    def test_passage_is_frozen_and_repr_excludes_text(self) -> None:
         passage = passages.Passage(
-            "fixture-chunk", 4, "Invented v. Caption", "An invented passage.", doc_id="fixture-opinion", token_count=4,
+            "fixture-chunk", 4, "majority", "An invented passage.", doc_id="fixture-opinion", token_count=4,
         )
         with self.assertRaises(FrozenInstanceError):
             passage.text = "A replacement passage."  # type: ignore[misc]
-        self.assertNotIn(passage.caption, repr(passage))
         self.assertNotIn(passage.text, repr(passage))
 
 
@@ -52,7 +51,6 @@ class PassageFetch(unittest.TestCase):
 
     def test_request_uses_current_password_and_returns_passages_in_supplied_order(self) -> None:
         docs = self.docs[:-1]
-        del docs[1]["_source"]["caption"]
         entries = tuple(replace(entry, pool_rank=entry.pool_rank + 4) for entry in self.entries[:-1])
         requests: list[httpx.Request] = []
 
@@ -72,7 +70,7 @@ class PassageFetch(unittest.TestCase):
 
         expected = tuple(
             passages.Passage(
-                entry.chunk_id, entry.pool_rank, doc["_source"].get("caption", ""), doc["_source"]["text"],
+                entry.chunk_id, entry.pool_rank, doc["_source"]["section_type"], doc["_source"]["text"],
                 doc_id=doc["_source"]["doc_id"], token_count=doc["_source"]["token_count"],
             )
             for entry, doc in zip(entries, docs, strict=True)
@@ -82,7 +80,9 @@ class PassageFetch(unittest.TestCase):
             self.assertEqual((request.method, request.url.path), ("POST", f"/{self.index}/_mget"))
             self.assertEqual(request.headers["Authorization"], "Basic " + base64.b64encode(f"{READER}:{password}".encode()).decode())
             self.assertEqual(json.loads(request.content), {
-                "docs": [{"_id": entry.chunk_id, "_source": ["text", "caption", "doc_id", "token_count"]} for entry in entries],
+                "docs": [
+                    {"_id": entry.chunk_id, "_source": ["text", "section_type", "doc_id", "token_count"]} for entry in entries
+                ],
             })
 
     def test_empty_selection_reads_no_password_and_makes_no_request(self) -> None:
@@ -104,7 +104,8 @@ class PassageFetch(unittest.TestCase):
         no_found = {key: value for key, value in second.items() if key != "found"}
         source = second["_source"]
         bad_fields: tuple[tuple[str, object], ...] = (
-            ("text", ""), ("text", 1), ("caption", []), ("doc_id", ""), ("doc_id", 1),
+            ("text", ""), ("text", 1), ("section_type", []), ("section_type", "fictitious section"),
+            ("doc_id", ""), ("doc_id", 1),
             ("token_count", 0), ("token_count", -1), ("token_count", True), ("token_count", 2.0), ("token_count", "2"),
         )
         cases: tuple[tuple[str, object], ...] = (
@@ -123,7 +124,7 @@ class PassageFetch(unittest.TestCase):
             ("nonobject source", {"docs": [first, {**second, "_source": None}]}),
             *(
                 (f"missing {field}", {"docs": [first, {**second, "_source": {k: v for k, v in source.items() if k != field}}]})
-                for field in ("text", "doc_id", "token_count")
+                for field in ("text", "section_type", "doc_id", "token_count")
             ),
             *(
                 (f"{field}={value!r}", {"docs": [first, {**second, "_source": {**source, field: value}}]})

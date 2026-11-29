@@ -49,7 +49,7 @@ from gideon.turn import (
 from gideon.turn.admission import claim, parse, settle
 from gideon.turn.answer import LEGAL_BRANCH, AnswerMechanics, AnswerStep, stream_state
 from gideon.turn.caller import CallerRefusal, admit_caller
-from gideon.turn.config import RetrievalConfig, config_hash
+from gideon.turn.config import RetrievalConfig
 from gideon.turn.embedder import (
     EmbeddingSpace,
     check_space,
@@ -64,20 +64,22 @@ from gideon.turn.generation import (
     read_generation,
 )
 from gideon.turn.generator import GeneratorSampling, request_body, sampling_for
+from gideon.turn.opinions import read_opinions
 from gideon.turn.provenance import (
     ControllingLegRun,
     LegRun,
     RequestSpan,
     TurnTimings,
     plan_provenance,
+    prompt_provenance,
     reply_body,
     retrieval_milliseconds,
     span_union_seconds,
 )
-from gideon.turn.research import ThinkingArm
+from gideon.turn.research import ThinkingArm, turn_hash
 from gideon.turn.scope import LockfileOutsideRelease
 from gideon.turn.states import LegWord, State, TurnFailure
-from gideon.turn.tier import Jurisdiction, authority_tier
+from gideon.turn.tier import AuthorityTier, Jurisdiction, authority_tier
 from gideon.turn.turnlog import AbstentionMiss, AttemptCounters, TurnLog, record_turn
 
 _LOG = logging.getLogger("gideon.turn")
@@ -94,6 +96,16 @@ class TurnClients:
     lexical: httpx.AsyncClient
     frontend: httpx.AsyncClient
     reranker: httpx.AsyncClient | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Retrieval:
+    body: dict[str, object]
+    final_set: finalset.FinalSet
+    selected: tuple[passages.Passage, ...]
+    object_leg: objectleg.ObjectLegResult
+    through_rerank_ms: float | None
+    exemption: finalset.SupportExemption | None
 
 
 class _PlanStream(httpx.AsyncByteStream):
@@ -201,6 +213,7 @@ class TurnEndpoint:
     ) -> None:
         self._settings = settings
         self._read_generation = read_generation if connect is None else partial(read_generation, connect=connect)
+        self._read_opinions = read_opinions if connect is None else partial(read_opinions, connect=connect)
         self._write_audit = (
             auditlog.write_row if audit_connect is None else partial(auditlog.write_row, connect=audit_connect)
         )
@@ -253,10 +266,16 @@ class TurnEndpoint:
         turn_log = TurnLog(
             source=caller.kind,
             chat_id=judged.id_for_header(request.headers.getlist(settings.chat_header)),
-            message_id=turn.message_id, stop_after=turn.stop_after, retrieval_config_hash=config_hash(config),
+            message_id=turn.message_id, stop_after=turn.stop_after,
+            retrieval_config_hash=turn_hash(config, settled.research_config),
             overrides=turn.overrides, plan_mode="off",
         )
         through_rerank_ms: float | None = None
+        generator_reached = False
+
+        def mark_generator_reached() -> None:
+            nonlocal generator_reached
+            generator_reached = True
 
         async def send_message(message: Message) -> None:
             try:
@@ -318,25 +337,31 @@ class TurnEndpoint:
                         if len(completed) > len(extracted):
                             stated_scope = self._resolve_stated_scope(turn.message, completed, generation)
                         extracted = completed
-                    retrieval, selected, through_rerank_ms, support_level = await self._retrieve(
+                    retrieval = await self._retrieve(
                         clients, generation, turn.message, extracted, config, started, record_seconds,
                         extraction_seconds, turn_log, rerank_gate=request.app.state.rerank_gate,
                         stated_scope=stated_scope, plan_outcome=plan_outcome, route=route, plan_seconds=plan_seconds,
                     )
+                    through_rerank_ms = retrieval.through_rerank_ms
                     if turn.stop_after == "retrieve":
-                        response = JSONResponse(retrieval)
-                    elif support_level == "none":
-                        # The turn may have planned earlier. Abstention sends no answer request.
-                        turn_log.outcome = "abstained"
+                        response = JSONResponse(retrieval.body)
+                    elif retrieval.final_set.support_level == "none":
+                        # An existence route's empty result is its answer; every other turn at none abstains.
+                        # Neither sends an answer request, though the turn may have planned earlier.
                         courts = [
                             self._court_file.court_name(court_id) for court_id in stated_scope.out_of_corpus
                         ] if stated_scope is not None else []
-                        text = notice.abstention_notice(generation.lockfiles, courts)
-                        stream = self._abstain(text, retrieval, started, send_message, turn_log)
+                        exempt = retrieval.exemption == "existence"
+                        end: events.EndWord = "complete" if exempt else "abstained"
+                        build = notice.empty_result if exempt else notice.abstention_notice
+                        text = build(generation.lockfiles, courts)
+                        turn_log.outcome = end
+                        stream = self._fixed_answer(text, retrieval.body, started, send_message, turn_log, end=end)
                     else:
                         stream = await self._prepare_answer(
-                            request, generation, turn.message, selected, retrieval, started, send_message, turn_log,
-                            support_level=support_level, thinking_arm=settled.thinking_arm,
+                            request, generation, turn.message, retrieval, started, send_message, turn_log,
+                            extracted=extracted, stated_scope=stated_scope, plan_outcome=plan_outcome,
+                            thinking_arm=settled.thinking_arm, mark_generator_reached=mark_generator_reached,
                         )
                 except ClientDisconnect:
                     raise
@@ -350,7 +375,7 @@ class TurnEndpoint:
                         await stream()
                     else:
                         await response(scope, receive, send_message)
-                        turn_log.sent_count = len(selected)
+                        turn_log.sent_count = len(retrieval.final_set.hits)
                         turn_log.outcome = "reply"
                     return
 
@@ -375,6 +400,7 @@ class TurnEndpoint:
                 measures.observe_turn(
                     request.app.state.turn_measures, turn_log.source, turn_log.outcome or "disconnected",
                     turn_log.failure_state, turn_log.timings_ms, through_rerank_ms,
+                    generator_reached=generator_reached,
                 )
             except Exception as error:  # noqa: BLE001 - observation cannot affect the response.
                 _LOG.error("Turn metrics observation failed: %s", type(error).__name__)
@@ -442,7 +468,7 @@ class TurnEndpoint:
         extraction_seconds: float, turn_log: TurnLog, *, rerank_gate: rerank.Gate,
         stated_scope: scope.StatedScope | None, plan_outcome: plan.PlanOutcome | None, route: plan.PlanIntent | None,
         plan_seconds: float,
-    ) -> tuple[dict[str, object], tuple[passages.Passage, ...], float | None, finalset.SupportLevel]:
+    ) -> _Retrieval:
         settings = self._settings
         limit = config["leg_limit"]
         reservation = config["reservations.exact_object"]
@@ -607,6 +633,7 @@ class TurnEndpoint:
         }
         by_chunk_id = {document.chunk_id: document for document in documents}
         final_set = finalset.choose(ranked.entries, by_chunk_id, config, held_chunk_ids, stage_scored=stage_scored, route=route)
+        exemption = finalset.support_exemption(route, final_set)
         turn_log.evidence = final_set.hits
         turn_log.support_level = final_set.support_level
         if final_set.support_level == "none":
@@ -618,7 +645,7 @@ class TurnEndpoint:
 
         finished = self._clock()
         body = reply_body(
-            generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route,
+            generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route, exemption=exemption,
             sub_queries=[{"source": "message"}] if planned is None else [
                 {"source": "plan", "index": index} for index in query_indices
             ],
@@ -645,10 +672,10 @@ class TurnEndpoint:
         turn_log.pool = cast(list[dict[str, object]], body["pool"])
         through_rerank_ms = timings_ms["total"] if run_rerank else None
         selected = tuple(by_chunk_id[hit.chunk_id] for hit in final_set.hits)
-        return body, selected, through_rerank_ms, final_set.support_level
+        return _Retrieval(body, final_set, selected, object_leg, through_rerank_ms, exemption)
 
-    def _abstain(
-        self, text: str, retrieval: dict[str, object], started: float, send: Send, turn_log: TurnLog,
+    def _fixed_answer(
+        self, text: str, retrieval: dict[str, object], started: float, send: Send, turn_log: TurnLog, *, end: events.EndWord,
     ) -> Callable[[], Awaitable[None]]:
         async def work() -> None:
             await send({
@@ -661,7 +688,7 @@ class TurnEndpoint:
             })
             turn_log.timings_ms["total"] = (self._clock() - started) * 1000
             await send({
-                "type": "http.response.body", "body": events.answer(text, "abstained", turn_log.timings_ms),
+                "type": "http.response.body", "body": events.answer(text, end, turn_log.timings_ms),
                 "more_body": True,
             })
             await send({"type": "http.response.body", "body": b"", "more_body": False})
@@ -670,16 +697,34 @@ class TurnEndpoint:
 
     async def _prepare_answer(
         self, request: Request, generation: PinnedGeneration, question: str,
-        selected: tuple[passages.Passage, ...], retrieval: dict[str, object], started: float, send: Send, turn_log: TurnLog,
-        *, support_level: finalset.SupportLevel, thinking_arm: ThinkingArm,
+        retrieval: _Retrieval, started: float, send: Send, turn_log: TurnLog,
+        *, extracted: tuple[objects.TurnObject, ...], stated_scope: scope.StatedScope | None,
+        plan_outcome: plan.PlanOutcome | None, thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
     ) -> Callable[[], Awaitable[None]]:
         settings = self._settings
+        opinions_started = self._clock()
+        try:
+            headers = await self._read_opinions(settings.corpus_record, (hit.doc_id for hit in retrieval.final_set.hits))
+        finally:
+            turn_log.timings_ms["opinions"] = (self._clock() - opinions_started) * 1000
+
         engine: EngineClient = request.app.state.engine
         sampling, repository = await _generator_sampling(engine, settings.engine_model)
         turn_log.generator_repository = repository
-        messages = prompt.messages(
-            question, [(passage.caption, passage.text) for passage in selected], support_level=support_level,
+        hits = []
+        for hit, passage in zip(retrieval.final_set.hits, retrieval.selected, strict=True):
+            header = headers[hit.doc_id]
+            hits.append(prompt.EvidenceHit(
+                number=hit.number, case_name=header.case_name, court=self._court_file.find_court_name(header.court_id),
+                year=header.year, authority_tier=cast(AuthorityTier, hit.authority_tier),
+                section_type=passage.section_type, text=passage.text,
+            ))
+        provenance = prompt_provenance(
+            lockfiles=generation.lockfiles, plan_outcome=plan_outcome, objects=extracted,
+            object_leg=retrieval.object_leg, stated_scope=stated_scope, final_set=retrieval.final_set,
+            court_file=self._court_file,
         )
+        messages = prompt.legal_messages(question, hits, provenance, support_level=retrieval.final_set.support_level)
 
         def make_attempt(thinking_off: bool, thinking_budget: int | None) -> tuple[bytes, AnswerMechanics]:
             body = request_body(
@@ -690,7 +735,8 @@ class TurnEndpoint:
 
         async def work() -> None:
             await self._generate(
-                engine, generation, make_attempt, selected, retrieval, turn_log, started, send, thinking_arm=thinking_arm,
+                engine, generation, make_attempt, retrieval.selected, retrieval.body, turn_log, started, send,
+                thinking_arm=thinking_arm, mark_generator_reached=mark_generator_reached,
             )
 
         return work
@@ -699,7 +745,7 @@ class TurnEndpoint:
         self, engine: EngineClient, generation: PinnedGeneration,
         make_attempt: Callable[[bool, int | None], tuple[bytes, AnswerMechanics]],
         selected: tuple[passages.Passage, ...], retrieval: dict[str, object], turn_log: TurnLog, started: float,
-        send: Send, *, thinking_arm: ThinkingArm,
+        send: Send, *, thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
     ) -> None:
         async def send_event(event: bytes) -> None:
             await send({"type": "http.response.body", "body": event, "more_body": True})
@@ -721,6 +767,7 @@ class TurnEndpoint:
                 turn_log.sent_count = number
             await send_event(events.phase("retrieve", retrieval))
             await send_event(events.phase("generate", 1))
+            mark_generator_reached()
             generating = self._clock()
 
             # The first attempt takes the turn's arm; the one retry is thinking off with no budget.

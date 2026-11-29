@@ -81,9 +81,17 @@ class TurnMeasuresTests(unittest.TestCase):
         user_source = writer.USER_SOURCE
         # Fictitious observations include zero, an exact edge, and overflow into +Inf.
         for milliseconds in (0, 250, 12_125):
-            measures.observe_turn(self.collector, eval_source, "reply", None, {"retrieval": milliseconds}, None)
-        measures.observe_turn(self.collector, user_source, "complete", None, {"first_text": 1234.567, "total": 3500}, 725)
-        measures.observe_turn(self.collector, eval_source, "failed", State.RERANK_QUEUE_TIMEOUT, {"retrieval": 500}, None)
+            measures.observe_turn(
+                self.collector, eval_source, "reply", None, {"retrieval": milliseconds}, None, generator_reached=False,
+            )
+        measures.observe_turn(
+            self.collector, user_source, "complete", None, {"first_text": 1234.567, "total": 3500}, 725,
+            generator_reached=True,
+        )
+        measures.observe_turn(self.collector, user_source, "complete", None, {"total": 750}, None, generator_reached=False)
+        measures.observe_turn(
+            self.collector, eval_source, "failed", State.RERANK_QUEUE_TIMEOUT, {"retrieval": 500}, None, generator_reached=False,
+        )
         self.gate.in_flight = 2
         self.gate.waiters = 3
         self.gate.timeouts = 1
@@ -97,17 +105,18 @@ class TurnMeasuresTests(unittest.TestCase):
         turns = {
             (eval_source, "reply", ""): 3,
             (eval_source, "failed", State.RERANK_QUEUE_TIMEOUT.value): 1,
-            (user_source, "complete", ""): 1,
+            (user_source, "complete", ""): 2,
         }
         body = measures.format_metrics(self.collector, self.gate).encode()
         self.assertEqual(body, _expected_scrape(self.gate, readings, turns))
 
-    def test_every_outcome_with_and_without_each_figure(self) -> None:
+    def test_every_outcome_with_and_without_each_figure_and_generation(self) -> None:
         source = writer.EVAL_SOURCE
-        # An abstention sends the notice without a generated answer, so M5 leaves it out.
         terminal_outcomes = tuple(word for word in get_args(events.EndWord) if word != "abstained")
-        for outcome, present in product(get_args(turnlog.Outcome), product((False, True), repeat=4)):
-            with self.subTest(outcome=outcome, figures_present=present):
+        for outcome, present, generator_reached in product(
+            get_args(turnlog.Outcome), product((False, True), repeat=4), (False, True),
+        ):
+            with self.subTest(outcome=outcome, figures_present=present, generator_reached=generator_reached):
                 retrieval, rerank, first_text, total = present
                 collector = measures.TurnMeasures()
                 timings = {
@@ -115,14 +124,17 @@ class TurnMeasuresTests(unittest.TestCase):
                     for key, reached in (("retrieval", retrieval), ("first_text", first_text), ("total", total))
                     if reached
                 }
-                measures.observe_turn(collector, source, outcome, State.INTERNAL_ERROR, timings, 1500 if rerank else None)
+                measures.observe_turn(
+                    collector, source, outcome, State.INTERNAL_ERROR, timings, 1500 if rerank else None,
+                    generator_reached=generator_reached,
+                )
                 readings = {
                     (metric, source): [1.5]
                     for metric, observed in (
                         (measures.RETRIEVAL_METRIC, retrieval),
                         (measures.THROUGH_RERANK_METRIC, rerank),
                         (measures.FIRST_PARAGRAPH_METRIC, first_text),
-                        (measures.COMPLETE_METRIC, total and outcome in terminal_outcomes),
+                        (measures.COMPLETE_METRIC, generator_reached and total and outcome in terminal_outcomes),
                     )
                     if observed
                 }
@@ -138,7 +150,7 @@ class TurnMeasuresTests(unittest.TestCase):
             with self.subTest(value=value):
                 collector = measures.TurnMeasures()
                 timings = dict.fromkeys(("retrieval", "first_text", "total"), value)
-                measures.observe_turn(collector, source, "complete", None, timings, value)
+                measures.observe_turn(collector, source, "complete", None, timings, value, generator_reached=True)
                 self.assertEqual(
                     measures.format_metrics(collector, self.gate).encode(),
                     _expected_scrape(self.gate, {}, {(source, "complete", ""): 1}),
@@ -147,11 +159,11 @@ class TurnMeasuresTests(unittest.TestCase):
     def test_values_outside_the_vocabularies_add_no_series(self) -> None:
         sentinel = 'fictitious-private-label\n"'
         source = writer.EVAL_SOURCE
-        measures.observe_turn(self.collector, sentinel, "complete", None, {"retrieval": 1700}, 2100)
-        measures.observe_turn(self.collector, source, sentinel, None, {}, None)
-        measures.observe_turn(self.collector, source, "failed", sentinel, {}, None)
-        measures.observe_turn(self.collector, source, "failed", None, {}, None)
-        measures.observe_turn(self.collector, source, "reply", sentinel, {sentinel: 2300}, sentinel)
+        measures.observe_turn(self.collector, sentinel, "complete", None, {"retrieval": 1700}, 2100, generator_reached=True)
+        measures.observe_turn(self.collector, source, sentinel, None, {}, None, generator_reached=False)
+        measures.observe_turn(self.collector, source, "failed", sentinel, {}, None, generator_reached=False)
+        measures.observe_turn(self.collector, source, "failed", None, {}, None, generator_reached=False)
+        measures.observe_turn(self.collector, source, "reply", sentinel, {sentinel: 2300}, sentinel, generator_reached=False)
         body = measures.format_metrics(self.collector, self.gate)
         self.assertNotIn(sentinel, body)
         self.assertNotIn(sentinel, repr(self.collector))

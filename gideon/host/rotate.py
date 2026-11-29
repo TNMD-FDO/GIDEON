@@ -64,7 +64,7 @@ _RESET_TIMEOUT: Final = 60
 # registry, and the two logins are the frontend's machine identities.
 _ROLE_NAMES: Final[Mapping[str, str]] = {
     "postgres_superuser_password": "postgres",
-    **{spec.secret_name: spec.name for spec in ROLE_SPECS},
+    **{spec.secret_name: spec.name for spec in ROLE_SPECS if spec.secret_name is not None},
 }
 _ACCOUNT_LOGINS: Final[Mapping[str, str]] = {
     "gideon_admin_password": BREAK_GLASS.username,

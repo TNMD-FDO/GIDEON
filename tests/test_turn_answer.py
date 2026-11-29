@@ -20,11 +20,17 @@ from gideon.turn.answer import (
     TokenUsage,
     stream_state,
 )
-from gideon.turn.prompt import messages
+from gideon.turn.prompt import EvidenceHit, PromptProvenance, legal_messages
 
 FIXTURES = Path(__file__).with_name("fixtures") / "turn"
 QUESTION = "What did the fictitious harbor board decide?"
 ENGINE_ERROR = '{"error":{"message":"Fictitious generator diagnostics"}}'
+
+
+def prompt_user_message(question: str, passage: str) -> str:
+    hit = EvidenceHit(1, None, None, None, "persuasive", "majority", passage)
+    provenance = PromptProvenance(("corpus-2099-01-01",), "off")
+    return legal_messages(question, (hit,), provenance, support_level="ok")[-1]["content"]
 
 
 def payload(delta: dict[str, object], *, finish_reason: str | None = None) -> str:
@@ -266,7 +272,7 @@ class TurnAnswer(unittest.TestCase):
     def test_stream_context_uses_the_question_alone(self) -> None:
         question = "Did the fictitious harbor reopen on May 4, 2034?"
         passage = "The fictitious harbor closed on April 7, 2034."
-        user_message = messages(question, (("", passage),), support_level="ok")[-1]["content"]
+        user_message = prompt_user_message(question, passage)
         state = stream_state(question, guardrail.EVAL_SOURCE, "fixture-chat")
         self.assertEqual((state.branch, state.source, state.chat_id), (LEGAL_BRANCH, guardrail.EVAL_SOURCE, "fixture-chat"))
         supplied = state.supplied[guardrail.DEADLINE_FAMILY.name]
@@ -406,7 +412,7 @@ class TurnAnswer(unittest.TestCase):
         question = "When is the fictional filing due?"
         passage = "The deadline is April 7, 2034."
         self.assertFalse(guardrail.normalized_dates(question))
-        self.assertTrue(guardrail.normalized_dates(messages(question, (("", passage),), support_level="ok")[-1]["content"]))
+        self.assertTrue(guardrail.normalized_dates(prompt_user_message(question, passage)))
         state = stream_state(question, guardrail.EVAL_SOURCE)
         mechanics = AnswerMechanics(state)
         step = mechanics.process(payload({"content": passage}, finish_reason="stop"))

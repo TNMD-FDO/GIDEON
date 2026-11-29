@@ -22,6 +22,7 @@ class State(StrEnum):
     AMBIGUOUS_GENERATION = "ambiguous_generation"
     GENERATION_NOT_READABLE = "generation_not_readable"
     RECORD_UNAVAILABLE = "record_unavailable"
+    RECORD_REPLY_INVALID = "record_reply_invalid"
     LOCKFILE_OUTSIDE_RELEASE = "lockfile_outside_release"
     EXTRACTION_UNAVAILABLE = "extraction_unavailable"
     EXTRACTION_FAILED = "extraction_failed"
@@ -42,7 +43,9 @@ class State(StrEnum):
     INTERNAL_ERROR = "internal_error"
 
 
-StageWord = Literal["admission", "record", "extraction", "embedding", "fusion", "rerank", "retrieve", "passages", "generate"]
+StageWord = Literal[
+    "admission", "record", "extraction", "embedding", "fusion", "rerank", "retrieve", "passages", "opinions", "generate",
+]
 LegWord = Literal["dense", "lexical", "objects", "controlling"]
 ReasonWord = Literal["generation", "repository", "width", "listing"]
 RequestWord = Literal[
@@ -72,6 +75,7 @@ _ERRORS: Final[dict[State, tuple[HTTPStatus, str]]] = {
     State.AMBIGUOUS_GENERATION: (HTTPStatus.SERVICE_UNAVAILABLE, "The collection has multiple live generations."),
     State.GENERATION_NOT_READABLE: (HTTPStatus.CONFLICT, "The named generation is not built or live."),
     State.RECORD_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The generation record is unavailable."),
+    State.RECORD_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, "The record returned an invalid reply."),
     State.LOCKFILE_OUTSIDE_RELEASE: (HTTPStatus.SERVICE_UNAVAILABLE, "The generation's corpus lockfile is outside the release."),
     State.EXTRACTION_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "Exact-object extraction is unavailable."),
     State.EXTRACTION_FAILED: (HTTPStatus.INTERNAL_SERVER_ERROR, "Exact-object extraction failed."),

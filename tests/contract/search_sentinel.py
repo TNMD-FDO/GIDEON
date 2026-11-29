@@ -326,6 +326,7 @@ class SentinelStack:
             **{
                 spec.secret_name: token_secrets.token_urlsafe(24)
                 for spec in stores.ROLE_SPECS
+                if spec.secret_name is not None
             },
             "webui_secret_key": token_secrets.token_urlsafe(24),
             "gideon_admin_password": token_secrets.token_urlsafe(24),

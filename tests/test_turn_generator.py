@@ -1,4 +1,4 @@
-"""Release sampling, streamed request fields, and the closed-book prompt."""
+"""Release sampling and streamed request fields for the Legal generator."""
 
 import json
 import unittest
@@ -10,10 +10,12 @@ from gideon.host.models import HardwareProfile, ModelPin, load_models_lock
 from gideon.host.render.engine import GENERATOR
 from gideon.turn import generator
 from gideon.turn.generator import GENERATOR_SAMPLING, request_body, sampling_for
-from gideon.turn.prompt import messages
+from gideon.turn.prompt import PromptProvenance, legal_messages
 from gideon.turn.research import RESEARCH_CONFIG
 
 ROOT = Path(__file__).resolve().parent.parent
+QUESTION = "What did the fictitious harbor board decide?"
+PROVENANCE = PromptProvenance(("corpus-2099-01-01",), "off")
 
 
 def generator_pin(profile: HardwareProfile | None) -> ModelPin:
@@ -35,7 +37,7 @@ class TurnGenerator(unittest.TestCase):
             trial.repo: "The snapshot was absent from the box at capture time. Read it at trial profile acceptance.",
         }
         covered = set()
-        prompt = messages("What did the fictitious harbor board decide?", (), support_level="ok")
+        prompt = legal_messages(QUESTION, (), PROVENANCE, support_level="ok")
         for profile in self.lock.profiles:
             pin = generator_pin(profile)
             with self.subTest(profile=profile.name, repository=pin.repo):
@@ -81,7 +83,7 @@ class TurnGenerator(unittest.TestCase):
         pin = generator_pin(self.lock.profile(self.lock.reference))
         sampling = sampling_for(pin.repo)
         assert sampling is not None
-        prompt = messages("What did the fictitious harbor board decide?", (), support_level="ok")
+        prompt = legal_messages(QUESTION, (), PROVENANCE, support_level="ok")
         baseline = request_body(pin.serve.served_name, prompt, sampling)
         max_tokens = RESEARCH_CONFIG["max_tokens"]
         assert type(max_tokens) is int
@@ -101,31 +103,3 @@ class TurnGenerator(unittest.TestCase):
         sampling = sampling_for(reference.repo)
         assert sampling is not None
         self.assertEqual(sampling.fields, THINKING_SAMPLING)
-
-
-class TurnPrompt(unittest.TestCase):
-    def test_numbered_passages_with_optional_captions_precede_the_question(self) -> None:
-        self.assertEqual(
-            messages(
-                "What did the fictitious harbor board decide?",
-                (("Invented Harbor Board v. Rowan", "The mooring stays open."), ("", "Notice is required.")),
-                support_level="ok",
-            ),
-            [
-                {
-                    "role": "system",
-                    "content": "Use only the numbered passages below as sources for your answer, without relying on memory.",
-                },
-                {
-                    "role": "user",
-                    "content": "[1] Invented Harbor Board v. Rowan\nThe mooring stays open.\n\n"
-                    "[2] Notice is required.\n\nQuestion: What did the fictitious harbor board decide?",
-                },
-            ],
-        )
-
-    def test_empty_passages_leave_only_the_question_in_the_user_message(self) -> None:
-        self.assertEqual(
-            messages("What happened at the fictitious harbor?", (), support_level="ok")[1],
-            {"role": "user", "content": "Question: What happened at the fictitious harbor?"},
-        )

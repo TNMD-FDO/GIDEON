@@ -1,0 +1,160 @@
+"""The turn's opinion-header read, its refusals, and its connection cleanup."""
+
+import asyncio
+import tempfile
+import unittest
+from datetime import date, datetime
+from functools import partial
+from http import HTTPStatus
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import anyio
+from psycopg import DataError, OperationalError
+from test_turn_generation import record_with_rows
+
+from gideon.api.settings import RecordCoordinates
+from gideon.turn.opinions import OpinionHeader, read_opinions
+from gideon.turn.states import State, TurnFailure
+
+_DOCUMENT = "fixture-moonbell-opinion"
+_CASE_NAME = "Moonbell v. Cobalt Harbor"
+_ROW = (_DOCUMENT, _CASE_NAME, "fxcourt", date(2099, 3, 4), False)
+
+
+class TurnOpinions(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        password = Path(self.enterContext(tempfile.TemporaryDirectory())) / "password"
+        password.write_text("fixture-record-password\n", encoding="utf-8")
+        self.record = RecordCoordinates("record.example.invalid", 6543, "fixture-db", "fixture-reader", password)
+        self.connection, self.cursor = record_with_rows(())
+        self.connect = AsyncMock(return_value=self.connection)
+
+    async def test_one_bound_read_returns_headers_for_distinct_documents(self) -> None:
+        doc_id, name, court, decided, approximate = _ROW
+        unnamed, blank = "fixture-unnamed-opinion", "fixture-blank-opinion"
+        self.cursor.fetchall.return_value = [
+            (blank, "", court, decided, True),
+            _ROW,
+            (unnamed, None, court, decided, approximate),
+        ]
+
+        headers = await read_opinions(self.record, (doc_id, unnamed, doc_id, blank), connect=self.connect)
+
+        self.assertEqual(headers, {
+            doc_id: OpinionHeader(name, court, decided.year),
+            unnamed: OpinionHeader(None, court, decided.year),
+            blank: OpinionHeader(None, court, None),
+        })
+        self.assertNotIn(name, repr(headers))
+        self.connect.assert_awaited_once_with(
+            host=self.record.host, port=self.record.port, dbname=self.record.database_name,
+            user=self.record.role, password=self.record.password_file.read_text(encoding="utf-8").strip(), autocommit=True,
+        )
+        self.cursor.execute.assert_awaited_once_with(
+            "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate "
+            "FROM public.opinions WHERE doc_id = ANY(%s)",
+            ([doc_id, unnamed, blank],),
+        )
+        self.cursor.fetchall.assert_awaited_once()
+        self.connection.close.assert_awaited_once()
+
+    def assert_refusal(self, failure: TurnFailure, state: State, status: HTTPStatus) -> None:
+        self.assertEqual((failure.state, failure.word, failure.status), (state, "opinions", status))
+        self.assertEqual(failure.to_body()["error"]["param"], "opinions")
+        for name in (_CASE_NAME, _DOCUMENT):
+            self.assertNotIn(name, str(failure.to_body()))
+
+    async def test_missing_duplicate_extra_and_malformed_rows_all_refuse(self) -> None:
+        malformed_fields = (
+            (0, 123), (1, 123), (2, None), (2, " "),
+            (3, _ROW[3].isoformat()), (3, datetime.combine(_ROW[3], datetime.min.time())), (4, 1),
+        )
+        bad_rows = [(*_ROW[:index], value, *_ROW[index + 1:]) for index, value in malformed_fields]
+        row_sets = (
+            [], [_ROW, _ROW], [_ROW, ("fixture-extra-opinion", *_ROW[1:])], [_ROW[:-1]], *([row] for row in bad_rows),
+        )
+        for rows in row_sets:
+            with self.subTest(rows=rows):
+                self.cursor.fetchall.return_value = rows
+                self.connection.close.reset_mock()
+                with self.assertRaises(TurnFailure) as caught:
+                    await read_opinions(self.record, (_DOCUMENT,), connect=self.connect)
+                self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
+                self.connection.close.assert_awaited_once()
+
+    async def test_failed_connect_or_statement_refuses_with_no_driver_detail(self) -> None:
+        for operation in (self.connect, self.cursor.execute):
+            with self.subTest(operation=operation):
+                operation.side_effect = OperationalError(_CASE_NAME)
+                with self.assertRaises(TurnFailure) as caught:
+                    await read_opinions(self.record, (_DOCUMENT,), connect=self.connect)
+                self.assert_refusal(caught.exception, State.RECORD_UNAVAILABLE, HTTPStatus.SERVICE_UNAVAILABLE)
+                operation.side_effect = None
+        self.connection.close.assert_awaited_once()
+
+    async def test_unreadable_or_empty_password_refuses_before_connect(self) -> None:
+        for password in (" \n", None):
+            with self.subTest(password=password):
+                if password is None:
+                    self.record.password_file.unlink()
+                else:
+                    self.record.password_file.write_text(password, encoding="utf-8")
+                with self.assertRaises(TurnFailure) as caught:
+                    await read_opinions(self.record, (_DOCUMENT,), connect=self.connect)
+                self.assert_refusal(caught.exception, State.RECORD_UNAVAILABLE, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.connect.assert_not_awaited()
+
+    async def test_undecodable_record_data_is_an_invalid_reply(self) -> None:
+        self.cursor.fetchall.side_effect = DataError(_CASE_NAME)
+        with self.assertRaises(TurnFailure) as caught:
+            await read_opinions(self.record, (_DOCUMENT,), connect=self.connect)
+        self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
+        self.connection.close.assert_awaited_once()
+
+    async def test_deadline_covers_connect_and_statement(self) -> None:
+        cancelled: list[bool] = []
+
+        async def stall(*args: object, **kwargs: object) -> None:
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.append(self.connection.close.await_count == 1)
+
+        for operation, connected in ((self.connect, False), (self.cursor.execute, True)):
+            with self.subTest(operation=operation):
+                operation.side_effect = stall
+                with self.assertRaises(TurnFailure) as caught:
+                    await read_opinions(self.record, (_DOCUMENT,), connect=self.connect, timeout=0)
+                self.assert_refusal(caught.exception, State.RETRIEVAL_TIMEOUT, HTTPStatus.GATEWAY_TIMEOUT)
+                self.assertEqual(cancelled.pop(), connected)
+                self.assertEqual(self.connection.close.await_count, int(connected))
+                operation.side_effect = None
+
+    async def test_disconnect_closes_before_waiting_for_the_driver(self) -> None:
+        reading = asyncio.Event()
+        closed = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def stall(*args: object) -> None:
+            reading.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await asyncio.wait_for(closed.wait(), timeout=1)
+                cancelled.set()
+
+        async def close() -> None:
+            await asyncio.sleep(0)
+            closed.set()
+
+        self.cursor.execute.side_effect = stall
+        self.connection.close.side_effect = close
+        async with anyio.create_task_group() as group:
+            group.start_soon(partial(read_opinions, self.record, (_DOCUMENT,), connect=self.connect))
+            await reading.wait()
+            group.cancel_scope.cancel()
+
+        self.connection.close.assert_awaited_once()
+        self.assertTrue(closed.is_set())
+        self.assertTrue(cancelled.is_set())

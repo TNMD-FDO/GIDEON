@@ -34,7 +34,7 @@ RERANK_IN_FLIGHT_HELP: Final = "M3 Rerank seats in use."
 RERANK_WAITING_HELP: Final = "M3 Turns waiting for a rerank seat."
 RERANK_QUEUE_TIMEOUTS_HELP: Final = "M3 Turns that timed out waiting for a rerank seat."
 FIRST_PARAGRAPH_HELP: Final = "M4 Time to the first paragraph in seconds."
-COMPLETE_HELP: Final = "M5 Time to the complete answer in seconds."
+COMPLETE_HELP: Final = "M5 Time to the end of a generated answer in seconds."
 TURNS_HELP: Final = "Turns observed by source, outcome, and failure state."
 
 # M1 and M2 include their bounds. Other edges are exempt: histogram resolution.
@@ -98,6 +98,8 @@ def observe_turn(
     failure_state: object,
     timings_ms: Mapping[str, object],
     through_rerank_ms: object,
+    *,
+    generator_reached: bool,
 ) -> None:
     """Count an admitted turn and record the figures for the stages it reached."""
 
@@ -110,11 +112,12 @@ def observe_turn(
         if turn in measures._turns:
             measures._turns[turn] += 1
 
+    complete_ms = timings_ms.get("total") if generator_reached and outcome in ("complete", "truncated", "tripped") else None
     for metric, milliseconds in (
         (RETRIEVAL_METRIC, timings_ms.get("retrieval")),
         (THROUGH_RERANK_METRIC, through_rerank_ms),
         (FIRST_PARAGRAPH_METRIC, timings_ms.get("first_text")),
-        (COMPLETE_METRIC, timings_ms.get("total") if outcome in ("complete", "truncated", "tripped") else None),
+        (COMPLETE_METRIC, complete_ms),
     ):
         seconds = _seconds(milliseconds)
         if seconds is not None:

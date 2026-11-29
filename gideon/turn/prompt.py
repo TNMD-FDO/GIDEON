@@ -1,4 +1,4 @@
-"""Build the tracer and Legal prompts for a research turn."""
+"""Build the Legal prompt for a research turn."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -8,26 +8,6 @@ from typing import Final
 from gideon.turn import research
 from gideon.turn.history import CitationFinding, HistoryEntry, prior_turn_messages
 from gideon.turn.tier import AuthorityTier
-
-TRACER_SYSTEM: Final = "Use only the numbered passages below as sources for your answer, without relying on memory."
-
-
-def messages(question: str, passages: Sequence[tuple[str, str]], *, support_level: str) -> list[dict[str, str]]:
-    """Place the ordered (caption, text) pairs before the question in one user message."""
-
-    if support_level not in ("ok", "thin"):
-        raise ValueError("unsupported support level for the tracer prompt")
-    parts = (TRACER_SYSTEM, THIN_SUPPORT) if support_level == "thin" else (TRACER_SYSTEM,)
-    blocks = [
-        f"[{number}] {caption}\n{text}" if caption else f"[{number}] {text}"
-        for number, (caption, text) in enumerate(passages, start=1)
-    ]
-    blocks.append(f"Question: {question}")
-    return [
-        {"role": "system", "content": "\n\n".join(parts)},
-        {"role": "user", "content": "\n\n".join(blocks)},
-    ]
-
 
 CLOSED_BOOK: Final = (
     "You are Legal. Use the retrieved passages in this turn as your only sources. "
@@ -134,7 +114,7 @@ class EvidenceHit:
     """A numbered passage with the case's name and attribution."""
 
     number: int
-    case_name: str | None
+    case_name: str | None = field(repr=False)
     court: str | None
     year: int | None
     authority_tier: AuthorityTier

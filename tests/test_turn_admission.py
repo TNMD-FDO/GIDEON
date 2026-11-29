@@ -14,7 +14,8 @@ from gideon.turn.admission import (
     parse,
     settle,
 )
-from gideon.turn.config import RETRIEVAL_CONFIG, config_hash
+from gideon.turn.config import RETRIEVAL_CONFIG
+from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET, thinking_arm
 from gideon.turn.states import TurnFailure
 
 IDENTITY = "eval@example.invalid"
@@ -145,17 +146,19 @@ class Admission(unittest.TestCase):
         self.assertEqual(settle(_request(MESSAGE), reranker=False).retrieval_config["rerank.stage2"], "off")
 
     def test_thinking_budget_settles_separately_from_retrieval(self) -> None:
-        """Admit the research override without changing the retrieval hash."""
+        """Carry the thinking override in the effective research config."""
         baseline = settle(_request(MESSAGE), reranker=True)
+        self.assertIs(baseline.research_config, RESEARCH_CONFIG)
+        self.assertEqual(baseline.thinking_arm, thinking_arm(None))
         for arm in (23, "off"):
             with self.subTest(arm=arm):
-                overrides = {"thinking_budget": arm}
+                overrides = {THINKING_BUDGET: arm}
                 request = _request({**MESSAGE, "overrides": overrides})
                 self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
                 settled = settle(request, reranker=True)
                 self.assertEqual(settled.thinking_arm, arm)
                 self.assertEqual(settled.retrieval_config, baseline.retrieval_config)
-                self.assertEqual(config_hash(settled.retrieval_config), config_hash(baseline.retrieval_config))
+                self.assertEqual(settled.research_config, {**RESEARCH_CONFIG, THINKING_BUDGET: arm})
                 self.assertEqual(request.overrides, overrides)
 
     def test_thinking_budget_refusals_keep_the_retrieval_and_stage_checks(self) -> None:

@@ -5,13 +5,16 @@ import re
 import subprocess
 import unittest
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import call, patch
 
 from gideon.host import models
 from gideon.host.index import header, sample
 from gideon.host.render import worker
-from gideon.host.stack import exec_argv
-from gideon.host.stores import converge
+from gideon.host.secrets import read_secret
+from gideon.host.stack import exec_argv, logs_fix
+from gideon.host.stores import _PASSWORDLESS_VALID_UNTIL, ROLE_SPECS, converge
 from gideon.host.sysio import Command, PathLike
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,6 +56,7 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0032_chunk_embeddings_header.sql": (ROOT / "migrations/0032_chunk_embeddings_header.sql").read_text(),
     f"{ROOT}/migrations/0033_turn_reader.sql": (ROOT / "migrations/0033_turn_reader.sql").read_text(),
     f"{ROOT}/migrations/0034_turn_log.sql": (ROOT / "migrations/0034_turn_log.sql").read_text(),
+    f"{ROOT}/migrations/0035_session_reader.sql": (ROOT / "migrations/0035_session_reader.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -66,6 +70,14 @@ def psql(role: str, database: str, *flags: str) -> tuple[str, ...]:
 QUERY = ("-tA",)
 STATEMENT = ("-v", "ON_ERROR_STOP=1")
 MIGRATION = ("-v", "ON_ERROR_STOP=1", "--single-transaction")
+SESSION_PASSWORD_RESET = (
+    f"ALTER ROLE gideon_ro_session PASSWORD NULL VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
+)
+FRONTEND_CONNECT_REVOKE = "REVOKE CONNECT ON DATABASE openwebui FROM PUBLIC;\n"
+LARGE_OBJECT_REVOKE = (
+    "REVOKE EXECUTE ON FUNCTION pg_catalog.lo_create(oid), pg_catalog.lo_creat(integer), "
+    "pg_catalog.lo_from_bytea(oid, bytea) FROM PUBLIC;\n"
+)
 
 
 class FakeHost:
@@ -158,11 +170,16 @@ class Converge(unittest.TestCase):
     def test_first_pass_creates_everything_in_order_with_sql_on_stdin_only(self) -> None:
         server = FreshServer()
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
-        report = converge(host, RENDERED, root=ROOT)
+        with patch("gideon.host.stores.read_secret", wraps=read_secret) as read:
+            report = converge(host, RENDERED, root=ROOT)
+        self.assertEqual(read.call_args_list, [call(host, Path(path).name) for path in SECRETS])
         self.assertTrue(report.ok, report.problem)
         self.assertEqual(
             report.created_roles,
-            ("openwebui", "gideon", "gideon_audit", "gideon_ro_metrics", "gideon_eval", "gideon_worker", "gideon_ro_turn"),
+            (
+                "openwebui", "gideon", "gideon_audit", "gideon_ro_metrics", "gideon_eval",
+                "gideon_worker", "gideon_ro_turn", "gideon_ro_session",
+            ),
         )
         self.assertEqual(report.created_databases, ("openwebui", "gideon"))
         self.assertEqual(
@@ -195,13 +212,20 @@ class Converge(unittest.TestCase):
                 "0032_chunk_embeddings_header",
                 "0033_turn_reader",
                 "0034_turn_log",
+                "0035_session_reader",
             ),
         )
 
         argvs = [call[0] for call in host.calls]
         self.assertEqual(argvs[0], psql("postgres", "postgres", *QUERY))
         role_statements = [call for call in host.calls if call[1] and "CREATE ROLE" in call[1]]
-        self.assertEqual([call[0] for call in role_statements], [psql("postgres", "postgres", *STATEMENT)] * 7)
+        admin_statement = psql("postgres", "postgres", *STATEMENT)
+        self.assertEqual([entry[0] for entry in role_statements], [admin_statement] * len(report.created_roles))
+        self.assertEqual(
+            role_statements[-1][1],
+            f"CREATE ROLE gideon_ro_session LOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n",
+        )
+        self.assertLess(datetime.fromisoformat(_PASSWORDLESS_VALID_UNTIL), datetime.now(UTC))
         gideon_sql = role_statements[1][1] or ""
         self.assertIn("\\set pw 'gid''eon-pw'\n", gideon_sql)
         self.assertIn("CREATE ROLE gideon LOGIN PASSWORD :'pw';", gideon_sql)
@@ -214,8 +238,17 @@ class Converge(unittest.TestCase):
             self.assertNotIn("eval-pw", joined)
             self.assertNotIn("worker-pw", joined)
             self.assertNotIn("fixture-turn-reader-pw", joined)
-        database_statements = [call[1] for call in host.calls if call[1] and "CREATE DATABASE" in call[1]]
-        self.assertEqual(database_statements, ["CREATE DATABASE openwebui OWNER openwebui;\n", "CREATE DATABASE gideon OWNER gideon;\n"])
+        last_role = host.calls.index(role_statements[-1])
+        migration_setup = argvs.index(psql("gideon", "gideon", *STATEMENT))
+        self.assertEqual(host.calls[last_role + 1:migration_setup], [
+            (admin_statement, "GRANT pg_monitor TO gideon_ro_metrics;\n"),
+            (admin_statement, SESSION_PASSWORD_RESET),
+            (psql("postgres", "postgres", *QUERY), "SELECT datname FROM pg_database ORDER BY datname;\n"),
+            (admin_statement, "CREATE DATABASE openwebui OWNER openwebui;\n"),
+            (admin_statement, "CREATE DATABASE gideon OWNER gideon;\n"),
+            (admin_statement, FRONTEND_CONNECT_REVOKE),
+            (psql("postgres", "gideon", *STATEMENT), LARGE_OBJECT_REVOKE),
+        ])
         # Every migration-side call runs as gideon in gideon; the version row rides in the same transaction.
         self.assertIn(psql("gideon", "gideon", *STATEMENT), argvs)
         self.assertIn(psql("gideon", "gideon", *QUERY), argvs)
@@ -230,37 +263,92 @@ class Converge(unittest.TestCase):
         # A migration runs as gideon, which may not grant a predefined role:
         # the pg_monitor membership is the superuser's, re-granted every run.
         self.assertNotIn("GRANT pg_monitor", metrics_migration)
-        grants = [call for call in host.calls if call[1] and "GRANT pg_monitor" in call[1]]
-        self.assertEqual(
-            [(call[0], call[1]) for call in grants],
-            [(psql("postgres", "postgres", *STATEMENT), "GRANT pg_monitor TO gideon_ro_metrics;\n")],
-        )
         self.assertTrue(metrics_migration.endswith("INSERT INTO schema_migrations (version) VALUES ('0002_metrics_reader');\n"))
         self.assertLess(argvs.index(psql("gideon", "gideon", *STATEMENT)), argvs.index(psql("gideon", "gideon", *QUERY)))
 
-    def test_second_pass_changes_nothing(self) -> None:
+    def test_second_pass_only_reasserts_roles_and_database_access(self) -> None:
         server = FreshServer()
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
-        converge(host, RENDERED, root=ROOT)
+        first = converge(host, RENDERED, root=ROOT)
+        self.assertTrue(first.ok, first.problem)
         host.calls.clear()
         report = converge(host, RENDERED, root=ROOT)
         self.assertTrue(report.ok)
         self.assertEqual((report.created_roles, report.created_databases, report.applied_migrations), ((), (), ()))
-        mutations = [
-            call[1]
-            for call in host.calls
-            if call[1] and any(text in call[1] for text in ("CREATE ROLE", "CREATE DATABASE", "INSERT INTO"))
-        ]
-        self.assertEqual(mutations, [])
+        admin_statement = psql("postgres", "postgres", *STATEMENT)
+        admin_query = psql("postgres", "postgres", *QUERY)
+        self.assertEqual(host.calls, [
+            (admin_query, "SELECT rolname FROM pg_roles ORDER BY rolname;\n"),
+            (admin_statement, "GRANT pg_monitor TO gideon_ro_metrics;\n"),
+            (admin_statement, SESSION_PASSWORD_RESET),
+            (admin_query, "SELECT datname FROM pg_database ORDER BY datname;\n"),
+            (admin_statement, FRONTEND_CONNECT_REVOKE),
+            (psql("postgres", "gideon", *STATEMENT), LARGE_OBJECT_REVOKE),
+            (psql("gideon", "gideon", *STATEMENT),
+             "CREATE TABLE IF NOT EXISTS schema_migrations("
+             "version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());\n"),
+            (psql("gideon", "gideon", *QUERY), "SELECT version FROM schema_migrations ORDER BY version;\n"),
+        ])
 
-    def test_existing_role_password_is_never_altered(self) -> None:
+    def test_existing_roles_with_secrets_are_never_altered(self) -> None:
         server = FreshServer()
-        server.roles.extend(("gideon", "gideon_ro_metrics", "gideon_eval", "gideon_worker", "gideon_ro_turn"))
+        server.roles.extend((
+            "gideon", "gideon_ro_metrics", "gideon_eval", "gideon_worker", "gideon_ro_turn", "gideon_ro_session",
+        ))
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
         report = converge(host, RENDERED, root=ROOT)
         self.assertTrue(report.ok, report.problem)
         self.assertEqual(report.created_roles, ("openwebui", "gideon_audit"))
-        self.assertFalse(any(call[1] and "ALTER ROLE" in call[1] for call in host.calls))
+        self.assertEqual(
+            [sql for _, sql in host.calls if sql and sql.startswith("ALTER ROLE")],
+            [SESSION_PASSWORD_RESET],
+        )
+
+    def test_passwordless_role_and_connect_statement_failures_stop_before_migrations(self) -> None:
+        for action in (
+            "CREATE ROLE gideon_ro_session",
+            "ALTER ROLE gideon_ro_session",
+            "REVOKE CONNECT ON DATABASE openwebui FROM PUBLIC",
+        ):
+            with self.subTest(action=action):
+                server = FreshServer()
+
+                def respond(
+                    command: tuple[str, ...], stdin: str | None,
+                    *, action: str = action, server: FreshServer = server,
+                ) -> subprocess.CompletedProcess[str]:
+                    if stdin and stdin.startswith(action):
+                        return fail(command, "fixture statement failure")
+                    return server(command, stdin)
+
+                host = FakeHost(respond, {**SECRETS, **MIGRATIONS})
+                report = converge(host, RENDERED, root=ROOT)
+                self.assertFalse(report.ok)
+                self.assertEqual(report.problem, f"psql {action} failed: fixture statement failure")
+                self.assertEqual(report.fix, logs_fix(RENDERED, "postgres"))
+                self.assertEqual(report.applied_migrations, ())
+                argv, sql = host.calls[-1]
+                self.assertEqual(argv, psql("postgres", "postgres", *STATEMENT))
+                self.assertTrue((sql or "").startswith(action))
+
+    def test_large_object_revoke_failure_stops_before_migrations(self) -> None:
+        server = FreshServer()
+
+        def respond(command: tuple[str, ...], stdin: str | None) -> subprocess.CompletedProcess[str]:
+            if stdin == LARGE_OBJECT_REVOKE:
+                return fail(command, "fixture statement failure")
+            return server(command, stdin)
+
+        host = FakeHost(respond, {**SECRETS, **MIGRATIONS})
+        report = converge(host, RENDERED, root=ROOT)
+        self.assertFalse(report.ok)
+        self.assertEqual(
+            report.problem,
+            "psql REVOKE EXECUTE ON the large-object constructors FROM PUBLIC failed: fixture statement failure",
+        )
+        self.assertEqual(report.fix, logs_fix(RENDERED, "postgres"))
+        self.assertEqual(report.applied_migrations, ())
+        self.assertEqual(host.calls[-1], (psql("postgres", "gideon", *STATEMENT), LARGE_OBJECT_REVOKE))
 
     def test_missing_role_secret_refuses_before_any_statement(self) -> None:
         files = {**SECRETS, **MIGRATIONS}
@@ -375,6 +463,7 @@ class Converge(unittest.TestCase):
                 "0032_chunk_embeddings_header",
                 "0033_turn_reader",
                 "0034_turn_log",
+                "0035_session_reader",
             ),
         )
 
@@ -868,3 +957,44 @@ class Migration0034(unittest.TestCase):
             "GRANT INSERT ON TABLE turn_log TO gideon_audit;",
             "GRANT SELECT ON TABLE turn_log TO gideon_ro_metrics;",
         ])
+
+
+class SessionReaderGrants(unittest.TestCase):
+    def test_session_reader_matches_metrics_table_reads_and_only_gets_schema_usage(self) -> None:
+        session = "GIDEON_RO_SESSION"
+        metrics = "GIDEON_RO_METRICS"
+        reads: dict[str, set[str]] = {session: set(), metrics: set()}
+        schema_usage = False
+        grant = re.compile(r"\b(ALTER DEFAULT PRIVILEGES(?: [^;]+?)? )?GRANT ([^;]+?) TO ([^;]+);")
+        table_grant = re.compile(r"(.+?) ON (?:TABLE )?((?:[\w.]+\s*,\s*)*[\w.]+)")
+
+        for path in sorted((ROOT / "migrations").glob("*.sql")):
+            with self.subTest(migration=path.name):
+                sql = re.sub(r"--[^\n]*|/\*.*?\*/", " ", path.read_text(encoding="utf-8"), flags=re.S)
+                sql = " ".join(sql.replace('"', "").upper().split())
+                for default_privileges, privilege, grantees in grant.findall(sql):
+                    names = re.split(r" WITH | GRANTED BY ", grantees, maxsplit=1)[0]
+                    roles = {name.strip() for name in names.split(",")}
+                    if roles.isdisjoint(reads):
+                        continue
+                    match = table_grant.fullmatch(privilege)
+                    if session in roles:
+                        self.assertFalse(default_privileges, "Keep default privileges off the session reader.")
+                        self.assertEqual(grantees, names, "Keep grant options off the session reader.")
+                        if privilege == "USAGE ON SCHEMA PUBLIC":
+                            schema_usage = True
+                        else:
+                            self.assertTrue(
+                                match and match[1] == "SELECT",
+                                f"Unexpected session reader grant: {privilege}",
+                            )
+                    if not default_privileges and match and "SELECT" in {item.strip() for item in match[1].split(",")}:
+                        tables = {name.strip().removeprefix("PUBLIC.") for name in match[2].split(",")}
+                        for role in roles.intersection(reads):
+                            reads[role].update(tables)
+
+        self.assertTrue(schema_usage)
+        self.assertTrue(reads[metrics])
+        self.assertEqual(reads[session], reads[metrics])
+        spec = next(spec for spec in ROLE_SPECS if spec.name == session.lower())
+        self.assertEqual(spec.memberships, ())

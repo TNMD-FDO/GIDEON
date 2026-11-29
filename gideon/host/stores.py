@@ -1,5 +1,9 @@
 """Postgres roles, databases, and forward-only migration convergence.
 
+Each pass clears any password set by a passwordless role, restores its past
+password validity, revokes PUBLIC's CONNECT where the database spec requires it,
+and revokes PUBLIC's large-object constructors in GIDEON's database.
+
 Every statement reaches the server through ``docker compose exec`` over the
 container's unix socket, which the official image trusts for every role, so no
 password ever travels in argv or an environment.  SQL goes on stdin only.
@@ -23,6 +27,12 @@ _SUPERUSER: Final = "postgres"
 _ADMIN_DATABASE: Final = "postgres"
 _SCHEMA_ROLE: Final = "gideon"
 _SCHEMA_DATABASE: Final = "gideon"
+# exempt: a fixed past instant, not a tuned figure. Postgres checks it on
+# every password method, so a password a passwordless role sets is expired.
+_PASSWORDLESS_VALID_UNTIL: Final = "2000-01-01 00:00:00+00"
+_LARGE_OBJECT_CONSTRUCTORS: Final = (
+    "pg_catalog.lo_create(oid), pg_catalog.lo_creat(integer), pg_catalog.lo_from_bytea(oid, bytea)"
+)
 REPLAY_WAIT_SECONDS: Final = 900.0
 _REPLAY_POLL_SECONDS: Final = 2.0
 # The version is spliced into SQL as a literal, so the accepted names are the
@@ -32,10 +42,10 @@ _MIGRATION_NAME = re.compile(r"^[0-9]{4}_[a-z0-9_]+\.sql$")
 
 @dataclass(frozen=True, slots=True)
 class RoleSpec:
-    """One application role, its release-managed password file, and the predefined roles it holds."""
+    """One login role, its optional password file, and its predefined memberships."""
 
     name: str
-    secret_name: str
+    secret_name: str | None = None
     # Granted by the superuser on every converge (idempotent): a migration
     # runs as gideon, which may not grant a predefined role.
     memberships: tuple[str, ...] = ()
@@ -43,10 +53,11 @@ class RoleSpec:
 
 @dataclass(frozen=True, slots=True)
 class DatabaseSpec:
-    """One application database and its owner role."""
+    """One application database, its owner, and whether PUBLIC keeps CONNECT."""
 
     name: str
     owner: str
+    public_connect: bool = True
 
 
 ROLE_SPECS: Final[tuple[RoleSpec, ...]] = (
@@ -57,9 +68,10 @@ ROLE_SPECS: Final[tuple[RoleSpec, ...]] = (
     RoleSpec("gideon_eval", "postgres_gideon_eval_password"),
     RoleSpec("gideon_worker", "postgres_gideon_worker_password"),
     RoleSpec("gideon_ro_turn", "postgres_gideon_ro_turn_password"),
+    RoleSpec("gideon_ro_session"),
 )
 DATABASE_SPECS: Final[tuple[DatabaseSpec, ...]] = (
-    DatabaseSpec("openwebui", "openwebui"),
+    DatabaseSpec("openwebui", "openwebui", public_connect=False),
     DatabaseSpec("gideon", "gideon"),
 )
 
@@ -344,11 +356,15 @@ def _run_migrations(io: Host, rendered_dir: PathLike, root: Path, report: Conver
 
 
 def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> ConvergeReport:
-    """Create absent roles and databases, then apply pending migrations in order.
+    """Converge roles and database access, then apply pending migrations in order.
 
-    Existing roles are never altered (a password rotation is an explicit CSA
-    action); ``CREATE DATABASE`` cannot share a transaction, so every
-    creation is its own autocommit statement.
+    An existing role with a password file is never altered (a rotation is an
+    explicit CSA action). A passwordless role is the one exception: Postgres
+    lets a login set its own password, so every pass, as the superuser, nulls
+    it and restores the past validity the role cannot move. ``CREATE
+    DATABASE`` cannot share a transaction, so every creation is its own
+    autocommit statement, followed by the PUBLIC CONNECT revokes and, in
+    GIDEON's database, the PUBLIC large-object constructors' revoke.
     """
 
     checkout = Path(__file__).parents[2] if root is None else Path(root)
@@ -360,17 +376,20 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
     for spec in ROLE_SPECS:
         if spec.name in roles:
             continue
-        secret = read_secret(io, spec.secret_name)
-        if not secret.ok or secret.value is None:
-            return replace(report, problem=secret.problem or f"Secret is unavailable: {spec.secret_name}.", fix=secret.fix)
-        try:
-            sql = _create_role_sql(spec.name, secret.value)
-        except ValueError as exc:
-            return replace(
-                report,
-                problem=f"Unable to create role {spec.name}: {exc}.",
-                fix=f"Correct /etc/gideon/secrets/{spec.secret_name}, then retry.",
-            )
+        if spec.secret_name is None:
+            sql = f"CREATE ROLE {spec.name} LOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
+        else:
+            secret = read_secret(io, spec.secret_name)
+            if not secret.ok or secret.value is None:
+                return replace(report, problem=secret.problem or f"Secret is unavailable: {spec.secret_name}.", fix=secret.fix)
+            try:
+                sql = _create_role_sql(spec.name, secret.value)
+            except ValueError as exc:
+                return replace(
+                    report,
+                    problem=f"Unable to create role {spec.name}: {exc}.",
+                    fix=f"Correct /etc/gideon/secrets/{spec.secret_name}, then retry.",
+                )
         error = _statement(
             io,
             rendered_dir,
@@ -378,7 +397,7 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
             database=_ADMIN_DATABASE,
             sql=sql,
             action=f"CREATE ROLE {spec.name}",
-            sensitive=True,
+            sensitive=spec.secret_name is not None,
         )
         if error is not None:
             return replace(report, problem=error, fix=_logs_fix(rendered_dir))
@@ -399,6 +418,20 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
             if error is not None:
                 return replace(report, problem=error, fix=_logs_fix(rendered_dir))
 
+    for spec in ROLE_SPECS:
+        if spec.secret_name is not None:
+            continue
+        error = _statement(
+            io,
+            rendered_dir,
+            role=_SUPERUSER,
+            database=_ADMIN_DATABASE,
+            sql=f"ALTER ROLE {spec.name} PASSWORD NULL VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n",
+            action=f"ALTER ROLE {spec.name}",
+        )
+        if error is not None:
+            return replace(report, problem=error, fix=_logs_fix(rendered_dir))
+
     databases = _query(
         io, rendered_dir, sql="SELECT datname FROM pg_database ORDER BY datname;\n", action="database query"
     )
@@ -418,5 +451,33 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
         if error is not None:
             return replace(report, problem=error, fix=_logs_fix(rendered_dir))
         report = replace(report, created_databases=report.created_databases + (database.name,))
+
+    for database in DATABASE_SPECS:
+        if database.public_connect:
+            continue
+        error = _statement(
+            io,
+            rendered_dir,
+            role=_SUPERUSER,
+            database=_ADMIN_DATABASE,
+            sql=f"REVOKE CONNECT ON DATABASE {database.name} FROM PUBLIC;\n",
+            action=f"REVOKE CONNECT ON DATABASE {database.name} FROM PUBLIC",
+        )
+        if error is not None:
+            return replace(report, problem=error, fix=_logs_fix(rendered_dir))
+
+    # A read-only role must persist nothing, and PUBLIC may create large
+    # objects by default; no GIDEON role uses them. A function's privileges
+    # are per database, and only the superuser owns the catalog's.
+    error = _statement(
+        io,
+        rendered_dir,
+        role=_SUPERUSER,
+        database=_SCHEMA_DATABASE,
+        sql=f"REVOKE EXECUTE ON FUNCTION {_LARGE_OBJECT_CONSTRUCTORS} FROM PUBLIC;\n",
+        action="REVOKE EXECUTE ON the large-object constructors FROM PUBLIC",
+    )
+    if error is not None:
+        return replace(report, problem=error, fix=_logs_fix(rendered_dir))
 
     return _run_migrations(io, rendered_dir, checkout, report)

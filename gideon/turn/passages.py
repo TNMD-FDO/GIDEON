@@ -10,6 +10,7 @@ from typing import Final
 import httpx
 
 from gideon.turn.fusion import PoolEntry
+from gideon.turn.prompt import SECTION_LABELS
 from gideon.turn.states import StageWord, State, TurnFailure
 
 # exempt: a starting bound, corrected by the M1 reading.
@@ -22,7 +23,7 @@ class Passage:
 
     chunk_id: str
     pool_rank: int
-    caption: str = field(repr=False)
+    section_type: str
     text: str = field(repr=False)
     doc_id: str
     token_count: int
@@ -44,16 +45,15 @@ def _parse_reply(reply: object, entries: Sequence[PoolEntry], word: StageWord) -
             or not isinstance(source, dict)
         ):
             raise TurnFailure(State.STORE_REPLY_INVALID, word)
-        text = source.get("text")
-        # Older serving copies can lack captions because they predate the case name field.
-        caption = source.get("caption", "")
+        text, section_type = source.get("text"), source.get("section_type")
         doc_id, token_count = source.get("doc_id"), source.get("token_count")
         if (
-            not isinstance(text, str) or not text or not isinstance(caption, str)
+            not isinstance(text, str) or not text
+            or not isinstance(section_type, str) or section_type not in SECTION_LABELS
             or not isinstance(doc_id, str) or not doc_id or type(token_count) is not int or token_count <= 0
         ):
             raise TurnFailure(State.STORE_REPLY_INVALID, word)
-        passages[chunk_id] = Passage(chunk_id, ranks[chunk_id], caption, text, doc_id=doc_id, token_count=token_count)
+        passages[chunk_id] = Passage(chunk_id, ranks[chunk_id], section_type, text, doc_id=doc_id, token_count=token_count)
 
     return tuple(passages[entry.chunk_id] for entry in entries)
 
@@ -67,7 +67,9 @@ async def fetch(
     if not entries:
         return ()
 
-    body = {"docs": [{"_id": entry.chunk_id, "_source": ["text", "caption", "doc_id", "token_count"]} for entry in entries]}
+    body = {"docs": [
+        {"_id": entry.chunk_id, "_source": ["text", "section_type", "doc_id", "token_count"]} for entry in entries
+    ]}
     try:
         password = password_file.read_text(encoding="utf-8").strip()
         if not password:

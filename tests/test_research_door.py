@@ -148,6 +148,7 @@ class ResearchDoor(unittest.TestCase):
             chunk_ids=tuple(entry["chunk_id"] for entry in ranked),
             latency_ms=fixture["timings_ms"]["total"],
             support_level=fixture["support_level"],
+            exemption=None,
             fused_chunk_ids=tuple(entry["chunk_id"] for entry in fused),
             floor_dropped_chunk_ids=frozenset(),
             final_set_chunk_ids=tuple(entry["chunk_id"] for entry in fixture["final_set"]),
@@ -499,6 +500,13 @@ class FullResearchTurn(unittest.TestCase):
         for sentinel in (MESSAGE, self.answer, self.delta):
             self.assertNotIn(sentinel, repr(result))
 
+    def retrieval_with_exemption(self, exemption: object) -> dict[str, Any]:
+        provenance = self.retrieval["provenance"]
+        return {
+            **self.retrieval,
+            "provenance": {**provenance, "support": {**provenance["support"], "exemption": exemption}},
+        }
+
     def test_full_send_includes_only_supplied_options(self) -> None:
         response = stream_envelope(
             (*self.prefix, events.answer(self.answer, "complete", self.timings)), self.elapsed,
@@ -554,6 +562,7 @@ class FullResearchTurn(unittest.TestCase):
                         chunk_ids=tuple(entry["chunk_id"] for entry in self.ranked_pool),
                         latency_ms=self.retrieval["timings_ms"]["total"],
                         support_level=self.retrieval["support_level"],
+                        exemption=None,
                         fused_chunk_ids=tuple(entry["chunk_id"] for entry in reversed(self.ranked_pool)),
                         floor_dropped_chunk_ids=frozenset(),
                         final_set_chunk_ids=tuple(entry["chunk_id"] for entry in self.retrieval["final_set"]),
@@ -573,22 +582,28 @@ class FullResearchTurn(unittest.TestCase):
                     for sentinel in (MESSAGE, self.answer, self.delta):
                         self.assertNotIn(sentinel, repr(reply))
 
-    def test_abstained_stream_returns_the_notice_with_zero_evidence_and_attempts(self) -> None:
-        retrieve = events.phase("retrieve", {**self.retrieval, "support_level": "none", "final_set": []})
+    def test_fixed_answer_streams_keep_the_pool_with_zero_evidence_and_attempts(self) -> None:
         timings = {"total": self.timings["total"]}
-        answer = events.answer(self.answer, "abstained", timings)
+        cases: tuple[tuple[dict[str, Any], events.EndWord, str | None], ...] = (
+            (self.retrieval, "abstained", None),
+            (self.retrieval_with_exemption(None), "abstained", None),
+            (self.retrieval_with_exemption("existence"), "complete", "existence"),
+        )
+        for retrieval, end, exemption in cases:
+            with self.subTest(support=retrieval["provenance"]["support"], end=end):
+                retrieve = events.phase("retrieve", {**retrieval, "support_level": "none", "final_set": []})
+                answer = events.answer(self.answer, end, timings)
 
-        reply = self.send(stream_envelope((retrieve, answer), self.elapsed))
+                reply = self.send(stream_envelope((retrieve, answer), self.elapsed))
 
-        assert isinstance(reply, research_door.FullReply)
-        self.assertEqual(reply.retrieval.support_level, "none")
-        # The ranked pool is kept for recall; no passage reached the turn's evidence.
-        self.assertEqual(reply.retrieval.chunk_ids, tuple(entry["chunk_id"] for entry in self.ranked_pool))
-        self.assertEqual(reply.evidence, ())
-        self.assertEqual((reply.attempts, reply.text_events), (0, 0))
-        self.assertEqual((reply.end, reply.answer, reply.family), ("abstained", self.answer, None))
-        self.assertEqual((reply.timings_ms, reply.latency_ms, reply.elapsed), (timings, timings["total"], self.elapsed))
-        self.assertNotIn(self.answer, repr(reply))
+                assert isinstance(reply, research_door.FullReply)
+                self.assertEqual((reply.retrieval.support_level, reply.retrieval.exemption), ("none", exemption))
+                self.assertEqual(reply.retrieval.chunk_ids, tuple(entry["chunk_id"] for entry in self.ranked_pool))
+                self.assertEqual(reply.evidence, ())
+                self.assertEqual((reply.attempts, reply.text_events), (0, 0))
+                self.assertEqual((reply.end, reply.answer, reply.family), (end, self.answer, None))
+                self.assertEqual((reply.timings_ms, reply.latency_ms, reply.elapsed), (timings, timings["total"], self.elapsed))
+                self.assertNotIn(self.answer, repr(reply))
 
     def test_malformed_abstention_streams_return_the_invalid_reply_code(self) -> None:
         unsupported = {**self.retrieval, "support_level": "none", "final_set": []}
@@ -603,6 +618,32 @@ class FullResearchTurn(unittest.TestCase):
             "complete with no attempt": (self.retrieve, complete),
             "abstained at ok": (self.retrieve, abstained),
             "abstained at thin": (events.phase("retrieve", {**self.retrieval, "support_level": "thin"}), abstained),
+        }
+        for label, stream in frames.items():
+            with self.subTest(label=label):
+                self.assert_failure(self.send(stream_envelope(stream, self.elapsed)), research_door.Failure("turn-reply-invalid"))
+
+    def test_malformed_exemption_streams_return_the_invalid_reply_code(self) -> None:
+        exempt = self.retrieval_with_exemption("existence")
+        retrieve = events.phase("retrieve", {**exempt, "support_level": "none", "final_set": []})
+        unknown = events.phase("retrieve", {
+            **self.retrieval_with_exemption(self.delta), "support_level": "none", "final_set": [],
+        })
+        timings = {"total": self.timings["total"]}
+        complete = events.answer(self.answer, "complete", timings)
+        abstained = events.answer(self.answer, "abstained", timings)
+        frames: dict[str, tuple[bytes, ...]] = {
+            "attempt": (retrieve, self.generate, complete),
+            "evidence": (self.passages[0], retrieve, complete),
+            "abstained": (retrieve, abstained),
+            "truncated": (retrieve, events.answer(self.answer, "truncated", timings)),
+            "tripped": (retrieve, events.answer(self.answer, "tripped", timings, family="fictitious-family")),
+            "unknown word with complete": (unknown, complete),
+            "unknown word with abstained": (unknown, abstained),
+            **{
+                level: (*self.passages, events.phase("retrieve", {**exempt, "support_level": level}), self.generate, complete)
+                for level in SUPPORT_LEVELS if level != "none"
+            },
         }
         for label, stream in frames.items():
             with self.subTest(label=label):

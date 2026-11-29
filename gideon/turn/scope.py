@@ -160,6 +160,12 @@ class CourtFile:
 
         return self._courts[court_id].name
 
+    def find_court_name(self, court_id: str) -> str | None:
+        """Return the stored name if the court file contains this id."""
+
+        court = self._courts.get(court_id)
+        return court.name if court is not None else None
+
     def match(self, message: str, objects: Sequence[_ExactSpan]) -> tuple[NamedCourt, ...]:
         """Read named courts in message order using the exact objects in extraction order."""
 

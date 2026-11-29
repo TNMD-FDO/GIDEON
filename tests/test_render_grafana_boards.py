@@ -1916,7 +1916,8 @@ class TurnBoards(unittest.TestCase):
                     "Rerank seats taken", "Rerank turns waiting", "Rerank queue timeouts", "Turns observed by source",
                 ]),
                 (GrafanaGenerationArtifact, "generation", "GIDEON Generation", [
-                    "Time to first paragraph", "Time to complete answer", "Answers observed by source",
+                    "Time to first paragraph", "Time to complete answer", "Users' turns within targets",
+                    "Answers observed by source",
                 ]),
             ):
                 with self.subTest(board=tag, site=path.name, no_gpu=no_gpu):
@@ -1945,6 +1946,7 @@ class TurnBoards(unittest.TestCase):
         page_panels = {
             "Retrieval latency", "Retrieval latency through rerank",
             "Users' turns within bounds", "Rerank queue timeouts",
+            "Time to first paragraph", "Time to complete answer", "Users' turns within targets",
         }
         site_inputs = inputs()
         for artifact in (GrafanaRetrievalArtifact, GrafanaGenerationArtifact):
@@ -1979,14 +1981,13 @@ class TurnBoards(unittest.TestCase):
                 self.assertEqual(panel["type"], "timeseries")
                 defaults = panel["fieldConfig"]["defaults"]
                 self.assertEqual(defaults["unit"], "s")
-                if series in bounds:
-                    self.assertEqual(defaults["custom"]["thresholdsStyle"], {"mode": "line"})
-                    self.assertEqual(
-                        defaults["thresholds"]["steps"],
-                        [{"color": "green", "value": None}, {"color": "red", "value": bounds[series]}],
-                    )
-                else:
-                    self.assertNotIn("thresholds", defaults)
+                bound_seconds = bounds[series]
+                self.assertEqual(defaults["custom"]["thresholdsStyle"], {"mode": "line"})
+                self.assertEqual(defaults["custom"]["axisSoftMax"], 1.25 * bound_seconds)
+                self.assertEqual(defaults["thresholds"], {
+                    "mode": "absolute",
+                    "steps": [{"color": "green", "value": None}, {"color": "red", "value": bound_seconds}],
+                })
                 selector = f'{series}_bucket{{job="{API_METRICS_JOB_NAME}"}}'
                 self.assertEqual(
                     [(target["expr"], target["legendFormat"]) for target in panel["targets"]],
@@ -1999,27 +2000,48 @@ class TurnBoards(unittest.TestCase):
 
     def test_share_and_timeout_cards_follow_the_page_queries(self) -> None:
         site_inputs = inputs()
-        board = json.loads(GrafanaRetrievalArtifact.emit(site_inputs))
-        panels = {panel["title"]: panel for panel in board["panels"]}
-        share = panels["Users' turns within bounds"]
-        self.assertEqual(
-            [(target["legendFormat"], target["expr"]) for target in share["targets"]],
-            [(entry.name, turn_slo_share_expression(entry)) for entry in TURN_SLO_MEASURES],
-        )
-        defaults = share["fieldConfig"]["defaults"]
-        self.assertEqual(defaults["unit"], "percentunit")
-        self.assertEqual(defaults["thresholds"]["steps"], [
-            {"color": "red", "value": None}, {"color": "green", "value": TURN_SLO_SHARE},
-        ])
-        self.assertEqual(share["options"]["colorMode"], "background")
-        # No measured user turn, an idle box or turns failing before retrieval,
-        # leaves no share; it must not read as a red breach or claim no one came.
-        self.assertEqual(defaults["mappings"], [{"type": "special", "options": {
-            "match": "null+nan", "result": {"text": "No user latency measurements", "color": "transparent", "index": 0},
-        }}])
+        retrieval = json.loads(GrafanaRetrievalArtifact.emit(site_inputs))
+        generation = json.loads(GrafanaGenerationArtifact.emit(site_inputs))
+        card_measures: list[str] = []
+        for board, title in (
+            (retrieval, "Users' turns within bounds"),
+            (generation, "Users' turns within targets"),
+        ):
+            with self.subTest(board=board["uid"]):
+                share = next(panel for panel in board["panels"] if panel["title"] == title)
+                self.assertEqual(share["type"], "stat")
+                chart_queries = [
+                    target["expr"] for panel in board["panels"] if panel["type"] == "timeseries"
+                    for target in panel["targets"]
+                ]
+                entries = [
+                    entry for entry in TURN_SLO_MEASURES
+                    if any(f"{entry.series}_bucket{{" in expr for expr in chart_queries)
+                ]
+                self.assertEqual(
+                    [(target["legendFormat"], target["expr"]) for target in share["targets"]],
+                    [(entry.name, turn_slo_share_expression(entry)) for entry in entries],
+                )
+                for target in share["targets"]:
+                    self.assertTrue(target["instant"])
+                    self.assertFalse(target["range"])
+                    card_measures.append(target["legendFormat"])
+                defaults = share["fieldConfig"]["defaults"]
+                self.assertEqual(defaults["unit"], "percentunit")
+                self.assertEqual(defaults["thresholds"]["steps"], [
+                    {"color": "red", "value": None}, {"color": "green", "value": TURN_SLO_SHARE},
+                ])
+                self.assertEqual(share["options"]["colorMode"], "background")
+                # No measured user turn, an idle box or turns failing before the
+                # measure, leaves no share; it must not read as a red breach.
+                self.assertEqual(defaults["mappings"], [{"type": "special", "options": {
+                    "match": "null+nan",
+                    "result": {"text": "No user latency measurements", "color": "transparent", "index": 0},
+                }}])
+        self.assertCountEqual(card_measures, [entry.name for entry in TURN_SLO_MEASURES])
         groups = yaml.safe_load(GrafanaRulesArtifact().emit(site_inputs))["groups"]
         timeout_rule = next(rule for group in groups for rule in group["rules"] if rule["uid"] == "gideon-rerank-timeouts")
-        timeouts = panels["Rerank queue timeouts"]
+        timeouts = next(panel for panel in retrieval["panels"] if panel["title"] == "Rerank queue timeouts")
         self.assertEqual([target["expr"] for target in timeouts["targets"]], [timeout_rule["data"][0]["model"]["expr"]])
         timeout_defaults = timeouts["fieldConfig"]["defaults"]
         self.assertEqual(timeout_defaults["thresholds"]["steps"], [{"color": "red", "value": None}])

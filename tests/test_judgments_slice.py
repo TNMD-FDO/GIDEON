@@ -58,7 +58,8 @@ from gideon.host.index.sample import sample_name
 from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.render.ci import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.render.engine import RERANK
-from gideon.turn.config import OverrideRefusal, config_hash, effective_config
+from gideon.turn.config import OverrideRefusal, effective_config
+from gideon.turn.research import turn_hash
 from gideon.turn.states import State, TurnFailure
 
 SENTINEL = "[FICTIONAL TEST ONLY] this question must never enter a stream"
@@ -1023,8 +1024,9 @@ class ResearchRunner(unittest.TestCase):
                 overrides = None if baseline is None else baselines.BASELINES[baseline]
                 effective = effective_config(overrides, reranker=reranker)
                 assert not isinstance(effective, OverrideRefusal)
-                expected_hash = config_hash(effective)
+                expected_hash = turn_hash(effective)
                 wire_reply = turn_pool_reply(overrides, reranker=reranker)
+                wire_reply["retrieval_config_hash"] = expected_hash
                 if effective["rerank.stage2"] == "on":
                     wire_reply["pool"] = self.reply["pool"]
                 wire_reply["generation"]["gen_id"] = name
@@ -1036,7 +1038,7 @@ class ResearchRunner(unittest.TestCase):
                     code, stdout, stderr = self._command(
                         probe_reply, dict.fromkeys(self.ids, reply), stack_name=stack_name, baseline=baseline,
                     )
-                prepare_hash.assert_called_once_with(overrides, reranker=reranker)
+                prepare_hash.assert_called_once_with(overrides, reranker=reranker, thinking_budget=None)
                 self.assertEqual((code, stderr), (0, ""), stdout)
                 self.assertEqual(self.events, ["probe", *self.ids, "pool chunks", "pool manifest", "scoring manifest"])
                 self.assertEqual(
@@ -1085,7 +1087,7 @@ class ResearchRunner(unittest.TestCase):
                     replies[self.ids[-1]] = envelope({**wire_reply, "retrieval_config_hash": wrong_hash}, HTTPStatus.OK)
                     with patch.object(baselines, "expected_config_hash", wraps=baselines.expected_config_hash) as prepare_hash:
                         code, stdout, stderr = self._command(probe_reply, replies, stack_name=stack_name)
-                    prepare_hash.assert_called_once_with(None, reranker=reranker)
+                    prepare_hash.assert_called_once_with(None, reranker=reranker, thinking_budget=None)
                     self.assertEqual((code, stderr), (1, ""), stdout)
                     self.assertEqual(_summary_line(stdout, "failed turns:"), f"failed turns: {self.ids[-1]}")
                     sql = _write_sql(self.host)

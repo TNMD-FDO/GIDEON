@@ -20,6 +20,7 @@ from gideon.host import (
     restore,
     retention,
     rotate,
+    tablesread,
     tls,
     uninstall,
     upgrade,
@@ -89,6 +90,10 @@ def run_retention_sweep(args: argparse.Namespace) -> int:
 
 def run_audit_query(args: argparse.Namespace) -> int:
     return _guarded("audit query", auditquery.run_audit_query, args)
+
+
+def run_tables_read(args: argparse.Namespace) -> int:
+    return _guarded("tables read", tablesread.run_tables_read, args)
 
 
 def run_window_set(args: argparse.Namespace) -> int:

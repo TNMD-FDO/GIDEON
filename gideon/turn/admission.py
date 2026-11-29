@@ -1,7 +1,7 @@
 """Parse research turn requests, decide the caller's claim, and settle the turn settings."""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final, Self, cast
 
@@ -11,6 +11,7 @@ from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_confi
 from gideon.turn.research import (
     THINKING_BUDGET,
     ThinkingArm,
+    effective_research_config,
     thinking_arm,
     valid_thinking_budget,
 )
@@ -120,9 +121,10 @@ def claim(request: TurnRequest, source_values: Sequence[str], eval_identity: str
 
 @dataclass(frozen=True, slots=True)
 class SettledTurn:
-    """The effective retrieval config and thinking arm of an admitted request."""
+    """The effective retrieval and research configs and thinking arm of an admitted request."""
 
     retrieval_config: RetrievalConfig
+    research_config: Mapping[str, object]
     thinking_arm: ThinkingArm
 
 
@@ -148,4 +150,4 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
         if request.stop_after == "retrieve" or not valid_thinking_budget(budget):
             raise TurnFailure(State.OVERRIDE_INVALID, THINKING_BUDGET)
         override = budget
-    return SettledTurn(config, thinking_arm(override))
+    return SettledTurn(config, effective_research_config(override), thinking_arm(override))

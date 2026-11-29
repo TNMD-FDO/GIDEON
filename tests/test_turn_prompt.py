@@ -21,14 +21,12 @@ from gideon.turn.prompt import (
     SOURCE_TAGS,
     THIN_SUPPORT,
     TIER_LABELS,
-    TRACER_SYSTEM,
     EvidenceHit,
     OutOfCorpusCourt,
     OutOfCorpusObject,
     PromptProvenance,
     legal_messages,
     legal_system,
-    messages,
 )
 from gideon.turn.tier import AUTHORITY_TIERS, AuthorityTier
 from gideon.worker.sections import SECTION_TYPES
@@ -192,7 +190,9 @@ class LegalPrompt(unittest.TestCase):
 
     def test_invalid_inputs_raise_without_prompt_text(self) -> None:
         sentinel = "Fictitious private prompt text"
-        hit = replace(self.hits[0], text=sentinel)
+        case_name = "Fictitious Moonbell v. Cobalt Harbor"
+        hit = replace(self.hits[0], case_name=case_name, text=sentinel)
+        self.assertNotIn(case_name, repr(hit))
         self.assertNotIn(sentinel, repr(hit))
         entry = self.provenance.out_of_corpus_objects[0]
         for hits, provenance, error in (
@@ -214,15 +214,3 @@ class LegalPrompt(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "evidence_order"),
         ):
             self.user_content(self.hits, self.provenance)
-
-    def test_tracer_appends_the_thin_instruction_after_its_system_text(self) -> None:
-        for level, content in (("ok", TRACER_SYSTEM), ("thin", f"{TRACER_SYSTEM}\n\n{THIN_SUPPORT}")):
-            with self.subTest(level=level):
-                self.assertEqual(messages(self.question, (), support_level=level)[0], {
-                    "role": "system", "content": content,
-                })
-
-    def test_tracer_requires_usable_support(self) -> None:
-        for level in ("none", "fictitious support"):
-            with self.subTest(level=level), self.assertRaisesRegex(ValueError, "support level"):
-                messages(self.question, (), support_level=level)

@@ -28,7 +28,7 @@ from gideon.host.steps import STEPS
 TOP_LEVEL = [
     "host", "render", "apply", "preflight", "install", "upgrade", "uninstall", "tls",
     "users", "secrets", "engine", "worker", "models", "corpus", "index", "registry", "eval", "proposals", "status",
-    "backup", "archive", "restore", "audit", "retention", "window", "announcements", "alerts",
+    "backup", "archive", "restore", "audit", "tables", "retention", "window", "announcements", "alerts",
 ]
 
 # Each stub with the phrase its help and refusal must carry: the slice it
@@ -406,6 +406,40 @@ class Help(unittest.TestCase):
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, help_text)
+
+    def test_tables_read_help_names_input_output_and_database_access(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            main(["tables", "read", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = collapsed(out.getvalue())
+        for phrase in (
+            "plain SQL on standard input", "CSV on standard output", "no access to the frontend database",
+            "--set NAME=VALUE", "set a SQL variable (repeatable)", "Values are visible in command arguments",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, help_text)
+
+
+class TablesCommands(unittest.TestCase):
+    def test_read_dispatches_repeatable_bindings_through_the_guard(self) -> None:
+        bindings = ["label=fictitious observatory", "count=7"]
+        with patch("gideon.host.tablesread.run_tables_read", return_value=0) as run:
+            self.assertEqual(main(["tables", "read", "--set", bindings[0], "--set", bindings[1]]), 0)
+            run.assert_called_once()
+            args = run.call_args.args[0]
+            self.assertEqual(args.command_path, "tables read")
+            self.assertEqual(args.set, bindings)
+
+        error = io.StringIO()
+        with (
+            patch("gideon.host.tablesread.run_tables_read", side_effect=RuntimeError("fictitious failure")),
+            contextlib.redirect_stderr(error),
+        ):
+            self.assertEqual(main(["tables", "read"]), 1)
+        self.assertIn("gideon tables read: internal error", error.getvalue())
+        self.assertIn("Fix:", error.getvalue())
+        self.assertNotIn("Traceback", error.getvalue())
 
 
 class AnnouncementsCommands(unittest.TestCase):

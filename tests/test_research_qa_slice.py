@@ -41,8 +41,14 @@ from gideon.host import stack
 from gideon.host.render.engine import GENERATOR
 from gideon.host.sysio import Command, PathLike
 from gideon.turn import events
-from gideon.turn.config import OverrideRefusal, config_hash, effective_config
-from gideon.turn.research import THINKING_BUDGET
+from gideon.turn.config import OverrideRefusal, effective_config
+from gideon.turn.finalset import SupportExemption
+from gideon.turn.research import (
+    THINKING_BUDGET,
+    ThinkingArm,
+    effective_research_config,
+    turn_hash,
+)
 from gideon.turn.states import State, TurnFailure
 
 RETRIEVAL = "research-qa-retrieval"
@@ -61,15 +67,15 @@ ELAPSED = 2.5
 class ResearchQAHost(FakeHost):
     """Queue Research streams and serve their pool and gold rows from dicts."""
 
-    def __init__(self, overrides: Mapping[str, JSONValue] | None = None) -> None:
+    def __init__(self, overrides: Mapping[str, JSONValue] | None = None, *, thinking_budget: ThinkingArm = None) -> None:
         super().__init__()
         generation = turn_pool_fixture("reply.json")["generation"]
         self.generation = GenerationAccess(generation["gen_id"], generation["lockfiles"][0], "live")
         config = effective_config(overrides, reranker=True)
         assert not isinstance(config, OverrideRefusal)
         self.config = config
-        self.config_hash = config_hash(config)
-        self.overrides = overrides
+        self.config_hash = turn_hash(config, effective_research_config(thinking_budget))
+        self.overrides = overrides if thinking_budget is None else {**(overrides or {}), THINKING_BUDGET: thinking_budget}
         self.turns_dir = Path("/fictitious/research-stack")
         self.production_dir = Path("/fictitious/record-stack")
         self.responses: deque[subprocess.CompletedProcess[str]] = deque()
@@ -124,19 +130,24 @@ class ResearchQAHost(FakeHost):
         config_hash: str | None = None,
         final_set: Sequence[str] | None = None, scope_courts: tuple[str, ...] | None = None,
         scope_out_of_corpus: tuple[str, ...] = (), stage2_scores: Mapping[str, float] | None = None,
+        exemption: SupportExemption | None = None,
     ) -> None:
         """Encode a turn with fused ranks reversed relative to its ranked pool."""
 
         generation = self.generation if generation is None else generation
         fused = {chunk_id: rank for rank, chunk_id in enumerate(reversed(pool), start=1)}
+        fixed_text = end == "abstained" or exemption is not None
         selected = final_set
         if selected is None:
-            selected = () if end == "abstained" else evidence or pool[:1]
+            selected = () if fixed_text else evidence or pool[:1]
         scope = None if scope_courts is None else {
             "courts": list(scope_courts), "out_of_corpus": list(scope_out_of_corpus),
         }
         scores = {} if stage2_scores is None else stage2_scores
         floor = self.config["abstention.floor"]
+        support: dict[str, JSONValue] = {"floor": floor, "dropped": sum(score < floor for score in scores.values())}
+        if exemption is not None:
+            support["exemption"] = exemption
         retrieval = {
             "stage": "retrieve",
             "generation": {"gen_id": generation.name, "lockfiles": [generation.corpus_lockfile]},
@@ -155,12 +166,12 @@ class ResearchQAHost(FakeHost):
             "provenance": {
                 "filters": {"user_stated_scope": scope},
                 "rerank": {"depth": self.config["stage2_depth"]},
-                "support": {"floor": floor, "dropped": sum(score < floor for score in scores.values())},
+                "support": support,
             },
             "timings_ms": {"total": 18.0},
             "support_level": "ok" if selected else "none",
         }
-        generated = () if end == "abstained" else (events.phase("generate", 1), events.text(PASSAGE))
+        generated = () if fixed_text else (events.phase("generate", 1), events.text(PASSAGE))
         frames = (
             *(events.passage(number, chunk_id, fused[chunk_id])
               for number, chunk_id in enumerate(evidence, start=1)),
@@ -519,12 +530,14 @@ class Retrieval(unittest.TestCase):
         case = _case(1)
         loaded = _set(case)
         budget = 29
-        for value, suffix in ((budget, f", thinking budget {budget}"), ("off", ", thinking off"), (None, "")):
+        arms: tuple[tuple[ThinkingArm, str], ...] = (
+            (budget, f", thinking budget {budget}"), ("off", ", thinking off"), (None, ""),
+        )
+        for value, suffix in arms:
             with self.subTest(value=value):
-                host = ResearchQAHost()
+                host = ResearchQAHost(thinking_budget=value)
                 host.queue_gold_turn(case)
-                overrides = None if value is None else {THINKING_BUDGET: value}
-                result = self.run_slice(loaded, replace(host.context(), turn_overrides=overrides))
+                result = self.run_slice(loaded, host.context())
                 self.assertTrue(result.verdict, result.report)
                 head = result.report.splitlines()[0]
                 self.assertEqual(head.partition(", baseline ")[2], f"shipped{suffix}")
@@ -927,6 +940,30 @@ class Synthesis(unittest.TestCase):
         self.assertEqual(host.judge_requests, [])
         self.assertEqual(len(host.progress), len(cases))
         self.assertIn("ungraded 2: truncated 1, tripped 1, abstained 0, problem 0, no-reference 0", result.report.splitlines())
+        _assert_no_text(self, result, host)
+
+    def test_exempt_empty_result_is_marked_and_counted_as_abstained_without_grading(self) -> None:
+        host = ResearchQAHost()
+        cases = (_synthesis_case(1), _synthesis_case(2))
+        for index in (1, 2):
+            source_id, digest, _, _ = _coordinate(index)
+            host.add_document(source_id, digest)
+        host.queue_turn((), exemption="existence")
+        host.queue_turn((), end="abstained")
+
+        result = self.run_slice(_set(*cases, slice_name=SYNTHESIS), host.context(judge_prompt_id=PROMPT.id))
+
+        self.assertTrue(result.verdict, result.report)
+        exempt, abstained = result.results
+        self.assertEqual((exempt.verdict, exempt.metrics["end"]), ("fail", "abstained"))
+        self.assertEqual(exempt.metrics["held_gold_passages"], 1)
+        self.assertEqual(research_qa_slice.COMPLETE_IN_EVIDENCE.value(exempt.metrics), 0.0)
+        self.assertNotIn("exemption", abstained.metrics)
+        self.assertEqual(exempt.metrics, {**abstained.metrics, "exemption": "existence"})
+        self.assertIsNone(exempt.judge)
+        self.assertEqual(host.judge_requests, [])
+        self.assertIn("answer ends: complete 0, truncated 0, tripped 0, abstained 2", result.report.splitlines())
+        self.assertIn("ungraded 2: truncated 0, tripped 0, abstained 2, problem 0, no-reference 0", result.report.splitlines())
         _assert_no_text(self, result, host)
 
     def test_turn_problems_skip_grading_and_a_record_refusal_keeps_an_earlier_grade(self) -> None:

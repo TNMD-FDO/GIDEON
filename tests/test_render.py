@@ -1804,7 +1804,7 @@ class Core(unittest.TestCase):
         self.assertEqual(
             occurrences,
             [
-                (GrafanaContactPointsArtifact.relative_path, 2),
+                (GrafanaContactPointsArtifact.relative_path, 3),
                 (GrafanaOverviewArtifact.relative_path, 1),
             ],
         )

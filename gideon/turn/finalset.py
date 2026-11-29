@@ -1,4 +1,4 @@
-"""Select and order the passages that make up a research turn's evidence."""
+"""Select and order a research turn's evidence and determine its support exemption."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 
 SupportLevel = Literal["none", "thin", "ok"]
 SUPPORT_LEVELS: Final[tuple[SupportLevel, ...]] = get_args(SupportLevel)
+SupportExemption = Literal["existence"]
+SUPPORT_EXEMPTIONS: Final[tuple[SupportExemption, ...]] = get_args(SupportExemption)
 
 
 class _PassageMetadata(Protocol):
@@ -54,6 +56,17 @@ class FinalSet:
     counts: dict[str, object]
     support_level: SupportLevel
     floor_dropped: tuple[str, ...]
+
+
+def support_exemption(route: PlanIntent | None, final_set: FinalSet) -> SupportExemption | None:
+    """Name the exemption for an empty existence result with no budget evictions.
+
+    The pinned exact-object exemption from the floor belongs to choose.
+    """
+
+    if route == "existence" and final_set.support_level == "none" and final_set.counts["budget_dropped"] == 0:
+        return "existence"
+    return None
 
 
 def choose(

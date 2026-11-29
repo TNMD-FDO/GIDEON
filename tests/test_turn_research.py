@@ -7,7 +7,9 @@ from gideon.turn.config import RETRIEVAL_CONFIG, config_hash
 from gideon.turn.research import (
     ADMITTED_VALUES,
     RESEARCH_CONFIG,
+    THINKING_BUDGET,
     check_research_config,
+    effective_research_config,
     thinking_arm,
     turn_hash,
     valid_thinking_budget,
@@ -84,6 +86,12 @@ class TurnResearch(unittest.TestCase):
         self.assertEqual(thinking_arm(None), released)
         self.assertEqual(thinking_arm(1), 1)
         self.assertEqual(thinking_arm("off"), "off")
+
+    def test_effective_research_config_applies_only_the_admitted_override(self) -> None:
+        self.assertIs(effective_research_config(None), RESEARCH_CONFIG)
+        for arm in (1, "off"):
+            with self.subTest(arm=arm):
+                self.assertEqual(effective_research_config(arm), {**RESEARCH_CONFIG, THINKING_BUDGET: arm})
 
     def test_turn_hash_covers_both_artifacts_and_each_research_key(self) -> None:
         digest = turn_hash(RETRIEVAL_CONFIG)

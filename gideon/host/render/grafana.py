@@ -61,6 +61,7 @@ API_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/api-probe-rule.yaml.tm
 TURN_RULES_TEMPLATE: Final = "grafana/provisioning/alerting/turn-rules.yaml.tmpl"
 NIGHTLY_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/nightly-run-rules.yaml.tmpl"
 ARCHIVE_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/archive-push-rule.yaml.tmpl"
+CONFLICTS_WALL_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/conflicts-wall-rule.yaml.tmpl"
 # The local break-glass administrator; the password is the generated
 # print-once secret `grafana_admin_password`.
 GRAFANA_ADMIN_USER: Final = "grafana-admin"
@@ -140,9 +141,18 @@ ARCHIVE_PUSH_OVERDUE_SECONDS: Final = 8 * 86400
 UPSTREAM_NOTICE_DAYS: Final = 7
 # exempt: schedule — longer than the notice's window, so its email is sent once.
 UPSTREAM_REPEAT: Final = "8d"
+# exempt: schedule — a starting value longer than the incident window so an
+# unchanged group is never re-sent during that window.
+INCIDENT_REPEAT: Final = "8d"
 # exempt: schedule — Grafana's five-day default would forget a sent notice before
 # the repeat ends and send it again.
 NOTIFICATION_LOG_RETENTION: Final = "8d"
+# exempt: schedule — a starting value for how long a conflicts-wall incident fires.
+INCIDENT_WINDOW_DAYS: Final = 7
+# Matches the kind written by the turn service.
+CONFLICTS_WALL_DENIAL_KIND: Final = "conflicts_wall_denial"
+# The frontend creates knowledge-base ids with str(uuid4()).
+KNOWLEDGE_BASE_ID_PATTERN: Final = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 # The lines below set the Overview's colours and their page rules' thresholds.
 # "Backup set overdue" and "Push overdue": a nightly set or push with two
 # hours of grace past the day.
@@ -160,7 +170,7 @@ RERANK_QUEUE_TIMEOUTS_METRIC: Final = "gideon_turn_rerank_queue_timeouts_total"
 RERANK_TIMEOUTS_WINDOW_MINUTES: Final = 15
 # The SLO grades users' turns so eval traffic cannot page.
 TURN_SLO_SOURCE: Final = "user"
-# M1 and M2 grade p95 by requiring at least this share within the bound.
+# Every measure in TURN_SLO_MEASURES grades p95 by requiring at least this share within its bound.
 TURN_SLO_SHARE: Final = 0.95
 # exempt: sampling window, a starting value shorter than the pending period
 # so a single slow turn cannot sustain a breach.
@@ -184,6 +194,10 @@ TURN_SLO_MEASURES: Final = (
     TurnSloMeasure("M1", "gideon_turn_retrieval_seconds", 1, "1.0"),
     # M2: use the stored bucket edge at the through-rerank latency bound.
     TurnSloMeasure("M2", "gideon_turn_through_rerank_seconds", 6, "6.0"),
+    # M4: use the first-paragraph bucket at Appendix B's starting target.
+    TurnSloMeasure("M4", "gideon_turn_first_paragraph_seconds", 120, "120.0"),
+    # M5: use the generated-answer completion bucket at Appendix B's starting target.
+    TurnSloMeasure("M5", "gideon_turn_complete_seconds", 240, "240.0"),
 )
 
 
@@ -267,7 +281,7 @@ class GrafanaDashboardsProviderArtifact(Artifact):
 
 
 class GrafanaContactPointsArtifact(Artifact):
-    """Provision the page, nudge, upstream, and heartbeat email contact points."""
+    """Provision the page, nudge, upstream, incident, and heartbeat email contact points."""
 
     name = "grafana-contact-points"
     relative_path = "grafana/provisioning/alerting/contact-points.yaml"
@@ -287,7 +301,7 @@ class GrafanaContactPointsArtifact(Artifact):
 
 
 class GrafanaPoliciesArtifact(Artifact):
-    """Provision the page policy and its heartbeat, nudge, and upstream routes."""
+    """Provision the page policy and its heartbeat, nudge, upstream, and incident routes."""
 
     name = "grafana-policies"
     relative_path = "grafana/provisioning/alerting/policies.yaml"
@@ -296,7 +310,9 @@ class GrafanaPoliciesArtifact(Artifact):
 
     def emit(self, inputs: RenderInputs) -> str:
         return substitute_template(
-            inputs, POLICIES_TEMPLATE, {"upstream_repeat": UPSTREAM_REPEAT}
+            inputs,
+            POLICIES_TEMPLATE,
+            {"upstream_repeat": UPSTREAM_REPEAT, "incident_repeat": INCIDENT_REPEAT},
         )
 
 
@@ -332,6 +348,7 @@ class GrafanaRulesArtifact(Artifact):
         TURN_RULES_TEMPLATE,
         NIGHTLY_RULE_TEMPLATE,
         ARCHIVE_RULE_TEMPLATE,
+        CONFLICTS_WALL_RULE_TEMPLATE,
         PROFILE_FLOOR_RULE_TEMPLATE,
     )
 
@@ -344,6 +361,7 @@ class GrafanaRulesArtifact(Artifact):
         # The nightly run's rules render where its unit does, on a GPU host,
         # each query enumerating the unit's suites so one that never ran
         # still has a series.
+        # The incident rule renders where gideon-api does since only its turns write the rows.
         # Target down's exclusion of the engine job is one text on every host,
         # inert where no engine job exists.
         driver = inputs.lock.driver.tested
@@ -432,6 +450,19 @@ class GrafanaRulesArtifact(Artifact):
             if inputs.build_box
             else ""
         )
+        incident_rules = (
+            substitute_template(
+                inputs,
+                CONFLICTS_WALL_RULE_TEMPLATE,
+                {
+                    "denial_kind": CONFLICTS_WALL_DENIAL_KIND,
+                    "incident_window_days": INCIDENT_WINDOW_DAYS,
+                    "knowledge_base_id_pattern": KNOWLEDGE_BASE_ID_PATTERN,
+                },
+            ).removesuffix("\n")
+            if api_enabled(inputs.no_gpu)
+            else ""
+        )
         return substitute_template(
             inputs,
             RULES_TEMPLATE,
@@ -449,6 +480,7 @@ class GrafanaRulesArtifact(Artifact):
                 "host_unit_rules": host_unit_rule,
                 "nightly_rules": nightly_rules,
                 "archive_rules": archive_rules,
+                "incident_rules": incident_rules,
                 "engine_job": ENGINE_JOB_NAME,
                 "opensearch_job": OPENSEARCH_JOB_NAME,
                 "upstream_notice_days": UPSTREAM_NOTICE_DAYS,

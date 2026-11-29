@@ -473,6 +473,59 @@ groups:
         annotations: {summary: The newest source-archive push is overdue, runbook: docs/runbooks/observability.md §4}
         labels: {class: page}
         isPaused: false
+      - uid: gideon-conflicts-wall-incident
+        title: Conflicts-wall incident
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 60, to: 0}
+            datasourceUid: gideon-rows
+            model:
+              datasource: {type: postgres, uid: gideon-rows}
+              format: table
+              rawQuery: true
+              rawSql: |
+                SELECT a.run_id::text AS run_id,
+                       a.detail->>'reason' AS reason,
+                       (SELECT concat_ws(', ',
+                                   NULLIF(string_agg(kb_id, ', ' ORDER BY position)
+                                       FILTER (WHERE kb_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'), ''),
+                                   NULLIF(count(*) FILTER (
+                                       WHERE (kb_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') IS NOT TRUE
+                                   ), 0)::text || ' withheld')
+                        FROM unnest(a.kb_ids) WITH ORDINALITY AS ids(kb_id, position)) AS kb_ids,
+                       1 AS value
+                FROM audit_log AS a
+                WHERE a.kind = 'conflicts_wall_denial' AND a.at >= now() - interval '7 days'
+                UNION ALL
+                SELECT '', '', '', 0 AS value
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
+          - refId: C
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [0], type: gt}, operator: {type: and}, query: {params: [B, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        for: 0s
+        noDataState: OK
+        execErrState: Alerting
+        annotations:
+          summary: >-
+            {{ if $labels.run_id }}Conflicts-wall incident {{ $labels.reason }} for run {{ $labels.run_id }} with knowledge-base ids {{ $labels.kb_ids }}
+            {{- else }}The conflicts-wall incident rows cannot be read{{ end }}
+          runbook: docs/runbooks/observability.md §4
+        labels: {class: page, incident: 'true'}
+        isPaused: false
   - orgId: 1
     name: metrics
     folder: GIDEON
@@ -923,7 +976,7 @@ groups:
             datasourceUid: prometheus
             model:
               datasource: {type: prometheus, uid: prometheus}
-              expr: '(label_replace((sum(increase(gideon_turn_retrieval_seconds_bucket{job="api-metrics",source="user",le="1.0"}[10m])) / sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M1", "", "")) or (label_replace((sum(increase(gideon_turn_through_rerank_seconds_bucket{job="api-metrics",source="user",le="6.0"}[10m])) / sum(increase(gideon_turn_through_rerank_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_through_rerank_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M2", "", ""))'
+              expr: '(label_replace((sum(increase(gideon_turn_retrieval_seconds_bucket{job="api-metrics",source="user",le="1.0"}[10m])) / sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_retrieval_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M1", "", "")) or (label_replace((sum(increase(gideon_turn_through_rerank_seconds_bucket{job="api-metrics",source="user",le="6.0"}[10m])) / sum(increase(gideon_turn_through_rerank_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_through_rerank_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M2", "", "")) or (label_replace((sum(increase(gideon_turn_first_paragraph_seconds_bucket{job="api-metrics",source="user",le="120.0"}[10m])) / sum(increase(gideon_turn_first_paragraph_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_first_paragraph_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M4", "", "")) or (label_replace((sum(increase(gideon_turn_complete_seconds_bucket{job="api-metrics",source="user",le="240.0"}[10m])) / sum(increase(gideon_turn_complete_seconds_count{job="api-metrics",source="user"}[10m]))) and sum(increase(gideon_turn_complete_seconds_count{job="api-metrics",source="user"}[10m])) > 0, "measure", "M5", "", ""))'
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200

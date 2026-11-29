@@ -104,6 +104,9 @@ PSQL_POSTGRES_STATEMENT = tuple(
         "-",
     )
 )
+PSQL_SUPERUSER_GIDEON_STATEMENT = tuple(
+    exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "-f", "-")
+)
 PSQL_GIDEON_QUERY = tuple(
     exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-tA", "-f", "-")
 )
@@ -673,6 +676,7 @@ def healthy_commands(
         PSQL_POSTGRES_QUERY: done(PSQL_POSTGRES_QUERY, stdout=""),
         PSQL_POSTGRES_STATEMENT: done(PSQL_POSTGRES_STATEMENT),
         PSQL_GIDEON_QUERY: done(PSQL_GIDEON_QUERY, stdout=""),
+        PSQL_SUPERUSER_GIDEON_STATEMENT: done(PSQL_SUPERUSER_GIDEON_STATEMENT),
         PSQL_GIDEON_STATEMENT: done(PSQL_GIDEON_STATEMENT),
         PSQL_MIGRATION: done(PSQL_MIGRATION),
         PSQL_WINDOW_QUERY: done(PSQL_WINDOW_QUERY),
@@ -1344,6 +1348,10 @@ class GrafanaRotation(RealStack):
 
 
 class RefusalClasses(RealStack):
+    def test_passwordless_session_role_is_omitted_from_the_role_map(self) -> None:
+        self.assertNotIn(None, rotate._ROLE_NAMES)
+        self.assertNotIn("gideon_ro_session", rotate._ROLE_NAMES.values())
+
     def test_fixes_follow_the_run_form_and_lock_keeps_its_name(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())
         for installed in (False, True):

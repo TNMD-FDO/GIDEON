@@ -1,4 +1,4 @@
-"""Build the retrieval reply from identifiers, ranks, and timings."""
+"""Build provenance for the retrieval reply and the Legal prompt."""
 
 from __future__ import annotations
 
@@ -9,14 +9,15 @@ from typing import TYPE_CHECKING, Protocol
 
 from gideon.turn.fusion import FusionResult
 from gideon.turn.plan import PLAN_VERSION, QueryPlan
+from gideon.turn.prompt import OutOfCorpusCourt, OutOfCorpusObject, PromptProvenance
 
 if TYPE_CHECKING:
     from gideon.turn.config import RetrievalConfig
-    from gideon.turn.finalset import FinalSet
+    from gideon.turn.finalset import FinalSet, SupportExemption
     from gideon.turn.objectleg import ObjectLegResult
     from gideon.turn.objects import TurnObject
     from gideon.turn.plan import PlanIntent, PlanOutcome
-    from gideon.turn.scope import StatedScope
+    from gideon.turn.scope import CourtFile, StatedScope
 
 
 class _Generation(Protocol):
@@ -152,23 +153,63 @@ def plan_provenance(outcome: PlanOutcome | None) -> dict[str, object] | None:
     return {"version": PLAN_VERSION, "history_messages": outcome.history_messages, **fields}
 
 
+@dataclass(frozen=True, slots=True)
+class _UnresolvedObject:
+    object_type: str
+    resolved: str
+    citing_chunk_ids: tuple[str, ...]
+
+
+def _out_of_corpus_objects(
+    objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None,
+) -> dict[int, _UnresolvedObject]:
+    unresolved: dict[int, _UnresolvedObject] = {}
+    resolved = "unresolved" if stated_scope is None else "unresolved_in_scope"
+    for obj in objects:
+        hits = {result.search.name: result.hits for result in object_leg.by_object.get(obj.index, ())}
+        matched = bool(hits.get("held")) if obj.exact.type == "case_cite" else any(hits.values())
+        if not matched:
+            unresolved[obj.index] = _UnresolvedObject(
+                obj.exact.type, resolved, tuple(hit.chunk_id for hit in hits.get("citing", ())),
+            )
+    return unresolved
+
+
+def prompt_provenance(
+    *, lockfiles: Sequence[str], plan_outcome: PlanOutcome | None, objects: Sequence[TurnObject],
+    object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet, court_file: CourtFile,
+) -> PromptProvenance:
+    """Describe the searched corpus and the unresolved references for the Legal prompt."""
+
+    final_chunk_ids = {hit.chunk_id for hit in final_set.hits}
+    unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
+    outside_courts = () if stated_scope is None else stated_scope.out_of_corpus
+    return PromptProvenance(
+        lockfiles=tuple(lockfiles),
+        plan_mode="off" if plan_outcome is None else plan_outcome.mode,
+        out_of_corpus_objects=tuple(
+            OutOfCorpusObject(index, obj.object_type, obj.resolved, not final_chunk_ids.isdisjoint(obj.citing_chunk_ids))
+            for index, obj in unresolved.items()
+        ),
+        out_of_corpus_courts=tuple(OutOfCorpusCourt(court, court_file.court_name(court)) for court in outside_courts),
+    )
+
+
 def retrieval_provenance(
     *, config: RetrievalConfig, collection: str, legs: Mapping[str, LegRun], fusion: FusionResult,
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
+    exemption: SupportExemption | None,
 ) -> dict[str, object]:
     """Describe how the turn's search queries produced the pool and final set."""
 
     seats = Counter(entry.object for entry in fusion.entries if entry.pinned)
+    unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
     object_entries: list[dict[str, object]] = []
-    out_of_corpus_objects: list[dict[str, object]] = []
     for obj in objects:
         exact = obj.exact
         results = object_leg.by_object.get(obj.index, ())
         hits = {result.search.name: len(result.hits) for result in results}
-        out_of_corpus = (
-            hits.get("held", 0) == 0 if exact.type == "case_cite" else not any(hits.values())
-        )
         object_entries.append({
             "index": obj.index,
             "type": exact.type,
@@ -179,16 +220,13 @@ def retrieval_provenance(
             "leg": object_leg.owners.get(obj.index),
             "hits": hits,
             "seats": seats[obj.index],
-            "out_of_corpus": out_of_corpus,
+            "out_of_corpus": obj.index in unresolved,
         })
-        if out_of_corpus:
-            out_of_corpus_objects.append({
-                "index": obj.index,
-                "type": exact.type,
-                "resolved": "unresolved_in_scope" if stated_scope is not None else "unresolved",
-                "citing_hits": hits.get("citing", 0),
-            })
 
+    out_of_corpus_objects: list[dict[str, object]] = [
+        {"index": index, "type": obj.object_type, "resolved": obj.resolved, "citing_hits": len(obj.citing_chunk_ids)}
+        for index, obj in unresolved.items()
+    ]
     if stated_scope is not None:
         out_of_corpus_objects.extend({"type": "court", "resolved": court} for court in stated_scope.out_of_corpus)
 
@@ -248,6 +286,7 @@ def retrieval_provenance(
             "dropped": final_set.counts["floor_dropped"],
             "best_under_floor": final_set.counts["best_under_floor"],
             "question": {"kind": "law", "decided_by": "default"},
+            "exemption": exemption,
         },
     }
 
@@ -257,6 +296,7 @@ def reply_body(
     legs: Mapping[str, LegRun], objects: Sequence[TurnObject], object_leg: ObjectLegResult,
     stated_scope: StatedScope | None, retrieval_config_hash: str, timings: TurnTimings,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
+    exemption: SupportExemption | None,
 ) -> dict[str, object]:
     """Build the JSON-ready reply for a turn that reached retrieval."""
 
@@ -274,7 +314,7 @@ def reply_body(
         "provenance": retrieval_provenance(
             config=config, collection=generation.collection, legs=legs, fusion=fusion,
             objects=objects, object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
-            plan_outcome=plan_outcome, route=route, sub_queries=sub_queries,
+            plan_outcome=plan_outcome, route=route, sub_queries=sub_queries, exemption=exemption,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),

@@ -21,7 +21,12 @@ from gideon.host.report import Problem, Timeout
 from gideon.host.staging import DIGEST_PATTERN, LABEL_PATTERN
 from gideon.host.sysio import Host, PathLike
 from gideon.turn import events
-from gideon.turn.finalset import SUPPORT_LEVELS, SupportLevel
+from gideon.turn.finalset import (
+    SUPPORT_EXEMPTIONS,
+    SUPPORT_LEVELS,
+    SupportExemption,
+    SupportLevel,
+)
 from gideon.turn.states import State
 
 TURN_PATH: Final = "/turn"
@@ -48,6 +53,7 @@ class Reply:
     chunk_ids: tuple[str, ...]
     latency_ms: float
     support_level: SupportLevel
+    exemption: SupportExemption | None
     fused_chunk_ids: tuple[str, ...]
     floor_dropped_chunk_ids: frozenset[str]
     final_set_chunk_ids: tuple[str, ...]
@@ -231,6 +237,9 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
     depth, floor, dropped = rerank.get("depth"), support.get("floor"), support.get("dropped")
     if type(depth) is not int or depth <= 0 or not _unit_number(floor) or type(dropped) is not int or dropped < 0:
         return Failure("turn-reply-invalid")
+    exemption = support.get("exemption")
+    if exemption is not None and (exemption not in SUPPORT_EXEMPTIONS or support_level != "none"):
+        return Failure("turn-reply-invalid")
     scope = _scope(provenance)
     if scope is None:
         return Failure("turn-reply-invalid")
@@ -252,6 +261,7 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
         chunk_ids=chunk_ids,
         latency_ms=float(total),
         support_level=cast(SupportLevel, support_level),
+        exemption=cast(SupportExemption | None, exemption),
         fused_chunk_ids=fused_chunk_ids,
         floor_dropped_chunk_ids=floor_dropped_chunk_ids,
         final_set_chunk_ids=final_set_chunk_ids,
@@ -269,10 +279,11 @@ def _parse_answer(
     raw_timings = data.get("timings_ms")
     if not isinstance(answer, str) or end not in _END_WORDS or not isinstance(raw_timings, dict):
         return Failure("turn-reply-invalid")
-    if end == "abstained":
-        if retrieval.support_level != "none" or evidence or attempts:
+    if retrieval.support_level == "none":
+        expected_end = "abstained" if retrieval.exemption is None else "complete"
+        if end != expected_end or evidence or attempts:
             return Failure("turn-reply-invalid")
-    elif not attempts or retrieval.support_level == "none":
+    elif end == "abstained" or not attempts:
         return Failure("turn-reply-invalid")
 
     family: str | None = None

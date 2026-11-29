@@ -1147,7 +1147,7 @@ def _prepare_research(
     request: _Request, seams: _Seams, slice_spec: SliceSpec, resolved: GenerationAccess | None,
     retrieval_overrides: Mapping[str, JSONValue] | None, *, profile_name: str,
 ) -> str | Problem:
-    """Check the Research door and return the retrieval configuration hash to record."""
+    """Check the Research door and return the turn configuration hash to record."""
 
     if nogpu.is_no_gpu_host(seams.host):
         # A host without GPUs runs no gideon-api, so no /turn answers there.
@@ -1176,7 +1176,9 @@ def _prepare_research(
     if isinstance(profile, Problem):
         return profile
     reranker = has_reranker(profile, no_gpu=False)
-    expected_hash = baselines.expected_config_hash(retrieval_overrides, reranker=reranker)
+    expected_hash = baselines.expected_config_hash(
+        retrieval_overrides, reranker=reranker, thinking_budget=request.thinking_budget,
+    )
     if isinstance(expected_hash, Problem):
         return expected_hash
     problem = research_door.probe(seams.host, request.paths.turns_dir, sibling=request.paths.name == CI_STACK)

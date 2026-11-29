@@ -1,0 +1,53 @@
+      - uid: gideon-conflicts-wall-incident
+        title: Conflicts-wall incident
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 60, to: 0}
+            datasourceUid: gideon-rows
+            model:
+              datasource: {type: postgres, uid: gideon-rows}
+              format: table
+              rawQuery: true
+              rawSql: |
+                SELECT a.run_id::text AS run_id,
+                       a.detail->>'reason' AS reason,
+                       (SELECT concat_ws(', ',
+                                   NULLIF(string_agg(kb_id, ', ' ORDER BY position)
+                                       FILTER (WHERE kb_id ~ '$knowledge_base_id_pattern'), ''),
+                                   NULLIF(count(*) FILTER (
+                                       WHERE (kb_id ~ '$knowledge_base_id_pattern') IS NOT TRUE
+                                   ), 0)::text || ' withheld')
+                        FROM unnest(a.kb_ids) WITH ORDINALITY AS ids(kb_id, position)) AS kb_ids,
+                       1 AS value
+                FROM audit_log AS a
+                WHERE a.kind = '$denial_kind' AND a.at >= now() - interval '$incident_window_days days'
+                UNION ALL
+                SELECT '', '', '', 0 AS value
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
+          - refId: C
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [0], type: gt}, operator: {type: and}, query: {params: [B, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        for: 0s
+        noDataState: OK
+        execErrState: Alerting
+        annotations:
+          summary: >-
+            {{ if $$labels.run_id }}Conflicts-wall incident {{ $$labels.reason }} for run {{ $$labels.run_id }} with knowledge-base ids {{ $$labels.kb_ids }}
+            {{- else }}The conflicts-wall incident rows cannot be read{{ end }}
+          runbook: docs/runbooks/observability.md §4
+        labels: {class: page, incident: 'true'}
+        isPaused: false

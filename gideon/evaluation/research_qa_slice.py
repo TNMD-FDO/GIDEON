@@ -18,6 +18,8 @@ entries met in the evidence. The synthesis decision metric,
 zero to a truncated, tripped, or abstained answer. Both favor higher values
 and are undefined for a row with a problem, an unsigned row, or a case with
 no held gold.
+An exempt empty result is read as an abstained answer and its row is marked
+with the exemption until the ``existence`` category gives it its own reading.
 
 A counted case passes with a valid turn and resolved pool, at least one held
 gold entry, and every held entry met in the evidence. A grading slice also
@@ -182,7 +184,7 @@ def _run_turns(
                 message_id,
                 retrieval=retrieval,
                 evidence=reply.evidence,
-                end=reply.end,
+                end="abstained" if retrieval.exemption is not None else reply.end,
                 attempts=reply.attempts,
                 latency_ms=reply.latency_ms,
                 problem=problem,
@@ -194,7 +196,7 @@ def _run_turns(
             f"research-qa {case_id}: {turn.problem or turn.end}, pool {pool_size}, "
             f"evidence {len(turn.evidence)}, attempts {turn.attempts}, seconds {seconds}"
         )
-        if prompt is not None and isinstance(reply, research_door.FullReply) and turn.problem is None and reply.end == "complete":
+        if prompt is not None and isinstance(reply, research_door.FullReply) and turn.problem is None and turn.end == "complete":
             expected = case.get("expected")
             reference = expected.get("answer") if isinstance(expected, Mapping) else signed_answers.get(case_id)
             if isinstance(reference, str):
@@ -388,6 +390,8 @@ def _result(
             pool_size=len(turn.retrieval.chunk_ids), evidence_size=len(turn.evidence),
             end=turn.end, attempts=turn.attempts,
         )
+    if turn.retrieval is not None and turn.retrieval.exemption is not None:
+        metrics["exemption"] = turn.retrieval.exemption
     judge_field = (
         None if turn.grading is None else cast(Mapping[str, JSONValue], judge.render_judge(turn.grading))
     )

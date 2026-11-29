@@ -3575,7 +3575,7 @@ class SelectionFlags(unittest.TestCase):
             research = ResearchQAHost(command.baselines.BASELINES["off"])
             override_flags = ("--baseline", "off")
         else:
-            research = ResearchQAHost()
+            research = ResearchQAHost(thinking_budget=thinking_budget)
             override_flags = ("--thinking-budget", str(thinking_budget))
         research.production_dir = research.turns_dir = Path(kwargs["rendered_dir"])
         generation = research.generation
@@ -3646,7 +3646,7 @@ class SelectionFlags(unittest.TestCase):
             with self.subTest(flag=flag):
                 self.assert_registered_runner_selection(flag, expected)
 
-    def test_tuning_with_a_thinking_budget_keeps_the_shipped_hash_and_sends_the_arm(self) -> None:
+    def test_tuning_with_a_thinking_budget_hashes_and_sends_the_arm(self) -> None:
         budget = 29
         research, sql = self.assert_registered_runner_selection("--tuning", (self.counted,), thinking_budget=budget)
         line = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
@@ -3655,6 +3655,7 @@ class SelectionFlags(unittest.TestCase):
             "definition": research_qa_slice.DEFINITION_ID, "tuning": True, THINKING_BUDGET: budget,
         })
         self.assertEqual(facts["research"]["config_hash"], research.config_hash)
+        self.assertNotEqual(facts["research"]["config_hash"], command.baselines.expected_config_hash(None, reranker=True))
         self.assertEqual(facts["research"]["turn_overrides"], {THINKING_BUDGET: budget})
 
         request, = research.requests

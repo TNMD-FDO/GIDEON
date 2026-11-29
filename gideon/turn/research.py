@@ -66,6 +66,14 @@ def thinking_arm(override: ThinkingArm) -> ThinkingArm:
     raise ValueError("unsupported thinking_budget")
 
 
+def effective_research_config(override: ThinkingArm) -> Mapping[str, object]:
+    """Return the release settings with the admitted thinking override applied."""
+
+    if override is None:
+        return RESEARCH_CONFIG
+    return MappingProxyType({**RESEARCH_CONFIG, THINKING_BUDGET: override})
+
+
 def check_research_config(config: Mapping[str, object]) -> str | None:
     """Return the first missing, unsupported, or unknown key, if any."""
 

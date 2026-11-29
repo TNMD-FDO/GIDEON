@@ -689,6 +689,26 @@ def build_parser() -> argparse.ArgumentParser:
     query.add_argument("--json", action="store_true", help="print the full rows as a JSON array")
     query.set_defaults(handler=host_cli.run_audit_query, command_path="audit query")
 
+    tables = commands.add_parser("tables", help="read GIDEON's own tables")
+    tables_sub = tables.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
+    tables_read = tables_sub.add_parser(
+        "read",
+        help="read tables using plain SQL on standard input",
+        description=(
+            "Read GIDEON's own tables as a read-only role. Supply plain SQL on standard input "
+            "and receive CSV on standard output. The role has no access to the frontend database."
+        ),
+    )
+    tables_read.add_argument(
+        "--set", action="append", default=[], metavar="NAME=VALUE",
+        help=(
+            "set a SQL variable (repeatable). Start the name with a lowercase letter and use only "
+            "lowercase letters, digits, and underscores. Values are visible in command arguments, "
+            "so keep secrets out."
+        ),
+    )
+    tables_read.set_defaults(handler=host_cli.run_tables_read, command_path="tables read")
+
     retention = commands.add_parser("retention", help="retention sweeps")
     retention_sub = retention.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
     sweep = retention_sub.add_parser(

@@ -130,6 +130,7 @@ PROJECT_MEMBERS = (
 PROJECT_STOP = tuple(compose_argv(RENDERED, "stop", *PROJECT_MEMBERS))
 PSQL_POSTGRES_QUERY = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "postgres", "-tA", "-f", "-"))
 PSQL_POSTGRES_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f", "-"))
+PSQL_SUPERUSER_GIDEON_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "-f", "-"))
 PSQL_GIDEON_QUERY = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-tA", "-f", "-"))
 PSQL_GIDEON_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "-f", "-"))
 PSQL_MIGRATION = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-"))
@@ -598,6 +599,7 @@ def healthy_commands(
         PSQL_POSTGRES_QUERY: done(PSQL_POSTGRES_QUERY, stdout=""),
         PSQL_POSTGRES_STATEMENT: done(PSQL_POSTGRES_STATEMENT),
         PSQL_GIDEON_QUERY: done(PSQL_GIDEON_QUERY, stdout=""),
+        PSQL_SUPERUSER_GIDEON_STATEMENT: done(PSQL_SUPERUSER_GIDEON_STATEMENT),
         PSQL_GIDEON_STATEMENT: done(PSQL_GIDEON_STATEMENT),
         PSQL_MIGRATION: done(PSQL_MIGRATION),
         PSQL_WINDOW_QUERY: done(PSQL_WINDOW_QUERY),
@@ -2538,7 +2540,12 @@ class NewStages(unittest.TestCase):
         host = ApplyHost(commands, base_files())
         code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
-        self.assertIn("stores: ok — created roles: openwebui, gideon, gideon_audit, gideon_ro_metrics, gideon_eval, gideon_worker, gideon_ro_turn; created databases: openwebui, gideon; applied migrations: 0001_audit_log", out)
+        self.assertIn(
+            "stores: ok — created roles: openwebui, gideon, gideon_audit, gideon_ro_metrics, "
+            "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session; created databases: "
+            "openwebui, gideon; applied migrations: 0001_audit_log",
+            out,
+        )
 
     def test_store_tier_wait_uses_the_release_bound(self) -> None:
         rows = [json.loads(line) for line in running_rows().splitlines()]

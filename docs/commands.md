@@ -141,6 +141,13 @@ Audit query answers whether GIDEON touched a matter, a person, or a chat. It pri
 **Command.** `gideon audit query --kb <id> | --user <id> | --chat <id> [--since <time>] [--until <time>] [--json]`.\
 **Steps.** [docs/runbooks/observability.md §6](runbooks/observability.md).
 
+### gideon tables read
+
+Tables read takes plain SQL on standard input and prints the results as CSV. It reads GIDEON's tables through a read-only role that cannot connect to the frontend database. Use `--set` to supply values for SQL variables and keep those values free of secrets because they appear in command arguments.
+
+**Command.** `gideon tables read [--set NAME=VALUE]... < file.sql`.\
+**Steps.** None in a runbook.
+
 ### gideon registry mirror
 
 Registry mirror pulls the release's images into the build box's loopback registry. The maintaining office's CSA runs it during installation or before building an image; it needs Docker access.

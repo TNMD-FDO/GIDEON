@@ -30,3 +30,11 @@ policies:
           - source
         repeat_interval: 8d
         continue: false
+      - receiver: incident
+        object_matchers:
+          - [incident, "=", "true"]
+        group_by:
+          - alertname
+          - reason
+        repeat_interval: 8d
+        continue: false

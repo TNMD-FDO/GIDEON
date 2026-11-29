@@ -14,10 +14,11 @@ import json
 import re
 import tomllib
 import unittest
+import uuid
 from dataclasses import replace
 from itertools import combinations, groupby
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import yaml  # type: ignore[import-untyped]
 from test_render import render_templates
@@ -46,6 +47,7 @@ from gideon.host.render.grafana import (
     BACKUP_SET_AGE_TITLE,
     BACKUP_TEMPLATE,
     CERTIFICATE_DAYS_LEFT_TITLE,
+    CONFLICTS_WALL_DENIAL_KIND,
     CONTAINER_MEMORY_TITLE,
     CONTAINER_SHARE_TITLE,
     DASHBOARDS_MOUNT,
@@ -57,6 +59,9 @@ from gideon.host.render.grafana import (
     GRAFANA_SILENCES_ROUTE,
     GRAFANA_SUB_PATH,
     HOST_DETAIL_TITLE,
+    INCIDENT_REPEAT,
+    INCIDENT_WINDOW_DAYS,
+    KNOWLEDGE_BASE_ID_PATTERN,
     NIGHTLY_OVERDUE_SECONDS,
     NOTIFICATION_LOG_RETENTION,
     OVERVIEW_TEMPLATE,
@@ -96,7 +101,7 @@ from gideon.host.site import load_site
 from gideon.host.steps.command import INSTALL_HOME
 from gideon.improvement import tally
 from gideon.status import attention
-from gideon.turn import measures
+from gideon.turn import caller, denial, measures, turnaudit
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
@@ -948,6 +953,85 @@ class Overview(unittest.TestCase):
 
 
 class Alerting(unittest.TestCase):
+    def test_conflicts_wall_incident_rule_follows_api_host_mode(self) -> None:
+        uid = "gideon-conflicts-wall-incident"
+        for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
+            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+                groups = yaml.safe_load(GrafanaRulesArtifact().emit(
+                    inputs(site_path, no_gpu=no_gpu, build_box=build_box),
+                ))["groups"]
+                matches = [(group["name"], rule) for group in groups for rule in group["rules"] if rule["uid"] == uid]
+                if no_gpu:
+                    self.assertEqual(matches, [])
+                    continue
+                [(group_name, rule)] = matches
+                self.assertEqual(group_name, "rows")
+                self.assertEqual(rule["title"], "Conflicts-wall incident")
+                self.assertEqual(rule["for"], "0s")
+                self.assertEqual(rule["noDataState"], "OK")
+                self.assertEqual(rule["execErrState"], "Alerting")
+                self.assertFalse(rule["isPaused"])
+                self.assertEqual(rule["labels"], {"class": "page", "incident": "true"})
+                self.assertEqual(rule["annotations"]["runbook"], "docs/runbooks/observability.md §4")
+                summary = rule["annotations"]["summary"]
+                self.assertEqual(re.findall(r"\{\{-?\s*(.*?)\s*\}\}", summary), [
+                    "if $labels.run_id", "$labels.reason", "$labels.run_id", "$labels.kb_ids", "else", "end",
+                ])
+                self.assertIn("The conflicts-wall incident rows cannot be read", summary)
+                self.assertEqual(rule["condition"], "C")
+                self.assertEqual([step["refId"] for step in rule["data"]], ["A", "B", "C"])
+                query, reduce, threshold = rule["data"]
+                self.assertEqual(query["datasourceUid"], "gideon-rows")
+                self.assertEqual(query["model"]["datasource"], {"type": "postgres", "uid": "gideon-rows"})
+                self.assertEqual(query["model"]["format"], "table")
+                self.assertTrue(query["model"]["rawQuery"])
+                self.assertEqual(reduce["model"]["type"], "reduce")
+                self.assertEqual(reduce["model"]["expression"], "A")
+                self.assertEqual(reduce["model"]["reducer"], "last")
+                self.assertEqual(threshold["model"]["type"], "threshold")
+                self.assertEqual(threshold["model"]["expression"], "B")
+                self.assertEqual(threshold["model"]["conditions"][0]["evaluator"], {"type": "gt", "params": [0]})
+
+    def test_conflicts_wall_incident_query_reads_denial_rows_within_window(self) -> None:
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
+        rows = next(group for group in groups if group["name"] == "rows")
+        rule = next(rule for rule in rows["rules"] if rule["uid"] == "gideon-conflicts-wall-incident")
+        sql = rule["data"][0]["model"]["rawSql"]
+        projection, clauses = sql.split("\nFROM audit_log AS a\n")
+        where, standing_row = clauses.strip().split("\nUNION ALL\n")
+        self.assertEqual(where, (
+            f"WHERE a.kind = '{CONFLICTS_WALL_DENIAL_KIND}' "
+            f"AND a.at >= now() - interval '{INCIDENT_WINDOW_DAYS} days'"
+        ))
+        self.assertEqual(standing_row, "SELECT '', '', '', 0 AS value")
+        self.assertEqual(re.findall(r"\bAS (\w+)(?=,|\n|$)", projection), ["run_id", "reason", "kb_ids", "value"])
+        self.assertIn("a.run_id::text AS run_id", projection)
+        self.assertIn("1 AS value", projection)
+        self.assertNotRegex(sql, r"\b(?:user_id|chat_id|claim|failure|failures|session_reply)\b")
+
+        [reason_key] = re.findall(r"a\.detail->>'(\w+)' AS reason", projection)
+        [kb_column] = re.findall(r"unnest\(a\.(\w+)\)", projection)
+        self.assertEqual(reason_key, "reason")
+        self.assertEqual(kb_column, "kb_ids")
+        self.assertEqual(re.findall(r"kb_id ~ '([^']+)'", projection), [KNOWLEDGE_BASE_ID_PATTERN] * 2)
+        self.assertIn(" || ' withheld'", projection)
+        self.assertEqual(CONFLICTS_WALL_DENIAL_KIND, denial.DENIAL_KIND)
+        self.assertNotEqual(CONFLICTS_WALL_DENIAL_KIND, turnaudit.TURN_KIND)
+        kb_ids = (str(uuid.uuid4()), "matter-smith-2026")
+        for reason in get_args(caller.DenialReason.__value__):
+            with self.subTest(reason=reason):
+                row = denial.build_row(caller.Denial(reason, None, None, kb_ids, ()), "user", None)
+                self.assertEqual(row.kind, CONFLICTS_WALL_DENIAL_KIND)
+                self.assertEqual(row.detail[reason_key], reason)
+                self.assertEqual(getattr(row, kb_column), kb_ids)
+
+    def test_knowledge_base_id_pattern_accepts_lowercase_canonical_uuid(self) -> None:
+        kb_id = uuid.uuid4()
+        self.assertRegex(str(kb_id), KNOWLEDGE_BASE_ID_PATTERN)
+        for rejected in ("matter-smith-2026", "ABCDEFAB-1234-4ABC-8DEF-123456ABCDEF", kb_id.hex):
+            with self.subTest(rejected=rejected):
+                self.assertNotRegex(rejected, KNOWLEDGE_BASE_ID_PATTERN)
+
     def test_archive_pages_follow_build_box_mode_record_kind_threshold_and_service(self) -> None:
         service_name = Path(ArchivePushServiceArtifact.relative_path).name
         archive_uids = {"gideon-archive-push-overdue", "gideon-archive-push-failed"}
@@ -998,7 +1082,10 @@ class Alerting(unittest.TestCase):
                 document = yaml.safe_load(text)
                 contact = document["contactPoints"][0]
                 receiver = contact["receivers"][0]
-                self.assertEqual([item["name"] for item in document["contactPoints"]], ["page", "nudge", "upstream", "heartbeat"])
+                self.assertEqual(
+                    [item["name"] for item in document["contactPoints"]],
+                    ["page", "nudge", "upstream", "incident", "heartbeat"],
+                )
                 self.assertEqual(contact["name"], "page")
                 self.assertEqual(receiver["uid"], "page-email")
                 self.assertEqual(receiver["type"], "email")
@@ -1093,7 +1180,21 @@ class Alerting(unittest.TestCase):
                 self.assertTrue(upstream_receiver["disableResolveMessage"])
                 self.assertEqual(upstream_receiver["settings"], receiver["settings"])
 
-                heartbeat = document["contactPoints"][3]
+                incident = document["contactPoints"][3]
+                self.assertEqual(incident["orgId"], 1)
+                self.assertEqual(len(incident["receivers"]), 1)
+                incident_receiver = incident["receivers"][0]
+                self.assertEqual(incident_receiver["uid"], "incident-email")
+                self.assertEqual(incident_receiver["type"], "email")
+                self.assertIs(incident_receiver["disableResolveMessage"], True)
+                self.assertEqual(incident_receiver["settings"], {
+                    "addresses": receiver["settings"]["addresses"],
+                    "singleEmail": True,
+                    "subject": receiver["settings"]["subject"] + "{{ with .GroupLabels.reason }}: {{ . }}{{ end }}",
+                    "message": page_message,
+                })
+
+                heartbeat = document["contactPoints"][4]
                 self.assertEqual(heartbeat["orgId"], 1)
                 self.assertEqual(heartbeat["name"], "heartbeat")
                 self.assertEqual(len(heartbeat["receivers"]), 1)
@@ -1117,14 +1218,16 @@ class Alerting(unittest.TestCase):
                 self.assertNotIn("What to do:", settings["message"])
 
     def test_policy_and_time_interval_use_the_site_timezone(self) -> None:
-        for site_path in (EXAMPLE, SECOND):
-            with self.subTest(site=site_path.name):
-                site_inputs = inputs(site_path)
+        for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
+            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+                site_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
                 policy = yaml.safe_load(GrafanaPoliciesArtifact().emit(site_inputs))["policies"][0]
-                self.assertEqual(len(policy["routes"]), 3)
+                self.assertEqual(len(policy["routes"]), 4)
                 child = policy["routes"][0]
                 self.assertEqual(policy["receiver"], "page")
                 self.assertEqual(policy["group_by"], ["alertname"])
+                self.assertEqual(policy["group_wait"], "30s")
+                self.assertEqual(policy["group_interval"], "5m")
                 self.assertEqual(child["receiver"], "heartbeat")
                 self.assertEqual(child["object_matchers"], [["heartbeat", "=", "true"]])
                 self.assertEqual(child["repeat_interval"], "6d")
@@ -1143,6 +1246,18 @@ class Alerting(unittest.TestCase):
                 self.assertEqual(upstream_route["repeat_interval"], UPSTREAM_REPEAT)
                 self.assertNotIn("active_time_intervals", upstream_route)
                 self.assertFalse(upstream_route["continue"])
+                self.assertEqual(policy["routes"][3], {
+                    "receiver": "incident",
+                    "object_matchers": [["incident", "=", "true"]],
+                    "group_by": ["alertname", "reason"],
+                    "repeat_interval": INCIDENT_REPEAT,
+                    "continue": False,
+                })
+                contacts = yaml.safe_load(GrafanaContactPointsArtifact().emit(site_inputs))["contactPoints"]
+                self.assertLessEqual(
+                    {route["receiver"] for route in [policy, *policy["routes"]]},
+                    {contact["name"] for contact in contacts},
+                )
                 # `muteTimes` is the provisioning key for time intervals; a
                 # route uses one as an active window, not only as a mute.
                 intervals = yaml.safe_load(GrafanaTimeIntervalsArtifact().emit(site_inputs))["muteTimes"]
@@ -1186,6 +1301,7 @@ class Alerting(unittest.TestCase):
             "gideon-nightly-run-failed",
             "gideon-nightly-run-aborted",
             "gideon-nightly-run-overdue",
+            "gideon-conflicts-wall-incident",
         }
         for site_path, build_box in (
             (EXAMPLE, False),
@@ -1444,7 +1560,7 @@ class Alerting(unittest.TestCase):
                     "params": [0], "type": "gt",
                 })
 
-    def test_upstream_repeat_and_notification_log_outlast_the_notice(self) -> None:
+    def test_notification_log_covers_repeats_that_outlast_alert_windows(self) -> None:
         def seconds(duration: str) -> float:
             match = re.fullmatch(r"([0-9]+)(ms|s|m|h|d)", duration)
             self.assertIsNotNone(match)
@@ -1453,10 +1569,13 @@ class Alerting(unittest.TestCase):
                 "ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400,
             }[match.group(2)]
 
-        self.assertGreaterEqual(
-            seconds(NOTIFICATION_LOG_RETENTION), seconds(UPSTREAM_REPEAT)
-        )
-        self.assertGreater(seconds(UPSTREAM_REPEAT), UPSTREAM_NOTICE_DAYS * 86400)
+        for receiver, repeat, window_days in (
+            ("upstream", UPSTREAM_REPEAT, UPSTREAM_NOTICE_DAYS),
+            ("incident", INCIDENT_REPEAT, INCIDENT_WINDOW_DAYS),
+        ):
+            with self.subTest(receiver=receiver):
+                self.assertGreaterEqual(seconds(NOTIFICATION_LOG_RETENTION), seconds(repeat))
+                self.assertGreater(seconds(repeat), window_days * 86400)
 
     def test_turn_rules_grade_the_prometheus_queries_as_pages(self) -> None:
         groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
@@ -1501,6 +1620,8 @@ class Alerting(unittest.TestCase):
         histograms = {
             "M1": (measures.RETRIEVAL_METRIC, measures.RETRIEVAL_BUCKETS),
             "M2": (measures.THROUGH_RERANK_METRIC, measures.THROUGH_RERANK_BUCKETS),
+            "M4": (measures.FIRST_PARAGRAPH_METRIC, measures.ANSWER_BUCKETS),
+            "M5": (measures.COMPLETE_METRIC, measures.ANSWER_BUCKETS),
         }
         self.assertCountEqual([entry.name for entry in TURN_SLO_MEASURES], histograms)
         for branch, entry in zip(branches, TURN_SLO_MEASURES, strict=True):
@@ -1530,6 +1651,12 @@ class Alerting(unittest.TestCase):
                 self.assertEqual(float(expression["edge"]), entry.bound_seconds)
                 self.assertEqual(int(expression["window"]), TURN_SLO_WINDOW_MINUTES)
                 self.assertLess(int(expression["window"]), int(rule["for"].removesuffix("m")))
+
+    def test_turn_slo_bounds_match_appendix_b(self) -> None:
+        self.assertEqual(
+            {entry.name: entry.bound_seconds for entry in TURN_SLO_MEASURES},
+            {"M1": 1, "M2": 6, "M4": 120, "M5": 240},
+        )
 
     def test_nightly_rules_cover_each_suite_and_only_gpu_hosts(self) -> None:
         nightly_uids = {
@@ -1597,6 +1724,7 @@ class Alerting(unittest.TestCase):
                 self.assertIn("NOT latest.partial", nightly["gideon-nightly-run-failed"]["data"][0]["model"]["rawSql"])
                 self.assertIn("WHEN latest.partial", nightly["gideon-nightly-run-aborted"]["data"][0]["model"]["rawSql"])
         gpu_only_rules = nightly_uids | {
+            "gideon-conflicts-wall-incident",
             "gideon-engine-down",
             "gideon-driver-drift",
             "gideon-memory-under-profile",

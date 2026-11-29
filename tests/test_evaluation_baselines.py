@@ -10,12 +10,8 @@ from test_host_import_boundary import absolute_targets, iter_imports, resolve_in
 
 from gideon.evaluation import baselines
 from gideon.host.report import Problem
-from gideon.turn.config import (
-    RETRIEVAL_CONFIG,
-    OverrideRefusal,
-    config_hash,
-    effective_config,
-)
+from gideon.turn.config import RETRIEVAL_CONFIG, OverrideRefusal, effective_config
+from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET, turn_hash
 
 
 def assert_import_boundary(test: unittest.TestCase, module: ModuleType, allowed: set[str]) -> None:
@@ -48,18 +44,29 @@ class Baselines(unittest.TestCase):
                     assert not isinstance(shipped, OverrideRefusal)
                     self.assertEqual(effective, {**shipped, **overrides})
                     expected_hash = baselines.expected_config_hash(overrides, reranker=reranker)
-                    self.assertEqual(expected_hash, config_hash(effective))
-                    self.assertEqual(expected_hash != config_hash(shipped), name == "off" and reranker)
+                    self.assertEqual(expected_hash, turn_hash(effective))
+                    self.assertEqual(expected_hash != turn_hash(shipped), name == "off" and reranker)
 
     def test_no_overrides_uses_the_configuration_shipped_for_the_stack(self) -> None:
-        self.assertEqual(baselines.expected_config_hash(None, reranker=True), config_hash(RETRIEVAL_CONFIG))
+        self.assertEqual(baselines.expected_config_hash(None, reranker=True), turn_hash(RETRIEVAL_CONFIG))
         off = {**RETRIEVAL_CONFIG, "rerank.stage2": "off", "abstention.floor": 0.0}
-        self.assertEqual(baselines.expected_config_hash(None, reranker=False), config_hash(off))
+        self.assertEqual(baselines.expected_config_hash(None, reranker=False), turn_hash(off))
         self.assertIsInstance(baselines.expected_config_hash({"rerank.stage2": "on"}, reranker=False), Problem)
 
     def test_controlling_reservation_override_is_hashed_with_the_shipped_configuration(self) -> None:
         overrides = {"reservations.controlling": 1}
-        self.assertEqual(baselines.expected_config_hash(overrides, reranker=True), config_hash({**RETRIEVAL_CONFIG, **overrides}))
+        self.assertEqual(baselines.expected_config_hash(overrides, reranker=True), turn_hash({**RETRIEVAL_CONFIG, **overrides}))
+
+    def test_thinking_override_joins_the_research_config_in_the_hash(self) -> None:
+        overrides = baselines.BASELINES["off"]
+        retrieval = effective_config(overrides, reranker=True)
+        assert not isinstance(retrieval, OverrideRefusal)
+        for arm in (29, "off"):
+            with self.subTest(arm=arm):
+                self.assertEqual(
+                    baselines.expected_config_hash(overrides, reranker=True, thinking_budget=arm),
+                    turn_hash(retrieval, {**RESEARCH_CONFIG, THINKING_BUDGET: arm}),
+                )
 
     def test_refused_override_does_not_leak_its_key_or_value(self) -> None:
         sentinel = "Fictitious private override text"
@@ -76,5 +83,5 @@ class Baselines(unittest.TestCase):
                 self.assertIn("whitelist", problem.fix)
                 self.assertNotIn(sentinel, repr(problem))
 
-    def test_imports_stay_within_the_turn_config_and_shared_problem_type(self) -> None:
-        assert_import_boundary(self, baselines, {"gideon.turn.config", "gideon.host.report"})
+    def test_imports_stay_within_the_turn_configs_and_shared_problem_type(self) -> None:
+        assert_import_boundary(self, baselines, {"gideon.turn.config", "gideon.turn.research", "gideon.host.report"})

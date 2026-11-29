@@ -5,10 +5,15 @@
   "links": [{"type": "dashboards", "tags": ["GIDEON"], "asDropdown": false, "title": "GIDEON boards", "includeVars": false, "keepTime": false, "targetBlank": false}],
   "panels": [
     {
-      "description": "M4 shows estimated median (p50) and p95 time to the first paragraph, split by user and eval turns. A rise means people are waiting longer for answer text. The chart interpolates within histogram buckets and draws no line, since no page grades this measure yet. See docs/runbooks/observability.md §3.",
+      "description": "M4 shows estimated median (p50) and p95 time to the first paragraph, split by user and eval turns. A p95 above the 120-second line signals a slow start to answers. The chart interpolates within histogram buckets. The page reads the exact share at the target. Follow docs/runbooks/observability.md §4.",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "fieldConfig": {
-        "defaults": {"unit": "s", "min": 0},
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {"axisSoftMax": 150, "thresholdsStyle": {"mode": "line"}},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 120}]}
+        },
         "overrides": [
           {"matcher": {"id": "byName", "options": "user p50"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "light-blue"}}]},
           {"matcher": {"id": "byName", "options": "user p95"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "semi-dark-blue"}}]},
@@ -26,10 +31,15 @@
       "type": "timeseries"
     },
     {
-      "description": "M5 shows estimated median (p50) and p95 time to the end of an answer, split by user and eval turns. A rise means answers are taking longer to finish. The chart interpolates within histogram buckets and draws no line, since no page grades this measure yet. See docs/runbooks/observability.md §3.",
+      "description": "M5 shows estimated median (p50) and p95 time to the end of a generated answer, split by user and eval turns. A p95 above the 240-second line signals slow answers. The chart interpolates within histogram buckets. The page reads the exact share at the target. Follow docs/runbooks/observability.md §4.",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "fieldConfig": {
-        "defaults": {"unit": "s", "min": 0},
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {"axisSoftMax": 300, "thresholdsStyle": {"mode": "line"}},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 240}]}
+        },
         "overrides": [
           {"matcher": {"id": "byName", "options": "user p50"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "light-blue"}}]},
           {"matcher": {"id": "byName", "options": "user p95"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "semi-dark-blue"}}]},
@@ -47,10 +57,23 @@
       "type": "timeseries"
     },
     {
+      "description": "This shows the share of users' turns at or under each latency target over the last ten minutes. A share below 95% turns red and pages if the breach holds for fifteen minutes. Each share is empty when no users' turns were measured in its window. Follow docs/runbooks/observability.md §4.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "decimals": 1, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 0.95}]}, "mappings": [{"type": "special", "options": {"match": "null+nan", "result": {"text": "No user latency measurements", "color": "transparent", "index": 0}}}]}, "overrides": []},
+      "gridPos": {"h": 6, "w": 24, "x": 0, "y": 11},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "background", "graphMode": "none", "textMode": "value_and_name"},
+      "targets": [
+        {"expr": "(sum(increase(gideon_turn_first_paragraph_seconds_bucket{job=\"api-metrics\",source=\"user\",le=\"120.0\"}[10m])) / sum(increase(gideon_turn_first_paragraph_seconds_count{job=\"api-metrics\",source=\"user\"}[10m]))) and sum(increase(gideon_turn_first_paragraph_seconds_count{job=\"api-metrics\",source=\"user\"}[10m])) > 0", "instant": true, "range": false, "legendFormat": "M4", "refId": "A"},
+        {"expr": "(sum(increase(gideon_turn_complete_seconds_bucket{job=\"api-metrics\",source=\"user\",le=\"240.0\"}[10m])) / sum(increase(gideon_turn_complete_seconds_count{job=\"api-metrics\",source=\"user\"}[10m]))) and sum(increase(gideon_turn_complete_seconds_count{job=\"api-metrics\",source=\"user\"}[10m])) > 0", "instant": true, "range": false, "legendFormat": "M5", "refId": "B"}
+      ],
+      "title": "Users' turns within targets",
+      "type": "stat"
+    },
+    {
       "description": "This shows the estimated count of answers measured by M5, by source over the selected range. Fewer answers during expected activity can mean turns are ending before an answer is recorded. See docs/runbooks/observability.md §3.",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}, "overrides": []},
-      "gridPos": {"h": 7, "w": 24, "x": 0, "y": 11},
+      "gridPos": {"h": 7, "w": 24, "x": 0, "y": 17},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "none", "graphMode": "none", "textMode": "value_and_name"},
       "targets": [{"expr": "sum by (source) (increase(gideon_turn_complete_seconds_count{job=\"api-metrics\"}[$__range]))", "instant": true, "range": false, "legendFormat": "{{source}}", "refId": "A"}],
       "title": "Answers observed by source",

@@ -91,6 +91,12 @@ class TurnScopeTests(unittest.TestCase):
         court_file = read_court_file(FIXTURES / "courts.json")
         self.assertEqual(court_file.court_name("fx-sup-al"), fixture["courts"]["fx-sup-al"]["name"])
 
+    def test_find_court_name_returns_none_for_an_unknown_id(self) -> None:
+        fixture = turn_fixture("courts.json")
+        court_file = read_court_file(FIXTURES / "courts.json")
+        self.assertEqual(court_file.find_court_name("fx-sup-al"), fixture["courts"]["fx-sup-al"]["name"])
+        self.assertIsNone(court_file.find_court_name("fx-unknown-court"))
+
     def test_strict_reader_refusals_name_faults_without_quoting_values(self) -> None:
         for old, new, fault in (
             ('"format": 1', '"format": true', "format"),

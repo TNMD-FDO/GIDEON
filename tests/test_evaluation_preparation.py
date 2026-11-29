@@ -1121,7 +1121,7 @@ class ResearchPreparation(unittest.TestCase):
                 site_path=self.site_path, stack_name=CI_STACK, generation_name=row["gen_id"],
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
-        config_hash.assert_called_once_with(None, reranker=self.production_reranker)
+        config_hash.assert_called_once_with(None, reranker=self.production_reranker, thinking_budget=None)
         context, = contexts
         self.assertEqual(context.expected_config_hash, expected_hash)
 
@@ -1144,7 +1144,7 @@ class ResearchPreparation(unittest.TestCase):
                     site_path=path, stack_name=stack_name, generation_name=row["gen_id"],
                 )
                 self.assertEqual((code, stderr), (0, ""), stdout)
-                config_hash.assert_called_once_with(None, reranker=False)
+                config_hash.assert_called_once_with(None, reranker=False, thinking_budget=None)
                 context, = contexts
                 self.assertEqual(context.expected_config_hash, expected_hash)
 
@@ -1212,6 +1212,7 @@ class ResearchPreparation(unittest.TestCase):
                 code, stdout, stderr = self.run_judgments(host, *flags)
                 expected_hash.assert_called_once_with(
                     None if baseline is None else baselines.BASELINES[baseline], reranker=self.production_reranker,
+                    thinking_budget=None,
                 )
                 probe.assert_not_called()
                 self.assertEqual((code, stderr), (1, ""), stdout)
@@ -1268,8 +1269,9 @@ class ResearchPreparation(unittest.TestCase):
                 checks.append("Research marker")
             return False
 
-        def config_hash(turn_overrides: object, *, reranker: bool) -> str:
+        def config_hash(turn_overrides: object, *, reranker: bool, thinking_budget: object) -> str:
             self.assertIsNone(turn_overrides)
+            self.assertIsNone(thinking_budget)
             self.assertIs(reranker, self.production_reranker)
             self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
             checks.append("config hash")
@@ -1340,7 +1342,9 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(row, f"preconditions: refuse — {problem.problem} Fix: {problem.fix}")
                 self.assertEqual(expected_hash.call_count, int(refusal in {"hash", "probe"}))
                 if refusal == "hash":
-                    expected_hash.assert_called_once_with(baselines.BASELINES["off"], reranker=self.production_reranker)
+                    expected_hash.assert_called_once_with(
+                        baselines.BASELINES["off"], reranker=self.production_reranker, thinking_budget=None,
+                    )
                 self.assertEqual(research_probe.call_count, int(refusal == "probe"))
                 self.assertFalse(any(argv[0] == "git" or sql == "SELECT 1;\n" for argv, sql in host.calls))
                 self.assertEqual([key for key, _ in host.lock_records], [backuplock.ENGINE_LOCK.path])

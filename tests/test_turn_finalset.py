@@ -1,4 +1,4 @@
-"""Final-set selection and order over the candidate passages."""
+"""Final-set selection, ordering, and support exemptions."""
 
 import json
 import unittest
@@ -6,10 +6,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_config
-from gideon.turn.finalset import choose
+from gideon.turn.finalset import choose, support_exemption
 from gideon.turn.fusion import PoolEntry
 from gideon.turn.passages import Passage
-from gideon.turn.plan import PlanIntent
+from gideon.turn.plan import PLAN_INTENTS, PlanIntent
 
 
 def entry(
@@ -26,7 +26,7 @@ def documents(entries: Sequence[PoolEntry], doc_ids: Mapping[str, str] | None = 
     doc_ids = doc_ids or {}
     return {
         hit.chunk_id: Passage(
-            hit.chunk_id, hit.pool_rank, "", text, doc_ids.get(hit.chunk_id, f"opinion-{hit.chunk_id}"), len(text.split()),
+            hit.chunk_id, hit.pool_rank, "majority", text, doc_ids.get(hit.chunk_id, f"opinion-{hit.chunk_id}"), len(text.split()),
         )
         for hit in entries
     }
@@ -39,6 +39,26 @@ def config_for(overrides: Mapping[str, object] | None = None, *, stage_scored: b
 
 
 class FinalSet(unittest.TestCase):
+    def test_support_exemption_by_route_level_and_reason_for_an_empty_set(self) -> None:
+        config = config_for({"abstention.floor": 0.5, "abstention.thin_below": 2}, stage_scored=True)
+        under_floor = entry("fixture-under-floor", 1, 0.25)
+        first = entry("fixture-first", 2, 0.75)
+        second = entry("fixture-second", 3, 0.75)
+        passages = documents((under_floor, first, second))
+        short_budget: RetrievalConfig = {**config, "context_budget_tokens": passages[first.chunk_id].token_count - 1}
+        for entries, settings, level, existence_exemption in (
+            ((), config, "none", "existence"),
+            ((under_floor,), config, "none", "existence"),
+            ((first,), short_budget, "none", None),
+            ((first,), config, "thin", None),
+            ((first, second), config, "ok", None),
+        ):
+            for route in (*PLAN_INTENTS, None):
+                with self.subTest(route=route, level=level, entries=entries):
+                    result = choose(entries, passages, settings, {}, stage_scored=True, route=route)
+                    self.assertEqual(result.support_level, level)
+                    self.assertEqual(support_exemption(route, result), existence_exemption if route == "existence" else None)
+
     def test_picks_the_highest_raw_scores_of_the_read_candidates(self) -> None:
         config = config_for(stage_scored=True)
         limit = config["final_k"]
