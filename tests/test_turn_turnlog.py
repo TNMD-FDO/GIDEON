@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from gideon import __version__, guardrail
 from gideon.evaluation import evalset
-from gideon.turn import plan, turnlog
+from gideon.turn import citation, plan, turnlog
 from gideon.turn.finalset import SUPPORT_LEVELS, FinalHit, SupportLevel
 from gideon.turn.provenance import plan_provenance
 
@@ -106,6 +106,20 @@ class TurnLog(unittest.TestCase):
             turnlog.AttemptCounters(True, "length", 12, 7, 3, thinking_budget=budget),
             turnlog.AttemptCounters(False, SENTINEL, -1, 4),
         ]
+        self.turn.gate_report = citation.GateReport(
+            citation_format=citation.CITATION_FORMAT, tags=True, resolved=-1, outside_final_set=2, malformed=1,
+            full=1, short=0, sections={"majority": 1, "dissent": -1, SENTINEL: 1},
+            badges={"persuasive": 1, "published": 1, "unknown": True, SENTINEL: 1},
+            footnotes_unnumbered=0, docket_form=0, entries=(
+                citation.TagEntry(1, 7, "fixture-chunk", risk="negative"),
+                citation.TagEntry(2, 8, reason="outside_final_set"),
+                citation.TagEntry(3, None, reason="malformed"),
+                citation.TagEntry(
+                    4, 0, SENTINEL, cast(citation.TagFailureReason, SENTINEL), cast(citation.RiskState, SENTINEL),
+                ),
+            ), entries_truncated=False,
+            risk={"negative": 1, "caution": 2, SENTINEL: 1},
+        )
 
         kept = turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
         assert kept is not None
@@ -128,7 +142,7 @@ class TurnLog(unittest.TestCase):
                     "reserved": None, "controlling_rank": None, "rank": 1, "stage2_score": None},
         ])
         self.assertEqual(json.loads(row["evidence"]), [hit.to_wire(), dict.fromkeys(hit.to_wire())])
-        for column in ("provenance", "out_of_corpus_objects", "pool", "evidence", "engine_counters"):
+        for column in ("provenance", "out_of_corpus_objects", "pool", "evidence", "engine_counters", "gate_report"):
             with self.subTest(column=column):
                 self.assertEqual(kept[column], json.loads(row[column]))
         self.assertEqual(json.loads(row["engine_counters"]), [
@@ -137,7 +151,39 @@ class TurnLog(unittest.TestCase):
             {"thinking": False, "thinking_budget": None, "finish_reason": None,
              "prompt_tokens": None, "completion_tokens": 4, "reasoning_tokens": None},
         ])
-        self.assertEqual((row["support_level"], row["gate_report"], row["misses"]), (None, None, None))
+        self.assertEqual(json.loads(row["gate_report"]), {
+            "citation_format": citation.CITATION_FORMAT,
+            "tag_resolution": {"tags": None, "resolved": None, "unresolved": 2, "malformed": 1},
+            "citations": {
+                "full": 1, "short": 0, "sections": {"majority": 1}, "badges": {"persuasive": 1},
+                "risk": {"negative": 1, "caution": 2},
+                "footnotes_unnumbered": 0, "docket_form": 0,
+            },
+            "entries": [
+                {"ordinal": 1, "number": 7, "chunk_id": "fixture-chunk", "reason": None, "risk": "negative"},
+                {"ordinal": 2, "number": 8, "chunk_id": None, "reason": "outside_final_set", "risk": None},
+                {"ordinal": 3, "number": None, "chunk_id": None, "reason": "malformed", "risk": None},
+                {"ordinal": 4, "number": None, "chunk_id": None, "reason": None, "risk": None},
+            ],
+            "entries_truncated": False,
+        })
+        self.assertEqual((row["support_level"], row["misses"]), (None, None))
+
+    def test_gate_report_is_kept_only_for_turns_that_can_send_generator_text(self) -> None:
+        stream = citation.CitationStream(())
+        stream.feed("A fictitious passage. [SRC:1]")
+        self.turn.gate_report = stream.report
+        cases: tuple[tuple[turnlog.Outcome, SupportLevel, bool], ...] = (
+            ("complete", "ok", True), ("truncated", "thin", True), ("tripped", "ok", True),
+            ("failed", "ok", True), ("disconnected", "ok", True),
+            ("reply", "ok", False), ("abstained", "none", False), ("complete", "none", False),
+        )
+        for outcome, level, kept in cases:
+            with self.subTest(outcome=outcome, level=level):
+                self.turn.outcome = outcome
+                self.turn.support_level = level
+                report = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)["gate_report"]
+                self.assertEqual(report is not None, kept)
 
     def test_evidence_validates_seat_score_and_token_count(self) -> None:
         hit = FinalHit(1, "fixture-chunk", 2, 1, 1.0, "state_home", "controlling", None, "fixture-opinion", 3)
@@ -284,6 +330,9 @@ class Imports(unittest.TestCase):
                         name.split(".")[0] in sys.stdlib_module_names
                         or name == "gideon.guardrail" or name.startswith("gideon.guardrail.")
                         or name in {
+                            "gideon.turn.citation.BADGE_KEYS", "gideon.turn.citation.SECTION_LABELS",
+                            "gideon.turn.citation.GateReport", "gideon.turn.citation.RiskState",
+                            "gideon.turn.citation.TagFailureReason",
                             "gideon.turn.finalset.SUPPORT_LEVELS", "gideon.turn.finalset.SupportLevel",
                             "gideon.turn.tier.AUTHORITY_TIERS",
                         },

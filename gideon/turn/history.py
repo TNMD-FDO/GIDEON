@@ -8,6 +8,10 @@ from typing import Final, Protocol
 
 from gideon.turn.research import RESEARCH_CONFIG
 
+USER_ROLE: Final = "user"
+ASSISTANT_ROLE: Final = "assistant"
+HISTORY_ROLES: Final = frozenset((USER_ROLE, ASSISTANT_ROLE))
+
 
 @dataclass(frozen=True, slots=True)
 class HistoryEntry:
@@ -15,6 +19,31 @@ class HistoryEntry:
 
     role: str
     text: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class NameOnlyResult:
+    """A name-only answer and the number of case references removed."""
+
+    text: str = field(repr=False)
+    citations_removed: int
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryCounts:
+    """The turn's entry counts and the strip's result once it finishes."""
+
+    entries: int
+    assistant_entries: int
+    citations_removed: int | None = None
+
+    def to_wire(self) -> dict[str, int | None]:
+        """Return the content-free history provenance."""
+        return {
+            "entries": self.entries,
+            "assistant_entries": self.assistant_entries,
+            "citations_removed": self.citations_removed,
+        }
 
 
 class CitationFinding(Protocol):
@@ -96,6 +125,11 @@ CITATION_RULES: Final[Mapping[str, Callable[[str, CitationFinding], tuple[int, i
     "supra": _supra_span,
     "reference": _reference_pin_span,
 })
+_DOCKET_NUMBER = r"[0-9]+(?:[-:][A-Za-z0-9]+)+\b"
+_DOCKET_SEPARATOR = r"(?:[ \t]*,[ \t]*(?:and[ \t]+|&[ \t]*)?|[ \t]+and[ \t]+|[ \t]*&[ \t]*)"
+DOCKET_RULE: Final = re.compile(rf"(?:,[ \t]*)?\bNos?\.[ \t]*{_DOCKET_NUMBER}(?:{_DOCKET_SEPARATOR}{_DOCKET_NUMBER})*")
+# A public law's number has the docket's shape, so "Pub. L. No. 115-391" keeps it, as the grammar does.
+_PUBLIC_LAW_CONTEXT = re.compile(r"\bPub\.[\s ]{0,8}L\.[\s ]{0,8}\Z", re.IGNORECASE)
 
 
 def _page_run_end(text: str, start: int, end: int, limit: int) -> int:
@@ -123,13 +157,14 @@ def _cut(text: str, start: int, end: int, floor: int = 0) -> str:
     return left + right
 
 
-def name_only(text: str, findings: Sequence[CitationFinding]) -> str:
-    """Strip case citations, attached pages, and source markers from an answer.
+def counted_name_only(text: str, findings: Sequence[CitationFinding]) -> NameOnlyResult:
+    """Strip case citations, docket references, and source markers from an answer.
 
     Drop the comma before a removed citation and keep the sentence's period
     when a bare supra span includes it. At each cut, fold adjoining
     horizontal space to one space and remove it at a line edge, after an
     opening bracket or parenthesis, or before closing punctuation.
+    Count each case citation and docket reference removed.
     """
 
     ordered = sorted(findings, key=lambda finding: finding.start)
@@ -144,6 +179,7 @@ def name_only(text: str, findings: Sequence[CitationFinding]) -> str:
         previous_end = finding.end
 
     stripped = text
+    citations_removed = 0
     for index in range(len(ordered) - 1, -1, -1):
         finding = ordered[index]
         if finding.kind != "case" or (span := CITATION_RULES[finding.form](text, finding)) is None:
@@ -160,9 +196,42 @@ def name_only(text: str, findings: Sequence[CitationFinding]) -> str:
             if before.endswith(","):
                 start = floor + len(before) - 1
         stripped = _cut(stripped, start, end, floor)
+        citations_removed += 1
+    for docket in reversed(list(DOCKET_RULE.finditer(stripped))):
+        if _PUBLIC_LAW_CONTEXT.search(stripped, 0, docket.start()):
+            continue
+        stripped = _cut(stripped, docket.start(), docket.end())
+        citations_removed += 1
     for marker in reversed(list(_MARKER.finditer(stripped))):
         stripped = _cut(stripped, marker.start(), marker.end())
-    return stripped
+    return NameOnlyResult(stripped, citations_removed)
+
+
+def name_only(text: str, findings: Sequence[CitationFinding]) -> str:
+    """Return the answer with case references and source markers stripped."""
+
+    return counted_name_only(text, findings).text
+
+
+def assemble_prior_turn_messages(
+    entries: Sequence[HistoryEntry], stripped_answers: Mapping[int, str],
+) -> list[dict[str, str]]:
+    """Build ordered messages using stripped answers keyed by entry position."""
+
+    if RESEARCH_CONFIG["history_form"] != "name_only":
+        raise ValueError("unsupported history_form")
+    messages: list[dict[str, str]] = []
+    for index, entry in enumerate(entries):
+        if entry.role == USER_ROLE:
+            content = entry.text
+        elif entry.role == ASSISTANT_ROLE:
+            if index not in stripped_answers:
+                raise ValueError(f"missing stripped answer at history position {index}")
+            content = stripped_answers[index]
+        else:
+            raise ValueError(f"unsupported history role at position {index}")
+        messages.append({"role": entry.role, "content": content})
+    return messages
 
 
 def prior_turn_messages(
@@ -170,17 +239,10 @@ def prior_turn_messages(
 ) -> list[dict[str, str]]:
     """Build ordered messages using assistant findings keyed by entry position."""
 
-    if RESEARCH_CONFIG["history_form"] != "name_only":
-        raise ValueError("unsupported history_form")
-    messages: list[dict[str, str]] = []
+    stripped_answers: dict[int, str] = {}
     for index, entry in enumerate(entries):
-        if entry.role == "user":
-            content = entry.text
-        elif entry.role == "assistant":
+        if entry.role == ASSISTANT_ROLE:
             if index not in findings:
                 raise ValueError(f"missing citation findings at history position {index}")
-            content = name_only(entry.text, findings[index])
-        else:
-            raise ValueError(f"unsupported history role at position {index}")
-        messages.append({"role": entry.role, "content": content})
-    return messages
+            stripped_answers[index] = name_only(entry.text, findings[index])
+    return assemble_prior_turn_messages(entries, stripped_answers)

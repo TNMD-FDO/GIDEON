@@ -39,6 +39,8 @@ No row is ever `fired`, so neither the report's closing count nor `gideon status
 
 For each report, an office's computer systems administrator (CSA) reads the rated turn in the month's feedback packet, which `gideon eval candidates` writes and [`docs/runbooks/feedback-packet.md`](feedback-packet.md) describes. The turn appears there under the same chat and message ids, most often in the `refused` bucket.
 
+On the build box, the CSA investigates incidents involving real chats outside the agent session and shares only IDs and counts with the session.
+
 The packet covers a calendar month and this section the last thirty days, so a report from the current month is in the next packet, or in one run with `--month` for the current month.
 
 The text stays in the root-only packet on the box, and none of it is copied out. The CSA brings each report to the developer, who rules on it as a false trip, a trip that was right, or a miss. When the ruling turns on doctrine rather than on what the answer said, the developer consults an attorney before ruling.

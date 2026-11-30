@@ -159,6 +159,8 @@ To leave the mode, remove the marker, run provision again, then apply. The three
 
 This section records the maintaining office's proof of the receiving-office sequence on a throwaway VM. The harness runs on the build box at a minor release; a receiving office does not run it.
 
+An agent session on the build box may run the harness, since the VM holds no user data. A restore or rollback of the box's own real user data stays a computer systems administrator's step outside the session (§3).
+
 The acceptance harness builds a throwaway VM from the pinned image and converts it to the LVM layout used on the box, proving the receiving-office sequence in a clean environment. The VM has its own office services and reaches the real directory over NAT, while the harness runs a STARTTLS + AUTH SMTP sink on the libvirt bridge. The VM is its own backup target, and a throwaway CA is bundled with the office root. The sequence is exactly the one in §1 above. Every product command runs as `sudo … 2>&1 | tee`, with its transcript retained under `--out`.
 
 The harness prints one row per stage on its own stdout, and that output, under `sudo … 2>&1 | tee`, is the run's first record. A transcript file under `--out` exists for every product command run inside the VM, with a name that uses the stage's two-digit position in the table:
@@ -254,6 +256,8 @@ An upgrade takes about the time of a preflight before and after the checkout (tw
 ## 3. Rolling back: `gideon upgrade --rollback [<tag>]`
 
 A rollback returns the release and data to the point saved before an upgrade when the upgrade ended red or the new release is wrong. It restores the pre-upgrade set and applies the previous release because that set *is* the record of what to restore.
+
+On the build box, a computer systems administrator runs a rollback that restores real user data outside the agent session and shares only IDs and counts with the session.
 
 The set's manifest carries the checkout's commit, the release, and the archive boundary. Restoring the set returns both data and product state to the saved point. The small record `/data/backup-staging/rollback.json` tracks how far a rollback got and exists only while a rollback is in progress (the `plan` row below).
 

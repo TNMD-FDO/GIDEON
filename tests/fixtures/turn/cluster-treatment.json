@@ -1,0 +1,69 @@
+{
+  "gen_id": "fictitious-generation",
+  "clusters": {"pattern": 99001, "list": 99002, "caution": 99003, "unchecked": 99004},
+  "rows": [
+    {
+      "cluster_id": 99001,
+      "state": "negative",
+      "signals": [
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "overruled", "qualifier": "in_part", "state": "negative", "section": "majority",
+          "citation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "doc_id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "citing_cluster": 99101, "court": "ca1", "year": 2096
+        }
+      ]
+    },
+    {
+      "cluster_id": 99002,
+      "state": "negative",
+      "signals": [
+        {
+          "source": "list", "row_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "signal": "overruled", "qualifier": "none", "state": "negative",
+          "overruling_name": "Fictitious Quartz v. Beacon", "overruling_cite": "999 U.S. 101",
+          "overruling_docket": null, "overruling_year": 2098,
+          "overruling_cluster": null, "overruling_resolution": "absent"
+        },
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "abrogated", "qualifier": "none", "state": "negative", "section": "majority",
+          "citation_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "doc_id": "2222222222222222222222222222222222222222222222222222222222222222",
+          "citing_cluster": 99102, "court": "ca11", "year": 2099
+        }
+      ]
+    },
+    {
+      "cluster_id": 99003,
+      "state": "caution",
+      "signals": [
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "vacated", "qualifier": "none", "state": "caution", "section": "dissent",
+          "citation_id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "doc_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "citing_cluster": 99103, "court": "ca1", "year": 2095
+        }
+      ]
+    }
+  ],
+  "opinions": [
+    {
+      "doc_id": "1111111111111111111111111111111111111111111111111111111111111111",
+      "case_name": "United States v. Fictitious Lantern", "court": "ca11",
+      "decided_date": "2097-04-05", "decided_date_is_approximate": false
+    },
+    {
+      "doc_id": "2222222222222222222222222222222222222222222222222222222222222222",
+      "case_name": "Fictitious Unselected v. Cobalt", "court": "ca11",
+      "decided_date": "2099-06-07", "decided_date_is_approximate": false
+    },
+    {
+      "doc_id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "case_name": "Fictitious Kestrel v. Alder", "court": "ca1",
+      "decided_date": "2095-01-01", "decided_date_is_approximate": true
+    }
+  ]
+}

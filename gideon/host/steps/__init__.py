@@ -4,6 +4,7 @@ import base64
 import binascii
 import hashlib
 import re
+import stat
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -16,7 +17,7 @@ from gideon.host.lock import HostLock
 from gideon.host.models import ModelsLock
 from gideon.host.secrets import SecretReadResult, read_secret
 from gideon.host.site import SiteConfig
-from gideon.host.sysio import Host
+from gideon.host.sysio import Host, PathLike
 
 # The one fix text for every step blocked on the absent site file.
 SITE_MISSING_FIX = (
@@ -445,6 +446,37 @@ class CheckResult:
     halts_run: bool = False
 
 
+def owned_file_check(
+    host: Host, path: PathLike, expected: str, mode: int, fix: str, *, kind: str = "file",
+) -> CheckResult | None:
+    """Check the text, mode, and root ownership of a provision-owned file."""
+
+    try:
+        current = host.read_text(path)
+    except FileNotFoundError:
+        return CheckResult(Disposition.DRIFT, f"{path} is missing", fix)
+    except (OSError, UnicodeError) as exc:
+        return CheckResult(Disposition.UNFIXABLE, f"cannot read {path}: {exc}", fix)
+    if current != expected:
+        return CheckResult(Disposition.DRIFT, f"{path} differs from the release's {kind}", fix)
+    try:
+        details = host.stat(path)
+    except OSError as exc:
+        return CheckResult(Disposition.UNFIXABLE, f"cannot stat {path}: {exc}", fix)
+    current_mode = stat.S_IMODE(details.st_mode)
+    if current_mode != mode:
+        return CheckResult(
+            Disposition.DRIFT, f"{path} has mode {current_mode:04o}, expected {mode:04o}", fix,
+        )
+    if details.st_uid != 0 or details.st_gid != 0:
+        return CheckResult(
+            Disposition.DRIFT,
+            f"{path} is owned by {details.st_uid}:{details.st_gid}, expected root:root",
+            fix,
+        )
+    return None
+
+
 class StepFailure(Exception):
     """An apply refusal carrying the operator fix for its failed row."""
 
@@ -483,7 +515,7 @@ class Step:
     summary: str = ""
     needs_site: bool = False
     gpu_host_only: bool = False
-    # The kvm, registry, gh-runner, and archive-tools roles run only on the declared build box.
+    # The kvm, registry, gh-runner, archive-tools, and session-hook roles run only on the declared build box.
     build_box_only: bool = False
     requires: tuple[str, ...] = ()
     settings: tuple[BoxWideSetting, ...] = ()
@@ -511,6 +543,7 @@ def _registered_steps() -> tuple[Step, ...]:
     from gideon.host.steps.platform import PlatformStep
     from gideon.host.steps.proxy import EgressProxyStep
     from gideon.host.steps.services import GhRunnerStep, KvmStep, RegistryStep
+    from gideon.host.steps.session import SessionHookStep
     from gideon.host.steps.site_dirs import (
         AgeIdentityStep,
         AgeRecipientStep,
@@ -544,6 +577,7 @@ def _registered_steps() -> tuple[Step, ...]:
         RegistryStep(),
         GhRunnerStep(),
         ArchiveToolsStep(),
+        SessionHookStep(),
     )
 
 

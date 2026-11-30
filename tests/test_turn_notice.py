@@ -11,10 +11,10 @@ from gideon.turn import notice
 
 
 def assert_no_green_state(case: unittest.TestCase, text: str) -> None:
-    """Assert no check mark, green, good law, valid, or current, so no rendered text implies a source is safe."""
+    """Reject check marks and words that could imply a source is safe."""
 
     case.assertNotRegex(text, r"[\u2713\u2714\u2611\u2705]")
-    case.assertNotRegex(text, r"(?i)\b(?:green|good\s+law|valid|current)\b")
+    case.assertNotRegex(text, r"(?i)\b(?:green|good\s+law|valid|current|still\s+good)\b")
 
 
 class TurnNotice(unittest.TestCase):

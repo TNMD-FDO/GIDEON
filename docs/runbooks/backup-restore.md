@@ -97,6 +97,8 @@ Each of the three commands prints one row per stage and exits 0 only when every 
 
 A restore returns the box to a backup set's state: its file roots, Postgres, and the derived stores' indexes. It verifies the whole source while the stack still serves, so nothing live stops before the set is known to be whole.
 
+On the build box, a computer systems administrator restores real user data outside the agent session and shares only IDs and counts with the session.
+
 `gideon restore --from staging` restores the newest local set, while `--from target` first fetches a snapshot from the target into a side directory. That copy is verified and re-owned before anything live is touched.
 
 Without `--at`, `--from target` means the newest *complete* snapshot, chosen before the restore's own safety push. It is therefore older than the newest push whenever that push did not finish, as when a box died mid-push. Read the `select:` row before anything stops: it names the chosen snapshot's `archive_through` and then every newer unfinished snapshot as `N newer unfinished snapshot(s): <label>, ...`.
@@ -183,6 +185,8 @@ This sequence rebuilds GIDEON on a replacement box from an off-box snapshot, and
 
    On the build box, run it from a checkout at the release tag named in the manifest of the set step 4 will restore, since it renders the Compose file the restore's one-off Postgres container runs from. This apply stops at `registry` with a failed row naming each built image (`docs/runbooks/built-images.md §3`), which is expected because those images exist only in the registry step 4 brings back. The rendered files and fresh secrets are already written, and no service or timer has started, so no nightly runs before step 4 and its `pre-restore` row reads `skipped (stack not running)`.
 4. Run `gideon restore --from target`, with `--at` if needed, on the running fresh stack. Its `pre-restore` row reads the fresh-stack skip because a stack holding no set has nothing a safety set would protect. If the 01:00 nightly ran between steps 3 and 4, the stack holds a set and is not fresh, so its pre-restore push refuses against the office's earlier snapshots. In that case, stop the stack first with `sudo docker compose --project-directory /etc/gideon/rendered -f /etc/gideon/rendered/compose.yaml down`.
+
+   On the build box, the CSA restores real user data outside the agent session and shares only IDs and counts with the session.
 
    Its `stores:` row puts the derived stores' indexes back from the set's snapshots, so they return with the restore rather than by a rebuild.
 

@@ -9,6 +9,16 @@ from gideon.turn import auditlog, turnlog
 TURN_KIND: Final = "research_turn"
 
 
+def _gate_counts(report: Mapping[str, object] | None) -> dict[str, object] | None:
+    if report is None:
+        return None
+    resolution = cast(Mapping[str, object], report["tag_resolution"])
+    return {
+        "citation_format": report["citation_format"],
+        **{key: resolution[key] for key in ("tags", "resolved", "unresolved", "malformed")},
+    }
+
+
 def build_row(
     values: Mapping[str, object], *, sent_count: int, claim: Literal["user", "eval"],
     branch: str, user_id: str | None, kb_ids: Iterable[str],
@@ -18,6 +28,7 @@ def build_row(
     outcome = cast(turnlog.Outcome, values["outcome"])
     evidence = cast(list[dict[str, object]] | None, values["evidence"])
     timings = cast(Mapping[str, float | None], values["timings_ms"])
+    report = cast(Mapping[str, object] | None, values["gate_report"])
     return auditlog.AuditRow(
         run_id=uuid4(),
         kind=TURN_KIND,
@@ -37,7 +48,7 @@ def build_row(
             "corpus_lockfiles": values["corpus_lockfiles"],
             "returned": [{"chunk_id": hit["chunk_id"], "doc_id": hit["doc_id"]} for hit in (evidence or [])[:sent_count]],
             "support_level": values["support_level"],
-            "gate_counts": None,
+            "gate_counts": _gate_counts(report),
             "latency_ms": timings["total"],
         },
         log_reason=outcome,

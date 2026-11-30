@@ -11,14 +11,10 @@ from test_turn_history import FIXTURE, fixture_findings
 
 from gideon.extraction.contract import OBJECT_TYPES
 from gideon.turn import research
-from gideon.turn.history import HistoryEntry
+from gideon.turn.history import HistoryEntry, prior_turn_messages
 from gideon.turn.prompt import (
-    ARITHMETIC_REFUSAL,
-    CLOSED_BOOK,
     OBJECT_LABELS,
     SECTION_LABELS,
-    SENTENCE_KINDS,
-    SOURCE_TAGS,
     THIN_SUPPORT,
     TIER_LABELS,
     EvidenceHit,
@@ -55,9 +51,9 @@ class LegalPrompt(unittest.TestCase):
     def test_recorded_messages_keep_history_and_evidence_in_order(self) -> None:
         user, answer, follow_up = self.history
         findings = fixture_findings(answer.text)
+        earlier = prior_turn_messages(self.history, {1: findings})
         built = legal_messages(
-            self.question, self.hits, self.provenance, support_level="ok",
-            history=self.history, history_findings={1: findings},
+            self.question, self.hits, self.provenance, support_level="ok", prior_messages=earlier,
         )
         self.assertEqual(built, self.recorded)
         self.assertEqual(built[0], {"role": "system", "content": legal_system("ok")})
@@ -74,6 +70,11 @@ class LegalPrompt(unittest.TestCase):
         for hit, passage in zip(self.hits, passages, strict=True):
             header, text = passage.split("\n", 1)
             self.assertTrue(header.startswith(f"[SRC:{hit.number}] {hit.case_name}"))
+            _, tier, section, *treatment = header.split(" | ")
+            self.assertEqual((tier, section), (TIER_LABELS[hit.authority_tier], SECTION_LABELS[hit.section_type]))
+            self.assertEqual(treatment, (
+                [f"Treatment signal: {hit.risk_state} {hit.risk_parenthetical}"] if hit.risk_state is not None else []
+            ))
             self.assertEqual(text, hit.text)
         provenance_lines = provenance.splitlines()
         self.assertEqual(provenance_lines[0], "Retrieval provenance")
@@ -81,8 +82,13 @@ class LegalPrompt(unittest.TestCase):
         self.assertIn("The question was searched as written.", provenance_lines[2])
         self.assertEqual(question, f"Question\n{self.question}")
 
+    def test_consecutive_user_messages_keep_their_order_before_evidence(self) -> None:
+        earlier = prior_turn_messages((self.history[0], self.history[-1]), {})
+        built = legal_messages(self.question, self.hits, self.provenance, support_level="ok", prior_messages=earlier)
+        self.assertEqual(built, [self.recorded[0], self.recorded[1], self.recorded[-2], self.recorded[-1]])
+
     def test_thin_instruction_follows_the_common_system_prefix(self) -> None:
-        common = "\n\n".join((CLOSED_BOOK, SOURCE_TAGS, SENTENCE_KINDS, ARITHMETIC_REFUSAL))
+        common = self.recorded[0]["content"]
         self.assertEqual(legal_system("ok"), common)
         self.assertEqual(legal_system("thin"), f"{common}\n\n{THIN_SUPPORT}")
         with self.assertRaisesRegex(ValueError, "support level"):
@@ -191,9 +197,11 @@ class LegalPrompt(unittest.TestCase):
     def test_invalid_inputs_raise_without_prompt_text(self) -> None:
         sentinel = "Fictitious private prompt text"
         case_name = "Fictitious Moonbell v. Cobalt Harbor"
-        hit = replace(self.hits[0], case_name=case_name, text=sentinel)
+        treatment = "(overruled — see Fictitious Sandbar, 1st Cir. 2098)"
+        hit = replace(self.hits[0], case_name=case_name, text=sentinel, risk_state="negative", risk_parenthetical=treatment)
         self.assertNotIn(case_name, repr(hit))
         self.assertNotIn(sentinel, repr(hit))
+        self.assertNotIn(treatment, repr(hit))
         entry = self.provenance.out_of_corpus_objects[0]
         for hits, provenance, error in (
             ((replace(hit, authority_tier=cast(AuthorityTier, sentinel)),), self.provenance, "authority tier"),

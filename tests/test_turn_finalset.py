@@ -26,7 +26,8 @@ def documents(entries: Sequence[PoolEntry], doc_ids: Mapping[str, str] | None = 
     doc_ids = doc_ids or {}
     return {
         hit.chunk_id: Passage(
-            hit.chunk_id, hit.pool_rank, "majority", text, doc_ids.get(hit.chunk_id, f"opinion-{hit.chunk_id}"), len(text.split()),
+            hit.chunk_id, hit.pool_rank, "majority", text, doc_id=doc_ids.get(hit.chunk_id, f"opinion-{hit.chunk_id}"),
+            section_id=f"section-{hit.chunk_id}", token_count=len(text.split()),
         )
         for hit in entries
     }

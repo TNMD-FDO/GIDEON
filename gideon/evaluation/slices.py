@@ -14,6 +14,7 @@ from gideon.evaluation import (
     guardrails_slice,
     judge_slice,
     judgments_slice,
+    rankmetrics2,
     research_qa_slice,
     segmenter_slice,
     smoke_slice,
@@ -59,17 +60,22 @@ class SliceSpec:
     ``judgments`` names the stores surface for the manifest its definition reads.
     ``accepts_assessments`` is whether ``eval run`` admits ``--assessed``, the
     model assessor's grades file, for the slice. ``accepts_ranked`` admits
-    ``--ranked``, a ranked-list file that replaces the Research surface for
-    that run. ``accepts_selection`` admits ``--unsigned`` and ``--tuning`` for
+    ``--ranked``. ``run_surfaces`` substitutes the ranked-file surface for
+    Research when an accepted file is supplied, then adds the engine if the
+    run still names Research and its query plan is on. ``door_facts_key``
+    names the run row's overrides key for Research door facts, and
+    ``door_definition_id`` optionally records a definition with those facts.
+    ``accepts_selection`` admits ``--unsigned`` and ``--tuning`` for
     a slice naming the Research surface. ``accepts_thinking_budget`` admits
     ``--thinking-budget`` for a slice that sends full Research turns.
     A slice names at least one surface on the box, and the ranked-list file
     alone is not one: a set naming nothing on the box is refused at
     construction.
-    ``engine_calls`` estimates the engine requests one counted run makes; None
-    leaves its size bound to the quiet window. ``smoke``'s is the sum of its
-    parts' ``turn_calls``; ``guardrails`` run alone keeps None, since the
-    judge's readings it then asks for depend on the answers.
+    ``engine_calls`` estimates the engine requests one counted run makes. None
+    keeps an engine-reaching run such as planned ``judgments`` bound to the
+    quiet window. ``smoke``'s is the sum of its parts' ``turn_calls``.
+    ``guardrails`` run alone keeps None, since the judge's readings it then
+    asks for depend on the answers.
     A slice with a decision metric runs one repeat per call so the command can
     repeat it; its ``repeats`` value is one.
     """
@@ -91,6 +97,8 @@ class SliceSpec:
     accepts_ranked: bool = False
     accepts_selection: bool = False
     accepts_thinking_budget: bool = False
+    door_facts_key: str | None = None
+    door_definition_id: str | None = None
 
     def __post_init__(self) -> None:
         if CallSurface.TURNS in self.surfaces and CallSurface.ENGINE not in self.surfaces:
@@ -117,11 +125,19 @@ class SliceSpec:
         if self.accepts_thinking_budget and CallSurface.RESEARCH not in self.surfaces:
             raise ValueError("a slice accepting --thinking-budget must name the Research surface")
 
-    def run_surfaces(self, *, has_ranked: bool) -> frozenset[CallSurface]:
-        """Replace Research with the ranked-list surface when an accepted file is given."""
+        if CallSurface.RESEARCH in self.surfaces:
+            if self.door_facts_key is None:
+                raise ValueError("a slice naming the Research surface must name a door-facts key")
+        elif self.door_facts_key is not None or self.door_definition_id is not None:
+            raise ValueError("a slice naming Research door facts must name the Research surface")
+
+    def run_surfaces(self, *, has_ranked: bool, query_plan_on: bool) -> frozenset[CallSurface]:
+        """Resolve the surfaces for the supplied ranked file and effective query plan."""
 
         if self.accepts_ranked and has_ranked:
             return (self.surfaces - {CallSurface.RESEARCH}) | {CallSurface.RANKED_FILE}
+        if query_plan_on and CallSurface.RESEARCH in self.surfaces and CallSurface.ENGINE not in self.surfaces:
+            return self.surfaces | {CallSurface.ENGINE}
         return self.surfaces
 
 
@@ -195,6 +211,8 @@ _JUDGMENTS: Final[SliceSpec] = SliceSpec(
     turn_calls=None,
     accepts_assessments=True,
     accepts_ranked=True,
+    door_facts_key="judgments",
+    door_definition_id=rankmetrics2.DEFINITION_ID,
 )
 _RETRIEVAL_CATEGORY: Final = ("research-qa", "retrieval")
 _RESEARCH_QA_RETRIEVAL: Final[SliceSpec] = SliceSpec(
@@ -221,6 +239,7 @@ _RESEARCH_QA_RETRIEVAL: Final[SliceSpec] = SliceSpec(
     decision=research_qa_slice.IN_EVIDENCE,
     accepts_selection=True,
     accepts_thinking_budget=True,
+    door_facts_key="research",
 )
 _SYNTHESIS_CATEGORY: Final = ("research-qa", "synthesis")
 _RESEARCH_QA_SYNTHESIS: Final[SliceSpec] = replace(

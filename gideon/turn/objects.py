@@ -1,19 +1,20 @@
-"""Extract exact objects from the turn message and describe their lexical legs."""
+"""Extract turn objects, describe their lexical legs, and prepare prior messages."""
 
 import asyncio
 import dataclasses
 import logging
 import re
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from threading import Lock
 from time import monotonic
 from typing import Final, Literal
 
 from gideon.casecite.found import CaseCiteExtraction
 from gideon.extraction import contract, extract
+from gideon.turn import history
 from gideon.turn.plan import case_name_occurrences
-from gideon.turn.states import State, TurnFailure
+from gideon.turn.states import FailureWord, State, TurnFailure
 
 # exempt: a starting bound, corrected by the M1 reading.
 EXTRACTION_TIMEOUT_SECONDS: Final = 5.0
@@ -22,6 +23,15 @@ CAPTION_PATTERN_ID: Final = "query-plan/caption@1"
 _EXTRACTION_LOCK = Lock()
 
 type CaseExtractor = Callable[[str], CaseCiteExtraction]
+type CitationFinder = Callable[[str], Sequence[history.CitationFinding]]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class CaseAdapter:
+    """The image adapter's entries for the current message and prior answers."""
+
+    extractor: CaseExtractor
+    finder: CitationFinder
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -42,6 +52,14 @@ class TurnExtraction:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class StrippedHistory:
+    """Prepared prior messages and their total of removed citations."""
+
+    messages: list[dict[str, str]] = dataclasses.field(repr=False)
+    citations_removed: int
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class ObjectSearch:
     """One search against a lexical field for an exact object."""
 
@@ -51,7 +69,7 @@ class ObjectSearch:
     values: tuple[str, ...] = dataclasses.field(repr=False)
 
 
-def load_case_extractor() -> CaseExtractor | None:
+def load_case_adapter() -> CaseAdapter | None:
     """Drop citation library diagnostics before loading the image-only adapter."""
 
     for name in sorted(CITATION_LOGGERS):
@@ -62,10 +80,36 @@ def load_case_extractor() -> CaseExtractor | None:
         warnings.filterwarnings("ignore", module=rf"^{re.escape(name)}(?:\.|$)")
 
     try:
-        from gideon.casecite.adapter import extract_turn_case_cites
+        from gideon.casecite.adapter import extract_turn_case_cites, find_citations
     except ImportError:
         return None
-    return extract_turn_case_cites
+    return CaseAdapter(extract_turn_case_cites, find_citations)
+
+
+def _check_deadline(deadline: float, word: FailureWord) -> None:
+    if monotonic() >= deadline:
+        raise TurnFailure(State.RETRIEVAL_TIMEOUT, word)
+
+
+async def _under_extraction_deadline[T](work: Callable[[float], T], word: FailureWord) -> T:
+    deadline = monotonic() + EXTRACTION_TIMEOUT_SECONDS
+
+    def run() -> T:
+        remaining = deadline - monotonic()
+        if remaining <= 0 or not _EXTRACTION_LOCK.acquire(timeout=remaining):
+            raise TurnFailure(State.RETRIEVAL_TIMEOUT, word)
+        try:
+            # A thread may get the lock just as its turn expires.
+            _check_deadline(deadline, word)
+            return work(deadline)
+        finally:
+            _EXTRACTION_LOCK.release()
+
+    try:
+        async with asyncio.timeout(deadline - monotonic()):
+            return await asyncio.to_thread(run)
+    except TimeoutError:
+        raise TurnFailure(State.RETRIEVAL_TIMEOUT, word) from None
 
 
 def _has_violations(message: str, exact: tuple[contract.ExactObject, ...]) -> bool:
@@ -76,31 +120,20 @@ def _has_violations(message: str, exact: tuple[contract.ExactObject, ...]) -> bo
     )
 
 
-def _extract_before_deadline(
-    message: str, adapter: CaseExtractor, deadline: float,
-) -> TurnExtraction:
-    remaining = deadline - monotonic()
-    if remaining <= 0 or not _EXTRACTION_LOCK.acquire(timeout=remaining):
-        raise TurnFailure(State.RETRIEVAL_TIMEOUT, "extraction")
+def _extract_message(message: str, adapter: CaseExtractor) -> TurnExtraction:
     try:
-        # A thread may get the lock just as its turn expires.
-        if monotonic() >= deadline:
-            raise TurnFailure(State.RETRIEVAL_TIMEOUT, "extraction")
-        try:
-            grammar = extract(message)
-            case_cites = adapter(message)
-            combined = contract.combine_extractions(grammar, tuple(obj for obj, _ in case_cites.cites))
-            invalid = _has_violations(message, combined)
-            indexed = dict(case_cites.cites)
-            name_spans = case_cites.name_spans
-        except Exception:  # noqa: BLE001 - refuse without exposing extraction diagnostics.
-            raise TurnFailure(State.EXTRACTION_FAILED, "extraction") from None
-        if invalid:
-            raise TurnFailure(State.EXTRACTION_FAILED, "extraction")
-        extracted = tuple(TurnObject(index, obj, indexed.get(obj)) for index, obj in enumerate(combined))
-        return TurnExtraction(extracted, name_spans)
-    finally:
-        _EXTRACTION_LOCK.release()
+        grammar = extract(message)
+        case_cites = adapter(message)
+        combined = contract.combine_extractions(grammar, tuple(obj for obj, _ in case_cites.cites))
+        invalid = _has_violations(message, combined)
+        indexed = dict(case_cites.cites)
+        name_spans = case_cites.name_spans
+    except Exception:  # noqa: BLE001 - refuse without exposing extraction diagnostics.
+        raise TurnFailure(State.EXTRACTION_FAILED, "extraction") from None
+    if invalid:
+        raise TurnFailure(State.EXTRACTION_FAILED, "extraction")
+    extracted = tuple(TurnObject(index, obj, indexed.get(obj)) for index, obj in enumerate(combined))
+    return TurnExtraction(extracted, name_spans)
 
 
 async def extract_objects(message: str, adapter: CaseExtractor | None) -> TurnExtraction:
@@ -108,12 +141,48 @@ async def extract_objects(message: str, adapter: CaseExtractor | None) -> TurnEx
 
     if adapter is None:
         raise TurnFailure(State.EXTRACTION_UNAVAILABLE, "extraction")
-    deadline = monotonic() + EXTRACTION_TIMEOUT_SECONDS
+    return await _under_extraction_deadline(lambda _: _extract_message(message, adapter), "extraction")
+
+
+def _history_step[T, **P](work: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     try:
-        async with asyncio.timeout(deadline - monotonic()):
-            return await asyncio.to_thread(_extract_before_deadline, message, adapter, deadline)
-    except TimeoutError:
-        raise TurnFailure(State.RETRIEVAL_TIMEOUT, "extraction") from None
+        return work(*args, **kwargs)
+    except Exception:  # noqa: BLE001 - discard finder, stripping, and assembly diagnostics.
+        pass
+    # Raise outside the handler so the failure does not retain the original exception.
+    raise TurnFailure(State.EXTRACTION_FAILED, "history") from None
+
+
+def _assemble_history(
+    entries: Sequence[history.HistoryEntry], stripped_answers: Mapping[int, str], citations_removed: int,
+) -> StrippedHistory:
+    messages = _history_step(history.assemble_prior_turn_messages, entries, stripped_answers)
+    return StrippedHistory(messages, citations_removed)
+
+
+async def strip_history(entries: Sequence[history.HistoryEntry], finder: CitationFinder | None) -> StrippedHistory:
+    """Prepare history under the extraction lock when it has assistant answers."""
+
+    if not any(entry.role == history.ASSISTANT_ROLE for entry in entries):
+        return _assemble_history(entries, {}, 0)
+    if finder is None:
+        raise TurnFailure(State.EXTRACTION_UNAVAILABLE, "history")
+
+    def strip(deadline: float) -> StrippedHistory:
+        stripped_answers: dict[int, str] = {}
+        citations_removed = 0
+        for index, entry in enumerate(entries):
+            if entry.role != history.ASSISTANT_ROLE:
+                continue
+            _check_deadline(deadline, "history")
+            findings = _history_step(finder, entry.text)
+            _check_deadline(deadline, "history")
+            answer = _history_step(history.counted_name_only, entry.text, findings)
+            stripped_answers[index] = answer.text
+            citations_removed += answer.citations_removed
+        return _assemble_history(entries, stripped_answers, citations_removed)
+
+    return await _under_extraction_deadline(strip, "history")
 
 
 def add_captions(

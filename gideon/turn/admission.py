@@ -8,6 +8,7 @@ from typing import Final, Self, cast
 from gideon.api.judged import source_for_header
 from gideon.guardrail.writer import EVAL_SOURCE, bounded_id
 from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_config
+from gideon.turn.history import HISTORY_ROLES, HistoryEntry
 from gideon.turn.research import (
     THINKING_BUDGET,
     ThinkingArm,
@@ -20,7 +21,7 @@ from gideon.turn.states import RequestWord, State, TurnFailure
 _EVAL_FIELDS: Final = ("stop_after", "evidence", "overrides", "generation")
 _REQUEST_FIELDS: Final = frozenset(("message", "message_id", "history", "kb_ids", "session_token", *_EVAL_FIELDS))
 # exempt: a starting bound, corrected by the M1 reading.
-_HISTORY_LIMIT: Final = 6
+_HISTORY_LIMIT: Final = 12
 # exempt: a starting bound, corrected by the M1 reading.
 _KB_IDS_LIMIT: Final = 16
 # The record's ASCII generation names fit in fewer than 255 bytes.
@@ -32,7 +33,7 @@ class TurnRequest:
     """A request whose fields have passed shape validation."""
 
     message: str
-    history: tuple[str, ...] | None
+    history: tuple[HistoryEntry, ...] | None
     kb_ids: tuple[str, ...] | None
     session_token: str | None
     stop_after: str | None
@@ -64,6 +65,23 @@ def _strings(fields: dict[str, object], key: RequestWord) -> tuple[str, ...] | N
     return tuple(value)
 
 
+def _history(fields: dict[str, object]) -> tuple[HistoryEntry, ...] | None:
+    if "history" not in fields:
+        return None
+    value = fields["history"]
+    if not isinstance(value, list) or len(value) > _HISTORY_LIMIT:
+        raise TurnFailure(State.INVALID_REQUEST, "history")
+    entries: list[HistoryEntry] = []
+    for item in value:
+        if not isinstance(item, dict) or item.keys() != {"role", "text"}:
+            raise TurnFailure(State.INVALID_REQUEST, "history")
+        role, text = item["role"], item["text"]
+        if not isinstance(role, str) or role not in HISTORY_ROLES or not isinstance(text, str):
+            raise TurnFailure(State.INVALID_REQUEST, "history")
+        entries.append(HistoryEntry(role, text))
+    return tuple(entries)
+
+
 def _kb_ids(fields: dict[str, object]) -> tuple[str, ...] | None:
     values = _strings(fields, "kb_ids")
     if values is None:
@@ -93,9 +111,7 @@ def parse(body: bytes | bytearray) -> TurnRequest:
     message_id = _string(fields, "message_id")
     if message_id is not None and bounded_id(message_id) is None:
         raise TurnFailure(State.INVALID_REQUEST, "message_id")
-    history = _strings(fields, "history")
-    if history is not None and len(history) > _HISTORY_LIMIT:
-        raise TurnFailure(State.INVALID_REQUEST, "history")
+    history = _history(fields)
     overrides = fields.get("overrides")
     if "overrides" in fields and not isinstance(overrides, dict):
         raise TurnFailure(State.INVALID_REQUEST, "overrides")

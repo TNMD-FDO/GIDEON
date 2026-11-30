@@ -10,11 +10,12 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from starlette.applications import Starlette
 
 from gideon.api import __main__ as api_main
 from gideon.api.app import create_app
 from gideon.api.settings import RecordCoordinates, Settings, load_settings
-from gideon.turn import measures
+from gideon.turn import measures, objects
 from gideon.turn.endpoint import TurnEndpoint
 from gideon.turn.scope import CourtFileError
 
@@ -164,6 +165,45 @@ class ApiService(unittest.TestCase):
             create_app(self.settings(), audit_connect=audit_connect)
         turn_endpoint.assert_called_once()
         self.assertIs(turn_endpoint.call_args.kwargs["audit_connect"], audit_connect)
+
+    async def _adapter_state(self, app: Starlette) -> tuple[objects.CaseExtractor | None, objects.CitationFinder | None]:
+        async with app.router.lifespan_context(app):
+            return app.state.case_extractor, app.state.citation_finder
+
+    def test_lifespan_loads_only_missing_case_adapter_entries(self) -> None:
+        loaded = objects.CaseAdapter(Mock(), Mock())
+        extractor, finder = Mock(), Mock()
+        for supplied_extractor, supplied_finder in ((None, None), (extractor, None), (None, finder), (extractor, finder)):
+            with (
+                self.subTest(extractor=supplied_extractor is not None, finder=supplied_finder is not None),
+                patch.object(objects, "load_case_adapter", return_value=loaded) as load,
+                self.assertNoLogs("gideon.api.startup", level="WARNING"),
+            ):
+                app = create_app(self.settings(), case_extractor=supplied_extractor, citation_finder=supplied_finder)
+                held_extractor, held_finder = asyncio.run(self._adapter_state(app))
+                if supplied_extractor is not None and supplied_finder is not None:
+                    load.assert_not_called()
+                else:
+                    load.assert_called_once_with()
+                self.assertIs(held_extractor, loaded.extractor if supplied_extractor is None else supplied_extractor)
+                self.assertIs(held_finder, loaded.finder if supplied_finder is None else supplied_finder)
+
+    def test_lifespan_warns_once_when_either_adapter_entry_is_unavailable(self) -> None:
+        for supplied_extractor, supplied_finder, load_failure in (
+            (Mock(), None, None), (None, Mock(), RuntimeError("Fictitious import diagnostic")),
+        ):
+            with (
+                self.subTest(extractor=supplied_extractor is not None, finder=supplied_finder is not None),
+                patch.object(objects, "load_case_adapter", return_value=None, side_effect=load_failure) as load,
+                self.assertLogs("gideon.api.startup", level="WARNING") as startup,
+            ):
+                app = create_app(self.settings(), case_extractor=supplied_extractor, citation_finder=supplied_finder)
+                held_extractor, held_finder = asyncio.run(self._adapter_state(app))
+                load.assert_called_once_with()
+                self.assertIs(held_extractor, supplied_extractor)
+                self.assertIs(held_finder, supplied_finder)
+            warning, = startup.records
+            self.assertEqual(warning.getMessage(), "Could not load gideon.casecite.adapter")
 
     def test_health_does_not_require_a_key_or_call_the_engine(self) -> None:
         calls: list[httpx.Request] = []

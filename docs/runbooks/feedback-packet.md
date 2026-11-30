@@ -10,6 +10,8 @@ A CSA runs the command as root on the box, once a month after the month ends, fr
 gideon eval candidates --out /root/candidates/<YYYY-MM>
 ```
 
+On the build box, run the command and read the page outside the agent session, sharing only IDs and counts with the session.
+
 `--month YYYY-MM` names another month. Without it, the command reads the previous calendar month in the office's time zone (`timezone` in the site file). The month runs from its first midnight in office time to the next month's, so a rating made late on the last day belongs to that month.
 
 The command reads the frontend's own feedback rows over the Postgres container's socket, as the converge already does. It recreates nothing and changes no setting, so it can run during the working day.

@@ -14,6 +14,7 @@ from gideon.turn.prompt import OutOfCorpusCourt, OutOfCorpusObject, PromptProven
 if TYPE_CHECKING:
     from gideon.turn.config import RetrievalConfig
     from gideon.turn.finalset import FinalSet, SupportExemption
+    from gideon.turn.history import HistoryCounts
     from gideon.turn.objectleg import ObjectLegResult
     from gideon.turn.objects import TurnObject
     from gideon.turn.plan import PlanIntent, PlanOutcome
@@ -101,11 +102,13 @@ class TurnTimings:
     rerank: float
     passages: float
     total: float
+    history: float = 0.0
 
     def to_milliseconds(self) -> dict[str, float]:
         return {
             "record": self.record * 1000,
             "extraction": self.extraction * 1000,
+            "history": self.history * 1000,
             "plan": self.plan * 1000,
             "embedding": self.embedding * 1000,
             "dense": span_union_seconds(self.dense) * 1000,
@@ -199,7 +202,7 @@ def retrieval_provenance(
     *, config: RetrievalConfig, collection: str, legs: Mapping[str, LegRun], fusion: FusionResult,
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
-    exemption: SupportExemption | None,
+    exemption: SupportExemption | None, history_counts: HistoryCounts,
 ) -> dict[str, object]:
     """Describe how the turn's search queries produced the pool and final set."""
 
@@ -237,6 +240,7 @@ def retrieval_provenance(
         "plan_mode": "off" if plan_outcome is None else plan_outcome.mode,
         "plan": plan_provenance(plan_outcome),
         "route": route,
+        "history": history_counts.to_wire(),
         "sub_queries": list(sub_queries),
         "objects": object_entries,
         "out_of_corpus_objects": out_of_corpus_objects,
@@ -296,7 +300,7 @@ def reply_body(
     legs: Mapping[str, LegRun], objects: Sequence[TurnObject], object_leg: ObjectLegResult,
     stated_scope: StatedScope | None, retrieval_config_hash: str, timings: TurnTimings,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
-    exemption: SupportExemption | None,
+    exemption: SupportExemption | None, history_counts: HistoryCounts,
 ) -> dict[str, object]:
     """Build the JSON-ready reply for a turn that reached retrieval."""
 
@@ -315,6 +319,7 @@ def reply_body(
             config=config, collection=generation.collection, legs=legs, fusion=fusion,
             objects=objects, object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
             plan_outcome=plan_outcome, route=route, sub_queries=sub_queries, exemption=exemption,
+            history_counts=history_counts,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),

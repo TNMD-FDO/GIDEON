@@ -57,6 +57,7 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0033_turn_reader.sql": (ROOT / "migrations/0033_turn_reader.sql").read_text(),
     f"{ROOT}/migrations/0034_turn_log.sql": (ROOT / "migrations/0034_turn_log.sql").read_text(),
     f"{ROOT}/migrations/0035_session_reader.sql": (ROOT / "migrations/0035_session_reader.sql").read_text(),
+    f"{ROOT}/migrations/0036_turn_reader_sections.sql": (ROOT / "migrations/0036_turn_reader_sections.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -213,6 +214,7 @@ class Converge(unittest.TestCase):
                 "0033_turn_reader",
                 "0034_turn_log",
                 "0035_session_reader",
+                "0036_turn_reader_sections",
             ),
         )
 
@@ -464,6 +466,7 @@ class Converge(unittest.TestCase):
                 "0033_turn_reader",
                 "0034_turn_log",
                 "0035_session_reader",
+                "0036_turn_reader_sections",
             ),
         )
 
@@ -998,3 +1001,10 @@ class SessionReaderGrants(unittest.TestCase):
         self.assertEqual(reads[session], reads[metrics])
         spec = next(spec for spec in ROLE_SPECS if spec.name == session.lower())
         self.assertEqual(spec.memberships, ())
+
+
+class TurnReaderSectionsGrant(unittest.TestCase):
+    def test_turn_reader_receives_only_select_on_sections(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0036_turn_reader_sections.sql"]
+        sql = " ".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
+        self.assertEqual(" ".join(sql.split()), "GRANT SELECT ON TABLE sections TO gideon_ro_turn;")

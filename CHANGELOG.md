@@ -9,6 +9,7 @@ Releases before `v0.2.0` are listed without a link. A hotfix tag has a line
 like any tag. The ten hotfix tags up to `v0.1.1` that had a table row instead
 are in the repository's history at commit f06e83f.
 
+- [v0.4.9](docs/release-notes/v0.4.9.md) — 2026-11-30 — the session hook; citations code renders, their risk signal, and earlier messages in the turn, for the eval alone
 - [v0.4.8](docs/release-notes/v0.4.8.md) — 2026-11-29 — the Legal prompt in the turn, an existence empty result, M4/M5 and conflicts-wall pages, tables read, for the eval alone
 - [v0.4.7](docs/release-notes/v0.4.7.md) — 2026-11-29 — sub-query legs and the route with the plan off, caption phrase legs, index reseed, respelled cites, for the eval alone
 - [v0.4.6](docs/release-notes/v0.4.6.md) — 2026-11-28 — the query plan validated and recorded, thinking at 2,600, the turn's boards and pages, omission@1, for the eval alone

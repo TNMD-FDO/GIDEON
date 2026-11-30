@@ -5,6 +5,8 @@ floor to zero. The plan-off baseline disables query planning alone. A
 model-driven key added to the turn's whitelist adds its off value to the off
 baseline. A run's ``thinking_budget`` override joins the research config when
 computing the expected hash.
+``query_plan_on`` reads the effective plan with the reranker present to admit
+overrides for either stack membership.
 """
 
 from collections.abc import Mapping
@@ -21,6 +23,13 @@ BASELINES: Final[Mapping[str, Mapping[str, str | int]]] = MappingProxyType({
     }),
     "plan-off": MappingProxyType({"query_plan": "off"}),
 })
+
+
+def query_plan_on(overrides: Mapping[str, object] | None) -> bool:
+    """Return whether valid overrides leave the checkout's query plan on."""
+
+    effective = effective_config(overrides, reranker=True)
+    return not isinstance(effective, OverrideRefusal) and effective["query_plan"] == "on"
 
 
 def expected_config_hash(

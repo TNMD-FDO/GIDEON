@@ -26,6 +26,7 @@ class Passage:
     section_type: str
     text: str = field(repr=False)
     doc_id: str
+    section_id: str
     token_count: int
 
 
@@ -46,14 +47,18 @@ def _parse_reply(reply: object, entries: Sequence[PoolEntry], word: StageWord) -
         ):
             raise TurnFailure(State.STORE_REPLY_INVALID, word)
         text, section_type = source.get("text"), source.get("section_type")
-        doc_id, token_count = source.get("doc_id"), source.get("token_count")
+        doc_id, section_id, token_count = source.get("doc_id"), source.get("section_id"), source.get("token_count")
         if (
             not isinstance(text, str) or not text
             or not isinstance(section_type, str) or section_type not in SECTION_LABELS
-            or not isinstance(doc_id, str) or not doc_id or type(token_count) is not int or token_count <= 0
+            or not isinstance(doc_id, str) or not doc_id
+            or not isinstance(section_id, str) or not section_id
+            or type(token_count) is not int or token_count <= 0
         ):
             raise TurnFailure(State.STORE_REPLY_INVALID, word)
-        passages[chunk_id] = Passage(chunk_id, ranks[chunk_id], section_type, text, doc_id=doc_id, token_count=token_count)
+        passages[chunk_id] = Passage(
+            chunk_id, ranks[chunk_id], section_type, text, doc_id=doc_id, section_id=section_id, token_count=token_count,
+        )
 
     return tuple(passages[entry.chunk_id] for entry in entries)
 
@@ -68,7 +73,8 @@ async def fetch(
         return ()
 
     body = {"docs": [
-        {"_id": entry.chunk_id, "_source": ["text", "section_type", "doc_id", "token_count"]} for entry in entries
+        {"_id": entry.chunk_id, "_source": ["text", "section_type", "doc_id", "section_id", "token_count"]}
+        for entry in entries
     ]}
     try:
         password = password_file.read_text(encoding="utf-8").strip()

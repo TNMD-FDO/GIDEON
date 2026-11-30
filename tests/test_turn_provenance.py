@@ -2,18 +2,27 @@
 
 import json
 import unittest
+from dataclasses import replace
 
 from test_turn_legs import FIXTURES, turn_fixture
 
 from gideon.extraction.contract import ExactObject, ObjectType
+from gideon.host.index.serving import StoreNames
 from gideon.turn.config import effective_config
 from gideon.turn.finalset import FinalHit, FinalSet
 from gideon.turn.fusion import FusionResult, LegHit
+from gideon.turn.generation import PinnedGeneration
+from gideon.turn.history import HistoryCounts
 from gideon.turn.objectleg import ObjectLegResult, SearchResult
 from gideon.turn.objects import ObjectSearch, TurnObject
 from gideon.turn.plan import PlanFallback, QueryPlan
 from gideon.turn.prompt import OutOfCorpusCourt, OutOfCorpusObject, PromptProvenance
-from gideon.turn.provenance import prompt_provenance, retrieval_provenance
+from gideon.turn.provenance import (
+    TurnTimings,
+    prompt_provenance,
+    reply_body,
+    retrieval_provenance,
+)
 from gideon.turn.scope import read_court_file
 
 _HELD = ObjectSearch("held", "caption", "phrase", ("Fictitious held cite",))
@@ -63,7 +72,7 @@ class TurnProvenance(unittest.TestCase):
                 reply = retrieval_provenance(
                     config=config, collection="fixture-caselaw", legs={}, fusion=FusionResult((), {}),
                     objects=objects, object_leg=object_leg, stated_scope=scope, final_set=self.final_set,
-                    plan_outcome=None, route=None, sub_queries=(), exemption=None,
+                    plan_outcome=None, route=None, sub_queries=(), exemption=None, history_counts=HistoryCounts(0, 0),
                 )
                 prompt = prompt_provenance(
                     lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
@@ -95,6 +104,33 @@ class TurnProvenance(unittest.TestCase):
                         OutOfCorpusObject(6, "docket", resolved, False),
                     ), out_of_corpus_courts=expected_courts,
                 ))
+
+    def test_reply_serializes_history_counts_and_elapsed_milliseconds(self) -> None:
+        config = effective_config(reranker=False)
+        assert isinstance(config, dict)
+        generation = PinnedGeneration(
+            "fixture-generation", "fixture-caselaw", "fixture-space", self.lockfiles,
+            StoreNames("fixture-lexical", "fixture-dense"),
+        )
+        timings = TurnTimings(
+            record=0, extraction=0, plan=0, embedding=0, dense=(), controlling=None, lexical=(), objects=None,
+            fusion=0, rerank_passages=0, rerank_queue=0, rerank=0, passages=0, total=1,
+        )
+        for counts, stages, removed, milliseconds in (
+            (HistoryCounts(2, 1), timings, None, 0.0),
+            (HistoryCounts(2, 1, 3), replace(timings, history=0.25), 3, 250.0),
+        ):
+            with self.subTest(removed=removed):
+                reply = reply_body(
+                    generation, FusionResult((), {}), self.final_set, config=config,
+                    legs={}, objects=(), object_leg=ObjectLegResult({}, None, 3, 0, 0, {}), stated_scope=None,
+                    retrieval_config_hash="fixture-config-hash", timings=stages, plan_outcome=None, route=None,
+                    sub_queries=(), exemption=None, history_counts=counts,
+                )
+                provenance, timing_ms = reply["provenance"], reply["timings_ms"]
+                assert isinstance(provenance, dict) and isinstance(timing_ms, dict)
+                self.assertEqual(provenance["history"], {"entries": 2, "assistant_entries": 1, "citations_removed": removed})
+                self.assertEqual(timing_ms["history"], milliseconds)
 
     def test_prompt_uses_the_plan_outcomes_mode(self) -> None:
         plan = QueryPlan("lookup", ("Fictitious moonbell question",), (), 0, 0, None)

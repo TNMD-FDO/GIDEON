@@ -584,8 +584,11 @@ class ApiCompletions(unittest.TestCase):
         spec_version: str = "2.4",
     ) -> ASGIResponse:
         async def run() -> ASGIResponse:
-            # A stub extractor keeps the dev venv's missing eyecite out of the logs counted here.
-            app = create_app(self.settings(), transport=handler, case_extractor=lambda _: CaseCiteExtraction((), ()))
+            # Stubs keep citation adapter startup diagnostics out of the logs counted here.
+            app = create_app(
+                self.settings(), transport=handler,
+                case_extractor=lambda _: CaseCiteExtraction((), ()), citation_finder=lambda _: (),
+            )
             async with ASGISession(
                 app, method, path, body, headers, spec_version
             ) as session:

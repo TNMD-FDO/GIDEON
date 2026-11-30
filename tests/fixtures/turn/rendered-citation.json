@@ -1,0 +1,375 @@
+{
+  "citation_format": 2,
+  "defaults": {
+    "number": 1,
+    "chunk_id": "example-chunk",
+    "doc_id": "example-doc",
+    "case_name": "Beacon v. Lantern",
+    "reporter_cites": ["999 F.3d 42"],
+    "docket": null,
+    "court_form": "6th Cir.",
+    "decided_date": "2020-03-03",
+    "section_type": "majority",
+    "footnote_label": null,
+    "authority_tier": "circuit_published",
+    "precedential": "published"
+  },
+  "examples": {
+    "en banc with a pincite": {
+      "hit": {
+        "number": 3, "doc_id": "burris", "case_name": "United States v. Burris",
+        "reporter_cites": ["912 F.3d 386"], "decided_date": "2019-01-10",
+        "en_banc": true, "pincite": "397"
+      },
+      "expected": "United States v. Burris, 912 F.3d 386, 397 (6th Cir. 2019) (en banc) [3]"
+    },
+    "short with a pincite": {
+      "hit": {
+        "number": 3, "doc_id": "burris", "case_name": "United States v. Burris",
+        "reporter_cites": ["912 F.3d 386"], "decided_date": "2019-01-10",
+        "en_banc": true, "pincite": "398"
+      },
+      "short": true,
+      "expected": "Burris, 912 F.3d at 398 [3]"
+    },
+    "named dissent with a pincite and persuasive badge": {
+      "hit": {
+        "number": 7, "case_name": "Smith v. Jones", "reporter_cites": ["45 F.4th 100"],
+        "court_form": "9th Cir.", "decided_date": "2022-09-01", "section_type": "dissent",
+        "section_author": "Lee", "authority_tier": "persuasive", "pincite": "112"
+      },
+      "expected": "Smith v. Jones, 45 F.4th 100, 112 (9th Cir. 2022) (Lee, J., dissenting) [persuasive] [7]"
+    },
+    "Supreme Court syllabus with a pincite": {
+      "hit": {
+        "number": 12, "case_name": "Doe v. Roe", "reporter_cites": ["111 S. Ct. 3", "500 U.S. 1"],
+        "court_form": null, "decided_date": "1991-02-19", "section_type": "syllabus",
+        "authority_tier": "scotus", "pincite": "5"
+      },
+      "shown_cite": "500 U.S. 1",
+      "expected": "Doe v. Roe, 500 U.S. 1, 5 (1991) (syllabus — not the opinion of the Court) [12]"
+    },
+    "unidentified section": {
+      "hit": {
+        "number": 9, "case_name": "State v. Kim", "reporter_cites": ["300 F.3d 10"],
+        "decided_date": "2002-05-01", "section_type": "unknown"
+      },
+      "expected": "State v. Kim, 300 F.3d 10 (6th Cir. 2002) (section not identified) [9]"
+    },
+    "unpublished Federal Appendix opinion": {
+      "hit": {
+        "number": 14, "case_name": "Jones v. Doe", "reporter_cites": ["12 F. App'x 300"],
+        "decided_date": "2001-07-01", "authority_tier": "circuit_unpublished", "precedential": "unpublished"
+      },
+      "expected": "Jones v. Doe, 12 F. App'x 300 (6th Cir. 2001) [unpublished] [14]"
+    },
+    "full controlling published opinion without a pincite": {
+      "hit": {
+        "number": 3, "doc_id": "burris", "case_name": "United States v. Burris",
+        "reporter_cites": ["912 F.3d 386"], "decided_date": "2019-01-10"
+      },
+      "expected": "United States v. Burris, 912 F.3d 386 (6th Cir. 2019) [3]"
+    },
+    "short controlling published opinion without a pincite": {
+      "hit": {
+        "number": 3, "doc_id": "burris", "case_name": "United States v. Burris",
+        "reporter_cites": ["912 F.3d 386"], "decided_date": "2019-01-10"
+      },
+      "short": true,
+      "expected": "Burris, 912 F.3d 386 [3]"
+    },
+    "per curiam": {
+      "hit": {"section_type": "per_curiam"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (per curiam) [1]"
+    },
+    "plurality": {
+      "hit": {"section_type": "plurality"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (plurality opinion) [1]"
+    },
+    "concurrence": {
+      "hit": {"section_type": "concurrence"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (concurring opinion) [1]"
+    },
+    "dissent": {
+      "hit": {"section_type": "dissent"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion) [1]"
+    },
+    "concurrence and dissent": {
+      "hit": {"section_type": "concurrence_dissent"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (opinion concurring in part and dissenting in part) [1]"
+    },
+    "headmatter": {
+      "hit": {"section_type": "headmatter"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (headmatter — not the opinion of the Court) [1]"
+    },
+    "appendix": {
+      "hit": {"section_type": "appendix"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (appendix) [1]"
+    },
+    "order": {
+      "hit": {"section_type": "order"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (order) [1]"
+    },
+    "numbered footnote": {
+      "hit": {"section_type": "footnote", "footnote_label": "12"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn 12] [1]"
+    },
+    "unnumbered footnote": {
+      "hit": {"section_type": "footnote"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn] [1]"
+    },
+    "overlong footnote label": {
+      "hit": {"section_type": "footnote", "footnote_label": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn] [1]"
+    },
+    "persuasive published opinion": {
+      "hit": {"authority_tier": "persuasive"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [persuasive] [1]"
+    },
+    "unknown publication status": {
+      "hit": {"authority_tier": "circuit_unpublished", "precedential": "unknown"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [publication status unknown] [1]"
+    },
+    "persuasive unpublished opinion": {
+      "hit": {"authority_tier": "persuasive", "precedential": "unpublished"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [persuasive] [unpublished] [1]"
+    },
+    "short footnote with both applicable badges": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "*", "authority_tier": "persuasive", "precedential": "unknown"
+      },
+      "short": true,
+      "expected": "Beacon, 999 F.3d 42 [fn *] [persuasive] [publication status unknown] [1]"
+    },
+    "vendor cites leave the docket to lead after the name": {
+      "hit": {
+        "reporter_cites": ["2020 WL 123456", "2020 U.S. App. LEXIS 12345", "2020 BL 12345"],
+        "docket": "99-100"
+      },
+      "shown_cite": null,
+      "expected": "Beacon v. Lantern, No. 99-100 (6th Cir. Mar. 3, 2020) [1]"
+    },
+    "stored singular docket prefix": {
+      "hit": {"reporter_cites": [], "docket": "No. 99-100"},
+      "expected": "Beacon v. Lantern, No. 99-100 (6th Cir. Mar. 3, 2020) [1]"
+    },
+    "stored plural docket prefix in short form": {
+      "hit": {"reporter_cites": [], "docket": "Nos. 99-100 and 99-101"},
+      "short": true,
+      "expected": "Beacon, Nos. 99-100 and 99-101 [1]"
+    },
+    "no cite or docket": {
+      "hit": {"reporter_cites": [], "court_form": null, "decided_date": "2020-06-04"},
+      "expected": "Beacon v. Lantern (June 4, 2020) [1]"
+    },
+    "approximate decision date omitted from reporter form": {
+      "hit": {"decided_date": null},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir.) [1]"
+    },
+    "approximate decision date omitted from docket form": {
+      "hit": {"reporter_cites": [], "docket": "99-100", "decided_date": null},
+      "expected": "Beacon v. Lantern, No. 99-100 (6th Cir.) [1]"
+    },
+    "missing name and court date": {
+      "hit": {"case_name": null, "court_form": null, "decided_date": null},
+      "expected": "999 F.3d 42 [1]"
+    },
+    "only attribution and marker without name cite or docket": {
+      "hit": {"case_name": null, "reporter_cites": [], "section_type": "dissent"},
+      "expected": "(dissenting opinion) [1]"
+    },
+    "whole court name with a record-order non-vendor fallback": {
+      "hit": {
+        "reporter_cites": ["2020 WL 123456", "999 Example Rep. 20", "999 Other Rep. 5"],
+        "court_form": "Example Court of Appeals", "docket": "99-100"
+      },
+      "shown_cite": "999 Example Rep. 20",
+      "expected": "Beacon v. Lantern, 999 Example Rep. 20 (Example Court of Appeals 2020) [1]"
+    },
+    "newest federal reporter series with ties in record order": {
+      "hit": {
+        "reporter_cites": ["999 F. Supp. 3d 10", "999 F.2d 19", "999 F.3d 42", "999 F.4th 12", "999 F.4th 13"]
+      },
+      "shown_cite": "999 F.4th 12",
+      "expected": "Beacon v. Lantern, 999 F.4th 12 (6th Cir. 2020) [1]"
+    },
+    "Supreme Court Reporter before Lawyers' Edition": {
+      "hit": {"reporter_cites": ["999 L. Ed. 2d 12", "999 S.Ct. 13"], "court_form": null, "authority_tier": "scotus"},
+      "shown_cite": "999 S.Ct. 13",
+      "expected": "Beacon v. Lantern, 999 S.Ct. 13 (2020) [1]"
+    },
+    "Federal Supplement before Federal Appendix": {
+      "hit": {"reporter_cites": ["999 F. App’x 12", "999 F. Supp. 20", "999 F. Supp. 2d 13"]},
+      "shown_cite": "999 F. Supp. 2d 13",
+      "expected": "Beacon v. Lantern, 999 F. Supp. 2d 13 (6th Cir. 2020) [1]"
+    },
+    "short name keeps the whole private first party": {
+      "hit": {"case_name": "Beacon Lantern Works v. State"},
+      "short": true,
+      "expected": "Beacon Lantern Works, 999 F.3d 42 [1]"
+    },
+    "short name after a state": {
+      "hit": {"case_name": "State of Example v. Beacon Works"},
+      "short": true,
+      "expected": "Beacon Works, 999 F.3d 42 [1]"
+    },
+    "short name after a commonwealth": {
+      "hit": {"case_name": "Commonwealth v. Beacon Works"},
+      "short": true,
+      "expected": "Beacon Works, 999 F.3d 42 [1]"
+    },
+    "short name after a named state": {
+      "hit": {"case_name": "Ohio v. Beacon Works"},
+      "short": true,
+      "expected": "Beacon Works, 999 F.3d 42 [1]"
+    },
+    "short name keeps a private party opening with a state name": {
+      "hit": {"case_name": "Ohio Lantern Works v. Beacon"},
+      "short": true,
+      "expected": "Ohio Lantern Works, 999 F.3d 42 [1]"
+    },
+    "short name after the people": {
+      "hit": {"case_name": "The People v. Beacon Works"},
+      "short": true,
+      "expected": "Beacon Works, 999 F.3d 42 [1]"
+    },
+    "short name without a versus": {
+      "hit": {"case_name": "In re Beacon Works"},
+      "short": true,
+      "expected": "In re Beacon Works, 999 F.3d 42 [1]"
+    },
+    "negative pattern in part": {
+      "hit": {
+        "number": 3, "doc_id": "bricker", "case_name": "United States v. Bricker",
+        "reporter_cites": ["123 F.3d 456"], "pincite": "460", "decided_date": "1999-01-01",
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "overruled", "qualifier": "in_part",
+          "name": "United States v. Hall", "court_form": "6th Cir.", "year": 2026
+        }
+      },
+      "expected": "United States v. Bricker, 123 F.3d 456, 460 (6th Cir. 1999) (overruled in part — see Hall, 6th Cir. 2026) [3]"
+    },
+    "negative pattern on other grounds with en banc and attribution": {
+      "hit": {
+        "en_banc": true, "section_type": "dissent", "authority_tier": "persuasive", "precedential": "unpublished",
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "reversed", "qualifier": "on_other_grounds",
+          "name": "Fictitious Harbor v. Beacon", "court_form": "6th Cir.", "year": 2026
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (en banc) (reversed on other grounds — see Fictitious Harbor, 6th Cir. 2026) (dissenting opinion) [persuasive] [unpublished] [1]"
+    },
+    "negative pattern without a qualifier with footnote and badges": {
+      "hit": {
+        "en_banc": true, "section_type": "footnote", "footnote_label": "12",
+        "authority_tier": "persuasive", "precedential": "unpublished",
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "abrogated", "qualifier": "none",
+          "name": "Fictitious Harbor v. Beacon", "court_form": "Example Court of Appeals", "year": 2026
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (en banc) (abrogated — see Fictitious Harbor, Example Court of Appeals 2026) [fn 12] [persuasive] [unpublished] [1]"
+    },
+    "negative list without a qualifier": {
+      "hit": {
+        "number": 4, "doc_id": "example-list",
+        "risk": {
+          "state": "negative", "source": "list", "signal": "overruled", "qualifier": "none",
+          "name": "Dobbs v. Jackson Women's Health Organization", "court_form": null, "year": 2022
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (overruled by Dobbs, 2022) [4]"
+    },
+    "negative list with a qualifier": {
+      "hit": {
+        "risk": {
+          "state": "negative", "source": "list", "signal": "overruled", "qualifier": "in_part",
+          "name": "Fictitious Harbor v. Beacon", "court_form": null, "year": 2022
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (overruled in part by Fictitious Harbor, 2022) [1]"
+    },
+    "caution pattern": {
+      "hit": {
+        "number": 3, "doc_id": "example-caution", "case_name": "Bricker",
+        "reporter_cites": ["123 F.3d 456"], "decided_date": "1999-01-01",
+        "risk": {
+          "state": "caution", "source": "pattern", "signal": "disapproved", "qualifier": "none",
+          "name": "Doe v. Roe", "court_form": "9th Cir.", "year": 2021
+        }
+      },
+      "expected": "Bricker, 123 F.3d 456 (6th Cir. 1999) (negative cite: Doe, 9th Cir. 2021 — check) [3]"
+    },
+    "negative pattern from the Supreme Court": {
+      "hit": {
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "overruled", "qualifier": "none",
+          "name": "Fictitious Harbor v. Beacon", "court_form": "", "year": 2022
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (overruled — see Fictitious Harbor, 2022) [1]"
+    },
+    "negative pattern without a source name": {
+      "hit": {
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "vacated", "qualifier": "none",
+          "name": null, "court_form": "6th Cir.", "year": 2026
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (vacated — see 6th Cir. 2026) [1]"
+    },
+    "negative pattern with an approximate source date omitted": {
+      "hit": {
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "superseded", "qualifier": "none",
+          "name": "Fictitious Harbor v. Beacon", "court_form": "6th Cir.", "year": null
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (superseded — see Fictitious Harbor, 6th Cir.) [1]"
+    },
+    "negative pattern without source facts": {
+      "hit": {
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "disapproved", "qualifier": "in_part",
+          "name": null, "court_form": null, "year": null
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (disapproved in part) [1]"
+    },
+    "caution pattern without source facts": {
+      "hit": {
+        "number": 5, "doc_id": "example-caution-without-source",
+        "risk": {
+          "state": "caution", "source": "pattern", "signal": "disapproved", "qualifier": "none",
+          "name": null, "court_form": null, "year": null
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (negative cite — check) [5]"
+    },
+    "short flagged case": {
+      "hit": {
+        "number": 6, "doc_id": "example-list", "chunk_id": "example-list-other-chunk",
+        "risk": {
+          "state": "negative", "source": "list", "signal": "overruled", "qualifier": "none",
+          "name": "Dobbs v. Jackson Women's Health Organization", "court_form": null, "year": 2022
+        }
+      },
+      "short": true,
+      "expected": "Beacon, 999 F.3d 42 [6]"
+    }
+  },
+  "reserved": {
+    "authority": {
+      "release": "Slice 5",
+      "citations": [
+        "18 U.S.C. § 3583(e)(3) (2024 ed.) [2]",
+        "USSG § 2B1.1(b)(1) (Nov. 2024) [5]",
+        "Bricker, 123 F.3d 456 (6th Cir. 1999) (18 U.S.C. § 3583 amended after decision: 2018, 2023 — check) [3]"
+      ]
+    },
+    "matter": {
+      "release": "Review",
+      "citations": ["Ex. 14 at 3 (Bates DEF-001234) [matter] [17]"]
+    }
+  }
+}

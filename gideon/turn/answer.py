@@ -9,6 +9,7 @@ from gideon import guardrail
 from gideon.api.progress import REASONING_KEYS
 from gideon.api.sse import DONE_EVENT
 from gideon.turn import events
+from gideon.turn.citation import CitationStream, GateReport
 from gideon.turn.events import EndWord
 
 # The branch identifies Legal chats in the shared guardrail record.
@@ -18,10 +19,18 @@ Outcome = Literal["open", "tripped", "finished", "empty", "engine-error"]
 
 
 @dataclass(frozen=True, slots=True)
+class AnswerText:
+    """One text event and the report that can be kept once it is sent."""
+
+    event: bytes = field(repr=False)
+    report: GateReport | None
+
+
+@dataclass(frozen=True, slots=True)
 class AnswerStep:
     """Released events and the outcome of processing one generator payload."""
 
-    events: tuple[bytes, ...] = field(default=(), repr=False)
+    events: tuple[AnswerText, ...] = field(default=(), repr=False)
     outcome: Outcome = "open"
     finish_reason: str | None = field(default=None, repr=False)
     end: EndWord | None = None
@@ -56,12 +65,14 @@ def stream_state(question: str, source: str, chat_id: str | None = None) -> guar
 class AnswerMechanics:
     """Judge and accumulate the displayed answer for one generator attempt."""
 
-    def __init__(self, state: guardrail.StreamState) -> None:
+    def __init__(self, state: guardrail.StreamState, citations: CitationStream) -> None:
         self._check = guardrail.StreamCheck(state, judge=guardrail.judge_rendered)
+        self._citations = citations
         self._released: list[str] = []
         # Whitespace the window released before any visible answer text: held back, so an
         # attempt whose answer is blank finishes empty and the retry never follows sent text.
         self._held = ""
+        self._model_visible = False
         self._usage: TokenUsage | None = None
         self.failure: str | None = None
 
@@ -178,10 +189,10 @@ class AnswerMechanics:
         tail = self._check.finish()
         if (trip := self._check.state.trip) is not None:
             return self._trip_step(trip, released, finish_reason=finish_reason)
-        emitted = self._answer(released, tail)
+        emitted = self._answer(released, tail, finish=True)
         if finish_reason is None:
             step = AnswerStep(events=emitted, outcome=unfinished)
-        elif not self._released:
+        elif not self._model_visible:
             step = AnswerStep(outcome="empty", finish_reason=finish_reason)
         else:
             step = AnswerStep(
@@ -192,33 +203,39 @@ class AnswerMechanics:
         return step
 
     def _trip_step(self, trip: guardrail.Trip, released: str = "", *, finish_reason: str | None = None) -> AnswerStep:
-        prefix = self._answer(released)
+        prefix = self._answer(released, finish=True)
         refusal = guardrail.refusal_for(trip.family)
         # Held whitespace is no released answer, so a refusal after it stands alone.
+        report = None
         if self._released:
             refusal = guardrail.REFUSAL_SEPARATOR + refusal
-        emitted = prefix + self._release(refusal)
+            report = self._citations.report
+        emitted = prefix + self._release(refusal, report)
         self._check.state.finished = True
         return AnswerStep(
             events=emitted, outcome="tripped", finish_reason=finish_reason, end="tripped", family=trip.family,
             _displayed="".join(self._released),
         )
 
-    def _answer(self, *deltas: str) -> tuple[bytes, ...]:
-        """Release answer text, holding leading whitespace until visible text follows it."""
+    def _answer(self, *deltas: str, finish: bool = False) -> tuple[AnswerText, ...]:
+        """Render released model text, holding leading whitespace until visible text follows it."""
 
-        emitted: tuple[bytes, ...] = ()
+        emitted: tuple[AnswerText, ...] = ()
         for delta in deltas:
-            if not self._released:
+            if not self._model_visible:
                 self._held += delta
                 if not self._held.strip():
                     continue
                 delta, self._held = self._held, ""
-            emitted += self._release(delta)
+                self._model_visible = True
+            emitted += self._release(self._citations.feed(delta), self._citations.report)
+        if finish:
+            emitted += self._release(self._citations.finish(), self._citations.report)
         return emitted
 
-    def _release(self, *deltas: str) -> tuple[bytes, ...]:
-        released = tuple(delta for delta in deltas if delta)
-        emitted = tuple(events.text(delta) for delta in released)
-        self._released.extend(released)
-        return emitted
+    def _release(self, text: str, report: GateReport | None) -> tuple[AnswerText, ...]:
+        if not text:
+            return ()
+        event = AnswerText(events.text(text), report)
+        self._released.append(text)
+        return (event,)

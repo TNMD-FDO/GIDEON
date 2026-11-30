@@ -15,6 +15,7 @@ from gideon.turn.admission import (
     settle,
 )
 from gideon.turn.config import RETRIEVAL_CONFIG
+from gideon.turn.history import HistoryEntry
 from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET, thinking_arm
 from gideon.turn.states import TurnFailure
 
@@ -42,7 +43,18 @@ class Admission(unittest.TestCase):
         invalid_fields: dict[str, tuple[object, ...]] = {
             "message": (None, [], "  "),
             "message_id": ("Fictitious free text", 42, None),
-            "history": ("Fictitious history", [False], ["Fictitious history"] * 7),
+            "history": (
+                None,
+                "Fictitious history",
+                ["Fictitious history"],
+                [{"role": "user"}],
+                [{"text": "Fictitious question"}],
+                [{"role": "user", "text": "Fictitious question", "extra": True}],
+                [{"role": "system", "text": "Fictitious instruction"}],
+                [{"role": [], "text": "Fictitious question"}],
+                [{"role": "assistant", "text": False}],
+                [{"role": "user", "text": "Fictitious question"}] * 13,
+            ),
             "kb_ids": ("fixture-kb", [False], [""], ["fixture/kb"], ["fixture KB"], ["x" * 129]),
             "session_token": (None, []),
             "stop_after": (None, {}),
@@ -79,7 +91,7 @@ class Admission(unittest.TestCase):
                         claim(request, sources, IDENTITY)
             del body[field]
         self.assertEqual(claim(_request(body), sources, IDENTITY), "user")
-        request = _request({**body, "message_id": "fixture-message_42"})
+        request = _request({**body, "message_id": "fixture-message_42", "history": [{"role": "user", "text": ""}]})
         self.assertEqual(claim(request, sources, IDENTITY), "user")
 
     def test_parse_keeps_a_generation_name_at_the_length_bound(self) -> None:
@@ -118,12 +130,16 @@ class Admission(unittest.TestCase):
         self.assertIsNone(request.stop_after)
         self.assertIsNone(request.message_id)
         self.assertIsNone(request.generation)
+        self.assertIsNone(request.history)
         self.assertEqual(request.message, MESSAGE["message"])
         self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
         self.assertEqual(settle(request, reranker=True).retrieval_config, RETRIEVAL_CONFIG)
 
     def test_eval_request_keeps_valid_fields_and_uses_the_release_config(self) -> None:
-        history = ["Fictitious earlier question"] * 6
+        history = [
+            {"role": "user" if index % 2 else "assistant", "text": f"Fictitious earlier message {index}" if index else ""}
+            for index in range(12)
+        ]
         body = {
             **MESSAGE, "history": history, "kb_ids": [], "session_token": "fixture-session", "stop_after": "retrieve",
             "message_id": "fixture-message_42",
@@ -131,7 +147,7 @@ class Admission(unittest.TestCase):
         request = _request(body)
         self.assertEqual(request.message, MESSAGE["message"])
         self.assertEqual(request.message_id, body["message_id"])
-        self.assertEqual(request.history, tuple(history))
+        self.assertEqual(request.history, tuple(HistoryEntry(**entry) for entry in history))
         self.assertEqual(request.kb_ids, ())
         self.assertEqual(request.session_token, body["session_token"])
         self.assertEqual(request.stop_after, body["stop_after"])
@@ -180,7 +196,7 @@ class Admission(unittest.TestCase):
     def test_repr_has_no_fields_and_the_copy_has_no_token(self) -> None:
         token = "fixture.session.token"
         request = _request({
-            **MESSAGE, "history": ["Fictitious earlier question"], "kb_ids": ["fixture-kb"],
+            **MESSAGE, "history": [{"role": "user", "text": "Fictitious earlier question"}], "kb_ids": ["fixture-kb"],
             "session_token": token, "stop_after": "retrieve", "evidence": ["fixture-evidence"],
             "overrides": {"pool_cap": 5}, "message_id": "fixture-message_42",
             "generation": "fixture-generation",

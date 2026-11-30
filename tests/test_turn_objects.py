@@ -4,21 +4,23 @@ import asyncio
 import io
 import logging
 import sys
+import traceback
 import unittest
 import warnings
 from collections.abc import Iterator
 from threading import Event, Lock
 from types import ModuleType
 from typing import cast
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from test_extraction_set import _available_case_files
+from test_turn_history import EYECITE_AVAILABLE, fixture_findings, history_fixture
 
 from gideon.casecite.found import CaseCiteExtraction
 from gideon.extraction import OBJECT_TYPES, ExactObject, contract, extract
 from gideon.extraction.grammar import registry_types
 from gideon.extraction.scoring import active_cases
-from gideon.turn import objects
+from gideon.turn import history, objects
 from gideon.turn.states import State, TurnFailure
 from gideon.worker.logs import _DROPPED_LOGGERS
 
@@ -205,15 +207,17 @@ class Loader(unittest.TestCase):
             self.enterContext(patch.object(logger, "handlers", logger.handlers.copy()))
             self.enterContext(patch.object(logger, "propagate", logger.propagate))
 
-    def test_import_error_returns_no_extractor(self) -> None:
+    def test_import_error_returns_no_adapter(self) -> None:
         with patch.dict(sys.modules, {"gideon.casecite.adapter": None}):
-            self.assertIsNone(objects.load_case_extractor())
+            self.assertIsNone(objects.load_case_adapter())
 
-    def test_diagnostics_are_dropped_before_import(self) -> None:
+    def test_loads_both_entries_and_drops_diagnostics_before_import(self) -> None:
         self.assertEqual(objects.CITATION_LOGGERS, _DROPPED_LOGGERS - {"httpx", "httpcore"})
         stream = io.StringIO()
         handler = logging.StreamHandler(stream)
-        adapter = Mock(return_value=CaseCiteExtraction((), ()))
+        extractor = Mock(return_value=CaseCiteExtraction((), ()))
+        finder = Mock(return_value=())
+        entries = {"extract_turn_case_cites": extractor, "find_citations": finder}
         fake_module = ModuleType("gideon.casecite.adapter")
 
         def emit_diagnostics() -> None:
@@ -225,11 +229,11 @@ class Loader(unittest.TestCase):
                         "fictional.py", 1, module=module,
                     )
 
-        def import_entry(name: str) -> objects.CaseExtractor:
-            if name != "extract_turn_case_cites":
+        def import_entry(name: str) -> Mock:
+            if name not in entries:
                 raise AttributeError(name)
             emit_diagnostics()
-            return adapter
+            return entries[name]
 
         fake_module.__dict__["__getattr__"] = import_entry
         with (
@@ -237,11 +241,22 @@ class Loader(unittest.TestCase):
             patch.object(logging.getLogger(), "handlers", [handler]),
             patch.object(logging, "lastResort", handler),
         ):
-            self.assertIs(objects.load_case_extractor(), adapter)
+            adapter = objects.load_case_adapter()
+            assert adapter is not None
+            self.assertIs(adapter.extractor, extractor)
+            self.assertIs(adapter.finder, finder)
             with patch.object(logging.getLogger(), "handlers", []):
                 emit_diagnostics()
         self.assertEqual(stream.getvalue(), "")
         self.assertEqual(self.caught_warnings, [])
+
+    @unittest.skipUnless(EYECITE_AVAILABLE, "eyecite runs only inside the pinned image")
+    def test_prepares_the_recorded_answer_with_the_real_finder(self) -> None:
+        adapter = objects.load_case_adapter()
+        assert adapter is not None
+        entries, expected = history_fixture()
+        result = asyncio.run(objects.strip_history(entries, adapter.finder))
+        self.assertEqual(result.messages[1]["content"], expected)
 
 
 class Extraction(unittest.TestCase):
@@ -320,3 +335,149 @@ class Extraction(unittest.TestCase):
         self.assertTrue(waiting.is_set())
         adapter.assert_not_called()
         self.assertFalse(lock.locked())
+
+
+class HistoryStrip(unittest.TestCase):
+    def assert_history_failure(self, failure: TurnFailure, state: State, status: int) -> None:
+        self.assertEqual((failure.state, failure.word, failure.status), (state, "history", status))
+
+    def test_prepares_each_assistant_answer_once_in_entry_order(self) -> None:
+        entries, expected = history_fixture()
+        user, assistant, follow_up = entries
+        last = history.HistoryEntry("assistant", "The fictitious opinion cites Tern, No. 99-100 [1].")
+        findings = fixture_findings(assistant.text)
+        finder = Mock(side_effect=(findings, ()))
+        with patch.object(history, "counted_name_only", wraps=history.counted_name_only) as strip:
+            result = asyncio.run(objects.strip_history((*entries, last), finder))
+
+        self.assertEqual(finder.call_args_list, [call(assistant.text), call(last.text)])
+        self.assertEqual(strip.call_args_list, [call(assistant.text, findings), call(last.text, ())])
+        self.assertEqual(result.messages, [
+            {"role": "user", "content": user.text},
+            {"role": "assistant", "content": expected},
+            {"role": "user", "content": follow_up.text},
+            {"role": "assistant", "content": "The fictitious opinion cites Tern."},
+        ])
+        self.assertEqual(result.citations_removed, sum(finding.kind == "case" for finding in findings) + 1)
+        for message in result.messages:
+            self.assertNotIn(message["content"], repr(result))
+
+    def test_user_only_history_uses_no_finder_or_lock(self) -> None:
+        entries = (history.HistoryEntry("user", "Fictitious first user text."), history.HistoryEntry("user", ""))
+        finder = Mock()
+        with patch.object(objects, "_EXTRACTION_LOCK") as lock:
+            result = asyncio.run(objects.strip_history(entries, finder))
+            self.assertEqual(result.messages, [{"role": entry.role, "content": entry.text} for entry in entries])
+            self.assertEqual(result.citations_removed, 0)
+            self.assertEqual(asyncio.run(objects.strip_history((), None)), objects.StrippedHistory([], 0))
+        self.assertEqual(lock.mock_calls, [])
+        finder.assert_not_called()
+
+    def test_missing_finder_refuses_assistant_history(self) -> None:
+        entries = (history.HistoryEntry("assistant", "Fictitious earlier answer."),)
+        with self.assertRaises(TurnFailure) as raised:
+            asyncio.run(objects.strip_history(entries, None))
+        self.assert_history_failure(raised.exception, State.EXTRACTION_UNAVAILABLE, 503)
+
+    def test_finder_strip_and_assembly_failures_hide_answer_text(self) -> None:
+        text = "Fictitious private earlier answer."
+        entries = (history.HistoryEntry("assistant", text),)
+        for stage in ("finder", "strip", "assembly"):
+            with (
+                self.subTest(stage=stage),
+                patch.object(history, "counted_name_only", wraps=history.counted_name_only) as strip,
+                patch.object(history, "assemble_prior_turn_messages", wraps=history.assemble_prior_turn_messages) as assemble,
+            ):
+                finder = Mock(return_value=())
+                {"finder": finder, "strip": strip, "assembly": assemble}[stage].side_effect = ValueError(text)
+                with self.assertRaises(TurnFailure) as raised:
+                    asyncio.run(objects.strip_history(entries, finder))
+                failure = raised.exception
+                self.assert_history_failure(failure, State.EXTRACTION_FAILED, 500)
+                self.assertIsNone(failure.__cause__)
+                self.assertIsNone(failure.__context__)
+                self.assertNotIn(text, repr(failure))
+                self.assertNotIn(text, repr(failure.to_body()))
+                self.assertNotIn(text, "".join(traceback.format_exception(failure)))
+
+    def test_user_only_history_applies_the_assembly_form_check(self) -> None:
+        entries = (history.HistoryEntry("user", "Fictitious earlier question."),)
+        with (
+            patch.object(history, "RESEARCH_CONFIG", {**history.RESEARCH_CONFIG, "history_form": "fixture form"}),
+            self.assertRaises(TurnFailure) as raised,
+        ):
+            asyncio.run(objects.strip_history(entries, None))
+        self.assert_history_failure(raised.exception, State.EXTRACTION_FAILED, 500)
+
+    def test_lock_wait_counts_toward_history_deadline_while_extract_objects_holds_lock(self) -> None:
+        entries = (history.HistoryEntry("assistant", "Fictitious earlier answer."),)
+        finder = Mock(return_value=())
+        lock = Lock()
+        extracting = Event()
+        release_extractor = Event()
+
+        def extractor(_: str) -> CaseCiteExtraction:
+            extracting.set()
+            release_extractor.wait(3)
+            return CaseCiteExtraction((), ())
+
+        async def run() -> None:
+            extraction = asyncio.create_task(objects.extract_objects("Fictitious current question.", extractor))
+            try:
+                self.assertTrue(await asyncio.to_thread(extracting.wait, 2))
+                with patch.object(objects, "EXTRACTION_TIMEOUT_SECONDS", 0.25), self.assertRaises(TurnFailure) as raised:
+                    await objects.strip_history(entries, finder)
+                self.assert_history_failure(raised.exception, State.RETRIEVAL_TIMEOUT, 504)
+                self.assertTrue(lock.locked())
+                finder.assert_not_called()
+            finally:
+                release_extractor.set()
+                await extraction
+
+        with patch.object(objects, "_EXTRACTION_LOCK", lock):
+            asyncio.run(run())
+        self.assertFalse(lock.locked())
+        finder.assert_not_called()
+
+    def test_expiry_during_a_finder_call_leaves_that_answer_unstripped_and_holds_the_lock(self) -> None:
+        texts = ("Fictitious first answer.", "Fictitious last answer.")
+        entries = tuple(history.HistoryEntry("assistant", text) for text in texts)
+
+        def check_expiry(blocked_index: int) -> None:
+            lock = Lock()
+            finding = Event()
+            release_finder = Event()
+
+            def find(text: str) -> tuple[history.CitationFinding, ...]:
+                if text == texts[blocked_index]:
+                    finding.set()
+                    release_finder.wait(3)
+                return ()
+
+            finder = Mock(side_effect=find)
+
+            async def run() -> None:
+                try:
+                    with self.assertRaises(TurnFailure) as raised:
+                        await objects.strip_history(entries, finder)
+                    self.assert_history_failure(raised.exception, State.RETRIEVAL_TIMEOUT, 504)
+                    self.assertTrue(finding.is_set())
+                    self.assertTrue(lock.locked())
+                finally:
+                    release_finder.set()
+
+            with (
+                patch.object(objects, "_EXTRACTION_LOCK", lock),
+                patch.object(objects, "EXTRACTION_TIMEOUT_SECONDS", 0.25),
+                patch.object(history, "counted_name_only", wraps=history.counted_name_only) as strip,
+                patch.object(history, "assemble_prior_turn_messages", wraps=history.assemble_prior_turn_messages) as assemble,
+            ):
+                asyncio.run(run())
+                self.assertFalse(lock.locked())
+                self.assertEqual(finder.call_args_list, [call(text) for text in texts[:blocked_index + 1]])
+                self.assertEqual(strip.call_args_list, [call(text, ()) for text in texts[:blocked_index]])
+                assemble.assert_not_called()
+
+        for blocked_index in range(len(entries)):
+            with self.subTest(blocked_index=blocked_index):
+                check_expiry(blocked_index)

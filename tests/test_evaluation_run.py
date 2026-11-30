@@ -95,6 +95,7 @@ from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.render.owui import GENERAL_MODEL_ID
 from gideon.host.render.services.prometheus import PROMETHEUS_LOOPBACK_ADDRESS
 from gideon.host.sysio import Host, PathLike
+from gideon.turn import config as turn_config
 from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET
 from tools.exportboundary import absent_from_export
 
@@ -206,6 +207,7 @@ class EvalHost:
         no_git: bool = False,
         ci_stack_present: bool = True,
         effective_uid: int = 0,
+        no_gpu: bool = False,
     ) -> None:
         self.probe_rc = probe_rc
         self.write_rc = write_rc
@@ -216,6 +218,7 @@ class EvalHost:
         self.no_git = no_git
         self.ci_stack_present = ci_stack_present
         self.effective_uid = effective_uid
+        self.no_gpu = no_gpu
         self.image_lock_text = (ROOT / "images.lock").read_text(encoding="utf-8")
         self.image_probe_rc = 0
         self.calls: list[tuple[tuple[str, ...], str | None]] = []
@@ -278,6 +281,8 @@ class EvalHost:
         raise NotImplementedError
 
     def exists(self, path: str | os.PathLike[str]) -> bool:
+        if Path(path) == nogpu.NO_GPU_PATH:
+            return self.no_gpu
         if Path(path).name == ".git":
             return not self.no_git
         if Path(path) == Path(stacks.CI_ROOT) / "compose.yaml":
@@ -1383,6 +1388,8 @@ class Command(unittest.TestCase):
             (["eval", "run", "--slice", "extraction", "--decision", "--against", RUN_ID], "no decision metric"),
             (["eval", "run", "--slice", "guardrails", "--kind", "nightly", "--decision", "--against", RUN_ID], "records its own kind, not 'nightly'"),
             (["eval", "run", "--slice", "extraction", "--force"], "does not reach the engine"),
+            (["eval", "run", "--slice", "judgments", "--baseline", "plan-off", "--force"],
+             "--force is not valid for slice 'judgments', which does not reach the engine"),
         )
         for argv, expected in cases:
             with self.subTest(argv=argv):
@@ -1797,6 +1804,76 @@ class EngineConditionsRecord(unittest.TestCase):
         )
         self.assertNotIn("\\set engine_in_flight_max ", sql)
         self.assertNotIn("\\set engine_preemptions ", sql)
+
+    def test_judgments_reads_conditions_only_when_the_query_plan_is_on(self) -> None:
+        if absent_from_export(SET_ROOT / "slices" / "judgments", ROOT):
+            self.skipTest("in an export the judgments slice's lists and cases are absent")
+        finished = NOW + timedelta(seconds=37)
+        now = [NOW]
+
+        def finish_run(_context: RunContext) -> SliceResult:
+            now[0] = finished
+            return SliceResult(True, "Fictitious judgments report\n", ())
+
+        for plan in ("off", "on"):
+            with (
+                self.subTest(query_plan=plan),
+                patch.object(turn_config, "RETRIEVAL_CONFIG", {**turn_config.RETRIEVAL_CONFIG, "query_plan": plan}),
+                patch.object(command.research_door, "probe", return_value=None),
+            ):
+                host = EvalHost()
+                now[0] = NOW
+                reader = Mock(return_value=EngineConditions(7, 3, ""))
+                code, stdout, stderr, _ = _invoke_engine_command(
+                    host, slice_name="judgments", stack_name=PRODUCTION_STACK, kind="manual",
+                    clock=lambda: now[0], conditions=reader, on_run=finish_run,
+                )
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                sql = self.statement(host)
+                if plan == "on":
+                    reader.assert_called_once_with(NOW, finished)
+                    self.assertIn("\\set engine_in_flight_max '7'", sql)
+                    self.assertIn("\\set engine_preemptions '3'", sql)
+                else:
+                    reader.assert_not_called()
+                    self.assertNotIn("\\set engine_in_flight_max ", sql)
+                    self.assertNotIn("\\set engine_preemptions ", sql)
+
+    def test_planned_judgments_discards_the_result_when_the_window_ends(self) -> None:
+        if absent_from_export(SET_ROOT / "slices" / "judgments", ROOT):
+            self.skipTest("in an export the judgments slice's lists and cases are absent")
+        config = site.load_site(ROOT / "config/site.example.yaml").config
+        assert config is not None
+        end = datetime(2026, 9, 22, 6, tzinfo=ZoneInfo(config.office.timezone))
+        started = end - timedelta(minutes=1)
+        now = [started]
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        case_id = next(case_id for case_id in loaded.slices["judgments"] if case_id in loaded.active_ids)
+        report_text = "Fictitious completed judgments report"
+        host = EvalHost()
+
+        def cross_deadline(_context: RunContext) -> SliceResult:
+            now[0] = end + timedelta(seconds=1)
+            return SliceResult(True, report_text + "\n", (CaseResult(case_id, 1, "pass", {}),))
+
+        with (
+            patch.object(turn_config, "RETRIEVAL_CONFIG", {**turn_config.RETRIEVAL_CONFIG, "query_plan": "on"}),
+            patch.object(command.research_door, "probe", return_value=None),
+        ):
+            code, stdout, stderr, _ = _invoke_engine_command(
+                host, slice_name="judgments", stack_name=PRODUCTION_STACK, kind="manual",
+                clock=lambda: now[0], on_run=cross_deadline,
+            )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn(f"aborted at the window end {end.isoformat()}", stdout)
+        self.assertIn("1 run row, 0 result rows", stdout)
+        self.assertIn("gate: refuse", stdout)
+        self.assertNotIn(report_text, stdout)
+        sql = self.statement(host)
+        self.assertIn("\\set partial 'true'", sql)
+        self.assertIn("\\set run_verdict 'fail'", sql)
+        self.assertNotIn("INSERT INTO eval_results", sql)
 
     def test_unknown_conditions_are_recorded_without_changing_the_gate_exit(self) -> None:
         for reason in (
@@ -2753,16 +2830,16 @@ class SliceRegistry(unittest.TestCase):
         for slice_name, spec in SLICE_RUNNERS.items():
             with self.subTest(slice_name=slice_name):
                 self.assertEqual(
-                    CallSurface.RANKED_FILE in spec.run_surfaces(has_ranked=True),
+                    CallSurface.RANKED_FILE in spec.run_surfaces(has_ranked=True, query_plan_on=False),
                     slice_name == "judgments",
                 )
         judgments = SLICE_RUNNERS["judgments"]
         self.assertEqual(
-            judgments.run_surfaces(has_ranked=True),
+            judgments.run_surfaces(has_ranked=True, query_plan_on=False),
             frozenset({CallSurface.RANKED_FILE, CallSurface.STORES}),
         )
         self.assertEqual(
-            judgments.run_surfaces(has_ranked=False),
+            judgments.run_surfaces(has_ranked=False, query_plan_on=False),
             frozenset({CallSurface.RESEARCH, CallSurface.STORES}),
         )
 

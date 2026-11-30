@@ -28,6 +28,7 @@ class PassageRecord(unittest.TestCase):
     def test_passage_is_frozen_and_repr_excludes_text(self) -> None:
         passage = passages.Passage(
             "fixture-chunk", 4, "majority", "An invented passage.", doc_id="fixture-opinion", token_count=4,
+            section_id="fixture-section",
         )
         with self.assertRaises(FrozenInstanceError):
             passage.text = "A replacement passage."  # type: ignore[misc]
@@ -71,7 +72,8 @@ class PassageFetch(unittest.TestCase):
         expected = tuple(
             passages.Passage(
                 entry.chunk_id, entry.pool_rank, doc["_source"]["section_type"], doc["_source"]["text"],
-                doc_id=doc["_source"]["doc_id"], token_count=doc["_source"]["token_count"],
+                doc_id=doc["_source"]["doc_id"], section_id=doc["_source"]["section_id"],
+                token_count=doc["_source"]["token_count"],
             )
             for entry, doc in zip(entries, docs, strict=True)
         )
@@ -81,7 +83,8 @@ class PassageFetch(unittest.TestCase):
             self.assertEqual(request.headers["Authorization"], "Basic " + base64.b64encode(f"{READER}:{password}".encode()).decode())
             self.assertEqual(json.loads(request.content), {
                 "docs": [
-                    {"_id": entry.chunk_id, "_source": ["text", "section_type", "doc_id", "token_count"]} for entry in entries
+                    {"_id": entry.chunk_id, "_source": ["text", "section_type", "doc_id", "section_id", "token_count"]}
+                    for entry in entries
                 ],
             })
 
@@ -106,6 +109,7 @@ class PassageFetch(unittest.TestCase):
         bad_fields: tuple[tuple[str, object], ...] = (
             ("text", ""), ("text", 1), ("section_type", []), ("section_type", "fictitious section"),
             ("doc_id", ""), ("doc_id", 1),
+            ("section_id", ""), ("section_id", 1),
             ("token_count", 0), ("token_count", -1), ("token_count", True), ("token_count", 2.0), ("token_count", "2"),
         )
         cases: tuple[tuple[str, object], ...] = (
@@ -124,7 +128,7 @@ class PassageFetch(unittest.TestCase):
             ("nonobject source", {"docs": [first, {**second, "_source": None}]}),
             *(
                 (f"missing {field}", {"docs": [first, {**second, "_source": {k: v for k, v in source.items() if k != field}}]})
-                for field in ("text", "section_type", "doc_id", "token_count")
+                for field in ("text", "section_type", "doc_id", "section_id", "token_count")
             ),
             *(
                 (f"{field}={value!r}", {"docs": [first, {**second, "_source": {**source, field: value}}]})

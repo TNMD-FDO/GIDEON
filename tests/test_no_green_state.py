@@ -1,0 +1,207 @@
+"""Check that fixed turn text and rendered answers carry no green state."""
+
+import ast
+import re
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import test_turn_citation
+import test_turn_prompt
+from test_host_import_boundary import REPO_ROOT
+from test_turn_answer import event_data
+from test_turn_history import fixture_findings
+from test_turn_notice import assert_no_green_state
+
+from gideon import guardrail
+from gideon.guardrail.families import FAMILIES
+from gideon.turn import citation, notice, prompt
+from gideon.turn.answer import AnswerMechanics, stream_state
+from gideon.turn.history import prior_turn_messages
+from gideon.turn.states import State, TurnFailure
+
+ROOTS = [Path("gideon/turn")]
+PLAN_SOURCE = Path("gideon/turn/plan.py")
+PLAN_EXCLUSION_VERSION = "query-plan@2"
+PLAN_EXCLUSIONS = ("PLAN_SYSTEM", "_CURRENT_MESSAGE_LABEL")
+PLAN_REWORD = 'Ticket 76 rewords "current message" as "latest message" in query-plan@3.'
+
+
+def _excluded_plan_constants(case: unittest.TestCase, tree: ast.Module) -> set[ast.Constant]:
+    constants: dict[str, ast.Constant] = {}
+    target: ast.expr
+    for statement in tree.body:
+        if isinstance(statement, ast.AnnAssign):
+            target = statement.target
+        elif isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target, = statement.targets
+        else:
+            continue
+        value = statement.value
+        if isinstance(target, ast.Name) and isinstance(value, ast.Constant) and isinstance(value.value, str):
+            constants[target.id] = value
+
+    version = constants.get("PLAN_VERSION")
+    case.assertEqual(
+        version.value if version is not None else None,
+        PLAN_EXCLUSION_VERSION,
+        f"{PLAN_REWORD} Delete {', '.join(PLAN_EXCLUSIONS)} from PLAN_EXCLUSIONS.",
+    )
+    excluded = set()
+    for name in PLAN_EXCLUSIONS:
+        fix = f"{PLAN_REWORD} Delete {name} from PLAN_EXCLUSIONS."
+        constant = constants.get(name)
+        if constant is None or not isinstance(constant.value, str):
+            case.fail(fix)
+        with case.assertRaises(AssertionError, msg=fix):
+            assert_no_green_state(case, constant.value)
+        excluded.add(constant)
+    return excluded
+
+
+def _assert_fixed_text(case: unittest.TestCase, root: Path) -> None:
+    for source_root in ROOTS:
+        for path in sorted((root / source_root).rglob("*.py")):
+            relative = path.relative_to(root)
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(relative))
+            nodes = list(ast.walk(tree))
+            skipped = set()
+            for node in nodes:
+                if (
+                    isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.body
+                    and isinstance(first := node.body[0], ast.Expr)
+                    and ast.get_docstring(node, clean=False) is not None
+                ):
+                    skipped.add(first.value)
+            if relative == PLAN_SOURCE and PLAN_EXCLUSIONS:
+                skipped.update(_excluded_plan_constants(case, tree))
+            for node in nodes:
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in skipped:
+                    try:
+                        assert_no_green_state(case, node.value)
+                    except AssertionError as error:
+                        raise AssertionError(f"{relative}:{node.lineno}: {error}") from error
+
+
+class FixedTurnText(unittest.TestCase):
+    def test_all_fixed_turn_text(self) -> None:
+        _assert_fixed_text(self, REPO_ROOT)
+
+    def test_new_modules_are_scanned_for_each_forbidden_form(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            relative = ROOTS[0] / "fictitious" / "new_module.py"
+            path = root / relative
+            path.parent.mkdir(parents=True)
+            source = (
+                '"""This fictitious docstring says good law."""\n'
+                'class Fictitious:\n'
+                '    """This fictitious class docstring says valid."""\n'
+                '    async def method(self):\n'
+                '        """This fictitious method docstring says still good."""\n'
+            )
+            path.write_text(source, encoding="utf-8")
+            _assert_fixed_text(self, root)
+            constant_line = source.count("\n") + 1
+            for forbidden in ("✓", "✔", "☑", "✅", "GREEN", "Good Law", "valid", "current", "Still good"):
+                with self.subTest(forbidden=forbidden):
+                    path.write_text(f"{source}        TEXT = {f'Fictitious notice with {forbidden}.'!r}\n", encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, re.escape(f"{relative}:{constant_line}:")):
+                        _assert_fixed_text(self, root)
+
+    def test_plan_exclusions_expire_with_the_version_or_the_words(self) -> None:
+        wording = "Fictitious current message"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / PLAN_SOURCE
+            path.parent.mkdir(parents=True)
+            source = "".join(f"{name} = {wording!r}\n" for name in PLAN_EXCLUSIONS)
+            version = f"PLAN_VERSION = {PLAN_EXCLUSION_VERSION!r}\n"
+            path.write_text(version + source, encoding="utf-8")
+            _assert_fixed_text(self, root)
+
+            path.write_text(f"PLAN_VERSION = 'fictitious new version'\n{source}", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, re.escape(
+                f"{PLAN_REWORD} Delete {', '.join(PLAN_EXCLUSIONS)} from PLAN_EXCLUSIONS."
+            )):
+                _assert_fixed_text(self, root)
+
+            for name in PLAN_EXCLUSIONS:
+                with self.subTest(name=name):
+                    rewritten = source.replace(f"{name} = {wording!r}", f"{name} = 'Fictitious latest message'")
+                    path.write_text(version + rewritten, encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, re.escape(
+                        f"{PLAN_REWORD} Delete {name} from PLAN_EXCLUSIONS."
+                    )):
+                        _assert_fixed_text(self, root)
+
+            path.write_text(version + source + f"UNRELATED = {wording!r}\n", encoding="utf-8")
+            unrelated_line = (version + source).count("\n") + 1
+            with self.assertRaisesRegex(AssertionError, re.escape(f"{PLAN_SOURCE}:{unrelated_line}:")):
+                _assert_fixed_text(self, root)
+
+
+class RenderedTurnText(unittest.TestCase):
+    def test_each_recorded_citation(self) -> None:
+        fixture = test_turn_citation.RenderedCitation()
+        fixture.setUp()
+        for form, example in fixture.fixture["examples"].items():
+            with self.subTest(form=form):
+                text = citation.render_citation(fixture.hit(form), short=example.get("short", False))
+                assert_no_green_state(self, text)
+
+    def test_citation_stream_with_flagged_hits(self) -> None:
+        fixture = test_turn_citation.RenderedCitation()
+        fixture.setUp()
+        forms = ("negative list without a qualifier", "caution pattern", "short flagged case")
+        hits = tuple(fixture.hit(form) for form in forms)
+        stream = citation.CitationStream(hits)
+        text = "Fictitious authorities include " + " ".join(f"[SRC:{hit.number}]" for hit in hits) + "."
+        rendered = stream.feed(text) + stream.finish()
+        for form in forms:
+            self.assertIn(fixture.fixture["examples"][form]["expected"], rendered)
+        assert_no_green_state(self, rendered)
+
+    def test_abstention_and_empty_result_forms(self) -> None:
+        labels = ("corpus-2099-02-01", "corpus-2099-01-01")
+        courts = ("Western Court of Example", "Eastern Court of Example")
+        for render in (notice.abstention_notice, notice.empty_result):
+            for lockfiles in (labels[:1], labels):
+                for named_courts in ((), courts[:1], courts):
+                    with self.subTest(render=render.__name__, lockfiles=lockfiles, courts=named_courts):
+                        assert_no_green_state(self, render(lockfiles, named_courts))
+
+    def test_legal_prompt_messages(self) -> None:
+        fixture = test_turn_prompt.LegalPrompt()
+        fixture.setUp()
+        earlier = prior_turn_messages(fixture.history, {1: fixture_findings(fixture.history[1].text)})
+        for support_level in ("ok", "thin"):
+            messages = prompt.legal_messages(
+                fixture.question, fixture.hits, fixture.provenance, support_level=support_level, prior_messages=earlier,
+            )
+            for index, message in enumerate(messages):
+                with self.subTest(support_level=support_level, index=index, role=message["role"]):
+                    assert_no_green_state(self, message["content"])
+
+    def test_each_state_message(self) -> None:
+        for state in State:
+            with self.subTest(state=state):
+                message = TurnFailure(state).to_body()["error"]["message"]
+                assert isinstance(message, str)
+                assert_no_green_state(self, message)
+
+    def test_each_guardrail_refusal_in_a_tripped_answer(self) -> None:
+        for family in FAMILIES:
+            with self.subTest(family=family.name):
+                state = stream_state("What happened in the fictitious harbor?", guardrail.EVAL_SOURCE)
+                state.trip = guardrail.Trip(family.name, "fictitious-pattern")
+                step = AnswerMechanics(state, citation.CitationStream(())).fail_closed()
+                refusal, = step.events
+                text = event_data(refusal, "text")["text"]
+                final = step.answer_event({})
+                assert final is not None
+                answer = event_data(final, "answer")
+                self.assertEqual((text, answer["text"]), (family.refusal, family.refusal))
+                assert_no_green_state(self, text)
+                assert_no_green_state(self, answer["text"])

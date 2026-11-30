@@ -13,12 +13,15 @@ from gideon.turn import history
 from gideon.turn.history import (
     CITATION_RULES,
     HistoryEntry,
+    assemble_prior_turn_messages,
+    counted_name_only,
     name_only,
     prior_turn_messages,
 )
 from gideon.turn.research import RESEARCH_CONFIG
 
 FIXTURE = Path(__file__).with_name("fixtures") / "turn" / "legal-prompt.json"
+RENDERED_CITATIONS = FIXTURE.with_name("rendered-citation.json")
 
 
 def history_fixture() -> tuple[tuple[HistoryEntry, ...], str]:
@@ -60,18 +63,84 @@ class TurnHistory(unittest.TestCase):
         self.assertEqual(CITATION_RULES.keys(), set(CITE_FORMS))
         self.assertEqual({finding.form for finding in findings}, set(CITE_FORMS))
         self.assertEqual(name_only(text, findings), expected)
+        result = counted_name_only(text, findings)
+        self.assertEqual(result.text, expected)
+        self.assertEqual(result.citations_removed, sum(finding.kind == "case" for finding in findings))
+        self.assertNotIn(result.text, repr(result))
+
+    def test_source_markers_are_removed_without_counting_as_citations(self) -> None:
+        result = counted_name_only("The fictitious harbor stayed open [SRC:1] [2].", ())
+        self.assertEqual(result.text, "The fictitious harbor stayed open.")
+        self.assertEqual(result.citations_removed, 0)
+
+    def test_name_only_keeps_the_court_and_risk_parentheticals(self) -> None:
+        name = "Fictitious Lantern v. Beacon"
+        cite = "999 F.3d 246"
+        court_and_year = "(6th Cir. 2097)"
+        risk = "(overruled in part — see Fictitious Kestrel, 1st Cir. 2098)"
+        text = f"See {name}, {cite}, 254 {court_and_year} {risk} [3]."
+        finding = finding_at(text, cite, "full", "254")
+
+        result = counted_name_only(text, (finding,))
+        self.assertEqual(result.text, f"See {name} {court_and_year} {risk}.")
+        self.assertEqual(result.citations_removed, 1)
+
+    def test_rendered_docket_examples_keep_their_name_and_attribution(self) -> None:
+        fixture = json.loads(RENDERED_CITATIONS.read_text(encoding="utf-8"))
+        for label, example in fixture["examples"].items():
+            hit = fixture["defaults"] | example["hit"]
+            docket = hit["docket"]
+            rendered = example["expected"]
+            if not docket or docket not in rendered:
+                continue
+            with self.subTest(label=label):
+                reference = docket if docket.startswith(("No.", "Nos.")) else f"No. {docket}"
+                name, attribution = rendered.removesuffix(f" [{hit['number']}]").split(reference, 1)
+                expected = (name.removesuffix(", ") + attribution).strip()
+                result = counted_name_only(rendered, ())
+                self.assertEqual(result.text, expected)
+                self.assertEqual(result.citations_removed, 1)
+                self.assertEqual(name_only(rendered, ()), expected)
+
+    def test_a_docket_list_counts_once_and_leaves_labels_badges_and_punctuation(self) -> None:
+        for separator in (", ", " and ", " & ", ", and "):
+            with self.subTest(separator=separator):
+                text = f"Fictitious Beacon, Nos. 1:20-cv-00123{separator}99-101 (dissenting opinion) [unpublished] [6]."
+                result = counted_name_only(text, ())
+                self.assertEqual(result.text, "Fictitious Beacon (dissenting opinion) [unpublished].")
+                self.assertEqual(result.citations_removed, 1)
+
+    def test_a_public_law_number_is_not_a_docket(self) -> None:
+        for text, expected in (
+            ("The fictitious act is Pub. L. No. 115-391.", "The fictitious act is Pub. L. No. 115-391."),
+            ("The fictitious act is Pub. L. No. 115-391.", "The fictitious act is Pub. L. No. 115-391."),
+            ("The fictitious act is Pub. L.\nNo. 115-391.", "The fictitious act is Pub. L.\nNo. 115-391."),
+            (
+                "The fictitious acts are pub. l. Nos. 115-391 and 116-12 [2].",
+                "The fictitious acts are pub. l. Nos. 115-391 and 116-12.",
+            ),
+        ):
+            with self.subTest(text=text):
+                result = counted_name_only(text, ())
+                self.assertEqual(result.text, expected)
+                self.assertEqual(result.citations_removed, 0)
+
+    def test_a_prose_number_is_not_a_docket(self) -> None:
+        text = "No. 5 in the fictitious harbor's queue was a tugboat."
+        result = counted_name_only(text, ())
+        self.assertEqual(result.text, text)
+        self.assertEqual(result.citations_removed, 0)
 
     def test_prior_messages_keep_user_text_and_entry_order(self) -> None:
         entries, expected = history_fixture()
         user, assistant, follow_up = entries
-        self.assertEqual(
-            prior_turn_messages(entries, {1: fixture_findings(assistant.text)}),
-            [
-                {"role": "user", "content": user.text},
-                {"role": "assistant", "content": expected},
-                {"role": "user", "content": follow_up.text},
-            ],
-        )
+        messages = [
+            {"role": "user", "content": user.text},
+            {"role": "assistant", "content": expected},
+            {"role": "user", "content": follow_up.text},
+        ]
+        self.assertEqual(prior_turn_messages(entries, {1: fixture_findings(assistant.text)}), messages)
+        self.assertEqual(assemble_prior_turn_messages(entries, {1: expected}), messages)
         self.assertNotIn(assistant.text, repr(assistant))
         self.assertEqual(prior_turn_messages((), {}), [])
 
@@ -79,6 +148,7 @@ class TurnHistory(unittest.TestCase):
         text = "The fictitious opinion cites Kestrel v. Lantern."
         finding = finding_at(text, "Kestrel v. Lantern", "reference")
         self.assertEqual(name_only(text, (finding,)), text)
+        self.assertEqual(counted_name_only(text, (finding,)).citations_removed, 0)
 
     def test_attached_page_ranges_and_lists_are_removed(self) -> None:
         full = "371 U.S. 471"
@@ -156,9 +226,16 @@ class TurnHistory(unittest.TestCase):
 
     def test_invalid_role_refuses_without_entry_text(self) -> None:
         text = "Fictitious entry sentinel"
-        with self.assertRaisesRegex(ValueError, "unsupported history role") as refused:
-            prior_turn_messages((HistoryEntry(text, text),), {})
-        self.assertNotIn(text, str(refused.exception))
+        for build in (prior_turn_messages, assemble_prior_turn_messages):
+            with self.subTest(build=build.__name__):
+                with self.assertRaisesRegex(ValueError, "unsupported history role") as refused:
+                    build((HistoryEntry(text, text),), {})
+                self.assertNotIn(text, str(refused.exception))
+
+    def test_assembly_requires_a_stripped_answer_at_the_assistant_entry_position(self) -> None:
+        entries, expected = history_fixture()
+        with self.assertRaisesRegex(ValueError, "missing stripped answer at history position 1"):
+            assemble_prior_turn_messages(entries, {0: expected})
 
     def test_unsupported_history_form_is_refused(self) -> None:
         with (

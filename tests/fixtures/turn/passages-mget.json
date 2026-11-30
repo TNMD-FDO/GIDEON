@@ -11,6 +11,7 @@
         "text": "An invented passage standing in for the serving copy's text.",
         "section_type": "majority",
         "doc_id": "fixture-caption-opinion",
+        "section_id": "fixture-majority-section",
         "token_count": 13
       }
     },
@@ -25,6 +26,7 @@
         "text": "Another invented passage from the same opinion.",
         "section_type": "footnote",
         "doc_id": "fixture-caption-opinion",
+        "section_id": "fixture-footnote-section",
         "token_count": 9
       }
     },
@@ -39,6 +41,7 @@
         "text": "An invented passage from a different opinion.",
         "section_type": "dissent",
         "doc_id": "fixture-other-opinion",
+        "section_id": "fixture-dissent-section",
         "token_count": 10
       }
     },

@@ -182,6 +182,19 @@ class _Request:
     tuning: bool = False
     thinking_budget: ThinkingArm = None
 
+    @property
+    def retrieval_overrides(self) -> Mapping[str, JSONValue] | None:
+        return None if self.baseline is None else baselines.BASELINES[self.baseline]
+
+    @property
+    def query_plan_on(self) -> bool:
+        return baselines.query_plan_on(self.retrieval_overrides)
+
+    def run_surfaces(self, slice_spec: SliceSpec) -> frozenset[CallSurface]:
+        return slice_spec.run_surfaces(
+            has_ranked=self.ranked_path is not None, query_plan_on=self.query_plan_on,
+        )
+
     def retry_command(
         self, *, slice_spec: SliceSpec | None = None, flags: str | None = None,
     ) -> str:
@@ -190,9 +203,7 @@ class _Request:
             return _challenger_retry(command_flags)
         ranked_flag = (
             " --ranked <file>"
-            if slice_spec is not None and CallSurface.RANKED_FILE in slice_spec.run_surfaces(
-                has_ranked=self.ranked_path is not None
-            )
+            if slice_spec is not None and CallSurface.RANKED_FILE in self.run_surfaces(slice_spec)
             else ""
         )
         assessed_flag = (
@@ -900,7 +911,7 @@ def _flag_problem(
             f"Choose a decision slice ({names}), then run "
             f"{report.command('eval run --slice <name> --decision --against <run id>')} and retry.",
         )
-    surfaces = slice_spec.run_surfaces(has_ranked=request.ranked_path is not None)
+    surfaces = request.run_surfaces(slice_spec)
     if request.force and CallSurface.ENGINE not in surfaces:
         return Problem(
             f"--force is not valid for slice {slice_name!r}, which does not reach the engine",
@@ -926,7 +937,7 @@ def _baseline_flag_problem(
         retry += " --assessed <file>"
     for name in names:
         spec = SLICE_RUNNERS.get(name)
-        if spec is None or CallSurface.RESEARCH not in spec.run_surfaces(has_ranked=False):
+        if spec is None or CallSurface.RESEARCH not in spec.run_surfaces(has_ranked=False, query_plan_on=False):
             return Problem(
                 f"--baseline is not valid for slice {name!r}, which does not call /turn",
                 f"Run {report.command(retry + flags)}, then retry.",
@@ -1105,7 +1116,7 @@ def _prepare_generation(
 ) -> GenerationAccess | None | StageResult:
     """Resolve the stores surface, or return its one refusing stage row."""
 
-    if CallSurface.STORES not in slice_spec.run_surfaces(has_ranked=request.ranked_path is not None):
+    if CallSurface.STORES not in request.run_surfaces(slice_spec):
         return None
     name = cast(str | None, request.generation_name)
     # The resolver's fixes name --generation themselves, so the retry drops the
@@ -1163,6 +1174,8 @@ def _prepare_research(
             flags = request.command_flags
             if request.baseline is not None:
                 flags = flags.removeprefix(f" --baseline {request.baseline}")
+            if request.force:
+                flags = flags.replace(" --force", "", 1)
             retry = report.command(request_with_file.retry_command(slice_spec=slice_spec, flags=flags))
             fix = f"Run {promote}, then retry, or score a ranked file with {retry}."
         return Problem(f"generation {resolved.name} is {resolved.state} and /turn requires a live generation", fix)
@@ -1191,7 +1204,7 @@ def _research_preconditions(
 ) -> tuple[Mapping[str, JSONValue] | None, str, dict[str, object], str] | Problem:
     """Check the Research door and prepare its run facts and stage detail."""
 
-    retrieval_overrides = None if request.baseline is None else baselines.BASELINES[request.baseline]
+    retrieval_overrides = request.retrieval_overrides
     expected_hash = _prepare_research(request, seams, slice_spec, resolved, retrieval_overrides, profile_name=profile_name)
     if isinstance(expected_hash, Problem):
         return expected_hash
@@ -1208,6 +1221,27 @@ def _research_preconditions(
         f"{research_qa_slice.thinking_budget_detail(request.thinking_budget)}"
     )
     return turn_overrides, expected_hash, facts, detail
+
+
+def _prepare_research_step(
+    request: _Request, seams: _Seams, slice_spec: SliceSpec, resolved: GenerationAccess | None,
+    overrides: Mapping[str, object], *, profile_name: str,
+) -> tuple[Mapping[str, JSONValue] | None, str, str, Mapping[str, object]] | Problem:
+    """Prepare Research and file its door facts under the registered key."""
+
+    key = slice_spec.door_facts_key
+    assert key is not None
+    door_overrides = overrides.get(key, {})
+    assert isinstance(door_overrides, Mapping)
+    if slice_spec.door_definition_id is not None:
+        door_overrides = {**door_overrides, "definition": slice_spec.door_definition_id}
+    research = _research_preconditions(
+        request, seams, slice_spec, resolved, door_overrides, profile_name=profile_name,
+    )
+    if isinstance(research, Problem):
+        return research
+    turn_overrides, expected_hash, door_facts, detail = research
+    return turn_overrides, expected_hash, detail, {**overrides, key: door_facts}
 
 
 def _on_box_record_facts(
@@ -1250,7 +1284,7 @@ def _prepare_on_box(
     when a required seam is unavailable.
     """
 
-    surfaces = slice_spec.run_surfaces(has_ranked=request.ranked_path is not None)
+    surfaces = request.run_surfaces(slice_spec)
     if seams.host.geteuid() != 0:
         print_stage(
             StageResult(
@@ -1304,18 +1338,14 @@ def _prepare_on_box(
             print_stage(resolved_generation)
             return None
         if CallSurface.RESEARCH in surfaces:
-            judgments_overrides = overrides.get("judgments", {})
-            assert isinstance(judgments_overrides, Mapping)
-            research = _research_preconditions(
-                request, seams, slice_spec, resolved_generation,
-                {**judgments_overrides, "definition": rankmetrics2.DEFINITION_ID},
+            research = _prepare_research_step(
+                request, seams, slice_spec, resolved_generation, overrides,
                 profile_name=config.hardware_profile,
             )
             if isinstance(research, Problem):
                 print_stage(StageResult("preconditions", False, research.problem, research.fix))
                 return None
-            turn_overrides, expected_config_hash, door_facts, door_detail = research
-            overrides = {**overrides, "judgments": door_facts}
+            turn_overrides, expected_config_hash, door_detail, overrides = research
         elif CallSurface.RANKED_FILE in surfaces:
             door_detail = ", door ranked-file"
         record_facts = _on_box_record_facts(request, seams, config.hardware_profile)
@@ -1534,16 +1564,13 @@ def _prepare_on_box(
         print_stage(resolved_generation)
         return None
     if CallSurface.RESEARCH in surfaces:
-        research_overrides = overrides.get("research", {})
-        assert isinstance(research_overrides, Mapping)
-        research = _research_preconditions(
-            request, seams, slice_spec, resolved_generation, research_overrides, profile_name=config.hardware_profile,
+        research = _prepare_research_step(
+            request, seams, slice_spec, resolved_generation, overrides, profile_name=config.hardware_profile,
         )
         if isinstance(research, Problem):
             print_stage(StageResult("preconditions", False, research.problem, research.fix))
             return None
-        turn_overrides, expected_config_hash, door_facts, door_detail = research
-        overrides = {**overrides, "research": door_facts}
+        turn_overrides, expected_config_hash, door_detail, overrides = research
     if slice_spec.accepts_selection or request.thinking_budget is not None:
         selection_facts: dict[str, object] = {"definition": research_qa_slice.DEFINITION_ID}
         if request.unsigned:
@@ -1789,7 +1816,7 @@ def _record(
 
     engine_conditions = (
         seams.conditions(prepared.started, finished)
-        if CallSurface.ENGINE in slice_spec.run_surfaces(has_ranked=request.ranked_path is not None)
+        if CallSurface.ENGINE in request.run_surfaces(slice_spec)
         else None
     )
     run = record.RunRow(
@@ -2216,6 +2243,7 @@ def run_eval(
 ) -> int:
     """Run ``eval run``'s ordered stages and return the exit code.
 
+    The flag check reads the effective query plan from the request before any stage.
     The record stage reads engine conditions over an engine-reaching pass's span.
     """
 

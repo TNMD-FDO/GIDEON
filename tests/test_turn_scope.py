@@ -97,6 +97,14 @@ class TurnScopeTests(unittest.TestCase):
         self.assertEqual(court_file.find_court_name("fx-sup-al"), fixture["courts"]["fx-sup-al"]["name"])
         self.assertIsNone(court_file.find_court_name("fx-unknown-court"))
 
+    def test_citation_form_omits_the_supreme_court_and_preserves_other_names(self) -> None:
+        courts = json.loads(_COURTS)["courts"]
+        self.assertEqual(self.file.find_citation_form("top"), "")
+        self.assertIsNone(self.file.find_citation_form("fx-unknown-court"))
+        for court_id in ("bap6", "shared", "tenn", "tennapp", "cax", "tnwd"):
+            with self.subTest(court_id=court_id):
+                self.assertEqual(self.file.find_citation_form(court_id), courts[court_id]["name"])
+
     def test_strict_reader_refusals_name_faults_without_quoting_values(self) -> None:
         for old, new, fault in (
             ('"format": 1', '"format": true', "format"),
@@ -295,6 +303,28 @@ class CommittedCourtForms(unittest.TestCase):
         rendered = Path(directory) / "courts.json"
         rendered.write_text(api_courts_text(cls.court_map, cls.lockfile_courts), encoding="utf-8")
         cls.file = read_court_file(rendered)
+
+    def test_all_committed_circuits_have_abbreviated_citation_forms(self) -> None:
+        named_circuits = {"cadc": "D.C. Cir.", "cafc": "Fed. Cir."}
+        for court_id in self.court_map.ids_at_level("circuit"):
+            with self.subTest(court_id=court_id):
+                expected = named_circuits.get(court_id)
+                if expected is None:
+                    number = int(court_id.removeprefix("ca"))
+                    suffix = {1: "st", 2: "d", 3: "d"}.get(number, "th")
+                    expected = f"{number}{suffix} Cir."
+                self.assertEqual(self.file.find_citation_form(court_id), expected)
+
+    def test_all_committed_districts_abbreviate_the_direction_and_place(self) -> None:
+        for court_id in self.court_map.ids_at_level("district"):
+            with self.subTest(court_id=court_id):
+                name = self.court_map.courts[court_id].name
+                match = re.fullmatch(r"District Court, (?:(?P<direction>[A-Z]\.D\.|D\.) )?(?P<place>.+)", name)
+                assert match is not None, name
+                district = match["direction"] or "D."
+                place = scope._STATE_ABBREVIATIONS[match["place"].casefold()]
+                space = "" if re.fullmatch(r"(?:[A-Z]\.)+", place) else " "
+                self.assertEqual(self.file.find_citation_form(court_id), f"{district}{space}{place}")
 
     def test_lockfile_membership_uses_the_named_court_even_when_widening_finds_installed_courts(self) -> None:
         supreme, = self.court_map.ids_at_level("scotus")

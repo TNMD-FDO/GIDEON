@@ -21,6 +21,7 @@ from gideon.host.steps import (
     StepFailure,
     apt_install,
     checksum_matches,
+    owned_file_check,
     package_installed,
     passwd_entry,
     wget_argv,
@@ -266,37 +267,6 @@ _RUNNER_WRAPPERS = (
     (MASK_WRAPPER_PATH, mask_wrapper_text(), _MASK_WRAPPER_FIX),
     (SMOKE_WRAPPER_PATH, smoke_wrapper_text(), _SMOKE_WRAPPER_FIX),
 )
-
-
-def _wrapper_check(
-    context: ProvisionContext, path: Path, expected: str, fix: str
-) -> CheckResult | None:
-    """Read a provision-owned wrapper's text, mode, and root ownership."""
-
-    if not context.host.exists(path):
-        return CheckResult(Disposition.DRIFT, f"{path} is missing", fix)
-    try:
-        current = context.host.read_text(path)
-    except (OSError, UnicodeError) as exc:
-        return CheckResult(Disposition.UNFIXABLE, f"cannot read {path}: {exc}", fix)
-    if current != expected:
-        return CheckResult(Disposition.DRIFT, f"{path} differs from the release's wrapper", fix)
-    try:
-        details = context.host.stat(path)
-    except OSError as exc:
-        return CheckResult(Disposition.UNFIXABLE, f"cannot stat {path}: {exc}", fix)
-    mode = stat.S_IMODE(details.st_mode)
-    if mode != WRAPPER_MODE:
-        return CheckResult(
-            Disposition.DRIFT, f"{path} has mode {mode:04o}, expected {WRAPPER_MODE:04o}", fix
-        )
-    if details.st_uid != 0 or details.st_gid != 0:
-        return CheckResult(
-            Disposition.DRIFT,
-            f"{path} is owned by {details.st_uid}:{details.st_gid}, expected root:root",
-            fix,
-        )
-    return None
 
 
 def _runner_settings_fix(instance: RunnerInstance) -> str:
@@ -887,7 +857,7 @@ class GhRunnerStep(Step):
             for instance in RUNNER_INSTANCES
         ]
         for path, expected, fix in _RUNNER_WRAPPERS:
-            wrapper = _wrapper_check(context, path, expected, fix)
+            wrapper = owned_file_check(context.host, path, expected, WRAPPER_MODE, fix, kind="wrapper")
             if wrapper is not None:
                 findings.append((path.name, wrapper))
         sudoers = self._sudoers_check(context)
@@ -1030,7 +1000,7 @@ class GhRunnerStep(Step):
         """Write the fixed wrappers before promoting the rules that admit them."""
 
         for path, expected, fix in _RUNNER_WRAPPERS:
-            if _wrapper_check(context, path, expected, fix) is None:
+            if owned_file_check(context.host, path, expected, WRAPPER_MODE, fix, kind="wrapper") is None:
                 continue
             context.host.mkdir(path.parent, mode=0o755, parents=True, exist_ok=True)
             context.host.write_text(path, expected, mode=WRAPPER_MODE)

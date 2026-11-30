@@ -79,6 +79,8 @@ _STATE_ABBREVIATIONS: Final = {
     "wisconsin": "Wis.",
     "wyoming": "Wyo.",
 }
+# The full names, casefolded, that a caption's government party may be.
+STATE_NAMES: Final = frozenset(_STATE_ABBREVIATIONS)
 _DISTRICT_NAMES: Final = {
     "c.d.": "central district", "d.": "district", "e.d.": "eastern district",
     "m.d.": "middle district", "n.d.": "northern district", "s.d.": "southern district",
@@ -149,11 +151,12 @@ type _Form = tuple[re.Pattern[str], str | None]
 
 @dataclass(frozen=True, slots=True)
 class CourtFile:
-    """The court names, geography, and lockfile membership for one release."""
+    """The court names, citation forms, geography, and lockfile membership for one release."""
 
     _courts: dict[str, _Court] = field(repr=False)
     _lockfiles: dict[str, tuple[str, ...]] = field(repr=False)
     _forms: dict[str, tuple[_Form, ...]] = field(repr=False)
+    _citation_forms: dict[str, str] = field(repr=False)
 
     def court_name(self, court_id: str) -> str:
         """Return the court's name as stored in the court file."""
@@ -165,6 +168,11 @@ class CourtFile:
 
         court = self._courts.get(court_id)
         return court.name if court is not None else None
+
+    def find_citation_form(self, court_id: str) -> str | None:
+        """Return the known court's citation form, empty for the Supreme Court."""
+
+        return self._citation_forms.get(court_id)
 
     def match(self, message: str, objects: Sequence[_ExactSpan]) -> tuple[NamedCourt, ...]:
         """Read named courts in message order using the exact objects in extraction order."""
@@ -290,10 +298,14 @@ def read_court_file(path: Path) -> CourtFile:
         if ids != sorted(ids):
             raise CourtFileError("unsorted lockfile court list")
         lockfiles[label] = tuple(ids)
-    return CourtFile(courts, lockfiles, _build_forms(courts))
+    return CourtFile(courts, lockfiles, _build_forms(courts), {
+        court_id: _citation_form(court) for court_id, court in courts.items()
+    })
 
 
 def _circuit_forms(name: str) -> Iterable[str]:
+    """Yield the short name and, for a recognized circuit, aliases ending in its citation form."""
+
     short = name.removeprefix("court of appeals for the ")
     yield short
     for number, word in enumerate(_ORDINALS, 1):
@@ -309,6 +321,8 @@ def _circuit_forms(name: str) -> Iterable[str]:
 
 
 def _district_forms(name: str) -> Iterable[str]:
+    """Yield a recognized district's aliases, ending in its citation form."""
+
     short = name.removeprefix("district court, ")
     if short == name:
         return
@@ -345,6 +359,22 @@ _SCOPING_BUILDERS: Final = {
     "state_supreme": _state_court_forms,
     "state_appellate": _state_court_forms,
 }
+
+
+def _citation_form(court: _Court) -> str:
+    if court.level == "scotus":
+        return ""
+    if court.level in ("circuit", "district"):
+        name = " ".join(court.name.casefold().split())
+        forms = tuple(_SCOPING_BUILDERS[court.level](name))
+        if len(forms) > 1:
+            abbreviation = forms[-1]
+            if abbreviation[0].isdigit():
+                # Citations write the second and third ordinals as 2d and 3d.
+                ordinal = re.sub(r"^([23])(?:nd|rd)$", r"\1d", abbreviation.split()[0])
+                return f"{ordinal} Cir."
+            return abbreviation.title()
+    return court.name
 
 
 def _court_forms(court: _Court) -> Iterable[str]:

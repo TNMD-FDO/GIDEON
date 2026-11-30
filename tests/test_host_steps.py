@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import dockerdaemon, report
+from gideon.host import dockerdaemon, report, sessionhook
 from gideon.host.checks import format_gb
 from gideon.host.cotenants import (
     DOCKER_ACTIVE_ARGV,
@@ -159,6 +159,7 @@ from gideon.host.steps.services import (
     mask_wrapper_text,
     smoke_wrapper_text,
 )
+from gideon.host.steps.session import _DROP_IN, SessionHookStep
 from gideon.host.steps.site_dirs import (
     AGE_IDENTITY_LINE,
     AGE_IDENTITY_MODE,
@@ -545,14 +546,14 @@ class RegistryContract(unittest.TestCase):
             [step.name for step in STEPS[:5]],
             ["platform", "wait-online", "egress-proxy", "host-tools", "gideon-command"],
         )
-        self.assertEqual(len(STEPS), 23)
+        self.assertEqual(len(STEPS), 24)
         self.assertEqual(
             {step.name for step in STEPS if step.gpu_host_only},
             {"nvidia-driver", "nvidia-toolkit"},
         )
         self.assertEqual(
             {step.name for step in STEPS if step.build_box_only},
-            {"kvm", "registry", "gh-runner", "archive-tools"},
+            {"kvm", "registry", "gh-runner", "archive-tools", "session-hook"},
         )
         self.assertTrue(
             {
@@ -561,6 +562,7 @@ class RegistryContract(unittest.TestCase):
         )
         ordered_names = [step.name for step in STEPS]
         self.assertEqual(ordered_names[ordered_names.index("time-sync") + 1], "timezone")
+        self.assertEqual(ordered_names[ordered_names.index("archive-tools") + 1], "session-hook")
 
 
 class PlatformStepTests(unittest.TestCase):
@@ -5660,6 +5662,197 @@ class ArchiveToolsStepTests(unittest.TestCase):
                 self.assertTrue(all(command == self.RCLONE for command, _cwd, _env in host.runs))
 
 
+class SessionHookStepTests(unittest.TestCase):
+    PROGRAM = sessionhook.HOOK_PROGRAM
+    SETTINGS = sessionhook.HOOK_SETTINGS
+    ROOT = sessionhook.MANAGED_SETTINGS_DIR
+    DIRECTORY = str(Path(SETTINGS).parent)
+    SOURCE = Path(sessionhook.__file__).read_text(encoding="utf-8")
+    MODES = {PROGRAM: 0o755, SETTINGS: 0o644}
+
+    def installed_host(self) -> FakeHost:
+        return FakeHost(
+            files={self.PROGRAM: self.SOURCE, self.SETTINGS: _DROP_IN},
+            stats={
+                self.ROOT: directory_stat(0o755),
+                self.DIRECTORY: directory_stat(0o755),
+                **{path: file_stat(mode, 0, 0) for path, mode in self.MODES.items()},
+            },
+        )
+
+    def test_converged_check_reads_the_directories_program_then_settings(self) -> None:
+        step = SessionHookStep()
+        host = self.installed_host()
+        self.assertFalse(step.needs_site)
+        result = step.check(context(host, no_site=True))
+        self.assertEqual(result.disposition, Disposition.CONVERGED)
+        self.assertIn(self.PROGRAM, result.detail)
+        self.assertIn(self.SETTINGS, result.detail)
+        self.assertEqual(host.calls, [
+            ("stat", self.ROOT), ("stat", self.DIRECTORY),
+            ("read_text", self.PROGRAM), ("stat", self.PROGRAM),
+            ("read_text", self.SETTINGS), ("stat", self.SETTINGS),
+        ])
+
+    def test_a_directory_the_session_user_cannot_enter_is_drift_and_repaired(self) -> None:
+        step = SessionHookStep()
+        for path in (self.ROOT, self.DIRECTORY):
+            for case, details in (
+                ("root-only", directory_stat(0o700)),
+                ("owner", directory_stat(0o755, 1000, 0)),
+                ("group", directory_stat(0o755, 0, 1000)),
+            ):
+                with self.subTest(path=path, case=case):
+                    host = self.installed_host()
+                    host.stats[path] = details
+                    ctx = context(host, no_site=True)
+                    result = step.check(ctx)
+                    self.assertEqual(result.disposition, Disposition.DRIFT)
+                    self.assertIn(path, result.detail)
+                    self.assertIn(path, result.fix)
+                    self.assertIn("re-run provision", result.fix)
+                    step.apply(ctx)
+                    self.assertEqual(host.write_modes, [])
+                    self.assertIn(("chmod", (path, 0o755)), host.calls)
+                    self.assertIn(("chown", (path, 0, 0)), host.calls)
+
+    def test_a_directory_path_holding_another_file_is_unfixable(self) -> None:
+        step = SessionHookStep()
+        host = self.installed_host()
+        host.stats[self.DIRECTORY] = file_stat(0o755, 0, 0)
+        ctx = context(host, no_site=True)
+        result = step.check(ctx)
+        self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+        self.assertIn(f"{self.DIRECTORY} is not a directory", result.detail)
+        with self.assertRaises(StepFailure):
+            step.apply(ctx)
+        self.assertEqual(host.write_modes, [])
+
+    def test_file_drift_reports_the_path_and_fix(self) -> None:
+        step = SessionHookStep()
+        for path, mode in self.MODES.items():
+            for case in ("absent", "content", "mode", "owner", "group"):
+                with self.subTest(path=path, case=case):
+                    host = self.installed_host()
+                    if case == "absent":
+                        del host.files[path]
+                        del host.stats[path]
+                    elif case == "content":
+                        host.files[path] = "fictitious stale content\n"
+                    elif case == "mode":
+                        host.stats[path] = file_stat(0o600, 0, 0)
+                    elif case == "owner":
+                        host.stats[path] = file_stat(mode, 1000, 0)
+                    else:
+                        host.stats[path] = file_stat(mode, 0, 1000)
+
+                    result = step.check(context(host, no_site=True))
+                    self.assertEqual(result.disposition, Disposition.DRIFT)
+                    self.assertIn(path, result.detail)
+                    self.assertIn(path, result.fix)
+                    self.assertIn("re-run provision", result.fix)
+
+    def test_unreadable_file_is_unfixable(self) -> None:
+        step = SessionHookStep()
+        for path in self.MODES:
+            for operation in ("read_text", "stat"):
+                with self.subTest(path=path, operation=operation):
+                    host = self.installed_host()
+                    original = getattr(host, operation)
+
+                    def unreadable(candidate: PathLike, target: str = path, read=original) -> object:
+                        if os.fspath(candidate) == target:
+                            raise PermissionError("fictitious unreadable file")
+                        return read(candidate)
+
+                    with patch.object(host, operation, side_effect=unreadable):
+                        result = step.check(context(host, no_site=True))
+                    self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                    self.assertIn(path, result.detail)
+                    self.assertIn("fictitious unreadable file", result.detail)
+                    self.assertIn("re-run provision", result.fix)
+
+    def test_unreadable_settings_prevent_apply_even_with_a_missing_program(self) -> None:
+        step = SessionHookStep()
+        host = self.installed_host()
+        del host.files[self.PROGRAM]
+        del host.stats[self.PROGRAM]
+        read = host.read_text
+
+        def read_text(path: PathLike) -> str:
+            if os.fspath(path) == self.SETTINGS:
+                raise PermissionError("fictitious unreadable settings")
+            return read(path)
+
+        ctx = context(host, no_site=True)
+        with patch.object(host, "read_text", side_effect=read_text):
+            self.assertEqual(step.check(ctx).disposition, Disposition.UNFIXABLE)
+            with self.assertRaises(StepFailure) as refused:
+                step.apply(ctx)
+        self.assertIn(self.SETTINGS, refused.exception.detail)
+        self.assertIn("re-run provision", refused.exception.fix)
+        self.assertEqual(host.write_modes, [])
+
+    def test_apply_installs_the_program_before_the_managed_drop_in(self) -> None:
+        host = FakeHost()
+        announcement = SessionHookStep().apply(context(host, no_site=True))
+        self.assertEqual(host.files[self.PROGRAM], self.SOURCE)
+        self.assertEqual(host.write_modes, list(self.MODES.items()))
+        drop_in = host.files[self.SETTINGS]
+        self.assertEqual(json.loads(drop_in), {
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{
+                        "type": "command",
+                        "command": self.PROGRAM,
+                        "args": [],
+                        "onFailure": "block",
+                        "timeout": 10,
+                    }],
+                }],
+            },
+        })
+        self.assertEqual([call for call in host.calls if call[0] not in {"stat", "read_text"}], [
+            ("mkdir", (self.ROOT, 0o755, True, True)),
+            ("chmod", (self.ROOT, 0o755)), ("chown", (self.ROOT, 0, 0)),
+            ("mkdir", (self.DIRECTORY, 0o755, True, True)),
+            ("chmod", (self.DIRECTORY, 0o755)), ("chown", (self.DIRECTORY, 0, 0)),
+            ("write_text", (self.PROGRAM, self.SOURCE)),
+            ("chmod", (self.PROGRAM, 0o755)), ("chown", (self.PROGRAM, 0, 0)),
+            ("write_text", (self.SETTINGS, drop_in)),
+            ("chmod", (self.SETTINGS, 0o644)), ("chown", (self.SETTINGS, 0, 0)),
+        ])
+        assert announcement is not None
+        self.assertIn("The session fence is installed", announcement)
+        self.assertIn(f"sudo rm {self.SETTINGS}", announcement)
+
+    def test_apply_repairs_only_the_drifting_file_then_converges(self) -> None:
+        step = SessionHookStep()
+        for path, mode in self.MODES.items():
+            with self.subTest(path=path):
+                host = self.installed_host()
+                host.files[path] = "fictitious stale content\n"
+                ctx = context(host, no_site=True)
+                step.apply(ctx)
+                self.assertEqual(host.write_modes, [(path, mode)])
+                self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+                host.calls.clear()
+                self.assertIsNone(step.apply(ctx))
+                self.assertTrue(all(operation in {"read_text", "stat"} for operation, _ in host.calls))
+
+    def test_runner_skips_the_session_hook_off_the_build_box(self) -> None:
+        host = FakeHost(files={str(path): path.read_text(encoding="utf-8") for path in (LOCK, MODELS)})
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = run_provision(object(), host=host, lock_path=LOCK, steps=[SessionHookStep()])
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertIn("session-hook: skipped", stdout.getvalue())
+        self.assertNotIn(("read_text", self.PROGRAM), host.calls)
+        self.assertNotIn(("read_text", self.SETTINGS), host.calls)
+        self.assertEqual(host.write_modes, [])
+
+
 class AgeRecipientStepTests(unittest.TestCase):
     RECIPIENT = "age1" + "a" * 58
     IDENTITY = "AGE-SECRET-KEY-1" + "a" * 58
@@ -6431,9 +6624,16 @@ class ServiceStepTests(unittest.TestCase):
             self.assertNotIn("sh -c", rule)
 
     def test_runner_wrapper_truth_table_reports_each_kind_of_drift(self) -> None:
+        details = {
+            "absent": "is missing",
+            "content": "differs from the release's wrapper",
+            "mode": "has mode 0644, expected 0755",
+            "owner": "is owned by 1000:0, expected root:root",
+            "group": "is owned by 0:1000, expected root:root",
+        }
         for wrapper_path in (MASK_WRAPPER_PATH, SMOKE_WRAPPER_PATH):
             path = str(wrapper_path)
-            for case in ("absent", "content", "mode", "owner", "group"):
+            for case, detail in details.items():
                 with self.subTest(path=path, case=case):
                     host = self._runner_host(registered="off", service=True)
                     if case == "absent":
@@ -6453,7 +6653,7 @@ class ServiceStepTests(unittest.TestCase):
                     self.assertEqual(result.disposition, Disposition.DRIFT)
                     self.assertIn(path, result.detail)
                     self.assertIn(path, result.fix)
-                    self.assertIn(f"{wrapper_path.name}:", result.detail)
+                    self.assertIn(f"{wrapper_path.name}: {path} {detail}", result.detail)
 
     def test_runner_unreadable_wrapper_is_unfixable(self) -> None:
         for wrapper_path in (MASK_WRAPPER_PATH, SMOKE_WRAPPER_PATH):
@@ -6980,6 +7180,7 @@ class BaselineCheckPass(unittest.TestCase):
             "registry": Disposition.DRIFT,
             "gh-runner": Disposition.DRIFT,
             "archive-tools": Disposition.DRIFT,
+            "session-hook": Disposition.DRIFT,
         }
         host = baseline_host()
         for step in STEPS:

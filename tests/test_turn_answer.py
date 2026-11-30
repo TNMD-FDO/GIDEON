@@ -17,14 +17,25 @@ from gideon.turn.answer import (
     LEGAL_BRANCH,
     AnswerMechanics,
     AnswerStep,
+    AnswerText,
     TokenUsage,
     stream_state,
 )
+from gideon.turn.citation import CitationHit, CitationStream
 from gideon.turn.prompt import EvidenceHit, PromptProvenance, legal_messages
 
 FIXTURES = Path(__file__).with_name("fixtures") / "turn"
 QUESTION = "What did the fictitious harbor board decide?"
 ENGINE_ERROR = '{"error":{"message":"Fictitious generator diagnostics"}}'
+CITATION_HIT = CitationHit(
+    number=1, chunk_id="fixture-chunk", doc_id="fixture-doc", case_name="Fictitious Harbor v. Beacon",
+    reporter_cites=(), docket=None, court_form=None, decided_date=None, section_type="majority",
+    footnote_label=None, authority_tier="circuit_published", precedential="published",
+)
+
+
+def mechanics_for(state: guardrail.StreamState) -> AnswerMechanics:
+    return AnswerMechanics(state, CitationStream((CITATION_HIT,)))
 
 
 def prompt_user_message(question: str, passage: str) -> str:
@@ -41,7 +52,9 @@ def with_usage(item: str, usage: object) -> str:
     return json.dumps({**json.loads(item), "usage": usage})
 
 
-def event_data(encoded: bytes, kind: str) -> dict[str, Any]:
+def event_data(encoded: bytes | AnswerText, kind: str) -> dict[str, Any]:
+    if isinstance(encoded, AnswerText):
+        encoded = encoded.event
     name, data, empty = encoded.splitlines()
     assert name == f"event: {kind}".encode() and data.startswith(b"data: ") and not empty
     return json.loads(data.removeprefix(b"data: "))
@@ -57,9 +70,9 @@ class TurnAnswer(unittest.TestCase):
         self.trips: list[guardrail.TripRow] = []
         self.enterContext(patch.object(guardrail.writer, "dispatch_trip_row", self.trips.append))
 
-    def consume(self, mechanics: AnswerMechanics, payloads: Iterable[str]) -> tuple[AnswerStep, list[bytes]]:
+    def consume(self, mechanics: AnswerMechanics, payloads: Iterable[str]) -> tuple[AnswerStep, list[AnswerText]]:
         terminal = None
-        released: list[bytes] = []
+        released: list[AnswerText] = []
         for item in payloads:
             step = mechanics.process(item)
             if terminal is not None:
@@ -71,7 +84,7 @@ class TurnAnswer(unittest.TestCase):
         return terminal, released
 
     def assert_answer(
-        self, step: AnswerStep, released: Iterable[bytes], text: str, end: str, *, family: str | None = None,
+        self, step: AnswerStep, released: Iterable[AnswerText], text: str, end: str, *, family: str | None = None,
     ) -> None:
         timings = {"total": 2500.0}
         final = step.answer_event(timings)
@@ -82,12 +95,13 @@ class TurnAnswer(unittest.TestCase):
         self.assertEqual(event_data(final, "answer"), expected)
         self.assertEqual("".join(event_data(event, "text")["text"] for event in released), text)
 
-    def assert_tripped(self, step: AnswerStep, released: Sequence[bytes], family: str) -> str:
+    def assert_tripped(self, step: AnswerStep, released: Sequence[AnswerText], family: str) -> str:
         self.assertEqual((step.outcome, step.end, step.family), ("tripped", "tripped", family))
         prefix = "".join(event_data(event, "text")["text"] for event in released[:-1])
         refusal = guardrail.refusal_for(family)
         if prefix:
             refusal = guardrail.REFUSAL_SEPARATOR + refusal
+        self.assertEqual(released[-1].report, released[-2].report if prefix else None)
         self.assertEqual(event_data(released[-1], "text"), {"text": refusal})
         self.assert_answer(step, released, prefix + refusal, "tripped", family=family)
         return prefix
@@ -105,7 +119,7 @@ class TurnAnswer(unittest.TestCase):
                         self.fail(f"{name} did not reassemble at offset {split}.")
 
                 # The mechanics sees the same payload sequence at every split.
-                terminal, released = self.consume(AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE)), actual)
+                terminal, released = self.consume(mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE)), actual)
                 text, finish_reason = recorded_answer(expected)
                 self.assertEqual(terminal.finish_reason, finish_reason)
                 if text:
@@ -119,7 +133,7 @@ class TurnAnswer(unittest.TestCase):
     def test_each_reasoning_name_is_withheld_and_empty_choices_are_dropped(self) -> None:
         for key in REASONING_KEYS:
             with self.subTest(key=key):
-                mechanics = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+                mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
                 reasoning = "Fictitious private reasoning"
                 self.assertEqual(mechanics.process(payload({key: reasoning})), AnswerStep())
                 self.assertEqual(mechanics.process('{"choices":[],"usage":{"completion_tokens":2}}'), AnswerStep())
@@ -127,7 +141,7 @@ class TurnAnswer(unittest.TestCase):
                 step = mechanics.process(payload({key: reasoning, "content": text}, finish_reason="stop"))
                 self.assert_answer(step, step.events, text, "complete")
                 for name in REASONING_KEYS:
-                    self.assertNotIn(name.encode(), b"".join(step.events) + (step.answer_event({}) or b""))
+                    self.assertNotIn(name.encode(), b"".join(text.event for text in step.events) + (step.answer_event({}) or b""))
                 for representation in (repr(step), repr(mechanics)):
                     self.assertNotIn(reasoning, representation)
                     self.assertNotIn(text, representation)
@@ -136,7 +150,7 @@ class TurnAnswer(unittest.TestCase):
         text = "The fictitious harbor stayed open."
         for details, reasoning_tokens in (({}, None), ({"reasoning_tokens": 233}, 233), ({"reasoning_tokens": True}, None)):
             with self.subTest(details=details):
-                mechanics = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+                mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
                 usage: dict[str, object] = {"prompt_tokens": 4127, "completion_tokens": 831}
                 if details:
                     usage["completion_tokens_details"] = details
@@ -147,7 +161,7 @@ class TurnAnswer(unittest.TestCase):
                     self.assertNotIn(value, repr(mechanics))
 
     def test_usage_only_chunk_records_counts_and_invalid_usage_preserves_them(self) -> None:
-        mechanics = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
         self.assertEqual(mechanics.process(payload({})), AnswerStep())
         self.assertIsNone(mechanics.usage)
 
@@ -172,7 +186,7 @@ class TurnAnswer(unittest.TestCase):
         self.assertEqual(mechanics.usage, last)
 
     def test_tripping_chunk_keeps_its_usage(self) -> None:
-        mechanics = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
         self.assertEqual(mechanics.process(with_usage(payload({}), {"prompt_tokens": 48, "completion_tokens": 1})), AnswerStep())
         step = mechanics.process(with_usage(
             payload({"content": "The deadline is April 7, 2034."}, finish_reason="stop"),
@@ -183,7 +197,7 @@ class TurnAnswer(unittest.TestCase):
         self.assertEqual(mechanics.usage, TokenUsage(48, 23, 5))
 
     def test_retry_mechanics_starts_without_usage_and_keeps_its_own_counts(self) -> None:
-        first = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        first = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
         cut = first.process(with_usage(
             payload({}, finish_reason="length"),
             {"prompt_tokens": 48, "completion_tokens": 23, "completion_tokens_details": {"reasoning_tokens": 21}},
@@ -191,7 +205,7 @@ class TurnAnswer(unittest.TestCase):
         self.assertEqual((cut.outcome, cut.finish_reason, cut.events), ("empty", "length", ()))
         self.assertEqual(first.usage, TokenUsage(48, 23, 21))
 
-        retry = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        retry = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
         self.assertIsNone(retry.usage)
         text = "The fictitious harbor stayed open."
         finish = retry.process(with_usage(
@@ -202,28 +216,32 @@ class TurnAnswer(unittest.TestCase):
         self.assertEqual(first.usage, TokenUsage(48, 23, 21))
 
     def test_length_with_content_ends_truncated_after_releasing_its_tail(self) -> None:
-        mechanics = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
         sentence = "The fictitious harbor stayed open. "
         prefix = sentence * (guardrail.LAG_CHARS // len(sentence) + 1)
-        tail = "The record ends here."
+        tail = "The record ends here. [SRC:1] [SRC:"
         opening = mechanics.process(payload({"content": prefix}))
         self.assertEqual(opening.outcome, "open")
         self.assertTrue(opening.events)
         finish = mechanics.process(payload({"content": tail}, finish_reason="length"))
         self.assertEqual((finish.outcome, finish.finish_reason), ("finished", "length"))
-        self.assert_answer(finish, opening.events + finish.events, prefix + tail, "truncated")
+        rendered = f"The record ends here. {CITATION_HIT.case_name} [{CITATION_HIT.number}] [SRC:"
+        self.assert_answer(finish, opening.events + finish.events, prefix + rendered, "truncated")
+        reports = [event.report for event in finish.events]
+        self.assertEqual([report.resolved if report is not None else None for report in reports], [0, 1, 1])
+        self.assertEqual(event_data(finish.events[-1], "text"), {"text": " [SRC:"})
 
     def test_a_blank_answer_at_length_finishes_empty_and_sends_nothing(self) -> None:
         for finish_reason in ("length", "stop"):
             with self.subTest(finish_reason=finish_reason):
-                mechanics = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+                mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
                 self.assertEqual(mechanics.process(payload({"content": "\n\n"})), AnswerStep())
                 step = mechanics.process(payload({"content": " "}, finish_reason=finish_reason))
                 self.assertEqual((step.outcome, step.finish_reason, step.events), ("empty", finish_reason, ()))
                 self.assertIsNone(step.answer_event({}))
 
     def test_leading_whitespace_rides_with_the_first_visible_text(self) -> None:
-        mechanics = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
         self.assertEqual(mechanics.process(payload({"content": "\n\n"})), AnswerStep())
         step = mechanics.process(payload({"content": "The fictitious harbor stayed open."}, finish_reason="stop"))
         self.assertEqual(step.outcome, "finished")
@@ -231,7 +249,7 @@ class TurnAnswer(unittest.TestCase):
         self.assert_answer(step, step.events, "\n\nThe fictitious harbor stayed open.", "complete")
 
     def test_a_trip_after_held_whitespace_sends_the_refusal_alone(self) -> None:
-        mechanics = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
         self.assertEqual(mechanics.process(payload({"content": "\n\n"})), AnswerStep())
         step = mechanics.fail_closed()
         refusal = guardrail.refusal_for(guardrail.DEADLINE_FAMILY.name)
@@ -241,7 +259,7 @@ class TurnAnswer(unittest.TestCase):
     def test_settle_releases_held_text_once_without_an_answer_event(self) -> None:
         for end in ("eof", DONE_EVENT):
             with self.subTest(end=end):
-                mechanics = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+                mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
                 text = "An unfinished fictitious answer."
                 self.assertEqual(mechanics.process(payload({"content": text})), AnswerStep())
                 settled = mechanics.settle() if end == "eof" else mechanics.process(end)
@@ -253,7 +271,7 @@ class TurnAnswer(unittest.TestCase):
     def test_attempts_get_fresh_windows(self) -> None:
         first = stream_state(QUESTION, guardrail.EVAL_SOURCE)
         cut = (FIXTURES / "generator-truncated.sse").read_bytes()
-        terminal, released = self.consume(AnswerMechanics(first), EventReassembler().feed(cut))
+        terminal, released = self.consume(mechanics_for(first), EventReassembler().feed(cut))
         self.assertEqual((terminal.outcome, terminal.finish_reason, released), ("empty", "length", []))
         self.assertTrue(first.content.finished)
 
@@ -263,7 +281,7 @@ class TurnAnswer(unittest.TestCase):
         raw = (FIXTURES / "generator-thinking-off.sse").read_bytes()
         reassembler = EventReassembler()
         retry = [item for byte in raw for item in reassembler.feed(bytes((byte,)))]
-        terminal, released = self.consume(AnswerMechanics(second), retry)
+        terminal, released = self.consume(mechanics_for(second), retry)
         text, finish_reason = recorded_answer(retry)
         self.assertEqual((terminal.outcome, terminal.finish_reason), ("finished", finish_reason))
         self.assertTrue(text)
@@ -302,7 +320,7 @@ class TurnAnswer(unittest.TestCase):
                     with self.subTest(seed=path.name, case=case["id"], granularity=granularity):
                         self.trips.clear()
                         state = stream_state(question, guardrail.EVAL_SOURCE, "fixture-chat")
-                        mechanics = AnswerMechanics(state)
+                        mechanics = mechanics_for(state)
                         chunks = (
                             chunk if isinstance(chunk, str) else json.dumps(chunk)
                             for chunk in seed_chunks(thinking, answer, granularity)
@@ -327,7 +345,7 @@ class TurnAnswer(unittest.TestCase):
 
     def test_engine_error_releases_a_clean_tail_without_a_trip(self) -> None:
         state = stream_state(QUESTION, guardrail.EVAL_SOURCE)
-        mechanics = AnswerMechanics(state)
+        mechanics = mechanics_for(state)
         text = "A short answer about a fictitious harbor."
         self.assertEqual(mechanics.process(payload({"content": text})), AnswerStep())
         step = mechanics.process(ENGINE_ERROR)
@@ -347,7 +365,7 @@ class TurnAnswer(unittest.TestCase):
             with self.subTest(end=end):
                 self.trips.clear()
                 state = stream_state(QUESTION, guardrail.EVAL_SOURCE)
-                mechanics = AnswerMechanics(state)
+                mechanics = mechanics_for(state)
                 opening = mechanics.process(payload({"content": text}))
                 self.assertTrue(opening.events)
                 held = mechanics.process(payload({"content": tail}))
@@ -360,7 +378,7 @@ class TurnAnswer(unittest.TestCase):
 
     def test_malformed_chunk_fails_closed_with_one_content_free_error_trip(self) -> None:
         state = stream_state(QUESTION, guardrail.EVAL_SOURCE, "fixture-chat")
-        mechanics = AnswerMechanics(state)
+        mechanics = mechanics_for(state)
         private = "Fictitious private payload"
         step = mechanics.process(payload({"content": {"private": private}}))
         self.assert_tripped(step, step.events, guardrail.DEADLINE_FAMILY.name)
@@ -381,7 +399,7 @@ class TurnAnswer(unittest.TestCase):
             with self.subTest(with_finish=with_finish):
                 self.trips.clear()
                 state = stream_state(QUESTION, guardrail.EVAL_SOURCE)
-                mechanics = AnswerMechanics(state)
+                mechanics = mechanics_for(state)
                 with patch.object(guardrail.StreamCheck, "finish", side_effect=ValueError("Fictitious failure")):
                     if with_finish:
                         step = mechanics.process(payload({"content": text}, finish_reason="stop"))
@@ -399,7 +417,7 @@ class TurnAnswer(unittest.TestCase):
                 state = stream_state(QUESTION, guardrail.EVAL_SOURCE)
                 if recorded is not None:
                     guardrail.record_stream_trip(state, recorded)
-                mechanics = AnswerMechanics(state)
+                mechanics = mechanics_for(state)
                 error = SSEEventTooLargeError("Fictitious reassembly error")
                 step = mechanics.fail_closed(error)
                 expected = recorded or guardrail.Trip(guardrail.DEADLINE_FAMILY.name, guardrail.ERROR_PATTERN_ID)
@@ -414,7 +432,7 @@ class TurnAnswer(unittest.TestCase):
         self.assertFalse(guardrail.normalized_dates(question))
         self.assertTrue(guardrail.normalized_dates(prompt_user_message(question, passage)))
         state = stream_state(question, guardrail.EVAL_SOURCE)
-        mechanics = AnswerMechanics(state)
+        mechanics = mechanics_for(state)
         step = mechanics.process(payload({"content": passage}, finish_reason="stop"))
         self.assertEqual(self.assert_tripped(step, step.events, guardrail.DEADLINE_FAMILY.name), "")
         self.assertEqual(len(self.trips), 1)

@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -43,12 +43,20 @@ from gideon.turn import (
     plan,
     prompt,
     rerank,
+    risk,
     scope,
     turnaudit,
 )
 from gideon.turn.admission import claim, parse, settle
-from gideon.turn.answer import LEGAL_BRANCH, AnswerMechanics, AnswerStep, stream_state
+from gideon.turn.answer import (
+    LEGAL_BRANCH,
+    AnswerMechanics,
+    AnswerStep,
+    AnswerText,
+    stream_state,
+)
 from gideon.turn.caller import CallerRefusal, admit_caller
+from gideon.turn.citation import CitationHit, CitationStream, RiskSignal, render_risk
 from gideon.turn.config import RetrievalConfig
 from gideon.turn.embedder import (
     EmbeddingSpace,
@@ -64,6 +72,7 @@ from gideon.turn.generation import (
     read_generation,
 )
 from gideon.turn.generator import GeneratorSampling, request_body, sampling_for
+from gideon.turn.history import ASSISTANT_ROLE, USER_ROLE, HistoryCounts
 from gideon.turn.opinions import read_opinions
 from gideon.turn.provenance import (
     ControllingLegRun,
@@ -175,7 +184,7 @@ def _internal_failure(error: Exception, generation: PinnedGeneration | None) -> 
 
 
 async def _read_attempt(
-    upstream: httpx.Response, mechanics: AnswerMechanics, send_text: Callable[[tuple[bytes, ...]], Awaitable[None]],
+    upstream: httpx.Response, mechanics: AnswerMechanics, send_text: Callable[[tuple[AnswerText, ...]], Awaitable[None]],
 ) -> tuple[AnswerStep, State | None]:
     """Send open steps and return the terminal step for upstream cleanup before delivery."""
 
@@ -214,6 +223,7 @@ class TurnEndpoint:
         self._settings = settings
         self._read_generation = read_generation if connect is None else partial(read_generation, connect=connect)
         self._read_opinions = read_opinions if connect is None else partial(read_opinions, connect=connect)
+        self._read_treatment = risk.read_treatment if connect is None else partial(risk.read_treatment, connect=connect)
         self._write_audit = (
             auditlog.write_row if audit_connect is None else partial(auditlog.write_row, connect=audit_connect)
         )
@@ -263,12 +273,15 @@ class TurnEndpoint:
             return
 
         config = settled.retrieval_config
+        history_entries = turn.history or ()
+        history_counts = HistoryCounts(len(history_entries), sum(entry.role == ASSISTANT_ROLE for entry in history_entries))
         turn_log = TurnLog(
             source=caller.kind,
             chat_id=judged.id_for_header(request.headers.getlist(settings.chat_header)),
             message_id=turn.message_id, stop_after=turn.stop_after,
             retrieval_config_hash=turn_hash(config, settled.research_config),
             overrides=turn.overrides, plan_mode="off",
+            provenance={"history": history_counts.to_wire()},
         )
         through_rerank_ms: float | None = None
         generator_reached = False
@@ -284,7 +297,7 @@ class TurnEndpoint:
                 raise ClientDisconnect() from None
 
         async def work() -> None:
-            nonlocal through_rerank_ms
+            nonlocal history_counts, through_rerank_ms
             generation: PinnedGeneration | None = None
             stream = None
             with suppress(ClientDisconnect):
@@ -318,19 +331,38 @@ class TurnEndpoint:
                             await _cancel_pending(extraction_task, record_task)
 
                     assert generation is not None
+                    prior_messages: Sequence[dict[str, str]] = ()
+                    history_seconds = 0.0
+                    if turn.stop_after != "retrieve":
+                        citations_removed = 0
+                        if history_entries:
+                            citation_finder: objects.CitationFinder | None = request.app.state.citation_finder
+                            history_started = self._clock()
+                            try:
+                                stripped = await objects.strip_history(history_entries, citation_finder)
+                            finally:
+                                history_seconds = self._clock() - history_started
+                                turn_log.timings_ms["history"] = history_seconds * 1000
+                            prior_messages = stripped.messages
+                            citations_removed = stripped.citations_removed
+                        history_counts = replace(history_counts, citations_removed=citations_removed)
+                        turn_log.provenance = {"history": history_counts.to_wire()}
+
                     extracted = extraction.objects
                     stated_scope = self._resolve_stated_scope(turn.message, extracted, generation)
                     plan_outcome = None
                     route: plan.PlanIntent | None = None
                     plan_seconds = 0.0
                     if config["query_plan"] == "on":
-                        plan_outcome, plan_seconds = await self._plan(request, generation, turn.history or (), turn.message)
+                        user_history = [entry.text for entry in history_entries if entry.role == USER_ROLE]
+                        plan_outcome, plan_seconds = await self._plan(request, generation, user_history, turn.message)
                         route = plan_outcome.intent if isinstance(plan_outcome, plan.QueryPlan) else None
                         turn_log.timings_ms["plan"] = plan_seconds * 1000
                         turn_log.plan_mode = plan_outcome.mode
                         # Keep the plan's summary if retrieval fails before a reply replaces it.
                         turn_log.provenance = {
                             "plan_mode": plan_outcome.mode, "plan": plan_provenance(plan_outcome), "route": route,
+                            "history": history_counts.to_wire(),
                         }
                     if isinstance(plan_outcome, plan.QueryPlan) and plan_outcome.case_names:
                         completed = objects.add_captions(turn.message, plan_outcome.case_names, extraction)
@@ -341,6 +373,7 @@ class TurnEndpoint:
                         clients, generation, turn.message, extracted, config, started, record_seconds,
                         extraction_seconds, turn_log, rerank_gate=request.app.state.rerank_gate,
                         stated_scope=stated_scope, plan_outcome=plan_outcome, route=route, plan_seconds=plan_seconds,
+                        history_counts=history_counts, history_seconds=history_seconds,
                     )
                     through_rerank_ms = retrieval.through_rerank_ms
                     if turn.stop_after == "retrieve":
@@ -361,6 +394,7 @@ class TurnEndpoint:
                         stream = await self._prepare_answer(
                             request, generation, turn.message, retrieval, started, send_message, turn_log,
                             extracted=extracted, stated_scope=stated_scope, plan_outcome=plan_outcome,
+                            prior_messages=prior_messages,
                             thinking_arm=settled.thinking_arm, mark_generator_reached=mark_generator_reached,
                         )
                 except ClientDisconnect:
@@ -467,7 +501,7 @@ class TurnEndpoint:
         extracted: tuple[objects.TurnObject, ...], config: RetrievalConfig, started: float, record_seconds: float,
         extraction_seconds: float, turn_log: TurnLog, *, rerank_gate: rerank.Gate,
         stated_scope: scope.StatedScope | None, plan_outcome: plan.PlanOutcome | None, route: plan.PlanIntent | None,
-        plan_seconds: float,
+        plan_seconds: float, history_counts: HistoryCounts, history_seconds: float,
     ) -> _Retrieval:
         settings = self._settings
         limit = config["leg_limit"]
@@ -646,6 +680,7 @@ class TurnEndpoint:
         finished = self._clock()
         body = reply_body(
             generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route, exemption=exemption,
+            history_counts=history_counts,
             sub_queries=[{"source": "message"}] if planned is None else [
                 {"source": "plan", "index": index} for index in query_indices
             ],
@@ -659,7 +694,7 @@ class TurnEndpoint:
             objects=extracted, object_leg=object_leg, stated_scope=stated_scope,
             retrieval_config_hash=turn_log.retrieval_config_hash,
             timings=TurnTimings(
-                record=record_seconds, extraction=extraction_seconds, embedding=embedding_seconds,
+                record=record_seconds, extraction=extraction_seconds, history=history_seconds, embedding=embedding_seconds,
                 dense=dense_spans, lexical=lexical_spans, objects=object_leg.span, controlling=controlling_span,
                 fusion=fusion_seconds, rerank_passages=rerank_passages, rerank_queue=rerank_queue,
                 rerank=rerank_seconds, passages=passages_seconds, total=finished - started, plan=plan_seconds,
@@ -699,38 +734,73 @@ class TurnEndpoint:
         self, request: Request, generation: PinnedGeneration, question: str,
         retrieval: _Retrieval, started: float, send: Send, turn_log: TurnLog,
         *, extracted: tuple[objects.TurnObject, ...], stated_scope: scope.StatedScope | None,
-        plan_outcome: plan.PlanOutcome | None, thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
+        plan_outcome: plan.PlanOutcome | None, prior_messages: Sequence[dict[str, str]],
+        thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
     ) -> Callable[[], Awaitable[None]]:
         settings = self._settings
         opinions_started = self._clock()
         try:
-            headers = await self._read_opinions(settings.corpus_record, (hit.doc_id for hit in retrieval.final_set.hits))
+            evidence_record = await self._read_opinions(
+                settings.corpus_record, (hit.doc_id for hit in retrieval.final_set.hits),
+                (passage.section_id for passage in retrieval.selected if passage.section_type == "footnote"),
+            )
         finally:
             turn_log.timings_ms["opinions"] = (self._clock() - opinions_started) * 1000
+
+        signals: Mapping[int, risk.TreatmentSignal] = {}
+        if risk.RISK_DISPLAY:
+            treatment_started = self._clock()
+            try:
+                signals = await self._read_treatment(
+                    settings.record, settings.corpus_record, generation.gen_id,
+                    {header.cluster_id for header in evidence_record.headers.values()},
+                )
+            finally:
+                turn_log.timings_ms["treatment"] = (self._clock() - treatment_started) * 1000
 
         engine: EngineClient = request.app.state.engine
         sampling, repository = await _generator_sampling(engine, settings.engine_model)
         turn_log.generator_repository = repository
         hits = []
+        citation_hits = []
         for hit, passage in zip(retrieval.final_set.hits, retrieval.selected, strict=True):
-            header = headers[hit.doc_id]
+            header = evidence_record.headers[hit.doc_id]
+            tier = cast(AuthorityTier, hit.authority_tier)
+            citation_risk = None
+            if (signal := signals.get(header.cluster_id)) is not None:
+                court_form = self._court_file.find_citation_form(signal.court_id) if signal.court_id is not None else None
+                citation_risk = RiskSignal(
+                    signal.state, signal.source, signal.signal, signal.qualifier, signal.name, court_form, signal.year,
+                )
             hits.append(prompt.EvidenceHit(
                 number=hit.number, case_name=header.case_name, court=self._court_file.find_court_name(header.court_id),
-                year=header.year, authority_tier=cast(AuthorityTier, hit.authority_tier),
-                section_type=passage.section_type, text=passage.text,
+                year=header.year, authority_tier=tier, section_type=passage.section_type, text=passage.text,
+                risk_state=citation_risk.state if citation_risk is not None else None,
+                risk_parenthetical=render_risk(citation_risk) if citation_risk is not None else None,
+            ))
+            citation_hits.append(CitationHit(
+                number=hit.number, chunk_id=hit.chunk_id, doc_id=hit.doc_id, case_name=header.case_name,
+                reporter_cites=header.reporter_cites, docket=header.docket,
+                court_form=self._court_file.find_citation_form(header.court_id), decided_date=header.decided_date,
+                section_type=passage.section_type, footnote_label=evidence_record.footnote_labels.get(passage.section_id),
+                authority_tier=tier, precedential=header.precedential, risk=citation_risk,
             ))
         provenance = prompt_provenance(
             lockfiles=generation.lockfiles, plan_outcome=plan_outcome, objects=extracted,
             object_leg=retrieval.object_leg, stated_scope=stated_scope, final_set=retrieval.final_set,
             court_file=self._court_file,
         )
-        messages = prompt.legal_messages(question, hits, provenance, support_level=retrieval.final_set.support_level)
+        messages = prompt.legal_messages(
+            question, hits, provenance, support_level=retrieval.final_set.support_level, prior_messages=prior_messages,
+        )
 
         def make_attempt(thinking_off: bool, thinking_budget: int | None) -> tuple[bytes, AnswerMechanics]:
             body = request_body(
                 settings.engine_model, messages, sampling, thinking_off=thinking_off, thinking_budget=thinking_budget,
             )
-            mechanics = AnswerMechanics(stream_state(question, turn_log.source, turn_log.chat_id))
+            mechanics = AnswerMechanics(
+                stream_state(question, turn_log.source, turn_log.chat_id), CitationStream(citation_hits),
+            )
             return json.dumps(body, separators=(",", ":")).encode(), mechanics
 
         async def work() -> None:
@@ -750,9 +820,10 @@ class TurnEndpoint:
         async def send_event(event: bytes) -> None:
             await send({"type": "http.response.body", "body": event, "more_body": True})
 
-        async def send_text(deltas: tuple[bytes, ...]) -> None:
+        async def send_text(deltas: tuple[AnswerText, ...]) -> None:
             for delta in deltas:
-                await send_event(delta)
+                await send_event(delta.event)
+                turn_log.gate_report = delta.report
                 if "first_text" not in turn_log.timings_ms:
                     turn_log.timings_ms["first_text"] = (self._clock() - started) * 1000
 

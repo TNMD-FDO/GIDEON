@@ -147,6 +147,7 @@ def create_app(
     record_connect: Connect | None = None,
     audit_connect: Connect | None = None,
     case_extractor: objects.CaseExtractor | None = None,
+    citation_finder: objects.CitationFinder | None = None,
     turn_clock: Callable[[], float] = time.monotonic,
 ) -> Starlette:
     """Build the service application and manage its upstream clients."""
@@ -154,13 +155,20 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: Starlette) -> AsyncIterator[None]:
         extractor = case_extractor
-        if extractor is None:
+        finder = citation_finder
+        if extractor is None or finder is None:
             try:
-                extractor = objects.load_case_extractor()
+                adapter = objects.load_case_adapter()
             except Exception:  # noqa: BLE001 - Legal extraction must never stop service startup.
-                extractor = None
+                adapter = None
+            if adapter is not None:
+                if extractor is None:
+                    extractor = adapter.extractor
+                if finder is None:
+                    finder = adapter.finder
         application.state.case_extractor = extractor
-        if extractor is None:
+        application.state.citation_finder = finder
+        if extractor is None or finder is None:
             _STARTUP_LOG.warning("Could not load gideon.casecite.adapter")
 
         async with AsyncExitStack() as resources:

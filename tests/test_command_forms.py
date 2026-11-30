@@ -24,6 +24,7 @@ ENTRIES = {
     "gideon/host/render/systemd.py": "the unit's ExecStart runs the long form from its WorkingDirectory",
     "gideon/host/render/yamlout.py": "the rendered file's own text names its command",
     "gideon/host/report.py": "the renderer holds the command forms",
+    "gideon/host/sessionhook.py": "the standalone hook gives the operator the installed tables-read command",
     "gideon/host/steps/command.py": "the wrapper's own text and its fallback fix name the command",
     "gideon/host/steps/services.py": "the runner wrappers' own text names the command that writes them",
     "gideon/host/steps/site_dirs.py": "the backup keypair's name is the service account's, not a command",

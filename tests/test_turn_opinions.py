@@ -1,4 +1,4 @@
-"""The turn's opinion-header read, its refusals, and its connection cleanup."""
+"""The turn's opinion and footnote reads, refusals, and connection cleanup."""
 
 import asyncio
 import tempfile
@@ -7,7 +7,7 @@ from datetime import date, datetime
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import anyio
 from psycopg import DataError, OperationalError
@@ -19,7 +19,15 @@ from gideon.turn.states import State, TurnFailure
 
 _DOCUMENT = "fixture-moonbell-opinion"
 _CASE_NAME = "Moonbell v. Cobalt Harbor"
-_ROW = (_DOCUMENT, _CASE_NAME, "fxcourt", date(2099, 3, 4), False)
+_ROW = (
+    _DOCUMENT, _CASE_NAME, "fxcourt", date(2099, 3, 4), False, "99-900", "published", ["999 F.4th 900", "999 F.3d 800"], 99001,
+)
+_SECTION = "fixture-footnote-section"
+_OPINIONS_QUERY = (
+    "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, reporter_cites, cluster_id "
+    "FROM public.opinions WHERE doc_id = ANY(%s)"
+)
+_FOOTNOTES_QUERY = "SELECT section_id, label FROM public.sections WHERE section_id = ANY(%s)"
 
 
 class TurnOpinions(unittest.IsolatedAsyncioTestCase):
@@ -31,32 +39,49 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.connect = AsyncMock(return_value=self.connection)
 
     async def test_one_bound_read_returns_headers_for_distinct_documents(self) -> None:
-        doc_id, name, court, decided, approximate = _ROW
+        doc_id, name, court, decided, approximate, docket, precedential, cites, cluster_id = _ROW
         unnamed, blank = "fixture-unnamed-opinion", "fixture-blank-opinion"
+        other_cluster = cluster_id + 1
         self.cursor.fetchall.return_value = [
-            (blank, "", court, decided, True),
+            (blank, "", court, decided, True, None, "unpublished", [], other_cluster),
             _ROW,
-            (unnamed, None, court, decided, approximate),
+            (unnamed, None, court, decided, approximate, None, "unknown", cites, cluster_id),
         ]
 
-        headers = await read_opinions(self.record, (doc_id, unnamed, doc_id, blank), connect=self.connect)
+        record = await read_opinions(self.record, (doc_id, unnamed, doc_id, blank), (), connect=self.connect)
 
-        self.assertEqual(headers, {
-            doc_id: OpinionHeader(name, court, decided.year),
-            unnamed: OpinionHeader(None, court, decided.year),
-            blank: OpinionHeader(None, court, None),
+        self.assertEqual(record.headers, {
+            doc_id: OpinionHeader(name, court, decided.year, docket, precedential, tuple(cites), decided, cluster_id),
+            unnamed: OpinionHeader(None, court, decided.year, None, "unknown", tuple(cites), decided, cluster_id),
+            blank: OpinionHeader(None, court, None, None, "unpublished", (), None, other_cluster),
         })
-        self.assertNotIn(name, repr(headers))
+        self.assertEqual(record.footnote_labels, {})
+        for value in (name, docket, *cites):
+            self.assertNotIn(value, repr(record))
         self.connect.assert_awaited_once_with(
             host=self.record.host, port=self.record.port, dbname=self.record.database_name,
             user=self.record.role, password=self.record.password_file.read_text(encoding="utf-8").strip(), autocommit=True,
         )
-        self.cursor.execute.assert_awaited_once_with(
-            "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate "
-            "FROM public.opinions WHERE doc_id = ANY(%s)",
-            ([doc_id, unnamed, blank],),
-        )
+        self.cursor.execute.assert_awaited_once_with(_OPINIONS_QUERY, ([doc_id, unnamed, blank],))
         self.cursor.fetchall.assert_awaited_once()
+        self.connection.close.assert_awaited_once()
+
+    async def test_distinct_footnotes_use_a_second_statement_on_the_same_connection(self) -> None:
+        unnumbered = "fixture-unnumbered-section"
+        label = "Fictitious private label"
+        self.cursor.fetchall.side_effect = ([_ROW], [(unnumbered, None), (_SECTION, label)])
+
+        record = await read_opinions(self.record, (_DOCUMENT,), (_SECTION, unnumbered, _SECTION), connect=self.connect)
+
+        self.assertEqual(set(record.headers), {_DOCUMENT})
+        self.assertEqual(record.footnote_labels, {_SECTION: label, unnumbered: None})
+        self.assertNotIn(label, repr(record))
+        self.connect.assert_awaited_once()
+        self.assertEqual(self.cursor.execute.await_args_list, [
+            call(_OPINIONS_QUERY, ([_DOCUMENT],)),
+            call(_FOOTNOTES_QUERY, ([_SECTION, unnumbered],)),
+        ])
+        self.assertEqual(self.cursor.fetchall.await_count, 2)
         self.connection.close.assert_awaited_once()
 
     def assert_refusal(self, failure: TurnFailure, state: State, status: HTTPStatus) -> None:
@@ -69,6 +94,9 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         malformed_fields = (
             (0, 123), (1, 123), (2, None), (2, " "),
             (3, _ROW[3].isoformat()), (3, datetime.combine(_ROW[3], datetime.min.time())), (4, 1),
+            (5, 123), (6, None), (6, "fictitious status"),
+            (7, None), (7, tuple(_ROW[7])), (7, [123]), (7, [""]), (7, ["\t "]),
+            (8, None), (8, str(_ROW[8])), (8, True),
         )
         bad_rows = [(*_ROW[:index], value, *_ROW[index + 1:]) for index, value in malformed_fields]
         row_sets = (
@@ -79,8 +107,36 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.cursor.fetchall.return_value = rows
                 self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
-                    await read_opinions(self.record, (_DOCUMENT,), connect=self.connect)
+                    await read_opinions(self.record, (_DOCUMENT,), (), connect=self.connect)
                 self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
+                self.connection.close.assert_awaited_once()
+
+    async def test_missing_duplicate_extra_and_malformed_footnote_rows_all_refuse(self) -> None:
+        footnote = (_SECTION, "1")
+        for rows in (
+            [], [footnote, footnote], [footnote, ("fixture-extra-section", "2")],
+            [[_SECTION, "1"]], [(_SECTION,)], [(123, "1")], [(_SECTION, 1)],
+        ):
+            with self.subTest(rows=rows):
+                self.cursor.fetchall.side_effect = ([_ROW], rows)
+                self.connection.close.reset_mock()
+                with self.assertRaises(TurnFailure) as caught:
+                    await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), connect=self.connect)
+                self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
+                self.connection.close.assert_awaited_once()
+
+    async def test_footnote_statement_and_decoding_failures_use_the_opinions_word(self) -> None:
+        for execute, rows, state, status in (
+            ((None, OperationalError(_CASE_NAME)), ([_ROW],), State.RECORD_UNAVAILABLE, HTTPStatus.SERVICE_UNAVAILABLE),
+            ((None, None), ([_ROW], DataError(_CASE_NAME)), State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY),
+        ):
+            with self.subTest(state=state):
+                self.cursor.execute.side_effect = execute
+                self.cursor.fetchall.side_effect = rows
+                self.connection.close.reset_mock()
+                with self.assertRaises(TurnFailure) as caught:
+                    await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), connect=self.connect)
+                self.assert_refusal(caught.exception, state, status)
                 self.connection.close.assert_awaited_once()
 
     async def test_failed_connect_or_statement_refuses_with_no_driver_detail(self) -> None:
@@ -88,7 +144,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             with self.subTest(operation=operation):
                 operation.side_effect = OperationalError(_CASE_NAME)
                 with self.assertRaises(TurnFailure) as caught:
-                    await read_opinions(self.record, (_DOCUMENT,), connect=self.connect)
+                    await read_opinions(self.record, (_DOCUMENT,), (), connect=self.connect)
                 self.assert_refusal(caught.exception, State.RECORD_UNAVAILABLE, HTTPStatus.SERVICE_UNAVAILABLE)
                 operation.side_effect = None
         self.connection.close.assert_awaited_once()
@@ -101,18 +157,18 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.record.password_file.write_text(password, encoding="utf-8")
                 with self.assertRaises(TurnFailure) as caught:
-                    await read_opinions(self.record, (_DOCUMENT,), connect=self.connect)
+                    await read_opinions(self.record, (_DOCUMENT,), (), connect=self.connect)
                 self.assert_refusal(caught.exception, State.RECORD_UNAVAILABLE, HTTPStatus.SERVICE_UNAVAILABLE)
         self.connect.assert_not_awaited()
 
     async def test_undecodable_record_data_is_an_invalid_reply(self) -> None:
         self.cursor.fetchall.side_effect = DataError(_CASE_NAME)
         with self.assertRaises(TurnFailure) as caught:
-            await read_opinions(self.record, (_DOCUMENT,), connect=self.connect)
+            await read_opinions(self.record, (_DOCUMENT,), (), connect=self.connect)
         self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
         self.connection.close.assert_awaited_once()
 
-    async def test_deadline_covers_connect_and_statement(self) -> None:
+    async def test_deadline_covers_connect_and_both_statements(self) -> None:
         cancelled: list[bool] = []
 
         async def stall(*args: object, **kwargs: object) -> None:
@@ -121,15 +177,23 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             finally:
                 cancelled.append(self.connection.close.await_count == 1)
 
-        for operation, connected in ((self.connect, False), (self.cursor.execute, True)):
-            with self.subTest(operation=operation):
-                operation.side_effect = stall
+        async def stall_footnotes(query: str, _: object) -> None:
+            if query == _FOOTNOTES_QUERY:
+                await stall()
+
+        self.cursor.fetchall.return_value = [_ROW]
+        for stage, connect, execute, connected in (
+            ("connect", stall, None, False), ("opinions", None, stall, True), ("footnotes", None, stall_footnotes, True),
+        ):
+            with self.subTest(stage=stage):
+                self.connect.side_effect = connect
+                self.cursor.execute.side_effect = execute
+                self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
-                    await read_opinions(self.record, (_DOCUMENT,), connect=self.connect, timeout=0)
+                    await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), connect=self.connect, timeout=0)
                 self.assert_refusal(caught.exception, State.RETRIEVAL_TIMEOUT, HTTPStatus.GATEWAY_TIMEOUT)
                 self.assertEqual(cancelled.pop(), connected)
                 self.assertEqual(self.connection.close.await_count, int(connected))
-                operation.side_effect = None
 
     async def test_disconnect_closes_before_waiting_for_the_driver(self) -> None:
         reading = asyncio.Event()
@@ -151,7 +215,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.cursor.execute.side_effect = stall
         self.connection.close.side_effect = close
         async with anyio.create_task_group() as group:
-            group.start_soon(partial(read_opinions, self.record, (_DOCUMENT,), connect=self.connect))
+            group.start_soon(partial(read_opinions, self.record, (_DOCUMENT,), (), connect=self.connect))
             await reading.wait()
             group.cancel_scope.cancel()
 

@@ -27,8 +27,9 @@ class CallSurface(Enum):
     probes no reader; a runner reports the database refusal if its read fails.
     The stores surface resolves one index generation before the run and probes
     no store.
-    The Research service's ``/turn`` surface alone reaches no engine. A runner
-    whose Research turns generate also names the engine surface.
+    A retrieve-only Research turn reaches no engine while the query plan is
+    off. When the plan is on, the slice registry counts the engine for the run.
+    A runner whose Research turns generate also names the engine surface.
     """
 
     ENGINE = ("engine", True)

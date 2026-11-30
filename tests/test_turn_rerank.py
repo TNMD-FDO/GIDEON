@@ -492,7 +492,8 @@ class RerankGate(unittest.IsolatedAsyncioTestCase):
             async def call() -> None:
                 async with self.gate.seat(5):
                     passage = Passage(
-                        "fixture-chunk", 1, "majority", "Fictitious passage.", doc_id="fixture-opinion", token_count=3,
+                        "fixture-chunk", 1, "majority", "Fictitious passage.",
+                        doc_id="fixture-opinion", section_id="fixture-section", token_count=3,
                     )
                     await rerank.score(client, key_file, QUERY, (passage,))
 
@@ -525,7 +526,8 @@ class RerankClient(unittest.IsolatedAsyncioTestCase):
         self.passages = tuple(
             Passage(
                 f"fixture-chunk-{item['index']}", rank, "majority", item["document"]["text"],
-                doc_id=f"fixture-opinion-{rank}", token_count=len(item["document"]["text"].split()),
+                doc_id=f"fixture-opinion-{rank}", section_id=f"fixture-section-{rank}",
+                token_count=len(item["document"]["text"].split()),
             )
             for rank, item in enumerate(self.reply["results"], start=1)
         )

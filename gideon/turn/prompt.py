@@ -6,7 +6,7 @@ from types import MappingProxyType
 from typing import Final
 
 from gideon.turn import research
-from gideon.turn.history import CitationFinding, HistoryEntry, prior_turn_messages
+from gideon.turn.citation import RiskState
 from gideon.turn.tier import AuthorityTier
 
 CLOSED_BOOK: Final = (
@@ -26,6 +26,12 @@ SENTENCE_KINDS: Final = (
     "A user fact repeats a detail from the user's own messages as given. "
     "Analysis is your own reasoning and names no case, citation, quotation, or figure, except a figure the user "
     "gave. Write no label or mark of a sentence's kind."
+)
+TREATMENT_INSTRUCTION: Final = (
+    "A passage's heading may end with a treatment signal for its case, and the citation shown to the reader carries "
+    "it. State how a case has been treated only by quoting, word for word, a passage whose own text states that "
+    "treatment, and tag that passage. If no passage states it, leave the treatment out. Never state a case's treatment "
+    "from a heading or an earlier message alone, and never assure the reader that a case still stands."
 )
 ARITHMETIC_REFUSAL: Final = (
     "Explain the governing rule or method, including its periods, triggers, tolling, counting rules, rates, "
@@ -49,7 +55,7 @@ def legal_system(support_level: str) -> str:
 
     if support_level not in ("ok", "thin"):
         raise ValueError("unsupported support level for the Legal prompt")
-    parts: tuple[str, ...] = (CLOSED_BOOK, SOURCE_TAGS, SENTENCE_KINDS, ARITHMETIC_REFUSAL)
+    parts: tuple[str, ...] = (CLOSED_BOOK, SOURCE_TAGS, SENTENCE_KINDS, TREATMENT_INSTRUCTION, ARITHMETIC_REFUSAL)
     if support_level == "thin":
         parts += (THIN_SUPPORT,)
     return "\n\n".join(parts)
@@ -120,6 +126,8 @@ class EvidenceHit:
     authority_tier: AuthorityTier
     section_type: str
     text: str = field(repr=False)
+    risk_state: RiskState | None = None
+    risk_parenthetical: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +176,11 @@ def _evidence_block(hits: Sequence[EvidenceHit]) -> str:
         court_year = " ".join(part for part in (hit.court, str(hit.year) if hit.year is not None else None) if part)
         if court_year:
             name += f" ({court_year})"
-        blocks.append(f"[SRC:{hit.number}] {name} | {tier} | {section}\n{hit.text}")
+        heading = f"[SRC:{hit.number}] {name} | {tier} | {section}"
+        if hit.risk_state is not None:
+            treatment = " ".join(part for part in (hit.risk_state, hit.risk_parenthetical) if part)
+            heading += f" | Treatment signal: {treatment}"
+        blocks.append(f"{heading}\n{hit.text}")
     return "\n\n".join(("Evidence", *blocks)) if blocks else ""
 
 
@@ -199,15 +211,14 @@ def _provenance_block(provenance: PromptProvenance) -> str:
 
 def legal_messages(
     question: str, hits: Sequence[EvidenceHit], provenance: PromptProvenance, *, support_level: str,
-    history: Sequence[HistoryEntry] = (), history_findings: Mapping[int, Sequence[CitationFinding]] | None = None,
+    prior_messages: Sequence[dict[str, str]] = (),
 ) -> list[dict[str, str]]:
     """Build the system instruction, prior messages, and the evidence and question."""
 
     system = legal_system(support_level)
-    earlier = prior_turn_messages(history, history_findings if history_findings is not None else {})
     blocks = (_evidence_block(hits), _provenance_block(provenance), f"Question\n{question}")
     return [
         {"role": "system", "content": system},
-        *earlier,
+        *prior_messages,
         {"role": "user", "content": "\n\n".join(block for block in blocks if block)},
     ]

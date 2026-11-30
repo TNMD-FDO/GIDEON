@@ -53,6 +53,18 @@ class Baselines(unittest.TestCase):
         self.assertEqual(baselines.expected_config_hash(None, reranker=False), turn_hash(off))
         self.assertIsInstance(baselines.expected_config_hash({"rerank.stage2": "on"}, reranker=False), Problem)
 
+    def test_query_plan_for_shipped_and_named_baselines(self) -> None:
+        self.assertEqual(baselines.query_plan_on(None), RETRIEVAL_CONFIG["query_plan"] == "on")
+        for name, overrides in baselines.BASELINES.items():
+            with self.subTest(baseline=name):
+                self.assertEqual(baselines.query_plan_on(overrides), overrides["query_plan"] == "on")
+
+    def test_query_plan_accepts_reranker_overrides_and_reads_refused_sets_as_off(self) -> None:
+        plan_on = {"query_plan": "on"}
+        self.assertTrue(baselines.query_plan_on(plan_on))
+        self.assertTrue(baselines.query_plan_on({**plan_on, "rerank.stage2": "on"}))
+        self.assertFalse(baselines.query_plan_on({**plan_on, "fictitious-override": True}))
+
     def test_controlling_reservation_override_is_hashed_with_the_shipped_configuration(self) -> None:
         overrides = {"reservations.controlling": 1}
         self.assertEqual(baselines.expected_config_hash(overrides, reranker=True), turn_hash({**RETRIEVAL_CONFIG, **overrides}))

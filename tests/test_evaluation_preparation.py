@@ -1,20 +1,24 @@
 """Contracts for the evaluation slice registry's call surfaces."""
 
 import ast
+import hashlib
 import inspect
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
 import unittest
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from itertools import combinations
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
 from test_engine_verify import completed, models_text
@@ -33,13 +37,17 @@ from test_evaluation_run import (
 )
 from test_judgments_slice import (
     _assessed_file,
+    _binding,
     _coordinate,
     _fixture,
     _judgments_host,
     _ranked_file,
+    _summary_line,
+    _write_sql,
 )
 
-from gideon.evaluation import baselines, command, sampling
+from gideon import cli
+from gideon.evaluation import baselines, command, rankmetrics2, sampling
 from gideon.evaluation.assessments import (
     ASSESSMENTS_FIX,
     ASSESSMENTS_LABEL,
@@ -48,7 +56,7 @@ from gideon.evaluation.assessments import (
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet
 from gideon.evaluation.rankmetrics import RELEVANT_GRADE
 from gideon.evaluation.results import RunContext, SliceResult
-from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface
+from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface, SliceSpec
 from gideon.host import backuplock, models, report, secrets, stack, weights
 from gideon.host.corpus.lockfile import (
     read_lockfile_directory,
@@ -58,6 +66,8 @@ from gideon.host.corpus.lockfile import (
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.render.engine import GENERATOR, RERANK
 from gideon.host.sysio import ReadBytesHost
+from gideon.turn import config as turn_config
+from gideon.turn.research import turn_hash
 
 _ENGINE_RESEARCH_SURFACES = frozenset({CallSurface.ENGINE, CallSurface.RESEARCH, CallSurface.STORES})
 
@@ -90,7 +100,7 @@ class SliceSurfaces(unittest.TestCase):
             ):
                 replace(spec, surfaces=surfaces)
         surfaces = frozenset({CallSurface.RESEARCH})
-        self.assertEqual(replace(spec, surfaces=surfaces).surfaces, surfaces)
+        self.assertEqual(replace(spec, surfaces=surfaces, door_facts_key="fictitious-door").surfaces, surfaces)
 
     def test_turns_without_the_engine_is_refused_at_construction(self) -> None:
         with self.assertRaisesRegex(ValueError, "turns surface must name the engine surface"):
@@ -108,6 +118,29 @@ class SliceSurfaces(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "accepting --thinking-budget must name the Research surface"):
             replace(SLICE_RUNNERS["extraction"], accepts_thinking_budget=True)
 
+    def test_research_door_fields_require_the_research_surface_and_its_key(self) -> None:
+        with self.assertRaisesRegex(ValueError, "must name a door-facts key"):
+            replace(SLICE_RUNNERS["judgments"], door_facts_key=None)
+        spec = SLICE_RUNNERS["extraction"]
+        with self.assertRaisesRegex(ValueError, "must name the Research surface"):
+            replace(spec, door_facts_key="fictitious-door")
+        with self.assertRaisesRegex(ValueError, "must name the Research surface"):
+            replace(spec, door_definition_id="fictitious-definition@1")
+
+    def test_query_plan_adds_the_engine_only_to_judgments_using_research(self) -> None:
+        judgments = SLICE_RUNNERS["judgments"]
+        for has_ranked, plan_on, expected in (
+            (False, False, frozenset({CallSurface.RESEARCH, CallSurface.STORES})),
+            (False, True, _ENGINE_RESEARCH_SURFACES),
+            (True, False, frozenset({CallSurface.RANKED_FILE, CallSurface.STORES})),
+            (True, True, frozenset({CallSurface.RANKED_FILE, CallSurface.STORES})),
+        ):
+            with self.subTest(has_ranked=has_ranked, plan_on=plan_on):
+                self.assertEqual(judgments.run_surfaces(has_ranked=has_ranked, query_plan_on=plan_on), expected)
+                for name, spec in SLICE_RUNNERS.items():
+                    if name != "judgments":
+                        self.assertEqual(spec.run_surfaces(has_ranked=has_ranked, query_plan_on=plan_on), spec.surfaces, name)
+
     def test_only_the_full_research_qa_slices_accept_a_thinking_budget(self) -> None:
         self.assertEqual(
             {name for name, spec in SLICE_RUNNERS.items() if spec.accepts_thinking_budget},
@@ -123,6 +156,16 @@ class SliceSurfaces(unittest.TestCase):
                 self.assertEqual(changed.surfaces, original.surfaces)
 
 
+def _judgments_with_surfaces(surfaces: frozenset[CallSurface], use_ranked: bool) -> SliceSpec:
+    spec = SLICE_RUNNERS["judgments"]
+    has_research = CallSurface.RESEARCH in surfaces
+    return replace(
+        spec, surfaces=surfaces, accepts_ranked=use_ranked,
+        door_facts_key=spec.door_facts_key if has_research else None,
+        door_definition_id=spec.door_definition_id if has_research else None,
+    )
+
+
 def _admissible_surfaces() -> tuple[tuple[frozenset[CallSurface], bool], ...]:
     """Every admissible set of declared surfaces, with and without the ranked door."""
 
@@ -133,7 +176,7 @@ def _admissible_surfaces() -> tuple[tuple[frozenset[CallSurface], bool], ...]:
             surfaces = frozenset(chosen)
             for use_ranked in (False, True):
                 try:
-                    replace(SLICE_RUNNERS["judgments"], surfaces=surfaces, accepts_ranked=use_ranked)
+                    _judgments_with_surfaces(surfaces, use_ranked)
                 except ValueError:
                     continue
                 admissible.append((surfaces, use_ranked))
@@ -176,7 +219,7 @@ def _invoke_planted(
     target = command.engine.EngineTarget("fictitious-target-profile", "fictitious-model", 1)
     replacement = dict(SLICE_RUNNERS)
     replacement["judgments"] = replace(
-        replacement["judgments"], surfaces=surfaces, runner=run_slice, accepts_ranked=use_ranked,
+        _judgments_with_surfaces(surfaces, use_ranked), runner=run_slice,
     )
     argv = ["eval", "run", "--slice", "judgments", "--stack", stack_name, *flags]
     if generation_name is not None:
@@ -291,13 +334,14 @@ class PreparationRoutes(unittest.TestCase):
                         self.assertNotIn(config, [call.args[0] for call in read.call_args_list])
 
     def test_assessments_reach_the_runner_after_preconditions(self) -> None:
+        host = EvalHost()
         with tempfile.TemporaryDirectory() as directory:
             checkout, (case_id,) = _fixture(directory, {1: RELEVANT_GRADE})
-            ranked_path, _ = _ranked_file(directory, {1: (1,)})
+            ranked_path, ranked_bytes = _ranked_file(directory, {1: (1,)})
             coordinate = _coordinate(1)
-            assessed_path, _ = _assessed_file(directory, ((case_id, coordinate, 0),))
+            assessed_path, assessed_bytes = _assessed_file(directory, ((case_id, coordinate, 0),))
             (code, stdout, stderr), contexts, _ = _invoke_planted(
-                EvalHost(), checkout, ranked_path, SLICE_RUNNERS["judgments"].surfaces,
+                host, checkout, ranked_path, SLICE_RUNNERS["judgments"].surfaces,
                 use_ranked=True,
                 flags=("--assessed", str(assessed_path)),
             )
@@ -310,6 +354,14 @@ class PreparationRoutes(unittest.TestCase):
         ))
         stages = [line.split(":", 1)[0] for line in stdout.splitlines() if ": ok" in line]
         self.assertEqual(stages, ["load", "ranked", "assessed", "preconditions", "run", "record", "gate"])
+        spec = SLICE_RUNNERS["judgments"]
+        self.assertEqual(json.loads(_binding(_write_sql(host), "overrides")), {spec.door_facts_key: {
+            "definition": spec.door_definition_id,
+            "ranked_sha256": hashlib.sha256(ranked_bytes).hexdigest(),
+            "assessed_sha256": hashlib.sha256(assessed_bytes).hexdigest(),
+            "assessed_prompt": FIXTURE_PROMPT,
+            "assessed_model": FIXTURE_MODEL,
+        }})
 
     def test_refused_assessments_stop_before_any_box_preconditions(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -410,6 +462,11 @@ class PreparationRoutes(unittest.TestCase):
                     self.assertIn(f"Fix: Run {command_text}, then retry.", stdout)
 
     def test_every_admissible_surface_set_prepares_context_and_profile(self) -> None:
+        spec = replace(
+            SLICE_RUNNERS["judgments"],
+            door_facts_key="fictitious-door", door_definition_id="fictitious-definition@1",
+        )
+        self.enterContext(patch.dict(SLICE_RUNNERS, {"judgments": spec}))
         with tempfile.TemporaryDirectory() as directory:
             checkout, _ids = _fixture(directory, {1: 3})
             ranked_path, _ranked_bytes = _ranked_file(directory, {1: (1,)})
@@ -421,7 +478,9 @@ class PreparationRoutes(unittest.TestCase):
             profile = lock.profile(site_result.config.hardware_profile)
             assert profile is not None
             reranker = profile.model(RERANK.role) is not None
-            shipped = ((surfaces, use_ranked, None) for surfaces, use_ranked in _admissible_surfaces())
+            admissible = _admissible_surfaces()
+            self.assertEqual(len(admissible), 71)
+            shipped = ((surfaces, use_ranked, None) for surfaces, use_ranked in admissible)
             for surfaces, use_ranked, baseline in (*shipped, (_ENGINE_RESEARCH_SURFACES, False, "off")):
                 with self.subTest(surfaces=surfaces, use_ranked=use_ranked, baseline=baseline):
                     host = EvalHost()
@@ -492,17 +551,14 @@ class PreparationRoutes(unittest.TestCase):
                         else site_result.config.hardware_profile,
                     )
                     if has_research:
-                        overrides_line = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
+                        planted = _judgments_with_surfaces(surfaces, use_ranked)
                         facts: dict[str, object] = {
+                            "definition": planted.door_definition_id,
                             "door": "turn", "config_hash": context.expected_config_hash,
                         }
                         if turn_overrides is not None:
                             facts.update(baseline=baseline, turn_overrides=dict(turn_overrides))
-                        if CallSurface.ENGINE in surfaces:
-                            self.assertEqual(json.loads(read_psql_set(overrides_line, "overrides")), {"research": facts})
-                        else:
-                            self.assertEqual(json.loads(read_psql_set(overrides_line, "overrides"))["judgments"]["config_hash"],
-                                             context.expected_config_hash)
+                        self.assertEqual(json.loads(_binding(sql, "overrides")), {planted.door_facts_key: facts})
                         preconditions, = (line for line in stdout.splitlines() if line.startswith("preconditions:"))
                         self.assertTrue(preconditions.endswith(
                             f", door {command.research_door.TURN_PATH} probed, baseline {baseline or 'shipped'}"
@@ -1055,14 +1111,158 @@ class ResearchPreparation(unittest.TestCase):
         self.profiles = lock.profiles
         profile = lock.profile(config.hardware_profile)
         assert profile is not None
+        self.hardware_profile = config.hardware_profile
+        self.office_timezone = ZoneInfo(config.office.timezone)
         self.production_reranker = profile.model(RERANK.role) is not None
 
-    def run_judgments(self, host: EvalHost, *flags: str) -> tuple[int, str, str]:
+    def run_judgments(self, host: EvalHost, *flags: str, started: datetime = NOW) -> tuple[int, str, str]:
+        kwargs = _run_kwargs(host, checkout=self.checkout, court_path=self.checkout / "courts.yaml")
+        kwargs.update(models_path=self.models_path, clock=lambda: started)
         return _invoke(
             ["eval", "run", "--slice", "judgments", *flags],
-            models_path=self.models_path,
-            **_run_kwargs(host, checkout=self.checkout, court_path=self.checkout / "courts.yaml"),
+            **kwargs,
         )
+
+    @contextmanager
+    def planned_judgments_flags(self, *, use_baseline: bool) -> Iterator[tuple[str, ...]]:
+        shipped = {**turn_config.RETRIEVAL_CONFIG, "query_plan": "off" if use_baseline else "on"}
+        with patch.object(turn_config, "RETRIEVAL_CONFIG", shipped):
+            if use_baseline:
+                name = "fictitious-plan-on"
+                with (
+                    patch.object(baselines, "BASELINES", {**baselines.BASELINES, name: {"query_plan": "on"}}),
+                    patch.object(cli, "BASELINE_CHOICES", (*cli.BASELINE_CHOICES, name)),
+                ):
+                    yield ("--baseline", name)
+            else:
+                yield ()
+
+    def test_planned_judgments_requires_the_window_and_records_a_forced_run(self) -> None:
+        started = datetime(2026, 9, 21, 12, tzinfo=self.office_timezone)
+        spec = SLICE_RUNNERS["judgments"]
+        runner = Mock(return_value=SliceResult(True, "Fictitious judgments report\n", ()))
+        target = command.engine.EngineTarget(self.hardware_profile, "fictitious-model", 1)
+        lock_path = backuplock.ENGINE_LOCK.path
+
+        def probe(host: EvalHost, _rendered_dir: Path, *, sibling: bool) -> None:
+            self.assertIn(lock_path, host.locks)
+
+        with (
+            patch.dict(command.SLICE_RUNNERS, {"judgments": replace(spec, runner=runner)}),
+            patch.object(command.engine, "resolve_engine_target", return_value=target),
+            patch.object(command.research_door, "probe", side_effect=probe),
+        ):
+            for use_baseline in (True, False):
+                with (
+                    self.subTest(use_baseline=use_baseline),
+                    self.planned_judgments_flags(use_baseline=use_baseline) as flags,
+                ):
+                    baseline = flags[-1] if flags else None
+                    host = EvalHost()
+                    code, stdout, stderr = self.run_judgments(host, *flags, started=started)
+                    self.assertEqual((code, stderr), (1, ""), stdout)
+                    self.assertIn("preconditions: refuse — outside the quiet window", stdout)
+                    self.assertIn("add --force for an announced window", stdout)
+                    self.assertNotIn("record:", stdout)
+                    self.assertEqual(host.lock_records, [])
+
+                    generation = _generation_row()
+                    host.generation_output = json.dumps(generation) + "\n"
+                    code, stdout, stderr = self.run_judgments(host, *flags, "--force", started=started)
+                    self.assertEqual((code, stderr), (0, ""), stdout)
+                    preconditions = _summary_line(stdout, "preconditions: ok")
+                    self.assertIn("office hours", preconditions)
+                    self.assertIn(", forced, engine lock taken,", preconditions)
+                    self.assertTrue(preconditions.endswith(
+                        f"generation {generation['gen_id']} ({generation['corpus_lockfile']}, live), "
+                        f"door {command.research_door.TURN_PATH} probed, baseline {baseline or 'shipped'}"
+                    ), preconditions)
+                    self.assertEqual([path for path, _ in host.lock_records], [lock_path])
+                    self.assertEqual(host.locks, {})
+                    sql = _write_sql(host)
+                    self.assertEqual(_binding(sql, "forced"), "true")
+                    overrides = baselines.BASELINES[baseline] if baseline is not None else None
+                    effective = turn_config.effective_config(overrides, reranker=self.production_reranker)
+                    assert not isinstance(effective, turn_config.OverrideRefusal)
+                    facts: dict[str, object] = {
+                        "definition": rankmetrics2.DEFINITION_ID, "door": "turn", "config_hash": turn_hash(effective),
+                    }
+                    if overrides is not None:
+                        facts.update(baseline=baseline, turn_overrides=dict(overrides))
+                    self.assertEqual(json.loads(_binding(sql, "overrides")), {"judgments": facts})
+
+    def test_planned_judgments_refuses_no_gpu_and_held_lock_and_releases_after_a_door_refusal(self) -> None:
+        lock_path = backuplock.ENGINE_LOCK.path
+        holder = backuplock.Record("fictitious engine run", os.getpid() + 1, NOW)
+        refusal = report.Problem("Fictitious Research probe refused.", "Retry the fictitious service.")
+        target = command.engine.EngineTarget(self.hardware_profile, "fictitious-model", 1)
+
+        def refuse_probe(host: EvalHost, _rendered_dir: Path, *, sibling: bool) -> report.Problem:
+            self.assertIn(lock_path, host.locks)
+            return refusal
+
+        with (
+            patch.object(command.engine, "resolve_engine_target", return_value=target),
+            patch.object(command.research_door, "probe", side_effect=refuse_probe),
+        ):
+            for use_baseline in (True, False):
+                with (
+                    self.subTest(use_baseline=use_baseline),
+                    self.planned_judgments_flags(use_baseline=use_baseline) as flags,
+                ):
+                    no_gpu = EvalHost(no_gpu=True)
+                    code, stdout, stderr = self.run_judgments(no_gpu, *flags)
+                    self.assertEqual((code, stderr), (1, ""), stdout)
+                    self.assertIn("the no-GPU marker refuses an engine-reaching slice", stdout)
+                    self.assertIn("Run the evaluation on a GPU host", stdout)
+                    self.assertNotIn("record:", stdout)
+                    self.assertEqual(no_gpu.lock_records, [])
+
+                    held = EvalHost()
+                    held.locks[lock_path] = holder.to_json()
+                    code, stdout, stderr = self.run_judgments(held, *flags)
+                    self.assertEqual((code, stderr), (1, ""), stdout)
+                    self.assertIn(f"engine lock is held by {holder.command} since {holder.started.isoformat()}", stdout)
+                    self.assertIn(f"ps -p {holder.pid}", stdout)
+                    self.assertNotIn("record:", stdout)
+                    self.assertEqual(held.locks, {lock_path: holder.to_json()})
+
+                    refused = EvalHost()
+                    refused.generation_output = json.dumps(_generation_row()) + "\n"
+                    code, stdout, stderr = self.run_judgments(refused, *flags)
+                    self.assertEqual((code, stderr), (1, ""), stdout)
+                    self.assertEqual(
+                        _summary_line(stdout, "preconditions: refuse"),
+                        f"preconditions: refuse — {refusal.problem} Fix: {refusal.fix}",
+                    )
+                    self.assertNotIn("record:", stdout)
+                    self.assertEqual([path for path, _ in refused.lock_records], [lock_path])
+                    self.assertEqual(refused.locks, {})
+
+    def test_shipped_plan_off_judgments_keeps_its_preconditions_and_unforced_record(self) -> None:
+        host = EvalHost()
+        generation = _generation_row()
+        host.generation_output = json.dumps(generation) + "\n"
+        spec = SLICE_RUNNERS["judgments"]
+        runner = Mock(return_value=SliceResult(True, "Fictitious judgments report\n", ()))
+        with (
+            patch.object(turn_config, "RETRIEVAL_CONFIG", {**turn_config.RETRIEVAL_CONFIG, "query_plan": "off"}),
+            patch.dict(command.SLICE_RUNNERS, {"judgments": replace(spec, runner=runner)}),
+            patch.object(command.research_door, "probe", return_value=None),
+        ):
+            code, stdout, stderr = self.run_judgments(host)
+            forced_code, forced_stdout, forced_stderr = self.run_judgments(EvalHost(), "--force")
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertEqual(_summary_line(stdout, "preconditions: ok"), (
+            f"preconditions: ok — root, site, profile {self.hardware_profile}, "
+            f"{command.record.EVAL_ROLE} connects (the insert is not proven), "
+            f"generation {generation['gen_id']} ({generation['corpus_lockfile']}, {generation['state']}), "
+            f"door {command.research_door.TURN_PATH} probed, baseline shipped"
+        ))
+        self.assertEqual(host.lock_records, [])
+        self.assertEqual(_binding(_write_sql(host), "forced"), "false")
+        self.assertEqual((forced_code, forced_stdout), (1, ""))
+        self.assertIn("--force is not valid for slice 'judgments', which does not reach the engine", forced_stderr)
 
     def test_registered_research_engine_slices_prepare_turns_and_hold_the_synthesis_judge(self) -> None:
         expected_hash = baselines.expected_config_hash(None, reranker=self.production_reranker)
@@ -1099,6 +1299,8 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(context.generation.name, generation["gen_id"])
                 self.assertIsNone(context.turn_generation)
                 self.assertEqual(context.expected_config_hash, expected_hash)
+                overrides = json.loads(_binding(_write_sql(host), "overrides"))
+                self.assertEqual(overrides["research"], {"door": "turn", "config_hash": expected_hash})
                 self.assertEqual(context.served_model_name, target.served_model_name)
                 self.assertEqual(context.judge_prompt_id, spec.judge_prompt)
                 if name == "research-qa-synthesis":
@@ -1249,6 +1451,39 @@ class ResearchPreparation(unittest.TestCase):
         self.assertEqual((code, stderr), (1, ""), stdout)
         retry = report.command(f"eval run --slice judgments --baseline off --stack {CI_STACK} --generation {name}")
         self.assertIn(retry + " again.", stdout)
+
+    def test_forced_planned_judgments_on_ci_prints_an_admissible_ranked_retry(self) -> None:
+        _copy_sibling_artifacts(self.checkout)
+        row = _sibling_row(self.checkout)
+        host = EvalHost()
+        host.generation_output = json.dumps(row) + "\n"
+        target = command.engine.EngineTarget(self.hardware_profile, "fictitious-model", 1)
+        with (
+            self.planned_judgments_flags(use_baseline=True) as flags,
+            patch.object(command.engine, "resolve_engine_target", return_value=target),
+            patch.object(command.stacks.secrets, "select_directory"),
+        ):
+            code, stdout, stderr = self.run_judgments(host, "--stack", CI_STACK, *flags, "--force")
+            self.assertEqual((code, stderr), (1, ""), stdout)
+            preconditions = _summary_line(stdout, "preconditions: refuse")
+            self.assertIn(f"generation {row['gen_id']} is built and /turn requires a live generation", preconditions)
+            self.assertIn(report.command(f"index promote {row['gen_id']}"), preconditions)
+            _, separator, retry = preconditions.partition("or score a ranked file with ")
+            self.assertTrue(separator, preconditions)
+            words = shlex.split(retry.removesuffix("."))
+            argv = words[words.index("eval"):]
+            self.assertNotIn("--force", argv)
+            self.assertNotIn("--baseline", argv)
+            ranked_path, _ = _ranked_file(str(self.checkout.parent), {1: (1,)})
+            argv[argv.index("<file>")] = str(ranked_path)
+            ranked_host = _judgments_host((1,))
+            ranked_host.generation_output = host.generation_output
+            code, stdout, stderr = _invoke(
+                argv, **_run_kwargs(ranked_host, checkout=self.checkout, court_path=self.checkout / "courts.yaml"),
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn("ranked: ok", stdout)
+        self.assertEqual(ranked_host.lock_records, [])
 
     def test_engine_checks_research_under_the_lock_after_target_and_generation(self) -> None:
         host = EvalHost()

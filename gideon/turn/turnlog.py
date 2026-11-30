@@ -2,13 +2,20 @@
 
 import ast
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, Protocol, get_args
 
 from gideon import guardrail
+from gideon.turn.citation import (
+    BADGE_KEYS,
+    SECTION_LABELS,
+    GateReport,
+    RiskState,
+    TagFailureReason,
+)
 from gideon.turn.finalset import SUPPORT_LEVELS, SupportLevel
 from gideon.turn.tier import AUTHORITY_TIERS
 
@@ -49,6 +56,8 @@ _JSON_COLUMNS: Final = frozenset({
 # Copy of evaluation/evalset.py across the service's mounted-source boundary.
 EVAL_SET_VERSION: Final[str] = "eval-v1"
 _PRODUCT_INITIALIZER: Final[Path] = Path(__file__).parent.parent / "__init__.py"
+_TAG_FAILURE_REASONS: Final = get_args(TagFailureReason)
+_RISK_STATES: Final = get_args(RiskState)
 
 Outcome = Literal["reply", "complete", "truncated", "tripped", "abstained", "failed", "disconnected"]
 
@@ -131,6 +140,7 @@ class TurnLog:
     failure_word: str | None = None
     trip_family: str | None = None
     support_level: SupportLevel | None = None
+    gate_report: GateReport | None = None
     miss: AbstentionMiss | None = None
     sent_count: int = 0
 
@@ -234,6 +244,49 @@ def _json_column(value: object) -> str | None:
     return None if value is None else json.dumps(value, separators=(",", ":"), allow_nan=False)
 
 
+def _citation_counts(counts: object, vocabulary: Collection[str]) -> dict[str, int]:
+    if not isinstance(counts, Mapping):
+        return {}
+    return {
+        key: count for key, value in counts.items()
+        if isinstance(key, str) and key in vocabulary and (count := _nonnegative_int(value)) is not None
+    }
+
+
+def _gate_report(report: GateReport | None) -> dict[str, object] | None:
+    if report is None:
+        return None
+    return {
+        "citation_format": _positive_int(report.citation_format),
+        "tag_resolution": {
+            "tags": _nonnegative_int(report.tags),
+            "resolved": _nonnegative_int(report.resolved),
+            "unresolved": _nonnegative_int(report.outside_final_set),
+            "malformed": _nonnegative_int(report.malformed),
+        },
+        "citations": {
+            "full": _nonnegative_int(report.full),
+            "short": _nonnegative_int(report.short),
+            "sections": _citation_counts(report.sections, SECTION_LABELS),
+            "badges": _citation_counts(report.badges, BADGE_KEYS),
+            "risk": _citation_counts(report.risk, _RISK_STATES),
+            "footnotes_unnumbered": _nonnegative_int(report.footnotes_unnumbered),
+            "docket_form": _nonnegative_int(report.docket_form),
+        },
+        "entries": [
+            {
+                "ordinal": _positive_int(entry.ordinal),
+                "number": _positive_int(entry.number),
+                "chunk_id": guardrail.bounded_id(entry.chunk_id),
+                "reason": entry.reason if entry.reason in _TAG_FAILURE_REASONS else None,
+                "risk": entry.risk if entry.risk in _RISK_STATES else None,
+            }
+            for entry in report.entries
+        ],
+        "entries_truncated": report.entries_truncated if isinstance(report.entries_truncated, bool) else None,
+    }
+
+
 def _misses(miss: AbstentionMiss | None) -> list[dict[str, object]] | None:
     if miss is None:
         return None
@@ -257,6 +310,7 @@ def kept_values(turn: TurnLog, *, elapsed_ms: Callable[[], float]) -> dict[str, 
 
     provenance = dict(turn.provenance) if turn.provenance is not None else None
     objects = _out_of_corpus(provenance.pop("out_of_corpus_objects", None)) if provenance is not None else None
+    report = None if outcome in ("abstained", "reply") or turn.support_level == "none" else turn.gate_report
     return {
         "chat_id": guardrail.bounded_id(turn.chat_id),
         "message_id": guardrail.bounded_id(turn.message_id),
@@ -282,7 +336,7 @@ def kept_values(turn: TurnLog, *, elapsed_ms: Callable[[], float]) -> dict[str, 
         "evidence": [_evidence_entry(hit) for hit in turn.evidence] if turn.evidence is not None else None,
         "engine_counters": [_attempt_entry(attempt) for attempt in turn.engine_counters] or None,
         "support_level": turn.support_level if turn.support_level in SUPPORT_LEVELS else None,
-        "gate_report": None,
+        "gate_report": _gate_report(report),
         "misses": _misses(turn.miss),
     }
 
