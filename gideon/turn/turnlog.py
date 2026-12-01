@@ -14,6 +14,9 @@ from gideon.turn.citation import (
     SECTION_LABELS,
     TAG_ENTRY_LIMIT,
     GateReport,
+    PinciteBasis,
+    PinciteCause,
+    PinciteState,
     RiskState,
     TagFailureReason,
 )
@@ -27,6 +30,7 @@ from gideon.turn.hold import (
     HoldReport,
 )
 from gideon.turn.kinds import SentenceKind
+from gideon.turn.pincite import PINCITE_RULE
 from gideon.turn.quotes import QUOTE_RULE
 from gideon.turn.repair import RepairOutcome, RepairWord, RewriteTagCounts
 from gideon.turn.research import valid_thinking_budget
@@ -71,6 +75,7 @@ EVAL_SET_VERSION: Final[str] = "eval-v1"
 _PRODUCT_INITIALIZER: Final[Path] = Path(__file__).parent.parent / "__init__.py"
 _TAG_FAILURE_REASONS: Final = get_args(TagFailureReason)
 _RISK_STATES: Final = get_args(RiskState)
+_PINCITE_WORDS: Final = tuple(state for state in get_args(PinciteState) if state != "unpinciteable") + get_args(PinciteCause)
 _CHECK_REASONS: Final = {check.id: check.reasons for check in CHECKS}
 _QUOTE_CHECK: Final = next(check for check in CHECKS if check.id == "quote_verbatim")
 _HELD_ENDS: Final = get_args(HeldEnd.__value__)
@@ -346,7 +351,7 @@ def _hold_counts(counts: object) -> dict[str, int | None]:
 
 
 def _gate_report(
-    report: HoldReport | None, hold_entries: list[_HoldEntry], repair: RepairOutcome | None,
+    report: HoldReport | None, hold_entries: list[_HoldEntry], repair: RepairOutcome | None, *, final_set_size: int,
 ) -> dict[str, object] | None:
     if report is None:
         return None
@@ -355,6 +360,7 @@ def _gate_report(
     return {
         "citation_format": _positive_int(citations.citation_format),
         "quote_rule": _positive_int(QUOTE_RULE),
+        "pincite_rule": _positive_int(PINCITE_RULE),
         "quotes": _vocabulary_counts(quote_tally, _QUOTE_CHECK.tally_words),
         "tag_resolution": _tag_resolution(citations),
         "citations": {
@@ -365,6 +371,17 @@ def _gate_report(
             "risk": _vocabulary_counts(citations.risk, _RISK_STATES),
             "footnotes_unnumbered": _nonnegative_int(citations.footnotes_unnumbered),
             "docket_form": _nonnegative_int(citations.docket_form),
+            "pincites": _vocabulary_counts(citations.pincites, _PINCITE_WORDS),
+            "pincite_basis": _vocabulary_counts(citations.pincite_basis, get_args(PinciteBasis)),
+            "unpinciteable_lines": _nonnegative_int(citations.unpinciteable_lines),
+            "pincite_hits": [
+                {
+                    "number": _positive_int(hit.number),
+                    "chunk_id": guardrail.bounded_id(hit.chunk_id),
+                    "pincites": _vocabulary_counts(hit.counts, _PINCITE_WORDS),
+                }
+                for hit in citations.pincite_hits[:final_set_size]
+            ],
         },
         "entries": [
             {
@@ -472,7 +489,7 @@ def kept_values(turn: TurnLog, *, elapsed_ms: Callable[[], float]) -> dict[str, 
         "evidence": evidence,
         "engine_counters": [_attempt_entry(attempt) for attempt in turn.engine_counters] or None,
         "support_level": turn.support_level if turn.support_level in SUPPORT_LEVELS else None,
-        "gate_report": _gate_report(report, hold_entries, turn.repair),
+        "gate_report": _gate_report(report, hold_entries, turn.repair, final_set_size=len(evidence or ())),
         "misses": _misses(turn.miss, hold_entries, evidence),
     }
 

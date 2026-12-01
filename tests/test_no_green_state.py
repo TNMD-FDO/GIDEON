@@ -149,7 +149,9 @@ class RenderedTurnText(unittest.TestCase):
         fixture.setUp()
         for form, example in fixture.fixture["examples"].items():
             with self.subTest(form=form):
-                text = citation.render_citation(fixture.hit(form), short=example.get("short", False))
+                text = citation.render_citation(
+                    fixture.hit(form), short=example.get("short", False), pincite=fixture.mention(form),
+                )
                 assert_no_green_state(self, text)
 
     def test_rendered_citations_with_flagged_hits(self) -> None:

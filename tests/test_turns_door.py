@@ -363,10 +363,12 @@ class ClientOverLoopback(unittest.TestCase):
         self.assertEqual(json.loads(records[2]["payload"]), {"text": unnamed, "sentences": []})
 
     def test_refused_connection_is_named_by_exception_without_request_text(self) -> None:
+        # Bound and never listening, held until cleanup: the kernel refuses
+        # every connect, and no other process can take the port meanwhile.
         probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(probe.close)
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-        probe.close()
         with tempfile.TemporaryDirectory() as directory:
             key_path = Path(directory) / "api-key"
             key_path.write_text(KEY_VALUE, encoding="utf-8")

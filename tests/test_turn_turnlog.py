@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from gideon import __version__, guardrail
 from gideon.evaluation import evalset
-from gideon.turn import citation, hold, kinds, plan, quotes, repair, turnlog
+from gideon.turn import citation, hold, kinds, pincite, plan, quotes, repair, turnlog
 from gideon.turn.finalset import SUPPORT_LEVELS, FinalHit, SupportLevel
 from gideon.turn.provenance import plan_provenance
 
@@ -192,12 +192,14 @@ class TurnLog(unittest.TestCase):
         self.assertEqual(json.loads(row["gate_report"]), {
             "citation_format": citation.CITATION_FORMAT,
             "quote_rule": quotes.QUOTE_RULE,
+            "pincite_rule": pincite.PINCITE_RULE,
             "quotes": {"read": 3, "not_in_passage": 2},
             "tag_resolution": {"tags": None, "resolved": None, "unresolved": 2, "malformed": 1},
             "citations": {
                 "full": 1, "short": 0, "sections": {"majority": 1}, "badges": {"persuasive": 1},
                 "risk": {"negative": 1, "caution": 2},
                 "footnotes_unnumbered": 0, "docket_form": 0,
+                "pincites": {}, "pincite_basis": {}, "unpinciteable_lines": 0, "pincite_hits": [],
             },
             "entries": [
                 {"ordinal": 1, "number": 7, "chunk_id": "fixture-chunk", "reason": None, "risk": "negative"},
@@ -259,6 +261,40 @@ class TurnLog(unittest.TestCase):
                 "check": quote_check, "reason": "not_in_passage", "chunk_ids": [hit.chunk_id], "stage2_scores": [hit.stage2_score],
             },
         ])
+
+    def test_projects_bounded_pincite_counts_using_the_declared_words_and_ids(self) -> None:
+        first = FinalHit(1, "fixture-pinned-chunk", 1, 1, None, "state_home", "score", None, "fixture-opinion", 3)
+        second = replace(first, number=2, chunk_id="fixture-other-chunk")
+        self.turn.evidence = (first, second)
+        report = hold.ParagraphHold[object](()).report
+        counts = {"pinned": 1, "ranged": 2, "no_reporter": 3, "no_anchor": 4, "unbound": 5, "uncovered": 6}
+        self.turn.gate_report = replace(report, citations=replace(
+            report.citations,
+            pincites={**counts, "unpinciteable": 5, SENTINEL: 4},
+            pincite_basis={"quotation": 3, "passage": 18, SENTINEL: 2},
+            unpinciteable_lines=2,
+            pincite_hits=(
+                citation.PinciteHitCounts(first.number, first.chunk_id, {"pinned": 1, SENTINEL: 1}),
+                citation.PinciteHitCounts(True, SENTINEL, {"ranged": 2, "unbound": -1, "uncovered": True}),
+                citation.PinciteHitCounts(second.number + 1, "fixture-extra-chunk", {"no_anchor": 1}),
+            ),
+        ))
+
+        kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+        projected = cast(dict[str, object], kept["gate_report"])
+        self.assertEqual(projected["pincite_rule"], pincite.PINCITE_RULE)
+        citations = cast(dict[str, object], projected["citations"])
+        expected = {
+            "pincites": counts,
+            "pincite_basis": {"quotation": 3, "passage": 18},
+            "unpinciteable_lines": 2,
+            "pincite_hits": [
+                {"number": first.number, "chunk_id": first.chunk_id, "pincites": {"pinned": 1}},
+                {"number": None, "chunk_id": None, "pincites": {"ranged": 2}},
+            ],
+        }
+        self.assertEqual({key: citations[key] for key in expected}, expected)
+        self.assertNotIn(SENTINEL, repr(projected))
 
     def test_gate_report_is_kept_only_for_turns_that_can_send_generator_text(self) -> None:
         paragraph_hold = hold.ParagraphHold[object](())
@@ -474,11 +510,14 @@ class Imports(unittest.TestCase):
                             "gideon.turn.citation.BADGE_KEYS", "gideon.turn.citation.SECTION_LABELS",
                             "gideon.turn.citation.TAG_ENTRY_LIMIT", "gideon.turn.citation.TagFailureReason",
                             "gideon.turn.citation.GateReport", "gideon.turn.citation.RiskState",
+                            "gideon.turn.citation.PinciteBasis", "gideon.turn.citation.PinciteCause",
+                            "gideon.turn.citation.PinciteState",
                             "gideon.turn.finalset.SUPPORT_LEVELS", "gideon.turn.finalset.SupportLevel",
                             "gideon.turn.hold.CHECKS", "gideon.turn.hold.HOLD_ENTRY_LIMIT",
                             "gideon.turn.hold.CheckCounts", "gideon.turn.hold.HeldEnd",
                             "gideon.turn.hold.HoldEntry", "gideon.turn.hold.HoldReport",
                             "gideon.turn.kinds.SentenceKind",
+                            "gideon.turn.pincite.PINCITE_RULE",
                             "gideon.turn.quotes.QUOTE_RULE",
                             "gideon.turn.repair.RepairOutcome", "gideon.turn.repair.RepairWord",
                             "gideon.turn.repair.RewriteTagCounts", "gideon.turn.research.valid_thinking_budget",

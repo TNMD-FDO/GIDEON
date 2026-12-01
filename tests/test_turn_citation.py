@@ -14,6 +14,7 @@ from gideon.host.render.worker import QUALIFIERS, TREATMENT_SIGNALS
 from gideon.turn import citation, hold, prompt, tier
 
 FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "rendered-citation.json"
+NO_ANCHOR = citation.MentionPincite("unpinciteable", "no_anchor", "passage", None)
 # The format's published caselaw examples, each a recorded form's expected text.
 CASELAW_EXAMPLES = (
     "United States v. Burris, 912 F.3d 386, 397 (6th Cir. 2019) (en banc) [3]",
@@ -41,12 +42,19 @@ class RenderedCitation(unittest.TestCase):
             "risk": citation.RiskSignal(**risk) if risk is not None else None,
         }))
 
+    def mention(self, form: str) -> citation.MentionPincite | None:
+        facts = self.fixture["examples"][form].get("mention")
+        return citation.MentionPincite(**facts) if facts is not None else None
+
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
-                self.assertEqual(citation.render_citation(hit, short=example.get("short", False)), example["expected"])
+                self.assertEqual(
+                    citation.render_citation(hit, short=example.get("short", False), pincite=self.mention(form)),
+                    example["expected"],
+                )
                 if "shown_cite" in example:
                     self.assertEqual(citation.shown_cite(hit), example["shown_cite"])
 
@@ -86,11 +94,11 @@ class RenderedCitation(unittest.TestCase):
 
     def test_risk_counts_and_entries_follow_rendered_mentions(self) -> None:
         forms = (
-            "negative pattern in part",
+            "negative pattern on other grounds with en banc and attribution",
             "negative list without a qualifier",
             "short flagged case",
             "caution pattern without source facts",
-            "per curiam",
+            "full controlling published opinion without a pincite",
         )
         hits = tuple(self.hit(form) for form in forms)
         examples = [self.fixture["examples"][form] for form in forms]
@@ -105,7 +113,10 @@ class RenderedCitation(unittest.TestCase):
         self.assertEqual(paragraph_hold.feed(reader.feed(tags) + reader.finish()), ())
         (release,) = paragraph_hold.finish()
         report = release.report.citations
-        self.assertEqual(release.text, "; ".join(example["expected"] for example in examples))
+        self.assertEqual(release.text, "; ".join(
+            citation.render_citation(hit, short=example.get("short", False), pincite=NO_ANCHOR)
+            for hit, example in zip(hits, examples, strict=True)
+        ))
         self.assertEqual(report.risk, Counter(state for state in states if state is not None))
         self.assertEqual([entry.risk for entry in report.entries], states)
         self.assertEqual(initial.risk, {})
@@ -128,7 +139,7 @@ class RenderedCitation(unittest.TestCase):
         rendered = repr(hit)
         for fact in (hit.case_name, hit.docket, hit.court_form, *hit.reporter_cites):
             self.assertNotIn(fact, rendered)
-        for field in ("decided_date", "footnote_label", "section_author", "en_banc", "pincite"):
+        for field in ("decided_date", "footnote_label", "section_author", "en_banc", "page_facts"):
             self.assertNotIn(f"{field}=", rendered)
         flagged = self.hit("negative pattern in part")
         assert flagged.risk is not None and flagged.risk.name is not None

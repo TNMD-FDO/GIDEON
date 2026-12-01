@@ -1,0 +1,513 @@
+{
+  "version": 1,
+  "page_fit_window": 60,
+  "cases": [
+    {
+      "name": "fictitious buoys quoted on one bound page of a two-page passage",
+      "sentence": "The opinion says \"Violet buoys\" [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 54101", "982 F. App'x 67531"],
+          "span": {"start": 40, "text": "Amber kites drift. Violet buoys wait."},
+          "page_facts": {
+            "rows": [
+              {"label": "54103", "char_start": 35, "char_end": 59},
+              {"label": "54104", "char_start": 59, "char_end": 80}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54103
+          }
+        }
+      },
+      "quotations": [{"tag_numbers": [1], "hit_number": 1, "matched_ranges": [[59, 71]]}],
+      "expected": [{"state": "pinned", "cause": null, "basis": "quotation", "pages": "54104"}]
+    },
+    {
+      "name": "fictitious crossing paraphrased from a one-page passage",
+      "sentence": "Bells identify the crossing [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 55232"],
+          "span": {"start": 80, "text": "Copper bells mark the crossing."},
+          "page_facts": {
+            "rows": [{"label": "55234", "char_start": 77, "char_end": 116}],
+            "scheme_count": 1,
+            "lowest_numeric_label": 55232
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "pinned", "cause": null, "basis": "passage", "pages": "55234"}]
+    },
+    {
+      "name": "fictitious parallel reporters with two different first pages that both fit",
+      "sentence": "Lanterns identify the route [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["888 U.S. 56315", "999 S. Ct. 56316"],
+          "span": {"start": 120, "text": "Paper lanterns mark the path."},
+          "page_facts": {
+            "rows": [{"label": "56317", "char_start": 118, "char_end": 153}],
+            "scheme_count": 1,
+            "lowest_numeric_label": 56317
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "unbound", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious docket-form hit with no reporter and no anchors",
+      "sentence": "The compass shows an eastward direction [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["2099 WL 57416"],
+          "docket": "99-fictitious-4",
+          "span": {"start": 160, "text": "The painted compass points east."},
+          "page_facts": null
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "no_reporter", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious harbor opinion with no page rows in the document",
+      "sentence": "There is a wooden pier [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["889 F.3d 58526"],
+          "span": {"start": 200, "text": "The harbor has a timber pier."},
+          "page_facts": null
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "no_anchor", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious quotation across one page break",
+      "sentence": "The keeper wrote “copper lanterns” [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 71231"],
+          "span": {"start": 100, "text": "Fictitious copper lanterns guide "},
+          "page_facts": {
+            "rows": [
+              {"label": "71234", "char_start": 100, "char_end": 118},
+              {"label": "71235", "char_start": 118, "char_end": 133}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 71234
+          }
+        }
+      },
+      "quotations": [
+        {"tag_numbers": [1], "hit_number": 1, "matched_ranges": [[111, 126]]}
+      ],
+      "expected": [{"state": "ranged", "cause": null, "basis": "quotation", "pages": "71234–35"}]
+    },
+    {
+      "name": "fictitious quotation across two page breaks",
+      "sentence": "The keeper wrote “copper lanterns guide the small boats” [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 71231"],
+          "span": {"start": 100, "text": "Fictitious copper lanterns guide the small boats safely."},
+          "page_facts": {
+            "rows": [
+              {"label": "71234", "char_start": 100, "char_end": 118},
+              {"label": "71235", "char_start": 118, "char_end": 133},
+              {"label": "71236", "char_start": 133, "char_end": 156}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 71234
+          }
+        }
+      },
+      "quotations": [
+        {"tag_numbers": [1], "hit_number": 1, "matched_ranges": [[111, 148]]}
+      ],
+      "expected": [{"state": "ranged", "cause": null, "basis": "quotation", "pages": "71234–36"}]
+    },
+    {
+      "name": "two fictitious quotations on nonconsecutive pages exclude the intervening page",
+      "sentence": "The keeper wrote “Copper bells” and “Amber lamps” [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 41325"],
+          "span": {"start": 100, "text": "Copper bells ring. Painted flags wave. Amber lamps shine."},
+          "page_facts": {
+            "rows": [
+              {"label": "41327", "char_start": 100, "char_end": 119},
+              {"label": "41328", "char_start": 119, "char_end": 139},
+              {"label": "41329", "char_start": 139, "char_end": 157}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 41327
+          }
+        }
+      },
+      "quotations": [
+        {"tag_numbers": [1], "hit_number": 1, "matched_ranges": [[100, 112]]},
+        {"tag_numbers": [1], "hit_number": 1, "matched_ranges": [[139, 150]]}
+      ],
+      "expected": [{"state": "ranged", "cause": null, "basis": "quotation", "pages": "41327, 41329"}]
+    },
+    {
+      "name": "fictitious ellipsis joins two quoted ranges across an uncovered gap",
+      "sentence": "The keeper wrote “Copper bells … Amber lamps” [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 41325"],
+          "span": {"start": 100, "text": "Copper bells ring. Painted flags wave. Amber lamps shine."},
+          "page_facts": {
+            "rows": [
+              {"label": "41327", "char_start": 100, "char_end": 119},
+              {"label": "41328", "char_start": 139, "char_end": 157}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 41327
+          }
+        }
+      },
+      "quotations": [
+        {"tag_numbers": [1], "hit_number": 1, "matched_ranges": [[100, 112], [139, 150]]}
+      ],
+      "expected": [{"state": "ranged", "cause": null, "basis": "quotation", "pages": "41327–28"}]
+    },
+    {
+      "name": "fictitious paraphrase on several pages with separated consecutive runs",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 91395"],
+          "span": {"start": 100, "text": "Copper bells ring. Painted flags wave. Amber lamps shine."},
+          "page_facts": {
+            "rows": [
+              {"label": "91397", "char_start": 100, "char_end": 119},
+              {"label": "91399", "char_start": 119, "char_end": 139},
+              {"label": "91400", "char_start": 139, "char_end": 157}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 91397
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "ranged", "cause": null, "basis": "passage", "pages": "91397, 91399–91400"}]
+    },
+    {
+      "name": "fictitious paraphrase keeps the whole range end across a hundreds boundary",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 71395"],
+          "span": {"start": 100, "text": "Fictitious bell markers line both shores."},
+          "page_facts": {
+            "rows": [
+              {"label": "71398", "char_start": 100, "char_end": 111},
+              {"label": "71399", "char_start": 111, "char_end": 124},
+              {"label": "71400", "char_start": 124, "char_end": 129},
+              {"label": "71401", "char_start": 129, "char_end": 134},
+              {"label": "71402", "char_start": 134, "char_end": 141}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 71398
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "ranged", "cause": null, "basis": "passage", "pages": "71398–71402"}]
+    },
+    {
+      "name": "fictitious paraphrase keeps the whole range end when the page gains a digit",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 99996"],
+          "span": {"start": 100, "text": "Fictitious copper lanterns guide the small boats safely."},
+          "page_facts": {
+            "rows": [
+              {"label": "99998", "char_start": 100, "char_end": 118},
+              {"label": "99999", "char_start": 118, "char_end": 133},
+              {"label": "100000", "char_start": 133, "char_end": 156}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 99998
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "ranged", "cause": null, "basis": "passage", "pages": "99998–100000"}]
+    },
+    {
+      "name": "fictitious chunk with no page row in a document with rows",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 42701"],
+          "span": {"start": 100, "text": "The fictitious channel begins here."},
+          "page_facts": {
+            "rows": [],
+            "scheme_count": 1,
+            "lowest_numeric_label": 42701
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "uncovered", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious chunk with only the trailing text covered",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 42701"],
+          "span": {"start": 100, "text": "Fictitious copper lanterns guide "},
+          "page_facts": {
+            "rows": [
+              {"label": "42703", "char_start": 118, "char_end": 133}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 42703
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "uncovered", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious footnote quotation uses the footnote's own page row",
+      "sentence": "The footnote says “the painted buoy” [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 54900"],
+          "section_type": "footnote",
+          "span": {"start": 310, "text": "Only the painted buoy was visible."},
+          "page_facts": {
+            "rows": [
+              {"label": "54907", "char_start": 310, "char_end": 344}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 54903
+          }
+        }
+      },
+      "quotations": [
+        {"tag_numbers": [1], "hit_number": 1, "matched_ranges": [[315, 331]]}
+      ],
+      "expected": [{"state": "pinned", "cause": null, "basis": "quotation", "pages": "54907"}]
+    },
+    {
+      "name": "fictitious parallel reporters where only the other cite fits",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["888 U.S. 51590", "999 S. Ct. 51680"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "51682", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 51682
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "unbound", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious nominative cite sharing the shown first page",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["888 U.S. 51680", "88 Wall. 51680"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "51682", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 51682
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "pinned", "cause": null, "basis": "passage", "pages": "51682"}]
+    },
+    {
+      "name": "fictitious document starts on the shown reporter's first page",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 57010"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "57010", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 57010
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "pinned", "cause": null, "basis": "passage", "pages": "57010"}]
+    },
+    {
+      "name": "fictitious document leads by the full page-fit window",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 57010"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "57070", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 57070
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "pinned", "cause": null, "basis": "passage", "pages": "57070"}]
+    },
+    {
+      "name": "fictitious document leads by one more than the page-fit window",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 57010"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "57071", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 57071
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "unbound", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious first anchored page precedes the shown cite's first page",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 57010"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "57009", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 57009
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "unbound", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious document carries two pagination schemes",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 57010"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "57011", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 2,
+            "lowest_numeric_label": 57011
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "unbound", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious quotation reaches a nonnumeric page label",
+      "sentence": "The keeper wrote “copper lanterns” [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 57010"],
+          "span": {"start": 100, "text": "Fictitious copper lanterns guide "},
+          "page_facts": {
+            "rows": [
+              {"label": "57011", "char_start": 100, "char_end": 118},
+              {"label": "57011a", "char_start": 118, "char_end": 133}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 57011
+          }
+        }
+      },
+      "quotations": [
+        {"tag_numbers": [1], "hit_number": 1, "matched_ranges": [[111, 126]]}
+      ],
+      "expected": [{"state": "unpinciteable", "cause": "uncovered", "basis": "quotation", "pages": null}]
+    },
+    {
+      "name": "fictitious shown reporter has a nonnumeric last token",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 57010a"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "57011", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 57011
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "unpinciteable", "cause": "unbound", "basis": "passage", "pages": null}]
+    },
+    {
+      "name": "fictitious nonnumeric parallel reporter token is passed over",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["888 U.S. 57010", "999 S. Ct. 57011a"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "57012", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 57012
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "pinned", "cause": null, "basis": "passage", "pages": "57012"}]
+    },
+    {
+      "name": "fictitious vendor cite inside the window is passed over",
+      "sentence": "The fictitious boats followed the channel [SRC:1].",
+      "hits": {
+        "1": {
+          "reporter_cites": ["989 F.4th 57010", "2099 WL 57011"],
+          "span": {"start": 100, "text": "The fictitious harbor had painted markers."},
+          "page_facts": {
+            "rows": [
+              {"label": "57012", "char_start": 100, "char_end": 142}
+            ],
+            "scheme_count": 1,
+            "lowest_numeric_label": 57012
+          }
+        }
+      },
+      "quotations": [],
+      "expected": [{"state": "pinned", "cause": null, "basis": "passage", "pages": "57012"}]
+    }
+  ]
+}

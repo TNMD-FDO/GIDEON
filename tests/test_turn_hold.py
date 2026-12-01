@@ -7,7 +7,8 @@ from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from unittest.mock import patch
 
-from test_turn_citation import fictitious_hit
+from test_turn_citation import NO_ANCHOR, fictitious_hit
+from test_turn_legs import turn_fixture
 
 from gideon.turn import citation, hold, kinds, notice
 from gideon.turn.research import RESEARCH_CONFIG
@@ -68,7 +69,7 @@ class ParagraphHold(unittest.TestCase):
         self.hits = (self.hit,)
         self.reader = citation.TagReader(self.hits)
         self.hold = hold.ParagraphHold[str](self.hits)
-        self.full = citation.render_citation(self.hit)
+        self.full = citation.render_citation(self.hit, pincite=NO_ANCHOR)
         self.short = citation.render_citation(self.hit, short=True)
         self.check = hold.CHECKS[0].id
 
@@ -98,8 +99,18 @@ class ParagraphHold(unittest.TestCase):
         self.assertEqual([release.report.source_claims_shown for release in (first, second, third)], [0, 0, 1])
         self.assertEqual(second.report.citations.full, 0)
         self.assertEqual(second.report.citations.resolved, 1)
+        self.assertEqual(second.report.citations.pincites, {})
+        self.assertEqual(second.report.citations.pincite_basis, {})
+        self.assertEqual(second.report.citations.unpinciteable_lines, 0)
+        self.assertEqual(second.report.citations.pincite_hits, ())
         self.assertEqual(third.report.citations.full, 1)
         self.assertEqual(third.report.citations.short, 0)
+        self.assertEqual(third.report.citations.pincites, {"no_anchor": 1})
+        self.assertEqual(third.report.citations.pincite_basis, {"passage": 1})
+        self.assertEqual(third.report.citations.unpinciteable_lines, 1)
+        self.assertEqual(third.report.citations.pincite_hits, (
+            citation.PinciteHitCounts(self.hit.number, self.hit.chunk_id, {"no_anchor": 1}),
+        ))
         self.assertEqual(third.report.checks[self.check], hold.CheckCounts(1, 0, 0))
         self.assertEqual(third.report.entries, (
             hold.HoldEntry(hold.Position(2, 1), self.check, "outside_final_set", (1, 9), (self.hit.chunk_id,), None),
@@ -140,7 +151,7 @@ class ParagraphHold(unittest.TestCase):
         self.assertEqual(held.text, notice.VERIFYING_PLACEHOLDER + "\n\n")
         self.assertEqual(held.report.citations.risk, {})
         self.assertEqual([entry.risk for entry in held.report.citations.entries], [None, None])
-        full = citation.render_citation(hit)
+        full = citation.render_citation(hit, pincite=NO_ANCHOR)
         self.assertIn(citation.render_risk(TREATMENT), full)
         self.assertEqual(shown.text, f"Fictitious shown claim {full}.\n\n")
         self.assertEqual(repeated.text, f"Fictitious repeated claim {citation.render_citation(hit, short=True)}.\n\n")
@@ -206,7 +217,7 @@ class ParagraphHold(unittest.TestCase):
         self.hits = (hit,)
         self.reader = citation.TagReader(self.hits)
         self.hold = hold.ParagraphHold(self.hits)
-        full = citation.render_citation(hit)
+        full = citation.render_citation(hit, pincite=NO_ANCHOR)
         self.feed("Before [SRC:9]. Shown [SRC:1]. After [SRC:?].")
         (release,) = self.finish()
         final = self.hold.resolve({
@@ -676,6 +687,23 @@ class QuotationHold(unittest.TestCase):
             )
         )
 
+    def set_pier_pages(self, *, include_first: bool = True) -> tuple[str, str]:
+        first, second = self.hits
+        fixture = turn_fixture("pincite-turn.json")
+        first_page, second_page = (row[0] for row in fixture["page_rows"])
+        boundary = self.pier.index("The lantern")
+        rows: tuple[citation.PageRow, ...] = (
+            citation.PageRow(first_page, 0, boundary),
+            citation.PageRow(second_page, boundary, len(self.pier)),
+        )
+        if not include_first:
+            rows = rows[1:]
+        self.hits = (replace(
+            first, reporter_cites=tuple(fixture["reporter_cites"]),
+            page_facts=citation.PageFacts(rows, 1, int(rows[0].label)),
+        ), second)
+        return first_page, second_page
+
     def finish_draft(self, *parts: str) -> tuple[hold.ParagraphHold[object], tuple[hold.Release, ...]]:
         reader = citation.TagReader(self.hits)
         paragraph_hold = hold.ParagraphHold[object](self.hits)
@@ -683,6 +711,98 @@ class QuotationHold(unittest.TestCase):
         releases.extend(paragraph_hold.feed(reader.finish()))
         releases.extend(paragraph_hold.finish())
         return paragraph_hold, tuple(releases)
+
+    def test_two_quotations_of_one_hit_keep_their_own_pages_and_count_once(self) -> None:
+        """Each released quotation keeps its own page through final resolution."""
+        first_page, second_page = self.set_pier_pages()
+        hit, _ = self.hits
+        first_quote, second_quote = self.pier.removesuffix(".").split(". ")
+        first_claim = f"The register says “{first_quote}”"
+        second_claim = f"It also says “{second_quote}”"
+        paragraph_hold, (first, second) = self.finish_draft(f"{first_claim} [SRC:1].\n\n{second_claim} [SRC:1].")
+        full = citation.render_citation(hit, pincite=citation.MentionPincite("pinned", None, "quotation", first_page))
+        short = citation.render_citation(
+            hit, short=True, pincite=citation.MentionPincite("pinned", None, "quotation", second_page),
+        )
+        self.assertEqual((first.text, second.text), (f"{first_claim} {full}.\n\n", f"{second_claim} {short}."))
+        self.assertIn(first_page, first.text)
+        self.assertIn(second_page, second.text)
+        self.assertEqual(first.report.citations.pincites, {"pinned": 1})
+
+        final = paragraph_hold.resolve()
+        assert final is not None
+        self.assertEqual(final.text, first.text + second.text)
+        self.assertEqual(final.report.citations, second.report.citations)
+        counts = final.report.citations
+        self.assertEqual((counts.full, counts.short), (1, 1))
+        self.assertEqual(counts.pincites, {"pinned": 2})
+        self.assertEqual(counts.pincite_basis, {"quotation": 2})
+        self.assertEqual(counts.pincite_hits, (citation.PinciteHitCounts(hit.number, hit.chunk_id, {"pinned": 2}),))
+        assert hit.page_facts is not None
+        for record in (hit, hit.page_facts, *hit.page_facts.rows, first, second, final):
+            for label in (first_page, second_page):
+                with self.subTest(record=type(record).__name__, label=label):
+                    self.assertNotIn(label, repr(record))
+
+    def test_tags_in_one_run_use_quotation_and_passage_bases(self) -> None:
+        """Only the tag whose passage supplies the quotation takes its page."""
+        page, _ = self.set_pier_pages()
+        first, second = self.hits
+        assert second.span is not None
+        boundary = second.span.text.index(self.flag)
+        second = replace(second, reporter_cites=("999 F.4th 73309",), page_facts=citation.PageFacts((
+            citation.PageRow("73310", 0, boundary),
+            citation.PageRow("73311", boundary, second.span.char_end),
+        ), 1, 73310))
+        self.hits = (first, second)
+        text = f"The register says “{self.pier.split('. ', 1)[0]}”"
+        _, (release,) = self.finish_draft(f"{text} [SRC:1] [SRC:2].")
+        quoted = citation.render_citation(first, pincite=citation.MentionPincite("pinned", None, "quotation", page))
+        passage = citation.render_citation(second, pincite=citation.MentionPincite("ranged", None, "passage", "73310–11"))
+        self.assertEqual(release.text, f"{text} {quoted}; {passage}.")
+        self.assertEqual(release.report.citations.pincite_basis, {"quotation": 1, "passage": 1})
+        self.assertEqual(release.report.citations.pincite_hits, (
+            citation.PinciteHitCounts(first.number, first.chunk_id, {"pinned": 1}),
+            citation.PinciteHitCounts(second.number, second.chunk_id, {"ranged": 1}),
+        ))
+
+    def test_uncovered_full_mention_can_be_followed_by_a_paged_short_mention(self) -> None:
+        """An uncovered passage leaves the quotation's later page available."""
+        _, page = self.set_pier_pages(include_first=False)
+        hit, _ = self.hits
+        paraphrase = "The register describes the pier"
+        quotation = f"It says “{self.pier.split('. ', 1)[1].removesuffix('.')}”"
+        _, (release,) = self.finish_draft(f"{paraphrase} [SRC:1]. {quotation} [SRC:1].")
+        unavailable = citation.MentionPincite("unpinciteable", "uncovered", "passage", None)
+        full = citation.render_citation(hit, pincite=unavailable)
+        short = citation.render_citation(hit, short=True, pincite=citation.MentionPincite("pinned", None, "quotation", page))
+        self.assertEqual(release.text, f"{paraphrase} {full}. {quotation} {short}.")
+        self.assertEqual(release.text.count(notice.UNPINCITEABLE_LINE), 1)
+        self.assertEqual(release.report.citations.pincites, {"uncovered": 1, "pinned": 1})
+        self.assertEqual(release.report.citations.unpinciteable_lines, 1)
+
+    def test_repaired_quotation_takes_the_rewrites_page(self) -> None:
+        """A repaired sentence displays the page of its replacement quotation."""
+        first_page, second_page = self.set_pier_pages()
+        hit, _ = self.hits
+        before, after = self.pier.removesuffix(".").split(". ")
+        paragraph_hold, releases = self.finish_draft(f"The register says “{before}” [SRC:1][SRC:?].")
+        self.assertEqual(releases, ())
+
+        claim = f"The register says “{after}”"
+        reader = citation.TagReader(self.hits)
+        pieces = reader.feed(f"{claim} [SRC:1].") + reader.finish()
+        final = paragraph_hold.resolve({hold.Position(1, 1): pieces})
+        assert final is not None
+        full = citation.render_citation(hit, pincite=citation.MentionPincite("pinned", None, "quotation", second_page))
+        self.assertEqual(final.text, f"{claim} {full}.")
+        self.assertIn(second_page, final.text)
+        self.assertNotIn(first_page, final.text)
+        self.assertEqual(final.report.sentences, hold.CheckCounts(1, 1, 0))
+        self.assertEqual(final.report.citations.pincite_basis, {"quotation": 1})
+        self.assertEqual(final.report.citations.pincite_hits, (
+            citation.PinciteHitCounts(hit.number, hit.chunk_id, {"pinned": 1}),
+        ))
 
     def test_a_rewrite_must_keep_the_failed_words_quoted_and_supported(self) -> None:
         first, second = self.hits
@@ -692,10 +812,10 @@ class QuotationHold(unittest.TestCase):
         draft = f"{first_claim} and used {self.flag} to describe {last_quote} [SRC:1]."
         retagged = draft.removesuffix("[SRC:1].") + "[SRC:2]."
         opening = "The fictitious register begins here"
-        rendered_opening = f"{opening} {citation.render_citation(first)}. "
+        rendered_opening = f"{opening} {citation.render_citation(first, pincite=NO_ANCHOR)}. "
         rendered_repair = (
             f"The keeper wrote “{pier_quote}” {citation.render_citation(first, short=True)} and used {self.flag} "
-            f"to describe {last_quote} {citation.render_citation(second)}."
+            f"to describe {last_quote} {citation.render_citation(second, pincite=NO_ANCHOR)}."
         )
         position = hold.Position(1, 2)
         entry = hold.HoldEntry(position, "quote_verbatim", "in_other_passage", (1,), (first.chunk_id,), None, ordinal=2)
@@ -734,7 +854,7 @@ class QuotationHold(unittest.TestCase):
         paragraph_hold, (release,) = self.finish_draft(
             f"The keeper wrote “{beginning}.", f" {ending}” [SRC:1] {tail}",
         )
-        self.assertEqual(release.text, f"The keeper wrote “{self.pier}” {citation.render_citation(first)} {tail}")
+        self.assertEqual(release.text, f"The keeper wrote “{self.pier}” {citation.render_citation(first, pincite=NO_ANCHOR)} {tail}")
         self.assertEqual(release.report.sentences_checked, 2)
         self.assertEqual(release.report.source_claims_shown, 1)
         self.assertEqual(release.report.entries, ())

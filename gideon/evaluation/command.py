@@ -1447,9 +1447,14 @@ def _prepare_on_box(
             seams.sleep(NIGHTLY_LOCK_POLL_SECONDS)
             effective_start = seams.clock()
             if effective_start >= judgement.end:
-                retry = request.retry_command(
-                    flags=request.command_flags if request.mode.challenger else ""
+                # A by-hand retry runs under the manual kind and keeps the
+                # night's stack, baseline, generation, and force.
+                flags = (
+                    request.command_flags
+                    if request.mode.challenger
+                    else request.command_flags.replace(request.mode.kind_flags, "", 1)
                 )
+                retry = request.retry_command(slice_spec=slice_spec, flags=flags)
                 print_stage(
                     StageResult(
                         "preconditions",

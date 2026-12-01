@@ -37,6 +37,7 @@ from gideon.turn.notice import (
     REMOVAL_NOTICE,
     VERIFYING_PLACEHOLDER,
 )
+from gideon.turn.pincite import read_pincites
 from gideon.turn.quotes import (
     QuoteFailureReason,
     folded_prose,
@@ -621,13 +622,19 @@ def _spliced_text(
     )
 
 
+def _render_sentence(sentence: Sentence, evidence: Evidence, renderer: CitationRenderer) -> RenderedSentence:
+    entries = read_quotations(sentence.pieces, evidence.hits)
+    pincites = read_pincites(sentence.pieces, entries, evidence.hits)
+    return renderer.render(sentence.pieces, pincites=pincites)
+
+
 def _render_rewrite(
-    original: Sentence, rewrite: _Rewrite, renderer: CitationRenderer,
+    original: Sentence, rewrite: _Rewrite, evidence: Evidence, renderer: CitationRenderer,
 ) -> tuple[_Rendered, tuple[CitationUse, ...]]:
     parts: list[_Rendered] = []
     citations: list[CitationUse] = []
     for sentence, classification in rewrite.sentences:
-        rendered = renderer.render(sentence.pieces)
+        rendered = _render_sentence(sentence, evidence, renderer)
         citations.extend(rendered.citations)
         parts.append(_sentence_display(rendered.text, classification.kind, "sentence", classification.matched_spans))
     replacement = _joined(parts)
@@ -914,7 +921,7 @@ class ParagraphHold[RefusalToken]:
             end: HeldEnd | None = None
             if ends is not None and (rewrite := ends.get(sentence.position)) is not None:
                 end = "repaired"
-                part, citations = _render_rewrite(sentence, rewrite, progress.renderer)
+                part, citations = _render_rewrite(sentence, rewrite, self._evidence, progress.renderer)
             else:
                 shown: SentenceShown = "sentence"
                 if checked.failure_end is not None:
@@ -930,7 +937,7 @@ class ParagraphHold[RefusalToken]:
                     progress.renderer.keep(prior)
                     rendered = prior
                 else:
-                    rendered = progress.renderer.render(sentence.pieces)
+                    rendered = _render_sentence(sentence, self._evidence, progress.renderer)
                     if ends is None:
                         self._shown[sentence.position] = rendered
                 citations = rendered.citations

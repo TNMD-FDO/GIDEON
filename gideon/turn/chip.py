@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -43,7 +43,7 @@ def build_chips(
         if hit.chunk_id != passage.chunk_id or hit.chunk_id != citation_hit.chunk_id:
             raise ValueError("chip input chunk ids do not match")
 
-        citation = render_citation(replace(citation_hit, pincite=None))
+        citation = render_citation(citation_hit)
         if citation in seen_citations:
             raise ValueError("duplicate chip citation")
         seen_citations.add(citation)

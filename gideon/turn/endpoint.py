@@ -784,7 +784,7 @@ class TurnEndpoint:
 
         canonical_started = self._clock()
         try:
-            spans = await self._read_canonical(
+            canonical = await self._read_canonical(
                 settings.corpus_record, ((hit.chunk_id, hit.doc_id) for hit in retrieval.final_set.hits),
                 settings.cas_root,
             )
@@ -816,7 +816,8 @@ class TurnEndpoint:
                 reporter_cites=header.reporter_cites, docket=header.docket,
                 court_form=self._court_file.find_citation_form(header.court_id), decided_date=header.decided_date,
                 section_type=passage.section_type, footnote_label=evidence_record.footnote_labels.get(passage.section_id),
-                authority_tier=tier, precedential=header.precedential, risk=citation_risk, span=spans[hit.chunk_id],
+                authority_tier=tier, precedential=header.precedential, risk=citation_risk,
+                span=canonical.spans[hit.chunk_id], page_facts=canonical.page_facts[hit.chunk_id],
             ))
         chips = chip.build_chips(retrieval.final_set.hits, retrieval.selected, citation_hits, research_config)
         user_details = read_user_details(question, history)

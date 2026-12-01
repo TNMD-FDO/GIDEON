@@ -129,10 +129,12 @@ class Relay(unittest.TestCase):
             )
 
     def test_unreachable_target_closes_client_with_one_host_line(self) -> None:
-        target_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        target_listener.bind(("127.0.0.1", 0))
-        target = ("127.0.0.1", int(target_listener.getsockname()[1]))
-        target_listener.close()
+        # Bound and never listening, held until cleanup: the kernel refuses
+        # every connect, and no other process can take the port meanwhile.
+        unlistened = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(unlistened.close)
+        unlistened.bind(("127.0.0.1", 0))
+        target = ("127.0.0.1", int(unlistened.getsockname()[1]))
         _, relay_port = self.start_relay(target)
         output = io.StringIO()
 

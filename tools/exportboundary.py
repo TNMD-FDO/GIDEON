@@ -95,6 +95,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_archi_budget.py",  # the map and leaves' contract
     "tests/test_research_notes.py",  # the research notes' contract
     "tests/test_spec_current.py",  # the build spec's in-place form, reading .scratch
+    "tests/test_census.py",  # the matter census test, loading the script from .scratch
 )
 
 

@@ -83,12 +83,29 @@ class TurnHistory(unittest.TestCase):
         cite = "999 F.3d 246"
         court_and_year = "(6th Cir. 2097)"
         risk = "(overruled in part — see Fictitious Kestrel, 1st Cir. 2098)"
-        text = f"See {name}, {cite}, 254 {court_and_year} {risk} [3]."
-        finding = finding_at(text, cite, "full", "254")
+        for suffix, pin in (
+            (f", 254 {court_and_year}", "254"),
+            (f" {court_and_year} {notice.UNPINCITEABLE_LINE}", None),
+        ):
+            with self.subTest(pin=pin):
+                text = f"See {name}, {cite}{suffix} {risk} [3]."
+                finding = finding_at(text, cite, "full", pin)
+                result = counted_name_only(text, (finding,))
+                self.assertEqual(result.text, f"See {name} {court_and_year} {risk}.")
+                self.assertEqual(result.citations_removed, 1)
 
-        result = counted_name_only(text, (finding,))
-        self.assertEqual(result.text, f"See {name} {court_and_year} {risk}.")
-        self.assertEqual(result.citations_removed, 1)
+    def test_rendered_citation_ranges_are_removed_in_both_forms(self) -> None:
+        fixture = json.loads(RENDERED_CITATIONS.read_text(encoding="utf-8"))
+        reporter, = fixture["defaults"]["reporter_cites"]
+        for form, reference, expected in (
+            ("full", reporter, "Beacon v. Lantern (6th Cir. 2020)"),
+            ("short", f"{reporter.rsplit(maxsplit=1)[0]} at ", "Beacon"),
+        ):
+            with self.subTest(form=form):
+                text = fixture["examples"][f"{form} reporter citation with a page range"]["expected"]
+                result = counted_name_only(text, (finding_at(text, reference, cast(CiteForm, form)),))
+                self.assertEqual(result.text, expected)
+                self.assertEqual(result.citations_removed, 1)
 
     def test_rendered_docket_examples_keep_their_name_and_attribution(self) -> None:
         fixture = json.loads(RENDERED_CITATIONS.read_text(encoding="utf-8"))

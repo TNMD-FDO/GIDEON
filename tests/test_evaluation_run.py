@@ -2590,6 +2590,41 @@ class NightlyCommand(unittest.TestCase):
         self.assertEqual(host.locks[backuplock.ENGINE_LOCK.path], held_text)
         self.assertFalse(any("INSERT INTO eval_runs" in (statement or "") for _, statement in host.calls))
 
+    def test_held_lock_at_the_nights_end_retry_keeps_the_runs_flags(self) -> None:
+        host = EvalHost()
+        night = _nightly_start()
+        end = datetime.combine(night.date() + timedelta(days=1), time(6), tzinfo=night.tzinfo)
+        now = [end - timedelta(minutes=1)]
+        held_by = backuplock.Record("visibly fictitious weekend decision", os.getpid() + 1, night)
+        host.locks[backuplock.ENGINE_LOCK.path] = held_by.to_json()
+        generation = _sibling_row(ROOT)["gen_id"]
+
+        def advance(seconds: float) -> None:
+            now[0] += timedelta(seconds=seconds)
+
+        code, stdout, stderr, _observed = _invoke_engine_command(
+            host,
+            slice_name="research-qa-lookup",
+            stack_name=CI_STACK,
+            kind=command.NIGHTLY_KIND,
+            clock=lambda: now[0],
+            sleep=advance,
+            flags=("--baseline", "off", "--generation", generation, "--force"),
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn(f"through the night's end {end.isoformat()}", stdout)
+        fix = next(line for line in stdout.splitlines() if "run this suite by hand" in line)
+        retry = fix.split("python3 -m gideon ", 1)[1].removesuffix(".")
+        self.assertEqual(
+            shlex.split(retry),
+            [
+                "eval", "run", "--slice", "research-qa-lookup", "--baseline", "off",
+                "--stack", CI_STACK, "--force", "--generation", generation,
+            ],
+        )
+        self.assertNotIn("--kind", retry)
+        self.assertFalse(any("INSERT INTO eval_runs" in (statement or "") for _, statement in host.calls))
+
     def test_outside_the_night_refuses_before_lock_for_weekday_and_weekend(self) -> None:
         night = _nightly_start()
         cases = (

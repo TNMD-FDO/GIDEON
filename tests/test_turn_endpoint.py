@@ -38,6 +38,13 @@ from test_turn_answer import (
     sentence_payload,
     with_usage,
 )
+from test_turn_canonical import (
+    CHUNKS_QUERY,
+    DOCUMENT_PAGES_QUERY,
+    FICTITIOUS_PIPELINE,
+    PAGE_ROWS_QUERY,
+    CanonicalRow,
+)
 from test_turn_frontend import KB_ID, KNOWLEDGE_ROUTE, SESSION_ROUTE, USER_ID
 from test_turn_generation import LiveRow, record_with_rows
 from test_turn_generator import generator_pin
@@ -78,7 +85,14 @@ from gideon.turn import (
 from gideon.turn.answer import LEGAL_BRANCH
 from gideon.turn.caller import Caller, Floor
 from gideon.turn.canonical import read_canonical
-from gideon.turn.citation import CITATION_FORMAT, CanonicalSpan, TagReader
+from gideon.turn.citation import (
+    CITATION_FORMAT,
+    TAG_ENTRY_LIMIT,
+    CanonicalSpan,
+    PageFacts,
+    PinciteCause,
+    TagReader,
+)
 from gideon.turn.config import (
     RETRIEVAL_CONFIG,
     OverrideRefusal,
@@ -91,6 +105,7 @@ from gideon.turn.instruction import INSTRUCTED_FORM, RETRIEVAL_INSTRUCTION
 from gideon.turn.kinds import KIND_RULE
 from gideon.turn.objects import CaseExtractor, CitationFinder
 from gideon.turn.opinions import read_opinions
+from gideon.turn.pincite import PINCITE_RULE
 from gideon.turn.prompt import (
     SECTION_LABELS,
     TIER_LABELS,
@@ -122,7 +137,6 @@ REPAIR_ONE_LINE = "Rewriting 1 sentence Legal could not confirm"
 REPAIR_TWO_LINE = "Rewriting 2 sentences Legal could not confirm"
 
 type OpinionRow = tuple[str, str | None, str, date, bool, str | None, str, list[str], int]
-type CanonicalRow = tuple[str, str, int, int, str, str]
 type RecordFake = tuple[MagicMock, AsyncMock]
 
 
@@ -286,6 +300,8 @@ class TurnEndpointFixture(unittest.TestCase):
             for doc in passage_docs if doc["found"] for source in (doc["_source"],)
         }
         self.canonical_documents: dict[str, str] = turn_fixture("canonical-documents.json")
+        self.page_rows: dict[tuple[str, str], tuple[tuple[str, int, int, str], ...]] = {}
+        self.document_pages: dict[tuple[str, str], tuple[int, int | None]] = {}
         self.opinion_name = "Fictitious Moonbell v. Cobalt Harbor"
         self.opinion_court = "ca11"
         self.opinion_date = date(2099, 3, 4)
@@ -476,7 +492,7 @@ class TurnEndpointFixture(unittest.TestCase):
             for chunk_id, text in chunks:
                 start = document.index(text)
                 content_hash = sha256(text.encode("utf-8")).hexdigest()
-                rows.append((chunk_id, doc_id, start, start + len(text), content_hash, digest))
+                rows.append((chunk_id, doc_id, start, start + len(text), content_hash, digest, FICTITIOUS_PIPELINE))
         return rows
 
     def app(self, settings: Settings, rows: Sequence[LiveRow] | None = None) -> Starlette:
@@ -514,17 +530,32 @@ class TurnEndpointFixture(unittest.TestCase):
 
         def corpus_record() -> MagicMock:
             connection, cursor = record_with_rows(())
+            chunks: Sequence[CanonicalRow] = ()
 
             async def execute_record_read(query: str, params: tuple[list[str]]) -> None:
+                nonlocal chunks
                 if "FROM public.sections " in query:
                     cursor.fetchall.return_value = self.footnote_rows
                 elif query == SOURCE_QUERY:
                     cursor.fetchall.return_value = [
                         self.treatment_opinions[doc_id] for doc_id in params[0] if doc_id in self.treatment_opinions
                     ]
-                elif "FROM public.chunks " in query:
+                elif query == CHUNKS_QUERY:
                     self.canonical_cursor = cursor
-                    cursor.fetchall.return_value = await self.canonical_rows(params[0])
+                    chunks = await self.canonical_rows(params[0])
+                    cursor.fetchall.return_value = chunks
+                elif query == PAGE_ROWS_QUERY:
+                    cursor.fetchall.return_value = [
+                        (chunk_id, label, start, end, scheme)
+                        for chunk_id, doc_id, chunk_start, chunk_end, _, _, pipeline in chunks
+                        for label, start, end, scheme in self.page_rows.get((doc_id, pipeline), ())
+                        if start < chunk_end and chunk_start < end
+                    ]
+                elif query == DOCUMENT_PAGES_QUERY:
+                    documents = dict.fromkeys((row[1], row[-1]) for row in chunks)
+                    cursor.fetchall.return_value = [
+                        (*key, *self.document_pages[key]) for key in documents if key in self.document_pages
+                    ]
                 else:
                     self.assertIn("FROM public.opinions ", query)
                     self.opinion_cursor = cursor
@@ -3683,6 +3714,108 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertNotIn("treatment", json.loads(row["timings_ms"]))
         self.assertEqual(json.loads(row["gate_report"])["citations"]["risk"], {})
 
+    def pincite_turn_fixture(self) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        fixture = turn_fixture("pincite-turn.json")
+        majority, _, dissent, _ = turn_fixture("passages-mget.json")["docs"]
+        self.lexical_candidates((majority["_id"], dissent["_id"]))
+        self.upstream_replies[self.mget_path] = {"docs": [{**doc, "_index": self.generation} for doc in (majority, dissent)]}
+        document = (majority["_source"]["doc_id"], FICTITIOUS_PIPELINE)
+        self.page_rows[document] = tuple(tuple(row) for row in fixture["page_rows"])
+        self.document_pages[document] = tuple(fixture["document_pages"])
+        self.opinion_cites = tuple(fixture["reporter_cites"])
+        return fixture, majority, dissent
+
+    def test_terminal_answer_displays_a_pin_a_range_and_the_unavailable_line(self) -> None:
+        """Pincites belong to answer mentions and stay out of passage citations and rows."""
+        fixture, majority, dissent = self.pincite_turn_fixture()
+        stream = sse(payload({"content": fixture["draft"]}, finish_reason="stop"))
+        labels = tuple(row[0] for row in fixture["page_rows"])
+        with patch.dict(self.page_rows, clear=True), patch.dict(self.document_pages, clear=True):
+            self.completions = [completion(FixtureStream(stream))]
+            baseline = self.read_events(self.request(payload=FULL_TURN, private_values=labels))
+            self.assert_answer_row(baseline, "complete")
+        self.completions = [completion(FixtureStream(stream))]
+        emitted = self.read_events(self.request(payload=FULL_TURN, answer_values=labels))
+
+        row = self.assert_answer_row(emitted, "complete")
+        self.assertEqual(emitted[-1][1]["text"], fixture["expected_text"])
+        self.assertEqual("".join(data["text"] for kind, data in emitted if kind == "text"), fixture["expected_text"])
+        chips = [data["citation"] for kind, data in emitted if kind == "passage"]
+        self.assertEqual(chips, [data["citation"] for kind, data in baseline if kind == "passage"])
+        self.assertEqual(chips, fixture["expected_chips"])
+        audit = self.audit_row()
+        for label in labels:
+            self.assertNotIn(label, repr(audit))
+        report = json.loads(row["gate_report"])
+        citations = report["citations"]
+        self.assertEqual(report["pincite_rule"], PINCITE_RULE)
+        self.assertEqual(citations["pincites"], {"pinned": 1, "ranged": 1, "no_anchor": 1})
+        self.assertEqual(citations["pincite_basis"], {"quotation": 1, "passage": 2})
+        self.assertEqual(citations["unpinciteable_lines"], 1)
+        self.assertEqual(citations["pincite_hits"], [
+            {"number": 1, "chunk_id": majority["_id"], "pincites": {"pinned": 1, "ranged": 1}},
+            {"number": 2, "chunk_id": dissent["_id"], "pincites": {"no_anchor": 1}},
+        ])
+
+    def test_pincite_counts_include_hits_displayed_past_the_tag_entry_limit(self) -> None:
+        """Citation totals cover all displayed mentions when original-tag entries are capped."""
+        fixture, majority, dissent = self.pincite_turn_fixture()
+        quote, paraphrase, _ = fixture["draft"].split("\n\n")
+        over_limit = TAG_ENTRY_LIMIT + 1
+        tags = " ".join(["[SRC:2]"] * over_limit)
+        draft = f"The fictitious dissent discussed the record {tags}.\n\n{paraphrase}\n\n{quote}"
+        self.completions = [completion(FixtureStream(sse(payload({"content": draft}, finish_reason="stop"))))]
+        emitted = self.read_events(self.request(payload=FULL_TURN))
+
+        row = self.assert_answer_row(emitted, "complete")
+        report = json.loads(row["gate_report"])
+        self.assertEqual(report["tag_resolution"]["tags"], over_limit + 2)
+        self.assertTrue(report["entries_truncated"])
+        self.assertEqual(len(report["entries"]), TAG_ENTRY_LIMIT)
+        self.assertEqual({entry["number"] for entry in report["entries"]}, {2})
+        citations = report["citations"]
+        self.assertEqual(citations["pincites"], {"pinned": 1, "ranged": 1, "no_anchor": over_limit})
+        self.assertEqual(citations["pincite_hits"], [
+            {"number": 1, "chunk_id": majority["_id"], "pincites": {"pinned": 1, "ranged": 1}},
+            {"number": 2, "chunk_id": dissent["_id"], "pincites": {"no_anchor": over_limit}},
+        ])
+        self.assertEqual(sum(citations["pincites"].values()), citations["full"] + citations["short"])
+        per_hit: Counter[str] = Counter()
+        for hit in citations["pincite_hits"]:
+            per_hit.update(hit["pincites"])
+        self.assertEqual(dict(per_hit), citations["pincites"])
+        terminal = emitted[-1][1]["text"]
+        self.assertEqual(terminal.count(" [1]"), 2)
+        self.assertEqual(terminal.count(" [2]"), over_limit)
+        self.assertEqual(citations["unpinciteable_lines"], terminal.count(notice.UNPINCITEABLE_LINE))
+        self.assertEqual(citations["unpinciteable_lines"], 1)
+
+    def test_retagged_repair_counts_the_displayed_hit_and_keeps_the_original_tag(self) -> None:
+        """A repaired citation is counted against its new hit while the tag entry records the draft."""
+        fixture, majority, dissent = self.pincite_turn_fixture()
+        source = dissent["_source"]
+        doc_id, text = source["doc_id"], source["text"]
+        start = self.canonical_documents[doc_id].index(text)
+        page = int(fixture["page_rows"][-1][0]) + 1
+        document = (doc_id, FICTITIOUS_PIPELINE)
+        self.page_rows[document] = ((str(page), start, start + len(text), fixture["page_rows"][0][3]),)
+        self.document_pages[document] = (1, page)
+        claim = f"The dissent says “{text.removesuffix('.')}”"
+        emitted = self.quote_repair_events(f"{claim} [SRC:1].", f"{claim} [SRC:2].")
+
+        row = self.assert_answer_row(emitted, "complete")
+        cite, = fixture["reporter_cites"]
+        rendered = fixture["expected_chips"][1].replace(cite, f"{cite}, {page}", 1)
+        self.assertEqual(emitted[-1][1]["text"], f"{claim} {rendered}.")
+        report = json.loads(row["gate_report"])
+        self.assertEqual(report["hold"]["sentences"], {"held": 1, "repaired": 1, "removed": 0})
+        self.assertEqual(report["entries"], [{
+            "ordinal": 1, "number": 1, "chunk_id": majority["_id"], "reason": None, "risk": None,
+        }])
+        self.assertEqual(report["citations"]["pincite_hits"], [
+            {"number": 2, "chunk_id": dissent["_id"], "pincites": {"pinned": 1}},
+        ])
+
     def test_full_turn_streams_passages_phases_text_and_the_complete_answer_in_order(self) -> None:
         stored = self.passage_doc["_source"]
         canonical_text = stored["text"]
@@ -3716,6 +3849,7 @@ class TurnEndpoint(TurnEndpointFixture):
             CanonicalSpan(hit["chunk_id"], hit["doc_id"], span_start, span_start + len(canonical_text), canonical_text)
             for hit in final_set
         ])
+        self.assertEqual([hit.page_facts for hit in citation_hits], [PageFacts((), 0, None) for _ in final_set])
         self.assertNotIn(canonical_text, repr(citation_hits))
         self.assertNotIn(self.opinion_name, repr(citation_hits))
         emitted = self.read_events(response)
@@ -3748,9 +3882,10 @@ class TurnEndpoint(TurnEndpointFixture):
         payloads = [line.removeprefix(b"data: ").decode() for line in self.capture.splitlines() if line.startswith(b"data: ")]
         expected, finish_reason = recorded_answer(payloads)
         self.assertEqual(finish_reason, "stop")
-        rendered = f"{self.opinion_name}, {preferred_cite} (11th Cir. {self.opinion_date.year}) [1]"
-        self.assertEqual(emitted[0][1]["citation"], rendered)
-        expected += f" {rendered}"
+        attribution = f"{self.opinion_name}, {preferred_cite} (11th Cir. {self.opinion_date.year})"
+        chip_citation = f"{attribution} [1]"
+        self.assertEqual(emitted[0][1]["citation"], chip_citation)
+        expected += f" {attribution} {notice.UNPINCITEABLE_LINE} [1]"
         sentences = [sentence_payload(expected, "source_claim")]
         self.assertEqual(emitted[source_count + 2:-1], [("text", {"text": expected, "sentences": sentences})])
         kind, terminal = emitted[-1]
@@ -3768,11 +3903,12 @@ class TurnEndpoint(TurnEndpointFixture):
         tick, = clock_after_answer
         self.assertGreater(tick * 1000, timings["total"])
         row = self.assert_answer_row(emitted, "complete")
-        self.assert_first_hit_report(row)
+        self.assert_first_hit_report(row, pincite_cause="no_anchor", unpinciteable_lines=1)
         self.opinion_cursor.execute.assert_awaited_once()
-        self.canonical_cursor.execute.assert_awaited_once()
-        _, params = self.canonical_cursor.execute.await_args.args
-        self.assertEqual(params, ([hit["chunk_id"] for hit in final_set],))
+        params = ([hit["chunk_id"] for hit in final_set],)
+        self.assertEqual(self.canonical_cursor.execute.await_args_list, [
+            call(CHUNKS_QUERY, params), call(PAGE_ROWS_QUERY, params), call(DOCUMENT_PAGES_QUERY, params),
+        ])
         audit = repr(self.audit_row())
         for value in (PASSAGE_SENTINEL, self.opinion_name, *self.opinion_cites):
             self.assertNotIn(value, audit)
@@ -3801,7 +3937,7 @@ class TurnEndpoint(TurnEndpointFixture):
         listing_request, request = self.engine_requests
         self.assertEqual(listing_request.method, "GET")
         self.assertEqual((request.method, request.headers["content-type"]), ("POST", "application/json"))
-        self.assertNotIn(rendered.encode(), request.content)
+        self.assertNotIn(chip_citation.encode(), request.content)
         self.assertEqual(json.loads(self.requests[self.mget_path].content), {
             "docs": [
                 {"_id": entry["chunk_id"], "_source": ["text", "section_type", "doc_id", "section_id", "token_count"]}
@@ -4066,7 +4202,8 @@ class TurnEndpoint(TurnEndpointFixture):
 
     def assert_first_hit_report(
         self, row: dict[str, Any], *, short: int = 0, badges: dict[str, int] | None = None,
-        footnotes_unnumbered: int = 0, docket_form: int = 0,
+        footnotes_unnumbered: int = 0, docket_form: int = 0, pincite_cause: PinciteCause = "no_reporter",
+        unpinciteable_lines: int = 0,
     ) -> None:
         first, *_ = json.loads(row["evidence"])
         count = 1 + short
@@ -4074,11 +4211,15 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(json.loads(row["gate_report"]), {
             "citation_format": CITATION_FORMAT,
             "quote_rule": QUOTE_RULE,
+            "pincite_rule": PINCITE_RULE,
             "quotes": dict.fromkeys(quote_check.tally_words, 0),
             "tag_resolution": {"tags": count, "resolved": count, "unresolved": 0, "malformed": 0},
             "citations": {
                 "full": 1, "short": short, "sections": {self.passage_doc["_source"]["section_type"]: count},
                 "badges": badges or {}, "risk": {}, "footnotes_unnumbered": footnotes_unnumbered, "docket_form": docket_form,
+                "pincites": {pincite_cause: count}, "pincite_basis": {"passage": count},
+                "unpinciteable_lines": unpinciteable_lines,
+                "pincite_hits": [{"number": first["number"], "chunk_id": first["chunk_id"], "pincites": {pincite_cause: count}}],
             },
             "entries": [
                 {"ordinal": ordinal, "number": first["number"], "chunk_id": first["chunk_id"], "reason": None, "risk": None}
@@ -4669,6 +4810,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(report["tag_resolution"], {"tags": 3, "resolved": 1, "unresolved": 1, "malformed": 1})
         self.assertEqual(report["citations"], {
             "full": 0, "short": 0, "sections": {}, "badges": {}, "risk": {}, "footnotes_unnumbered": 0, "docket_form": 0,
+            "pincites": {}, "pincite_basis": {}, "unpinciteable_lines": 0, "pincite_hits": [],
         })
         self.assertEqual(report["hold"], {
             "release_unit": RESEARCH_CONFIG["release_unit"],

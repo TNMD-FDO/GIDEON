@@ -49,18 +49,22 @@ class QuotationEntry:
 
 
 @dataclass(frozen=True, slots=True)
-class _TagRun:
+class TagRun:
+    """A sentence's consecutive source tags and their first offset."""
+
     start: int
     tags: tuple[ResolvedTag | FailedTag, ...]
 
 
-def _tag_runs(pieces: Sequence[Piece]) -> Iterator[_TagRun]:
+def tag_runs(pieces: Sequence[Piece]) -> Iterator[TagRun]:
+    """Yield the sentence's tag runs in text order."""
+
     offset = start = 0
     tags: list[ResolvedTag | FailedTag] = []
     for piece in pieces:
         if isinstance(piece, TextPiece):
             if tags and piece.text.strip():
-                yield _TagRun(start, tuple(tags))
+                yield TagRun(start, tuple(tags))
                 tags.clear()
         else:
             if not tags:
@@ -68,7 +72,13 @@ def _tag_runs(pieces: Sequence[Piece]) -> Iterator[_TagRun]:
             tags.append(piece)
         offset += len(piece.text)
     if tags:
-        yield _TagRun(start, tuple(tags))
+        yield TagRun(start, tuple(tags))
+
+
+def quotation_run_index(run_starts: Sequence[int], end: int) -> int:
+    """Pair a quotation with the first following run, falling back to the last run."""
+
+    return min(bisect_left(run_starts, end), len(run_starts) - 1)
 
 
 def _opens_straight(text: str, index: int) -> bool:
@@ -308,7 +318,7 @@ def _document_ranges(match: _Match, folded: _Folded, offset: int) -> tuple[_Rang
 
 
 def _read_quote(
-    ordinal: int, start: int, end: int, sentence: str, run: _TagRun, *,
+    ordinal: int, start: int, end: int, sentence: str, run: TagRun, *,
     closed: bool, tag_inside: bool, evidence: Mapping[int, CitationHit], folded_spans: dict[int, _Folded],
 ) -> QuotationEntry:
     numbers = tuple(tag.entry.number for tag in run.tags if tag.entry.number is not None)
@@ -352,7 +362,7 @@ def _read_quote(
 def read_quotations(pieces: Sequence[Piece], evidence: Mapping[int, CitationHit]) -> tuple[QuotationEntry, ...]:
     """Read the quotations of a tagged sentence in order using their following tag runs."""
 
-    runs = tuple(_tag_runs(pieces))
+    runs = tuple(tag_runs(pieces))
     if not runs:
         return ()
     starts = [run.start for run in runs]
@@ -360,9 +370,9 @@ def read_quotations(pieces: Sequence[Piece], evidence: Mapping[int, CitationHit]
     folded_spans: dict[int, _Folded] = {}
     entries = []
     for ordinal, (start, end, closed) in enumerate(_quotation_ranges(pieces), 1):
-        following = bisect_left(starts, end)
+        inside = bisect_right(starts, start)
         entries.append(_read_quote(
-            ordinal, start, end, sentence, runs[min(following, len(runs) - 1)], closed=closed,
-            tag_inside=bisect_right(starts, start) < following, evidence=evidence, folded_spans=folded_spans,
+            ordinal, start, end, sentence, runs[quotation_run_index(starts, end)], closed=closed,
+            tag_inside=inside < len(starts) and starts[inside] < end, evidence=evidence, folded_spans=folded_spans,
         ))
     return tuple(entries)

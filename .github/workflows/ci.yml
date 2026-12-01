@@ -10,14 +10,21 @@ jobs:
     # A push to main in the private repository runs on the box's runner, so the
     # hosted minutes go to pull requests. A pull request stays hosted, since its
     # code never runs on the persistent runner, and the public export stays
-    # hosted because its repository is not private. Each step carries an if on
-    # the runner's kind, so no step can run on the wrong one.
+    # hosted because its repository is not private. The checkout runs on both
+    # kinds of runner, and the other steps are guarded by the runner's kind.
     # The gate uses the box's second runner instance, leaving the previous run's box jobs free.
     # A pull request runs the reduced gate so it returns inside the limit; its
     # whole-suite verdict is the box gate at its landing and the push gate on main.
+    # On the box, a marker records the job's start before the checkout. On a
+    # failure, the last step lists the crash reports in /var/crash written
+    # since that marker, by path and modification time, and reads none.
     runs-on: ${{ github.event_name == 'push' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "checks"]') || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
+      - name: Mark the job start on the box
+        id: mark-job-start
+        if: runner.environment == 'self-hosted'
+        run: ': > "$RUNNER_TEMP/checks-start"'
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         if: runner.environment == 'github-hosted'
@@ -53,6 +60,36 @@ jobs:
         # --masked runs pytest where the box's own paths read as empty and only
         # loopback is reachable, so the run sees what a hosted runner sees.
         run: .venv/bin/python -m tools.gate --all --masked
+      - name: List crash reports on the box
+        if: failure() && runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          if [[ ! -d /var/crash ]]; then
+            printf '%s\n' '/var/crash is absent.' || exit 0
+            exit 0
+          fi
+          if [[ -f "$RUNNER_TEMP/checks-start" ]]; then
+            if ! newer=$(find /var/crash -maxdepth 1 -type f -name '*.crash' -newer "$RUNNER_TEMP/checks-start" -printf '%p %T+ %Tz\n'); then
+              printf '%s\n' 'Could not list newer crash reports. Check access to /var/crash and the job start marker.' || exit 0
+              exit 0
+            fi
+            if [[ -n "$newer" ]]; then
+              printf '%s\n' 'Crash reports written during the job:' "$newer" || exit 0
+              exit 0
+            fi
+            printf '%s\n' 'No crash report was written during the job. An unread report can prevent apport from writing a new one for the same executable.' || exit 0
+            printf '%s\n' 'Standing reports dated at or before the job start:' || exit 0
+          else
+            printf '%s\n' 'The job start is unknown. Listing standing crash reports.' || exit 0
+          fi
+          if ! standing=$(find /var/crash -maxdepth 1 -type f -name '*.crash' -printf '%p %T+ %Tz\n'); then
+            printf '%s\n' 'Could not list standing crash reports. Check access to /var/crash.' || exit 0
+          elif [[ -n "$standing" ]]; then
+            printf '%s\n' "$standing" || exit 0
+          else
+            printf '%s\n' 'No standing crash reports.' || exit 0
+          fi
+          exit 0
 
   mirror-images:
     # The one CI step only the box can perform: copy every images.lock pin into

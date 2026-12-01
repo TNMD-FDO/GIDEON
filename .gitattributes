@@ -82,3 +82,4 @@ docs/research/ export-ignore
 tests/test_archi_budget.py export-ignore
 tests/test_research_notes.py export-ignore
 tests/test_spec_current.py export-ignore
+tests/test_census.py export-ignore

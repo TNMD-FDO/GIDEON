@@ -1,5 +1,5 @@
 {
-  "citation_format": 2,
+  "citation_format": 3,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -19,16 +19,18 @@
       "hit": {
         "number": 3, "doc_id": "burris", "case_name": "United States v. Burris",
         "reporter_cites": ["912 F.3d 386"], "decided_date": "2019-01-10",
-        "en_banc": true, "pincite": "397"
+        "en_banc": true
       },
+      "mention": {"state": "pinned", "cause": null, "basis": "quotation", "pages": "397"},
       "expected": "United States v. Burris, 912 F.3d 386, 397 (6th Cir. 2019) (en banc) [3]"
     },
     "short with a pincite": {
       "hit": {
         "number": 3, "doc_id": "burris", "case_name": "United States v. Burris",
         "reporter_cites": ["912 F.3d 386"], "decided_date": "2019-01-10",
-        "en_banc": true, "pincite": "398"
+        "en_banc": true
       },
+      "mention": {"state": "pinned", "cause": null, "basis": "quotation", "pages": "398"},
       "short": true,
       "expected": "Burris, 912 F.3d at 398 [3]"
     },
@@ -36,16 +38,18 @@
       "hit": {
         "number": 7, "case_name": "Smith v. Jones", "reporter_cites": ["45 F.4th 100"],
         "court_form": "9th Cir.", "decided_date": "2022-09-01", "section_type": "dissent",
-        "section_author": "Lee", "authority_tier": "persuasive", "pincite": "112"
+        "section_author": "Lee", "authority_tier": "persuasive"
       },
+      "mention": {"state": "pinned", "cause": null, "basis": "quotation", "pages": "112"},
       "expected": "Smith v. Jones, 45 F.4th 100, 112 (9th Cir. 2022) (Lee, J., dissenting) [persuasive] [7]"
     },
     "Supreme Court syllabus with a pincite": {
       "hit": {
         "number": 12, "case_name": "Doe v. Roe", "reporter_cites": ["111 S. Ct. 3", "500 U.S. 1"],
         "court_form": null, "decided_date": "1991-02-19", "section_type": "syllabus",
-        "authority_tier": "scotus", "pincite": "5"
+        "authority_tier": "scotus"
       },
+      "mention": {"state": "pinned", "cause": null, "basis": "quotation", "pages": "5"},
       "shown_cite": "500 U.S. 1",
       "expected": "Doe v. Roe, 500 U.S. 1, 5 (1991) (syllabus — not the opinion of the Court) [12]"
     },
@@ -77,6 +81,28 @@
       },
       "short": true,
       "expected": "Burris, 912 F.3d 386 [3]"
+    },
+    "full reporter citation with an unavailable pincite": {
+      "hit": {},
+      "mention": {"state": "unpinciteable", "cause": "no_anchor", "basis": "passage", "pages": null},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (pincite unavailable — no page data for this text) [1]"
+    },
+    "short reporter citation with an unavailable pincite": {
+      "hit": {},
+      "mention": {"state": "unpinciteable", "cause": "uncovered", "basis": "quotation", "pages": null},
+      "short": true,
+      "expected": "Beacon, 999 F.3d 42 [1]"
+    },
+    "full reporter citation with a page range": {
+      "hit": {},
+      "mention": {"state": "ranged", "cause": null, "basis": "passage", "pages": "45–47"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42, 45–47 (6th Cir. 2020) [1]"
+    },
+    "short reporter citation with a page range": {
+      "hit": {},
+      "mention": {"state": "ranged", "cause": null, "basis": "quotation", "pages": "45–47"},
+      "short": true,
+      "expected": "Beacon, 999 F.3d at 45–47 [1]"
     },
     "per curiam": {
       "hit": {"section_type": "per_curiam"},
@@ -151,10 +177,12 @@
     },
     "stored singular docket prefix": {
       "hit": {"reporter_cites": [], "docket": "No. 99-100"},
+      "mention": {"state": "unpinciteable", "cause": "no_reporter", "basis": "passage", "pages": null},
       "expected": "Beacon v. Lantern, No. 99-100 (6th Cir. Mar. 3, 2020) [1]"
     },
     "stored plural docket prefix in short form": {
       "hit": {"reporter_cites": [], "docket": "Nos. 99-100 and 99-101"},
+      "mention": {"state": "unpinciteable", "cause": "no_reporter", "basis": "passage", "pages": null},
       "short": true,
       "expected": "Beacon, Nos. 99-100 and 99-101 [1]"
     },
@@ -241,12 +269,13 @@
     "negative pattern in part": {
       "hit": {
         "number": 3, "doc_id": "bricker", "case_name": "United States v. Bricker",
-        "reporter_cites": ["123 F.3d 456"], "pincite": "460", "decided_date": "1999-01-01",
+        "reporter_cites": ["123 F.3d 456"], "decided_date": "1999-01-01",
         "risk": {
           "state": "negative", "source": "pattern", "signal": "overruled", "qualifier": "in_part",
           "name": "United States v. Hall", "court_form": "6th Cir.", "year": 2026
         }
       },
+      "mention": {"state": "pinned", "cause": null, "basis": "quotation", "pages": "460"},
       "expected": "United States v. Bricker, 123 F.3d 456, 460 (6th Cir. 1999) (overruled in part — see Hall, 6th Cir. 2026) [3]"
     },
     "negative pattern on other grounds with en banc and attribution": {
@@ -257,7 +286,8 @@
           "name": "Fictitious Harbor v. Beacon", "court_form": "6th Cir.", "year": 2026
         }
       },
-      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (en banc) (reversed on other grounds — see Fictitious Harbor, 6th Cir. 2026) (dissenting opinion) [persuasive] [unpublished] [1]"
+      "mention": {"state": "unpinciteable", "cause": "no_anchor", "basis": "passage", "pages": null},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (en banc) (pincite unavailable — no page data for this text) (reversed on other grounds — see Fictitious Harbor, 6th Cir. 2026) (dissenting opinion) [persuasive] [unpublished] [1]"
     },
     "negative pattern without a qualifier with footnote and badges": {
       "hit": {

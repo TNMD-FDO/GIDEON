@@ -16,6 +16,8 @@ _EMPTY_RESULT_OPENING: Final = "Legal found no holding on this in GIDEON's corpu
 EXISTENCE_SCOPE: Final = "Not finding a holding here is not evidence that none exists."
 VERIFYING_PLACEHOLDER: Final = "[verifying…]"
 REMOVAL_NOTICE: Final = "[A sentence has been removed. Legal could not confirm it against the passages it found.]"
+# Follows a full-form citation showing a reporter cite with no computed page.
+UNPINCITEABLE_LINE: Final = "(pincite unavailable — no page data for this text)"
 NOTHING_SURVIVES_NOTICE: Final = (
     "Legal found passages on this question but could not give an answer it could match to them. "
     "The passages are included with this reply. Asking again or rewording the question may help."

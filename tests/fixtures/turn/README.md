@@ -7,6 +7,8 @@
 - `kind-rule.json` records `KIND_RULE` and fictitious sentences with their expected kinds, matched spans, unmatched types, and quotation states.
 - `legal-prompt.json` records a fictitious Legal turn with its citation-bearing history, expected name-only answer, evidence with court-file names and treatment signals, retrieval provenance, question, and assembled messages.
 - `passages-mget.json` supplies passage text, section types, document IDs, and token counts for three chunks, plus one missing chunk.
+- `pincite-rule.json` records the rule version, page-fit window, and expected mention pincites for fictitious spans, anchors, and reporter cites.
+- `pincite-turn.json` records fictitious page rows and an endpoint answer with a pinned quotation, a paraphrase range, and a full citation with the unavailable-pincite line.
 - `plan-completion.json` supplies a non-streamed engine completion for the fictitious follow-up, with the plan encoded in the assistant message.
 - `query-plan.json` records the version, earlier user messages, and current message for a fictitious follow-up, along with the whole planner request.
 - `quote-rule.json` records the quotation rule version, bracket bound, and expected verdicts and document ranges for fictitious tagged sentences.

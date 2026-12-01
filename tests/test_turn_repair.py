@@ -11,7 +11,7 @@ from unittest.mock import patch
 import httpx
 from test_api_completions import FixtureStream, GatedStream
 from test_api_judged import SEED_DIR, seed_cases
-from test_turn_citation import fictitious_hit
+from test_turn_citation import NO_ANCHOR, fictitious_hit
 from test_turn_legs import FIXTURES, turn_fixture
 
 from gideon import guardrail
@@ -138,7 +138,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
                 assert final is not None
                 self.assertEqual(final.end, "complete")
                 self.assertEqual([entry.end for entry in final.report.entries], ["repaired"] + ["removed"] * (count - 1))
-                self.assertIn(render_citation(self.hits[1]), final.text)
+                self.assertIn(render_citation(self.hits[1], pincite=NO_ANCHOR), final.text)
                 self.assertIn(notice.REMOVAL_NOTICE, final.text)
                 self.assertNotIn(self.rewrites[0]["text"], repr(result))
                 self.assertNotIn(self.fixture["choices"][0]["message"]["reasoning_content"], repr(result))
@@ -161,7 +161,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final.end, "complete")
         self.assertEqual(final.text.count(notice.REMOVAL_NOTICE), 3)
         self.assertNotIn("A second sentence points outside", final.text)
-        self.assertIn(f"{render_citation(self.hits[0])}\n{render_citation(self.hits[1])}", final.text)
+        self.assertIn("\n".join(render_citation(hit, pincite=NO_ANCHOR) for hit in self.hits), final.text)
 
     async def test_user_fact_repair_accepts_clean_text_with_or_without_a_tag(self) -> None:
         question = "I waited 14 days."
@@ -185,7 +185,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([entry.end for entry in final.report.entries], ["repaired", "repaired", *(["removed"] * 4)])
         self.assertEqual([release.text for release in final.releases], [
             question + "\n\n",
-            f"The ledger records the delay {render_citation(self.hits[0])}.\n\n",
+            f"The ledger records the delay {render_citation(self.hits[0], pincite=NO_ANCHOR)}.\n\n",
             *([notice.REMOVAL_NOTICE + "\n\n"] * 3),
             notice.REMOVAL_NOTICE,
         ])

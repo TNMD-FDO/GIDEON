@@ -6,7 +6,12 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Protocol
 
-from gideon.turn.notice import ANALYSIS_LABEL, REMOVAL_NOTICE, VERIFYING_PLACEHOLDER
+from gideon.turn.notice import (
+    ANALYSIS_LABEL,
+    REMOVAL_NOTICE,
+    UNPINCITEABLE_LINE,
+    VERIFYING_PLACEHOLDER,
+)
 from gideon.turn.research import RESEARCH_CONFIG
 
 USER_ROLE: Final = "user"
@@ -68,6 +73,7 @@ class CitationFinding(Protocol):
 
 _MARKER = re.compile(
     rf"\[(?:SRC:)?[0-9]+\]|{re.escape(REMOVAL_NOTICE)}|{re.escape(VERIFYING_PLACEHOLDER)}|{re.escape(ANALYSIS_LABEL)}"
+    rf"|{re.escape(UNPINCITEABLE_LINE)}"
 )
 _AT = re.compile(r"\bat[ \t]*\Z", re.IGNORECASE)
 _DASH_PAGE = r"[ \t]*[-–—][ \t]*[0-9]+"

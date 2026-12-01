@@ -1,7 +1,9 @@
-"""Read and verify the final set's chunk spans from the canonical document store."""
+"""Read the final set's canonical spans and recorded reporter-page facts."""
 
 import asyncio
+from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
@@ -14,16 +16,31 @@ from gideon.api.settings import RecordCoordinates
 from gideon.host.cas import get
 from gideon.host.report import Problem
 from gideon.host.sysio import PathLike, ReadBytesHost, RealHost
-from gideon.turn.citation import CanonicalSpan
+from gideon.turn.citation import CanonicalSpan, PageFacts, PageRow
 from gideon.turn.generation import Connect
 from gideon.turn.states import State, TurnFailure
 
 # exempt: a starting bound, corrected by the canonical timing.
 CANONICAL_TIMEOUT_SECONDS: Final = 2.0
 _CHUNKS_SQL: Final = (
-    "SELECT c.chunk_id, c.doc_id, c.char_start, c.char_end, c.content_hash, d.canonical_text_sha256 "
+    "SELECT c.chunk_id, c.doc_id, c.char_start, c.char_end, c.content_hash, d.canonical_text_sha256, c.pipeline "
     "FROM public.chunks AS c JOIN public.documents AS d ON d.doc_id = c.doc_id "
     "WHERE c.chunk_id = ANY(%s)"
+)
+_REPORTER_PAGES_JOIN: Final = (
+    "JOIN public.anchors AS a ON a.doc_id = c.doc_id AND a.pipeline = c.pipeline AND a.kind = 'reporter_page' "
+)
+_PAGE_ROWS_SQL: Final = (
+    "SELECT c.chunk_id, a.label, a.char_start, a.char_end, a.attrs ->> 'scheme' "
+    "FROM public.chunks AS c " + _REPORTER_PAGES_JOIN
+    + "AND a.char_start < c.char_end AND c.char_start < a.char_end "
+    "WHERE c.chunk_id = ANY(%s) ORDER BY c.chunk_id, a.char_start"
+)
+_DOCUMENT_PAGES_SQL: Final = (
+    "SELECT c.doc_id, c.pipeline, count(DISTINCT a.attrs ->> 'scheme'), "
+    "min(CASE WHEN a.label ~ '^[0-9]{1,6}$' THEN a.label::integer END) "
+    "FROM (SELECT DISTINCT doc_id, pipeline FROM public.chunks WHERE chunk_id = ANY(%s)) AS c "
+    + _REPORTER_PAGES_JOIN + "GROUP BY c.doc_id, c.pipeline"
 )
 
 
@@ -31,26 +48,78 @@ class _ReadObject(Protocol):
     def __call__(self, host: ReadBytesHost, name: str, *, root: PathLike) -> bytes | Problem: ...
 
 
-type _Chunk = tuple[str, int, int, str, str]
+@dataclass(frozen=True, slots=True)
+class CanonicalEvidence:
+    """Verified spans and reporter-page facts, both keyed by chunk id."""
+
+    spans: Mapping[str, CanonicalSpan]
+    page_facts: Mapping[str, PageFacts]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Chunk:
+    doc_id: str
+    char_start: int
+    char_end: int
+    content_hash: str
+    canonical_hash: str
+    pipeline: str
 
 
 def _chunks(rows: Sequence[tuple[object, ...]], requested: Mapping[str, str]) -> dict[str, _Chunk]:
     chunks: dict[str, _Chunk] = {}
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 6:
+        if not isinstance(row, tuple) or len(row) != 7:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
-        chunk_id, doc_id, start, end, content_hash, canonical_hash = row
+        chunk_id, doc_id, start, end, content_hash, canonical_hash, pipeline = row
         if not (
             isinstance(chunk_id, str) and chunk_id not in chunks
             and isinstance(doc_id, str) and requested.get(chunk_id) == doc_id
             and type(start) is int and type(end) is int and 0 <= start < end
             and isinstance(content_hash, str) and isinstance(canonical_hash, str)
+            and isinstance(pipeline, str) and pipeline
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
-        chunks[chunk_id] = (doc_id, start, end, content_hash, canonical_hash)
+        chunks[chunk_id] = _Chunk(doc_id, start, end, content_hash, canonical_hash, pipeline)
     if chunks.keys() != requested.keys():
         raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
     return chunks
+
+
+def _page_rows(rows: Sequence[tuple[object, ...]], chunks: Mapping[str, _Chunk]) -> dict[str, list[PageRow]]:
+    pages: dict[str, list[PageRow]] = defaultdict(list)
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != 5:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        chunk_id, label, start, end, scheme = row
+        if not (
+            isinstance(chunk_id, str) and (chunk := chunks.get(chunk_id)) is not None
+            and isinstance(label, str) and label and isinstance(scheme, str)
+            and type(start) is int and type(end) is int and 0 <= start < end
+            and start < chunk.char_end and chunk.char_start < end
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        pages[chunk_id].append(PageRow(label, start, end))
+    return pages
+
+
+def _document_pages(
+    rows: Sequence[tuple[object, ...]], requested: set[tuple[str, str]],
+) -> dict[tuple[str, str], tuple[int, int | None]]:
+    documents: dict[tuple[str, str], tuple[int, int | None]] = {}
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != 4:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        doc_id, pipeline, scheme_count, lowest = row
+        if not (
+            isinstance(doc_id, str) and isinstance(pipeline, str)
+            and (key := (doc_id, pipeline)) in requested and key not in documents
+            and type(scheme_count) is int and scheme_count > 0
+            and (lowest is None or type(lowest) is int and lowest >= 0)
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
+        documents[key] = (scheme_count, lowest)
+    return documents
 
 
 async def _fetch_rows(cursor: AsyncCursor[tuple[object, ...]]) -> list[tuple[object, ...]]:
@@ -66,21 +135,22 @@ async def _read_spans(
     host = RealHost()
     documents: dict[str, tuple[str, str]] = {}
     spans: dict[str, CanonicalSpan] = {}
-    for chunk_id, (doc_id, start, end, content_hash, canonical_hash) in chunks.items():
+    for chunk_id, chunk in chunks.items():
+        doc_id, start, end = chunk.doc_id, chunk.char_start, chunk.char_end
         if doc_id not in documents:
-            data = await asyncio.to_thread(read_object, host, canonical_hash, root=cas_root)
+            data = await asyncio.to_thread(read_object, host, chunk.canonical_hash, root=cas_root)
             if isinstance(data, Problem):
                 raise TurnFailure(State.RECORD_UNAVAILABLE, "canonical")
             try:
                 document = data.decode("utf-8")
             except UnicodeDecodeError:
                 raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical") from None
-            documents[doc_id] = (canonical_hash, document)
+            documents[doc_id] = (chunk.canonical_hash, document)
         stored_hash, document = documents[doc_id]
-        if canonical_hash != stored_hash or end > len(document):
+        if chunk.canonical_hash != stored_hash or end > len(document):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
         text = document[start:end]
-        if sha256(text.encode("utf-8")).hexdigest() != content_hash:
+        if sha256(text.encode("utf-8")).hexdigest() != chunk.content_hash:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "canonical")
         spans[chunk_id] = CanonicalSpan(chunk_id, doc_id, start, end, text)
     return MappingProxyType(spans)
@@ -90,13 +160,13 @@ async def read_canonical(
     record: RecordCoordinates, hits: Iterable[tuple[str, str]], cas_root: Path,
     *, connect: Connect = AsyncConnection.connect, read_object: _ReadObject = get,
     timeout: float = CANONICAL_TIMEOUT_SECONDS,
-) -> Mapping[str, CanonicalSpan]:
-    """Read verified spans by chunk id under one deadline for the record and store."""
+) -> CanonicalEvidence:
+    """Read spans and page facts by chunk id under one deadline for the record and store."""
 
     requested = dict(hits)
     connection: AsyncConnection[tuple[object, ...]] | None = None
 
-    async def read_record_and_store() -> Mapping[str, CanonicalSpan]:
+    async def read_record_and_store() -> CanonicalEvidence:
         nonlocal connection
         password = record.password_file.read_text(encoding="utf-8").strip()
         if not password:
@@ -105,10 +175,24 @@ async def read_canonical(
             host=record.host, port=record.port, dbname=record.database_name,
             user=record.role, password=password, autocommit=True,
         )
+        params = (list(requested),)
         async with connection.cursor() as cursor:
-            await cursor.execute(_CHUNKS_SQL, (list(requested),))
+            await cursor.execute(_CHUNKS_SQL, params)
             chunks = _chunks(await _fetch_rows(cursor), requested)
-        return await _read_spans(chunks, cas_root, read_object)
+            await cursor.execute(_PAGE_ROWS_SQL, params)
+            pages = _page_rows(await _fetch_rows(cursor), chunks)
+            await cursor.execute(_DOCUMENT_PAGES_SQL, params)
+            documents = _document_pages(
+                await _fetch_rows(cursor), {(chunk.doc_id, chunk.pipeline) for chunk in chunks.values()},
+            )
+        page_facts = {}
+        for chunk_id, chunk in chunks.items():
+            document = documents.get((chunk.doc_id, chunk.pipeline))
+            page_facts[chunk_id] = (
+                PageFacts((), 0, None) if document is None else PageFacts(tuple(pages.get(chunk_id, ())), *document)
+            )
+        spans = await _read_spans(chunks, cas_root, read_object)
+        return CanonicalEvidence(spans, MappingProxyType(page_facts))
 
     task = asyncio.create_task(read_record_and_store())
     try:

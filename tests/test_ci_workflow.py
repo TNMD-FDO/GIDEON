@@ -1,4 +1,4 @@
-"""Check CI runner routing, box label equality, concurrency, guarded steps, and gate flags."""
+"""Check CI runner routing, label equality, concurrency, guards, gate flags, and crash reporting."""
 
 from __future__ import annotations
 
@@ -20,13 +20,38 @@ _PRIVATE_PUSH = re.compile(
 _FROM_JSON = re.compile(r"fromJSON\('([^']+)'\)")
 _HOSTED_FALLBACK = re.compile(r"\|\|\s*'ubuntu-latest'\s*}}$")
 _BOX_LABEL = re.compile(r"['\"]self-hosted['\"]")
+_CHECKOUT = re.compile(r"actions/checkout@[^@\s]+")
+_RUNNER_KIND = r"runner\.environment\s*==\s*"
+_SELF_HOSTED = re.compile(_RUNNER_KIND + "'self-hosted'")
+_FAILURE_GUARD = re.compile(r"failure\s*\(\s*\)\s*&&\s*" + _SELF_HOSTED.pattern)
 _STEP_GUARD = re.compile(
-    r"runner\.environment\s*==\s*'(?P<environment>github-hosted|self-hosted)'"
+    _RUNNER_KIND + r"'(?P<environment>github-hosted|self-hosted)'"
     r"(?:\s*&&\s*github\.event_name\s*(?P<event>==|!=)\s*'pull_request')?"
 )
 _PULL_REQUEST_GATE = "runner.environment == 'github-hosted' && github.event_name == 'pull_request'"
 _HOSTED_GATE = "runner.environment == 'github-hosted' && github.event_name != 'pull_request'"
 _BOX_GATE = "runner.environment == 'self-hosted'"
+_MARKER_ID = "mark-job-start"
+_TEMP_FILE = r"\$RUNNER_TEMP/[\w-][\w.-]*"
+_MARKER_WRITE = re.compile(rf':\s*>\s*"(?P<path>{_TEMP_FILE})"')
+
+# Recognize the listing's small shell grammar. Only find's metadata output can
+# be captured, and printf receives literal strings or the captured listings.
+_REPORT_FIND = re.compile(
+    r"if\s+!\s+(?P<reports>newer|standing)=\$\("
+    r"find\s+/var/crash\s+-maxdepth\s+1\s+-type\s+f\s+-name\s+'\*\.crash'"
+    rf'(?:\s+-newer\s+"(?P<marker>{_TEMP_FILE})")?'
+    r"\s+-printf\s+'[^']*'\)\s*;\s*then"
+)
+_LISTING_TEST = re.compile(
+    r"(?:if|elif)\s+\[\[\s+"
+    rf'(?:!\s+-d\s+/var/crash|-f\s+"(?P<marker>{_TEMP_FILE})"|-n\s+"\$(?:newer|standing)")'
+    r"\s+\]\]\s*;\s*then"
+)
+_LISTING_LINE = re.compile(
+    r"else|fi|exit\s+0|printf\s+'%s\\n'"
+    r'''(?:\s+(?:'[^']*'|"\$(?:newer|standing)"))+(?:\s+\|\|\s+exit\s+0)?'''
+)
 
 
 def _can_name_box(runner: object) -> bool:
@@ -41,6 +66,50 @@ def _label_set(runner: object) -> set[str] | None:
     if not isinstance(runner, list) or not all(isinstance(label, str) for label in runner):
         return None
     return {label.casefold() for label in runner}
+
+
+def _crash_report_findings(steps: list[dict[str, Any]], listing_indices: list[int]) -> list[str]:
+    findings: list[str] = []
+    markers = [index for index, step in enumerate(steps) if step.get("id") == _MARKER_ID]
+    marker_path = None
+    if markers == [0]:
+        marker = steps[0]
+        write = _MARKER_WRITE.fullmatch(str(marker.get("run", "")).strip())
+        condition = str(marker.get("if", "")).strip()
+        if write and "uses" not in marker and _SELF_HOSTED.fullmatch(condition):
+            marker_path = write.group("path")
+    if marker_path is None:
+        findings.append("checks: crash report marker")
+
+    if listing_indices != [len(steps) - 1]:
+        findings.append("checks: crash report listing")
+        return findings
+    listing = steps[listing_indices[0]]
+    lines = [text.strip() for text in str(listing.get("run", "")).splitlines() if text.strip()]
+    marker_tests: set[str] = set()
+    newer_tests: set[str | None] = set()
+    valid = "uses" not in listing
+    for line in lines:
+        if report_find := _REPORT_FIND.fullmatch(line):
+            if report_find.group("reports") == "newer":
+                newer_tests.add(report_find["marker"])
+            elif report_find["marker"] is not None:
+                valid = False
+        elif listing_test := _LISTING_TEST.fullmatch(line):
+            if listing_test["marker"] is not None:
+                marker_tests.add(listing_test["marker"])
+        elif not _LISTING_LINE.fullmatch(line):
+            valid = False
+    if (
+        not valid
+        or len(marker_tests) != 1
+        or newer_tests != marker_tests
+        or (marker_path is not None and newer_tests != {marker_path})
+    ):
+        findings.append("checks: crash report listing")
+    if marker_path is not None and marker_tests and marker_tests != {marker_path}:
+        findings.append("checks: crash report marker")
+    return findings
 
 
 def workflow_findings(workflow: dict[str, Any]) -> list[str]:
@@ -107,8 +176,19 @@ def workflow_findings(workflow: dict[str, Any]) -> list[str]:
     steps = checks["steps"]
     hosted: dict[str | None, list[str]] = {"==": [], "!=": [], None: []}
     box: list[str] = []
-    for index, step in enumerate(steps[1:], 1):
-        guard = _STEP_GUARD.fullmatch(str(step.get("if", "")).strip())
+    checkout_seen = False
+    listing_indices: list[int] = []
+    for index, step in enumerate(steps):
+        if not checkout_seen and _CHECKOUT.fullmatch(str(step.get("uses", ""))):
+            checkout_seen = True
+            if "if" in step:
+                findings.append(f"checks: step {index} environment guard")
+            continue
+        condition = str(step.get("if", "")).strip()
+        if _FAILURE_GUARD.fullmatch(condition):
+            listing_indices.append(index)
+            continue
+        guard = _STEP_GUARD.fullmatch(condition)
         if guard is None or (
             guard.group("environment") == "self-hosted" and guard.group("event") is not None
         ):
@@ -133,6 +213,7 @@ def workflow_findings(workflow: dict[str, Any]) -> list[str]:
             findings.append(finding)
     if len(box) != 1 or not {"--all", "--masked"}.issubset(box[0].split()) or "--pin-selection" in box[0].split():
         findings.append("checks: box gate flags")
+    findings.extend(_crash_report_findings(steps, listing_indices))
     return findings
 
 
@@ -250,8 +331,20 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_seeded_checks_step_requires_environment_guard(self) -> None:
         seed = copy.deepcopy(self.workflow)
-        del seed["jobs"]["checks"]["steps"][1]["if"]
-        self.assertIn("checks: step 1 environment guard", self.seeded_findings(seed))
+        del seed["jobs"]["checks"]["steps"][0]["if"]
+        findings = self.seeded_findings(seed)
+        self.assertIn("checks: step 0 environment guard", findings)
+        self.assertIn("checks: crash report marker", findings)
+
+    def test_seeded_second_step_beside_checkout_requires_environment_guard(self) -> None:
+        seed = copy.deepcopy(self.workflow)
+        steps = seed["jobs"]["checks"]["steps"]
+        checkout = next(
+            index for index, step in enumerate(steps) if _CHECKOUT.fullmatch(step.get("uses", ""))
+        )
+        index = checkout + 1
+        steps.insert(index, {"name": "Test step", "run": "echo 'Test step'"})
+        self.assertIn(f"checks: step {index} environment guard", self.seeded_findings(seed))
 
     def test_seeded_gate_flags_are_checked_for_each_runner(self) -> None:
         for condition, command, finding in (
@@ -314,4 +407,93 @@ class CiWorkflowTests(unittest.TestCase):
         for condition in (_PULL_REQUEST_GATE, _HOSTED_GATE, _BOX_GATE):
             step = self.gate_step(seed, condition)
             step["if"] = "  " + condition.replace(" && ", "  &&  ").replace(" == ", "  ==  ") + "  "
+        listing = seed["jobs"]["checks"]["steps"][-1]
+        listing["if"] = (
+            "  " + listing["if"].replace("()", "( )").replace(" && ", "  &&  ")
+            .replace(" == ", "  ==  ") + "  "
+        )
         self.assertEqual(self.seeded_findings(seed), [])
+
+    def test_seeded_crash_report_listing_requires_failure_on_the_box(self) -> None:
+        condition = self.workflow["jobs"]["checks"]["steps"][-1]["if"]
+        for replacement in (
+            condition.replace("failure()", "always()"),
+            condition.replace("failure()", "cancelled()"),
+            condition.replace("'self-hosted'", "'github-hosted'"),
+            condition + " && github.event_name == 'pull_request'",
+        ):
+            with self.subTest(condition=replacement):
+                seed = copy.deepcopy(self.workflow)
+                steps = seed["jobs"]["checks"]["steps"]
+                steps[-1]["if"] = replacement
+                findings = self.seeded_findings(seed)
+                self.assertIn(f"checks: step {len(steps) - 1} environment guard", findings)
+                self.assertIn("checks: crash report listing", findings)
+
+    def test_seeded_crash_report_listing_must_be_unique_and_last(self) -> None:
+        for case in ("duplicate", "before gate"):
+            with self.subTest(case=case):
+                seed = copy.deepcopy(self.workflow)
+                steps = seed["jobs"]["checks"]["steps"]
+                if case == "duplicate":
+                    steps.append(copy.deepcopy(steps[-1]))
+                else:
+                    gate_index = steps.index(self.gate_step(seed, _BOX_GATE))
+                    steps.insert(gate_index, steps.pop())
+                self.assertIn("checks: crash report listing", self.seeded_findings(seed))
+
+    def test_seeded_crash_report_listing_cannot_use_an_action(self) -> None:
+        seed = copy.deepcopy(self.workflow)
+        seed["jobs"]["checks"]["steps"][-1]["uses"] = "example/test-action@test-ref"
+        self.assertIn("checks: crash report listing", self.seeded_findings(seed))
+
+    def test_seeded_crash_report_listing_needs_the_report_and_marker_paths(self) -> None:
+        seed = copy.deepcopy(self.workflow)
+        seed["jobs"]["checks"]["steps"][-1]["run"] = "printf '%s\\n' 'Test message'\nexit 0\n"
+        self.assertIn("checks: crash report listing", self.seeded_findings(seed))
+
+    def test_seeded_crash_report_listing_allows_metadata_commands_only(self) -> None:
+        for action in ("-exec printf '%s\\n' {} +", "-delete", "-fprint /tmp/test-output"):
+            with self.subTest(action=action):
+                seed = copy.deepcopy(self.workflow)
+                listing = seed["jobs"]["checks"]["steps"][-1]
+                listing["run"] = listing["run"].replace(" -printf ", f" {action} -printf ", 1)
+                self.assertIn("checks: crash report listing", self.seeded_findings(seed))
+
+    def test_seeded_crash_report_listing_cannot_read_contents(self) -> None:
+        seed = copy.deepcopy(self.workflow)
+        listing = seed["jobs"]["checks"]["steps"][-1]
+        listing["run"] = "cat /var/crash/test-report.crash\n" + listing["run"]
+        self.assertIn("checks: crash report listing", self.seeded_findings(seed))
+
+    def test_seeded_crash_report_listing_filters_new_reports_by_the_marker(self) -> None:
+        for replacement in ("", ' -newer "$RUNNER_TEMP/test-marker"'):
+            with self.subTest(replacement=replacement):
+                seed = copy.deepcopy(self.workflow)
+                listing = seed["jobs"]["checks"]["steps"][-1]
+                listing["run"] = re.sub(r' -newer "[^"]+"', replacement, listing["run"], count=1)
+                self.assertIn("checks: crash report listing", self.seeded_findings(seed))
+
+    def test_seeded_crash_report_marker_is_required_before_checkout(self) -> None:
+        for case in ("removed", "after checkout"):
+            with self.subTest(case=case):
+                seed = copy.deepcopy(self.workflow)
+                steps = seed["jobs"]["checks"]["steps"]
+                marker = steps.pop(0)
+                if case == "after checkout":
+                    steps.insert(1, marker)
+                self.assertIn("checks: crash report marker", self.seeded_findings(seed))
+
+    def test_seeded_crash_report_marker_requires_the_plain_box_guard(self) -> None:
+        seed = copy.deepcopy(self.workflow)
+        marker = seed["jobs"]["checks"]["steps"][0]
+        marker["if"] = marker["if"].replace("'self-hosted'", "'github-hosted'")
+        self.assertIn("checks: crash report marker", self.seeded_findings(seed))
+
+    def test_seeded_crash_report_marker_path_matches_listing_and_uses_runner_temp(self) -> None:
+        for path in ("$RUNNER_TEMP/test-marker", "/tmp/test-marker"):
+            with self.subTest(path=path):
+                seed = copy.deepcopy(self.workflow)
+                marker = seed["jobs"]["checks"]["steps"][0]
+                marker["run"] = re.sub(r'"[^"]+"', f'"{path}"', marker["run"], count=1)
+                self.assertIn("checks: crash report marker", self.seeded_findings(seed))

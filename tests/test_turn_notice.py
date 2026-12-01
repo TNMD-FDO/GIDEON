@@ -118,6 +118,10 @@ class TurnNotice(unittest.TestCase):
         self.assertEqual(notice.ANALYSIS_LABEL, "[analysis]")
         self._assert_notice_constraints(notice.ANALYSIS_LABEL)
 
+    def test_unpinciteable_line(self) -> None:
+        self.assertEqual(notice.UNPINCITEABLE_LINE, "(pincite unavailable — no page data for this text)")
+        assert_no_green_state(self, notice.UNPINCITEABLE_LINE)
+
     def test_notice_imports_only_the_standard_library(self) -> None:
         assert notice.__file__ is not None
         path = Path(notice.__file__)

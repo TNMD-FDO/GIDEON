@@ -1,0 +1,14 @@
+{
+  "reporter_cites": ["999 F.4th 81245"],
+  "page_rows": [
+    ["81249", 0, 48, "fixture-scheme"],
+    ["81250", 48, 88, "fixture-scheme"]
+  ],
+  "document_pages": [1, 81249],
+  "draft": "The opinion says “An invented passage” [SRC:1].\n\nThe panel relied on the passage [SRC:1].\n\nThe dissent discussed the record [SRC:2].",
+  "expected_chips": [
+    "Fictitious Moonbell v. Cobalt Harbor, 999 F.4th 81245 (11th Cir. 2099) [persuasive] [1]",
+    "Fictitious Moonbell v. Cobalt Harbor, 999 F.4th 81245 (11th Cir. 2099) (dissenting opinion) [persuasive] [2]"
+  ],
+  "expected_text": "The opinion says “An invented passage” Fictitious Moonbell v. Cobalt Harbor, 999 F.4th 81245, 81249 (11th Cir. 2099) [persuasive] [1].\n\nThe panel relied on the passage Fictitious Moonbell, 999 F.4th at 81249–50 [persuasive] [1].\n\nThe dissent discussed the record Fictitious Moonbell v. Cobalt Harbor, 999 F.4th 81245 (11th Cir. 2099) (pincite unavailable — no page data for this text) (dissenting opinion) [persuasive] [2]."
+}

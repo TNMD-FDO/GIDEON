@@ -2,16 +2,17 @@
 
 import re
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
 from types import MappingProxyType
 from typing import Final, Literal
 
+from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
-CITATION_FORMAT: Final = 2
+CITATION_FORMAT: Final = 3
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -75,6 +76,9 @@ _TAG_OPENING: Final = "[SRC:"
 _TAG_NUMBER: Final = re.compile(r"[1-9][0-9]*")
 
 RiskState = Literal["negative", "caution"]
+PinciteState = Literal["pinned", "ranged", "unpinciteable"]
+PinciteCause = Literal["no_reporter", "no_anchor", "unbound", "uncovered"]
+PinciteBasis = Literal["quotation", "passage"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +106,34 @@ class CanonicalSpan:
 
 
 @dataclass(frozen=True, slots=True)
+class PageRow:
+    """A printed page label and its half-open canonical offsets."""
+
+    label: str = field(repr=False)
+    char_start: int = field(repr=False)
+    char_end: int = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class PageFacts:
+    """The chunk's page rows in offset order and its document's pagination facts."""
+
+    rows: tuple[PageRow, ...] = field(repr=False)
+    scheme_count: int
+    lowest_numeric_label: int | None = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class MentionPincite:
+    """The page reading for one resolved tag in a sentence."""
+
+    state: PinciteState
+    cause: PinciteCause | None
+    basis: PinciteBasis
+    pages: str | None = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class CitationHit:
     """One final-set hit's ids, citation facts, and attribution."""
 
@@ -119,9 +151,15 @@ class CitationHit:
     precedential: str
     section_author: str | None = field(default=None, repr=False)
     en_banc: bool | None = field(default=None, repr=False)
-    pincite: str | None = field(default=None, repr=False)
     risk: RiskSignal | None = None
     span: CanonicalSpan | None = field(default=None, repr=False)
+    page_facts: PageFacts | None = field(default=None, repr=False)
+
+
+def is_vendor_reporter(reporter_tokens: Sequence[str]) -> bool:
+    """Recognize a vendor reporter from the tokens between volume and page."""
+
+    return bool(reporter_tokens) and reporter_tokens[-1].rstrip(".").casefold() in _VENDOR_REPORTERS
 
 
 def shown_cite(hit: CitationHit) -> str | None:
@@ -134,7 +172,7 @@ def shown_cite(hit: CitationHit) -> str | None:
         if not tokens:
             continue
         reporter_tokens = tokens[1:-1]
-        if reporter_tokens and reporter_tokens[-1].rstrip(".").casefold() in _VENDOR_REPORTERS:
+        if is_vendor_reporter(reporter_tokens):
             continue
         reporter = "".join(reporter_tokens).replace(".", "").replace("’", "'").casefold()
         by_reporter.setdefault(reporter, cite)
@@ -203,7 +241,11 @@ def _badges(hit: CitationHit) -> dict[str, str]:
     return badges
 
 
-def render_citation(hit: CitationHit, *, short: bool = False) -> str:
+def _writes_unpinciteable_line(cite: str | None, short: bool, pincite: MentionPincite | None) -> bool:
+    return not short and cite is not None and pincite is not None and pincite.state == "unpinciteable"
+
+
+def render_citation(hit: CitationHit, *, short: bool = False, pincite: MentionPincite | None = None) -> str:
     """Render one hit, with the caller choosing short form for a document already cited.
 
     Supply a decision date only when exact. The Supreme Court's citation form is empty.
@@ -218,8 +260,9 @@ def render_citation(hit: CitationHit, *, short: bool = False) -> str:
         name = _short_name(name)
     cite = shown_cite(hit)
     reference = cite
-    if cite and hit.pincite:
-        reference = f"{cite.rsplit(maxsplit=1)[0]} at {hit.pincite}" if short else f"{cite}, {hit.pincite}"
+    if cite and pincite is not None and pincite.pages:
+        pages = pincite.pages
+        reference = f"{cite.rsplit(maxsplit=1)[0]} at {pages}" if short else f"{cite}, {pages}"
     if cite is None and hit.docket:
         reference = hit.docket if hit.docket.startswith(("No.", "Nos.")) else f"No. {hit.docket}"
 
@@ -234,6 +277,8 @@ def render_citation(hit: CitationHit, *, short: bool = False) -> str:
             parts.append(f"({court_date})")
         if hit.en_banc:
             parts.append("(en banc)")
+    if _writes_unpinciteable_line(cite, short, pincite):
+        parts.append(UNPINCITEABLE_LINE)
     if hit.risk is not None:
         risk = render_risk(hit.risk)
         if not short:
@@ -258,6 +303,15 @@ class TagEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class PinciteHitCounts:
+    """One displayed hit's identity and counts by state or cause."""
+
+    number: int
+    chunk_id: str
+    counts: Mapping[str, int]
+
+
+@dataclass(frozen=True, slots=True)
 class GateReport:
     """A content-free snapshot of tag resolution and citation counts."""
 
@@ -275,6 +329,10 @@ class GateReport:
     entries: tuple[TagEntry, ...]
     entries_truncated: bool
     risk: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+    pincites: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+    pincite_basis: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+    unpinciteable_lines: int = 0
+    pincite_hits: tuple[PinciteHitCounts, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,10 +432,11 @@ class TagReader:
 
 @dataclass(frozen=True, slots=True)
 class CitationUse:
-    """One rendered hit and the form selected for it."""
+    """One rendered hit, its selected form, and the mention's pincite."""
 
     hit: CitationHit
     short: bool
+    pincite: MentionPincite | None
 
     @property
     def risk_state(self) -> RiskState | None:
@@ -437,10 +496,20 @@ class CitationRenderer:
         self._risk_counts: Counter[str] = Counter()
         self._footnotes_unnumbered = 0
         self._docket_form = 0
+        self._pincites: Counter[str] = Counter()
+        self._pincite_basis: Counter[str] = Counter()
+        self._unpinciteable_lines = 0
+        self._pincite_hits: dict[int, tuple[str, Counter[str]]] = {}
 
-    def render(self, pieces: Iterable[Piece]) -> RenderedSentence:
+    def render(
+        self, pieces: Iterable[Piece], *, pincites: Sequence[MentionPincite] | None = None,
+    ) -> RenderedSentence:
         """Render a sentence, joining neighbouring citations within it."""
 
+        if pincites is not None:
+            pieces = tuple(pieces)
+            if len(pincites) != sum(isinstance(piece, ResolvedTag) for piece in pieces):
+                raise ValueError("sentence pincites must match the resolved tags")
         released: list[str] = []
         citations: list[CitationUse] = []
         whitespace: list[str] = []
@@ -452,8 +521,9 @@ class CitationRenderer:
                 else:
                     released.extend(whitespace)
                 whitespace.clear()
-                use = CitationUse(piece.hit, piece.hit.doc_id in self._mentioned)
-                released.append(render_citation(use.hit, short=use.short))
+                pincite = pincites[len(citations)] if pincites is not None else None
+                use = CitationUse(piece.hit, piece.hit.doc_id in self._mentioned, pincite)
+                released.append(render_citation(use.hit, short=use.short, pincite=use.pincite))
                 citations.append(use)
                 self._record(use)
                 after_citation = True
@@ -468,7 +538,7 @@ class CitationRenderer:
         return RenderedSentence("".join(released), tuple(citations))
 
     def keep(self, rendered: RenderedSentence) -> None:
-        """Record a sentence's already displayed citations in final text order."""
+        """Record a sentence's displayed citation uses with their original pincites."""
 
         for use in rendered.citations:
             self._record(use)
@@ -486,8 +556,22 @@ class CitationRenderer:
         self._badge_counts.update(_badges(hit).keys())
         if hit.section_type == "footnote" and _bounded_footnote_label(hit.footnote_label) is None:
             self._footnotes_unnumbered += 1
-        if hit.docket and shown_cite(hit) is None:
+        pincite = use.pincite
+        cite = shown_cite(hit)
+        if hit.docket and cite is None:
             self._docket_form += 1
+        if pincite is None:
+            return
+        word = pincite.cause if pincite.state == "unpinciteable" else pincite.state
+        assert word is not None
+        self._pincites[word] += 1
+        self._pincite_basis[pincite.basis] += 1
+        if _writes_unpinciteable_line(cite, use.short, pincite):
+            self._unpinciteable_lines += 1
+        if hit.number not in self._pincite_hits:
+            self._pincite_hits[hit.number] = (hit.chunk_id, Counter())
+        _, counts = self._pincite_hits[hit.number]
+        counts[word] += 1
 
     def report(self, tags: TagTally) -> GateReport:
         """Freeze the original tag counts and the citations displayed so far."""
@@ -507,4 +591,11 @@ class CitationRenderer:
             entries=tuple(tags.entries),
             entries_truncated=tags.tags > len(tags.entries),
             risk=MappingProxyType(dict(self._risk_counts)),
+            pincites=MappingProxyType(dict(self._pincites)),
+            pincite_basis=MappingProxyType(dict(self._pincite_basis)),
+            unpinciteable_lines=self._unpinciteable_lines,
+            pincite_hits=tuple(
+                PinciteHitCounts(number, chunk_id, MappingProxyType(dict(counts)))
+                for number, (chunk_id, counts) in sorted(self._pincite_hits.items())
+            ),
         )

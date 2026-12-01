@@ -1,14 +1,15 @@
-"""Canonical span reads, refusal states, and connection cleanup."""
+"""Canonical span and reporter-page reads, refusal states, and connection cleanup."""
 
 import asyncio
 import tempfile
 import unittest
+from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, get_ident
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, call
 
 import anyio
 from psycopg import DataError, OperationalError
@@ -20,7 +21,7 @@ from gideon.host.cas import get, object_path
 from gideon.host.report import Problem
 from gideon.host.sysio import PathLike, ReadBytesHost, RealHost
 from gideon.turn.canonical import read_canonical
-from gideon.turn.citation import CanonicalSpan, render_citation
+from gideon.turn.citation import CanonicalSpan, PageFacts, PageRow, render_citation
 from gideon.turn.states import State, TurnFailure
 
 _FIRST_TEXT = "Fictitious café excerpt"
@@ -28,11 +29,30 @@ _SECOND_TEXT = "Fictitious résumé excerpt"
 _OTHER_TEXT = "Fictitious harbor excerpt"
 _DOCUMENT_TEXT = f"⚖ Préface. {_FIRST_TEXT}.\n{_SECOND_TEXT}"
 _DIAGNOSTIC = "Fictitious private record diagnostics"
-_CHUNKS_QUERY = (
-    "SELECT c.chunk_id, c.doc_id, c.char_start, c.char_end, c.content_hash, d.canonical_text_sha256 "
+FICTITIOUS_PIPELINE = "71.82.93"
+_OTHER_PIPELINE = "93.82.71"
+_PAGE_LABEL = "81949"
+CHUNKS_QUERY = (
+    "SELECT c.chunk_id, c.doc_id, c.char_start, c.char_end, c.content_hash, d.canonical_text_sha256, c.pipeline "
     "FROM public.chunks AS c JOIN public.documents AS d ON d.doc_id = c.doc_id "
     "WHERE c.chunk_id = ANY(%s)"
 )
+PAGE_ROWS_QUERY = (
+    "SELECT c.chunk_id, a.label, a.char_start, a.char_end, a.attrs ->> 'scheme' "
+    "FROM public.chunks AS c "
+    "JOIN public.anchors AS a ON a.doc_id = c.doc_id AND a.pipeline = c.pipeline AND a.kind = 'reporter_page' "
+    "AND a.char_start < c.char_end AND c.char_start < a.char_end "
+    "WHERE c.chunk_id = ANY(%s) ORDER BY c.chunk_id, a.char_start"
+)
+DOCUMENT_PAGES_QUERY = (
+    "SELECT c.doc_id, c.pipeline, count(DISTINCT a.attrs ->> 'scheme'), "
+    "min(CASE WHEN a.label ~ '^[0-9]{1,6}$' THEN a.label::integer END) "
+    "FROM (SELECT DISTINCT doc_id, pipeline FROM public.chunks WHERE chunk_id = ANY(%s)) AS c "
+    "JOIN public.anchors AS a ON a.doc_id = c.doc_id AND a.pipeline = c.pipeline AND a.kind = 'reporter_page' "
+    "GROUP BY c.doc_id, c.pipeline"
+)
+
+type CanonicalRow = tuple[str, str, int, int, str, str, str]
 
 
 class TurnCanonical(unittest.IsolatedAsyncioTestCase):
@@ -49,7 +69,13 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
         self.request = ((self.hit.chunk_id, self.hit.doc_id),)
         self.doc_hash = self.store(_DOCUMENT_TEXT.encode("utf-8"))
         self.row = self.chunk_row(self.hit.chunk_id, self.hit.doc_id, _DOCUMENT_TEXT, _FIRST_TEXT, self.doc_hash)
-        self.cursor.fetchall.return_value = [self.row]
+        self.rows: dict[str, Sequence[tuple[object, ...]]] = {
+            CHUNKS_QUERY: [self.row], PAGE_ROWS_QUERY: (), DOCUMENT_PAGES_QUERY: (),
+        }
+        self.cursor.execute.side_effect = self.execute
+
+    async def execute(self, query: str, _: tuple[list[str]]) -> None:
+        self.cursor.fetchall.return_value = self.rows[query]
 
     def store(self, data: bytes) -> str:
         name = sha256(data).hexdigest()
@@ -59,38 +85,67 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
         return name
 
     @staticmethod
-    def chunk_row(chunk_id: str, doc_id: str, document: str, text: str, doc_hash: str) -> tuple[str, str, int, int, str, str]:
+    def chunk_row(
+        chunk_id: str, doc_id: str, document: str, text: str, doc_hash: str,
+    ) -> CanonicalRow:
         start = document.index(text)
-        return chunk_id, doc_id, start, start + len(text), sha256(text.encode("utf-8")).hexdigest(), doc_hash
+        return (
+            chunk_id, doc_id, start, start + len(text), sha256(text.encode("utf-8")).hexdigest(), doc_hash,
+            FICTITIOUS_PIPELINE,
+        )
 
     def assert_refusal(self, failure: TurnFailure, state: State) -> None:
         error = failure.to_body()["error"]
         self.assertEqual((failure.state, failure.word, error["code"], error["param"]),
                          (state, "canonical", state.value, "canonical"))
         for diagnostic in (repr(failure), str(failure), repr(error)):
-            for value in (_DIAGNOSTIC, _FIRST_TEXT, self.row[4], self.doc_hash):
+            for value in (_DIAGNOSTIC, _FIRST_TEXT, self.row[4], self.doc_hash, _PAGE_LABEL):
                 self.assertNotIn(value, diagnostic)
         self.assertIsNone(failure.__cause__)
 
-    async def test_one_statement_returns_code_point_spans_and_reads_each_document_off_loop(self) -> None:
+    async def test_reads_spans_and_reporter_pages_then_reads_each_document_off_loop(self) -> None:
         second = self.chunk_row("fixture-footnote", self.hit.doc_id, _DOCUMENT_TEXT, _SECOND_TEXT, self.doc_hash)
         other_hash = self.store(_OTHER_TEXT.encode("utf-8"))
         other = self.chunk_row("fixture-harbor-chunk", "fixture-harbor-opinion", _OTHER_TEXT, _OTHER_TEXT, other_hash)
-        self.cursor.fetchall.return_value = [second, other, self.row]
-        requested = (*self.request, second[:2], other[:2])
+        another_pipeline = ("fixture-chunk-other-pipeline", *self.row[1:-1], _OTHER_PIPELINE)
+        self.rows[CHUNKS_QUERY] = [second, other, self.row, another_pipeline]
+        requested = (*self.request, second[:2], other[:2], another_pipeline[:2])
+        start, end = self.row[2:4]
+        first_page = (self.hit.chunk_id, _PAGE_LABEL, start - 1, start + 5, "fictitious-first-scheme")
+        next_page = (self.hit.chunk_id, str(int(_PAGE_LABEL) + 1), start + 5, end, first_page[-1])
+        nonnumeric = (another_pipeline[0], "fictitious-page-iv", start, end, "fictitious-other-scheme")
+        first_document = (self.hit.doc_id, FICTITIOUS_PIPELINE, 1, int(_PAGE_LABEL) - 1)
+        other_document = (self.hit.doc_id, _OTHER_PIPELINE, 2, None)
+        self.rows[PAGE_ROWS_QUERY] = [first_page, next_page, nonnumeric]
+        self.rows[DOCUMENT_PAGES_QUERY] = [first_document, other_document]
         loop_thread = get_ident()
         reads: list[tuple[str, PathLike, int, ReadBytesHost]] = []
 
         def read_object(host: ReadBytesHost, name: str, *, root: PathLike) -> bytes | Problem:
+            self.assertEqual(self.cursor.fetchall.await_count, 3)
             reads.append((name, root, get_ident(), host))
             return get(host, name, root=root)
 
-        spans = await read_canonical(self.record, iter(requested), self.cas_root, connect=self.connect, read_object=read_object)
+        result = await read_canonical(
+            self.record, iter(requested), self.cas_root, connect=self.connect, read_object=read_object,
+        )
 
-        self.assertEqual(spans, {
+        self.assertEqual(result.spans, {
             row[0]: CanonicalSpan(*row[:4], text)
-            for row, text in ((self.row, _FIRST_TEXT), (second, _SECOND_TEXT), (other, _OTHER_TEXT))
+            for row, text in (
+                (self.row, _FIRST_TEXT), (second, _SECOND_TEXT), (other, _OTHER_TEXT), (another_pipeline, _FIRST_TEXT),
+            )
         })
+        self.assertEqual(result.page_facts, {
+            self.hit.chunk_id: PageFacts(
+                (PageRow(*first_page[1:4]), PageRow(*next_page[1:4])), *first_document[2:],
+            ),
+            second[0]: PageFacts((), *first_document[2:]),
+            other[0]: PageFacts((), 0, None),
+            another_pipeline[0]: PageFacts((PageRow(*nonnumeric[1:4]),), *other_document[2:]),
+        })
+        for label in (str(first_document[3]), first_page[1], next_page[1], nonnumeric[1]):
+            self.assertNotIn(label, repr(result))
         self.assertCountEqual([name for name, _, _, _ in reads], [self.doc_hash, other_hash])
         for _, root, thread, host in reads:
             self.assertEqual(root, self.cas_root)
@@ -100,14 +155,16 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
             host=self.record.host, port=self.record.port, dbname=self.record.database_name,
             user=self.record.role, password=self.record.password_file.read_text(encoding="utf-8").strip(), autocommit=True,
         )
-        self.cursor.execute.assert_awaited_once_with(_CHUNKS_QUERY, ([chunk for chunk, _ in requested],))
-        self.cursor.fetchall.assert_awaited_once()
+        params = ([chunk for chunk, _ in requested],)
+        self.assertEqual(self.cursor.execute.await_args_list, [
+            call(CHUNKS_QUERY, params), call(PAGE_ROWS_QUERY, params), call(DOCUMENT_PAGES_QUERY, params),
+        ])
         self.connection.close.assert_awaited_once()
 
     async def test_span_and_hit_reprs_keep_only_public_facts(self) -> None:
-        spans = await read_canonical(self.record, self.request, self.cas_root, connect=self.connect)
-        span = spans[self.hit.chunk_id]
-        hit = replace(self.hit, span=span)
+        result = await read_canonical(self.record, self.request, self.cas_root, connect=self.connect)
+        span = result.spans[self.hit.chunk_id]
+        hit = replace(self.hit, span=span, page_facts=result.page_facts[self.hit.chunk_id])
         self.assertIsNone(self.hit.span)
         self.assertEqual(render_citation(hit), render_citation(self.hit))
         self.assertEqual(repr(hit), repr(self.hit))
@@ -120,29 +177,63 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
             [], [row, row], [row, ("fixture-extra-chunk", *row[1:])], [row[:-1]],
             [(row[0], "fixture-other-document", *row[2:])], [(123, *row[1:])],
             [(row[0], None, *row[2:])], [(*row[:2], True, *row[3:])], [(*row[:3], None, *row[4:])],
-            [(*row[:4], None, row[5])], [(*row[:5], None)],
+            [(*row[:4], None, *row[5:])], [(*row[:5], None, row[6])], [(*row[:6], None)],
         ):
             with self.subTest(rows=rows):
-                self.cursor.fetchall.return_value = rows
+                self.rows[CHUNKS_QUERY] = rows
                 self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
                     await read_canonical(self.record, self.request, self.cas_root, connect=self.connect)
                 self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID)
                 self.connection.close.assert_awaited_once()
 
+    async def test_malformed_page_and_document_rows_are_invalid(self) -> None:
+        chunk_id, doc_id, start, end, _, _, pipeline = self.row
+        page = (chunk_id, _PAGE_LABEL, start, end, "fictitious-scheme")
+        document = (doc_id, pipeline, 1, int(_PAGE_LABEL))
+        bad_pages = (
+            page[:-1], ("fixture-unknown-chunk", *page[1:]), (chunk_id, "", *page[2:]),
+            (chunk_id, None, *page[2:]), (*page[:2], True, *page[3:]),
+            (*page[:3], start, page[-1]), (*page[:2], 0, start, page[-1]),
+            (*page[:2], end, end + 1, page[-1]), (*page[:-1], None),
+        )
+        bad_documents = (
+            document[:-1], ("fixture-unknown-document", *document[1:]),
+            (doc_id, _OTHER_PIPELINE, *document[2:]), (doc_id, None, *document[2:]),
+            (*document[:2], 0, document[3]), (*document[:2], True, document[3]),
+            (*document[:3], _PAGE_LABEL), (*document[:3], -1),
+        )
+        for query, replies in (
+            (PAGE_ROWS_QUERY, [(row,) for row in bad_pages]),
+            (DOCUMENT_PAGES_QUERY, [*((row,) for row in bad_documents), (document, document)]),
+        ):
+            for rows in replies:
+                with self.subTest(query=query, rows=rows):
+                    self.rows[query] = rows
+                    self.connection.close.reset_mock()
+                    read_object = Mock()
+                    with self.assertRaises(TurnFailure) as caught:
+                        await read_canonical(
+                            self.record, self.request, self.cas_root, connect=self.connect, read_object=read_object,
+                        )
+                    self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID)
+                    self.connection.close.assert_awaited_once()
+                    read_object.assert_not_called()
+            self.rows[query] = ()
+
     async def test_bad_offsets_slice_hash_and_utf8_are_invalid(self) -> None:
-        chunk, doc, start, end, content_hash, canonical_hash = self.row
+        chunk, doc, start, end, content_hash, canonical_hash, pipeline = self.row
         invalid_utf8 = self.store(b"Fictitious invalid text: \xff")
         wrong_slice_hash = sha256(_SECOND_TEXT.encode("utf-8")).hexdigest()
         for row in (
-            (chunk, doc, -1, end, content_hash, canonical_hash),
-            (chunk, doc, start, start, content_hash, canonical_hash),
-            (chunk, doc, start, len(_DOCUMENT_TEXT) + 1, content_hash, canonical_hash),
-            (chunk, doc, start, end, wrong_slice_hash, canonical_hash),
-            (chunk, doc, start, end, content_hash, invalid_utf8),
+            (chunk, doc, -1, end, content_hash, canonical_hash, pipeline),
+            (chunk, doc, start, start, content_hash, canonical_hash, pipeline),
+            (chunk, doc, start, len(_DOCUMENT_TEXT) + 1, content_hash, canonical_hash, pipeline),
+            (chunk, doc, start, end, wrong_slice_hash, canonical_hash, pipeline),
+            (chunk, doc, start, end, content_hash, invalid_utf8, pipeline),
         ):
             with self.subTest(row=row):
-                self.cursor.fetchall.return_value = [row]
+                self.rows[CHUNKS_QUERY] = [row]
                 self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
                     await read_canonical(self.record, self.request, self.cas_root, connect=self.connect)
@@ -166,20 +257,35 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
                 self.connection.close.assert_awaited_once()
 
     async def test_driver_errors_map_to_content_free_refusals(self) -> None:
-        for operation, error, state in (
-            (self.connect, OperationalError, State.RECORD_UNAVAILABLE),
-            (self.cursor.execute, OperationalError, State.RECORD_UNAVAILABLE),
-            (self.cursor.fetchall, OperationalError, State.RECORD_UNAVAILABLE),
-            (self.cursor.fetchall, DataError, State.RECORD_REPLY_INVALID),
-        ):
-            with self.subTest(operation=operation, error=error):
-                self.connection.close.reset_mock()
-                operation.side_effect = error(_DIAGNOSTIC)
-                with self.assertRaises(TurnFailure) as caught:
-                    await read_canonical(self.record, self.request, self.cas_root, connect=self.connect)
-                self.assert_refusal(caught.exception, state)
-                self.assertEqual(self.connection.close.await_count, int(operation is not self.connect))
-                operation.side_effect = None
+        self.connect.side_effect = OperationalError(_DIAGNOSTIC)
+        with self.assertRaises(TurnFailure) as caught:
+            await read_canonical(self.record, self.request, self.cas_root, connect=self.connect)
+        self.assert_refusal(caught.exception, State.RECORD_UNAVAILABLE)
+        self.connection.close.assert_not_awaited()
+        self.connect.side_effect = None
+
+        async def fail_statement(
+            query: str, params: tuple[list[str]], *, target: str,
+            operation: str, error: type[OperationalError] | type[DataError],
+        ) -> None:
+            if query == target and operation == "execute":
+                raise error(_DIAGNOSTIC)
+            await self.execute(query, params)
+            self.cursor.fetchall.side_effect = error(_DIAGNOSTIC) if query == target else None
+
+        for query in self.rows:
+            for operation, error, state in (
+                ("execute", OperationalError, State.RECORD_UNAVAILABLE),
+                ("fetchall", OperationalError, State.RECORD_UNAVAILABLE),
+                ("fetchall", DataError, State.RECORD_REPLY_INVALID),
+            ):
+                with self.subTest(query=query, operation=operation, error=error):
+                    self.connection.close.reset_mock()
+                    self.cursor.execute.side_effect = partial(fail_statement, target=query, operation=operation, error=error)
+                    with self.assertRaises(TurnFailure) as caught:
+                        await read_canonical(self.record, self.request, self.cas_root, connect=self.connect)
+                    self.assert_refusal(caught.exception, state)
+                    self.connection.close.assert_awaited_once()
 
     async def test_unavailable_password_refuses_before_connect(self) -> None:
         self.record.password_file.write_text(" \n", encoding="utf-8")
@@ -192,7 +298,7 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
                 self.assert_refusal(caught.exception, State.RECORD_UNAVAILABLE)
         self.connect.assert_not_awaited()
 
-    async def test_deadline_covers_connection_and_query(self) -> None:
+    async def test_deadline_covers_connection_and_each_statement(self) -> None:
         cancelled: list[bool] = []
 
         async def stall(*args: object, **kwargs: object) -> None:
@@ -201,17 +307,22 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
             finally:
                 cancelled.append(self.connection.close.await_count == 1)
 
-        for operation in (self.connect, self.cursor.execute):
-            with self.subTest(operation=operation):
+        async def stall_statement(query: str, params: tuple[list[str]], *, target: str) -> None:
+            if query == target:
+                await stall()
+            await self.execute(query, params)
+
+        for query in (None, *self.rows):
+            with self.subTest(query=query):
                 self.connection.close.reset_mock()
-                operation.side_effect = stall
+                self.connect.side_effect = stall if query is None else None
+                self.cursor.execute.side_effect = self.execute if query is None else partial(stall_statement, target=query)
                 with self.assertRaises(TurnFailure) as caught:
                     await read_canonical(self.record, self.request, self.cas_root, connect=self.connect, timeout=0)
                 self.assert_refusal(caught.exception, State.RETRIEVAL_TIMEOUT)
-                connected = operation is self.cursor.execute
+                connected = query is not None
                 self.assertEqual(cancelled.pop(), connected)
                 self.assertEqual(self.connection.close.await_count, int(connected))
-                operation.side_effect = None
 
     async def test_deadline_covers_a_running_store_read(self) -> None:
         loop = asyncio.get_running_loop()
@@ -241,7 +352,10 @@ class TurnCanonical(unittest.IsolatedAsyncioTestCase):
     async def test_disconnect_closes_before_waiting_for_the_driver(self) -> None:
         reading, closed, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-        async def stall(*args: object) -> None:
+        async def stall(query: str, params: tuple[list[str]]) -> None:
+            if query != DOCUMENT_PAGES_QUERY:
+                await self.execute(query, params)
+                return
             reading.set()
             try:
                 await asyncio.Future()

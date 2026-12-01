@@ -51,7 +51,7 @@ class SourceChips(unittest.TestCase):
             chips, self.hits, self.passages, self.citation_hits, strict=True,
         ):
             with self.subTest(number=hit.number):
-                self.assertEqual(source.citation, citation.render_citation(replace(citation_hit, pincite=None)))
+                self.assertEqual(source.citation, citation.render_citation(citation_hit))
                 if citation_hit.risk is not None:
                     self.assertIn(citation.render_risk(citation_hit.risk), source.citation)
                 self.assertEqual(source.document, passage.text)

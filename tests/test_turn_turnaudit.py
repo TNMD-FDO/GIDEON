@@ -23,6 +23,7 @@ from gideon.turn.answer import LEGAL_BRANCH
 from gideon.turn.citation import CITATION_FORMAT, TagReader
 from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.finalset import FinalHit
+from gideon.turn.pincite import PINCITE_RULE
 from gideon.turn.states import State
 
 
@@ -156,6 +157,7 @@ class GateCounts(TurnEndpointFixture):
         self.assertEqual(row["outcome"], "complete")
         report = json.loads(row["gate_report"])
         self.assertEqual(report["citation_format"], CITATION_FORMAT)
+        self.assertEqual(report["pincite_rule"], PINCITE_RULE)
         self.assertEqual(report["tag_resolution"], {"tags": 0, "resolved": 0, "unresolved": 0, "malformed": 0})
         self.assertEqual(self.audit_row()["detail"]["gate_counts"], {
             "citation_format": report["citation_format"], **report["tag_resolution"],
@@ -184,6 +186,7 @@ class GateCounts(TurnEndpointFixture):
             "ordinal": 1, "number": number, "chunk_id": None, "reason": "outside_final_set", "risk": None,
         }])
         self.assertEqual((report["citations"]["full"], report["citations"]["short"]), (0, 0))
+        self.assertEqual(report["citations"]["pincite_hits"], [])
         self.assertEqual(report["hold"]["paragraphs_released"], 0)
         self.assertEqual(report["hold"]["checks"], expected_hold_checks(held=1, removed=1))
         self.assertEqual(self.audit_row()["detail"]["gate_counts"], {
