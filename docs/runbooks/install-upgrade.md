@@ -104,7 +104,7 @@ Every step can be re-run. A refusal prints its fix and exits non-zero; make the 
 
    Run `gideon secrets rotate rerank_2_api_key` to recreate the reranker, with a cold start bounded by the same wait, then its key's other mount, `gideon-api`, in seconds.
 
-   General is the chat branch users talk to, with internet search and no case-matter access. Once General is live, rotate in an announced maintenance window if the rotation recreates the engine, because the cold start makes General unavailable. A maintenance window is an announced span when General may be unavailable; §2 sets its rules. The command does not gate on the clock.
+   General is the chat branch users talk to, with internet search and no case-matter access. Once General is live, rotate in an announced maintenance window if the rotation recreates the engine, because the cold start makes General unavailable. The command raises no banner of its own, so the window recorded with `gideon window set` (§2) is the banner users see. A maintenance window is an announced span when General may be unavailable; §2 sets its rules. The command does not gate on the clock.
 
    The same command rotates `webui_secret_key`, recreating the frontend once and ending every signed-in session. For `searxng_secret_key`, it recreates SearXNG through the recreate rule. With search off, nothing consumes that key, and the command says so and writes nothing.
 
@@ -301,6 +301,7 @@ This section collects safe re-runs and fixes for common refusals after a command
 
 - Running `install` again on a live box produces a no-op apply, an incremental set, a drill, and the URL. It is safe at any time.
 - After editing `/etc/gideon/site.yaml`, run `gideon apply` to converge the running stack to the site file. If the edit changed `alerts.*`, follow apply with `gideon alerts test` (`observability.md` §4). Place a renewed certificate in the certificate and key files, then pick it up with `gideon tls reload`. This is not a site-file edit (`office-services-setup.md` §4).
+- If `apply` fails on a model server that did not become healthy and its log (`docker compose -f /etc/gideon/rendered/compose.yaml logs <service>`) says the card's free memory is less than the server's desired share, another process holds that card's memory. `apply` runs no preflight of its own, so run `gideon preflight` and read its `gpu-memory` row, which names the card, the processes holding it, and each server's budget.
 - Running `upgrade <tag>` again after a reboot reuses the set because the checkout is already at the tag. The run resumes at the new tree's provision.
 - If provision refuses because running containers lack GIDEON's ownership mark, announce a maintenance window to every project sharing the daemon (§9). The ownership mark identifies host state as GIDEON's. Then re-run `host provision` or `upgrade <tag>` with `--acknowledge-disruption`. When the release running the upgrade has no such flag on `upgrade`, the checkout is already at the tag. From `/opt/gideon`, run `gideon host provision --acknowledge-disruption` by hand. Then re-run `gideon upgrade <tag>`, which resumes at the new tree's provision and reuses the set.
 - Running `upgrade <tag>` again after an attempt that stopped before the checkout takes a fresh suffixed set. The stale plain-label set is left alone and can be pruned by hand.

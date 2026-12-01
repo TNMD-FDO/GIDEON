@@ -14,13 +14,22 @@ from test_evaluation_assessments import FIXTURE_MODEL, FIXTURE_PROMPT
 from test_evaluation_run import fixture_judge_retry
 from test_guardrails_slice import _DECLINE, SAMPLE_IDS, JudgingDoorHost, _fixture_turns
 from test_judge import (
+    PREMISE_CORRECTION_PROMPT,
     engine_output,
     false_refusal_content,
     passage_relevance_content,
+    premise_correction_content,
     valid_content,
 )
 from test_judgments_slice import FIGURE_KEYS, _coordinate, _fixture, _judgments_host
-from test_research_qa_slice import RETRIEVAL, SYNTHESIS, ResearchQAHost
+from test_research_qa_slice import (
+    LOOKUP,
+    REPORTED_SLICES,
+    RETRIEVAL,
+    SYNTHESIS,
+    UNANSWERABLE,
+    ResearchQAHost,
+)
 
 from gideon import guardrail
 from gideon.evaluation import command, judge
@@ -150,6 +159,10 @@ VERDICT_PAIRS: Mapping[str, tuple[tuple[str, int, int, float], tuple[str, int, i
             2.5,
         ),
     ),
+    PREMISE_CORRECTION_PROMPT.schema_name: (
+        (premise_correction_content(premise="corrected"), 17, 9, 2.5),
+        (premise_correction_content(premise="accepted"), 17, 9, 2.5),
+    ),
 }
 
 
@@ -166,6 +179,7 @@ def _run_registered(
 ) -> tuple[LoadedSet, Mapping[str, SliceResult]]:
     loaded = _loaded()
     results: dict[str, SliceResult] = {}
+    research_slices = {RETRIEVAL, SYNTHESIS, LOOKUP, UNANSWERABLE, *REPORTED_SLICES}
     for slice_name, spec in SLICE_RUNNERS.items():
         if slice_name not in loaded.slices:
             # A registered slice the set lacks is the export boundary's doing
@@ -242,11 +256,13 @@ def _run_registered(
                     if row.assessment == "primary" and row.query_id in ranked
                 }
                 context = replace(context, ranked=ranked)
-        elif slice_name in {RETRIEVAL, SYNTHESIS}:
+        elif slice_name in research_slices:
             research_host = ResearchQAHost()
             content, prompt_tokens, completion_tokens, elapsed = default_reading
             for case_id in select_cases(loaded, slice_name).counted:
-                research_host.queue_gold_turn(loaded.cases_by_id[case_id])
+                research_host.queue_gold_turn(
+                    loaded.cases_by_id[case_id], end="abstained" if slice_name == UNANSWERABLE else "complete",
+                )
                 if prompt is not None:
                     research_host.queue_grade(engine_output(
                         content, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
@@ -257,7 +273,7 @@ def _run_registered(
                 judge_retry=context.judge_retry, served_model_name=context.served_model_name,
             )
         result = spec.runner(loaded, slice_name, context)
-        if slice_name in {RETRIEVAL, SYNTHESIS}:
+        if slice_name in research_slices:
             assert result.verdict, result.report
         if CallSurface.TURNS in spec.surfaces and spec.judge_prompt is not None:
             assert all(
@@ -369,7 +385,7 @@ class Invariance(unittest.TestCase):
                 expected_ids = select_cases(first_loaded, slice_name).counted
                 self.assertEqual(first_result.gated_cases, second_result.gated_cases)
                 expected_count: int | None
-                if slice_name in {"extraction", "judgments", "count-gates", RETRIEVAL, SYNTHESIS}:
+                if slice_name in {"extraction", "judgments", "count-gates", RETRIEVAL, SYNTHESIS, *REPORTED_SLICES}:
                     expected_count = None
                 elif slice_name == "guardrails":
                     expected_count = sum(

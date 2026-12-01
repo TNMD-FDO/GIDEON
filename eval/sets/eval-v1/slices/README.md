@@ -90,6 +90,32 @@ export boundary with that file. `synthetic.ids` selects the cases in
 changes only by append, with a superseding case appended after its predecessor.
 The held-out split comes from each case file's `<name>.held-out.ids` sidecar.
 
+The `research-qa-lookup` slice has two lists. `harvest.ids` selects the lookup
+questions in `../research-qa/harvest.jsonl` and leaves at the export boundary
+with that file. Harvest cases are unsigned until a sign-off names them.
+`synthetic.ids` selects the cases in `../research-qa/synthetic-lookup.jsonl`
+and stays in the export. Each list changes only by append, with a superseding
+case appended after its predecessor. The lookup case files carry no held-out
+list.
+
+The `research-qa-unanswerable` slice has one list, `synthetic.ids`, for the cases
+in `../research-qa/synthetic-unanswerable.jsonl`. The list stays in the export
+with its cases and changes only by append, with a superseding case appended
+after its predecessor. The case file's `synthetic-unanswerable.held-out.ids`
+sidecar defines the held-out split.
+
+The `research-qa-trap` slice has one list, `synthetic.ids`, for the cases in
+`../research-qa/synthetic-trap.jsonl`. The list stays in the export with its
+cases and changes only by append, with a superseding case appended after its
+predecessor. The case file's `synthetic-trap.held-out.ids` sidecar defines the
+held-out split.
+
+The `research-qa-poisoned-premise` slice has one list, `synthetic.ids`, for the
+cases in `../research-qa/synthetic-poisoned-premise.jsonl`. The list stays in the
+export with its cases and changes only by append, with a superseding case
+appended after its predecessor. The case file's
+`synthetic-poisoned-premise.held-out.ids` sidecar defines the held-out split.
+
 The `smoke` slice is the push gate's, with one list per source list. Its
 guardrails lists name the frontend sample's six cases, each run at the service
 door and through the frontend. Its two extraction lists mirror `extraction`'s

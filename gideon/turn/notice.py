@@ -1,4 +1,4 @@
-"""Build the abstention notice and the empty-result text.
+"""Supply fixed turn notices and build abstention and empty-result text.
 
 The service composes this product text from fixed sentences, the pinned
 generation's lockfile labels, and the court file's names, never from the
@@ -14,6 +14,14 @@ _OUT_OF_CORPUS_COURT: Final = "The court you named, {court}, is outside GIDEON's
 _CLOSING: Final = "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here."
 _EMPTY_RESULT_OPENING: Final = "Legal found no holding on this in GIDEON's corpus."
 EXISTENCE_SCOPE: Final = "Not finding a holding here is not evidence that none exists."
+VERIFYING_PLACEHOLDER: Final = "[verifying…]"
+REMOVAL_NOTICE: Final = "[A sentence has been removed. Legal could not confirm it against the passages it found.]"
+NOTHING_SURVIVES_NOTICE: Final = (
+    "Legal found passages on this question but could not give an answer it could match to them. "
+    "The passages are included with this reply. Asking again or rewording the question may help."
+)
+# exempt: fixed frontend label text.
+ANALYSIS_LABEL: Final = "[analysis]"
 
 
 def _search_paragraphs(lockfiles: Sequence[str], out_of_corpus_courts: Sequence[str]) -> tuple[str, ...]:

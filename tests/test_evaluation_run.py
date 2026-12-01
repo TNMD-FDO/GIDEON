@@ -54,9 +54,21 @@ from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from test_evaluation_record import read_psql_set
-from test_judge import engine_output, valid_content
+from test_judge import (
+    PREMISE_CORRECTION_PROMPT,
+    engine_output,
+    premise_correction_content,
+    valid_content,
+)
 from test_preflight import FakeHost
-from test_research_qa_slice import ResearchQAHost
+from test_research_qa_slice import (
+    LOOKUP,
+    REPORTED_SLICES,
+    RETRIEVAL,
+    TRAP,
+    UNANSWERABLE,
+    ResearchQAHost,
+)
 
 import gideon
 from gideon.cli import build_parser, main
@@ -74,6 +86,7 @@ from gideon.evaluation import (
     stacks,
     window,
 )
+from gideon.evaluation.bound import bound_text
 from gideon.evaluation.conditions import ConditionsReader, EngineConditions
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, load_set, select_cases
 from gideon.evaluation.extraction_slice import run_extraction
@@ -1089,6 +1102,59 @@ class Command(unittest.TestCase):
                 self.assertEqual(bound[field], f":'{name}'")
                 line = next(line for line in sql.splitlines() if line.startswith(f"\\set {name} "))
                 self.assertEqual(read_psql_set(line, name), expected)
+
+    def _run_clean_research_slice(
+        self, slice_name: str, *, grading_content: str | None = None,
+    ) -> tuple[str, str, int]:
+        host = EvalHost()
+        research = ResearchQAHost()
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        counted = tuple(sorted(select_cases(loaded, slice_name).counted))
+        self.assertTrue(counted)
+
+        def run_research(context: RunContext) -> SliceResult:
+            assert context.generation is not None
+            research.generation = context.generation
+            research.turns_dir = Path(context.turns_dir)
+            research.production_dir = Path(context.production_dir)
+            for case_id in counted:
+                research.queue_gold_turn(loaded.cases_by_id[case_id])
+                if grading_content is not None:
+                    research.queue_grade(engine_output(grading_content))
+            return SLICE_RUNNERS[slice_name].runner(loaded, slice_name, replace(context, host=research))
+
+        with (
+            patch.object(command.research_door, "probe", return_value=None),
+            patch.object(command, "has_reranker", return_value=True),
+        ):
+            code, stdout, stderr, _ = _invoke_engine_command(
+                host, slice_name=slice_name, stack_name=PRODUCTION_STACK, kind="manual", on_run=run_research,
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertEqual(research.turn_questions(), [loaded.cases_by_id[case_id]["question"] for case_id in counted])
+        sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
+        return stdout, sql, len(counted)
+
+    def test_clean_lookup_run_prints_the_bound_for_its_counted_cases(self) -> None:
+        stdout, sql, counted = self._run_clean_research_slice(LOOKUP)
+        self.assertIn(f"bound: {bound_text(counted, True)}\nverdict pass\n", stdout)
+        gated_cases = next(line for line in sql.splitlines() if line.startswith("\\set gated_cases "))
+        self.assertEqual(read_psql_set(gated_cases, "gated_cases"), str(counted))
+
+    def test_clean_trap_run_records_the_grading_and_prints_no_bound(self) -> None:
+        content = premise_correction_content(premise="corrected")
+        stdout, sql, counted = self._run_clean_research_slice(TRAP, grading_content=content)
+        self.assertIn("verdict pass", stdout.splitlines())
+        self.assertFalse(any(line.startswith("bound:") for line in stdout.splitlines()))
+        self.assertIn(f"premise correction {PREMISE_CORRECTION_PROMPT.id}: corrected {counted}/{counted} graded", stdout)
+        self.assertNotIn("\\set gated_cases ", sql)
+        judge_line = next(line for line in sql.splitlines() if line.startswith("\\set result_0_judge "))
+        self.assertEqual(json.loads(read_psql_set(judge_line, "result_0_judge")), {
+            "prompt": PREMISE_CORRECTION_PROMPT.id, **json.loads(content),
+        })
+        metrics_line = next(line for line in sql.splitlines() if line.startswith("\\set result_0_metrics "))
+        self.assertNotIn("premise", json.loads(read_psql_set(metrics_line, "result_0_metrics")))
 
     def test_regression_fails_gate_and_names_id_after_recording_fail(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2735,6 +2801,52 @@ class SliceRegistry(unittest.TestCase):
                 for phrase in ("failed turns", "unresolved pools", "Research service logs"):
                     self.assertIn(phrase, spec.gate_fix)
 
+    def test_nondecision_research_qa_entries_keep_no_reference(self) -> None:
+        retrieval = SLICE_RUNNERS[RETRIEVAL]
+        for name, category, prompt_id, gate_pass, gate_fail, gate_fix in (
+            (
+                LOOKUP, "lookup", None,
+                "every counted case's turn put the cited opinion first in its final set",
+                "a turn failed or a case's first passage was from another opinion or absent",
+                "Review the case ids in the report and check the Research service logs, then retry.",
+            ),
+            (
+                UNANSWERABLE, "unanswerable", None,
+                "every counted case's turn found no support",
+                "a turn failed or a case was answered",
+                "Review the answered case ids in the report and check the abstention floor tuning run, then retry.",
+            ),
+            *(
+                (
+                    name, name.removeprefix("research-qa-"), PREMISE_CORRECTION_PROMPT.id,
+                    "every counted case returned a terminal answer over the run's generation and "
+                    "configuration with a resolved pool, the gold figures and premise-correction count "
+                    "reported and never gated",
+                    retrieval.gate_fail, retrieval.gate_fix,
+                )
+                for name in REPORTED_SLICES
+            ),
+        ):
+            with self.subTest(name=name):
+                spec = SLICE_RUNNERS[name]
+                self.assertIs(inspect.getmodule(spec.runner), research_qa_slice)
+                self.assertEqual(spec.surfaces, frozenset({CallSurface.ENGINE, CallSurface.RESEARCH, CallSurface.STORES}))
+                self.assertEqual(spec.categories, frozenset({("research-qa", category)}))
+                self.assertEqual(spec.repeats, 1)
+                self.assertTrue(spec.accepts_selection)
+                self.assertFalse(spec.compares_reference)
+                self.assertFalse(spec.accepts_assessments)
+                self.assertFalse(spec.accepts_ranked)
+                self.assertFalse(spec.accepts_thinking_budget)
+                self.assertEqual(spec.door_facts_key, "research")
+                self.assertEqual(spec.judge_prompt, prompt_id)
+                for field in ("decision", "engine_calls", "turn_calls", "ceiling_cases", "door_definition_id"):
+                    with self.subTest(field=field):
+                        self.assertIsNone(getattr(spec, field))
+                self.assertNotIn(name, SMOKE_PARTS)
+                self.assertNotIn(name, BUILD_GATES_PARTS)
+                self.assertEqual((spec.gate_pass, spec.gate_fail, spec.gate_fix), (gate_pass, gate_fail, gate_fix))
+
     def test_segmenter_entry_is_image_and_record_only(self) -> None:
         spec = SLICE_RUNNERS["segmenter-300"]
         self.assertEqual(spec.surfaces, frozenset({CallSurface.IMAGE, CallSurface.RECORD}))
@@ -3564,6 +3676,22 @@ class SelectionFlags(unittest.TestCase):
         code, stdout, stderr, _ = self.run_results(host, response, "--tuning")
         self.assertEqual((code, stderr), (1, ""), stdout)
         self.assertIn(f"run: refuse — runner returned held-out cases: {' '.join(ids)}", stdout)
+        self.assertIn("loader's tuning_cases", stdout)
+        self.assert_no_record(host, stdout)
+
+    def test_trap_tuning_guard_refuses_a_held_out_result_before_record(self) -> None:
+        host = EvalHost()
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        held_out, *_ = select_cases(loaded, TRAP).held_out
+        response = SliceResult(True, "Fictitious trap tuning report\n", (CaseResult(held_out, 1, "pass", {}),))
+        with patch.object(command.research_door, "probe", return_value=None):
+            code, stdout, stderr, _ = _invoke_engine_command(
+                host, slice_name=TRAP, stack_name=PRODUCTION_STACK, kind="manual",
+                on_run=lambda _context: response, flags=("--tuning",),
+            )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn(f"run: refuse — runner returned held-out cases: {held_out}", stdout)
         self.assertIn("loader's tuning_cases", stdout)
         self.assert_no_record(host, stdout)
 

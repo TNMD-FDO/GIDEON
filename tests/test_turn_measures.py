@@ -90,6 +90,9 @@ class TurnMeasuresTests(unittest.TestCase):
         )
         measures.observe_turn(self.collector, user_source, "complete", None, {"total": 750}, None, generator_reached=False)
         measures.observe_turn(
+            self.collector, user_source, "unverified", None, {"total": 4500}, None, generator_reached=True,
+        )
+        measures.observe_turn(
             self.collector, eval_source, "failed", State.RERANK_QUEUE_TIMEOUT, {"retrieval": 500}, None, generator_reached=False,
         )
         self.gate.in_flight = 2
@@ -100,12 +103,13 @@ class TurnMeasuresTests(unittest.TestCase):
             (measures.RETRIEVAL_METRIC, eval_source): [0.0, 0.25, 12.125, 0.5],
             (measures.THROUGH_RERANK_METRIC, user_source): [0.725],
             (measures.FIRST_PARAGRAPH_METRIC, user_source): [1.234567],
-            (measures.COMPLETE_METRIC, user_source): [3.5],
+            (measures.COMPLETE_METRIC, user_source): [3.5, 4.5],
         }
         turns = {
             (eval_source, "reply", ""): 3,
             (eval_source, "failed", State.RERANK_QUEUE_TIMEOUT.value): 1,
             (user_source, "complete", ""): 2,
+            (user_source, "unverified", ""): 1,
         }
         body = measures.format_metrics(self.collector, self.gate).encode()
         self.assertEqual(body, _expected_scrape(self.gate, readings, turns))

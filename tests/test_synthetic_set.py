@@ -27,7 +27,7 @@ from gideon.host.render.worker import (
     TREATMENT_SIGNALS,
     TREATMENT_STATES,
 )
-from tools.exportboundary import is_excluded
+from tools.exportboundary import absent_from_export, is_excluded
 
 ROOT: Final[Path] = Path(__file__).resolve().parents[1]
 README_PATH: Final[Path] = SET_ROOT / "research-qa/README.md"
@@ -367,6 +367,13 @@ class SyntheticSetContract(TestCase):
             result = load_set(export_root / SET_ROOT, court_ids)
             self.assertTrue(result.ok, result.findings)
             assert result.loaded is not None
+            lookup_harvest = SET_ROOT / "slices" / "research-qa-lookup" / "harvest.ids"
+            self.assertTrue(absent_from_export(lookup_harvest, export_root))
+            for category in ("lookup", "unanswerable", "trap", "poisoned-premise"):
+                with self.subTest(category=category):
+                    self.assertEqual(result.loaded.slice_lists[f"research-qa-{category}"], {
+                        "synthetic": tuple(case["id"] for case in self.cases[category]),
+                    })
             for category, path in self.paths.items():
                 with self.subTest(category=category):
                     exported_cases = export_root / path
@@ -384,6 +391,8 @@ class SyntheticSetContract(TestCase):
         for category, cases in self.cases.items():
             case_ids = {cast(str, case["id"]) for case in cases}
             allowed = slices / f"research-qa-{category}" / "synthetic.ids"
+            if category in {"lookup", "unanswerable", "trap", "poisoned-premise"}:
+                self.assertEqual(set(allowed.read_text(encoding="utf-8").splitlines()), case_ids)
             for path in paths:
                 if path == allowed:
                     continue

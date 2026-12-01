@@ -6,17 +6,30 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, Literal, Protocol, get_args
+from typing import Final, Literal, Protocol, TypedDict, get_args
 
 from gideon import guardrail
 from gideon.turn.citation import (
     BADGE_KEYS,
     SECTION_LABELS,
+    TAG_ENTRY_LIMIT,
     GateReport,
     RiskState,
     TagFailureReason,
 )
 from gideon.turn.finalset import SUPPORT_LEVELS, SupportLevel
+from gideon.turn.hold import (
+    CHECKS,
+    HOLD_ENTRY_LIMIT,
+    CheckCounts,
+    HeldEnd,
+    HoldEntry,
+    HoldReport,
+)
+from gideon.turn.kinds import SentenceKind
+from gideon.turn.quotes import QUOTE_RULE
+from gideon.turn.repair import RepairOutcome, RepairWord, RewriteTagCounts
+from gideon.turn.research import valid_thinking_budget
 from gideon.turn.tier import AUTHORITY_TIERS
 
 TURN_LOG_TABLE: Final[str] = "turn_log"
@@ -58,8 +71,13 @@ EVAL_SET_VERSION: Final[str] = "eval-v1"
 _PRODUCT_INITIALIZER: Final[Path] = Path(__file__).parent.parent / "__init__.py"
 _TAG_FAILURE_REASONS: Final = get_args(TagFailureReason)
 _RISK_STATES: Final = get_args(RiskState)
+_CHECK_REASONS: Final = {check.id: check.reasons for check in CHECKS}
+_QUOTE_CHECK: Final = next(check for check in CHECKS if check.id == "quote_verbatim")
+_HELD_ENDS: Final = get_args(HeldEnd.__value__)
+_REPAIR_WORDS: Final = get_args(RepairWord.__value__)
 
-Outcome = Literal["reply", "complete", "truncated", "tripped", "abstained", "failed", "disconnected"]
+Outcome = Literal["reply", "complete", "truncated", "tripped", "abstained", "unverified", "failed", "disconnected"]
+type EngineCall = Literal["answer", "repair"]
 
 
 class _EvidenceHit(Protocol):
@@ -94,9 +112,24 @@ class _EvidenceHit(Protocol):
     def tokens(self) -> int: ...
 
 
+class _Position(TypedDict):
+    paragraph: int | None
+    sentence: int | None
+
+
+class _HoldEntry(TypedDict):
+    position: _Position
+    check: str | None
+    reason: str | None
+    quotation: int | None
+    tag_numbers: list[int]
+    chunk_ids: list[str]
+    end: str | None
+
+
 @dataclass(frozen=True, slots=True)
 class AttemptCounters:
-    """The thinking mode and budget, finish reason, and last token counts of one attempt."""
+    """The call kind, thinking settings, finish reason, and token counts of one attempt."""
 
     thinking: bool
     finish_reason: str | None = None
@@ -104,6 +137,7 @@ class AttemptCounters:
     completion_tokens: int | None = None
     reasoning_tokens: int | None = None
     thinking_budget: int | None = None
+    call: EngineCall = "answer"
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +174,8 @@ class TurnLog:
     failure_word: str | None = None
     trip_family: str | None = None
     support_level: SupportLevel | None = None
-    gate_report: GateReport | None = None
+    gate_report: HoldReport | None = None
+    repair: RepairOutcome | None = None
     miss: AbstentionMiss | None = None
     sent_count: int = 0
 
@@ -231,6 +266,7 @@ def _evidence_entry(hit: _EvidenceHit) -> dict[str, object]:
 
 def _attempt_entry(attempt: AttemptCounters) -> dict[str, object]:
     return {
+        "call": _word(attempt.call, get_args(EngineCall.__value__)),
         "thinking": attempt.thinking,
         "thinking_budget": _positive_int(attempt.thinking_budget),
         "finish_reason": guardrail.bounded_id(attempt.finish_reason),
@@ -244,7 +280,7 @@ def _json_column(value: object) -> str | None:
     return None if value is None else json.dumps(value, separators=(",", ":"), allow_nan=False)
 
 
-def _citation_counts(counts: object, vocabulary: Collection[str]) -> dict[str, int]:
+def _vocabulary_counts(counts: object, vocabulary: Collection[str]) -> dict[str, int]:
     if not isinstance(counts, Mapping):
         return {}
     return {
@@ -253,51 +289,149 @@ def _citation_counts(counts: object, vocabulary: Collection[str]) -> dict[str, i
     }
 
 
-def _gate_report(report: GateReport | None) -> dict[str, object] | None:
-    if report is None:
+def _word(value: object, vocabulary: Collection[str]) -> str | None:
+    return value if isinstance(value, str) and value in vocabulary else None
+
+
+def _hold_entry(entry: HoldEntry) -> _HoldEntry:
+    check = _word(entry.check, _CHECK_REASONS)
+    return {
+        "position": {
+            "paragraph": _positive_int(entry.position.paragraph),
+            "sentence": _positive_int(entry.position.sentence),
+        },
+        "check": check,
+        "reason": _word(entry.reason, _CHECK_REASONS[check]) if check is not None else None,
+        "quotation": _positive_int(entry.ordinal),
+        "tag_numbers": [number for value in entry.tag_numbers if (number := _positive_int(value)) is not None],
+        "chunk_ids": [chunk_id for value in entry.chunk_ids if (chunk_id := guardrail.bounded_id(value)) is not None],
+        "end": _word(entry.end, _HELD_ENDS),
+    }
+
+
+def _entries_truncated(flag: object, count: int, limit: int) -> bool | None:
+    if count > limit:
+        return True
+    return flag if isinstance(flag, bool) else None
+
+
+def _tag_resolution(counts: GateReport | RewriteTagCounts) -> dict[str, int | None]:
+    return {
+        "tags": _nonnegative_int(counts.tags),
+        "resolved": _nonnegative_int(counts.resolved),
+        "unresolved": _nonnegative_int(counts.outside_final_set),
+        "malformed": _nonnegative_int(counts.malformed),
+    }
+
+
+def _repair_report(outcome: RepairOutcome | None) -> dict[str, object] | None:
+    if outcome is None:
         return None
     return {
-        "citation_format": _positive_int(report.citation_format),
-        "tag_resolution": {
-            "tags": _nonnegative_int(report.tags),
-            "resolved": _nonnegative_int(report.resolved),
-            "unresolved": _nonnegative_int(report.outside_final_set),
-            "malformed": _nonnegative_int(report.malformed),
-        },
+        "thinking_arm": outcome.thinking_arm if valid_thinking_budget(outcome.thinking_arm) else None,
+        "sent": _nonnegative_int(outcome.sent),
+        "outcome": _word(outcome.outcome, _REPAIR_WORDS),
+        "tag_resolution": _tag_resolution(outcome.tag_counts),
+    }
+
+
+def _hold_counts(counts: object) -> dict[str, int | None]:
+    if not isinstance(counts, CheckCounts):
+        return dict.fromkeys(("held", "repaired", "removed"))
+    return {
+        "held": _nonnegative_int(counts.held),
+        "repaired": _nonnegative_int(counts.repaired),
+        "removed": _nonnegative_int(counts.removed),
+    }
+
+
+def _gate_report(
+    report: HoldReport | None, hold_entries: list[_HoldEntry], repair: RepairOutcome | None,
+) -> dict[str, object] | None:
+    if report is None:
+        return None
+    citations = report.citations
+    quote_tally = report.tallies.get(_QUOTE_CHECK.id) if isinstance(report.tallies, Mapping) else None
+    return {
+        "citation_format": _positive_int(citations.citation_format),
+        "quote_rule": _positive_int(QUOTE_RULE),
+        "quotes": _vocabulary_counts(quote_tally, _QUOTE_CHECK.tally_words),
+        "tag_resolution": _tag_resolution(citations),
         "citations": {
-            "full": _nonnegative_int(report.full),
-            "short": _nonnegative_int(report.short),
-            "sections": _citation_counts(report.sections, SECTION_LABELS),
-            "badges": _citation_counts(report.badges, BADGE_KEYS),
-            "risk": _citation_counts(report.risk, _RISK_STATES),
-            "footnotes_unnumbered": _nonnegative_int(report.footnotes_unnumbered),
-            "docket_form": _nonnegative_int(report.docket_form),
+            "full": _nonnegative_int(citations.full),
+            "short": _nonnegative_int(citations.short),
+            "sections": _vocabulary_counts(citations.sections, SECTION_LABELS),
+            "badges": _vocabulary_counts(citations.badges, BADGE_KEYS),
+            "risk": _vocabulary_counts(citations.risk, _RISK_STATES),
+            "footnotes_unnumbered": _nonnegative_int(citations.footnotes_unnumbered),
+            "docket_form": _nonnegative_int(citations.docket_form),
         },
         "entries": [
             {
                 "ordinal": _positive_int(entry.ordinal),
                 "number": _positive_int(entry.number),
                 "chunk_id": guardrail.bounded_id(entry.chunk_id),
-                "reason": entry.reason if entry.reason in _TAG_FAILURE_REASONS else None,
-                "risk": entry.risk if entry.risk in _RISK_STATES else None,
+                "reason": _word(entry.reason, _TAG_FAILURE_REASONS),
+                "risk": _word(entry.risk, _RISK_STATES),
             }
-            for entry in report.entries
+            for entry in citations.entries[:TAG_ENTRY_LIMIT]
         ],
-        "entries_truncated": report.entries_truncated if isinstance(report.entries_truncated, bool) else None,
+        "entries_truncated": _entries_truncated(citations.entries_truncated, len(citations.entries), TAG_ENTRY_LIMIT),
+        "sentence_rule": _positive_int(report.sentence_rule),
+        "kind_rule": _positive_int(report.kind_rule),
+        "hold": {
+            "release_unit": _word(report.release_unit, ("paragraph",)),
+            "paragraphs_released": _nonnegative_int(report.paragraphs_released),
+            "sentences_checked": _nonnegative_int(report.sentences_checked),
+            "source_claims": _nonnegative_int(report.source_claims),
+            "source_claims_shown": _nonnegative_int(report.source_claims_shown),
+            "kinds": _vocabulary_counts(report.kinds, get_args(SentenceKind)),
+            "sentences": _hold_counts(report.sentences),
+            "checks": {
+                check: _hold_counts(counts)
+                for check in _CHECK_REASONS if isinstance(counts := report.checks.get(check), CheckCounts)
+            },
+            "entries": hold_entries,
+            "entries_truncated": _entries_truncated(report.entries_truncated, len(report.entries), HOLD_ENTRY_LIMIT),
+        },
+        "repair": _repair_report(repair),
     }
 
 
-def _misses(miss: AbstentionMiss | None) -> list[dict[str, object]] | None:
-    if miss is None:
-        return None
-    return [{
-        "kind": "abstention",
-        "floor": _stage2_score(miss.floor),
-        "best_score": _stage2_score(miss.best_score),
-        "chunk_ids": [
-            identifier for chunk_id in miss.chunk_ids if (identifier := guardrail.bounded_id(chunk_id)) is not None
-        ],
-    }]
+def _misses(
+    miss: AbstentionMiss | None, hold_entries: Sequence[_HoldEntry], evidence: Sequence[dict[str, object]] | None,
+) -> list[dict[str, object]] | None:
+    if miss is not None:
+        return [{
+            "kind": "abstention",
+            "floor": _stage2_score(miss.floor),
+            "best_score": _stage2_score(miss.best_score),
+            "chunk_ids": [
+                identifier for chunk_id in miss.chunk_ids if (identifier := guardrail.bounded_id(chunk_id)) is not None
+            ],
+        }]
+
+    scores = {hit["chunk_id"]: hit["stage2_score"] for hit in evidence or ()}
+    by_position: dict[tuple[int, int], dict[str, object]] = {}
+    for entry in hold_entries:
+        position = entry["position"]
+        paragraph, sentence = position["paragraph"], position["sentence"]
+        if (
+            entry["end"] != "removed" or entry["check"] is None or entry["reason"] is None
+            or paragraph is None or sentence is None or (paragraph, sentence) in by_position
+        ):
+            continue
+        # The report is in check order. Keep the first recorded reason for each removed sentence.
+        chunk_ids = [chunk_id for chunk_id in entry["chunk_ids"] if chunk_id in scores]
+        by_position[paragraph, sentence] = {
+            "kind": "sentence_removed",
+            "position": position,
+            "check": entry["check"],
+            "reason": entry["reason"],
+            "chunk_ids": chunk_ids,
+            "stage2_scores": [scores[chunk_id] for chunk_id in chunk_ids],
+        }
+    return list(by_position.values()) or None
 
 
 def kept_values(turn: TurnLog, *, elapsed_ms: Callable[[], float]) -> dict[str, object]:
@@ -311,6 +445,8 @@ def kept_values(turn: TurnLog, *, elapsed_ms: Callable[[], float]) -> dict[str, 
     provenance = dict(turn.provenance) if turn.provenance is not None else None
     objects = _out_of_corpus(provenance.pop("out_of_corpus_objects", None)) if provenance is not None else None
     report = None if outcome in ("abstained", "reply") or turn.support_level == "none" else turn.gate_report
+    hold_entries = [_hold_entry(entry) for entry in report.entries[:HOLD_ENTRY_LIMIT]] if report is not None else []
+    evidence = [_evidence_entry(hit) for hit in turn.evidence] if turn.evidence is not None else None
     return {
         "chat_id": guardrail.bounded_id(turn.chat_id),
         "message_id": guardrail.bounded_id(turn.message_id),
@@ -333,11 +469,11 @@ def kept_values(turn: TurnLog, *, elapsed_ms: Callable[[], float]) -> dict[str, 
         "provenance": provenance,
         "out_of_corpus_objects": objects,
         "pool": [_pool_entry(entry) for entry in turn.pool] if turn.pool is not None else None,
-        "evidence": [_evidence_entry(hit) for hit in turn.evidence] if turn.evidence is not None else None,
+        "evidence": evidence,
         "engine_counters": [_attempt_entry(attempt) for attempt in turn.engine_counters] or None,
         "support_level": turn.support_level if turn.support_level in SUPPORT_LEVELS else None,
-        "gate_report": _gate_report(report),
-        "misses": _misses(turn.miss),
+        "gate_report": _gate_report(report, hold_entries, turn.repair),
+        "misses": _misses(turn.miss, hold_entries, evidence),
     }
 
 

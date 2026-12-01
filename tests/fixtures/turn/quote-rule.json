@@ -1,0 +1,560 @@
+{
+  "version": 1,
+  "bracket_gap_limit": 100,
+  "cases": [
+    {
+      "name": "whitespace folds and trims",
+      "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern  glows. After."}},
+      "sentence": "The panel wrote \"  Fictitious\tlantern\n glows  \" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 47, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 244]], "reason": null}
+      ]
+    },
+    {
+      "name": "whitespace cannot break a word",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern  glows"}},
+      "sentence": "The panel wrote \"Fictitious lan tern glows\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 43, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "NFC on the quotation",
+      "spans": {"1": {"start": 211, "text": "Odd. Fictitious café lantern."}},
+      "sentence": "The panel wrote \"Fictitious café lantern\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 42, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[216, 239]], "reason": null}
+      ]
+    },
+    {
+      "name": "quote marks fold across forms",
+      "spans": {"1": {"start": 211, "text": "At dawn, The clerk's \"lantern\" rested."}},
+      "sentence": "The panel wrote “The clerk’s ‘lantern’ rested” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 46, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 248]], "reason": null}
+      ]
+    },
+    {
+      "name": "quote marks cannot be removed",
+      "spans": {"1": {"start": 211, "text": "At dawn, The clerk's lantern rested."}},
+      "sentence": "The panel wrote “The clerk’s ‘lantern’ rested” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 46, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "dashes fold and remove adjacent space",
+      "spans": {"1": {"start": 211, "text": "Map: Cove—harbor ‑ inlet---dock."}},
+      "sentence": "The panel wrote \"Cove – harbor − inlet -- dock\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 47, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[216, 242]], "reason": null}
+      ]
+    },
+    {
+      "name": "dashes cannot become other punctuation",
+      "spans": {"1": {"start": 211, "text": "Cove / harbor"}},
+      "sentence": "The panel wrote \"Cove – harbor\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 31, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "four hyphens are not a dash run",
+      "spans": {"1": {"start": 211, "text": "Cove—harbor"}},
+      "sentence": "The panel wrote \"Cove----harbor\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 32, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "optional terminal comma",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern glows."}},
+      "sentence": "The panel wrote \"Fictitious lantern,\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 37, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 233]], "reason": null}
+      ]
+    },
+    {
+      "name": "optional terminal period",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern glows."}},
+      "sentence": "The panel wrote \"Fictitious lantern.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 37, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 233]], "reason": null}
+      ]
+    },
+    {
+      "name": "optional terminal semicolon",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern glows."}},
+      "sentence": "The panel wrote \"Fictitious lantern;\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 37, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 233]], "reason": null}
+      ]
+    },
+    {
+      "name": "optional terminal colon",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern glows."}},
+      "sentence": "The panel wrote \"Fictitious lantern:\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 37, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 233]], "reason": null}
+      ]
+    },
+    {
+      "name": "optional terminal question mark",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern glows."}},
+      "sentence": "The panel wrote \"Fictitious lantern?\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 37, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 233]], "reason": null}
+      ]
+    },
+    {
+      "name": "optional terminal exclamation mark",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern glows."}},
+      "sentence": "The panel wrote \"Fictitious lantern!\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 37, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 233]], "reason": null}
+      ]
+    },
+    {
+      "name": "keep present terminal punctuation in the range",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern! It glows."}},
+      "sentence": "The panel wrote \"Fictitious lantern!\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 37, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 234]], "reason": null}
+      ]
+    },
+    {
+      "name": "internal punctuation cannot be dropped",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern glows"}},
+      "sentence": "The panel wrote \"Fictitious, lantern glows\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 43, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "only one terminal punctuation mark is optional",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern"}},
+      "sentence": "The panel wrote \"Fictitious lantern?!\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 38, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "unicode ellipsis",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern … stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 49, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+      ]
+    },
+    {
+      "name": "three periods",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern ... stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+      ]
+    },
+    {
+      "name": "spaced periods",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern . . . stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 53, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+      ]
+    },
+    {
+      "name": "four periods",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern .... stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 52, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+      ]
+    },
+    {
+      "name": "bracketed unicode ellipsis",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern […] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+      ]
+    },
+    {
+      "name": "bracketed spaced periods",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [. . .] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 55, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+      ]
+    },
+    {
+      "name": "bracketed fourth period",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [....] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 54, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+      ]
+    },
+    {
+      "name": "ellipsis cannot make a missing piece appear",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern … went dark\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 48, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "ellipsis pieces must be in order",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"stayed lit … Fictitious lantern\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 49, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "ellipsis pieces cannot overlap",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern glows"}},
+      "sentence": "The panel wrote \"Fictitious lantern … lantern glows\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 52, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "pieces require a letter or a digit",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern glows !"}},
+      "sentence": "The panel wrote \"Fictitious lantern … !\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 40, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "a leading ellipsis is free",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"… the imaginary pier stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 49, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[236, 265]], "reason": null}
+      ]
+    },
+    {
+      "name": "a trailing ellipsis is free",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern above . . .\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 48, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 235]], "reason": null}
+      ]
+    },
+    {
+      "name": "bracketed alteration",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern glowed all night."}},
+      "sentence": "The panel wrote \"Fictitious lantern [burned] all night\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 55, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [237, 246]], "reason": null}
+      ]
+    },
+    {
+      "name": "bracketed alteration cannot replace a literal piece",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern glowed all night."}},
+      "sentence": "The panel wrote \"Fictitious lantern [burned] at dawn\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 53, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "bracketed alteration can have an empty gap",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lighthouse stood."}},
+      "sentence": "The panel wrote \"Fictitious light[ed]house\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 43, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 231], [231, 236]], "reason": null}
+      ]
+    },
+    {
+      "name": "edge brackets are free",
+      "spans": {"1": {"start": 211, "text": "One Fictitious lantern rested here."}},
+      "sentence": "The panel wrote \"[The] Fictitious lantern [above the harbor]\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 61, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 233]], "reason": null}
+      ]
+    },
+    {
+      "name": "brackets alone are not a quotation match",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern"}},
+      "sentence": "The panel wrote \"[Fictitious lantern]\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 38, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "bare numeric brackets are alterations",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [3] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+      ]
+    },
+    {
+      "name": "bracket at the bound in code points",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [329, 339]], "reason": null}
+      ]
+    },
+    {
+      "name": "bracket one code point past the bound",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "bracket_too_wide"}
+      ]
+    },
+    {
+      "name": "bracket bound counts collapsed source whitespace",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern                                                                                                     stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "bracket_too_wide"}
+      ]
+    },
+    {
+      "name": "a later occurrence can satisfy the bracket bound",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé Fictitious lantern glowed stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[330, 348], [356, 366]], "reason": null}
+      ]
+    },
+    {
+      "name": "the canonical span can contain brackets and an ellipsis",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern [glowed] on the pier … then stayed lit."}},
+      "sentence": "The panel wrote \"Fictitious lantern [shone] on the pier … stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 69, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [239, 250], [258, 268]], "reason": null}
+      ]
+    },
+    {
+      "name": "quotation matches another hit",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel saw \"Fictitious lantern\" [SRC:2].",
+      "entries": [
+        {"ordinal": 1, "start": 14, "end": 34, "tag_numbers": [2], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "in_other_passage"}
+      ]
+    },
+    {
+      "name": "two quotations with their own tags",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel saw \"Fictitious lantern\" [SRC:1] and “Imaginary ferry” [SRC:2].",
+      "entries": [
+        {"ordinal": 1, "start": 14, "end": 34, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 233]], "reason": null},
+        {"ordinal": 2, "start": 47, "end": 64, "tag_numbers": [2], "verdict": "passed", "hit_number": 2, "matched_ranges": [[311, 326]], "reason": null}
+      ]
+    },
+    {
+      "name": "the same tags swapped",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel saw \"Fictitious lantern\" [SRC:2] and “Imaginary ferry” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 14, "end": 34, "tag_numbers": [2], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "in_other_passage"},
+        {"ordinal": 2, "start": 47, "end": 64, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "in_other_passage"}
+      ]
+    },
+    {
+      "name": "a quotation after the last tag uses that run",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel [SRC:2] agreed [SRC:1] it saw \"Fictitious lantern\".",
+      "entries": [
+        {"ordinal": 1, "start": 40, "end": 60, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 233]], "reason": null}
+      ]
+    },
+    {
+      "name": "adjacent tags share the run",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel saw “Imaginary ferry” [SRC:1][SRC:2].",
+      "entries": [
+        {"ordinal": 1, "start": 14, "end": 31, "tag_numbers": [1, 2], "verdict": "passed", "hit_number": 2, "matched_ranges": [[311, 326]], "reason": null}
+      ]
+    },
+    {
+      "name": "whitespace and failed tags preserve the run",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel saw “Imaginary ferry” [SRC:1]\t[SRC:?] [SRC:9] [SRC:2].",
+      "entries": [
+        {"ordinal": 1, "start": 14, "end": 31, "tag_numbers": [1, 9, 2], "verdict": "passed", "hit_number": 2, "matched_ranges": [[311, 326]], "reason": null}
+      ]
+    },
+    {
+      "name": "a run without a resolved hit is unjudged",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel saw \"Fictitious lantern\" [SRC:?] [SRC:9].",
+      "entries": [
+        {"ordinal": 1, "start": 14, "end": 34, "tag_numbers": [9], "verdict": "unjudged", "hit_number": null, "matched_ranges": [], "reason": null}
+      ]
+    },
+    {
+      "name": "a resolved hit without a span fails",
+      "spans": {"1": null},
+      "sentence": "The panel saw \"Fictitious lantern\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 14, "end": 34, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "a bracket past the bound takes precedence over a match elsewhere",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé stayed lit"}, "2": {"start": 307, "text": "Fictitious lantern glowed stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "bracket_too_wide"}
+      ]
+    },
+    {
+      "name": "a quotation cannot cross two chunks",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern"}, "2": {"start": 307, "text": "stayed lit"}},
+      "sentence": "\"Fictitious lantern stayed lit\" [SRC:1][SRC:2].",
+      "entries": [
+        {"ordinal": 1, "start": 0, "end": 31, "tag_numbers": [1, 2], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "an untagged sentence is unread",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel saw \"Fictitious lantern\".",
+      "entries": []
+    },
+    {
+      "name": "nested curly marks inside straight marks",
+      "spans": {"1": {"start": 211, "text": "The panel called it 'a fanciful beacon'."}},
+      "sentence": "The panel wrote \"The panel called it “a fanciful beacon”\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 57, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 250]], "reason": null}
+      ]
+    },
+    {
+      "name": "nested straight marks inside curly marks",
+      "spans": {"1": {"start": 211, "text": "The panel called it ‘a fanciful beacon’."}},
+      "sentence": "The panel wrote “The panel called it \"a fanciful beacon\"” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 57, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 250]], "reason": null}
+      ]
+    },
+    {
+      "name": "nested curly marks inside curly marks",
+      "spans": {"1": {"start": 211, "text": "The panel called it 'a fanciful beacon'."}},
+      "sentence": "The panel wrote “The panel called it “a fanciful beacon”” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 57, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 250]], "reason": null}
+      ]
+    },
+    {
+      "name": "nested straight marks inside straight marks are one quotation",
+      "spans": {"1": {"start": 211, "text": "The keeper found the record lacking."}},
+      "sentence": "The panel wrote \"The keeper found \"fictitious cause\" lacking.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 62, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "nested straight marks inside straight marks can pass",
+      "spans": {"1": {"start": 211, "text": "The keeper called it \"a fanciful beacon\" at dusk."}},
+      "sentence": "The panel wrote \"The keeper called it \"a fanciful beacon\" at dusk.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 67, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 260]], "reason": null}
+      ]
+    },
+    {
+      "name": "a nested straight quotation opened after a dash stays inside",
+      "spans": {"1": {"start": 211, "text": "The keeper—the record—was found."}},
+      "sentence": "The panel wrote \"The keeper—\"fictitious cause\"—was found.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 58, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "a straight pair closed too early extends to the next closing mark",
+      "spans": {"1": {"start": 211, "text": "The keeper found the record in the log."}},
+      "sentence": "The panel wrote \"The keeper found \". . . fictitious cause\" in the log.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 71, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "a tag after a straight pair settles it",
+      "spans": {"1": {"start": 211, "text": "The fictitious lantern"}, "2": {"start": 400, "text": "the imaginary ferry docked"}},
+      "sentence": "The panel saw \"lantern\" [SRC:1] and \". . . ferry docked\" [SRC:2].",
+      "entries": [
+        {"ordinal": 1, "start": 14, "end": 23, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[226, 233]], "reason": null},
+        {"ordinal": 2, "start": 36, "end": 56, "tag_numbers": [2], "verdict": "passed", "hit_number": 2, "matched_ranges": [[414, 426]], "reason": null}
+      ]
+    },
+    {
+      "name": "a straight mark before an adjacent tag closes",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern glows"}},
+      "sentence": "The panel wrote \"Fictitious lantern \"[SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 37, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229]], "reason": null}
+      ]
+    },
+    {
+      "name": "a multi-sentence quotation",
+      "spans": {"1": {"start": 211, "text": "Before. The fictitious lantern glowed. The imaginary ferry waited. After."}},
+      "sentence": "The panel wrote “The fictitious lantern glowed. The imaginary ferry waited.” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 76, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 277]], "reason": null}
+      ]
+    },
+    {
+      "name": "one letter is enough",
+      "spans": {"1": {"start": 211, "text": "Fictitious symbol Z attends."}},
+      "sentence": "The panel wrote \"Z\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 19, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[229, 230]], "reason": null}
+      ]
+    },
+    {
+      "name": "an added capital remains a change",
+      "spans": {"1": {"start": 211, "text": "The fictitious lantern rested."}},
+      "sentence": "The panel wrote \"Fictitious lantern\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 36, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "unclosed opening mark",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel wrote \"Fictitious lantern [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 44, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "unclosed"}
+      ]
+    },
+    {
+      "name": "a stray curly closing mark",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The Fictitious lantern” rested [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 22, "end": 23, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "unclosed"}
+      ]
+    },
+    {
+      "name": "a tag inside the marks fails",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel wrote \"Fictitious [SRC:1] lantern\" [SRC:2].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 44, "tag_numbers": [2], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "tag_in_quotation"}
+      ]
+    },
+    {
+      "name": "only a tag inside the marks still fails",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel wrote \"Fictitious [SRC:1] lantern\".",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 44, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "tag_in_quotation"}
+      ]
+    },
+    {
+      "name": "two quotations fail for the same reason",
+      "spans": {"1": {"start": 211, "text": "The Fictitious lantern rested."}, "2": {"start": 307, "text": "The Imaginary ferry waited."}},
+      "sentence": "The panel saw \"Fictitious compass\" [SRC:1] and “Imaginary schooner” [SRC:2].",
+      "entries": [
+        {"ordinal": 1, "start": 14, "end": 34, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"},
+        {"ordinal": 2, "start": 47, "end": 67, "tag_numbers": [2], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    }
+  ]
+}

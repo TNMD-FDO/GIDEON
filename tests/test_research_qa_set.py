@@ -109,7 +109,7 @@ class ResearchQAContract(unittest.TestCase):
         self.assertEqual(text, "".join(f"{value['id']}\n" for value in self.cases))
 
     def test_harvest_lists_match_their_category_in_file_order(self) -> None:
-        for category in ("retrieval", "synthesis"):
+        for category in ("retrieval", "synthesis", "lookup"):
             with self.subTest(category=category):
                 path = ROOT / SET_ROOT / "slices" / f"research-qa-{category}" / "harvest.ids"
                 expected = "".join(
@@ -208,7 +208,7 @@ class SyntheticListsContract(unittest.TestCase):
         self.assertTrue(result.ok, result.findings)
         assert result.loaded is not None
         active_ids = set(result.loaded.active_ids)
-        for category in ("retrieval", "synthesis"):
+        for category in ("retrieval", "synthesis", "lookup", "unanswerable", "trap", "poisoned-premise"):
             with self.subTest(category=category):
                 cases = result.loaded.cases_by_file[f"research-qa/synthetic-{category}.jsonl"]
                 path = ROOT / SET_ROOT / "slices" / f"research-qa-{category}" / "synthetic.ids"

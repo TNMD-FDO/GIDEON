@@ -5,6 +5,7 @@ import json
 import subprocess
 import unittest
 from collections.abc import Mapping, Sequence
+from dataclasses import fields
 from http import HTTPStatus
 from itertools import product
 from pathlib import Path
@@ -465,6 +466,15 @@ def stream_envelope(frames: Sequence[bytes], elapsed: float) -> subprocess.Compl
     return subprocess.CompletedProcess(("fixture",), 0, "\n".join(map(json.dumps, records)), "")
 
 
+def passage_frame(number: int, chunk_id: str, pool_rank: int, document: str) -> bytes:
+    """Encode a passage fixture with fictitious chip content."""
+
+    return events.passage(
+        number, chunk_id, pool_rank, citation=f"Fictitious case [{number}]", document=document,
+        payload={"number": number, "chunk_id": chunk_id, "pool_rank": pool_rank, "section_type": "majority"},
+    )
+
+
 class FullResearchTurn(unittest.TestCase):
     def setUp(self) -> None:
         self.host = FakeHost()
@@ -472,13 +482,17 @@ class FullResearchTurn(unittest.TestCase):
         fused = sorted(self.retrieval["pool"], key=lambda entry: entry["pool_rank"])
         self.ranked_pool = [{**entry, "rank": rank} for rank, entry in enumerate(reversed(fused), start=1)]
         self.selected = (fused[-1], fused[0])
+        document = "Fictitious confidential source chunk."
         self.passages = tuple(
-            events.passage(number, entry["chunk_id"], entry["pool_rank"])
+            passage_frame(number, entry["chunk_id"], entry["pool_rank"], document)
             for number, entry in enumerate(self.selected, start=1)
         )
         self.retrieval["pool"] = self.ranked_pool[1:] + self.ranked_pool[:1]
-        self.retrieve = events.phase("retrieve", self.retrieval)
-        self.generate = events.phase("generate", 1)
+        self.retrieve_line = "Fictitious retrieval status."
+        self.generate_line = "Fictitious generation status."
+        self.repair_line = "Fictitious repair status."
+        self.retrieve = events.phase("retrieve", self.retrieval, line=self.retrieve_line)
+        self.generate = events.phase("generate", 1, line=self.generate_line)
         self.prefix = (*self.passages, self.retrieve, self.generate)
         self.answer = "Fictitious confidential terminal answer."
         self.delta = "Fictitious confidential streamed delta."
@@ -543,15 +557,25 @@ class FullResearchTurn(unittest.TestCase):
                     self.assertNotIn(MESSAGE, repr(argv))
 
     def test_stream_returns_ranked_pool_ordered_evidence_and_terminal_answer(self) -> None:
-        ends: tuple[events.EndWord, ...] = ("complete", "truncated", "tripped")
+        ends: tuple[events.EndWord, ...] = ("complete", "truncated", "tripped", "unverified")
         for end in ends:
             family = "fictitious-family" if end == "tripped" else None
-            for attempts in (1, 2):
-                with self.subTest(end=end, attempts=attempts):
-                    retry = (events.phase("generate", 2),) if attempts == 2 else ()
+            for attempts, repair_seen in product((1, 2), (False, True)):
+                with self.subTest(end=end, attempts=attempts, repair_seen=repair_seen):
+                    retry = (events.phase("generate", 2, line=self.generate_line),) if attempts == 2 else ()
+                    repair_phase = (events.phase("repair", 2, line=self.repair_line),) if repair_seen else ()
+                    delta_span: events.SentencePayload = {
+                        "start": 0, "end": len(self.delta), "kind": "analysis", "shown": "sentence", "details": (),
+                    }
+                    answer_span: events.SentencePayload = {**delta_span, "end": len(self.answer)}
+                    delta = events.text(self.delta, (delta_span,))
+                    displayed = () if end == "unverified" else (delta, delta)
                     frames = (
-                        *self.prefix, *retry, events.text(self.delta), events.text(self.delta),
-                        events.answer(self.answer, end, self.timings, family=family),
+                        *self.prefix, *retry, *repair_phase, *displayed,
+                        events.answer(
+                            self.answer, end, self.timings, family=family,
+                            sentences=(answer_span,) if displayed else (),
+                        ),
                     )
                     reply = self.send(stream_envelope(frames, self.elapsed))
                     assert isinstance(reply, research_door.FullReply)
@@ -575,12 +599,42 @@ class FullResearchTurn(unittest.TestCase):
                     self.assertEqual(reply.end, end)
                     self.assertEqual(reply.family, family)
                     self.assertEqual(reply.attempts, attempts)
-                    self.assertEqual(reply.text_events, 2)
+                    self.assertEqual(reply.repair_seen, repair_seen)
+                    self.assertEqual(reply.text_events, len(displayed))
                     self.assertEqual(reply.timings_ms, self.timings)
                     self.assertEqual(reply.latency_ms, self.timings["total"])
                     self.assertEqual(reply.elapsed, self.elapsed)
                     for sentinel in (MESSAGE, self.answer, self.delta):
                         self.assertNotIn(sentinel, repr(reply))
+
+    def test_source_chip_fields_leave_the_reply_unchanged_and_keep_document_text_private(self) -> None:
+        document = "Fictitious wax-sealed source document sentinel."
+        previous = tuple(
+            events.encode("passage", {
+                "number": number, "chunk_id": entry["chunk_id"], "pool_rank": entry["pool_rank"],
+            })
+            for number, entry in enumerate(self.selected, start=1)
+        )
+        with_chips = tuple(
+            passage_frame(number, entry["chunk_id"], entry["pool_rank"], document)
+            for number, entry in enumerate(self.selected, start=1)
+        )
+        for frame in with_chips:
+            self.assertIn(document.encode(), frame)
+
+        for terminal, reply_type in (
+            (events.answer(self.answer, "complete", self.timings), research_door.FullReply),
+            (events.failure(TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")), research_door.Failure),
+        ):
+            with self.subTest(reply_type=reply_type.__name__):
+                tail = (self.retrieve, self.generate, events.text(self.delta), terminal)
+                before = self.send(stream_envelope((*previous, *tail), self.elapsed))
+                reply = self.send(stream_envelope((*with_chips, *tail), self.elapsed))
+                self.assertIsInstance(reply, reply_type)
+                self.assertEqual(reply, before)
+                self.assertNotIn(document, repr(reply))
+                for field in fields(reply):
+                    self.assertNotIn(document, repr(getattr(reply, field.name)))
 
     def test_fixed_answer_streams_keep_the_pool_with_zero_evidence_and_attempts(self) -> None:
         timings = {"total": self.timings["total"]}
@@ -591,7 +645,9 @@ class FullResearchTurn(unittest.TestCase):
         )
         for retrieval, end, exemption in cases:
             with self.subTest(support=retrieval["provenance"]["support"], end=end):
-                retrieve = events.phase("retrieve", {**retrieval, "support_level": "none", "final_set": []})
+                retrieve = events.phase(
+                    "retrieve", {**retrieval, "support_level": "none", "final_set": []}, line=self.retrieve_line,
+                )
                 answer = events.answer(self.answer, end, timings)
 
                 reply = self.send(stream_envelope((retrieve, answer), self.elapsed))
@@ -607,17 +663,23 @@ class FullResearchTurn(unittest.TestCase):
 
     def test_malformed_abstention_streams_return_the_invalid_reply_code(self) -> None:
         unsupported = {**self.retrieval, "support_level": "none", "final_set": []}
-        retrieve = events.phase("retrieve", unsupported)
+        retrieve = events.phase("retrieve", unsupported, line=self.retrieve_line)
         abstained = events.answer(self.answer, "abstained", {"total": self.timings["total"]})
         complete = events.answer(self.answer, "complete", self.timings)
+        unverified = events.answer(self.answer, "unverified", self.timings)
         frames = {
             "passage before retrieve": (self.passages[0], retrieve, abstained),
             "generate phase": (retrieve, self.generate, abstained),
             "text event": (retrieve, events.text(self.delta), abstained),
             "complete at none": (retrieve, self.generate, complete),
             "complete with no attempt": (self.retrieve, complete),
+            "unverified at none": (retrieve, unverified),
+            "unverified with no attempt": (*self.passages, self.retrieve, unverified),
             "abstained at ok": (self.retrieve, abstained),
-            "abstained at thin": (events.phase("retrieve", {**self.retrieval, "support_level": "thin"}), abstained),
+            "abstained at thin": (
+                events.phase("retrieve", {**self.retrieval, "support_level": "thin"}, line=self.retrieve_line),
+                abstained,
+            ),
         }
         for label, stream in frames.items():
             with self.subTest(label=label):
@@ -625,10 +687,10 @@ class FullResearchTurn(unittest.TestCase):
 
     def test_malformed_exemption_streams_return_the_invalid_reply_code(self) -> None:
         exempt = self.retrieval_with_exemption("existence")
-        retrieve = events.phase("retrieve", {**exempt, "support_level": "none", "final_set": []})
+        retrieve = events.phase("retrieve", {**exempt, "support_level": "none", "final_set": []}, line=self.retrieve_line)
         unknown = events.phase("retrieve", {
             **self.retrieval_with_exemption(self.delta), "support_level": "none", "final_set": [],
-        })
+        }, line=self.retrieve_line)
         timings = {"total": self.timings["total"]}
         complete = events.answer(self.answer, "complete", timings)
         abstained = events.answer(self.answer, "abstained", timings)
@@ -641,7 +703,10 @@ class FullResearchTurn(unittest.TestCase):
             "unknown word with complete": (unknown, complete),
             "unknown word with abstained": (unknown, abstained),
             **{
-                level: (*self.passages, events.phase("retrieve", {**exempt, "support_level": level}), self.generate, complete)
+                level: (
+                    *self.passages, events.phase("retrieve", {**exempt, "support_level": level}, line=self.retrieve_line),
+                    self.generate, complete,
+                )
                 for level in SUPPORT_LEVELS if level != "none"
             },
         }
@@ -651,31 +716,48 @@ class FullResearchTurn(unittest.TestCase):
 
     def test_malformed_streams_return_only_the_invalid_reply_code(self) -> None:
         terminal = events.answer(self.answer, "complete", self.timings)
+        retry = events.phase("generate", 2, line=self.generate_line)
+        repair_phase = events.phase("repair", 1, line=self.repair_line)
         rank = self.selected[0]["pool_rank"]
         chunk_id = self.selected[0]["chunk_id"]
+        document = "Fictitious chunk for malformed streams."
         frames = {
             "no terminal": (*self.prefix, events.text(self.delta)),
             "two terminals": (*self.prefix, terminal, terminal),
             "text after terminal": (*self.prefix, terminal, events.text(self.delta)),
-            "number gap": (events.passage(2, chunk_id, rank), self.retrieve, self.generate, terminal),
-            "wrong rank": (events.passage(1, chunk_id, 1), self.retrieve, self.generate, terminal),
+            "number gap": (passage_frame(2, chunk_id, rank, document), self.retrieve, self.generate, terminal),
+            "wrong rank": (passage_frame(1, chunk_id, 1, document), self.retrieve, self.generate, terminal),
             "rank outside pool": (
-                events.passage(1, chunk_id, len(self.ranked_pool) + 1), self.retrieve, self.generate, terminal,
+                passage_frame(1, chunk_id, len(self.ranked_pool) + 1, document), self.retrieve, self.generate, terminal,
             ),
-            "bad digest": (events.passage(1, self.delta, rank), self.retrieve, self.generate, terminal),
+            "bad digest": (passage_frame(1, self.delta, rank, document), self.retrieve, self.generate, terminal),
             "passage after retrieve": (self.retrieve, *self.passages, self.generate, terminal),
             "text before generate": (self.retrieve, events.text(self.delta), self.generate, terminal),
             "bad text": (*self.prefix, events.encode("text", {"text": False}), terminal),
             "bad retrieval body": (
-                events.phase("retrieve", {**self.retrieval, "retrieval_config_hash": self.delta}),
+                events.phase("retrieve", {**self.retrieval, "retrieval_config_hash": self.delta}, line=self.retrieve_line),
                 self.generate, terminal,
             ),
             "missing retrieve": (*self.passages, self.generate, terminal),
             "repeated retrieve": (*self.passages, self.retrieve, self.retrieve, self.generate, terminal),
             "missing generate": (*self.passages, self.retrieve, terminal),
-            "skipped attempt": (self.retrieve, events.phase("generate", 2), terminal),
+            "skipped attempt": (self.retrieve, retry, terminal),
             "repeated attempt": (*self.prefix, self.generate, terminal),
-            "third attempt": (*self.prefix, events.phase("generate", 2), events.phase("generate", 3), terminal),
+            "third attempt": (*self.prefix, retry, events.phase("generate", 3, line=self.generate_line), terminal),
+            "repair before generate": (*self.passages, self.retrieve, repair_phase, self.generate, terminal),
+            "repair after terminal": (*self.prefix, terminal, repair_phase),
+            "repeated repair": (*self.prefix, repair_phase, repair_phase, terminal),
+            "generate after repair": (*self.prefix, repair_phase, retry, terminal),
+            "missing repair count": (
+                *self.prefix, events.encode("phase", {"stage": "repair", "line": self.repair_line}), terminal,
+            ),
+            **{
+                f"invalid repair count {sent!r}": (
+                    *self.prefix, events.encode("phase", {"stage": "repair", "sent": sent, "line": self.repair_line}),
+                    terminal,
+                )
+                for sent in (0, -1, True, 1.0, "1")
+            },
             "unknown event": (
                 *self.prefix, events.encode(cast(events.EventKind, "fictitious"), {"text": self.delta}), terminal,
             ),
@@ -688,10 +770,11 @@ class FullResearchTurn(unittest.TestCase):
         self.assert_failure(self.send(envelope(self.answer, HTTPStatus.OK)), expected)
 
     def test_rejects_malformed_answer_fields(self) -> None:
-        body = {"text": self.answer, "end": "complete", "timings_ms": self.timings}
+        body = {"text": self.answer, "end": "complete", "timings_ms": self.timings, "sentences": []}
         invalid: tuple[Mapping[str, object], ...] = (
             {"text": False}, {"end": self.delta}, {"family": self.delta}, {"end": "tripped"},
-            {"end": "tripped", "family": False}, {"timings_ms": {}}, {"timings_ms": self.delta},
+            {"end": "tripped", "family": False}, {"end": "unverified", "family": "fictitious-family"},
+            {"timings_ms": {}}, {"timings_ms": self.delta},
             {"timings_ms": {"total": -1}}, {"timings_ms": {"total": True}},
             {"timings_ms": {"total": 10**400}},
             {"timings_ms": {**self.timings, "generation": self.delta}},

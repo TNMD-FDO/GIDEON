@@ -6,11 +6,12 @@ from collections import Counter
 from collections.abc import MutableMapping
 from dataclasses import FrozenInstanceError, replace
 from datetime import date
+from itertools import groupby
 from pathlib import Path
 from typing import cast
 
 from gideon.host.render.worker import QUALIFIERS, TREATMENT_SIGNALS
-from gideon.turn import citation, prompt, tier
+from gideon.turn import citation, hold, prompt, tier
 
 FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "rendered-citation.json"
 # The format's published caselaw examples, each a recorded form's expected text.
@@ -81,7 +82,7 @@ class RenderedCitation(unittest.TestCase):
             with self.subTest(short=short), self.assertRaisesRegex(ValueError, "a list risk signal cannot be caution"):
                 citation.render_citation(hit, short=short)
         with self.assertRaisesRegex(ValueError, "a list risk signal cannot be caution"):
-            citation.CitationStream((hit,))
+            citation.TagReader((base, replace(hit, number=base.number + 1)))
 
     def test_risk_counts_and_entries_follow_rendered_mentions(self) -> None:
         forms = (
@@ -97,15 +98,19 @@ class RenderedCitation(unittest.TestCase):
             None if example.get("short") else example["hit"].get("risk", {}).get("state")
             for example in examples
         ]
-        stream = citation.CitationStream(hits)
-        initial = stream.report
+        reader = citation.TagReader(hits)
+        paragraph_hold = hold.ParagraphHold[object](hits)
+        initial = paragraph_hold.report.citations
         tags = "".join(f"[SRC:{hit.number}]" for hit in hits)
-        self.assertEqual(stream.feed(tags) + stream.finish(), "; ".join(example["expected"] for example in examples))
-        self.assertEqual(stream.report.risk, Counter(state for state in states if state is not None))
-        self.assertEqual([entry.risk for entry in stream.report.entries], states)
+        self.assertEqual(paragraph_hold.feed(reader.feed(tags) + reader.finish()), ())
+        (release,) = paragraph_hold.finish()
+        report = release.report.citations
+        self.assertEqual(release.text, "; ".join(example["expected"] for example in examples))
+        self.assertEqual(report.risk, Counter(state for state in states if state is not None))
+        self.assertEqual([entry.risk for entry in report.entries], states)
         self.assertEqual(initial.risk, {})
         with self.assertRaises(TypeError):
-            cast(MutableMapping[str, int], stream.report.risk)["negative"] = 100
+            cast(MutableMapping[str, int], report.risk)["negative"] = 100
 
     def test_reserved_tiers_refuse_to_render(self) -> None:
         base = self.hit("full controlling published opinion without a pincite")
@@ -131,19 +136,118 @@ class RenderedCitation(unittest.TestCase):
         self.assertNotIn(flagged.risk.name, repr(flagged.risk))
 
 
-class StreamedCitation(unittest.TestCase):
+def fictitious_hit() -> citation.CitationHit:
+    return citation.CitationHit(
+        number=1, chunk_id="fictitious-majority", doc_id="fictitious-harbor", case_name="Fictitious Harbor v. Beacon",
+        reporter_cites=("999 F.3d 42",), docket="98-42", court_form="6th Cir.", decided_date=date(2020, 3, 3),
+        section_type="majority", footnote_label=None, authority_tier="persuasive", precedential="unpublished",
+    )
+
+
+def _coalesce(pieces: tuple[citation.Piece, ...]) -> tuple[citation.Piece, ...]:
+    combined: list[citation.Piece] = []
+    for plain, run in groupby(pieces, lambda piece: isinstance(piece, citation.TextPiece)):
+        if plain:
+            combined.append(citation.TextPiece("".join(piece.text for piece in run)))
+        else:
+            combined.extend(run)
+    return tuple(combined)
+
+
+class TagPieces(unittest.TestCase):
     def setUp(self) -> None:
-        self.majority = citation.CitationHit(
-            number=1, chunk_id="fictitious-majority", doc_id="fictitious-harbor", case_name="Fictitious Harbor v. Beacon",
-            reporter_cites=("999 F.3d 42",), docket="98-42", court_form="6th Cir.", decided_date=date(2020, 3, 3),
-            section_type="majority", footnote_label=None, authority_tier="persuasive", precedential="unpublished",
+        self.hit = fictitious_hit()
+
+    def assert_all_splits(self, text: str, *expected: citation.Piece) -> None:
+        for split in range(len(text) + 1):
+            with self.subTest(text=text, split=split):
+                reader = citation.TagReader((self.hit,))
+                pieces = reader.feed(text[:split]) + reader.feed(text[split:]) + reader.finish()
+                self.assertEqual(_coalesce(pieces), expected)
+        reader = citation.TagReader((self.hit,))
+        pieces = tuple(piece for char in text for piece in reader.feed(char)) + reader.finish()
+        self.assertEqual(_coalesce(pieces), expected)
+
+    def test_neighbouring_resolutions_keep_raw_tags_hits_ordinals_and_joins(self) -> None:
+        self.assert_all_splits(
+            "The harbor. [SRC:1][SRC:1] \n\t[SRC:1], then [SRC:1] and [SRC:1].",
+            citation.TextPiece("The harbor. "),
+            citation.ResolvedTag("[SRC:1]", self.hit, citation.TagEntry(1, 1, self.hit.chunk_id), False),
+            citation.ResolvedTag("[SRC:1]", self.hit, citation.TagEntry(2, 1, self.hit.chunk_id), True),
+            citation.TextPiece(" \n\t"),
+            citation.ResolvedTag("[SRC:1]", self.hit, citation.TagEntry(3, 1, self.hit.chunk_id), True),
+            citation.TextPiece(", then "),
+            citation.ResolvedTag("[SRC:1]", self.hit, citation.TagEntry(4, 1, self.hit.chunk_id), False),
+            citation.TextPiece(" and "),
+            citation.ResolvedTag("[SRC:1]", self.hit, citation.TagEntry(5, 1, self.hit.chunk_id), False),
+            citation.TextPiece("."),
         )
+
+    def test_failed_pieces_keep_their_reasons(self) -> None:
+        malformed = (
+            "[SRC:0]", "[SRC:01]", "[SRC:]", "[SRC:+1]", "[SRC:-1]", "[SRC: 1]", "[SRC:1 ]", "[SRC:١]",
+            "[SRC:not a number]", "[SRC:[SRC:1]",
+        )
+        for text in malformed:
+            self.assert_all_splits(text, citation.FailedTag(text, citation.TagEntry(1, None, reason="malformed")))
+        self.assert_all_splits(
+            "[SRC:1] \t[SRC:9]  [SRC:1]",
+            citation.ResolvedTag("[SRC:1]", self.hit, citation.TagEntry(1, 1, self.hit.chunk_id), False),
+            citation.TextPiece(" \t"),
+            citation.FailedTag("[SRC:9]", citation.TagEntry(2, 9, reason="outside_final_set")),
+            citation.TextPiece("  "),
+            citation.ResolvedTag("[SRC:1]", self.hit, citation.TagEntry(3, 1, self.hit.chunk_id), False),
+        )
+
+    def test_candidate_bound_distinguishes_closed_and_unclosed_tags(self) -> None:
+        digits = "9" * (citation.TAG_LENGTH_LIMIT - len("[SRC:]"))
+        closed = f"[SRC:{digits}]"
+        self.assert_all_splits(
+            closed, citation.FailedTag(closed, citation.TagEntry(1, int(digits), reason="outside_final_set")),
+        )
+        too_long = f"[SRC:{digits}9"
+        malformed = citation.FailedTag(too_long, citation.TagEntry(1, None, reason="malformed"))
+        self.assert_all_splits(too_long, malformed)
+        self.assert_all_splits(f"{too_long}99]", malformed, citation.TextPiece("99]"))
+        reader = citation.TagReader((self.hit,))
+        self.assertEqual(reader.feed(too_long[:-1]), ())
+        self.assertEqual(reader.feed(too_long[-1:]), (malformed,))
+
+    def test_divergent_openings_release_plain_text_and_can_start_a_new_tag(self) -> None:
+        plain = "A bracket [Note] and [SRx; another [SRC clue]"
+        self.assert_all_splits(plain, citation.TextPiece(plain))
+        self.assert_all_splits(
+            "[[SRC:1]", citation.TextPiece("["),
+            citation.ResolvedTag("[SRC:1]", self.hit, citation.TagEntry(1, 1, self.hit.chunk_id), False),
+        )
+        reader = citation.TagReader((self.hit,))
+        self.assertEqual(reader.feed("A [SR"), (citation.TextPiece("A "),))
+        self.assertEqual(reader.feed("x"), (citation.TextPiece("[SRx"),))
+
+    def test_finish_preserves_unfinished_candidates_as_uncounted_text(self) -> None:
+        resolved = citation.ResolvedTag("[SRC:1]", self.hit, citation.TagEntry(1, 1, self.hit.chunk_id), False)
+        for suffix in (" \n\t", " [SRC", " \t[SRC:1"):
+            self.assert_all_splits(f"[SRC:1]{suffix}", resolved, citation.TextPiece(suffix))
+        reader = citation.TagReader((self.hit,))
+        self.assertEqual(reader.feed("[SRC:1"), ())
+        self.assertEqual(reader.feed("]"), (resolved,))
+        self.assertEqual(reader.feed(" \t[SRC:"), (citation.TextPiece(" \t"),))
+        self.assertEqual(reader.finish(), (citation.TextPiece("[SRC:"),))
+        self.assertEqual(reader.finish(), ())
+
+
+class ReleaseCitations(unittest.TestCase):
+    def setUp(self) -> None:
+        self.majority = fictitious_hit()
         self.footnote = replace(self.majority, number=2, chunk_id="fictitious-footnote", section_type="footnote")
         self.docket = replace(
             self.majority, number=3, chunk_id="fictitious-other-chunk", doc_id="fictitious-other-doc",
             reporter_cites=("2020 WL 999000",), authority_tier="circuit_unpublished", precedential="unknown",
         )
         self.hits = (self.majority, self.footnote, self.docket)
+        self.reader = citation.TagReader(self.hits)
+        self.renderer = citation.CitationRenderer()
+        self.tags = citation.TagTally()
         self.full = "Fictitious Harbor v. Beacon, 999 F.3d 42 (6th Cir. 2020) [persuasive] [unpublished] [1]"
         self.short = "Fictitious Harbor, 999 F.3d 42 [persuasive] [unpublished] [1]"
         self.empty = citation.GateReport(
@@ -156,120 +260,63 @@ class StreamedCitation(unittest.TestCase):
             entries=(citation.TagEntry(1, 1, self.majority.chunk_id),),
         )
 
-    def assert_all_splits(self, text: str, expected: str, report: citation.GateReport) -> None:
-        for split in range(len(text) + 1):
-            with self.subTest(text=text, split=split):
-                stream = citation.CitationStream(self.hits)
-                self.assertEqual(stream.feed(text[:split]) + stream.feed(text[split:]) + stream.finish(), expected)
-                self.assertEqual(stream.report, report)
-        stream = citation.CitationStream(self.hits)
-        self.assertEqual("".join(stream.feed(char) for char in text) + stream.finish(), expected)
-        self.assertEqual(stream.report, report)
+    def release(self, text: str) -> citation.RenderedSentence:
+        pieces = self.reader.feed(text)
+        self.tags.add(pieces)
+        return self.renderer.render(pieces)
 
-    def test_neighbouring_resolutions_keep_each_hit_and_shorten_by_document(self) -> None:
+    def test_neighbouring_citations_keep_each_hit_and_shorten_by_document(self) -> None:
         full_docket = "Fictitious Harbor v. Beacon, No. 98-42 (6th Cir. Mar. 3, 2020) [publication status unknown] [3]"
         short_docket = "Fictitious Harbor, No. 98-42 [publication status unknown] [3]"
         short_footnote = "Fictitious Harbor, 999 F.3d 42 [fn] [persuasive] [unpublished] [2]"
-        self.assert_all_splits(
-            "The harbor. [SRC:1][SRC:2] \n\t[SRC:3], then [SRC:1] and [SRC:3].",
-            f"The harbor. {self.full}; {short_footnote}; {full_docket}, then {self.short} and {short_docket}.",
-            replace(
-                self.empty, tags=5, resolved=5, full=2, short=3, sections={"majority": 4, "footnote": 1},
-                badges={"persuasive": 3, "unpublished": 3, "unknown": 2}, footnotes_unnumbered=1, docket_form=2,
-                entries=tuple(citation.TagEntry(index, hit.number, hit.chunk_id) for index, hit in enumerate(
-                    (self.majority, self.footnote, self.docket, self.majority, self.docket), 1,
-                )),
-            ),
+        shown = self.release("The harbor. [SRC:1][SRC:2] \t[SRC:3], then [SRC:1] and [SRC:3].")
+        self.assertEqual(
+            shown.text, f"The harbor. {self.full}; {short_footnote}; {full_docket}, then {self.short} and {short_docket}.",
         )
-
-    def test_unresolved_tags_pass_through_with_their_reasons(self) -> None:
-        malformed = (
-            "[SRC:0]", "[SRC:01]", "[SRC:]", "[SRC:+1]", "[SRC:-1]", "[SRC: 1]", "[SRC:1 ]", "[SRC:١]",
-            "[SRC:not a number]", "[SRC:[SRC:1]]",
-        )
-        text = "Fictitious markers [SRC:9] " + " ".join(malformed)
-        self.assert_all_splits(text, text, replace(
-            self.empty, tags=1 + len(malformed), outside_final_set=1, malformed=len(malformed),
-            entries=(citation.TagEntry(1, 9, reason="outside_final_set"), *(
-                citation.TagEntry(index, None, reason="malformed") for index, _ in enumerate(malformed, 2)
+        self.assertEqual(self.renderer.report(self.tags), replace(
+            self.empty, tags=5, resolved=5, full=2, short=3, sections={"majority": 4, "footnote": 1},
+            badges={"persuasive": 3, "unpublished": 3, "unknown": 2}, footnotes_unnumbered=1, docket_form=2,
+            entries=tuple(citation.TagEntry(index, hit.number, hit.chunk_id) for index, hit in enumerate(
+                (self.majority, self.footnote, self.docket, self.majority, self.docket), 1,
             )),
         ))
 
-    def test_candidate_bound_distinguishes_closed_and_unclosed_tags(self) -> None:
-        digits = "9" * (citation.TAG_LENGTH_LIMIT - len("[SRC:]"))
-        closed = f"[SRC:{digits}]"
-        self.assert_all_splits(closed, closed, replace(
-            self.empty, tags=1, outside_final_set=1,
-            entries=(citation.TagEntry(1, int(digits), reason="outside_final_set"),),
-        ))
-        too_long = f"[SRC:{digits}9"
-        malformed = replace(self.empty, tags=1, malformed=1, entries=(citation.TagEntry(1, None, reason="malformed"),))
-        for text in (too_long, f"{too_long}99]"):
-            self.assert_all_splits(text, text, malformed)
-        stream = citation.CitationStream(self.hits)
-        self.assertEqual(stream.feed(too_long[:-1]), "")
-        self.assertEqual(stream.feed(too_long[-1:]), too_long)
-        self.assertEqual(stream.report, malformed)
+    def test_a_withheld_mention_leaves_the_later_shown_citation_full(self) -> None:
+        withheld = self.reader.feed("Fictitious withheld sentence [SRC:1][SRC:9].")
+        shown = self.release("Fictitious shown sentence [SRC:1].")
+        self.assertEqual(shown.text, f"Fictitious shown sentence {self.full}.")
+        self.assertEqual(self.release("Next fictitious sentence [SRC:1].").text, f"Next fictitious sentence {self.short}.")
+        self.assertEqual(len(withheld), 4)
+        self.assertEqual(self.renderer.report(self.tags).tags, 2)
+        self.assertEqual(self.renderer.report(self.tags).entries[0].ordinal, 3)
 
-    def test_divergent_openings_release_plain_text_and_can_start_a_new_tag(self) -> None:
-        plain = "A bracket [Note] and [SRx; another [SRC clue]"
-        self.assert_all_splits(plain, plain, self.empty)
-        self.assert_all_splits("[[SRC:1]", f"[{self.full}", self.first_mention)
-        stream = citation.CitationStream(self.hits)
-        self.assertEqual(stream.feed("A [SR"), "A ")
-        self.assertEqual(stream.feed("x"), "[SRx")
-        self.assertEqual(stream.report, self.empty)
-
-    def test_finish_preserves_held_text_without_counting_an_incomplete_tag(self) -> None:
-        for suffix in (" \n\t", " [SRC", " \t[SRC:1"):
-            self.assert_all_splits(f"[SRC:1]{suffix}", f"{self.full}{suffix}", self.first_mention)
-        stream = citation.CitationStream(self.hits)
-        self.assertEqual(stream.feed("[SRC:1"), "")
-        self.assertEqual(stream.feed("]"), self.full)
-        self.assertEqual(stream.feed(" \t[SRC:"), "")
-        self.assertEqual(stream.finish(), " \t[SRC:")
-        self.assertEqual(stream.finish(), "")
-        self.assertEqual(stream.report, self.first_mention)
-
-    def test_unresolved_candidate_preserves_whitespace_and_breaks_neighbouring_resolutions(self) -> None:
-        expected_report = replace(
-            self.first_mention, tags=3, resolved=2, outside_final_set=1, short=1, sections={"majority": 2},
-            badges={"persuasive": 2, "unpublished": 2}, entries=(
-                *self.first_mention.entries,
-                citation.TagEntry(2, 9, reason="outside_final_set"),
-                citation.TagEntry(3, 1, self.majority.chunk_id),
-            ),
-        )
-        self.assert_all_splits("[SRC:1] \t[SRC:9]  [SRC:1]", f"{self.full} \t[SRC:9]  {self.short}", expected_report)
+    def test_sentence_boundary_ends_the_citation_run(self) -> None:
+        self.assertEqual(self.release("[SRC:1]\n").text, f"{self.full}\n")
+        self.assertEqual(self.release("[SRC:1]").text, self.short)
 
     def test_report_snapshots_stay_frozen_and_content_free(self) -> None:
-        stream = citation.CitationStream(self.hits)
-        initial = stream.report
+        initial = self.renderer.report(self.tags)
         plain = "A fictitious secret sentence. "
-        self.assertEqual(stream.feed(f"{plain}[SRC:1]"), f"{plain}{self.full}")
-        snapshot = stream.report
+        shown = self.release(f"{plain}[SRC:1]")
+        snapshot = self.renderer.report(self.tags)
+        self.assertEqual(shown.text, f"{plain}{self.full}")
         self.assertEqual(snapshot, self.first_mention)
-        self.assertEqual(stream.feed(" \t[SRC:"), "")
-        self.assertIs(stream.report, snapshot)
-        self.assertEqual(stream.feed("fictitious words]"), " \t[SRC:fictitious words]")
-        self.assertEqual(stream.feed(" [SRC:2]"), " Fictitious Harbor, 999 F.3d 42 [fn] [persuasive] [unpublished] [2]")
-        self.assertEqual(stream.finish(), "")
+        pieces = self.reader.feed(" \t[SRC:fictitious words]")
+        self.tags.add(pieces)
+        self.assertEqual(self.renderer.render(pieces).text, " \t[SRC:fictitious words]")
         self.assertEqual(initial, self.empty)
         self.assertEqual(snapshot, self.first_mention)
-        self.assertEqual(stream.report.entries[1], citation.TagEntry(2, None, reason="malformed"))
-        for text in (plain, "[SRC:fictitious words]", self.full):
-            self.assertNotIn(text, repr(stream.report))
-        for record, field in ((snapshot, "tags"), (snapshot.entries[0], "ordinal")):
+        final = self.renderer.report(self.tags)
+        self.assertEqual(final.entries[1], citation.TagEntry(2, None, reason="malformed"))
+        for record in (shown, pieces, final):
+            for text in (plain, "[SRC:fictitious words]", self.full):
+                self.assertNotIn(text, repr(record))
+        for frozen, field in ((snapshot, "tags"), (snapshot.entries[0], "ordinal")):
             with self.assertRaises(FrozenInstanceError):
-                setattr(record, field, 100)
+                setattr(frozen, field, 100)
         for counts in (snapshot.sections, snapshot.badges):
             with self.assertRaises(TypeError):
                 cast(MutableMapping[str, int], counts)["fictitious"] = 100
-
-    def test_an_unrenderable_hit_is_refused_before_any_text(self) -> None:
-        for hit in (replace(self.majority, authority_tier="matter"), replace(self.majority, precedential="pending")):
-            with self.subTest(hit=hit), self.assertRaises(ValueError):
-                citation.CitationStream((hit,))
 
     def test_report_counts_footnotes_that_render_without_a_label(self) -> None:
         numbered = replace(self.footnote, footnote_label="8")
@@ -277,28 +324,34 @@ class StreamedCitation(unittest.TestCase):
             self.footnote, number=3, chunk_id="fictitious-overlong",
             footnote_label="x" * (citation.FOOTNOTE_LABEL_LIMIT + 1),
         )
-        stream = citation.CitationStream((numbered, overlong))
+        self.reader = citation.TagReader((numbered, overlong))
         self.assertEqual(
-            stream.feed("[SRC:2][SRC:3]"),
+            self.release("[SRC:2][SRC:3]").text,
             "Fictitious Harbor v. Beacon, 999 F.3d 42 (6th Cir. 2020) [fn 8] [persuasive] [unpublished] [2]; "
             "Fictitious Harbor, 999 F.3d 42 [fn] [persuasive] [unpublished] [3]",
         )
-        self.assertEqual(stream.report.sections, {"footnote": 2})
-        self.assertEqual(stream.report.footnotes_unnumbered, 1)
+        report = self.renderer.report(self.tags)
+        self.assertEqual(report.sections, {"footnote": 2})
+        self.assertEqual(report.footnotes_unnumbered, 1)
 
     def test_entry_limit_preserves_order_and_keeps_counting(self) -> None:
         limit = citation.TAG_ENTRY_LIMIT
-        stream = citation.CitationStream(self.hits)
-        self.assertEqual(stream.feed("[SRC:1]" * limit), self.full + f"; {self.short}" * (limit - 1))
+        self.assertEqual(self.release("[SRC:1]" * limit).text, self.full + f"; {self.short}" * (limit - 1))
         entries = tuple(citation.TagEntry(index, 1, self.majority.chunk_id) for index in range(1, limit + 1))
         expected_at_limit = replace(
             self.first_mention, tags=limit, resolved=limit, short=limit - 1, sections={"majority": limit},
             badges={"persuasive": limit, "unpublished": limit}, entries=entries,
         )
-        self.assertEqual(stream.report, expected_at_limit)
-        self.assertEqual(stream.feed(" [SRC:9][SRC:?][SRC:1]"), f" [SRC:9][SRC:?]{self.short}")
-        self.assertEqual(stream.report, replace(
+        self.assertEqual(self.renderer.report(self.tags), expected_at_limit)
+        self.assertEqual(self.release(" [SRC:9][SRC:?][SRC:1]").text, f" [SRC:9][SRC:?]{self.short}")
+        self.assertEqual(self.renderer.report(self.tags), replace(
             expected_at_limit, tags=limit + 3, resolved=limit + 1, outside_final_set=1, malformed=1, short=limit,
             sections={"majority": limit + 1}, badges={"persuasive": limit + 1, "unpublished": limit + 1},
             entries_truncated=True,
         ))
+
+    def test_reader_refuses_unrenderable_hits_before_any_text(self) -> None:
+        for hit in (replace(self.majority, authority_tier="matter"), replace(self.majority, precedential="pending")):
+            hit = replace(hit, number=2)
+            with self.subTest(hit=hit), self.assertRaises(ValueError):
+                citation.TagReader((self.majority, hit))

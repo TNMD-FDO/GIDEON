@@ -165,12 +165,23 @@ class TurnRerank(TurnEndpointFixture):
         self.assertEqual(json.loads(row["provenance"])["rerank"], body["provenance"]["rerank"])
 
         full_payload = {key: value for key, value in payload.items() if key != "stop_after"}
-        full = self.request(settings=settings, payload=full_payload, private_values=private_values)
+        final_ids = [hit["chunk_id"] for hit in body["final_set"]]
+        full = self.request(
+            settings=settings, payload=full_payload,
+            private_values=(message, KEY, *(text for chunk_id, text in texts.items() if chunk_id not in final_ids)),
+            answer_values=tuple(texts[chunk_id] for chunk_id in final_ids),
+        )
         emitted = self.read_events(full)
         passage_events = [
-            ("passage", {key: hit[key] for key in ("number", "chunk_id", "pool_rank")}) for hit in body["final_set"]
+            ("passage", {
+                **{key: hit[key] for key in ("number", "chunk_id", "pool_rank")}, "document": texts[hit["chunk_id"]],
+            })
+            for hit in body["final_set"]
         ]
-        self.assertEqual(emitted[:len(passage_events)], passage_events)
+        self.assertEqual([
+            (kind, {key: event[key] for key in ("number", "chunk_id", "pool_rank", "document")})
+            for kind, event in emitted[:len(passage_events)]
+        ], passage_events)
         self.assertEqual(emitted[len(passage_events)][1]["retrieval"]["final_set"], body["final_set"])
         self.assertEqual(json.loads(self.requests[self.mget_path].content), read)
         self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])

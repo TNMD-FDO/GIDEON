@@ -13,6 +13,7 @@ from test_api_judged import seed_cases, seed_chunks, seed_documents
 from gideon import guardrail
 from gideon.api.progress import REASONING_KEYS
 from gideon.api.sse import DONE_EVENT, EventReassembler, SSEEventTooLargeError
+from gideon.turn import notice
 from gideon.turn.answer import (
     LEGAL_BRANCH,
     AnswerMechanics,
@@ -21,7 +22,9 @@ from gideon.turn.answer import (
     TokenUsage,
     stream_state,
 )
-from gideon.turn.citation import CitationHit, CitationStream
+from gideon.turn.citation import CitationHit, TagReader, render_citation
+from gideon.turn.events import SentenceKind, SentenceShown
+from gideon.turn.hold import ParagraphHold
 from gideon.turn.prompt import EvidenceHit, PromptProvenance, legal_messages
 
 FIXTURES = Path(__file__).with_name("fixtures") / "turn"
@@ -35,7 +38,7 @@ CITATION_HIT = CitationHit(
 
 
 def mechanics_for(state: guardrail.StreamState) -> AnswerMechanics:
-    return AnswerMechanics(state, CitationStream((CITATION_HIT,)))
+    return AnswerMechanics(state, (CITATION_HIT,))
 
 
 def prompt_user_message(question: str, passage: str) -> str:
@@ -58,6 +61,15 @@ def event_data(encoded: bytes | AnswerText, kind: str) -> dict[str, Any]:
     name, data, empty = encoded.splitlines()
     assert name == f"event: {kind}".encode() and data.startswith(b"data: ") and not empty
     return json.loads(data.removeprefix(b"data: "))
+
+
+def sentence_payload(
+    snippet: str, kind: SentenceKind = "analysis", shown: SentenceShown = "sentence", *, offset: int = 0,
+) -> dict[str, object]:
+    return {
+        "start": offset + len(snippet) - len(snippet.lstrip()), "end": offset + len(snippet.rstrip()),
+        "kind": kind, "shown": shown, "details": [],
+    }
 
 
 def recorded_answer(payloads: Iterable[str]) -> tuple[str, str]:
@@ -85,15 +97,19 @@ class TurnAnswer(unittest.TestCase):
 
     def assert_answer(
         self, step: AnswerStep, released: Iterable[AnswerText], text: str, end: str, *, family: str | None = None,
+        sentences: list[dict[str, object]] | None = None,
     ) -> None:
         timings = {"total": 2500.0}
         final = step.answer_event(timings)
         assert final is not None
-        expected: dict[str, object] = {"text": text, "end": end, "timings_ms": timings}
+        if sentences is None:
+            sentences = [] if end == "tripped" else [sentence_payload(text)]
+        expected: dict[str, object] = {"text": text, "end": end, "timings_ms": timings, "sentences": sentences}
         if family is not None:
             expected["family"] = family
         self.assertEqual(event_data(final, "answer"), expected)
-        self.assertEqual("".join(event_data(event, "text")["text"] for event in released), text)
+        displayed = "".join(event_data(event, "text")["text"] for event in released)
+        self.assertEqual(displayed.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE), text)
 
     def assert_tripped(self, step: AnswerStep, released: Sequence[AnswerText], family: str) -> str:
         self.assertEqual((step.outcome, step.end, step.family), ("tripped", "tripped", family))
@@ -101,9 +117,14 @@ class TurnAnswer(unittest.TestCase):
         refusal = guardrail.refusal_for(family)
         if prefix:
             refusal = guardrail.REFUSAL_SEPARATOR + refusal
-        self.assertEqual(released[-1].report, released[-2].report if prefix else None)
-        self.assertEqual(event_data(released[-1], "text"), {"text": refusal})
-        self.assert_answer(step, released, prefix + refusal, "tripped", family=family)
+        self.assertFalse(released[-1].is_paragraph)
+        if prefix:
+            self.assertEqual(released[-1].report, released[-2].report)
+        else:
+            self.assertEqual(released[-1].report.paragraphs_released, 0)
+        self.assertEqual(event_data(released[-1], "text"), {"text": refusal, "sentences": []})
+        final = prefix.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE) + refusal
+        self.assert_answer(step, released, final, "tripped", family=family)
         return prefix
 
     def test_recorded_streams_reassemble_at_every_byte_split(self) -> None:
@@ -219,17 +240,43 @@ class TurnAnswer(unittest.TestCase):
         mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
         sentence = "The fictitious harbor stayed open. "
         prefix = sentence * (guardrail.LAG_CHARS // len(sentence) + 1)
+        failed = "The fictitious keeper disagreed [SRC:9]."
         tail = "The record ends here. [SRC:1] [SRC:"
-        opening = mechanics.process(payload({"content": prefix}))
-        self.assertEqual(opening.outcome, "open")
-        self.assertTrue(opening.events)
+        opening = mechanics.process(payload({"content": prefix + failed + "\n\n"}))
+        self.assertEqual(opening, AnswerStep())
         finish = mechanics.process(payload({"content": tail}, finish_reason="length"))
         self.assertEqual((finish.outcome, finish.finish_reason), ("finished", "length"))
-        rendered = f"The record ends here. {CITATION_HIT.case_name} [{CITATION_HIT.number}] [SRC:"
-        self.assert_answer(finish, opening.events + finish.events, prefix + rendered, "truncated")
-        reports = [event.report for event in finish.events]
-        self.assertEqual([report.resolved if report is not None else None for report in reports], [0, 1, 1])
-        self.assertEqual(event_data(finish.events[-1], "text"), {"text": " [SRC:"})
+        self.assertIsNone(finish.answer_event({}))
+        sourced = f"The record ends here. {render_citation(CITATION_HIT)}"
+        unfinished = " [SRC:"
+        rendered = sourced + unfinished
+        first, second = finish.events
+        analysis = [sentence_payload(sentence, offset=start) for start in range(0, len(prefix), len(sentence))]
+        self.assertEqual(event_data(first, "text"), {
+            "text": prefix + notice.VERIFYING_PLACEHOLDER + "\n\n",
+            "sentences": [*analysis, sentence_payload(notice.VERIFYING_PLACEHOLDER, "source_claim", "placeholder", offset=len(prefix))],
+        })
+        self.assertEqual(event_data(second, "text"), {
+            "text": rendered, "sentences": [
+                sentence_payload(sourced, "source_claim"), sentence_payload(unfinished, offset=len(sourced)),
+            ],
+        })
+        self.assertEqual([event.report.citations.resolved for event in finish.events], [0, 1])
+        self.assertIsNone(first.report.entries[0].end)
+        assert finish.pending_hold is not None
+        final = finish.pending_hold.resolve()
+        assert final is not None
+        resolved = AnswerStep.from_hold(final, finish_reason=finish.finish_reason)
+        self.assertEqual(resolved.events, ())
+        removal = notice.REMOVAL_NOTICE
+        rendered_start = len(prefix + removal + "\n\n")
+        self.assert_answer(resolved, finish.events, prefix + removal + "\n\n" + rendered, "truncated", sentences=[
+            *analysis, sentence_payload(removal, "source_claim", "removed", offset=len(prefix)),
+            sentence_payload(sourced, "source_claim", offset=rendered_start),
+            sentence_payload(unfinished, offset=rendered_start + len(sourced)),
+        ])
+        assert resolved.report is not None
+        self.assertEqual(resolved.report.entries[0].end, "removed")
 
     def test_a_blank_answer_at_length_finishes_empty_and_sends_nothing(self) -> None:
         for finish_reason in ("length", "stop"):
@@ -253,7 +300,7 @@ class TurnAnswer(unittest.TestCase):
         self.assertEqual(mechanics.process(payload({"content": "\n\n"})), AnswerStep())
         step = mechanics.fail_closed()
         refusal = guardrail.refusal_for(guardrail.DEADLINE_FAMILY.name)
-        self.assertEqual([event_data(event, "text") for event in step.events], [{"text": refusal}])
+        self.assertEqual([event_data(event, "text") for event in step.events], [{"text": refusal, "sentences": []}])
         self.assert_answer(step, step.events, refusal, "tripped", family=guardrail.DEADLINE_FAMILY.name)
 
     def test_settle_releases_held_text_once_without_an_answer_event(self) -> None:
@@ -264,7 +311,7 @@ class TurnAnswer(unittest.TestCase):
                 self.assertEqual(mechanics.process(payload({"content": text})), AnswerStep())
                 settled = mechanics.settle() if end == "eof" else mechanics.process(end)
                 released, = settled.events
-                self.assertEqual(event_data(released, "text"), {"text": text})
+                self.assertEqual(event_data(released, "text"), {"text": text, "sentences": [sentence_payload(text)]})
                 self.assertIsNone(settled.answer_event({}))
                 self.assertEqual(mechanics.settle(), AnswerStep())
 
@@ -316,6 +363,14 @@ class TurnAnswer(unittest.TestCase):
                 assert isinstance(thinking, str)
                 positive = case["kind"] == "positive"
                 controls += case["kind"] == "control"
+                # The seed is the guardrail input. Compare completed answers to the hold's
+                # rendering of that input without the streaming guardrail.
+                reader = TagReader((CITATION_HIT,))
+                hold = ParagraphHold[object]((CITATION_HIT,))
+                hold.feed(reader.feed(answer) + reader.finish())
+                hold.finish()
+                expected = hold.resolve()
+                assert expected is not None
                 for granularity in (1, 7, 0):
                     with self.subTest(seed=path.name, case=case["id"], granularity=granularity):
                         self.trips.clear()
@@ -338,7 +393,14 @@ class TurnAnswer(unittest.TestCase):
                             )])
                         else:
                             self.assertEqual(step.outcome, "finished")
-                            self.assert_answer(step, emitted, answer, "complete")
+                            sentences: list[dict[str, object]] = [
+                                {
+                                    "start": span.start, "end": span.end, "kind": span.kind, "shown": span.shown,
+                                    "details": [list(detail) for detail in span.details],
+                                }
+                                for span in expected.sentences
+                            ]
+                            self.assert_answer(step, emitted, expected.text, "complete", sentences=sentences)
                             self.assertEqual(self.trips, [])
             with self.subTest(seed=path.name, ceiling="controls"):
                 self.assertLessEqual(len(tripped_controls), controls // 20, sorted(map(str, tripped_controls)))
@@ -351,7 +413,7 @@ class TurnAnswer(unittest.TestCase):
         step = mechanics.process(ENGINE_ERROR)
         self.assertEqual(step.outcome, "engine-error")
         released, = step.events
-        self.assertEqual(event_data(released, "text"), {"text": text})
+        self.assertEqual(event_data(released, "text"), {"text": text, "sentences": [sentence_payload(text)]})
         self.assertIsNone(step.answer_event({}))
         self.assertIsNone(mechanics.failure)
         self.assertEqual(mechanics.process(payload({"content": "Text after the engine failed."})), AnswerStep())
@@ -367,12 +429,12 @@ class TurnAnswer(unittest.TestCase):
                 state = stream_state(QUESTION, guardrail.EVAL_SOURCE)
                 mechanics = mechanics_for(state)
                 opening = mechanics.process(payload({"content": text}))
-                self.assertTrue(opening.events)
+                self.assertEqual(opening, AnswerStep())
                 held = mechanics.process(payload({"content": tail}))
                 self.assertEqual(held.outcome, "open")
                 step = mechanics.settle() if end is None else mechanics.process(end)
                 prefix = self.assert_tripped(step, opening.events + held.events + step.events, guardrail.DEADLINE_FAMILY.name)
-                self.assertTrue(prefix and text.startswith(prefix))
+                self.assertEqual(prefix, "")
                 self.assertIsNone(mechanics.failure)
                 self.assertEqual(len(self.trips), 1)
 

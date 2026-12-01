@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -18,6 +18,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 from starlette.types import Message, Receive, Scope, Send
 
+from gideon import guardrail
 from gideon.api import judged
 from gideon.api.relay import run_with_disconnect
 from gideon.api.settings import Settings
@@ -30,6 +31,7 @@ from gideon.api.sse import (
 from gideon.api.upstream import EngineClient
 from gideon.turn import (
     auditlog,
+    chip,
     denial,
     dense,
     events,
@@ -42,9 +44,11 @@ from gideon.turn import (
     passages,
     plan,
     prompt,
+    repair,
     rerank,
     risk,
     scope,
+    statusline,
     turnaudit,
 )
 from gideon.turn.admission import claim, parse, settle
@@ -53,10 +57,12 @@ from gideon.turn.answer import (
     AnswerMechanics,
     AnswerStep,
     AnswerText,
+    TokenUsage,
     stream_state,
 )
 from gideon.turn.caller import CallerRefusal, admit_caller
-from gideon.turn.citation import CitationHit, CitationStream, RiskSignal, render_risk
+from gideon.turn.canonical import read_canonical
+from gideon.turn.citation import CitationHit, RiskSignal, render_risk
 from gideon.turn.config import RetrievalConfig
 from gideon.turn.embedder import (
     EmbeddingSpace,
@@ -72,7 +78,9 @@ from gideon.turn.generation import (
     read_generation,
 )
 from gideon.turn.generator import GeneratorSampling, request_body, sampling_for
-from gideon.turn.history import ASSISTANT_ROLE, USER_ROLE, HistoryCounts
+from gideon.turn.history import ASSISTANT_ROLE, USER_ROLE, HistoryCounts, HistoryEntry
+from gideon.turn.hold import ParagraphHold
+from gideon.turn.kinds import read_user_details
 from gideon.turn.opinions import read_opinions
 from gideon.turn.provenance import (
     ControllingLegRun,
@@ -84,12 +92,25 @@ from gideon.turn.provenance import (
     reply_body,
     retrieval_milliseconds,
     span_union_seconds,
+    status_line_facts,
 )
-from gideon.turn.research import ThinkingArm, turn_hash
+from gideon.turn.repair import ShieldedBodyStream
+from gideon.turn.research import (
+    REPAIR_THINKING,
+    ThinkingArm,
+    turn_hash,
+    valid_thinking_budget,
+)
 from gideon.turn.scope import LockfileOutsideRelease
 from gideon.turn.states import LegWord, State, TurnFailure
 from gideon.turn.tier import AuthorityTier, Jurisdiction, authority_tier
-from gideon.turn.turnlog import AbstentionMiss, AttemptCounters, TurnLog, record_turn
+from gideon.turn.turnlog import (
+    AbstentionMiss,
+    AttemptCounters,
+    EngineCall,
+    TurnLog,
+    record_turn,
+)
 
 _LOG = logging.getLogger("gideon.turn")
 # exempt: a starting bound, corrected by the M1 reading.
@@ -115,20 +136,6 @@ class _Retrieval:
     object_leg: objectleg.ObjectLegResult
     through_rerank_ms: float | None
     exemption: finalset.SupportExemption | None
-
-
-class _PlanStream(httpx.AsyncByteStream):
-    """Shield the stream close that HTTPX performs at the end of a whole-body read."""
-
-    def __init__(self, stream: httpx.AsyncByteStream) -> None:
-        self._stream = stream
-
-    def __aiter__(self) -> AsyncIterator[bytes]:
-        return self._stream.__aiter__()
-
-    async def aclose(self) -> None:
-        with anyio.CancelScope(shield=True):
-            await self._stream.aclose()
 
 
 async def _cancel_pending(*tasks: asyncio.Task[Any]) -> None:
@@ -224,6 +231,7 @@ class TurnEndpoint:
         self._read_generation = read_generation if connect is None else partial(read_generation, connect=connect)
         self._read_opinions = read_opinions if connect is None else partial(read_opinions, connect=connect)
         self._read_treatment = risk.read_treatment if connect is None else partial(risk.read_treatment, connect=connect)
+        self._read_canonical = read_canonical if connect is None else partial(read_canonical, connect=connect)
         self._write_audit = (
             auditlog.write_row if audit_connect is None else partial(auditlog.write_row, connect=audit_connect)
         )
@@ -378,25 +386,39 @@ class TurnEndpoint:
                     through_rerank_ms = retrieval.through_rerank_ms
                     if turn.stop_after == "retrieve":
                         response = JSONResponse(retrieval.body)
-                    elif retrieval.final_set.support_level == "none":
-                        # An existence route's empty result is its answer; every other turn at none abstains.
-                        # Neither sends an answer request, though the turn may have planned earlier.
-                        courts = [
-                            self._court_file.court_name(court_id) for court_id in stated_scope.out_of_corpus
-                        ] if stated_scope is not None else []
-                        exempt = retrieval.exemption == "existence"
-                        end: events.EndWord = "complete" if exempt else "abstained"
-                        build = notice.empty_result if exempt else notice.abstention_notice
-                        text = build(generation.lockfiles, courts)
-                        turn_log.outcome = end
-                        stream = self._fixed_answer(text, retrieval.body, started, send_message, turn_log, end=end)
                     else:
-                        stream = await self._prepare_answer(
-                            request, generation, turn.message, retrieval, started, send_message, turn_log,
-                            extracted=extracted, stated_scope=stated_scope, plan_outcome=plan_outcome,
-                            prior_messages=prior_messages,
-                            thinking_arm=settled.thinking_arm, mark_generator_reached=mark_generator_reached,
+                        facts = status_line_facts(
+                            lockfiles=generation.lockfiles, plan_outcome=plan_outcome, objects=extracted,
+                            object_leg=retrieval.object_leg, stated_scope=stated_scope, final_set=retrieval.final_set,
+                            court_file=self._court_file,
                         )
+                        retrieve_line = statusline.retrieve(
+                            lockfiles=facts.lockfiles, named_courts=facts.named_courts,
+                            out_of_corpus_courts=facts.out_of_corpus_courts,
+                            out_of_corpus_object_count=facts.out_of_corpus_object_count, fallback=facts.fallback,
+                            passage_count=facts.passage_count, budget_emptied=facts.budget_emptied,
+                        )
+                        if retrieval.final_set.support_level == "none":
+                            # An existence route's empty result is its answer; every other turn at none abstains.
+                            # Neither sends an answer request, though the turn may have planned earlier.
+                            exempt = retrieval.exemption == "existence"
+                            end: events.EndWord = "complete" if exempt else "abstained"
+                            build = notice.empty_result if exempt else notice.abstention_notice
+                            text = build(facts.lockfiles, facts.out_of_corpus_courts)
+                            turn_log.outcome = end
+                            stream = self._fixed_answer(
+                                text, retrieval.body, started, send_message, turn_log, end=end,
+                                retrieve_line=retrieve_line,
+                            )
+                        else:
+                            stream = await self._prepare_answer(
+                                request, generation, turn.message, retrieval, started, send_message, turn_log,
+                                extracted=extracted, stated_scope=stated_scope, plan_outcome=plan_outcome,
+                                prior_messages=prior_messages, history=history_entries,
+                                research_config=settled.research_config, thinking_arm=settled.thinking_arm,
+                                mark_generator_reached=mark_generator_reached, retrieve_line=retrieve_line,
+                                generate_line=statusline.generate(facts.passage_count),
+                            )
                 except ClientDisconnect:
                     raise
                 except TurnFailure as error:
@@ -470,7 +492,7 @@ class TurnEndpoint:
             with deadline:
                 upstream = await engine.completion(encoded, "application/json")
                 if upstream is not None and upstream.status_code == HTTPStatus.OK:
-                    upstream.stream = _PlanStream(cast(httpx.AsyncByteStream, upstream.stream))
+                    upstream.stream = ShieldedBodyStream(cast(httpx.AsyncByteStream, upstream.stream))
                     reply = await upstream.aread()
         except httpx.HTTPError:
             reply = None
@@ -710,7 +732,8 @@ class TurnEndpoint:
         return _Retrieval(body, final_set, selected, object_leg, through_rerank_ms, exemption)
 
     def _fixed_answer(
-        self, text: str, retrieval: dict[str, object], started: float, send: Send, turn_log: TurnLog, *, end: events.EndWord,
+        self, text: str, retrieval: dict[str, object], started: float, send: Send, turn_log: TurnLog,
+        *, end: events.EndWord, retrieve_line: str,
     ) -> Callable[[], Awaitable[None]]:
         async def work() -> None:
             await send({
@@ -718,7 +741,7 @@ class TurnEndpoint:
                 "headers": [(b"content-type", EVENT_STREAM_MEDIA_TYPE.encode())],
             })
             await send({
-                "type": "http.response.body", "body": events.phase("retrieve", retrieval),
+                "type": "http.response.body", "body": events.phase("retrieve", retrieval, line=retrieve_line),
                 "more_body": True,
             })
             turn_log.timings_ms["total"] = (self._clock() - started) * 1000
@@ -734,8 +757,9 @@ class TurnEndpoint:
         self, request: Request, generation: PinnedGeneration, question: str,
         retrieval: _Retrieval, started: float, send: Send, turn_log: TurnLog,
         *, extracted: tuple[objects.TurnObject, ...], stated_scope: scope.StatedScope | None,
-        plan_outcome: plan.PlanOutcome | None, prior_messages: Sequence[dict[str, str]],
-        thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
+        plan_outcome: plan.PlanOutcome | None, prior_messages: Sequence[dict[str, str]], history: Sequence[HistoryEntry],
+        research_config: Mapping[str, object], thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
+        retrieve_line: str, generate_line: str,
     ) -> Callable[[], Awaitable[None]]:
         settings = self._settings
         opinions_started = self._clock()
@@ -757,6 +781,15 @@ class TurnEndpoint:
                 )
             finally:
                 turn_log.timings_ms["treatment"] = (self._clock() - treatment_started) * 1000
+
+        canonical_started = self._clock()
+        try:
+            spans = await self._read_canonical(
+                settings.corpus_record, ((hit.chunk_id, hit.doc_id) for hit in retrieval.final_set.hits),
+                settings.cas_root,
+            )
+        finally:
+            turn_log.timings_ms["canonical"] = (self._clock() - canonical_started) * 1000
 
         engine: EngineClient = request.app.state.engine
         sampling, repository = await _generator_sampling(engine, settings.engine_model)
@@ -783,8 +816,10 @@ class TurnEndpoint:
                 reporter_cites=header.reporter_cites, docket=header.docket,
                 court_form=self._court_file.find_citation_form(header.court_id), decided_date=header.decided_date,
                 section_type=passage.section_type, footnote_label=evidence_record.footnote_labels.get(passage.section_id),
-                authority_tier=tier, precedential=header.precedential, risk=citation_risk,
+                authority_tier=tier, precedential=header.precedential, risk=citation_risk, span=spans[hit.chunk_id],
             ))
+        chips = chip.build_chips(retrieval.final_set.hits, retrieval.selected, citation_hits, research_config)
+        user_details = read_user_details(question, history)
         provenance = prompt_provenance(
             lockfiles=generation.lockfiles, plan_outcome=plan_outcome, objects=extracted,
             object_leg=retrieval.object_leg, stated_scope=stated_scope, final_set=retrieval.final_set,
@@ -799,14 +834,22 @@ class TurnEndpoint:
                 settings.engine_model, messages, sampling, thinking_off=thinking_off, thinking_budget=thinking_budget,
             )
             mechanics = AnswerMechanics(
-                stream_state(question, turn_log.source, turn_log.chat_id), CitationStream(citation_hits),
+                stream_state(question, turn_log.source, turn_log.chat_id), citation_hits, research_config,
+                user_details=user_details,
             )
             return json.dumps(body, separators=(",", ":")).encode(), mechanics
 
+        repair_attempt = partial(
+            repair.repair_answer, engine, settings.engine_model, messages, sampling,
+            question=question, source=turn_log.source, chat_id=turn_log.chat_id, config=research_config,
+        )
+
         async def work() -> None:
             await self._generate(
-                engine, generation, make_attempt, retrieval.selected, retrieval.body, turn_log, started, send,
+                engine, generation, make_attempt, retrieval.final_set.hits, chips, retrieval.body, turn_log, started, send,
                 thinking_arm=thinking_arm, mark_generator_reached=mark_generator_reached,
+                repair_attempt=repair_attempt, research_config=research_config,
+                retrieve_line=retrieve_line, generate_line=generate_line,
             )
 
         return work
@@ -814,18 +857,31 @@ class TurnEndpoint:
     async def _generate(
         self, engine: EngineClient, generation: PinnedGeneration,
         make_attempt: Callable[[bool, int | None], tuple[bytes, AnswerMechanics]],
-        selected: tuple[passages.Passage, ...], retrieval: dict[str, object], turn_log: TurnLog, started: float,
+        hits: tuple[finalset.FinalHit, ...], chips: tuple[chip.Chip, ...],
+        retrieval: dict[str, object], turn_log: TurnLog, started: float,
         send: Send, *, thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
+        repair_attempt: Callable[[ParagraphHold[guardrail.Trip]], Awaitable[repair.RepairOutcome]],
+        research_config: Mapping[str, object], retrieve_line: str, generate_line: str,
     ) -> None:
         async def send_event(event: bytes) -> None:
             await send({"type": "http.response.body", "body": event, "more_body": True})
 
-        async def send_text(deltas: tuple[AnswerText, ...]) -> None:
-            for delta in deltas:
-                await send_event(delta.event)
-                turn_log.gate_report = delta.report
-                if "first_text" not in turn_log.timings_ms:
-                    turn_log.timings_ms["first_text"] = (self._clock() - started) * 1000
+        async def send_text(releases: tuple[AnswerText, ...]) -> None:
+            for release in releases:
+                await send_event(release.event)
+                if release.is_paragraph:
+                    turn_log.gate_report = release.report
+                    if "first_text" not in turn_log.timings_ms:
+                        turn_log.timings_ms["first_text"] = (self._clock() - started) * 1000
+
+        def keep_attempt(call: EngineCall, arm: ThinkingArm, finish_reason: str | None, usage: TokenUsage | None) -> None:
+            turn_log.engine_counters.append(AttemptCounters(
+                call=call, thinking=arm != "off", thinking_budget=arm if isinstance(arm, int) else None,
+                finish_reason=finish_reason,
+                prompt_tokens=usage.prompt_tokens if usage is not None else None,
+                completion_tokens=usage.completion_tokens if usage is not None else None,
+                reasoning_tokens=usage.reasoning_tokens if usage is not None else None,
+            ))
 
         await send({
             "type": "http.response.start", "status": HTTPStatus.OK,
@@ -833,16 +889,20 @@ class TurnEndpoint:
         })
         failure: TurnFailure | None = None
         try:
-            for number, passage in enumerate(selected, start=1):
-                await send_event(events.passage(number, passage.chunk_id, passage.pool_rank))
-                turn_log.sent_count = number
-            await send_event(events.phase("retrieve", retrieval))
-            await send_event(events.phase("generate", 1))
+            for hit, source in zip(hits, chips, strict=True):
+                await send_event(events.passage(
+                    hit.number, hit.chunk_id, hit.pool_rank,
+                    citation=source.citation, document=source.document, payload=source.payload,
+                ))
+                turn_log.sent_count = hit.number
+            await send_event(events.phase("retrieve", retrieval, line=retrieve_line))
+            await send_event(events.phase("generate", 1, line=generate_line))
             mark_generator_reached()
             generating = self._clock()
 
             # The first attempt takes the turn's arm; the one retry is thinking off with no budget.
-            for arm in (thinking_arm, "off"):
+            answer_arms: tuple[ThinkingArm, ...] = (thinking_arm, "off")
+            for arm in answer_arms:
                 thinking_off = arm == "off"
                 thinking_budget = arm if isinstance(arm, int) else None
                 body, mechanics = make_attempt(thinking_off, thinking_budget)
@@ -865,34 +925,52 @@ class TurnEndpoint:
                         with anyio.CancelScope(shield=True):
                             await upstream.aclose()
                 finally:
-                    usage = mechanics.usage
-                    turn_log.engine_counters.append(AttemptCounters(
-                        thinking=not thinking_off,
-                        finish_reason=finish_reason,
-                        prompt_tokens=usage.prompt_tokens if usage is not None else None,
-                        completion_tokens=usage.completion_tokens if usage is not None else None,
-                        reasoning_tokens=usage.reasoning_tokens if usage is not None else None,
-                        thinking_budget=thinking_budget,
-                    ))
+                    keep_attempt("answer", arm, finish_reason, mechanics.usage)
 
                 if mechanics.failure is not None:
                     _LOG.warning("judged stream failed: %s", mechanics.failure)
                 await send_text(step.events)
                 if step.outcome in ("finished", "tripped"):
                     finished = self._clock()
-                    generation_ms = (finished - generating) * 1000
+                    turn_log.timings_ms["generation"] = (finished - generating) * 1000
+                    if (hold := step.pending_hold) is not None:
+                        repair_arm = research_config.get(REPAIR_THINKING)
+                        if not valid_thinking_budget(repair_arm):
+                            raise ValueError("unsupported repair_thinking")
+                        sent = min(len(hold.held_sentences), repair.REPAIR_SENTENCE_LIMIT)
+                        await send_event(events.phase("repair", sent, line=statusline.repair(sent)))
+                        repairing = self._clock()
+                        repair_outcome = None
+                        try:
+                            repair_outcome = await repair_attempt(hold)
+                        finally:
+                            turn_log.timings_ms["repair"] = (self._clock() - repairing) * 1000
+                            if repair_outcome is None:
+                                keep_attempt("repair", repair_arm, None, None)
+                            else:
+                                keep_attempt(
+                                    "repair", repair_outcome.thinking_arm, repair_outcome.finish_reason, repair_outcome.usage,
+                                )
+                        turn_log.repair = repair_outcome
+                        resolved = hold.resolve(repair_outcome.ends) if repair_outcome.trip is None else None
+                        if (trip := repair_outcome.trip or hold.refusal) is not None:
+                            step = AnswerStep.from_trip(hold, trip, finish_reason=step.finish_reason)
+                        else:
+                            assert resolved is not None
+                            step = AnswerStep.from_hold(resolved, finish_reason=step.finish_reason)
+                        await send_text(step.events)
+                        finished = self._clock()
                     terminal_timings = {
                         **turn_log.timings_ms, "first_text": turn_log.timings_ms.get("first_text"),
-                        "generation": generation_ms, "total": (finished - started) * 1000,
+                        "total": (finished - started) * 1000,
                     }
-                    turn_log.timings_ms["generation"] = generation_ms
                     terminal = step.answer_event(terminal_timings)
                     assert terminal is not None and step.end is not None
                     break
                 if failure_state is not None:
                     raise TurnFailure(failure_state, "generate")
                 if not thinking_off and step.outcome == "empty" and step.finish_reason == "length":
-                    await send_event(events.phase("generate", 2))
+                    await send_event(events.phase("generate", 2, line=generate_line))
                     continue
                 raise TurnFailure(State.GENERATION_EMPTY, "generate")
         except ClientDisconnect:
@@ -906,6 +984,8 @@ class TurnEndpoint:
             await send_event(cast(bytes, terminal))
             turn_log.timings_ms = dict(terminal_timings)
             turn_log.outcome = step.end
+            if step.report is not None and (step.end != "tripped" or step.report.paragraphs_released or turn_log.repair is not None):
+                turn_log.gate_report = step.report
             if step.end == "tripped":
                 turn_log.trip_family = step.family
 

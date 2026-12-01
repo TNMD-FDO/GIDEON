@@ -15,10 +15,13 @@ from gideon.turn.generation import TURN_COLLECTION
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PARENT_INITIALIZER = REPO_ROOT / "gideon/__init__.py"
-FILE_SOURCE_PARENTS = (
-    REPO_ROOT / "gideon/host/__init__.py",
-    REPO_ROOT / "gideon/host/index/__init__.py",
-)
+FILE_SOURCE_PARENTS = tuple(sorted({
+    REPO_ROOT / parent / "__init__.py"
+    for source in declared_sources()[API_SERVICE_NAME]
+    if Path(source).suffix == ".py"
+    for parent in Path(source).parents
+    if len(parent.parts) > 1
+}))
 SHARED_TURN_SOURCES = (
     "gideon/turn/__init__.py", "gideon/turn/instruction.py", "gideon/turn/config.py",
     "gideon/turn/fusion.py", "gideon/turn/tier.py", "gideon/turn/states.py", "gideon/host/index/serving.py",
@@ -26,6 +29,8 @@ SHARED_TURN_SOURCES = (
     "gideon/turn/generator.py", "gideon/turn/research.py", "gideon/turn/history.py", "gideon/turn/finalset.py",
     "gideon/turn/measures.py",
     "gideon/turn/notice.py", "gideon/turn/plan.py", "gideon/turn/citation.py", "gideon/turn/scope.py",
+    "gideon/turn/hold.py", "gideon/turn/kinds.py", "gideon/turn/quotes.py",
+    "gideon/extraction/__init__.py", "gideon/extraction/contract.py", "gideon/extraction/grammar.py",
 )
 ALLOWED_DEPENDENCIES = frozenset(
     {"starlette", "uvicorn", "httpx", "anyio", "procrastinate", "lxml", "eyecite", "tiktoken",
@@ -258,17 +263,23 @@ class ServiceImportBoundary(unittest.TestCase):
     def test_turn_collection_is_registered(self) -> None:
         self.assertIn(TURN_COLLECTION, {collection.name for collection in COLLECTIONS})
 
-    def test_reranker_imports_httpx_within_the_api_source_boundary(self) -> None:
-        path = REPO_ROOT / "gideon/turn/rerank.py"
+    def test_turn_http_clients_are_mounted_with_their_dependencies(self) -> None:
         modules = api_modules()
-        self.assertIn(module_name(path), modules)
-        source = path.read_text()
-        imports = {
-            name.partition(".")[0] for node, _ in _imports(ast.parse(source))
-            for name in ([alias.name for alias in node.names] if isinstance(node, ast.Import) else [_relative_base(node, path)])
-        }
-        self.assertIn("httpx", imports)
-        self.assertEqual(import_violations(path, source, modules), [])
+        for name, dependencies in (
+            ("rerank.py", {"httpx"}),
+            ("repair.py", {"anyio", "httpx"}),
+        ):
+            with self.subTest(name=name):
+                path = REPO_ROOT / "gideon/turn" / name
+                self.assertIn(module_name(path), modules)
+                source = path.read_text()
+                imports = {
+                    alias.name.partition(".")[0]
+                    for node, _ in _imports(ast.parse(source)) if isinstance(node, ast.Import)
+                    for alias in node.names
+                }
+                self.assertLessEqual(dependencies, imports)
+                self.assertEqual(import_violations(path, source, modules), [])
 
     def test_shared_turn_modules_only_use_standard_library_dependencies(self) -> None:
         for relative in SHARED_TURN_SOURCES:

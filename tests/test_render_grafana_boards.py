@@ -1030,7 +1030,7 @@ class EvalBoard(unittest.TestCase):
         self.assertIn("date_trunc('hour', t.at) AS hour_start", sql)
         self.assertIn(
             "WHERE $__timeFilter(t.at) AND t.source = 'user' "
-            "AND t.outcome IN ('complete', 'truncated', 'tripped') "
+            "AND t.outcome IN ('complete', 'truncated', 'tripped', 'unverified') "
             "AND t.timings_ms->>'total' IS NOT NULL",
             sql,
         )

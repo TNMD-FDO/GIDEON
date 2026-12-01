@@ -194,7 +194,7 @@ class ApiService(ServiceDefinition):
     turn_path = True
     sources = (
         "gideon/api", "gideon/guardrail", "gideon/turn", "gideon/extraction", "gideon/casecite",
-        "gideon/host/index/serving.py",
+        "gideon/host/index/serving.py", "gideon/host/cas.py", "gideon/host/sysio.py", "gideon/host/report.py",
     )
 
     def applies(self, inputs: RenderInputs) -> bool:

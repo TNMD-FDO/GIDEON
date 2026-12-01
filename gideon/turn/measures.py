@@ -17,7 +17,7 @@ CONTENT_TYPE: Final = "text/plain; version=0.0.4; charset=utf-8"
 
 # Copies of guardrail.writer.SOURCE_VOCABULARY and turnlog.Outcome.
 SOURCE_VOCABULARY: Final = ("user", "eval")
-OUTCOME_VOCABULARY: Final = ("reply", "complete", "truncated", "tripped", "abstained", "failed", "disconnected")
+OUTCOME_VOCABULARY: Final = ("reply", "complete", "truncated", "tripped", "abstained", "unverified", "failed", "disconnected")
 
 RETRIEVAL_METRIC: Final = "gideon_turn_retrieval_seconds"
 THROUGH_RERANK_METRIC: Final = "gideon_turn_through_rerank_seconds"
@@ -112,7 +112,9 @@ def observe_turn(
         if turn in measures._turns:
             measures._turns[turn] += 1
 
-    complete_ms = timings_ms.get("total") if generator_reached and outcome in ("complete", "truncated", "tripped") else None
+    complete_ms = (
+        timings_ms.get("total") if generator_reached and outcome in ("complete", "truncated", "tripped", "unverified") else None
+    )
     for metric, milliseconds in (
         (RETRIEVAL_METRIC, timings_ms.get("retrieval")),
         (THROUGH_RERANK_METRIC, through_rerank_ms),

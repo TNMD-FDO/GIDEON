@@ -41,12 +41,11 @@ def progress_line(case_id: str, repeat: int, grading: judge.Grading) -> str:
         reason_length = "unknown"
         reason_digest = "unknown"
     else:
-        score = grading.verdict.document["score"]
-        modes = grading.verdict.document["failure_modes"]
-        assert type(score) is int
-        assert isinstance(modes, list)
-        outcome = str(score)
-        mode_count = str(len(modes))
+        document = grading.verdict.document
+        field, = document.keys() - {"reason", "failure_modes"}
+        outcome = str(document[field])
+        modes = document.get("failure_modes")
+        mode_count = str(len(modes)) if isinstance(modes, list) else "unknown"
         reason = grading.verdict.reason.encode("utf-8")
         reason_length = str(len(grading.verdict.reason))
         reason_digest = hashlib.sha256(reason).hexdigest()[:12]

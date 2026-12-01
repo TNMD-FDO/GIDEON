@@ -375,6 +375,24 @@ class CommittedTree(unittest.TestCase):
         self.assertFalse(is_excluded(path.as_posix()))
         self.assertFalse(absent_from_export(path, ROOT))
 
+    def test_lookup_exports_the_synthetic_list_only(self) -> None:
+        slice_dir = evalset.SET_ROOT / "slices" / "research-qa-lookup"
+        harvest = slice_dir / "harvest.ids"
+        synthetic = slice_dir / "synthetic.ids"
+        self.assertTrue(is_excluded(harvest.as_posix()))
+        self.assertEqual(absent_from_export(harvest, ROOT), in_export_tree(ROOT))
+        self.assertFalse(is_excluded(synthetic.as_posix()))
+        self.assertTrue((ROOT / synthetic).is_file())
+
+    def test_synthetic_only_slices_export_the_cases_slice_and_held_out_list(self) -> None:
+        for category in ("unanswerable", "trap", "poisoned-premise"):
+            case_file = evalset.SET_ROOT / "research-qa" / f"synthetic-{category}.jsonl"
+            id_list = evalset.SET_ROOT / "slices" / f"research-qa-{category}" / "synthetic.ids"
+            for path in (case_file, evalset.held_out_path(case_file), id_list):
+                with self.subTest(path=path):
+                    self.assertFalse(is_excluded(path.as_posix()))
+                    self.assertTrue((ROOT / path).is_file())
+
     def test_committed_attributes(self) -> None:
         items = rule_attributes(ROOT)
         if items:

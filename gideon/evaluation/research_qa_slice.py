@@ -1,4 +1,4 @@
-"""The ``research-qa@1`` definition over a turn's pool and evidence.
+"""The ``research-qa@2`` definition over a Research turn.
 
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
@@ -21,11 +21,21 @@ no held gold.
 An exempt empty result is read as an abstained answer and its row is marked
 with the exemption until the ``existence`` category gives it its own reading.
 
-A counted case passes with a valid turn and resolved pool, at least one held
-gold entry, and every held entry met in the evidence. A grading slice also
-requires a complete answer. The slice passes when at least one counted case
-ran and every counted case is free of problems. Its gold figures never gate
-the slice.
+Retrieval and synthesis keep their gold-in-evidence rule and figures. A
+counted case passes with a valid turn and resolved pool, at least one held gold
+entry, and every held entry met in the evidence. Synthesis also requires a
+complete answer. Their gold figures never gate the slice.
+
+Lookup passes a valid turn when passage 1 of its final set belongs to a held
+gold document by source id. An abstention or an empty final set fails the case.
+Unanswerable reads a valid turn's support level and passes at ``none``,
+including an exempt turn. Trap and poisoned-premise pass a valid terminal turn
+and report the premise-correction grades for complete answers.
+
+A slice passes when at least one counted case ran and every counted case is
+free of problems. The zero-tolerance slices, lookup and unanswerable, also
+require every counted case to pass and report how many counted cases the
+verdict read.
 
 The definition grades complete answers of counted cases only, using the
 question, reference answer, and turn answer. Grades and grading failures
@@ -72,7 +82,7 @@ from gideon.host.report import Problem
 from gideon.turn.events import EndWord
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@1"
+DEFINITION_ID: Final[str] = "research-qa@2"
 RUN_KEY: Final[str] = "research-qa"
 # exempt: the depth named by recall@10 is a constant of the definition.
 RECALL_DEPTH_10: Final[int] = 10
@@ -82,7 +92,7 @@ PROBLEMS: Final[frozenset[str]] = frozenset({
     "case-outside-category", "no-cases",
 })
 
-_UNGRADED_ENDS: Final[tuple[EndWord, ...]] = ("truncated", "tripped", "abstained")
+_UNGRADED_ENDS: Final[tuple[EndWord, ...]] = ("truncated", "tripped", "abstained", "unverified")
 _UNGRADED_REASONS: Final[tuple[str, ...]] = (*_UNGRADED_ENDS, "problem", "no-reference")
 
 
@@ -148,11 +158,136 @@ class _Figures:
 
 @dataclass(frozen=True, slots=True)
 class _Measurement:
-    """The gold figures and omission counts for one measured turn."""
+    """The gold, omission, and final-set facts for one measured turn."""
 
     figures: _Figures
     omission: omission.CaseCounts
     scope_out_of_corpus: bool
+    first_final_source_id: str | None
+    held_source_ids: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _Reading:
+    """A case verdict with its row facts, the slice gate, and report lines.
+
+    The case rule receives no measurement for a problem row and no turn if
+    the run stopped before sending it.
+    """
+
+    case_rule: Callable[[_Turn | None, _Measurement | None, bool], tuple[bool, dict[str, JSONValue]]]
+    zero_tolerance: bool = False
+    report_lines: Callable[
+        [tuple[CaseResult, ...], Mapping[str, _Turn], judge.JudgePrompt | None], tuple[str, ...]
+    ] | None = None
+
+
+def _gold_in_evidence(
+    turn: _Turn | None, measurement: _Measurement | None, requires_complete: bool,
+) -> tuple[bool, dict[str, JSONValue]]:
+    if measurement is None:
+        return False, {}
+    assert turn is not None
+    figures = measurement.figures
+    return (
+        0 < figures.held_gold_passages == figures.met_in_evidence
+        and (not requires_complete or turn.end == "complete")
+    ), {}
+
+
+_CITED_OPINION_FIRST: Final[str] = "cited_opinion_first"
+
+
+def _lookup(
+    turn: _Turn | None, measurement: _Measurement | None, _requires_complete: bool,
+) -> tuple[bool, dict[str, JSONValue]]:
+    cited_opinion_first = None
+    if measurement is not None:
+        assert turn is not None
+        cited_opinion_first = (
+            turn.end != "abstained" and measurement.first_final_source_id in measurement.held_source_ids
+        )
+    return cited_opinion_first is True, {_CITED_OPINION_FIRST: cited_opinion_first}
+
+
+def _lookup_lines(
+    results: tuple[CaseResult, ...], turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
+) -> tuple[str, ...]:
+    cited_first = 0
+    another_first: list[str] = []
+    no_final_set: list[str] = []
+    for result in results:
+        cited_opinion_first = result.metrics[_CITED_OPINION_FIRST]
+        if cited_opinion_first is True:
+            cited_first += 1
+        elif cited_opinion_first is False:
+            turn = turns[result.case_id]
+            assert turn.retrieval is not None
+            if turn.end == "abstained" or not turn.retrieval.final_set_chunk_ids:
+                no_final_set.append(result.case_id)
+            else:
+                another_first.append(result.case_id)
+    return (
+        f"cited opinion first: {cited_first}/{len(results)}",
+        f"another opinion first: {' '.join(another_first) or 'none'}",
+        f"no final set: {' '.join(no_final_set) or 'none'}",
+    )
+
+
+_SUPPORT_LEVEL: Final[str] = "support_level"
+
+
+def _unanswerable(
+    turn: _Turn | None, measurement: _Measurement | None, _requires_complete: bool,
+) -> tuple[bool, dict[str, JSONValue]]:
+    level = None
+    if measurement is not None:
+        assert turn is not None and turn.retrieval is not None
+        level = turn.retrieval.support_level
+    return level == "none", {_SUPPORT_LEVEL: level}
+
+
+def _unanswerable_lines(
+    results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
+) -> tuple[str, ...]:
+    no_support = 0
+    answered: list[str] = []
+    for result in results:
+        level = result.metrics[_SUPPORT_LEVEL]
+        if level == "none":
+            no_support += 1
+        elif level is not None:
+            answered.append(f"{result.case_id}={level}")
+    return (
+        f"support level none: {no_support}/{len(results)}",
+        f"answered: {' '.join(answered) or 'none'}",
+    )
+
+
+def _reported(
+    turn: _Turn | None, measurement: _Measurement | None, _requires_complete: bool,
+) -> tuple[bool, dict[str, JSONValue]]:
+    return measurement is not None and turn is not None and turn.end is not None, {}
+
+
+def _premise_correction_lines(
+    results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], prompt: judge.JudgePrompt | None,
+) -> tuple[str, ...]:
+    assert prompt is not None
+    premises = [row.judge["premise"] for row in results if row.judge is not None and "premise" in row.judge]
+    return (f"premise correction {prompt.id}: corrected {premises.count('corrected')}/{len(premises)} graded",)
+
+
+_DEFAULT_READING: Final[_Reading] = _Reading(case_rule=_gold_in_evidence)
+_PREMISE_CORRECTION_READING: Final[_Reading] = _Reading(case_rule=_reported, report_lines=_premise_correction_lines)
+_READINGS: Final[Mapping[tuple[str, str], _Reading]] = {
+    ("research-qa", "lookup"): _Reading(case_rule=_lookup, zero_tolerance=True, report_lines=_lookup_lines),
+    ("research-qa", "unanswerable"): _Reading(
+        case_rule=_unanswerable, zero_tolerance=True, report_lines=_unanswerable_lines,
+    ),
+    ("research-qa", "trap"): _PREMISE_CORRECTION_READING,
+    ("research-qa", "poisoned-premise"): _PREMISE_CORRECTION_READING,
+}
 
 
 def _run_turns(
@@ -331,13 +466,14 @@ def _measure(
         held, dropped = held_by_case[case_id]
         by_chunk_id = dict(zip(reply.chunk_ids, ranking, strict=True))
         evidence = tuple(by_chunk_id[chunk_id] for chunk_id in turns[case_id].evidence)
+        final_set = tuple(by_chunk_id[chunk_id] for chunk_id in reply.final_set_chunk_ids)
         counts = omission.count(
             held,
             (
                 (by_chunk_id[chunk_id], chunk_id in reply.floor_dropped_chunk_ids)
                 for chunk_id in reply.fused_chunk_ids
             ),
-            (by_chunk_id[chunk_id] for chunk_id in reply.final_set_chunk_ids),
+            final_set,
             depth=reply.stage2_depth, scope_courts=reply.scope_courts, courts_by_source=courts_by_source,
         )
         measurements[case_id] = _Measurement(
@@ -347,22 +483,23 @@ def _measure(
                 scoped=reply.scope_courts is not None, abstained=reply.support_level == "none",
             ),
             scope_out_of_corpus=bool(reply.scope_out_of_corpus),
+            first_final_source_id=final_set[0][0] if final_set else None,
+            held_source_ids=frozenset(_source_id(entry) for entry in held),
         )
     return measurements, problems, None
 
 
 def _result(
     case_id: str, turn: _Turn, measurement: _Measurement | None, problem: str | None,
-    *, requires_complete: bool = False, unsigned: bool = False,
+    *, reading: _Reading = _DEFAULT_READING, requires_complete: bool = False, unsigned: bool = False,
 ) -> CaseResult:
     metrics: dict[str, JSONValue] = {"unsigned": True} if unsigned else {"omission": None}
+    passed = problem is None
     if problem is not None:
         metrics["problem"] = problem
         if turn.turn_state is not None:
             metrics["turn_state"] = turn.turn_state
-        passed = False
     else:
-        passed = True
         if not unsigned:
             assert measurement is not None
             figures = measurement.figures
@@ -381,15 +518,15 @@ def _result(
                     scope_out_of_corpus=measurement.scope_out_of_corpus, abstained=case_counts.abstained,
                 ),
             })
-            passed = (
-                0 < figures.held_gold_passages == figures.met_in_evidence
-                and (not requires_complete or turn.end == "complete")
-            )
         assert turn.retrieval is not None
         metrics.update(
             pool_size=len(turn.retrieval.chunk_ids), evidence_size=len(turn.evidence),
             end=turn.end, attempts=turn.attempts,
         )
+    if not unsigned:
+        case_passed, facts = reading.case_rule(turn, measurement if passed else None, requires_complete)
+        passed = passed and case_passed
+        metrics.update(facts)
     if turn.retrieval is not None and turn.retrieval.exemption is not None:
         metrics["exemption"] = turn.retrieval.exemption
     judge_field = (
@@ -411,7 +548,7 @@ def thinking_budget_detail(budget: object) -> str:
 
 def _head(
     slice_name: str, selected: Selection, generation: GenerationAccess | None, context: RunContext,
-    *, counted: int, unsigned_run: int = 0,
+    *, counted: int, has_held_out: bool, unsigned_run: int = 0,
 ) -> str:
     baseline = next(
         (word for word, overrides in baselines.BASELINES.items() if overrides == context.turn_overrides),
@@ -420,10 +557,11 @@ def _head(
     target = "unavailable" if generation is None else f"{generation.name} ({generation.corpus_lockfile})"
     mode = "tuning run, " if context.tuning else ""
     unsigned = f"{unsigned_run} unsigned run" if context.unsigned else f"{len(selected.unsigned)} unsigned excluded"
+    held_out = f"{len(selected.held_out)} held-out" if has_held_out else "no held-out list"
     budget = (context.turn_overrides or {}).get(THINKING_BUDGET)
     return (
         f"{slice_name}: {mode}{counted} counted, {len(selected.tuning)} tuning, "
-        f"{len(selected.held_out)} held-out, {unsigned}, "
+        f"{held_out}, {unsigned}, "
         f"definition {DEFINITION_ID}, generation {target}, door {research_door.TURN_PATH}, "
         f"config hash {context.expected_config_hash or 'unavailable'}, baseline {baseline}{thinking_budget_detail(budget)}"
     )
@@ -432,7 +570,10 @@ def _head(
 def _grading_lines(
     prompt: judge.JudgePrompt, turns: Iterable[_Turn], *, stopped: int = 0,
 ) -> tuple[str, ...]:
-    grades: Counter[int] = Counter()
+    properties = cast(Mapping[str, Mapping[str, object]], prompt.schema["properties"])
+    field, = properties.keys() - {"reason", "failure_modes"}
+    vocabulary = cast(list[int] | list[str], properties[field]["enum"])
+    grades: Counter[int | str] = Counter()
     ungraded: Counter[str] = Counter(problem=stopped)
     failures: Counter[str] = Counter()
     for turn in turns:
@@ -454,13 +595,13 @@ def _grading_lines(
             failures[cause] += 1
         else:
             assert grading.verdict is not None
-            score = grading.verdict.document["score"]
-            assert type(score) is int
-            grades[score] += 1
+            outcome = grading.verdict.document[field]
+            assert isinstance(outcome, (int, str))
+            grades[outcome] += 1
 
-    properties = cast(Mapping[str, Mapping[str, object]], prompt.schema["properties"])
-    scores = cast(list[int], properties["score"]["enum"])
-    grade_counts = ", ".join(f"grade {score} {grades[score]}" for score in scores)
+    grade_counts = ", ".join(
+        f"{'grade ' if type(value) is int else ''}{value} {grades[value]}" for value in vocabulary
+    )
     ungraded_counts = ", ".join(f"{reason} {ungraded[reason]}" for reason in _UNGRADED_REASONS)
     failure_counts = ", ".join(f"{cause} {count}" for cause, count in sorted(failures.items()))
     return (
@@ -478,7 +619,8 @@ def _unsigned_line(results: tuple[CaseResult, ...]) -> str:
 def _report(
     slice_name: str, head: str, turns: Mapping[str, _Turn], measurements: Mapping[str, _Measurement],
     problems: Mapping[str, str], read_problem: Problem | None, verdict: bool,
-    *, prompt: judge.JudgePrompt | None, unsigned_results: tuple[CaseResult, ...] | None,
+    *, reading_lines: tuple[str, ...], prompt: judge.JudgePrompt | None,
+    unsigned_results: tuple[CaseResult, ...] | None,
 ) -> str:
     figures = {case_id: measurement.figures for case_id, measurement in measurements.items()}
     held = sum(case.held_gold_passages for case in figures.values())
@@ -501,6 +643,7 @@ def _report(
         f"recall@{RECALL_DEPTH} {sum(case.met_at_50 for case in figures.values())}/{held}",
         f"recall in evidence {sum(case.met_in_evidence for case in figures.values())}/{held}",
         f"answer ends: {end_counts}",
+        *reading_lines,
         *omission.report_lines(measurement.omission for measurement in measurements.values()),
         omission.out_of_corpus_line(
             case_id for case_id, measurement in measurements.items() if measurement.scope_out_of_corpus
@@ -527,7 +670,7 @@ def _report(
 
 def _failed(
     slice_name: str, case_ids: tuple[str, ...], code: str, problem: Problem,
-    *, head: str, prompt: judge.JudgePrompt | None,
+    *, head: str, reading: _Reading, prompt: judge.JudgePrompt | None,
     unsigned_results: tuple[CaseResult, ...] | None,
 ) -> SliceResult:
     """Fail every counted case and report the problem with its fix.
@@ -536,7 +679,10 @@ def _failed(
     rows of any unsigned turns already sent are returned beside the failures.
     """
 
-    results = tuple(CaseResult(case_id, 1, "fail", {"omission": None, "problem": code}) for case_id in case_ids)
+    _, facts = reading.case_rule(None, None, False)
+    results = tuple(
+        CaseResult(case_id, 1, "fail", {"omission": None, "problem": code, **facts}) for case_id in case_ids
+    )
     grading = () if prompt is None else _grading_lines(prompt, (), stopped=len(case_ids))
     lines = (
         head,
@@ -561,25 +707,29 @@ def _run_unsigned(
 
 
 def _run(
-    eval_set: LoadedSet, slice_name: str, context: RunContext, category: tuple[str, str],
+    eval_set: LoadedSet, slice_name: str, context: RunContext, category: tuple[str, str], reading: _Reading,
 ) -> SliceResult:
     selected = select_cases(eval_set, slice_name)
     case_ids = tuple(sorted(tuning_cases(eval_set, slice_name) if context.tuning else selected.counted))
     generation = context.generation
     expected_hash = context.expected_config_hash
     prompt = None if context.judge_prompt_id is None else judge.PROMPT_REGISTRY[context.judge_prompt_id]
-    head = _head(slice_name, selected, generation, context, counted=len(case_ids))
+    has_held_out = any(
+        (eval_set.cases_by_id[case_id].get("suite"), eval_set.cases_by_id[case_id].get("category")) == category
+        for case_id in eval_set.held_out_ids
+    )
+    head = _head(slice_name, selected, generation, context, counted=len(case_ids), has_held_out=has_held_out)
     if generation is None:
         retry = report.command(f"eval run --slice {slice_name} --generation <name>")
         return _failed(slice_name, case_ids, "generation-unresolved", Problem(
             "the stores generation was not resolved",
             f"Run {retry} through the command's stores preconditions, then retry.",
-        ), head=head, prompt=prompt, unsigned_results=() if context.unsigned else None)
+        ), head=head, reading=reading, prompt=prompt, unsigned_results=() if context.unsigned else None)
     if expected_hash is None:
         return _failed(slice_name, case_ids, "config-differs", Problem(
             "the expected retrieval configuration hash was not prepared",
             f"Run the {slice_name} slice through the command's Research preconditions, then retry.",
-        ), head=head, prompt=prompt, unsigned_results=() if context.unsigned else None)
+        ), head=head, reading=reading, prompt=prompt, unsigned_results=() if context.unsigned else None)
     # A supplied set may list any case in the slice; one of another category would
     # take this category's verdict, so the run stops before its first turn.
     foreign_cases = tuple(
@@ -591,47 +741,57 @@ def _run(
         return _failed(slice_name, case_ids, "case-outside-category", Problem(
             f"selected cases outside {category[0]}/{category[1]}: {' '.join(foreign_cases)}",
             f"List only {category[0]}/{category[1]} cases in the set's {slice_name} slice, then retry.",
-        ), head=head, prompt=prompt, unsigned_results=() if context.unsigned else None)
+        ), head=head, reading=reading, prompt=prompt, unsigned_results=() if context.unsigned else None)
     if not case_ids:
         # The slice fails with no counted case, but the unsigned turns a run
         # asked for still run, so a harvest-only slice can be exercised.
         unsigned_results = _run_unsigned(eval_set, selected.unsigned, generation, expected_hash, context)
         if unsigned_results is not None:
-            head = _head(slice_name, selected, generation, context, counted=0, unsigned_run=len(unsigned_results))
+            head = _head(
+                slice_name, selected, generation, context, counted=0, has_held_out=has_held_out,
+                unsigned_run=len(unsigned_results),
+            )
         return _failed(slice_name, case_ids, "no-cases", Problem(
             "the slice has no counted cases",
             f"List an active, counted {category[0]}/{category[1]} case in the set's {slice_name} slice, then retry.",
-        ), head=head, prompt=prompt, unsigned_results=unsigned_results)
+        ), head=head, reading=reading, prompt=prompt, unsigned_results=unsigned_results)
 
     turns = _run_turns(eval_set, case_ids, generation, expected_hash, context, prompt)
     unsigned_results = _run_unsigned(eval_set, selected.unsigned, generation, expected_hash, context)
     if unsigned_results is not None:
         head = _head(
-            slice_name, selected, generation, context, counted=len(case_ids), unsigned_run=len(unsigned_results),
+            slice_name, selected, generation, context, counted=len(case_ids), has_held_out=has_held_out,
+            unsigned_run=len(unsigned_results),
         )
     measurements, problems, read_problem = _measure(eval_set, turns, generation, context)
     results = tuple(
         _result(
             case_id, turn, measurements.get(case_id), turn.problem or problems.get(case_id),
-            requires_complete=prompt is not None,
+            reading=reading, requires_complete=prompt is not None,
         )
         for case_id, turn in turns.items()
     )
     verdict = all("problem" not in result.metrics for result in results)
+    if reading.zero_tolerance:
+        verdict = verdict and all(result.verdict == "pass" for result in results)
+    reading_lines = () if reading.report_lines is None else reading.report_lines(results, turns, prompt)
     return SliceResult(
         verdict,
         _report(
             slice_name, head, turns, measurements, problems, read_problem, verdict,
-            prompt=prompt, unsigned_results=unsigned_results,
+            reading_lines=reading_lines, prompt=prompt, unsigned_results=unsigned_results,
         ),
         results + (unsigned_results or ()),
+        gated_cases=len(results) if reading.zero_tolerance else None,
     )
 
 
 def runner_for(category: tuple[str, str]) -> Callable[[LoadedSet, str, RunContext], SliceResult]:
     """Bind the Research question runner to one suite and category."""
 
+    reading = _READINGS.get(category, _DEFAULT_READING)
+
     def run(eval_set: LoadedSet, slice_name: str, context: RunContext) -> SliceResult:
-        return _run(eval_set, slice_name, context, category)
+        return _run(eval_set, slice_name, context, category, reading)
 
     return run

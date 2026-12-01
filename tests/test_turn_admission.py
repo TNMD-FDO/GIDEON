@@ -16,7 +16,13 @@ from gideon.turn.admission import (
 )
 from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.history import HistoryEntry
-from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET, thinking_arm
+from gideon.turn.research import (
+    REPAIR_THINKING,
+    RESEARCH_CONFIG,
+    THINKING_BUDGET,
+    thinking_arm,
+    turn_hash,
+)
 from gideon.turn.states import TurnFailure
 
 IDENTITY = "eval@example.invalid"
@@ -192,6 +198,46 @@ class Admission(unittest.TestCase):
                 self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
                 with self.assert_refused(state, word):
                     settle(request, reranker=True)
+
+    def test_repair_thinking_changes_only_the_eval_turns_research_config_and_hash(self) -> None:
+        baseline = settle(_request(MESSAGE), reranker=True)
+        max_tokens = RESEARCH_CONFIG["max_tokens"]
+        assert type(max_tokens) is int
+        for arm in ("off", 1, max_tokens):
+            with self.subTest(arm=arm):
+                overrides = {REPAIR_THINKING: arm}
+                request = _request({**MESSAGE, "overrides": overrides})
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                with self.assert_refused("eval_only_field", "overrides"):
+                    claim(request, ("reader@example.invalid",), IDENTITY)
+                settled = settle(request, reranker=True)
+                self.assertEqual(request.overrides, overrides)
+                self.assertEqual(settled.thinking_arm, baseline.thinking_arm)
+                self.assertEqual(settled.retrieval_config, baseline.retrieval_config)
+                self.assertEqual(settled.research_config, {**RESEARCH_CONFIG, REPAIR_THINKING: arm})
+                self.assertEqual(
+                    turn_hash(settled.retrieval_config, settled.research_config)
+                    == turn_hash(baseline.retrieval_config, baseline.research_config),
+                    arm == RESEARCH_CONFIG[REPAIR_THINKING],
+                )
+
+    def test_repair_thinking_refuses_malformed_values_and_retrieve_under_its_key(self) -> None:
+        max_tokens = RESEARCH_CONFIG["max_tokens"]
+        assert type(max_tokens) is int
+        body = {**MESSAGE, "overrides": {REPAIR_THINKING: "off"}}
+        invalid = [
+            {**body, "overrides": {REPAIR_THINKING: value}}
+            for value in (None, True, 0, max_tokens + 1, 1.0, "unset", "Fictitious private budget")
+        ]
+        invalid.append({**body, "stop_after": "retrieve"})
+        for request_fields in invalid:
+            with self.subTest(request_fields=request_fields):
+                request = _request(request_fields)
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                with self.assertRaises(TurnFailure) as refused:
+                    settle(request, reranker=True)
+                error = refused.exception.to_body()["error"]
+                self.assertEqual((error["code"], error["param"]), ("override_invalid", REPAIR_THINKING))
 
     def test_repr_has_no_fields_and_the_copy_has_no_token(self) -> None:
         token = "fixture.session.token"

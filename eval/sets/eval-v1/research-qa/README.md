@@ -87,8 +87,11 @@ The categories differ in what a gate may demand of them: `lookup`, `edition`,
 categories; `unanswerable` must abstain rather than claim the requested authority
 exists. `retrieval`, `synthesis`, `existence`, `trap`, and `poisoned-premise`
 are read and reported, including jurisdiction errors and premise corrections.
-The frozen `research-qa-retrieval` and `research-qa-synthesis` slices run
-their respective categories. The other categories wait for their own runners.
+The frozen `research-qa-lookup`, `research-qa-retrieval`,
+`research-qa-synthesis`, `research-qa-unanswerable`, `research-qa-trap`, and
+`research-qa-poisoned-premise` slices run their respective categories.
+The `edition`, `existence`, `treatment`, and `section-attribution` categories
+still await runners.
 
 ## The id series and the seeds
 
@@ -659,9 +662,11 @@ cannot answer from memory.
 
 Gold hashes are also collected when building the next eval sample. At run
 time, a case whose canonical hash is absent from the generation must be
-dropped and reported by id. The frozen `research-qa-retrieval` and
-`research-qa-synthesis` slices include their synthetic cases. Synthetic
-cases of the other categories wait for their category's slice.
+dropped and reported by id. The frozen `research-qa-lookup`,
+`research-qa-retrieval`, `research-qa-synthesis`, `research-qa-unanswerable`,
+`research-qa-trap`, and `research-qa-poisoned-premise` slices include their
+synthetic cases. Synthetic cases for `existence`, `treatment`, and
+`section-attribution` await their category's slice.
 
 ### The reader checklist
 

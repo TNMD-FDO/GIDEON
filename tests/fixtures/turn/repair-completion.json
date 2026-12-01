@@ -1,0 +1,26 @@
+{
+  "id": "chatcmpl-fictitious-repair",
+  "object": "chat.completion",
+  "created": 1700000000,
+  "model": "fixture-legal",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\"rewrites\":[{\"position\":1,\"text\":\"Night closures were subject to the notice rule. [SRC:2]\"},{\"position\":2,\"text\":\"\"}]}",
+        "reasoning_content": "Fictitious private repair reasoning."
+      },
+      "logprobs": null,
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 492,
+    "completion_tokens": 74,
+    "total_tokens": 566,
+    "completion_tokens_details": {
+      "reasoning_tokens": 12
+    }
+  }
+}

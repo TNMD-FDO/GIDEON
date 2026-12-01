@@ -76,6 +76,7 @@ EXCLUDED_PREFIXES = (
     "eval/sets/eval-v1/slices/gold-drop",  # the gold-drop slice ids must leave with their excluded research questions
     "eval/sets/eval-v1/slices/research-qa-retrieval/harvest.ids",  # leave with the excluded research questions
     "eval/sets/eval-v1/slices/research-qa-synthesis/harvest.ids",  # leave with the excluded research questions
+    "eval/sets/eval-v1/slices/research-qa-lookup/harvest.ids",  # leave with the excluded research questions
     "eval/reference/extraction/harvest.json",  # the harvest reference must leave with its id list
     "eval/reference/smoke/harvest.json",  # the smoke harvest reference must leave with its id list
     ".github/workflows/pin-watch.yml",  # the box pin-watch workflow

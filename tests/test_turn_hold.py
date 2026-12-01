@@ -1,0 +1,795 @@
+"""The recorded sentence rule and the Legal answer's paragraph hold."""
+
+import json
+import unittest
+from collections.abc import Iterable
+from dataclasses import FrozenInstanceError, replace
+from pathlib import Path
+from unittest.mock import patch
+
+from test_turn_citation import fictitious_hit
+
+from gideon.turn import citation, hold, kinds, notice
+from gideon.turn.research import RESEARCH_CONFIG
+
+FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "sentence-rule.json"
+TREATMENT = citation.RiskSignal("negative", "pattern", "overruled", "in_part", "Fictitious Lantern v. Quay", None, None)
+
+
+class SentenceRule(unittest.TestCase):
+    def test_recorded_sentences_whole_and_at_every_split(self) -> None:
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual(hold.SENTENCE_RULE, fixture["version"])
+        first_hit = fictitious_hit()
+        base_hits = (first_hit, replace(first_hit, number=2, chunk_id="fictitious-beacon"))
+        checked: list[tuple[hold.Position, str]] = []
+
+        def record(
+            sentence: hold.Sentence, evidence: hold.Evidence, classification: kinds.Classification,
+        ) -> tuple[hold.CheckFailure, ...]:
+            self.assertEqual(tuple(evidence.hits.values()), hits)
+            checked.append((sentence.position, sentence.text.strip()))
+            return ()
+
+        def check_parts(parts: Iterable[str]) -> None:
+            checked.clear()
+            reader = citation.TagReader(hits)
+            paragraph_hold = hold.ParagraphHold[object](hits)
+            for part in parts:
+                paragraph_hold.feed(reader.feed(part))
+            paragraph_hold.feed(reader.finish())
+            paragraph_hold.finish()
+            self.assertEqual(checked, expected)
+
+        with patch.object(hold, "CHECKS", (*hold.CHECKS, hold.Check("fictitious_capture", record, "repair"))):
+            for case in fixture["cases"]:
+                text = case["text"]
+                spans: dict[str, str] = case.get("spans", {})
+                hits = tuple(
+                    replace(hit, span=citation.CanonicalSpan(hit.chunk_id, hit.doc_id, 0, len(span), span))
+                    if (span := spans.get(str(hit.number))) is not None else hit
+                    for hit in base_hits
+                )
+                expected = [
+                    (hold.Position(paragraph, sentence), expected_text)
+                    for paragraph, sentences in enumerate(case["paragraphs"], 1)
+                    for sentence, expected_text in enumerate(sentences, 1)
+                ]
+                for split in range(len(text) + 1):
+                    with self.subTest(case=case["name"], split=split):
+                        check_parts((text[:split], text[split:]))
+                with self.subTest(case=case["name"], split="every character"):
+                    check_parts(text)
+
+
+class ParagraphHold(unittest.TestCase):
+    def setUp(self) -> None:
+        self.hit = fictitious_hit()
+        self.hits = (self.hit,)
+        self.reader = citation.TagReader(self.hits)
+        self.hold = hold.ParagraphHold[str](self.hits)
+        self.full = citation.render_citation(self.hit)
+        self.short = citation.render_citation(self.hit, short=True)
+        self.check = hold.CHECKS[0].id
+
+    def feed(self, text: str) -> tuple[hold.Release, ...]:
+        return self.hold.feed(self.reader.feed(text))
+
+    def finish(self) -> tuple[hold.Release, ...]:
+        return self.hold.feed(self.reader.finish()) + self.hold.finish()
+
+    def rewrite(self, text: str) -> tuple[citation.Piece, ...]:
+        reader = citation.TagReader(self.hits)
+        return reader.feed(text) + reader.finish()
+
+    def test_latch_releases_waiting_paragraphs_in_order_with_release_snapshots(self) -> None:
+        self.assertEqual(self.feed("Fictitious background.\n\n"), ())
+        self.assertEqual(self.feed("Withheld [SRC:1][SRC:9][SRC:?].\n\n"), ())
+        self.assertEqual(self.hold.report.paragraphs_released, 0)
+        self.assertEqual(self.hold.report.sentences_checked, 0)
+        self.assertEqual(self.feed("Supported [SRC:1].\n"), ())
+        first, second, third = self.feed("\n")
+        self.assertEqual(first.text, "Fictitious background.\n\n")
+        self.assertEqual(second.text, f"{notice.VERIFYING_PLACEHOLDER}\n\n")
+        self.assertEqual(third.text, f"Supported {self.full}.\n\n")
+        self.assertEqual([release.report.paragraphs_released for release in (first, second, third)], [1, 2, 3])
+        self.assertEqual([release.report.sentences_checked for release in (first, second, third)], [1, 2, 3])
+        self.assertEqual([release.report.source_claims for release in (first, second, third)], [0, 1, 2])
+        self.assertEqual([release.report.source_claims_shown for release in (first, second, third)], [0, 0, 1])
+        self.assertEqual(second.report.citations.full, 0)
+        self.assertEqual(second.report.citations.resolved, 1)
+        self.assertEqual(third.report.citations.full, 1)
+        self.assertEqual(third.report.citations.short, 0)
+        self.assertEqual(third.report.checks[self.check], hold.CheckCounts(1, 0, 0))
+        self.assertEqual(third.report.entries, (
+            hold.HoldEntry(hold.Position(2, 1), self.check, "outside_final_set", (1, 9), (self.hit.chunk_id,), None),
+            hold.HoldEntry(hold.Position(2, 1), self.check, "malformed", (1, 9), (self.hit.chunk_id,), None),
+        ))
+        (pending,) = self.hold.held_sentences
+        self.assertEqual(pending.failures[self.check], (
+            hold.CheckFailure("outside_final_set", (9,)), hold.CheckFailure("malformed", ()),
+        ))
+        self.assertEqual(self.finish(), ())
+        final = self.hold.resolve()
+        assert final is not None
+        self.assertEqual(final.text, first.text + f"{notice.REMOVAL_NOTICE}\n\n" + third.text)
+        self.assertEqual(final.end, "complete")
+        self.assertEqual(final.releases, ())
+        self.assertEqual(final.report.checks[self.check], hold.CheckCounts(1, 0, 1))
+        self.assertEqual(final.report.entries, tuple(replace(entry, end="removed") for entry in third.report.entries))
+        self.assertEqual(second.report.entries[0].end, None)
+
+    def test_a_mixed_paragraph_finishes_with_a_placeholder_and_settles_without_resolution(self) -> None:
+        self.assertEqual(self.feed(" First claim. [SRC:9]  Second claim [SRC:1]. "), ())
+        (release,) = self.finish()
+        self.assertEqual(release.text, f" {notice.VERIFYING_PLACEHOLDER}  Second claim {self.full}. ")
+        self.assertEqual(release.report.paragraphs_released, 1)
+        self.assertEqual(release.report.sentences_checked, 2)
+        self.assertEqual(release.report.source_claims, 2)
+        self.assertEqual(release.report.entries[0].end, None)
+        self.assertEqual(self.hold.report.checks[self.check], hold.CheckCounts(1, 0, 0))
+
+    def test_first_shown_mention_carries_risk_after_a_withheld_mention(self) -> None:
+        hit = replace(self.hit, risk=TREATMENT)
+        reader = citation.TagReader((hit,))
+        paragraph_hold = hold.ParagraphHold[object]((hit,))
+        self.assertEqual(paragraph_hold.feed(reader.feed("Fictitious withheld claim [SRC:1][SRC:9].\n\n")), ())
+        held, shown, repeated = paragraph_hold.feed(reader.feed(
+            "Fictitious shown claim [SRC:1].\n\nFictitious repeated claim [SRC:1].\n\n",
+        ))
+        self.assertEqual(held.text, notice.VERIFYING_PLACEHOLDER + "\n\n")
+        self.assertEqual(held.report.citations.risk, {})
+        self.assertEqual([entry.risk for entry in held.report.citations.entries], [None, None])
+        full = citation.render_citation(hit)
+        self.assertIn(citation.render_risk(TREATMENT), full)
+        self.assertEqual(shown.text, f"Fictitious shown claim {full}.\n\n")
+        self.assertEqual(repeated.text, f"Fictitious repeated claim {citation.render_citation(hit, short=True)}.\n\n")
+        self.assertEqual(repeated.report.citations.risk, {TREATMENT.state: 1})
+        self.assertEqual([entry.risk for entry in repeated.report.citations.entries], [None, None, TREATMENT.state, None])
+        self.assertEqual(paragraph_hold.feed(reader.finish()) + paragraph_hold.finish(), ())
+        final = paragraph_hold.resolve()
+        assert final is not None
+        self.assertEqual(final.text, notice.REMOVAL_NOTICE + "\n\n" + shown.text + repeated.text)
+        self.assertEqual(final.report.citations, repeated.report.citations)
+
+    def test_untagged_answer_releases_whole_at_finish_with_unfinished_tag_as_typed(self) -> None:
+        first = "\n  Fictitious heading\n\n"
+        last = "\nStill thinking [2] [SRC:"
+        self.assertEqual(self.feed(first), ())
+        self.assertEqual(self.feed(last), ())
+        (release,) = self.finish()
+        self.assertEqual(release.text, first + last)
+        self.assertEqual(release.report.paragraphs_released, 2)
+        self.assertEqual(release.report.sentences_checked, 2)
+        self.assertEqual(release.report.citations.tags, 0)
+        self.assertEqual(self.hold.resolve(), hold.HoldResult(first + last, "complete", release.report, sentences=release.sentences))
+
+    def test_all_tagged_sentences_held_returns_the_whole_answer_notice(self) -> None:
+        self.assertEqual(self.feed("Fictitious preface.\n\nClaim [SRC:1][SRC:9].\nAnother [SRC:broken]."), ())
+        self.assertEqual(self.finish(), ())
+        final = self.hold.resolve({hold.Position(2, 2): None})
+        assert final is not None
+        self.assertEqual(final.text, notice.NOTHING_SURVIVES_NOTICE)
+        self.assertEqual(final.end, "unverified")
+        self.assertEqual(final.releases, ())
+        self.assertEqual(final.sentences, ())
+        self.assertEqual(final.report.paragraphs_released, 0)
+        self.assertEqual(final.report.sentences_checked, 3)
+        self.assertEqual(final.report.source_claims, 2)
+        self.assertEqual(final.report.source_claims_shown, 0)
+        self.assertEqual(final.report.kinds, {"source_claim": 0, "user_fact": 0, "analysis": 0})
+        self.assertEqual(final.report.citations.tags, 3)
+        self.assertEqual(final.report.citations.resolved, 1)
+        self.assertEqual(final.report.citations.full + final.report.citations.short, 0)
+        self.assertEqual(final.report.checks[self.check], hold.CheckCounts(2, 0, 2))
+        self.assertEqual([entry.end for entry in final.report.entries], ["removed", "removed"])
+
+    def test_a_checked_rewrite_opens_a_closed_latch_and_other_holds_are_removed(self) -> None:
+        self.assertEqual(self.feed("Fictitious preface.\n\nFirst [SRC:9]. Second [SRC:?]."), ())
+        self.assertEqual(self.finish(), ())
+        final = self.hold.resolve({hold.Position(2, 1): self.rewrite("Corrected claim [SRC:1].")})
+        assert final is not None
+        self.assertEqual(final.end, "complete")
+        first, second = final.releases
+        self.assertEqual(first.text, "Fictitious preface.\n\n")
+        self.assertEqual(second.text, f"Corrected claim {self.full}. {notice.REMOVAL_NOTICE}")
+        self.assertEqual(final.text, first.text + second.text)
+        self.assertEqual(first.report.source_claims, 0)
+        self.assertEqual(second.report, final.report)
+        self.assertEqual(final.report.checks[self.check], hold.CheckCounts(2, 1, 1))
+        self.assertEqual(final.report.citations.tags, 2)
+        self.assertEqual(final.report.citations.full, 1)
+        self.assertEqual(final.report.source_claims_shown, 1)
+
+    def test_rewrites_use_full_forms_before_their_place_and_leave_shown_citations_intact(self) -> None:
+        hit = replace(self.hit, risk=TREATMENT)
+        self.hits = (hit,)
+        self.reader = citation.TagReader(self.hits)
+        self.hold = hold.ParagraphHold(self.hits)
+        full = citation.render_citation(hit)
+        self.feed("Before [SRC:9]. Shown [SRC:1]. After [SRC:?].")
+        (release,) = self.finish()
+        final = self.hold.resolve({
+            hold.Position(1, 1): self.rewrite("Earlier rewrite [SRC:1]."),
+            hold.Position(1, 3): self.rewrite("Later rewrite [SRC:1]."),
+        })
+        assert final is not None
+        self.assertEqual(
+            release.text, f"{notice.VERIFYING_PLACEHOLDER} Shown {full}. {notice.VERIFYING_PLACEHOLDER}",
+        )
+        self.assertEqual(final.text, f"Earlier rewrite {full}. Shown {full}. Later rewrite {self.short}.")
+        self.assertEqual(final.releases, ())
+        self.assertEqual(final.report.citations.full, 2)
+        self.assertEqual(final.report.citations.short, 1)
+        self.assertEqual(final.report.citations.tags, release.report.citations.tags)
+        self.assertEqual(final.report.citations.risk, {TREATMENT.state: 2})
+        original = release.report.citations.entries
+        self.assertEqual([entry.risk for entry in original], [None, TREATMENT.state, None])
+        # Entries stay one per original tag; the rewrites' displayed risk is in the counts above.
+        self.assertEqual(final.report.citations.entries, original)
+        self.assertEqual(final.report.checks[self.check], hold.CheckCounts(2, 2, 0))
+
+    def test_trip_discards_waiting_paragraphs_and_the_unfinished_tail(self) -> None:
+        self.assertEqual(self.feed("Fictitious held [SRC:9].\n\nAnother [SRC:1]."), ())
+        result = self.hold.trip("Fictitious refusal.", separator="\n\n")
+        self.assertEqual(result.text, "Fictitious refusal.")
+        self.assertEqual(result.end, "tripped")
+        self.assertEqual(result.report.paragraphs_released, 0)
+        self.assertEqual(result.report.citations.tags, 0)
+        self.assertEqual(result.report.sentences_checked, 0)
+        self.assertEqual(self.hold.held_sentences, ())
+
+    def test_screen_refusal_preserves_earlier_releases_from_the_same_feed(self) -> None:
+        inputs: list[str] = []
+        opening = "Fictitious opening [SRC:1].\n\n"
+        attempted = opening + f"{notice.VERIFYING_PLACEHOLDER} Fictitious second claim [SRC:1].\n\n"
+
+        def screen(text: str) -> str | None:
+            inputs.append(text)
+            return "fixture release refusal" if text == attempted else None
+
+        self.hold = hold.ParagraphHold(self.hits, screen=screen)
+        (shown,) = self.feed(opening + "Fictitious failed claim [SRC:?]. Fictitious second claim [SRC:1].\n\n"
+                             + "Fictitious later paragraph [SRC:1].\n\n")
+        self.assertEqual(inputs, [opening, attempted])
+        self.assertEqual(shown.text, f"Fictitious opening {self.full}.\n\n")
+        self.assertEqual(self.hold.refusal, "fixture release refusal")
+        self.assertEqual(self.finish(), ())
+        tripped = self.hold.trip("Fictitious refusal.", separator="\n")
+        self.assertEqual(tripped.text, shown.text + "\nFictitious refusal.")
+        self.assertEqual(tripped.report.paragraphs_released, 1)
+
+    def test_screen_withholds_a_paragraph_whose_removal_form_it_refuses(self) -> None:
+        """A trip shows released placeholders as removal notices, so that form must pass before release."""
+
+        opening = "Fictitious opening [SRC:1].\n\n"
+        removed = opening + f"{notice.REMOVAL_NOTICE} Fictitious second claim [SRC:1].\n\n"
+        self.hold = hold.ParagraphHold(
+            self.hits, screen=lambda displayed: "fixture removal refusal" if displayed == removed else None,
+        )
+        (shown,) = self.feed(opening + "Fictitious failed claim [SRC:?]. Fictitious second claim [SRC:1].\n\n")
+        self.assertEqual(self.hold.refusal, "fixture removal refusal")
+        self.assertEqual(self.hold.report.paragraphs_released, 1)
+        tripped = self.hold.trip("Fictitious refusal.", separator="\n")
+        self.assertEqual(tripped.text, shown.text + "\nFictitious refusal.")
+        self.assertNotIn(notice.REMOVAL_NOTICE, tripped.text)
+
+    def test_screen_can_refuse_the_whole_untagged_release(self) -> None:
+        text = "Fictitious opening.\n\nFictitious ending."
+        self.hold = hold.ParagraphHold(self.hits, screen=lambda displayed: "fixture refusal" if displayed == text else None)
+        self.assertEqual(self.feed(text), ())
+        self.assertEqual(self.finish(), ())
+        self.assertEqual(self.hold.refusal, "fixture refusal")
+        self.assertEqual(self.hold.report.paragraphs_released, 0)
+
+    def test_screen_refuses_resolution_with_the_rewrite_and_removal_as_displayed(self) -> None:
+        inputs: list[str] = []
+        opening = "Fictitious opening [SRC:1].\n\n"
+        rewrite = "Fictitious checked rewrite [SRC:1]."
+        attempted = opening + f"{rewrite} {notice.REMOVAL_NOTICE}\n"
+
+        def screen(text: str) -> str | None:
+            inputs.append(text)
+            return "fixture resolution refusal" if text == attempted else None
+
+        self.hold = hold.ParagraphHold(self.hits, screen=screen)
+        (first,) = self.feed(opening + "Fictitious first claim [SRC:9]. Fictitious second claim [SRC:?].\n")
+        (second,) = self.finish()
+        self.assertEqual(self.hold.report, second.report)
+        self.assertIsNone(self.hold.resolve({hold.Position(2, 1): self.rewrite(rewrite)}))
+        self.assertEqual(inputs, [
+            opening,
+            opening + f"{notice.VERIFYING_PLACEHOLDER} {notice.VERIFYING_PLACEHOLDER}\n",
+            opening + f"{notice.REMOVAL_NOTICE} {notice.REMOVAL_NOTICE}\n",
+            attempted,
+        ])
+        self.assertEqual(self.hold.refusal, "fixture resolution refusal")
+        self.assertEqual(self.hold.report, second.report)
+        tripped = self.hold.trip("Fictitious refusal.", separator="\n")
+        self.assertEqual(
+            tripped.text,
+            first.text + second.text.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE) + "\nFictitious refusal.",
+        )
+
+    def test_trip_removes_shown_placeholders_and_discards_the_checked_unreleased_tail(self) -> None:
+        (shown,) = self.feed("Shown [SRC:1]. Held [SRC:9].\n\n")
+        self.assertEqual(self.feed("Fictitious discarded claim [SRC:1].\n"), ())
+        result = self.hold.trip("Fictitious refusal.", separator="\n\n")
+        (refusal,) = result.releases
+        self.assertEqual(refusal.text, "\n\nFictitious refusal.")
+        self.assertEqual(refusal.report, shown.report)
+        self.assertEqual(result.text, shown.text.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE) + refusal.text)
+        self.assertEqual(result.report.paragraphs_released, 1)
+        self.assertEqual(result.report.sentences_checked, 2)
+        self.assertEqual(result.report.citations.tags, 2)
+        self.assertEqual(result.report.checks[self.check], hold.CheckCounts(1, 0, 1))
+
+    def test_bounded_entries_preserve_counts_positions_and_redact_original_text(self) -> None:
+        limit = hold.HOLD_ENTRY_LIMIT
+        sentinel = "Fictitious confidential sentence"
+        self.feed(f"{sentinel} [SRC:concealed wording].\n" * (limit + 1))
+        self.assertEqual(self.finish(), ())
+        final = self.hold.resolve()
+        assert final is not None
+        self.assertEqual(final.report.sentences_checked, limit + 1)
+        self.assertEqual(final.report.checks[self.check], hold.CheckCounts(limit + 1, 0, limit + 1))
+        self.assertTrue(final.report.entries_truncated)
+        self.assertEqual(
+            tuple(entry.position for entry in final.report.entries),
+            tuple(hold.Position(1, sentence) for sentence in range(1, limit + 1)),
+        )
+        for record in (final, final.report, self.hold.held_sentences):
+            self.assertNotIn(sentinel, repr(record))
+            self.assertNotIn("concealed wording", repr(record))
+        for field in ("sentences_checked", "source_claims"):
+            with self.assertRaises(FrozenInstanceError):
+                setattr(final.report, field, 0)
+
+    def test_unsupported_release_unit_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unsupported release_unit"):
+            hold.ParagraphHold(self.hits, dict(RESEARCH_CONFIG, release_unit="fictitious_unit"))
+
+    def test_analysis_removal_waits_for_the_latch_and_records_one_reason_at_every_split(self) -> None:
+        broken = "The fictitious log gave $1,725 and cited Rule 77.\n\n"
+        passed = "The passage supports this [SRC:1].\n\n"
+        removal = notice.REMOVAL_NOTICE + "\n\n"
+        expected_entry = hold.HoldEntry(hold.Position(1, 1), "analysis_rule", "figure", (), (), "removed")
+        for offset in range(len(broken) + 1):
+            with self.subTest(offset=offset):
+                screened: list[str] = []
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, screen=screened.append)
+                self.assertEqual(self.feed(broken[:offset]) + self.feed(broken[offset:]), ())
+                self.assertEqual(screened, [])
+                self.assertEqual(self.hold.held_sentences, ())
+                self.assertEqual(self.hold.report.checks["analysis_rule"], hold.CheckCounts(0, 0, 0))
+
+                first, second = self.feed(passed)
+                self.assertEqual(screened, [removal + passed])
+                self.assertEqual(first.text, removal)
+                self.assertEqual(first.report.entries, (expected_entry,))
+                self.assertEqual(first.report.checks["analysis_rule"], hold.CheckCounts(0, 0, 1))
+                self.assertEqual(first.report.kind_rule, kinds.KIND_RULE)
+                self.assertEqual(first.report.kinds, {"source_claim": 0, "user_fact": 0, "analysis": 1})
+                self.assertEqual(second.report.kinds, {"source_claim": 1, "user_fact": 0, "analysis": 1})
+                self.assertEqual(self.hold.held_sentences, ())
+                self.assertEqual(self.finish(), ())
+                final = self.hold.resolve()
+                assert final is not None
+                self.assertEqual((final.text, final.end, final.report), (first.text + second.text, "complete", second.report))
+
+    def test_untagged_answer_releases_whole_with_its_immediate_removals(self) -> None:
+        reasoning = "That might explain the delay.\n\n"
+        screened: list[str] = []
+        self.hold = hold.ParagraphHold(self.hits, screen=screened.append)
+        self.assertEqual(self.feed(reasoning + "There were 19 unused lanterns."), ())
+        (release,) = self.finish()
+        expected = reasoning + notice.REMOVAL_NOTICE
+        self.assertEqual(screened, [expected])
+        self.assertEqual(release.text, expected)
+        self.assertEqual(release.report.kinds, {"source_claim": 0, "user_fact": 0, "analysis": 2})
+        self.assertEqual(self.hold.held_sentences, ())
+        self.assertEqual(self.hold.resolve(), hold.HoldResult(expected, "complete", release.report, sentences=release.sentences))
+
+    def test_the_users_abbreviated_date_passes_whole_as_one_sentence(self) -> None:
+        answer = "The hearing was Jan. 3."
+        self.hold = hold.ParagraphHold(self.hits, user_details=kinds.read_user_details(answer))
+        self.assertEqual(self.feed(answer), ())
+        (release,) = self.finish()
+        self.assertEqual(release.text, answer)
+        self.assertEqual(release.report.kinds, {"source_claim": 0, "user_fact": 1, "analysis": 0})
+        self.assertEqual(release.report.sentences_checked, 1)
+        self.assertEqual(self.hold.held_sentences, ())
+
+    def test_partial_user_fact_is_held_and_can_be_rewritten_with_or_without_a_tag(self) -> None:
+        figure = "14 days"
+        fact = f"I waited {figure} and paid $750."
+        repeated = f"The delay was {figure}.\n\n"
+        self.hold = hold.ParagraphHold(self.hits, user_details=kinds.read_user_details(f"I waited {figure}."))
+        self.assertEqual(self.feed(fact + "\n\n" + repeated), ())
+        (pending,) = self.hold.held_sentences
+        start = fact.index(figure)
+        self.assertEqual(pending.kind, "user_fact")
+        self.assertEqual(pending.matched_spans, ((start, start + len(figure)),))
+        self.assertEqual(pending.failures, {"user_fact": (hold.CheckFailure("figure", ()),)})
+        self.assertTrue(self.hold.check_rewrite(repeated, held=pending)[1])
+
+        first, second, third = self.feed("The passage supports this [SRC:1].\n\n")
+        self.assertEqual(first.text, notice.VERIFYING_PLACEHOLDER + "\n\n")
+        self.assertEqual(second.text, repeated)
+        self.assertEqual(third.report.kinds, {"source_claim": 1, "user_fact": 2, "analysis": 0})
+        self.assertEqual(third.report.checks["user_fact"], hold.CheckCounts(1, 0, 0))
+        self.assertEqual(self.finish(), ())
+
+        removed = self.hold.resolve()
+        assert removed is not None
+        self.assertEqual(removed.text, notice.REMOVAL_NOTICE + "\n\n" + second.text + third.text)
+        self.assertEqual(removed.report.checks["user_fact"], hold.CheckCounts(1, 0, 1))
+        self.assertEqual(removed.report.kinds, third.report.kinds)
+
+        rewrite, accepted = self.hold.check_rewrite("That might explain the delay. The passage agrees [SRC:1].", held=pending)
+        self.assertTrue(accepted)
+        rewritten = self.hold.resolve({pending.sentence.position: rewrite})
+        assert rewritten is not None
+        self.assertEqual(
+            rewritten.text, f"That might explain the delay. The passage agrees {self.full}.\n\n" + second.text + third.text,
+        )
+        self.assertEqual(rewritten.report.kinds, {"source_claim": 2, "user_fact": 1, "analysis": 1})
+        self.assertEqual(rewritten.report.checks["user_fact"], hold.CheckCounts(1, 1, 0))
+
+    def test_untagged_answer_with_a_held_user_fact_releases_each_paragraph_at_resolution(self) -> None:
+        question = "I waited 14 days."
+        opening = "Here is what the fictitious log says.\n\n"
+        original = opening + "I waited 14 days and paid $719."
+        cases = (
+            ("matched detail", question, question),
+            ("reasoning alone", "That might explain the delay.", "That might explain the delay."),
+            ("resolved tag", "The ledger records the delay [SRC:1].", f"The ledger records the delay {self.full}."),
+            ("analysis break", question + " The charge was $695.", None),
+            ("failed tag", "The ledger records the delay [SRC:9].", None),
+            ("empty text", "", None),
+            ("whitespace", " \t\n ", None),
+        )
+        for label, text, expected in cases:
+            with self.subTest(case=label):
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, user_details=kinds.read_user_details(question))
+                self.assertEqual(self.feed(original), ())
+                self.assertEqual(self.finish(), ())
+                (pending,) = self.hold.held_sentences
+                position = pending.sentence.position
+                pieces, accepted = self.hold.check_rewrite(text, held=pending)
+                self.assertEqual(accepted, expected is not None)
+                if expected is None and text.strip():
+                    with self.assertRaisesRegex(ValueError, "rewrite that did not pass the gate"):
+                        self.hold.resolve({position: pieces})
+                    final = self.hold.resolve({position: None})
+                else:
+                    final = self.hold.resolve({position: pieces})
+                assert final is not None
+                shown = expected if expected is not None else notice.REMOVAL_NOTICE
+                self.assertEqual((final.end, final.text), ("complete", opening + shown))
+                self.assertEqual([release.text for release in final.releases], [opening, shown])
+                self.assertEqual(final.report.checks["user_fact"], hold.CheckCounts(1, int(accepted), int(not accepted)))
+                (entry,) = final.report.entries
+                self.assertEqual(entry.end, "repaired" if accepted else "removed")
+
+    def test_an_untagged_user_fact_rewrite_cannot_save_an_answer_with_only_failed_source_claims(self) -> None:
+        question = "I waited 14 days."
+        self.hold = hold.ParagraphHold(self.hits, user_details=kinds.read_user_details(question))
+        self.assertEqual(self.feed("The ledger was missing [SRC:9].\n\nI waited 14 days and paid $719."), ())
+        self.assertEqual(self.finish(), ())
+        claim, fact = self.hold.held_sentences
+
+        pieces, passes = self.hold.check_rewrite(question, held=claim)
+        self.assertFalse(passes)
+        with self.assertRaisesRegex(ValueError, "rewrite that did not pass the gate"):
+            self.hold.resolve({claim.sentence.position: pieces})
+        pieces, passes = self.hold.check_rewrite(question, held=fact)
+        self.assertTrue(passes)
+        final = self.hold.resolve({fact.sentence.position: pieces})
+        assert final is not None
+        self.assertEqual((final.end, final.text, final.releases, final.sentences), (
+            "unverified", notice.NOTHING_SURVIVES_NOTICE, (), (),
+        ))
+
+    def test_a_trip_keeps_released_removals_and_drops_the_unreleased_paragraph(self) -> None:
+        self.hold = hold.ParagraphHold(self.hits, user_details=kinds.read_user_details("I waited 14 days."))
+        (first,) = self.feed("Supported [SRC:1].\n\n")
+        (second,) = self.feed("The log had 19 entries. I waited 14 days and paid $750.\n\n")
+        self.assertEqual(second.text, f"{notice.REMOVAL_NOTICE} {notice.VERIFYING_PLACEHOLDER}\n\n")
+        self.assertEqual(self.feed("The log had 27 entries.\n"), ())
+        tripped = self.hold.trip("Fictitious refusal.", separator="\n")
+        self.assertEqual(tripped.text, first.text + f"{notice.REMOVAL_NOTICE} {notice.REMOVAL_NOTICE}\n\n\nFictitious refusal.")
+        self.assertEqual(tripped.report.checks["analysis_rule"], hold.CheckCounts(0, 0, 1))
+        self.assertEqual(tripped.report.checks["user_fact"], hold.CheckCounts(1, 0, 1))
+        self.assertEqual(tripped.report.kinds, {"source_claim": 1, "user_fact": 1, "analysis": 1})
+
+    def test_invented_quotation_is_removed_across_lines_and_state_resets_at_a_paragraph(self) -> None:
+        reasoning = "That might explain the delay."
+        removal = notice.REMOVAL_NOTICE
+        self.assertEqual(self.feed(
+            'The note read “The harbor closed.\nThe beacon stayed lit.” ' + reasoning + "\n\n"
+            'The log read "The watch ended.\n\n' + reasoning,
+        ), ())
+        (release,) = self.finish()
+        expected = f'“{removal}\n{removal}” {reasoning}\n\n"{removal}\n\n{reasoning}'
+        self.assertEqual(release.text, expected)
+        self.assertEqual(release.report.checks["analysis_rule"], hold.CheckCounts(0, 0, 3))
+        self.assertEqual(tuple(entry.reason for entry in release.report.entries), ("quotation",) * 3)
+        self.assertEqual(self.hold.resolve(), hold.HoldResult(expected, "complete", release.report, sentences=release.sentences))
+
+    def test_held_notice_preserves_opening_and_closing_marks_in_both_screened_forms(self) -> None:
+        question = "I waited 14 days. The watch ended. The beacon stayed lit. The passage continued."
+        reasoning = "That might explain the delay."
+        opening = "The passage says [SRC:1].\n\n"
+        for source, displayed in (
+            (
+                "After 14 days the note read “The watch ended and the lantern broke.\nThe passage continued.” " + reasoning,
+                "“{}\nThe passage continued.” " + reasoning,
+            ),
+            (
+                'The note read "The watch ended.\nThe beacon stayed lit" and I paid $750. ' + reasoning,
+                'The note read "The watch ended.\n{}" ' + reasoning,
+            ),
+            (
+                "The failed passage read “The watch ended [SRC:9].\nThe passage continued.” " + reasoning,
+                "“{}\nThe passage continued.” " + reasoning,
+            ),
+        ):
+            with self.subTest(source=source):
+                screened: list[str] = []
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, user_details=kinds.read_user_details(question), screen=screened.append)
+                (first,) = self.feed(opening)
+                self.assertEqual(self.feed(source), ())
+                (release,) = self.finish()
+                (held,) = self.hold.held_sentences
+                self.assertEqual(release.text, displayed.format(notice.VERIFYING_PLACEHOLDER))
+                self.assertEqual(screened, [
+                    opening, opening + displayed.format(notice.VERIFYING_PLACEHOLDER),
+                    opening + displayed.format(notice.REMOVAL_NOTICE),
+                ])
+                self.assertNotIn("quote_mark", repr(held))
+                final = self.hold.resolve()
+                assert final is not None
+                self.assertEqual(screened[-1], opening + displayed.format(notice.REMOVAL_NOTICE))
+                self.assertEqual(final.text, first.text + displayed.format(notice.REMOVAL_NOTICE))
+                self.assertEqual(final.report.kinds["analysis"], 1)
+                tripped = self.hold.trip("Fictitious refusal.", separator="\n")
+                self.assertEqual(tripped.text, final.text + "\nFictitious refusal.")
+
+    def test_tagged_rewrite_must_preserve_the_held_sentences_quotation_boundary(self) -> None:
+        self.hold = hold.ParagraphHold(self.hits, user_details=kinds.read_user_details("I waited 14 days. The watch ended."))
+        self.feed('After 14 days the note said “The lantern broke.\nThe watch ended.”')
+        self.finish()
+        (held,) = self.hold.held_sentences
+        for text, passes in (
+            ("The passage supports this [SRC:1].", False),
+            ("The passage supports this [SRC:1].\nThe note said “The watch ended.", True),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.hold.check_rewrite(text, held=held)[1], passes)
+
+    def test_a_rewrite_inside_an_open_quotation_reads_the_untagged_part_as_quoted(self) -> None:
+        stated = "The watch ended."
+        self.hold = hold.ParagraphHold(self.hits, user_details=kinds.read_user_details(stated))
+        self.feed('The note said “The watch ended.\nThe next line [SRC:9].\nThe watch ended.”')
+        self.finish()
+        (held,) = self.hold.held_sentences
+        for text, passes in (
+            (stated + " The passage supports this [SRC:1].", True),
+            ("The beacon disappeared. The passage supports this [SRC:1].", False),
+            ("The passage supports this [SRC:1].”", False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.hold.check_rewrite(text, held=held)[1], passes)
+
+    def test_untagged_user_fact_rewrite_keeps_the_closing_quote(self) -> None:
+        self.hold = hold.ParagraphHold(self.hits, user_details=kinds.read_user_details("The watch ended."))
+        self.feed('The note began “The watch ended.\nThe watch ended” and I paid $719. That might help.')
+        self.finish()
+        (held,) = self.hold.held_sentences
+        self.assertEqual(held.kind, "user_fact")
+        self.assertFalse(self.hold.check_rewrite("The watch ended.", held=held)[1])
+        pieces, passes = self.hold.check_rewrite("The watch ended”.", held=held)
+        self.assertTrue(passes)
+        final = self.hold.resolve({held.sentence.position: pieces})
+        assert final is not None
+        self.assertEqual(final.text, 'The note began “The watch ended.\nThe watch ended”. That might help.')
+
+    def test_analysis_marker_accepts_only_on(self) -> None:
+        for config in (
+            dict(RESEARCH_CONFIG, analysis_marker="off"),
+            {key: value for key, value in RESEARCH_CONFIG.items() if key != "analysis_marker"},
+        ):
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "unsupported analysis_marker"):
+                hold.ParagraphHold(self.hits, config)
+
+    def test_release_and_terminal_spans_follow_rendered_text_and_a_two_sentence_rewrite(self) -> None:
+        figure = "14 days"
+        fact = f"The sign 🪧 confirms {figure}."
+        question = f"The log says {figure}."
+        self.hold = hold.ParagraphHold(self.hits, user_details=kinds.read_user_details(question))
+        source = f"The passage agrees {self.full}."
+        rewritten_source = f"The next passage agrees {self.short}."
+        placeholder, removed = notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE
+
+        first, second = self.feed(
+            f"  The passage agrees [SRC:1].\n\n{fact} After {figure}, I paid $600. I paid a penalty of $900.\n\n",
+        )
+        self.assertEqual(first.text, f"  {source}\n\n")
+        self.assertEqual(second.text, f"{fact} {placeholder} {removed}\n\n")
+        self.assertEqual(self.finish(), ())
+        (held,) = self.hold.held_sentences
+        rewrite, passes = self.hold.check_rewrite(f"\n  The next passage agrees [SRC:1].\n\n  {fact} \n\n", held=held)
+        self.assertTrue(passes)
+        final = self.hold.resolve({held.sentence.position: rewrite})
+        assert final is not None
+        self.assertEqual(final.text, f"{first.text}{fact} {rewritten_source}\n\n  {fact} {removed}\n\n")
+
+        source_span = (source, "source_claim", "sentence", ())
+        fact_span = (fact, "user_fact", "sentence", (figure,))
+        held_span = (placeholder, "user_fact", "placeholder", ())
+        analysis_removal = (removed, "analysis", "removed", ())
+        for rendered, snippets in (
+            (first, (source_span,)),
+            (second, (fact_span, held_span, analysis_removal)),
+            (final, (source_span, fact_span, (rewritten_source, "source_claim", "sentence", ()), fact_span, analysis_removal)),
+        ):
+            with self.subTest(text=rendered.text):
+                self.assertEqual(len(rendered.sentences), len(snippets))
+                previous_end = 0
+                for span, (snippet, kind, shown, details) in zip(rendered.sentences, snippets, strict=True):
+                    start = rendered.text.index(snippet, previous_end)
+                    end = start + len(snippet)
+                    pairs = []
+                    for detail in details:
+                        at = rendered.text.index(detail, start, end)
+                        pairs.append((at, at + len(detail)))
+                    self.assertEqual(
+                        (span.start, span.end, span.kind, span.shown, span.details), (start, end, kind, shown, tuple(pairs)),
+                    )
+                    self.assertTrue(previous_end <= span.start < span.end <= len(rendered.text))
+                    previous_end = end
+                self.assertNotIn(fact, repr(rendered))
+                self.assertNotIn(figure, repr(rendered.sentences))
+
+        tripped = self.hold.trip("Fictitious refusal.", separator="\n")
+        (refusal,) = tripped.releases
+        self.assertEqual(refusal.sentences, ())
+        pending = tripped.sentences[-2]
+        self.assertEqual((pending.kind, pending.shown, pending.details), ("user_fact", "removed", ()))
+        self.assertEqual(tripped.text[pending.start:pending.end], removed)
+        self.assertLessEqual(tripped.sentences[-1].end, len(tripped.text) - len(refusal.text))
+
+class QuotationHold(unittest.TestCase):
+    def setUp(self) -> None:
+        self.pier = "The fictitious pier opened. The lantern stayed lit."
+        self.flag = "violet"
+        first = fictitious_hit()
+        second = replace(first, number=2, chunk_id="fixture-ferry-chunk", doc_id="fixture-ferry-doc")
+        self.hits = tuple(
+            replace(hit, span=citation.CanonicalSpan(hit.chunk_id, hit.doc_id, 0, len(text), text))
+            for hit, text in (
+                (first, self.pier), (second, f"The imaginary ferry carried a {self.flag} flag."),
+            )
+        )
+
+    def finish_draft(self, *parts: str) -> tuple[hold.ParagraphHold[object], tuple[hold.Release, ...]]:
+        reader = citation.TagReader(self.hits)
+        paragraph_hold = hold.ParagraphHold[object](self.hits)
+        releases = [release for part in parts for release in paragraph_hold.feed(reader.feed(part))]
+        releases.extend(paragraph_hold.feed(reader.finish()))
+        releases.extend(paragraph_hold.finish())
+        return paragraph_hold, tuple(releases)
+
+    def test_a_rewrite_must_keep_the_failed_words_quoted_and_supported(self) -> None:
+        first, second = self.hits
+        pier_quote = self.pier.split(".", 1)[0]
+        first_claim = f"The keeper wrote “{pier_quote}” [SRC:1]"
+        last_quote = f"“{self.flag}”"
+        draft = f"{first_claim} and used {self.flag} to describe {last_quote} [SRC:1]."
+        retagged = draft.removesuffix("[SRC:1].") + "[SRC:2]."
+        opening = "The fictitious register begins here"
+        rendered_opening = f"{opening} {citation.render_citation(first)}. "
+        rendered_repair = (
+            f"The keeper wrote “{pier_quote}” {citation.render_citation(first, short=True)} and used {self.flag} "
+            f"to describe {last_quote} {citation.render_citation(second)}."
+        )
+        position = hold.Position(1, 2)
+        entry = hold.HoldEntry(position, "quote_verbatim", "in_other_passage", (1,), (first.chunk_id,), None, ordinal=2)
+        tally = {"read": 2, "passed": 1, "in_other_passage": 1}
+
+        for case, rewrite, repaired in (
+            ("still unsupported", retagged.replace(last_quote, "“a fictitious violet pennant”"), False),
+            ("all marks dropped", draft.replace("“", "").replace("”", ""), False),
+            ("only the failed quotation loses its marks", draft.replace(last_quote, self.flag), False),
+            ("only the tag changes", retagged, True),
+        ):
+            with self.subTest(rewrite=case):
+                paragraph_hold, (release,) = self.finish_draft(f"{opening} [SRC:1]. {draft}")
+                self.assertEqual(release.text, rendered_opening + notice.VERIFYING_PLACEHOLDER)
+                self.assertEqual(release.report.entries, (entry,))
+                self.assertEqual(release.report.sentences, hold.CheckCounts(1, 0, 0))
+                (held,) = paragraph_hold.held_sentences
+                pieces, passes = paragraph_hold.check_rewrite(rewrite, held=held)
+                self.assertEqual(passes, repaired)
+                final = paragraph_hold.resolve({position: pieces if passes else None})
+                assert final is not None
+                self.assertEqual(final.text, rendered_opening + (rendered_repair if repaired else notice.REMOVAL_NOTICE))
+                self.assertEqual(final.report.entries, (replace(entry, end="repaired" if repaired else "removed"),))
+                counts = hold.CheckCounts(1, int(repaired), int(not repaired))
+                self.assertEqual(final.report.sentences, counts)
+                self.assertEqual(final.report.checks["quote_verbatim"], counts)
+                for report in (release.report, final.report):
+                    self.assertEqual({word: count for word, count in report.tallies["quote_verbatim"].items() if count}, tally)
+                for record in (held, release, final, final.report):
+                    self.assertNotIn(self.flag, repr(record))
+
+    def test_a_multi_sentence_quotation_is_checked_as_one_sentence(self) -> None:
+        first, _ = self.hits
+        beginning, ending = self.pier.split(". ", 1)
+        tail = "The fictitious entry ends here."
+        paragraph_hold, (release,) = self.finish_draft(
+            f"The keeper wrote “{beginning}.", f" {ending}” [SRC:1] {tail}",
+        )
+        self.assertEqual(release.text, f"The keeper wrote “{self.pier}” {citation.render_citation(first)} {tail}")
+        self.assertEqual(release.report.sentences_checked, 2)
+        self.assertEqual(release.report.source_claims_shown, 1)
+        self.assertEqual(release.report.entries, ())
+        self.assertEqual(
+            {word: count for word, count in release.report.tallies["quote_verbatim"].items() if count},
+            {"read": 1, "passed": 1},
+        )
+        self.assertEqual(paragraph_hold.held_sentences, ())
+
+    def test_closing_an_unclosed_quotation_passes_unless_a_later_sentence_read_it_open(self) -> None:
+        pier_quote = self.pier.split(".", 1)[0]
+        held_claim = f'The keeper wrote "{pier_quote} [SRC:1].'
+        rewrite = f'The keeper wrote "{pier_quote}" [SRC:1].'
+        later = "The keeper may have erred here."
+
+        for case, draft, repaired in (
+            ("the paragraph's last sentence", held_claim, True),
+            ("a later sentence read inside the open quotation", f"{held_claim} {later}", False),
+            ("a later paragraph", f"{held_claim}\n\n{later}", True),
+        ):
+            with self.subTest(draft=case):
+                paragraph_hold, _ = self.finish_draft(draft)
+                held = next(checked for checked in paragraph_hold.held_sentences if "quote_verbatim" in checked.failures)
+                self.assertEqual(held.failures["quote_verbatim"][0].reason, "unclosed")
+                _, passes = paragraph_hold.check_rewrite(rewrite, held=held)
+                self.assertEqual(passes, repaired)
+
+    def test_a_failed_quotation_without_literal_words_still_binds_the_rewrite(self) -> None:
+        pier_quote = self.pier.split(".", 1)[0]
+        lantern_quote = self.pier.split(". ", 1)[1].removesuffix(".")
+        bracketed = f"The keeper wrote “{pier_quote}” and “[a fictitious harbor]” [SRC:1]."
+        stray = "The keeper wrote that the fictitious pier closed” [SRC:1]."
+
+        for case, draft, rewrite, repaired in (
+            ("bracketed words left as prose", bracketed, f"The keeper wrote “{pier_quote}” and a fictitious harbor [SRC:1].", False),
+            ("bracketed quotation dropped", bracketed, f"The keeper wrote “{pier_quote}” [SRC:1].", True),
+            ("stray mark's words left as prose", stray,
+             f"The keeper wrote that the fictitious pier closed and “{lantern_quote}” [SRC:1].", False),
+            ("stray mark's words replaced", stray, f"The keeper wrote that “{pier_quote}” [SRC:1].", True),
+            ("bracketed words left as prose between two cited quotations", bracketed,
+             f'The keeper wrote "{pier_quote}" [SRC:1] meant a fictitious harbor and ". . . {lantern_quote}" [SRC:1].',
+             False),
+            ("bracketed words left as prose across a line of the rewrite", bracketed,
+             f'In [SRC:1], the keeper wrote "{pier_quote}".\n'
+             f'The keeper meant a fictitious harbor and ". . . {lantern_quote}" [SRC:1].',
+             False),
+            ("bracketed words left as prose broken by a line", bracketed,
+             f'The keeper meant a fictitious\nharbor and "{pier_quote}" [SRC:1].', False),
+            ("stray mark's words after a passing quotation left as prose",
+             f"The keeper wrote “{pier_quote}” and a fictitious harbor” [SRC:1].",
+             f"The keeper wrote “{pier_quote}” and a fictitious harbor [SRC:1].", False),
+        ):
+            with self.subTest(rewrite=case):
+                paragraph_hold, _ = self.finish_draft(draft)
+                (held,) = paragraph_hold.held_sentences
+                self.assertIn("quote_verbatim", held.failures)
+                _, passes = paragraph_hold.check_rewrite(rewrite, held=held)
+                self.assertEqual(passes, repaired)

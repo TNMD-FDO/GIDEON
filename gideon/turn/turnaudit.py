@@ -13,9 +13,12 @@ def _gate_counts(report: Mapping[str, object] | None) -> dict[str, object] | Non
     if report is None:
         return None
     resolution = cast(Mapping[str, object], report["tag_resolution"])
+    hold = cast(Mapping[str, object], report["hold"])
+    sentences = cast(Mapping[str, object], hold["sentences"])
     return {
         "citation_format": report["citation_format"],
         **{key: resolution[key] for key in ("tags", "resolved", "unresolved", "malformed")},
+        **{key: sentences[key] for key in ("held", "repaired", "removed")},
     }
 
 

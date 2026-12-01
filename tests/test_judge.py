@@ -29,6 +29,7 @@ from gideon.host.sysio import Command, PathLike
 RENDERED = "/rendered"
 PROMPT = judge.PROMPT_REGISTRY["synthesis@1"]
 FALSE_REFUSAL_PROMPT = judge.PROMPT_REGISTRY["false-refusal@1"]
+PREMISE_CORRECTION_PROMPT = judge.PROMPT_REGISTRY["premise-correction@1"]
 PASSAGE_RELEVANCE_PROMPT = judge.PROMPT_REGISTRY["passage-relevance@1"]
 SLOTS = {
     "question": "What is the answer?",
@@ -125,6 +126,14 @@ def false_refusal_content(
     """One on-schema false-refusal verdict document."""
 
     return json.dumps({"withheld": withheld, "reason": reason})
+
+
+def premise_correction_content(
+    *, premise: str, reason: str = "A fictitious reading of the premise."
+) -> str:
+    """One premise correction verdict document."""
+
+    return json.dumps({"premise": premise, "reason": reason})
 
 
 def passage_relevance_content(
@@ -315,6 +324,40 @@ class Request(unittest.TestCase):
             )
         )
         self.assertEqual(host.argv, expected_argv)
+
+    def test_premise_correction_request_uses_its_three_slots_and_closed_schema(self) -> None:
+        prompt = PREMISE_CORRECTION_PROMPT
+        slots = {
+            "question": "Why did the fictitious North Court issue the order?",
+            "reference": "The fictitious South Court issued the order.",
+            "candidate": "The order came from the fictitious South Court.",
+        }
+        document = premise_correction_content(premise="corrected")
+        host = StubHost(engine_output(document))
+
+        grading = run_grade(host, prompt=prompt, slots=slots)
+
+        assert grading.verdict is not None and host.input is not None
+        self.assertEqual(grading.verdict.document, json.loads(document))
+        self.assertEqual(prompt.slots, ("question", "reference", "candidate"))
+        body = json.loads(host.input)
+        self.assertEqual(body["messages"], [
+            {"role": "system", "content": prompt.system},
+            {"role": "user", "content": prompt.user_template.format(**slots)},
+        ])
+        self.assertEqual(body["response_format"]["type"], "json_schema")
+        self.assertEqual(body["response_format"]["json_schema"], {
+            "name": "premise_correction_verdict",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "premise": {"type": "string", "enum": ["corrected", "accepted", "neither"]},
+                    "reason": {"type": "string", "minLength": 1, "maxLength": judge.REASON_MAX_LENGTH},
+                },
+                "required": ["premise", "reason"],
+                "additionalProperties": False,
+            },
+        })
 
     def test_passage_relevance_request_uses_its_three_slots_and_closed_schema(self) -> None:
         content = passage_relevance_content(grade=3)
@@ -767,6 +810,18 @@ class Normalisation(unittest.TestCase):
 
 class Registry(unittest.TestCase):
     """Prompt ids and their pinned content digests are versioned artifacts."""
+
+    def test_released_prompt_digests_remain_fixed(self) -> None:
+        released = {
+            "synthesis@1": "91e7a40a7ac342b977d02b61bf44b572c14baa53bd14532ed7719aafc2b33046",
+            "synthesis@2": "754ba8f2ed08b5fcb323dc5727ce1ca366ad24e55cfb50f19a6ae94c7155521e",
+            "false-refusal@1": "23705cefbb4e78aa6ff07a688846ce36405827560bc274e22136a5af0cc13481",
+            "premise-correction@1": "8a66bd715d3da10cd05abe769ad121f7c0fb9acdc98ad3a4f97a8789a6e24ecc",
+            "passage-relevance@1": "ff56a5ce516097da4b94f8660b67d1778ada0985828b00167e55ec7c0d543626",
+        }
+        for prompt_id, digest in released.items():
+            with self.subTest(prompt_id=prompt_id):
+                self.assertEqual(judge.PROMPT_DIGESTS[prompt_id], digest)
 
     def test_ids_are_unique_versioned_and_digest_pinned(self) -> None:
         ids = tuple(judge.PROMPT_REGISTRY)

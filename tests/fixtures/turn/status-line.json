@@ -1,0 +1,75 @@
+{
+  "retrieve_defaults": {
+    "lockfiles": ["corpus-2099-01-01"],
+    "named_courts": [],
+    "out_of_corpus_courts": [],
+    "out_of_corpus_object_count": 0,
+    "fallback": false,
+    "passage_count": 1,
+    "budget_emptied": false
+  },
+  "retrieve": {
+    "one label and one passage with no stated scope": {
+      "facts": {},
+      "expected": "Searched corpus-2099-01-01 · 1 passage"
+    },
+    "several labels and passages": {
+      "facts": {"lockfiles": ["corpus-2099-02-01", "corpus-2099-01-01"], "passage_count": 3},
+      "expected": "Searched corpus-2099-02-01, corpus-2099-01-01 · 3 passages"
+    },
+    "one named court": {
+      "facts": {"named_courts": ["Western Court of Example"]},
+      "expected": "Searched corpus-2099-01-01 · limited to Western Court of Example · 1 passage"
+    },
+    "several named courts": {
+      "facts": {"named_courts": ["Western Court of Example", "Eastern Court of Example"]},
+      "expected": "Searched corpus-2099-01-01 · limited to Western Court of Example, Eastern Court of Example · 1 passage"
+    },
+    "a court named twice": {
+      "facts": {"named_courts": ["Western Court of Example", "Eastern Court of Example", "Western Court of Example"]},
+      "expected": "Searched corpus-2099-01-01 · limited to Western Court of Example, Eastern Court of Example · 1 passage"
+    },
+    "an installed court and an outside court": {
+      "facts": {
+        "named_courts": ["Western Court of Example", "Northern Court of Example"],
+        "out_of_corpus_courts": ["Northern Court of Example"]
+      },
+      "expected": "Searched corpus-2099-01-01 · limited to Western Court of Example, Northern Court of Example · Northern Court of Example is outside the corpus · 1 passage"
+    },
+    "only an outside court and one missing reference": {
+      "facts": {
+        "named_courts": ["Northern Court of Example"],
+        "out_of_corpus_courts": ["Northern Court of Example"],
+        "out_of_corpus_object_count": 1
+      },
+      "expected": "Searched corpus-2099-01-01 · limited to Northern Court of Example · Northern Court of Example is outside the corpus · 1 reference not found · 1 passage"
+    },
+    "all pieces in order with several missing references": {
+      "facts": {
+        "lockfiles": ["corpus-2099-02-01", "corpus-2099-01-01"],
+        "named_courts": ["Western Court of Example", "Northern Court of Example", "Southern Court of Example"],
+        "out_of_corpus_courts": ["Northern Court of Example", "Southern Court of Example"],
+        "out_of_corpus_object_count": 2,
+        "fallback": true,
+        "passage_count": 3
+      },
+      "expected": "Searched corpus-2099-02-01, corpus-2099-01-01 · limited to Western Court of Example, Northern Court of Example, Southern Court of Example · Northern Court of Example is outside the corpus · Southern Court of Example is outside the corpus · 2 references not found · search plan failed, searched as written · 3 passages"
+    },
+    "none met the floor": {
+      "facts": {"passage_count": 0},
+      "expected": "Searched corpus-2099-01-01 · no passage met the bar"
+    },
+    "the budget emptied the final set": {
+      "facts": {"passage_count": 0, "budget_emptied": true},
+      "expected": "Searched corpus-2099-01-01 · the passages found were too long to use"
+    }
+  },
+  "generate": {
+    "one passage": {"count": 1, "expected": "Writing the answer from 1 passage"},
+    "several passages": {"count": 3, "expected": "Writing the answer from 3 passages"}
+  },
+  "repair": {
+    "one sentence": {"count": 1, "expected": "Rewriting 1 sentence Legal could not confirm"},
+    "several sentences": {"count": 3, "expected": "Rewriting 3 sentences Legal could not confirm"}
+  }
+}

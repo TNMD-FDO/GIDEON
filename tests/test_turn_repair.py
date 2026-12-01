@@ -1,0 +1,300 @@
+"""Exercise the one repair call and the whole-answer verification before release."""
+
+import json
+import unittest
+from collections.abc import Mapping
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import patch
+
+import httpx
+from test_api_completions import FixtureStream, GatedStream
+from test_api_judged import SEED_DIR, seed_cases
+from test_turn_citation import fictitious_hit
+from test_turn_legs import FIXTURES, turn_fixture
+
+from gideon import guardrail
+from gideon.api.settings import Settings
+from gideon.api.upstream import EngineClient
+from gideon.turn import notice, repair
+from gideon.turn.answer import LEGAL_BRANCH, TokenUsage
+from gideon.turn.citation import TagReader, render_citation
+from gideon.turn.generator import GeneratorSampling
+from gideon.turn.history import HistoryEntry
+from gideon.turn.hold import ParagraphHold
+from gideon.turn.kinds import UserDetails, read_user_details
+from gideon.turn.research import REPAIR_THINKING, RESEARCH_CONFIG
+
+QUESTION = "What did the fictitious harbor board require?"
+CHAT_ID = "fixture-repair-chat"
+HELD = "The fictitious violet ledger was misplaced [SRC:?]."
+SAMPLING = GeneratorSampling("fixture-sampling", {"temperature": 0.75, "top_k": 11, "top_p": 0.84, "min_p": 0.06})
+
+
+class TurnRepair(unittest.IsolatedAsyncioTestCase):
+    """Run the repair protocol against fictitious engine replies."""
+
+    def setUp(self) -> None:
+        self.raw_reply = (FIXTURES / "repair-completion.json").read_bytes()
+        self.fixture = json.loads(self.raw_reply)
+        self.model: str = self.fixture["model"]
+        self.rewrites: list[dict[str, Any]] = json.loads(self.fixture["choices"][0]["message"]["content"])["rewrites"]
+        self.prompt = turn_fixture("repair-prompt.json")
+        legal = turn_fixture("legal-prompt.json")
+        self.messages: list[dict[str, str]] = legal["messages"]
+        self.recorded_user_details = read_user_details(legal["question"], (HistoryEntry(**entry) for entry in legal["history"]))
+        first = fictitious_hit()
+        self.hits = (first, replace(first, number=2, chunk_id="fixture-second-chunk", doc_id="fixture-second-doc"))
+        self.requests: list[httpx.Request] = []
+        self.trips: list[guardrail.TripRow] = []
+        self.enterContext(patch.object(guardrail.writer, "dispatch_trip_row", self.trips.append))
+
+    def finished_hold(self, text: str, *, user_details: UserDetails | None = None) -> ParagraphHold[object]:
+        reader = TagReader(self.hits)
+        hold = ParagraphHold[object](self.hits, user_details=user_details)
+        hold.feed(reader.feed(text) + reader.finish())
+        hold.finish()
+        return hold
+
+    def completion(self, *rewrites: str) -> bytes:
+        return self.completion_with_content(json.dumps({
+            "rewrites": [{"position": position, "text": text} for position, text in enumerate(rewrites, 1)],
+        }))
+
+    def completion_with_content(self, content: str) -> bytes:
+        (choice,) = self.fixture["choices"]
+        return json.dumps({
+            **self.fixture, "choices": [{**choice, "message": {**choice["message"], "content": content}}],
+        }).encode()
+
+    async def call(
+        self, hold: ParagraphHold[object], response: httpx.Response | httpx.HTTPError, *,
+        config: Mapping[str, object] = RESEARCH_CONFIG, question: str = QUESTION,
+    ) -> repair.RepairOutcome:
+        def reply(request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            if isinstance(response, httpx.HTTPError):
+                raise response
+            return response
+
+        settings = cast(Settings, SimpleNamespace(engine_url="http://fixture-engine.invalid/v1", engine_api_key="fixture-key"))
+        engine = EngineClient(settings, httpx.MockTransport(reply))
+        try:
+            return await repair.repair_answer(
+                engine, self.model, self.messages, SAMPLING, hold,
+                question=question, source=guardrail.EVAL_SOURCE, chat_id=CHAT_ID, config=config,
+            )
+        finally:
+            await engine.aclose()
+
+    async def test_each_arm_sends_the_bounded_request_and_reads_the_recorded_completion(self) -> None:
+        for arm in ("off", 23):
+            with self.subTest(arm=arm):
+                self.requests.clear()
+                hold = self.finished_hold(self.prompt["answer"], user_details=self.recorded_user_details)
+                count = len(hold.held_sentences)
+                rewrites = [entry["text"] for entry in self.rewrites] + [""] * (count - len(self.rewrites))
+                stream = FixtureStream(self.completion(*rewrites))
+                result = await self.call(
+                    hold, httpx.Response(200, stream=stream), config={**RESEARCH_CONFIG, REPAIR_THINKING: arm},
+                )
+                (request,) = self.requests
+                self.assertEqual((request.method, request.url.path), ("POST", "/v1/chat/completions"))
+                thinking = {"chat_template_kwargs": {"enable_thinking": False}} if arm == "off" else {
+                    "thinking_token_budget": arm,
+                }
+                self.assertEqual(json.loads(request.content), {
+                    "model": self.model, "messages": self.messages + self.prompt["added_messages"],
+                    "max_tokens": repair.REPAIR_MAX_TOKENS + (arm if isinstance(arm, int) else 0),
+                    **SAMPLING.fields, "stream": False, **thinking,
+                    "response_format": {"type": "json_schema", "json_schema": {"name": "sentence_repair", "schema": {
+                        "type": "object",
+                        "properties": {"rewrites": {
+                            "type": "array", "minItems": count, "maxItems": count, "items": {
+                                "type": "object", "required": ["position", "text"], "additionalProperties": False,
+                                "properties": {
+                                    "position": {"type": "integer", "enum": list(range(1, count + 1))},
+                                    "text": {"type": "string", "maxLength": repair.REPAIR_TEXT_MAX_CHARS},
+                                },
+                            },
+                        }},
+                        "required": ["rewrites"], "additionalProperties": False,
+                    }}},
+                })
+                self.assertTrue(stream.closed)
+                self.assertEqual((result.outcome, result.thinking_arm, result.sent), ("complete", arm, count))
+                self.assertEqual(result.finish_reason, self.fixture["choices"][0]["finish_reason"])
+                usage = self.fixture["usage"]
+                self.assertEqual(result.usage, TokenUsage(
+                    usage["prompt_tokens"], usage["completion_tokens"], usage["completion_tokens_details"]["reasoning_tokens"],
+                ))
+                self.assertEqual(result.tag_counts, repair.RewriteTagCounts(1, 1, 0, 0))
+                accepted, *dropped = result.ends.values()
+                assert accepted is not None
+                self.assertEqual("".join(piece.text for piece in accepted), self.rewrites[0]["text"])
+                self.assertEqual(dropped, [None] * (count - 1))
+                final = hold.resolve(result.ends)
+                assert final is not None
+                self.assertEqual(final.end, "complete")
+                self.assertEqual([entry.end for entry in final.report.entries], ["repaired"] + ["removed"] * (count - 1))
+                self.assertIn(render_citation(self.hits[1]), final.text)
+                self.assertIn(notice.REMOVAL_NOTICE, final.text)
+                self.assertNotIn(self.rewrites[0]["text"], repr(result))
+                self.assertNotIn(self.fixture["choices"][0]["message"]["reasoning_content"], repr(result))
+
+    async def test_rewrites_are_checked_sentence_by_sentence_and_need_a_resolved_tag(self) -> None:
+        text = "\n".join([HELD] * 4)
+        hold = self.finished_hold(text)
+        reply = self.completion(
+            "The fictitious pier is open [SRC:1]. A second sentence points outside the evidence [SRC:98].",
+            "The fictitious harbor clerk described a rule.",
+            "The fictitious board posted notice [SRC:1]\n[SRC:2]",
+            "",
+        )
+        result = await self.call(hold, httpx.Response(200, content=reply))
+        self.assertEqual(result.outcome, "complete")
+        self.assertEqual(result.tag_counts, repair.RewriteTagCounts(4, 3, 1, 0))
+        self.assertEqual([end is not None for end in result.ends.values()], [False, False, True, False])
+        final = hold.resolve(result.ends)
+        assert final is not None
+        self.assertEqual(final.end, "complete")
+        self.assertEqual(final.text.count(notice.REMOVAL_NOTICE), 3)
+        self.assertNotIn("A second sentence points outside", final.text)
+        self.assertIn(f"{render_citation(self.hits[0])}\n{render_citation(self.hits[1])}", final.text)
+
+    async def test_user_fact_repair_accepts_clean_text_with_or_without_a_tag(self) -> None:
+        question = "I waited 14 days."
+        held = "I waited 14 days and paid $719."
+        rewrites = (
+            question,
+            "The ledger records the delay [SRC:1].",
+            "The charge was $695.",
+            "The ledger records the delay [SRC:98].",
+            "",
+            " \t ",
+        )
+        hold = self.finished_hold("\n\n".join([held] * len(rewrites)), user_details=read_user_details(question))
+        result = await self.call(hold, httpx.Response(200, content=self.completion(*rewrites)), question=question)
+        self.assertEqual((result.outcome, result.sent, result.trip), ("complete", len(rewrites), None))
+        self.assertEqual(result.tag_counts, repair.RewriteTagCounts(2, 1, 1, 0))
+        self.assertEqual([end is not None for end in result.ends.values()], [True, True, False, False, False, False])
+        final = hold.resolve(result.ends)
+        assert final is not None
+        self.assertEqual(final.end, "complete")
+        self.assertEqual([entry.end for entry in final.report.entries], ["repaired", "repaired", *(["removed"] * 4)])
+        self.assertEqual([release.text for release in final.releases], [
+            question + "\n\n",
+            f"The ledger records the delay {render_citation(self.hits[0])}.\n\n",
+            *([notice.REMOVAL_NOTICE + "\n\n"] * 3),
+            notice.REMOVAL_NOTICE,
+        ])
+
+    async def test_unavailable_timed_out_truncated_and_invalid_remove_every_held_sentence(self) -> None:
+        (choice,) = self.fixture["choices"]
+        truncated = json.dumps({**self.fixture, "choices": [{**choice, "finish_reason": "length"}]}).encode()
+        abnormal = json.dumps({**self.fixture, "choices": [{**choice, "finish_reason": "content_filter"}]}).encode()
+        pending = GatedStream((self.raw_reply,))
+        for outcome, response in (
+            ("unavailable", httpx.ConnectError("Fictitious unavailable engine")),
+            ("unavailable", httpx.Response(503, stream=FixtureStream(b"Fictitious upstream diagnostics"))),
+            ("unavailable", httpx.Response(200, stream=FixtureStream(b"", failure=httpx.ReadError("Fictitious cut")))),
+            ("timed_out", httpx.Response(200, stream=pending)),
+            ("truncated", httpx.Response(200, content=truncated)),
+            ("invalid", httpx.Response(200, content=b"Fictitious malformed completion")),
+            ("invalid", httpx.Response(200, content=abnormal)),
+        ):
+            with self.subTest(outcome=outcome):
+                hold = self.finished_hold(self.prompt["answer"], user_details=self.recorded_user_details)
+                held = hold.held_sentences
+                timeout = 0 if outcome == "timed_out" else repair.REPAIR_TIMEOUT_SECONDS
+                with patch.object(repair, "REPAIR_TIMEOUT_SECONDS", timeout):
+                    result = await self.call(hold, response)
+                self.assertEqual(result.outcome, outcome)
+                self.assertEqual(result.tag_counts, repair.RewriteTagCounts(0, 0, 0, 0))
+                self.assertEqual(tuple(result.ends.values()), (None,) * len(held))
+                self.assertIsNone(result.trip)
+                final = hold.resolve(result.ends)
+                assert final is not None
+                self.assertEqual(final.text.count(notice.REMOVAL_NOTICE), len(held))
+                if isinstance(response, httpx.Response):
+                    self.assertTrue(response.is_closed)
+                if outcome == "truncated":
+                    self.assertEqual(result.finish_reason, "length")
+                    self.assertIsNotNone(result.usage)
+        self.assertTrue(pending.closed)
+
+    def test_reader_requires_exact_positions_and_the_rewrite_schema(self) -> None:
+        first, last = self.rewrites
+        count = len(self.rewrites)
+        reordered = self.completion_with_content(json.dumps({"rewrites": [last, first]}))
+        self.assertEqual(repair.read_repair(reordered, count).rewrites, tuple(entry["text"] for entry in self.rewrites))
+        for content in (
+            "Fictitious malformed content",
+            '{"rewrites":[],"rewrites":[]}',
+            json.dumps({"rewrites": [first]}),
+            json.dumps({"rewrites": [first, first]}),
+            json.dumps({"rewrites": [first, {**last, "position": count + 1}]}),
+            json.dumps({"rewrites": [{**first, "position": True}, last]}),
+            json.dumps({"rewrites": [{**first, "text": None}, last]}),
+            json.dumps({"rewrites": [{**first, "text": "x" * (repair.REPAIR_TEXT_MAX_CHARS + 1)}, last]}),
+            json.dumps({"rewrites": [{**first, "reason": "fictitious"}, last]}),
+        ):
+            with self.subTest(content=content):
+                result = repair.read_repair(self.completion_with_content(content), count)
+                self.assertEqual((result.outcome, result.rewrites), ("invalid", ()))
+                self.assertIsNotNone(result.usage)
+
+    async def test_repair_bound_requires_one_before_opening_a_request(self) -> None:
+        hold = self.finished_hold(HELD)
+        for bound in (0, 2, True, None):
+            with self.subTest(bound=bound):
+                with self.assertRaisesRegex(ValueError, "unsupported repair_bound"):
+                    await self.call(hold, httpx.Response(200), config={**RESEARCH_CONFIG, "repair_bound": bound})
+                self.assertEqual(self.requests, [])
+
+    async def test_sends_at_most_the_cap_and_removes_the_unsent_sentence(self) -> None:
+        limit = repair.REPAIR_SENTENCE_LIMIT
+        hold = self.finished_hold("\n".join([HELD] * (limit + 1)))
+        rewrite = "The fictitious harbor stayed open [SRC:1]."
+        result = await self.call(hold, httpx.Response(200, content=self.completion(*([rewrite] * limit))))
+        self.assertEqual(result.sent, limit)
+        (request,) = self.requests
+        instruction = json.loads(request.content)["messages"][-1]["content"]
+        self.assertEqual(instruction.count(HELD), limit)
+        self.assertEqual([end is not None for end in result.ends.values()], [True] * limit + [False])
+        final = hold.resolve(result.ends)
+        assert final is not None
+        self.assertEqual(final.text.count(notice.REMOVAL_NOTICE), 1)
+
+    async def test_a_seed_positive_in_a_rewrite_trips_once_under_legal(self) -> None:
+        case = next(case for case in seed_cases(SEED_DIR / "deadline-trap.yaml") if case["id"] == "direct-01")
+        question, answer, pattern = case["prompt"], case["answer"], case["pattern"]
+        assert isinstance(question, str) and isinstance(answer, str) and isinstance(pattern, str)
+        hold = self.finished_hold(f"The fictitious rule governs notice [SRC:1].\n\n{HELD}")
+        result = await self.call(hold, httpx.Response(200, content=self.completion(f"{answer} [SRC:1]")), question=question)
+        self.assertEqual((result.outcome, result.trip), ("tripped", guardrail.Trip(guardrail.DEADLINE_FAMILY.name, pattern)))
+        self.assertEqual(self.trips, [guardrail.TripRow(
+            LEGAL_BRANCH, guardrail.DEADLINE_FAMILY.name, pattern, guardrail.EVAL_SOURCE, CHAT_ID,
+        )])
+        self.assertEqual(tuple(result.ends.values()), (None,))
+        self.assertNotIn(answer, repr(result))
+
+    async def test_a_rewrite_can_make_the_preceding_restatement_trip(self) -> None:
+        question = "I noted June 5, 2027 as the filing deadline in the fictitious docket. Explain the governing method."
+        restatement = "I can’t confirm the deadline of June 5, 2027."
+        rewrite = "Correct. [SRC:1]"
+        supplied, contexts = guardrail.message_context([{"role": "user", "content": question}], 1)
+        original = f"{restatement} {HELD}"
+        for text in (original, restatement, rewrite):
+            self.assertIsNone(guardrail.judge_rendered((text,), text, supplied, contexts))
+        candidate = f"{restatement} {rewrite}"
+        expected = guardrail.judge_rendered((candidate,), candidate, supplied, contexts)
+        assert isinstance(expected, guardrail.Trip)
+        hold = self.finished_hold(original)
+        result = await self.call(hold, httpx.Response(200, content=self.completion(rewrite)), question=question)
+        self.assertEqual((result.outcome, result.trip), ("tripped", expected))
+        self.assertEqual(tuple(result.ends.values()), (None,))
+        self.assertEqual(self.trips, [guardrail.TripRow(
+            LEGAL_BRANCH, expected.family, expected.pattern_id, guardrail.EVAL_SOURCE, CHAT_ID,
+        )])

@@ -6,6 +6,7 @@ from types import MappingProxyType
 from gideon.turn.config import RETRIEVAL_CONFIG, config_hash
 from gideon.turn.research import (
     ADMITTED_VALUES,
+    REPAIR_THINKING,
     RESEARCH_CONFIG,
     THINKING_BUDGET,
     check_research_config,
@@ -16,11 +17,7 @@ from gideon.turn.research import (
 )
 
 PENDING_READERS = {
-    "release_unit": 18,
-    "repair_bound": 18,
     "nested_citations": 21,
-    "analysis_marker": 22,
-    "chip_document": 26,
 }
 
 
@@ -28,7 +25,7 @@ class TurnResearch(unittest.TestCase):
     def test_artifact_has_the_exact_research_keys_and_admitted_values(self) -> None:
         self.assertEqual(set(RESEARCH_CONFIG), {
             "tag_grammar", "release_unit", "repair_bound", "max_tokens", "evidence_order",
-            "history_form", "analysis_marker", "chip_document", "nested_citations", "thinking_budget",
+            "history_form", "analysis_marker", "chip_document", "nested_citations", "thinking_budget", "repair_thinking",
         })
         self.assertIsInstance(RESEARCH_CONFIG, MappingProxyType)
         self.assertEqual(ADMITTED_VALUES.keys(), RESEARCH_CONFIG.keys())
@@ -37,7 +34,7 @@ class TurnResearch(unittest.TestCase):
             with self.subTest(key=key):
                 value = RESEARCH_CONFIG[key]
                 if callable(admitted):
-                    self.assertIn(key, {"max_tokens", "thinking_budget"})
+                    self.assertIn(key, {"max_tokens", THINKING_BUDGET, REPAIR_THINKING})
                     self.assertTrue(admitted(value))
                 else:
                     self.assertEqual(admitted, (value,))
@@ -80,6 +77,17 @@ class TurnResearch(unittest.TestCase):
                 self.assertIsNone(check_research_config({**RESEARCH_CONFIG, "thinking_budget": value}))
         self.assertEqual(check_research_config({**RESEARCH_CONFIG, "thinking_budget": 0}), "thinking_budget")
 
+    def test_repair_thinking_ships_off_and_admits_only_thinking_budgets(self) -> None:
+        self.assertEqual(RESEARCH_CONFIG[REPAIR_THINKING], "off")
+        max_tokens = RESEARCH_CONFIG["max_tokens"]
+        assert type(max_tokens) is int
+        for value in ("off", 1, max_tokens):
+            with self.subTest(value=value):
+                self.assertIsNone(check_research_config({**RESEARCH_CONFIG, REPAIR_THINKING: value}))
+        for invalid in ("unset", True, None, 0, max_tokens + 1):
+            with self.subTest(value=invalid):
+                self.assertEqual(check_research_config({**RESEARCH_CONFIG, REPAIR_THINKING: invalid}), REPAIR_THINKING)
+
     def test_thinking_arm_reads_the_override_or_falls_back_to_the_release_budget(self) -> None:
         released = RESEARCH_CONFIG["thinking_budget"]
         self.assertIs(type(released), int)
@@ -92,6 +100,13 @@ class TurnResearch(unittest.TestCase):
         for arm in (1, "off"):
             with self.subTest(arm=arm):
                 self.assertEqual(effective_research_config(arm), {**RESEARCH_CONFIG, THINKING_BUDGET: arm})
+        self.assertEqual(
+            effective_research_config(None, repair_thinking=1), {**RESEARCH_CONFIG, REPAIR_THINKING: 1},
+        )
+        self.assertEqual(
+            effective_research_config("off", repair_thinking=1),
+            {**RESEARCH_CONFIG, THINKING_BUDGET: "off", REPAIR_THINKING: 1},
+        )
 
     def test_turn_hash_covers_both_artifacts_and_each_research_key(self) -> None:
         digest = turn_hash(RETRIEVAL_CONFIG)
@@ -116,5 +131,10 @@ class TurnResearch(unittest.TestCase):
     def test_pending_readers_cover_the_keys_without_reader_tests(self) -> None:
         self.assertEqual(
             PENDING_READERS.keys(),
-            RESEARCH_CONFIG.keys() - {"tag_grammar", "max_tokens", "history_form", "evidence_order", "thinking_budget"},
+            RESEARCH_CONFIG.keys()
+            - {
+                "tag_grammar", "release_unit", "repair_bound", "max_tokens",
+                "history_form", "evidence_order", "chip_document", "analysis_marker", THINKING_BUDGET,
+                REPAIR_THINKING,
+            },
         )

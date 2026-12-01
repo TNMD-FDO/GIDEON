@@ -11,11 +11,12 @@ import test_turn_prompt
 from test_host_import_boundary import REPO_ROOT
 from test_turn_answer import event_data
 from test_turn_history import fixture_findings
+from test_turn_legs import turn_fixture
 from test_turn_notice import assert_no_green_state
 
 from gideon import guardrail
 from gideon.guardrail.families import FAMILIES
-from gideon.turn import citation, notice, prompt
+from gideon.turn import citation, notice, prompt, statusline
 from gideon.turn.answer import AnswerMechanics, stream_state
 from gideon.turn.history import prior_turn_messages
 from gideon.turn.states import State, TurnFailure
@@ -151,14 +152,14 @@ class RenderedTurnText(unittest.TestCase):
                 text = citation.render_citation(fixture.hit(form), short=example.get("short", False))
                 assert_no_green_state(self, text)
 
-    def test_citation_stream_with_flagged_hits(self) -> None:
+    def test_rendered_citations_with_flagged_hits(self) -> None:
         fixture = test_turn_citation.RenderedCitation()
         fixture.setUp()
         forms = ("negative list without a qualifier", "caution pattern", "short flagged case")
         hits = tuple(fixture.hit(form) for form in forms)
-        stream = citation.CitationStream(hits)
+        reader = citation.TagReader(hits)
         text = "Fictitious authorities include " + " ".join(f"[SRC:{hit.number}]" for hit in hits) + "."
-        rendered = stream.feed(text) + stream.finish()
+        rendered = citation.CitationRenderer().render(reader.feed(text) + reader.finish()).text
         for form in forms:
             self.assertIn(fixture.fixture["examples"][form]["expected"], rendered)
         assert_no_green_state(self, rendered)
@@ -171,6 +172,16 @@ class RenderedTurnText(unittest.TestCase):
                 for named_courts in ((), courts[:1], courts):
                     with self.subTest(render=render.__name__, lockfiles=lockfiles, courts=named_courts):
                         assert_no_green_state(self, render(lockfiles, named_courts))
+
+    def test_each_recorded_status_line(self) -> None:
+        fixture = turn_fixture("status-line.json")
+        for form, entry in fixture["retrieve"].items():
+            with self.subTest(stage="retrieve", form=form):
+                assert_no_green_state(self, statusline.retrieve(**(fixture["retrieve_defaults"] | entry["facts"])))
+        for render in (statusline.generate, statusline.repair):
+            for form, entry in fixture[render.__name__].items():
+                with self.subTest(stage=render.__name__, form=form):
+                    assert_no_green_state(self, render(entry["count"]))
 
     def test_legal_prompt_messages(self) -> None:
         fixture = test_turn_prompt.LegalPrompt()
@@ -196,7 +207,7 @@ class RenderedTurnText(unittest.TestCase):
             with self.subTest(family=family.name):
                 state = stream_state("What happened in the fictitious harbor?", guardrail.EVAL_SOURCE)
                 state.trip = guardrail.Trip(family.name, "fictitious-pattern")
-                step = AnswerMechanics(state, citation.CitationStream(())).fail_closed()
+                step = AnswerMechanics(state, ()).fail_closed()
                 refusal, = step.events
                 text = event_data(refusal, "text")["text"]
                 final = step.answer_event({})

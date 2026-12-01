@@ -76,6 +76,7 @@ class FullReply:
     timings_ms: Mapping[str, float | None] = field(repr=False)
     latency_ms: float
     elapsed: float | None
+    repair_seen: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,7 +274,7 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
 
 def _parse_answer(
     data: dict[str, object], retrieval: Reply, evidence: tuple[str, ...], attempts: int,
-    text_events: int, elapsed: float | None,
+    text_events: int, elapsed: float | None, *, repair_seen: bool,
 ) -> FullReply | Failure:
     answer, end = data.get("text"), data.get("end")
     raw_timings = data.get("timings_ms")
@@ -304,7 +305,7 @@ def _parse_answer(
 
     return FullReply(
         retrieval, evidence, answer, cast(events.EndWord, end), family,
-        attempts, text_events, MappingProxyType(raw_timings), float(total), elapsed,
+        attempts, text_events, MappingProxyType(raw_timings), float(total), elapsed, repair_seen=repair_seen,
     )
 
 
@@ -313,6 +314,7 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
     retrieval: Reply | None = None
     attempts = 0
     text_events = 0
+    repair_seen = False
     for position, record in enumerate(reply.named_events, start=1):
         if record.name not in _EVENT_KINDS:
             return Failure("turn-reply-invalid")
@@ -340,11 +342,16 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
                     for rank, chunk_id in passages
                 ):
                     return Failure("turn-reply-invalid")
-            case "phase" if stage == "generate" and retrieval is not None:
+            case "phase" if stage == "generate" and retrieval is not None and not repair_seen:
                 attempt = data.get("attempt")
                 if type(attempt) is not int or attempt != attempts + 1 or attempt > 2:
                     return Failure("turn-reply-invalid")
                 attempts = attempt
+            case "phase" if stage == "repair" and attempts and not repair_seen:
+                sent = data.get("sent")
+                if type(sent) is not int or sent < 1:
+                    return Failure("turn-reply-invalid")
+                repair_seen = True
             case "text" if attempts and isinstance(data.get("text"), str):
                 text_events += 1
             # The service's catch-all can fail the turn before its phases are sent.
@@ -352,7 +359,7 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
                 return Failure("turn-failed", _state(record.payload))
             case "answer" if retrieval is not None and position == len(reply.named_events):
                 evidence = tuple(chunk_id for _, chunk_id in passages)
-                return _parse_answer(data, retrieval, evidence, attempts, text_events, reply.elapsed)
+                return _parse_answer(data, retrieval, evidence, attempts, text_events, reply.elapsed, repair_seen=repair_seen)
             case _:
                 return Failure("turn-reply-invalid")
     return Failure("turn-reply-invalid")

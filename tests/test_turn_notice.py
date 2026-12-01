@@ -100,6 +100,24 @@ class TurnNotice(unittest.TestCase):
             ):
                 builder((), ())
 
+    def test_fixed_hold_texts(self) -> None:
+        for text, expected in (
+            (notice.VERIFYING_PLACEHOLDER, "[verifying…]"),
+            (notice.REMOVAL_NOTICE, "[A sentence has been removed. Legal could not confirm it against the passages it found.]"),
+            (
+                notice.NOTHING_SURVIVES_NOTICE,
+                "Legal found passages on this question but could not give an answer it could match to them. "
+                "The passages are included with this reply. Asking again or rewording the question may help.",
+            ),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(text, expected)
+                self._assert_notice_constraints(text)
+
+    def test_analysis_label(self) -> None:
+        self.assertEqual(notice.ANALYSIS_LABEL, "[analysis]")
+        self._assert_notice_constraints(notice.ANALYSIS_LABEL)
+
     def test_notice_imports_only_the_standard_library(self) -> None:
         assert notice.__file__ is not None
         path = Path(notice.__file__)

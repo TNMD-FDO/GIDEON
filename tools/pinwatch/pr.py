@@ -358,12 +358,11 @@ def body_for(
         lines.append("")
         lines.append(
             "The runner runs with automatic updates disabled, so this bump "
-            "is its only upgrade path: merge, then on the box bring the checkout that "
-            "runs provision to the merged commit or the tagged release (provision "
-            "reads `host.lock` from the checkout it runs in, so the merge alone moves "
-            "nothing on the box) and run `sudo python3 -m gideon host provision` — "
-            "the step stops the service, installs the pinned release, and restarts "
-            "it. GitHub queues a runner with updates off no jobs past thirty days "
+            "is its only upgrade path: merge, then upgrade the box to the release "
+            "that carries it, `sudo gideon upgrade <tag>`, whose `provision` stage "
+            "stops the service, installs the pinned release, and restarts it "
+            "(provision reads `host.lock` from the install checkout, so the merge "
+            "alone moves nothing on the box). GitHub queues a runner with updates off no jobs past thirty days "
             "of a release, and none at all once a critical security update is out, "
             "so land both inside that window "
             f"(`{CI_RUNNER_RUNBOOK_PATH}`, the upgrade path)."
@@ -387,7 +386,8 @@ def body_for(
             lines.append(
                 f"This is a model proposal for role `{role}`: the pinned files "
                 f"change from {old_count} files / {old_size} bytes to {new_count} "
-                f"files / {new_size} bytes."
+                f"files / {new_size} bytes. Follow `docs/runbooks/model-upgrade.md` "
+                "from this proposal to its tag."
             )
             if memory_rows:
                 rows = ", ".join(

@@ -16,6 +16,10 @@ Dependabot's pip ignore list names the same copies, so it proposes none of
 them, and this module holds the list equal to them (`setuptools` beside, for
 the packaging floor): six joined the image at `v0.3.148` without the list, and
 Dependabot opened a red regex bump.
+Nothing scans `tests/` for a restated toolchain pin the way
+`test_lock_coupling.py` scans for lock values, so a version copied into a
+fixture is not red; the bump's diff review is that check until a restated
+pin drifts (`v0.1.23`).
 It states no version: every value is read from the tree.
 """
 

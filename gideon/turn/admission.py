@@ -10,6 +10,7 @@ from gideon.guardrail.writer import EVAL_SOURCE, bounded_id
 from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_config
 from gideon.turn.history import HISTORY_ROLES, HistoryEntry
 from gideon.turn.research import (
+    REPAIR_THINKING,
     THINKING_BUDGET,
     ThinkingArm,
     effective_research_config,
@@ -147,8 +148,9 @@ class SettledTurn:
 def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
     """Validate the overrides and requested stage after caller admission."""
     overrides = dict(request.overrides or {})
-    has_budget = THINKING_BUDGET in overrides
-    budget = overrides.pop(THINKING_BUDGET, None)
+    research_overrides: dict[RequestWord, object] = {
+        key: overrides.pop(key) for key in (THINKING_BUDGET, REPAIR_THINKING) if key in overrides
+    }
     config = effective_config(overrides, reranker=reranker)
     if isinstance(config, OverrideRefusal):
         if config.state == State.OVERRIDE_NOT_ALLOWED:
@@ -161,9 +163,14 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
         raise TurnFailure(State.STAGE_NOT_BUILT, "evidence")
     if request.kb_ids:
         raise TurnFailure(State.KB_IDS_NOT_BUILT, "kb_ids")
-    override: ThinkingArm = None
-    if has_budget:
+    thinking_overrides: dict[RequestWord, ThinkingArm] = {}
+    for key, budget in research_overrides.items():
         if request.stop_after == "retrieve" or not valid_thinking_budget(budget):
-            raise TurnFailure(State.OVERRIDE_INVALID, THINKING_BUDGET)
-        override = budget
-    return SettledTurn(config, effective_research_config(override), thinking_arm(override))
+            raise TurnFailure(State.OVERRIDE_INVALID, key)
+        thinking_overrides[key] = budget
+    override = thinking_overrides.get(THINKING_BUDGET)
+    return SettledTurn(
+        config,
+        effective_research_config(override, repair_thinking=thinking_overrides.get(REPAIR_THINKING)),
+        thinking_arm(override),
+    )

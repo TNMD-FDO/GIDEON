@@ -7,6 +7,7 @@ from typing import Final, Literal, TypeGuard
 from gideon.turn.config import config_hash
 
 THINKING_BUDGET: Final = "thinking_budget"
+REPAIR_THINKING: Final = "repair_thinking"
 type ThinkingArm = int | Literal["off"] | None
 
 RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
@@ -15,6 +16,7 @@ RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "repair_bound": 1,  # E31 measures the bounded repair attempt count.
     "max_tokens": 16_384,  # E30 measures space for reasoning and the answer in one stream.
     THINKING_BUDGET: 2_600,  # E40 measures the Legal turn reasoning budget.
+    REPAIR_THINKING: "off",  # E50 measures the repair call's thinking arm.
     "evidence_order": "tier",  # E29 measures the order of evidence in the prompt.
     "history_form": "name_only",  # exempt: the prompt carries earlier answers without citation strings.
     "analysis_marker": "on",  # exempt: the gate marks the sentences it classifies as analysis.
@@ -45,6 +47,7 @@ ADMITTED_VALUES: Final[Mapping[str, tuple[str | int, ...] | Callable[[object], b
     "repair_bound": (1,),
     "max_tokens": _positive_int,
     THINKING_BUDGET: _released_thinking_budget,
+    REPAIR_THINKING: valid_thinking_budget,
     "evidence_order": ("tier",),
     "history_form": ("name_only",),
     "analysis_marker": ("on",),
@@ -66,12 +69,14 @@ def thinking_arm(override: ThinkingArm) -> ThinkingArm:
     raise ValueError("unsupported thinking_budget")
 
 
-def effective_research_config(override: ThinkingArm) -> Mapping[str, object]:
-    """Return the release settings with the admitted thinking override applied."""
+def effective_research_config(override: ThinkingArm, *, repair_thinking: ThinkingArm = None) -> Mapping[str, object]:
+    """Return the release settings with the admitted answer and repair thinking overrides applied."""
 
-    if override is None:
-        return RESEARCH_CONFIG
-    return MappingProxyType({**RESEARCH_CONFIG, THINKING_BUDGET: override})
+    overrides = {
+        key: value for key, value in ((THINKING_BUDGET, override), (REPAIR_THINKING, repair_thinking))
+        if value is not None
+    }
+    return MappingProxyType({**RESEARCH_CONFIG, **overrides}) if overrides else RESEARCH_CONFIG
 
 
 def check_research_config(config: Mapping[str, object]) -> str | None:

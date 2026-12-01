@@ -1,11 +1,11 @@
-"""Build provenance for the retrieval reply and the Legal prompt."""
+"""Build provenance for the retrieval reply, the Legal prompt, and the status line."""
 
 from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Protocol
+from dataclasses import asdict, dataclass, field
+from typing import TYPE_CHECKING, Protocol, cast
 
 from gideon.turn.fusion import FusionResult
 from gideon.turn.plan import PLAN_VERSION, QueryPlan
@@ -178,6 +178,45 @@ def _out_of_corpus_objects(
     return unresolved
 
 
+def _out_of_corpus_courts(
+    stated_scope: StatedScope | None, court_file: CourtFile,
+) -> tuple[OutOfCorpusCourt, ...]:
+    outside_courts = () if stated_scope is None else stated_scope.out_of_corpus
+    return tuple(OutOfCorpusCourt(court, court_file.court_name(court)) for court in outside_courts)
+
+
+@dataclass(frozen=True, slots=True)
+class StatusLineFacts:
+    """The retrieval facts shown on the turn's status line."""
+
+    lockfiles: tuple[str, ...] = field(repr=False)
+    named_courts: tuple[str, ...] = field(repr=False)
+    out_of_corpus_courts: tuple[str, ...] = field(repr=False)
+    out_of_corpus_object_count: int
+    fallback: bool
+    passage_count: int
+    budget_emptied: bool
+
+
+def status_line_facts(
+    *, lockfiles: Sequence[str], plan_outcome: PlanOutcome | None, objects: Sequence[TurnObject],
+    object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet, court_file: CourtFile,
+) -> StatusLineFacts:
+    """Read the searched labels, named scope, unresolved references, and final set size."""
+
+    named = () if stated_scope is None else stated_scope.named
+    passage_count = len(final_set.hits)
+    return StatusLineFacts(
+        lockfiles=tuple(lockfiles),
+        named_courts=tuple(court_file.court_name(match.court) for match in named),
+        out_of_corpus_courts=tuple(court.name for court in _out_of_corpus_courts(stated_scope, court_file)),
+        out_of_corpus_object_count=len(_out_of_corpus_objects(objects, object_leg, stated_scope)),
+        fallback=plan_outcome is not None and plan_outcome.mode == "fallback",
+        passage_count=passage_count,
+        budget_emptied=passage_count == 0 and cast(int, final_set.counts["budget_dropped"]) > 0,
+    )
+
+
 def prompt_provenance(
     *, lockfiles: Sequence[str], plan_outcome: PlanOutcome | None, objects: Sequence[TurnObject],
     object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet, court_file: CourtFile,
@@ -186,7 +225,6 @@ def prompt_provenance(
 
     final_chunk_ids = {hit.chunk_id for hit in final_set.hits}
     unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
-    outside_courts = () if stated_scope is None else stated_scope.out_of_corpus
     return PromptProvenance(
         lockfiles=tuple(lockfiles),
         plan_mode="off" if plan_outcome is None else plan_outcome.mode,
@@ -194,7 +232,7 @@ def prompt_provenance(
             OutOfCorpusObject(index, obj.object_type, obj.resolved, not final_chunk_ids.isdisjoint(obj.citing_chunk_ids))
             for index, obj in unresolved.items()
         ),
-        out_of_corpus_courts=tuple(OutOfCorpusCourt(court, court_file.court_name(court)) for court in outside_courts),
+        out_of_corpus_courts=_out_of_corpus_courts(stated_scope, court_file),
     )
 
 

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Protocol
 
+from gideon.turn.notice import ANALYSIS_LABEL, REMOVAL_NOTICE, VERIFYING_PLACEHOLDER
 from gideon.turn.research import RESEARCH_CONFIG
 
 USER_ROLE: Final = "user"
@@ -65,7 +66,9 @@ class CitationFinding(Protocol):
     def pincite(self) -> str | None: ...
 
 
-_MARKER = re.compile(r"\[(?:SRC:)?[0-9]+\]")
+_MARKER = re.compile(
+    rf"\[(?:SRC:)?[0-9]+\]|{re.escape(REMOVAL_NOTICE)}|{re.escape(VERIFYING_PLACEHOLDER)}|{re.escape(ANALYSIS_LABEL)}"
+)
 _AT = re.compile(r"\bat[ \t]*\Z", re.IGNORECASE)
 _DASH_PAGE = r"[ \t]*[-–—][ \t]*[0-9]+"
 _PAGE = rf"[0-9]+(?:{_DASH_PAGE})?"
@@ -158,7 +161,7 @@ def _cut(text: str, start: int, end: int, floor: int = 0) -> str:
 
 
 def counted_name_only(text: str, findings: Sequence[CitationFinding]) -> NameOnlyResult:
-    """Strip case citations, docket references, and source markers from an answer.
+    """Strip case citations, dockets, source markers, notices, and the analysis label.
 
     Drop the comma before a removed citation and keep the sentence's period
     when a bare supra span includes it. At each cut, fold adjoining
@@ -208,7 +211,7 @@ def counted_name_only(text: str, findings: Sequence[CitationFinding]) -> NameOnl
 
 
 def name_only(text: str, findings: Sequence[CitationFinding]) -> str:
-    """Return the answer with case references and source markers stripped."""
+    """Return the answer with case references and display markers stripped."""
 
     return counted_name_only(text, findings).text
 

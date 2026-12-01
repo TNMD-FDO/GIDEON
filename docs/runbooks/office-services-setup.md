@@ -148,7 +148,7 @@ shred -u ~/gideon-tls.key
 gideon host provision
 ```
 
-To renew, repeat this section's key, CSR, check, and install steps, then run `gideon tls reload`.
+To renew, repeat this section's key, CSR, check, and install steps, then run `gideon tls reload`. The reload recreates Caddy, which every browser reaches first, and raises no banner of its own, so once users are on the box, first record a maintenance window with `gideon window set` ([`install-upgrade.md`](install-upgrade.md) §2).
 
 **TNMD example — an office CA on AD CS.** On a domain-joined Windows machine, export the root from its trust store with PowerShell, one command at a time:
 

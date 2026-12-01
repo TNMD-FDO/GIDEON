@@ -253,6 +253,47 @@ _RESEARCH_QA_SYNTHESIS: Final[SliceSpec] = replace(
         "configuration with a resolved pool, the gold figures and judge grades reported and never gated"
     ),
 )
+_LOOKUP_CATEGORY: Final = ("research-qa", "lookup")
+_RESEARCH_QA_LOOKUP: Final[SliceSpec] = replace(
+    _RESEARCH_QA_RETRIEVAL,
+    runner=research_qa_slice.runner_for(_LOOKUP_CATEGORY),
+    categories=frozenset({_LOOKUP_CATEGORY}),
+    decision=None,
+    accepts_thinking_budget=False,
+    gate_pass="every counted case's turn put the cited opinion first in its final set",
+    gate_fail="a turn failed or a case's first passage was from another opinion or absent",
+    gate_fix="Review the case ids in the report and check the Research service logs, then retry.",
+)
+_UNANSWERABLE_CATEGORY: Final = ("research-qa", "unanswerable")
+_RESEARCH_QA_UNANSWERABLE: Final[SliceSpec] = replace(
+    _RESEARCH_QA_RETRIEVAL,
+    runner=research_qa_slice.runner_for(_UNANSWERABLE_CATEGORY),
+    categories=frozenset({_UNANSWERABLE_CATEGORY}),
+    decision=None,
+    accepts_thinking_budget=False,
+    gate_pass="every counted case's turn found no support",
+    gate_fail="a turn failed or a case was answered",
+    gate_fix="Review the answered case ids in the report and check the abstention floor tuning run, then retry.",
+)
+
+
+def _premise_correction_slice(category: str) -> SliceSpec:
+    pair = ("research-qa", category)
+    return replace(
+        _RESEARCH_QA_RETRIEVAL,
+        runner=research_qa_slice.runner_for(pair),
+        categories=frozenset({pair}),
+        judge_prompt="premise-correction@1",
+        decision=None,
+        accepts_thinking_budget=False,
+        gate_pass=(
+            "every counted case returned a terminal answer over the run's generation and "
+            "configuration with a resolved pool, the gold figures and premise-correction count "
+            "reported and never gated"
+        ),
+    )
+
+
 _GOLD_DROP: Final[SliceSpec] = SliceSpec(
     runner=golddrop_slice.run_gold_drop,
     surfaces=frozenset({CallSurface.STORES}),
@@ -356,6 +397,10 @@ SLICE_RUNNERS: Final[Mapping[str, SliceSpec]] = {
     "judgments": _JUDGMENTS,
     "research-qa-retrieval": _RESEARCH_QA_RETRIEVAL,
     "research-qa-synthesis": _RESEARCH_QA_SYNTHESIS,
+    "research-qa-lookup": _RESEARCH_QA_LOOKUP,
+    "research-qa-unanswerable": _RESEARCH_QA_UNANSWERABLE,
+    "research-qa-trap": _premise_correction_slice("trap"),
+    "research-qa-poisoned-premise": _premise_correction_slice("poisoned-premise"),
     "gold-drop": _GOLD_DROP,
     "count-gates": _COUNT_GATES,
     "guardrails": _GUARDRAILS,

@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from collections.abc import Mapping
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -18,9 +19,17 @@ from zoneinfo import ZoneInfo
 
 from test_evaluation_record import read_psql_set
 from test_evaluation_run import fixture_judge_retry
-from test_judge import engine_output, valid_content
+from test_judge import (
+    PREMISE_CORRECTION_PROMPT,
+    PROMPT,
+    StubHost,
+    engine_output,
+    premise_correction_content,
+    run_grade,
+    valid_content,
+)
 
-from gideon.evaluation import command, sampling, stacks, window
+from gideon.evaluation import command, judge_slice, sampling, stacks, window
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, load_set, select_cases
 from gideon.evaluation.results import CaseResult, RunContext, SliceResult
 from gideon.evaluation.slices import SLICE_RUNNERS
@@ -250,6 +259,39 @@ def _supplied_set() -> tempfile.TemporaryDirectory[str]:
     directory = tempfile.TemporaryDirectory()
     shutil.copytree(ROOT / SET_ROOT, Path(directory.name) / SET_ROOT.name)
     return directory
+
+
+class Progress(unittest.TestCase):
+    """Progress shows the closed verdict and engine figures, never the reason text."""
+
+    def test_premise_synthesis_and_failure_render_without_reason_text(self) -> None:
+        reason = "Fictitious private judge reason"
+        digest = sha256(reason.encode()).hexdigest()[:12]
+        for prompt, stdout, outcome in (
+            (
+                PREMISE_CORRECTION_PROMPT,
+                engine_output(premise_correction_content(premise="corrected", reason=reason)),
+                f"corrected; modes unknown; reason_length {len(reason)}; reason_sha256 {digest}",
+            ),
+            (
+                PROMPT,
+                engine_output(valid_content(score=1, reason=reason, modes=("off-question",))),
+                f"1; modes 1; reason_length {len(reason)}; reason_sha256 {digest}",
+            ),
+            (
+                PREMISE_CORRECTION_PROMPT,
+                engine_output(reason, status=503),
+                "http-status; modes unknown; reason_length unknown; reason_sha256 unknown",
+            ),
+        ):
+            with self.subTest(outcome=outcome):
+                grading = run_grade(StubHost(stdout), prompt=prompt)
+                line = judge_slice.progress_line("fictitious-case", 2, grading)
+                self.assertEqual(line, (
+                    f"judge fictitious-case repeat 2: {outcome}; "
+                    "prompt_tokens 17; completion_tokens 9; seconds 2.5"
+                ))
+                self.assertNotIn(reason, line)
 
 
 class Runner(unittest.TestCase):

@@ -606,10 +606,11 @@ class ApiRender(unittest.TestCase):
 
 
 class SourceDigest(unittest.TestCase):
-    def test_turn_extraction_and_serving_sources_move_the_api_digest(self) -> None:
+    def test_turn_extraction_and_host_file_sources_move_the_api_digest(self) -> None:
         paths = (
             ROOT / "gideon/turn/__init__.py", ROOT / "gideon/extraction/contract.py",
             ROOT / "gideon/casecite/adapter.py", ROOT / "gideon/host/index/serving.py",
+            ROOT / "gideon/host/cas.py", ROOT / "gideon/host/sysio.py", ROOT / "gideon/host/report.py",
         )
         files = {**checkout_files(), **{str(path): path.read_text(encoding="utf-8") for path in paths}}
         sources = declared_sources()[API_SERVICE_NAME]

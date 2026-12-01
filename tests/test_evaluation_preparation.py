@@ -35,6 +35,7 @@ from test_evaluation_run import (
     _sibling_row,
     fixture_judge_retry,
 )
+from test_judge import PREMISE_CORRECTION_PROMPT, PROMPT
 from test_judgments_slice import (
     _assessed_file,
     _binding,
@@ -45,9 +46,22 @@ from test_judgments_slice import (
     _summary_line,
     _write_sql,
 )
+from test_research_qa_slice import (
+    LOOKUP,
+    REPORTED_SLICES,
+    RETRIEVAL,
+    SYNTHESIS,
+    UNANSWERABLE,
+)
 
 from gideon import cli
-from gideon.evaluation import baselines, command, rankmetrics2, sampling
+from gideon.evaluation import (
+    baselines,
+    command,
+    rankmetrics2,
+    research_qa_slice,
+    sampling,
+)
 from gideon.evaluation.assessments import (
     ASSESSMENTS_FIX,
     ASSESSMENTS_LABEL,
@@ -1264,10 +1278,16 @@ class ResearchPreparation(unittest.TestCase):
         self.assertEqual((forced_code, forced_stdout), (1, ""))
         self.assertIn("--force is not valid for slice 'judgments', which does not reach the engine", forced_stderr)
 
-    def test_registered_research_engine_slices_prepare_turns_and_hold_the_synthesis_judge(self) -> None:
+    def test_registered_research_engine_slices_prepare_turns_and_hold_their_judge(self) -> None:
         expected_hash = baselines.expected_config_hash(None, reranker=self.production_reranker)
         self.assertIsInstance(expected_hash, str)
-        for name in ("research-qa-retrieval", "research-qa-synthesis"):
+        for name, prompt_id in (
+            (RETRIEVAL, None),
+            (SYNTHESIS, PROMPT.id),
+            (LOOKUP, None),
+            (UNANSWERABLE, None),
+            *((name, PREMISE_CORRECTION_PROMPT.id) for name in REPORTED_SLICES),
+        ):
             with self.subTest(slice_name=name):
                 spec = SLICE_RUNNERS[name]
                 host = EvalHost()
@@ -1301,11 +1321,13 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(context.expected_config_hash, expected_hash)
                 overrides = json.loads(_binding(_write_sql(host), "overrides"))
                 self.assertEqual(overrides["research"], {"door": "turn", "config_hash": expected_hash})
+                self.assertEqual(overrides[research_qa_slice.RUN_KEY], {"definition": research_qa_slice.DEFINITION_ID})
                 self.assertEqual(context.served_model_name, target.served_model_name)
-                self.assertEqual(context.judge_prompt_id, spec.judge_prompt)
-                if name == "research-qa-synthesis":
+                self.assertEqual(context.judge_prompt_id, prompt_id)
+                if prompt_id is not None:
                     hold.assert_called_once()
                     self.assertIs(context.judge_retry, held)
+                    self.assertIn(f"prompt {prompt_id}", _summary_line(stdout, "preconditions: ok"))
                 else:
                     hold.assert_not_called()
                     self.assertIsNone(context.judge_retry)

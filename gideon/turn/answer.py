@@ -1,16 +1,25 @@
-"""Read generator deltas and emit text released by the research turn's lag window."""
+"""Judge generator deltas and release checked paragraphs of a Legal answer."""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Final, Literal
+from typing import Final, Literal, Self
 
 from gideon import guardrail
 from gideon.api.progress import REASONING_KEYS
 from gideon.api.sse import DONE_EVENT
 from gideon.turn import events
-from gideon.turn.citation import CitationStream, GateReport
-from gideon.turn.events import EndWord
+from gideon.turn.citation import CitationHit, TagReader
+from gideon.turn.events import EndWord, SentencePayload
+from gideon.turn.hold import (
+    HoldReport,
+    HoldResult,
+    ParagraphHold,
+    Release,
+    SentenceSpan,
+)
+from gideon.turn.kinds import UserDetails
+from gideon.turn.research import RESEARCH_CONFIG
 
 # The branch identifies Legal chats in the shared guardrail record.
 LEGAL_BRANCH: Final = "gideon-legal"
@@ -23,7 +32,25 @@ class AnswerText:
     """One text event and the report that can be kept once it is sent."""
 
     event: bytes = field(repr=False)
-    report: GateReport | None
+    report: HoldReport
+    is_paragraph: bool
+
+
+def _sentence_payloads(spans: Iterable[SentenceSpan]) -> list[SentencePayload]:
+    return [
+        {"start": span.start, "end": span.end, "kind": span.kind, "shown": span.shown, "details": span.details}
+        for span in spans
+    ]
+
+
+def _text_events(releases: Iterable[Release], *, refusal: bool = False) -> tuple[AnswerText, ...]:
+    return tuple(
+        AnswerText(
+            events.text(release.text, _sentence_payloads(release.sentences)),
+            release.report, not refusal and bool(release.text.strip()),
+        )
+        for release in releases if release.text
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,14 +62,44 @@ class AnswerStep:
     finish_reason: str | None = field(default=None, repr=False)
     end: EndWord | None = None
     family: str | None = None
-    _displayed: str = field(default="", repr=False)
+    pending_hold: ParagraphHold[guardrail.Trip] | None = field(default=None, repr=False)
+    report: HoldReport | None = None
+    _text: str = field(default="", repr=False)
+    _sentences: tuple[SentenceSpan, ...] = field(default=(), repr=False)
+
+    @classmethod
+    def from_hold(
+        cls, result: HoldResult, *, finish_reason: str | None,
+        earlier_events: tuple[AnswerText, ...] = (), family: str | None = None,
+    ) -> "AnswerStep":
+        """Carry a hold resolution into the terminal answer and any further text events."""
+
+        tripped = result.end == "tripped"
+        return cls(
+            events=earlier_events + _text_events(result.releases, refusal=tripped),
+            outcome="tripped" if tripped else "finished",
+            finish_reason=finish_reason, end="truncated" if result.end == "complete" and finish_reason == "length" else result.end,
+            family=family, report=result.report, _text=result.text, _sentences=result.sentences,
+        )
+
+    @classmethod
+    def from_trip(
+        cls, hold: ParagraphHold[guardrail.Trip], trip: guardrail.Trip, *, finish_reason: str | None,
+        earlier_events: tuple[AnswerText, ...] = (),
+    ) -> "AnswerStep":
+        """Discard withheld text and send the refusal for an already recorded trip."""
+
+        result = hold.trip(guardrail.refusal_for(trip.family), separator=guardrail.REFUSAL_SEPARATOR)
+        return cls.from_hold(result, finish_reason=finish_reason, earlier_events=earlier_events, family=trip.family)
 
     def answer_event(self, timings_ms: Mapping[str, float | None]) -> bytes | None:
         """Encode the terminal answer after the sender measures the released text."""
 
         if self.end is None:
             return None
-        return events.answer(self._displayed, self.end, timings_ms, family=self.family)
+        return events.answer(
+            self._text, self.end, timings_ms, family=self.family, sentences=_sentence_payloads(self._sentences),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +109,26 @@ class TokenUsage:
     prompt_tokens: int
     completion_tokens: int
     reasoning_tokens: int | None
+
+    @classmethod
+    def from_usage(cls, usage: object) -> Self | None:
+        """Read the well-formed token counts in a completion usage object."""
+
+        if not isinstance(usage, dict):
+            return None
+        prompt_tokens = usage.get("prompt_tokens")
+        completion_tokens = usage.get("completion_tokens")
+        if (
+            type(prompt_tokens) is not int or prompt_tokens < 0
+            or type(completion_tokens) is not int or completion_tokens < 0
+        ):
+            return None
+        details = usage.get("completion_tokens_details")
+        reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
+        return cls(
+            prompt_tokens, completion_tokens,
+            reasoning_tokens if type(reasoning_tokens) is int and reasoning_tokens >= 0 else None,
+        )
 
 
 def stream_state(question: str, source: str, chat_id: str | None = None) -> guardrail.StreamState:
@@ -63,12 +140,16 @@ def stream_state(question: str, source: str, chat_id: str | None = None) -> guar
 
 
 class AnswerMechanics:
-    """Judge and accumulate the displayed answer for one generator attempt."""
+    """Judge and hold the model's answer during one generator attempt."""
 
-    def __init__(self, state: guardrail.StreamState, citations: CitationStream) -> None:
+    def __init__(
+        self, state: guardrail.StreamState, hits: Iterable[CitationHit], config: Mapping[str, object] = RESEARCH_CONFIG,
+        *, user_details: UserDetails | None = None,
+    ) -> None:
         self._check = guardrail.StreamCheck(state, judge=guardrail.judge_rendered)
-        self._citations = citations
-        self._released: list[str] = []
+        citations = tuple(hits)
+        self._reader = TagReader(citations)
+        self._hold = ParagraphHold(citations, config, user_details=user_details, screen=self._screen)
         # Whitespace the window released before any visible answer text: held back, so an
         # attempt whose answer is blank finishes empty and the retry never follows sent text.
         self._held = ""
@@ -78,13 +159,21 @@ class AnswerMechanics:
 
     def __repr__(self) -> str:
         state = self._check.state
-        return f"AnswerMechanics(released_deltas={len(self._released)}, finished={state.finished}, tripped={state.trip is not None})"
+        return f"AnswerMechanics(finished={state.finished}, tripped={state.trip is not None})"
 
     @property
     def usage(self) -> TokenUsage | None:
         """The last well-formed usage from this attempt, if any."""
 
         return self._usage
+
+    def _screen(self, text: str) -> guardrail.Trip | None:
+        state = self._check.state
+        verdict = guardrail.judge_rendered((text,), text, state.supplied, state.confirmation)
+        if isinstance(verdict, guardrail.Trip):
+            guardrail.record_stream_trip(state, verdict)
+            return verdict
+        return None
 
     def process(self, payload: str) -> AnswerStep:
         """Process one reassembled payload and release any text the judge approved."""
@@ -99,29 +188,13 @@ class AnswerMechanics:
                 return self._finish()
             chunk = json.loads(payload)
             if isinstance(chunk, dict):
-                self._read_usage(chunk.get("usage"))
+                if (usage := TokenUsage.from_usage(chunk.get("usage"))) is not None:
+                    self._usage = usage
                 if "error" in chunk and "choices" not in chunk:
                     return self._finish(unfinished="engine-error")
             return self._process_chunk(chunk)
         except Exception as error:  # noqa: BLE001 - unjudgeable payloads fail closed with the exception class alone.
             return self.fail_closed(error)
-
-    def _read_usage(self, usage: object) -> None:
-        if not isinstance(usage, dict):
-            return
-        prompt_tokens = usage.get("prompt_tokens")
-        completion_tokens = usage.get("completion_tokens")
-        if (
-            type(prompt_tokens) is not int or prompt_tokens < 0
-            or type(completion_tokens) is not int or completion_tokens < 0
-        ):
-            return
-        details = usage.get("completion_tokens_details")
-        reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
-        self._usage = TokenUsage(
-            prompt_tokens, completion_tokens,
-            reasoning_tokens if type(reasoning_tokens) is int and reasoning_tokens >= 0 else None,
-        )
 
     def _process_chunk(self, chunk: object) -> AnswerStep:
         choices = chunk.get("choices") if isinstance(chunk, dict) else None
@@ -153,10 +226,13 @@ class AnswerMechanics:
 
         released = self._check.append(content) if content else ""
         if (trip := self._check.state.trip) is not None:
-            return self._trip_step(trip, released, finish_reason=finish_reason)
+            return self._trip_step(trip, finish_reason=finish_reason)
         if finish_reason is not None:
             return self._finish(released, finish_reason=finish_reason)
-        return AnswerStep(events=self._answer(released))
+        emitted = _text_events(self._feed(released))
+        if (trip := self._hold.refusal) is not None:
+            return self._trip_step(trip, earlier_events=emitted)
+        return AnswerStep(events=emitted)
 
     def settle(self) -> AnswerStep:
         """Release the judged tail when the stream ends without a finish reason."""
@@ -188,54 +264,45 @@ class AnswerMechanics:
     ) -> AnswerStep:
         tail = self._check.finish()
         if (trip := self._check.state.trip) is not None:
-            return self._trip_step(trip, released, finish_reason=finish_reason)
-        emitted = self._answer(released, tail, finish=True)
+            emitted = _text_events(self._feed(released))
+            return self._trip_step(trip, finish_reason=finish_reason, earlier_events=emitted)
+        releases = self._feed(released + tail) + self._hold.feed(self._reader.finish()) + self._hold.finish()
+        emitted = _text_events(releases)
+        if (trip := self._hold.refusal) is not None:
+            return self._trip_step(trip, finish_reason=finish_reason, earlier_events=emitted)
         if finish_reason is None:
             step = AnswerStep(events=emitted, outcome=unfinished)
         elif not self._model_visible:
             step = AnswerStep(outcome="empty", finish_reason=finish_reason)
-        else:
+        elif self._hold.held_sentences:
             step = AnswerStep(
-                events=emitted, outcome="finished", finish_reason=finish_reason,
-                end="truncated" if finish_reason == "length" else "complete", _displayed="".join(self._released),
+                events=emitted, outcome="finished", finish_reason=finish_reason, pending_hold=self._hold,
             )
+        else:
+            resolved = self._hold.resolve()
+            if (trip := self._hold.refusal) is not None:
+                return self._trip_step(trip, finish_reason=finish_reason, earlier_events=emitted)
+            assert resolved is not None
+            step = AnswerStep.from_hold(resolved, finish_reason=finish_reason, earlier_events=emitted)
         self._check.state.finished = True
         return step
 
-    def _trip_step(self, trip: guardrail.Trip, released: str = "", *, finish_reason: str | None = None) -> AnswerStep:
-        prefix = self._answer(released, finish=True)
-        refusal = guardrail.refusal_for(trip.family)
-        # Held whitespace is no released answer, so a refusal after it stands alone.
-        report = None
-        if self._released:
-            refusal = guardrail.REFUSAL_SEPARATOR + refusal
-            report = self._citations.report
-        emitted = prefix + self._release(refusal, report)
+    def _trip_step(
+        self, trip: guardrail.Trip, *, finish_reason: str | None = None, earlier_events: tuple[AnswerText, ...] = (),
+    ) -> AnswerStep:
+        step = AnswerStep.from_trip(self._hold, trip, finish_reason=finish_reason, earlier_events=earlier_events)
         self._check.state.finished = True
-        return AnswerStep(
-            events=emitted, outcome="tripped", finish_reason=finish_reason, end="tripped", family=trip.family,
-            _displayed="".join(self._released),
-        )
+        return step
 
-    def _answer(self, *deltas: str, finish: bool = False) -> tuple[AnswerText, ...]:
-        """Render released model text, holding leading whitespace until visible text follows it."""
+    def _feed(self, delta: str) -> tuple[Release, ...]:
+        """Send judged model text to the hold once it has visible content."""
 
-        emitted: tuple[AnswerText, ...] = ()
-        for delta in deltas:
-            if not self._model_visible:
-                self._held += delta
-                if not self._held.strip():
-                    continue
-                delta, self._held = self._held, ""
-                self._model_visible = True
-            emitted += self._release(self._citations.feed(delta), self._citations.report)
-        if finish:
-            emitted += self._release(self._citations.finish(), self._citations.report)
-        return emitted
-
-    def _release(self, text: str, report: GateReport | None) -> tuple[AnswerText, ...]:
-        if not text:
+        if not delta:
             return ()
-        event = AnswerText(events.text(text), report)
-        self._released.append(text)
-        return (event,)
+        if not self._model_visible:
+            self._held += delta
+            if not self._held.strip():
+                return ()
+            delta, self._held = self._held, ""
+            self._model_visible = True
+        return self._hold.feed(self._reader.feed(delta))

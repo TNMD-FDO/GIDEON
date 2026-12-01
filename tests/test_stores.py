@@ -58,6 +58,7 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0034_turn_log.sql": (ROOT / "migrations/0034_turn_log.sql").read_text(),
     f"{ROOT}/migrations/0035_session_reader.sql": (ROOT / "migrations/0035_session_reader.sql").read_text(),
     f"{ROOT}/migrations/0036_turn_reader_sections.sql": (ROOT / "migrations/0036_turn_reader_sections.sql").read_text(),
+    f"{ROOT}/migrations/0037_turn_reader_chunks.sql": (ROOT / "migrations/0037_turn_reader_chunks.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -215,6 +216,7 @@ class Converge(unittest.TestCase):
                 "0034_turn_log",
                 "0035_session_reader",
                 "0036_turn_reader_sections",
+                "0037_turn_reader_chunks",
             ),
         )
 
@@ -467,6 +469,7 @@ class Converge(unittest.TestCase):
                 "0034_turn_log",
                 "0035_session_reader",
                 "0036_turn_reader_sections",
+                "0037_turn_reader_chunks",
             ),
         )
 
@@ -1003,8 +1006,10 @@ class SessionReaderGrants(unittest.TestCase):
         self.assertEqual(spec.memberships, ())
 
 
-class TurnReaderSectionsGrant(unittest.TestCase):
-    def test_turn_reader_receives_only_select_on_sections(self) -> None:
-        text = MIGRATIONS[f"{ROOT}/migrations/0036_turn_reader_sections.sql"]
-        sql = " ".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
-        self.assertEqual(" ".join(sql.split()), "GRANT SELECT ON TABLE sections TO gideon_ro_turn;")
+class TurnReaderTableGrants(unittest.TestCase):
+    def test_later_turn_reader_grants_each_allow_one_table_read(self) -> None:
+        for migration, table in (("0036_turn_reader_sections", "sections"), ("0037_turn_reader_chunks", "chunks")):
+            with self.subTest(migration=migration):
+                text = MIGRATIONS[f"{ROOT}/migrations/{migration}.sql"]
+                sql = " ".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
+                self.assertEqual(" ".join(sql.split()), f"GRANT SELECT ON TABLE {table} TO gideon_ro_turn;")

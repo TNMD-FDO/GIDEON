@@ -1,8 +1,10 @@
-"""The retrieval reply and Legal prompt use the same out-of-corpus rule."""
+"""The retrieval reply, Legal prompt, and status line share out-of-corpus facts."""
 
 import json
+import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
 
 from test_turn_legs import FIXTURES, turn_fixture
 
@@ -18,10 +20,12 @@ from gideon.turn.objects import ObjectSearch, TurnObject
 from gideon.turn.plan import PlanFallback, QueryPlan
 from gideon.turn.prompt import OutOfCorpusCourt, OutOfCorpusObject, PromptProvenance
 from gideon.turn.provenance import (
+    StatusLineFacts,
     TurnTimings,
     prompt_provenance,
     reply_body,
     retrieval_provenance,
+    status_line_facts,
 )
 from gideon.turn.scope import read_court_file
 
@@ -104,6 +108,78 @@ class TurnProvenance(unittest.TestCase):
                         OutOfCorpusObject(6, "docket", resolved, False),
                     ), out_of_corpus_courts=expected_courts,
                 ))
+
+    def test_status_line_facts_agree_with_the_recorded_turns_prompt_provenance(self) -> None:
+        fixture = turn_fixture("legal-prompt.json")
+        recorded = fixture["provenance"]
+        lockfiles = tuple(recorded["lockfiles"])
+        outside, = recorded["out_of_corpus_courts"]
+        inside_name = fixture["hits"][-1]["court"]
+        inside_id = "fixture-circuit"
+        named_courts = (outside["name"], inside_name)
+        court_document = {
+            "format": self.fixture["format"],
+            "courts": {
+                **self.fixture["courts"],
+                inside_id: {"level": "circuit", "circuit": inside_id, "state": None, "name": inside_name},
+            },
+            "lockfiles": {label: [inside_id] for label in lockfiles},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "courts.json"
+            path.write_text(json.dumps(court_document), encoding="utf-8")
+            court_file = read_court_file(path)
+        scope = court_file.resolve(court_file.match(" or ".join(named_courts), ()), lockfiles)
+        assert scope is not None
+
+        misses = recorded["out_of_corpus_objects"]
+        spelling = "Fictitious object text"
+        matched_spelling, = _MATCHED.values
+        matched_index = max(entry["index"] for entry in misses) + 1
+        objects = (
+            *(TurnObject(entry["index"], ExactObject(entry["object_type"], 0, len(spelling), spelling), None)
+              for entry in misses),
+            TurnObject(matched_index, ExactObject("bare_section", 0, len(matched_spelling), matched_spelling), None),
+        )
+        matched = SearchResult(_MATCHED, (replace(_SELECTED, court=inside_id),))
+        object_leg = ObjectLegResult(
+            {matched_index: (matched,)}, None, 1, 1, 1, {matched_index: matched_index},
+        )
+        hits = tuple(
+            replace(
+                self.final_set.hits[0], number=hit["number"], chunk_id=f"fixture-prompt-chunk-{hit['number']}",
+                pool_rank=hit["number"], rank=hit["number"], authority_tier=hit["authority_tier"],
+            )
+            for hit in fixture["hits"]
+        )
+        final_set = FinalSet(hits, {"budget_dropped": 0}, "ok", ())
+        prompt = prompt_provenance(
+            lockfiles=lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            stated_scope=scope, final_set=final_set, court_file=court_file,
+        )
+        self.assertEqual(prompt.lockfiles, lockfiles)
+        self.assertEqual(prompt.plan_mode, recorded["plan_mode"])
+        self.assertEqual(prompt.out_of_corpus_courts, (OutOfCorpusCourt(**outside),))
+        self.assertEqual(
+            [(obj.index, obj.object_type, obj.resolved) for obj in prompt.out_of_corpus_objects],
+            [(entry["index"], entry["object_type"], entry["resolved"]) for entry in misses],
+        )
+
+        facts = status_line_facts(
+            lockfiles=lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            stated_scope=scope, final_set=final_set, court_file=court_file,
+        )
+        self.assertEqual(facts, StatusLineFacts(
+            lockfiles=tuple(prompt.lockfiles),
+            named_courts=named_courts,
+            out_of_corpus_courts=tuple(court.name for court in prompt.out_of_corpus_courts),
+            out_of_corpus_object_count=len(prompt.out_of_corpus_objects),
+            fallback=prompt.plan_mode == "fallback",
+            passage_count=len(fixture["hits"]),
+            budget_emptied=False,
+        ))
+        for value in (*named_courts, *lockfiles):
+            self.assertNotIn(value, repr(facts))
 
     def test_reply_serializes_history_counts_and_elapsed_milliseconds(self) -> None:
         config = effective_config(reranker=False)

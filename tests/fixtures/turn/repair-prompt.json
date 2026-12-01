@@ -1,0 +1,30 @@
+{
+  "answer": "The fictitious harbor board must post notice before closing a pier. [SRC:1]\n\nThe fictitious notice rule applies at night. [SRC:9] The storm exception applied. [SRC:01] The note says “the fictitious notice rule” and lists a fee of $719. The note says “the fictitious notice rule” and calls the gate “locked until dawn”. The note says “the fictitious notice rule” and cites Rule 77. The note says “the fictitious notice rule” and names Fictitious Quay v. Lantern.",
+  "added_messages": [
+    {
+      "role": "assistant",
+      "content": "The fictitious harbor board must post notice before closing a pier. [SRC:1]\n\nThe fictitious notice rule applies at night. [SRC:9] The storm exception applied. [SRC:01] The note says “the fictitious notice rule” and lists a fee of $719. The note says “the fictitious notice rule” and calls the gate “locked until dawn”. The note says “the fictitious notice rule” and cites Rule 77. The note says “the fictitious notice rule” and names Fictitious Quay v. Lantern."
+    },
+    {
+      "role": "user",
+      "content": "Rewrite only the numbered sentences below. When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. Return one entry per numbered sentence, using its number as the position. Use empty text if you cannot rewrite a sentence as requested.\n\n1. The fictitious notice rule applies at night. [SRC:9]\nA source tag points to an unavailable passage. Include a tag for a supplied passage that supports the rewrite.\n\n2.  The storm exception applied. [SRC:01]\nA source tag has the wrong form. Include a correctly formed tag for a supplied passage that supports the rewrite.\n\n3.  The note says “the fictitious notice rule” and lists a fee of $719.\nThe sentence includes a figure absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag.\n\n4.  The note says “the fictitious notice rule” and calls the gate “locked until dawn”.\nThe sentence includes a quotation absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag.\n\n5.  The note says “the fictitious notice rule” and cites Rule 77.\nThe sentence includes a citation absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag.\n\n6.  The note says “the fictitious notice rule” and names Fictitious Quay v. Lantern.\nThe sentence includes a case absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag."
+    }
+  ],
+  "quotations": {
+    "spans": {
+      "1": "The harbor where the fictitious committee had spent the entire morning counting lanterns, checking the tide and copying the register stayed open.",
+      "2": "The keeper confirmed that the second dock opened."
+    },
+    "answer": "The keeper wrote, “the violet beacon sank” [SRC:1] and “the silver pier vanished” [SRC:1].\nThe keeper wrote, “the second dock opened” [SRC:1].\nThe keeper wrote, “The harbor [briefly] stayed open” [SRC:1].\nThe keeper wrote, “the lantern rested [SRC:2].\nThe keeper wrote, “the second [SRC:2] dock opened” [SRC:2].",
+    "added_messages": [
+      {
+        "role": "assistant",
+        "content": "The keeper wrote, “the violet beacon sank” [SRC:1] and “the silver pier vanished” [SRC:1].\nThe keeper wrote, “the second dock opened” [SRC:1].\nThe keeper wrote, “The harbor [briefly] stayed open” [SRC:1].\nThe keeper wrote, “the lantern rested [SRC:2].\nThe keeper wrote, “the second [SRC:2] dock opened” [SRC:2]."
+      },
+      {
+        "role": "user",
+        "content": "Rewrite only the numbered sentences below. When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. Return one entry per numbered sentence, using its number as the position. Use empty text if you cannot rewrite a sentence as requested.\n\n1. The keeper wrote, “the violet beacon sank” [SRC:1] and “the silver pier vanished” [SRC:1].\n\nThe quotation is absent from the passage its tag names. Quote that passage's exact words and keep its tag, or return empty text for the sentence.\n\n2. The keeper wrote, “the second dock opened” [SRC:1].\n\nThe quotation comes from a different passage than its tag names. Tag the passage that contains the quotation.\n\n3. The keeper wrote, “The harbor [briefly] stayed open” [SRC:1].\n\nA bracketed change replaces too much of the passage. Quote the words as written and keep the passage's tag.\n\n4. The keeper wrote, “the lantern rested [SRC:2].\n\nA quotation mark has no partner. Close the quotation in the same sentence and keep the passage's tag.\n\n5. The keeper wrote, “the second [SRC:2] dock opened” [SRC:2].\nA source tag appears inside the quotation marks. Put it after the closing mark."
+      }
+    ]
+  }
+}

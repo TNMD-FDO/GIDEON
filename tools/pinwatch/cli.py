@@ -71,7 +71,7 @@ def _bump_text(bump: Bump) -> str:
 
 
 def _would(dry_run: bool) -> str:
-    return "would " if dry_run else ""
+    return "would be " if dry_run else ""
 
 
 def _closed_comment(pin: Pin) -> str:
@@ -105,7 +105,7 @@ def _skill_completed_row(
         if branch_title != open_pr.title:
             if not dry_run:
                 edit(host, root, open_pr.number, branch_title, _body(pin, branch_bump, bindings))
-            wording = "would retitled to" if dry_run else "retitled to"
+            wording = "would be retitled to" if dry_run else "retitled to"
             suffix = f" — PR {open_pr.url} {wording} {branch_values[0]}"
     if not state.carries:
         suffix += f"; upstream now {bump.changes[0].new}"
@@ -198,7 +198,7 @@ def _process_pin(
     if open_pr is None:
         body = _body(pin, bump, bindings)
         if dry_run:
-            return f"{pin.id}: would opened — {_bump_text(bump)}", False
+            return f"{pin.id}: would be opened — {_bump_text(bump)}", False
         try:
             push_bump(host, root, head, pin.lock, patched, title)
             url = create(host, root, head, title, body)

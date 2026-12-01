@@ -2521,6 +2521,7 @@ class PullRequestContracts(unittest.TestCase):
         self.assertIn("only on a box whose site file selects this pin's profile", body)
         self.assertIn("maintenance window from go-live", body)
         self.assertIn("role `generator`", body)
+        self.assertIn("Follow `docs/runbooks/model-upgrade.md` from this proposal to its tag", body)
         self.assertIn("7 GB", body)
         self.assertIn("Re-judge the profile's memory row", body)
         self.assertIn("python3 tests/regenerate_render_fixtures.py", body)
@@ -2579,8 +2580,8 @@ class PullRequestContracts(unittest.TestCase):
         )
         body = body_for(runner, ())
         self.assertIn("automatic updates disabled", body)
-        self.assertIn("bring the checkout that runs provision to the merged commit", body)
-        self.assertIn("sudo python3 -m gideon host provision", body)
+        self.assertIn("upgrade the box to the release that carries it", body)
+        self.assertIn("sudo gideon upgrade <tag>", body)
         self.assertIn("thirty days", body)
         self.assertIn("ci-runner.md", body)
         driver = Bump(
@@ -2832,7 +2833,7 @@ class CliContracts(unittest.TestCase):
         )
         self.assertEqual(result, 0, stderr)
         self.assertIn(
-            "skills.matt-pocock: would opened — ddddddd → eeeeeee (proposal)", stdout
+            "skills.matt-pocock: would be opened — ddddddd → eeeeeee (proposal)", stdout
         )
         self.assertEqual(
             set(host.files),
@@ -2861,7 +2862,7 @@ class CliContracts(unittest.TestCase):
         )
         self.assertEqual(result, 0, stderr)
         self.assertIn(
-            f"{pin_id}: would opened — {current} → {candidate} (proposal)",
+            f"{pin_id}: would be opened — {current} → {candidate} (proposal)",
             stdout,
         )
 
@@ -2967,7 +2968,7 @@ class CliContracts(unittest.TestCase):
             ["--only", "skills.matt-pocock", "--dry-run"],
         )
         self.assertEqual(result, 0, stderr)
-        self.assertIn("would retitled to fffffff; upstream now eeeeeee", stdout)
+        self.assertIn("would be retitled to fffffff; upstream now eeeeeee", stdout)
         self.assertFalse(any(call[0][:3] == ("gh", "pr", "edit") for call in dry_host.calls))
 
     def test_human_skill_branch_without_a_readable_record_is_left_alone(self) -> None:
@@ -3431,7 +3432,7 @@ class CliContracts(unittest.TestCase):
             ["--only", "images.caddy", "--dry-run"],
         )
         self.assertEqual(result, 0, stderr)
-        self.assertIn("would closed", stdout)
+        self.assertIn("would be closed", stdout)
         self.assertEqual(
             set(host.files), {"/repo/models.lock", "/repo/requirements-dev.txt"}
         )
@@ -3758,7 +3759,7 @@ class CliContracts(unittest.TestCase):
                     "images.postgres.build_args.PYPI_VERSION: failed —", stdout
                 )
                 self.assertIn(
-                    f"host.driver.branch: would opened — {DRIVER_BRANCH} → "
+                    f"host.driver.branch: would be opened — {DRIVER_BRANCH} → "
                     f"{NEXT_BRANCH} (proposal)",
                     stdout,
                 )
@@ -3799,7 +3800,7 @@ class CliContracts(unittest.TestCase):
             ["--only", "models.generator", "--dry-run"],
         )
         self.assertEqual(result, 0, stderr)
-        self.assertIn("models.generator: would opened", stdout)
+        self.assertIn("models.generator: would be opened", stdout)
         self.assertFalse(any(call[0][:2] == ("git", "push") for call in dry_host.calls))
 
         open_host = PinWatchHost(models_text=FICTITIOUS_MODELS_LOCK_TEXT)
@@ -3852,7 +3853,7 @@ class CliContracts(unittest.TestCase):
             ["--only", "models.generator", "--dry-run"],
         )
         self.assertEqual(result, 0, stderr)
-        self.assertIn("models.generator: would opened", stdout)
+        self.assertIn("models.generator: would be opened", stdout)
         self.assertIn("(proposal)", stdout)
         self.assertFalse(any(call[0][:2] == ("git", "push") for call in dry_host.calls))
 

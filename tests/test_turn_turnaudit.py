@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import get_args
 from unittest.mock import patch
@@ -12,12 +13,14 @@ from test_turn_endpoint import (
     FULL_TURN,
     TurnEndpointFixture,
     completion,
+    dropped_repair,
+    expected_hold_checks,
     with_finishing_delta,
 )
 
-from gideon.turn import objects, turnaudit, turnlog
+from gideon.turn import hold, notice, objects, turnaudit, turnlog
 from gideon.turn.answer import LEGAL_BRANCH
-from gideon.turn.citation import CITATION_FORMAT, CitationStream
+from gideon.turn.citation import CITATION_FORMAT, TagReader
 from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.finalset import FinalHit
 from gideon.turn.states import State
@@ -33,9 +36,12 @@ class TurnAudit(unittest.TestCase):
         )
 
     def test_detail_contains_the_kept_values_and_sorted_grants(self) -> None:
-        stream = CitationStream(())
-        stream.feed("Fictitious answer. [SRC:7] [SRC:?]")
-        self.turn.gate_report = stream.report
+        paragraph_hold = hold.ParagraphHold[object](())
+        paragraph_hold.feed(TagReader(()).feed("Fictitious answer. [SRC:7] [SRC:?]"))
+        paragraph_hold.finish()
+        result = paragraph_hold.resolve()
+        assert result is not None
+        self.turn.gate_report = result.report
         values = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
         values["support_level"] = "thin"
         row = turnaudit.build_row(
@@ -58,7 +64,10 @@ class TurnAudit(unittest.TestCase):
             "corpus_lockfiles": list(self.turn.corpus_lockfiles or ()),
             "returned": [],
             "support_level": values["support_level"],
-            "gate_counts": {"citation_format": CITATION_FORMAT, "tags": 2, "resolved": 0, "unresolved": 1, "malformed": 1},
+            "gate_counts": {
+                "citation_format": CITATION_FORMAT, "tags": 2, "resolved": 0, "unresolved": 1, "malformed": 1,
+                "held": 1, "repaired": 0, "removed": 1,
+            },
             "latency_ms": self.turn.timings_ms["total"],
         })
 
@@ -85,6 +94,23 @@ class TurnAudit(unittest.TestCase):
                 self.assertIsNone(row.user_id)
                 self.assertNotIn(row.run_id, run_ids)
                 run_ids.add(row.run_id)
+
+    def test_gate_counts_use_distinct_sentence_totals_with_the_same_keys(self) -> None:
+        # Each check held the same sentences.
+        totals = hold.CheckCounts(2, 1, 1)
+        self.turn.gate_report = replace(
+            hold.ParagraphHold[object](()).report,
+            checks={check.id: totals for check in hold.CHECKS},
+            sentences=totals,
+        )
+        values = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+        row = turnaudit.build_row(
+            values, sent_count=0, claim="user", branch=LEGAL_BRANCH, user_id=None, kb_ids=(),
+        )
+        self.assertEqual(row.detail["gate_counts"], {
+            "citation_format": CITATION_FORMAT, "tags": 0, "resolved": 0, "unresolved": 0, "malformed": 0,
+            "held": totals.held, "repaired": totals.repaired, "removed": totals.removed,
+        })
 
     def test_only_the_sent_prefix_of_evidence_is_returned(self) -> None:
         self.turn.evidence = [
@@ -133,29 +159,34 @@ class GateCounts(TurnEndpointFixture):
         self.assertEqual(report["tag_resolution"], {"tags": 0, "resolved": 0, "unresolved": 0, "malformed": 0})
         self.assertEqual(self.audit_row()["detail"]["gate_counts"], {
             "citation_format": report["citation_format"], **report["tag_resolution"],
+            **report["hold"]["sentences"],
         })
 
-    def test_tag_outside_the_final_set_passes_through_and_is_counted_in_both_rows(self) -> None:
+    def test_tag_outside_the_final_set_is_withheld_and_counted_in_both_rows(self) -> None:
         limit = RETRIEVAL_CONFIG["final_k"]
         assert isinstance(limit, int)
         number = limit + 1
         tag = f"[SRC:{number}]"
-        self.completions = [completion(FixtureStream(with_finishing_delta(self.capture, suffix=f" {tag}")))]
+        self.completions = [completion(FixtureStream(with_finishing_delta(self.capture, suffix=f" {tag}"))), dropped_repair(1)]
         with patch.object(objects, "extract_objects", return_value=objects.TurnExtraction((), ())):
             emitted = self.read_events(self.request(payload=FULL_TURN))
         self.assertNotIn(number, [body["number"] for kind, body in emitted if kind == "passage"])
-        text = "".join(body["text"] for kind, body in emitted if kind == "text")
-        self.assertTrue(text.endswith(f" {tag}"))
+        self.assertNotIn("text", [kind for kind, _ in emitted])
         kind, answer = emitted[-1]
-        self.assertEqual((kind, answer["text"], answer["end"]), ("answer", text, "complete"))
+        self.assertEqual((kind, answer["text"], answer["end"]), ("answer", notice.NOTHING_SURVIVES_NOTICE, "unverified"))
+        self.assertIsNone(answer["timings_ms"]["first_text"])
         row = self.turn_row()
-        self.assertEqual(row["outcome"], "complete")
+        self.assertEqual(row["outcome"], "unverified")
         report = json.loads(row["gate_report"])
         self.assertEqual(report["citation_format"], CITATION_FORMAT)
         self.assertEqual(report["tag_resolution"], {"tags": 1, "resolved": 0, "unresolved": 1, "malformed": 0})
         self.assertEqual(report["entries"], [{
             "ordinal": 1, "number": number, "chunk_id": None, "reason": "outside_final_set", "risk": None,
         }])
+        self.assertEqual((report["citations"]["full"], report["citations"]["short"]), (0, 0))
+        self.assertEqual(report["hold"]["paragraphs_released"], 0)
+        self.assertEqual(report["hold"]["checks"], expected_hold_checks(held=1, removed=1))
         self.assertEqual(self.audit_row()["detail"]["gate_counts"], {
             "citation_format": report["citation_format"], **report["tag_resolution"],
+            "held": 1, "repaired": 0, "removed": 1,
         })

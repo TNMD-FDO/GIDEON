@@ -1,0 +1,1028 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "resolved tag takes precedence and opens a quotation",
+      "question": "The lantern stayed lit.",
+      "history": [],
+      "case_names": ["Fictitious Harbor v. Beacon"],
+      "sentences": [
+        {
+          "text": "The record says “or pay $9,999. [SRC:1]",
+          "kind": "source_claim",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": true
+        },
+        {
+          "text": "The lantern stayed lit.”",
+          "kind": "user_fact",
+          "matched_spans": [[0, 23]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "failed tag takes precedence and closes a quotation",
+      "question": "I waited 14 days.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "“The quay was empty.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["quotation"],
+          "quote_open": true
+        },
+        {
+          "text": "It stayed empty for 14 days.” [SRC:99]",
+          "kind": "source_claim",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "That could explain the delay.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "quotation marks inside malformed tags are opaque",
+      "question": "I waited 14 days.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "I waited 14 days [SRC:\"] then left.",
+          "kind": "source_claim",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "That could explain the delay.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "reasoning without details",
+      "question": "I waited 14 days.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "That might explain why the keeper left.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "reasoning around the user's figure",
+      "question": "I waited 14 days.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "After 14 days, the delay might explain the keeper's decision.",
+          "kind": "user_fact",
+          "matched_spans": [[6, 13]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "some details match",
+      "question": "I waited 14 days.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "After 14 days, the keeper asked for $987.65.",
+          "kind": "user_fact",
+          "matched_spans": [[6, 13]],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "only invented details",
+      "question": "I waited 14 days.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The keeper asked for $987.65.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "same numeral with different unit",
+      "question": "I waited 14 days.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The keeper waited 14 years.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "bare numeral and a figure with a unit stay distinct",
+      "question": "My number was 14. I waited 17 days.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The keeper waited 14 days and marked the file 17.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a bare numeral matches on its own",
+      "question": "I marked the lantern 41.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The lantern was marked 41.",
+          "kind": "user_fact",
+          "matched_spans": [[23, 25]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "spelling, spacing, unit case and singular",
+      "question": "I waited FOURTEEN  MONTHS.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "It took fourteen month.",
+          "kind": "user_fact",
+          "matched_spans": [[8, 22]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "It was a fourteen-month delay.",
+          "kind": "user_fact",
+          "matched_spans": [[9, 23]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "spelled and numeric forms stay distinct",
+      "question": "I waited 14 months.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "It was a fourteen-month delay.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "spelled compound with spacing folded",
+      "question": "I waited twenty   one DAYS.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "It was twenty one days.",
+          "kind": "user_fact",
+          "matched_spans": [[7, 22]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "spelled compound with a unit",
+      "question": "I waited in the fictitious harbor.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "I waited one hundred and twenty-one minutes.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "spelled number without a unit",
+      "question": "The fictitious harbor was closed.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "One must show the keeper what changed.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "case, inner spacing, digit groups and decimal punctuation",
+      "question": "The price was $1,234,567.80.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "🪧 The sign says $1 234 567.80.",
+          "kind": "user_fact",
+          "matched_spans": [[16, 29]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "currency and a written scale stay with the number",
+      "question": "The sign says USD 250.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The log marks it 250.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        },
+        {
+          "text": "The sign says usd 250.",
+          "kind": "user_fact",
+          "matched_spans": [[14, 21]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "The sign says USD 250 million.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "irregular plural units",
+      "question": "The gap was 1 foot.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The chart labels it 1 feet.",
+          "kind": "user_fact",
+          "matched_spans": [[20, 26]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "numeric date and time",
+      "question": "The date was 2097-04-23 at 7:19 pm.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The date was 2097-04-23 at 7:19 PM.",
+          "kind": "user_fact",
+          "matched_spans": [[13, 23], [27, 34]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "spelled date and numeric date stay distinct",
+      "question": "The log says April twenty-third, 2097.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "It says APRIL TWENTY-THIRD, 2097.",
+          "kind": "user_fact",
+          "matched_spans": [[8, 32]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "It says April 23, 2097.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "time minutes stay with the hour",
+      "question": "The log says 7:19.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The log says 7:29.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "list marker and bare bracket number",
+      "question": "The fictitious keeper had questions.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "\n  2. Consider whether the passage applies [71].",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "The log has [ 71 ] in the margin.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "only ASCII digits in a bracket are excluded",
+      "question": "The fictitious keeper had questions.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The log has [７１] in the margin.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "quotation matches any folded part of a user message",
+      "question": "I was told to KEEP   the Lantern.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The instruction was “keep the lantern”.",
+          "kind": "user_fact",
+          "matched_spans": [[21, 37]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "digits inside a quotation are part of the quotation",
+      "question": "The log says 19.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The log says \"There were 19 lanterns\".",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["quotation"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "single quotes are prose",
+      "question": "The fictitious keeper left.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The log called it 'the missing lantern'.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "quotation crosses sentences",
+      "question": "I never saw what the note said.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The note read “The harbor closed.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["quotation"],
+          "quote_open": true
+        },
+        {
+          "text": "  The beacon stayed lit.”",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["quotation"],
+          "quote_open": false
+        },
+        {
+          "text": "That raises another question.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "unclosed quotation runs to the end of its paragraph",
+      "question": "The note was missing.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The note read \"The lantern was hidden.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["quotation"],
+          "quote_open": true
+        },
+        {
+          "text": "  The watch ended after dark.\n",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["quotation"],
+          "quote_open": true
+        }
+      ]
+    },
+    {
+      "name": "a paragraph break ends a quotation in the question",
+      "question": "The note opened \"Stay put.\r\n \r\nI waited 14 days.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "I waited 14 days.",
+          "kind": "user_fact",
+          "matched_spans": [[9, 16]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a CRLF inside a paragraph keeps the quotation open",
+      "question": "The note opened \"Stay put.\r\nI waited 14 days.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "I waited 14 days.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "statute key folds case and uses ordered subsections",
+      "question": "My fictitious note names 18 USC 3663A(B)(1) and 18 U.S.C. § 924(c).",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "It names 18 U.S.C. § 3663a(b)(1).",
+          "kind": "user_fact",
+          "matched_spans": [[9, 32]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "It names 18 U.S.C. § 3663a(1)(b).",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["citation"],
+          "quote_open": false
+        },
+        {
+          "text": "It names 18 U.S.C. § 924(e).",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["citation"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "bare citations compare by type and literal folded text",
+      "question": "The notes say §  924(C) and RULE  77.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The notes say \u00a7 924(c) and Rule 77.",
+          "kind": "user_fact",
+          "matched_spans": [[14, 22], [27, 34]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "The notes say 18 U.S.C. § 924(c).",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["citation"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "regulation, court rule, and Guidelines grammar objects",
+      "question": "I wrote 99 CFR 12.34, Federal Rule of Evidence 901(B), and \u00a7 7B1.9.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "See 99 C.F.R. § 12.34, Fed. R. Evid. 901(b), and USSG § 7B1.9.",
+          "kind": "user_fact",
+          "matched_spans": [[4, 21], [23, 43], [49, 61]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "docket keeps its literal form and excludes its digits",
+      "question": "My example was No. 9:98-cv-01234-QZ.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The docket is 9:98-CV-01234-QZ.",
+          "kind": "user_fact",
+          "matched_spans": [[14, 30]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "The docket is 9:98-cv-01234-QX.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["citation"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a reporter cite is read as figures",
+      "question": "I never gave a reporter cite.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "See 999 F.3d 4719 for the fictitious example.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "only the reporter volume matches",
+      "question": "I marked an exhibit 999.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "See 999 F.3d 4719 for the fictitious example.",
+          "kind": "user_fact",
+          "matched_spans": [[4, 7]],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "case caption can match the user's prose",
+      "question": "What about fictitious harbor  vs.   beacon?",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "See Fictitious Harbor vs. Beacon for that argument.",
+          "kind": "user_fact",
+          "matched_spans": [[4, 32]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "caption prefixes and v. are read",
+      "question": "Is In re Fictitious Lantern the one?",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "Consider In re Fictitious Lantern.",
+          "kind": "user_fact",
+          "matched_spans": [[9, 33]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "Consider Ex parte Fictitious Quay.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        },
+        {
+          "text": "Consider Matter of Fictitious Watch.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        },
+        {
+          "text": "Consider Fictitious Quay v. Fictitious Watch.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "whole recorded name includes its number",
+      "question": "I read fictitious  beacon route 47.",
+      "history": [],
+      "case_names": ["Fictitious Beacon Route 47"],
+      "sentences": [
+        {
+          "text": "Consider Fictitious Beacon Route 47.",
+          "kind": "user_fact",
+          "matched_spans": [[9, 35]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a retrieved name still needs a user match",
+      "question": "I read about a route.",
+      "history": [],
+      "case_names": ["Fictitious Beacon Route 47"],
+      "sentences": [
+        {
+          "text": "Consider the Fictitious Beacon Route 47.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        },
+        {
+          "text": "The Beacon might be relevant.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "history contributes user messages only",
+      "question": "It took 5 weeks.",
+      "history": [{"role": "user", "text": "The note said turn the lantern. I waited 27 days."}, {"role": "assistant", "text": "The delay was 89 years in Fictitious Harbor v. Beacon."}],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "There were 5 weeks and 27 days.",
+          "kind": "user_fact",
+          "matched_spans": [[11, 18], [23, 30]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "The log says 89 years.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        },
+        {
+          "text": "The note reads \"turn the lantern\".",
+          "kind": "user_fact",
+          "matched_spans": [[16, 32]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "Consider Fictitious Harbor v. Beacon.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "three unmatched types stay ordered beside a matched span",
+      "question": "I waited 14 days.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "After 14 days, Fictitious Quay v. Watch cited Rule 77 and said \"shut the gate\".",
+          "kind": "user_fact",
+          "matched_spans": [[6, 13]],
+          "unmatched_types": ["case", "citation", "quotation"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a hyphen between a figure and its unit folds as a space",
+      "question": "I waited through a 14-month stretch.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "That 14 month delay is long.",
+          "kind": "user_fact",
+          "matched_spans": [[5, 13]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a caption starts after the sentence's introductory word",
+      "question": "Does Fictitious Harbor v. Beacon apply?",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "In Fictitious Harbor v. Beacon the lantern mattered.",
+          "kind": "user_fact",
+          "matched_spans": [[3, 30]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a longer caption than the user's is no match",
+      "question": "Does Fictitious Harbor v. Lee apply?",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "North Fictitious Harbor v. Lee controls.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "an abbreviated party ends with its period before the versus word",
+      "question": "Does the search hold up?",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "U.S. v. Fictitious Reed supports suppression.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a letter suffix stays with its amount",
+      "question": "I lost money.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The loss was $50k.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "an abbreviated month matches the user's date",
+      "question": "The hearing was Jan. 3.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The hearing was Jan. 3.",
+          "kind": "user_fact",
+          "matched_spans": [[16, 22]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a modal may before an ordinal is no date",
+      "question": "What comes next?",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "They may first seek review.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a recorded name inside a longer caption leaves the caption whole",
+      "question": "Does Fictitious Harbor v. Lee apply?",
+      "history": [],
+      "case_names": ["Fictitious Harbor v. Lee"],
+      "sentences": [
+        {
+          "text": "North Fictitious Harbor v. Lee controls.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a lowercase month keeps its date distinct",
+      "question": "my hearing was april 3",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The hearing was april 3.",
+          "kind": "user_fact",
+          "matched_spans": [[16, 23]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "The hearing was june 3.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "an introductory verb is no part of the caption",
+      "question": "Discuss Fictitious Smith v. Jones.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "Consider Fictitious Smith v. Jones.",
+          "kind": "user_fact",
+          "matched_spans": [[9, 34]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "two adjacent captions read as two",
+      "question": "Compare Fictitious Smith v. Jones and Fictitious Brown v. Green.",
+      "history": [],
+      "case_names": ["Fictitious Smith v. Jones", "Fictitious Brown v. White"],
+      "sentences": [
+        {
+          "text": "Fictitious Smith v. Jones and Fictitious Brown v. White differ.",
+          "kind": "user_fact",
+          "matched_spans": [[0, 25]],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "an abbreviated party opens the second of two adjacent captions",
+      "question": "Compare Fictitious Smith v. Jones and U.S. v. Green.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "Fictitious Smith v. Jones and U.S. v. White differ.",
+          "kind": "user_fact",
+          "matched_spans": [[0, 25]],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "an in re caption after a caption reads as its own",
+      "question": "Compare Fictitious Smith v. Jones and In re Green.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "Fictitious Smith v. Jones and In re White control.",
+          "kind": "user_fact",
+          "matched_spans": [[0, 25]],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a caption followed by an ordinary re is read whole",
+      "question": "Where should this be heard?",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "See Fictitious Smith v. Jones re: venue.",
+          "kind": "analysis",
+          "matched_spans": [],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "two adjacent captions read as two with no recorded name",
+      "question": "Compare Fictitious Smith v. Jones and Fictitious Brown v. Green.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "Fictitious Smith v. Jones and Fictitious Brown v. White differ.",
+          "kind": "user_fact",
+          "matched_spans": [[0, 25]],
+          "unmatched_types": ["case"],
+          "quote_open": false
+        }
+      ]
+    }
+  ]
+}

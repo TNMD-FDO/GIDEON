@@ -1,12 +1,15 @@
-"""Build the Legal prompt for a research turn."""
+"""Build the answer and repair prompts for a Legal research turn."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final
+from typing import Final, get_args
 
 from gideon.turn import research
 from gideon.turn.citation import RiskState
+from gideon.turn.history import ASSISTANT_ROLE, USER_ROLE
+from gideon.turn.hold import CheckedSentence
+from gideon.turn.kinds import DetailType
 from gideon.turn.tier import AuthorityTier
 
 CLOSED_BOOK: Final = (
@@ -48,6 +51,44 @@ THIN_SUPPORT: Final = (
     "The available support is thin. Give a starting point, state what the passages support, "
     "and identify important gaps. Avoid implying that the search was comprehensive."
 )
+REPAIR_INSTRUCTION: Final = (
+    "Rewrite only the numbered sentences below. "
+    "When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. "
+    "Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. "
+    "Return one entry per numbered sentence, using its number as the position. "
+    "Use empty text if you cannot rewrite a sentence as requested."
+)
+_REPAIR_REASON_LINES: Final[Mapping[tuple[str, str], str]] = MappingProxyType({
+    ("tag_resolution", "outside_final_set"): (
+        "A source tag points to an unavailable passage. Include a tag for a supplied passage that supports the rewrite."
+    ),
+    ("tag_resolution", "malformed"): (
+        "A source tag has the wrong form. Include a correctly formed tag for a supplied passage that supports the rewrite."
+    ),
+    **{
+        ("user_fact", detail): (
+            f"The sentence includes a {detail} absent from the user's messages. Keep only details the user gave, "
+            "or support the rewrite with a supplied passage and include its tag."
+        )
+        for detail in get_args(DetailType)
+    },
+    ("quote_verbatim", "not_in_passage"): (
+        "The quotation is absent from the passage its tag names. Quote that passage's exact words and keep its tag, "
+        "or return empty text for the sentence."
+    ),
+    ("quote_verbatim", "in_other_passage"): (
+        "The quotation comes from a different passage than its tag names. Tag the passage that contains the quotation."
+    ),
+    ("quote_verbatim", "bracket_too_wide"): (
+        "A bracketed change replaces too much of the passage. Quote the words as written and keep the passage's tag."
+    ),
+    ("quote_verbatim", "unclosed"): (
+        "A quotation mark has no partner. Close the quotation in the same sentence and keep the passage's tag."
+    ),
+    ("quote_verbatim", "tag_in_quotation"): (
+        "A source tag appears inside the quotation marks. Put it after the closing mark."
+    ),
+})
 
 
 def legal_system(support_level: str) -> str:
@@ -221,4 +262,24 @@ def legal_messages(
         {"role": "system", "content": system},
         *prior_messages,
         {"role": "user", "content": "\n\n".join(block for block in blocks if block)},
+    ]
+
+
+def repair_messages(
+    messages: Sequence[dict[str, str]], model_answer: str, held_sentences: Sequence[CheckedSentence],
+) -> list[dict[str, str]]:
+    """Append the model's answer and the numbered repair instructions to its original messages."""
+
+    entries = [REPAIR_INSTRUCTION]
+    for position, held in enumerate(held_sentences, 1):
+        reasons = dict.fromkeys((check, failure.reason) for check, failures in held.failures.items() for failure in failures)
+        try:
+            lines = [_REPAIR_REASON_LINES[reason] for reason in reasons]
+        except KeyError:
+            raise ValueError(f"unsupported repair reason at entry {position}") from None
+        entries.append("\n".join((f"{position}. {held.sentence.text}", *lines)))
+    return [
+        *messages,
+        {"role": ASSISTANT_ROLE, "content": model_answer},
+        {"role": USER_ROLE, "content": "\n\n".join(entries)},
     ]

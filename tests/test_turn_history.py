@@ -9,7 +9,7 @@ from typing import cast
 from unittest.mock import patch
 
 from gideon.casecite.found import CITE_FORMS, CiteForm, CiteKind, FoundCitation
-from gideon.turn import history
+from gideon.turn import history, notice
 from gideon.turn.history import (
     CITATION_RULES,
     HistoryEntry,
@@ -68,10 +68,15 @@ class TurnHistory(unittest.TestCase):
         self.assertEqual(result.citations_removed, sum(finding.kind == "case" for finding in findings))
         self.assertNotIn(result.text, repr(result))
 
-    def test_source_markers_are_removed_without_counting_as_citations(self) -> None:
-        result = counted_name_only("The fictitious harbor stayed open [SRC:1] [2].", ())
-        self.assertEqual(result.text, "The fictitious harbor stayed open.")
+    def test_source_markers_hold_notices_and_analysis_label_do_not_count_as_citations(self) -> None:
+        text = (
+            f" {notice.VERIFYING_PLACEHOLDER}\tThe fictitious harbor [SRC:1] {notice.REMOVAL_NOTICE} stayed open [2].\n"
+            f"({notice.VERIFYING_PLACEHOLDER}\tnext) {notice.REMOVAL_NOTICE} {notice.ANALYSIS_LABEL} [analysis note]"
+        )
+        result = counted_name_only(text, ())
+        self.assertEqual(result.text, "The fictitious harbor stayed open.\n(next) [analysis note]")
         self.assertEqual(result.citations_removed, 0)
+        self.assertEqual(name_only(notice.NOTHING_SURVIVES_NOTICE, ()), notice.NOTHING_SURVIVES_NOTICE)
 
     def test_name_only_keeps_the_court_and_risk_parentheticals(self) -> None:
         name = "Fictitious Lantern v. Beacon"

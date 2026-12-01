@@ -1,0 +1,71 @@
+"""The recorded quote rule, its document ranges, and its import boundary."""
+
+import ast
+import json
+import sys
+import unittest
+from dataclasses import replace
+from itertools import chain
+from pathlib import Path
+
+from test_turn_citation import fictitious_hit
+
+from gideon.turn import quotes
+from gideon.turn.citation import CanonicalSpan, TagReader
+
+FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "quote-rule.json"
+
+
+class QuoteRule(unittest.TestCase):
+    def test_recorded_cases_match_the_whole_entry_tuple(self) -> None:
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual(quotes.QUOTE_RULE, fixture["version"])
+        self.assertEqual(quotes.BRACKET_GAP_LIMIT, fixture["bracket_gap_limit"])
+        base = fictitious_hit()
+
+        for case in fixture["cases"]:
+            evidence = {}
+            for key, source in case["spans"].items():
+                number = int(key)
+                chunk_id, doc_id = f"fixture-chunk-{number}", f"fixture-document-{number}"
+                span = None
+                if source is not None:
+                    start, text = source["start"], source["text"]
+                    span = CanonicalSpan(chunk_id, doc_id, start, start + len(text), text)
+                evidence[number] = replace(base, number=number, chunk_id=chunk_id, doc_id=doc_id, span=span)
+            expected = tuple(
+                quotes.QuotationEntry(**{
+                    **entry, "tag_numbers": tuple(entry["tag_numbers"]),
+                    "matched_ranges": tuple(tuple(bounds) for bounds in entry["matched_ranges"]),
+                })
+                for entry in case["entries"]
+            )
+            sentence = case["sentence"]
+            for chunks in ((sentence,), tuple(sentence)):
+                with self.subTest(case=case["name"], chunks=len(chunks)):
+                    reader = TagReader(evidence.values())
+                    pieces = tuple(chain.from_iterable(reader.feed(chunk) for chunk in chunks)) + reader.finish()
+                    entries = quotes.read_quotations(pieces, evidence)
+                    self.assertEqual(entries, expected)
+                    for entry in entries:
+                        representation = repr(entry)
+                        quoted = sentence[entry.start:entry.end].strip('"“”')
+                        if quoted:
+                            self.assertNotIn(quoted, representation)
+                        for hit in evidence.values():
+                            if hit.span is not None:
+                                self.assertNotIn(hit.span.text, representation)
+
+    def test_quotes_imports_only_the_standard_library_and_citation(self) -> None:
+        source = Path(quotes.__file__).read_text(encoding="utf-8")
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                modules = [node.module or ""]
+            else:
+                continue
+            for module in modules:
+                with self.subTest(module=module):
+                    self.assertTrue(module == "gideon.turn.citation" or module.partition(".")[0] in sys.stdlib_module_names)

@@ -328,18 +328,19 @@ class ClientOverLoopback(unittest.TestCase):
 
         answer = "A fictitious answer."
         timings = {"total": 15.0}
+        line = "Fictitious generation status."
         records = self._read_turn(
-            events.phase("generate", 1) + events.answer(answer, "complete", timings)
+            events.phase("generate", 1, line=line) + events.answer(answer, "complete", timings)
         )
 
         self.assertEqual(
             [record["kind"] for record in records], ["head", "event", "event", "end", "elapsed"],
         )
         self.assertEqual([record["name"] for record in records[1:3]], ["phase", "answer"])
-        self.assertEqual(json.loads(records[1]["payload"]), {"stage": "generate", "attempt": 1})
+        self.assertEqual(json.loads(records[1]["payload"]), {"stage": "generate", "attempt": 1, "line": line})
         self.assertEqual(
             json.loads(records[2]["payload"]),
-            {"text": answer, "end": "complete", "timings_ms": timings},
+            {"text": answer, "end": "complete", "timings_ms": timings, "sentences": []},
         )
         self.assertGreaterEqual(records[1]["offset"], 0.0)
         self.assertLessEqual(records[1]["offset"], records[2]["offset"])
@@ -359,7 +360,7 @@ class ClientOverLoopback(unittest.TestCase):
         )
         self.assertEqual(records[1]["name"], "text")
         self.assertNotIn("name", records[2])
-        self.assertEqual(json.loads(records[2]["payload"]), {"text": unnamed})
+        self.assertEqual(json.loads(records[2]["payload"]), {"text": unnamed, "sentences": []})
 
     def test_refused_connection_is_named_by_exception_without_request_text(self) -> None:
         probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1583,7 +1584,7 @@ class NamedEventsDoor(unittest.TestCase):
                 "payload": encoded.splitlines()[1].removeprefix(b"data: ").decode("utf-8"),
             }
             for name, offset, encoded in (
-                ("phase", 0.1, events.phase("generate", 1)),
+                ("phase", 0.1, events.phase("generate", 1, line="Fictitious generation status.")),
                 ("answer", 0.2, events.answer(self.answer, "complete", {"total": 15.0})),
             )
         ]

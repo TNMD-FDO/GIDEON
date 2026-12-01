@@ -6,14 +6,15 @@ import re
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast, get_args
+from typing import Literal, cast, get_args
 from unittest.mock import Mock, patch
 
 from gideon import __version__, guardrail
 from gideon.evaluation import evalset
-from gideon.turn import citation, plan, turnlog
+from gideon.turn import citation, hold, kinds, plan, quotes, repair, turnlog
 from gideon.turn.finalset import SUPPORT_LEVELS, FinalHit, SupportLevel
 from gideon.turn.provenance import plan_provenance
 
@@ -104,9 +105,9 @@ class TurnLog(unittest.TestCase):
         budget = 23
         self.turn.engine_counters = [
             turnlog.AttemptCounters(True, "length", 12, 7, 3, thinking_budget=budget),
-            turnlog.AttemptCounters(False, SENTINEL, -1, 4),
+            turnlog.AttemptCounters(False, SENTINEL, -1, 4, call="repair"),
         ]
-        self.turn.gate_report = citation.GateReport(
+        citations = citation.GateReport(
             citation_format=citation.CITATION_FORMAT, tags=True, resolved=-1, outside_final_set=2, malformed=1,
             full=1, short=0, sections={"majority": 1, "dissent": -1, SENTINEL: 1},
             badges={"persuasive": 1, "published": 1, "unknown": True, SENTINEL: 1},
@@ -119,6 +120,43 @@ class TurnLog(unittest.TestCase):
                 ),
             ), entries_truncated=False,
             risk={"negative": 1, "caution": 2, SENTINEL: 1},
+        )
+        check = hold.CHECKS[0].id
+        quote_check = next(check.id for check in hold.CHECKS if check.id == "quote_verbatim")
+        position = hold.Position(2, 1)
+        removed = hold.HoldEntry(
+            position, check, "outside_final_set", (hit.number, 8, True, -2),
+            (hit.chunk_id, SENTINEL, "fixture-unknown-chunk"), "removed",
+        )
+        quote_held = hold.HoldEntry(
+            hold.Position(2, 3), quote_check, "not_in_passage", (hit.number,), (hit.chunk_id,), "removed", ordinal=2,
+        )
+        self.turn.gate_report = hold.HoldReport(
+            sentence_rule=hold.SENTENCE_RULE, kind_rule=kinds.KIND_RULE, release_unit=cast(Literal["paragraph"], SENTINEL),
+            paragraphs_released=True, sentences_checked=3, source_claims=2, source_claims_shown=-1,
+            kinds={"source_claim": 2, "user_fact": True, "analysis": -1, cast(kinds.SentenceKind, SENTINEL): 7},
+            checks={check: hold.CheckCounts(2, -1, 1), quote_check: hold.CheckCounts(1, 0, 1), SENTINEL: hold.CheckCounts(9, 0, 0)},
+            entries=(
+                removed, replace(removed, reason="malformed"),
+                hold.HoldEntry(hold.Position(2, 2), check, "malformed", (), (), "repaired"),
+                quote_held, replace(quote_held, ordinal=True),
+                hold.HoldEntry(hold.Position(0, True), SENTINEL, SENTINEL, (), (SENTINEL,), cast(hold.HeldEnd, SENTINEL)),
+            ),
+            entries_truncated=False, citations=citations,
+            sentences=hold.CheckCounts(3, True, -1),
+            tallies={
+                quote_check: {
+                    "read": 3, "passed": True, "unjudged": -1, "not_in_passage": 2,
+                    "bracket_too_wide": cast(int, SENTINEL), SENTINEL: 1,
+                },
+                check: {"read": 99},
+            },
+        )
+        self.turn.repair = repair.RepairOutcome(
+            thinking_arm=cast(Literal["off"], SENTINEL),
+            sent=True, outcome=cast(repair.RepairWord, SENTINEL),
+            tag_counts=repair.RewriteTagCounts(3, -1, 2, True),
+            ends={position: (citation.TextPiece(SENTINEL),)}, finish_reason="stop", usage=None, trip=None,
         )
 
         kept = turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
@@ -146,13 +184,15 @@ class TurnLog(unittest.TestCase):
             with self.subTest(column=column):
                 self.assertEqual(kept[column], json.loads(row[column]))
         self.assertEqual(json.loads(row["engine_counters"]), [
-            {"thinking": True, "thinking_budget": budget, "finish_reason": "length",
+            {"call": "answer", "thinking": True, "thinking_budget": budget, "finish_reason": "length",
              "prompt_tokens": 12, "completion_tokens": 7, "reasoning_tokens": 3},
-            {"thinking": False, "thinking_budget": None, "finish_reason": None,
+            {"call": "repair", "thinking": False, "thinking_budget": None, "finish_reason": None,
              "prompt_tokens": None, "completion_tokens": 4, "reasoning_tokens": None},
         ])
         self.assertEqual(json.loads(row["gate_report"]), {
             "citation_format": citation.CITATION_FORMAT,
+            "quote_rule": quotes.QUOTE_RULE,
+            "quotes": {"read": 3, "not_in_passage": 2},
             "tag_resolution": {"tags": None, "resolved": None, "unresolved": 2, "malformed": 1},
             "citations": {
                 "full": 1, "short": 0, "sections": {"majority": 1}, "badges": {"persuasive": 1},
@@ -166,16 +206,70 @@ class TurnLog(unittest.TestCase):
                 {"ordinal": 4, "number": None, "chunk_id": None, "reason": None, "risk": None},
             ],
             "entries_truncated": False,
+            "sentence_rule": hold.SENTENCE_RULE,
+            "kind_rule": kinds.KIND_RULE,
+            "hold": {
+                "release_unit": None,
+                "paragraphs_released": None, "sentences_checked": 3, "source_claims": 2, "source_claims_shown": None,
+                "kinds": {"source_claim": 2},
+                "sentences": {"held": 3, "repaired": None, "removed": None},
+                "checks": {
+                    check: {"held": 2, "repaired": None, "removed": 1},
+                    quote_check: {"held": 1, "repaired": 0, "removed": 1},
+                },
+                "entries": [
+                    {
+                        "position": {"paragraph": 2, "sentence": 1}, "check": check, "reason": reason,
+                        "quotation": None, "tag_numbers": [hit.number, 8],
+                        "chunk_ids": [hit.chunk_id, "fixture-unknown-chunk"], "end": "removed",
+                    }
+                    for reason in ("outside_final_set", "malformed")
+                ] + [
+                    {
+                        "position": {"paragraph": 2, "sentence": 2}, "check": check, "reason": "malformed",
+                        "quotation": None, "tag_numbers": [], "chunk_ids": [], "end": "repaired",
+                    },
+                    *[
+                        {
+                            "position": {"paragraph": 2, "sentence": 3}, "check": quote_check, "reason": "not_in_passage",
+                            "quotation": ordinal, "tag_numbers": [hit.number], "chunk_ids": [hit.chunk_id], "end": "removed",
+                        }
+                        for ordinal in (2, None)
+                    ],
+                    {
+                        "position": {"paragraph": None, "sentence": None}, "check": None, "reason": None,
+                        "quotation": None, "tag_numbers": [], "chunk_ids": [], "end": None,
+                    },
+                ],
+                "entries_truncated": False,
+            },
+            "repair": {
+                "thinking_arm": None, "sent": None, "outcome": None,
+                "tag_resolution": {"tags": 3, "resolved": None, "unresolved": 2, "malformed": None},
+            },
         })
-        self.assertEqual((row["support_level"], row["misses"]), (None, None))
+        self.assertIsNone(row["support_level"])
+        self.assertEqual(json.loads(row["misses"]), [
+            {
+                "kind": "sentence_removed", "position": {"paragraph": position.paragraph, "sentence": position.sentence},
+                "check": check, "reason": "outside_final_set", "chunk_ids": [hit.chunk_id], "stage2_scores": [hit.stage2_score],
+            },
+            {
+                "kind": "sentence_removed", "position": {"paragraph": 2, "sentence": 3},
+                "check": quote_check, "reason": "not_in_passage", "chunk_ids": [hit.chunk_id], "stage2_scores": [hit.stage2_score],
+            },
+        ])
 
     def test_gate_report_is_kept_only_for_turns_that_can_send_generator_text(self) -> None:
-        stream = citation.CitationStream(())
-        stream.feed("A fictitious passage. [SRC:1]")
-        self.turn.gate_report = stream.report
+        paragraph_hold = hold.ParagraphHold[object](())
+        paragraph_hold.feed(citation.TagReader(()).feed("A fictitious passage. [SRC:1]"))
+        paragraph_hold.finish()
+        result = paragraph_hold.resolve()
+        assert result is not None
+        self.turn.gate_report = result.report
         cases: tuple[tuple[turnlog.Outcome, SupportLevel, bool], ...] = (
             ("complete", "ok", True), ("truncated", "thin", True), ("tripped", "ok", True),
-            ("failed", "ok", True), ("disconnected", "ok", True),
+            ("failed", "ok", True), ("disconnected", "ok", True), ("unverified", "ok", True),
             ("reply", "ok", False), ("abstained", "none", False), ("complete", "none", False),
         )
         for outcome, level, kept in cases:
@@ -184,6 +278,53 @@ class TurnLog(unittest.TestCase):
                 self.turn.support_level = level
                 report = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)["gate_report"]
                 self.assertEqual(report is not None, kept)
+
+    def test_kind_check_reasons_and_immediate_removal_reach_the_row(self) -> None:
+        for check in ("analysis_rule", "user_fact"):
+            with self.subTest(check=check):
+                self.assertEqual(turnlog._CHECK_REASONS[check], get_args(kinds.DetailType))
+
+        paragraph_hold = hold.ParagraphHold[object](())
+        paragraph_hold.feed((citation.TextPiece(f"{SENTINEL} charged $719."),))
+        (release,) = paragraph_hold.finish()
+        self.turn.outcome = "complete"
+        self.turn.support_level = "ok"
+        self.turn.gate_report = release.report
+        kept = turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+        assert kept is not None
+        self.assertEqual(kept["misses"], [{
+            "kind": "sentence_removed", "position": {"paragraph": 1, "sentence": 1},
+            "check": "analysis_rule", "reason": "figure", "chunk_ids": [], "stage2_scores": [],
+        }])
+        report = cast(dict[str, dict[str, object]], kept["gate_report"])["hold"]
+        self.assertEqual(report["kinds"], {"source_claim": 0, "user_fact": 0, "analysis": 1})
+        self.assertEqual(
+            cast(dict[str, object], report["checks"])["analysis_rule"], {"held": 0, "repaired": 0, "removed": 1},
+        )
+        self.assertNotIn(SENTINEL, repr(kept))
+
+    def test_removal_misses_and_hold_entries_share_the_row_bound(self) -> None:
+        limit = hold.HOLD_ENTRY_LIMIT
+        check = hold.CHECKS[0].id
+        self.turn.outcome = "unverified"
+        self.turn.support_level = "ok"
+        entries = tuple(
+            hold.HoldEntry(hold.Position(1, sentence), check, "malformed", (), (), "removed")
+            for sentence in range(1, limit + 2)
+        )
+        self.turn.gate_report = replace(
+            hold.ParagraphHold(()).report, entries=entries, entries_truncated=False,
+            checks={check: hold.CheckCounts(len(entries), 0, len(entries))},
+        )
+        turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+        _, _, columns, values = self.dispatch.call_args.args
+        row = dict(zip(columns, values, strict=True))
+        report = json.loads(row["gate_report"])["hold"]
+        misses = json.loads(row["misses"])
+        self.assertTrue(report["entries_truncated"])
+        self.assertEqual(report["checks"][check]["removed"], len(entries))
+        self.assertEqual(len(report["entries"]), limit)
+        self.assertEqual([miss["position"] for miss in misses], [entry["position"] for entry in report["entries"]])
 
     def test_evidence_validates_seat_score_and_token_count(self) -> None:
         hit = FinalHit(1, "fixture-chunk", 2, 1, 1.0, "state_home", "controlling", None, "fixture-opinion", 3)
@@ -249,7 +390,7 @@ class TurnLog(unittest.TestCase):
 
     def test_outcome_vocabulary_and_unset_outcome(self) -> None:
         self.assertEqual(set(get_args(turnlog.Outcome)), {
-            "reply", "complete", "truncated", "tripped", "abstained", "failed", "disconnected",
+            "reply", "complete", "truncated", "tripped", "abstained", "unverified", "failed", "disconnected",
         })
         cases: tuple[tuple[turnlog.Outcome | None, turnlog.Outcome], ...] = (
             (None, "disconnected"), ("failed", "failed"), ("reply", "reply"),
@@ -331,9 +472,16 @@ class Imports(unittest.TestCase):
                         or name == "gideon.guardrail" or name.startswith("gideon.guardrail.")
                         or name in {
                             "gideon.turn.citation.BADGE_KEYS", "gideon.turn.citation.SECTION_LABELS",
+                            "gideon.turn.citation.TAG_ENTRY_LIMIT", "gideon.turn.citation.TagFailureReason",
                             "gideon.turn.citation.GateReport", "gideon.turn.citation.RiskState",
-                            "gideon.turn.citation.TagFailureReason",
                             "gideon.turn.finalset.SUPPORT_LEVELS", "gideon.turn.finalset.SupportLevel",
+                            "gideon.turn.hold.CHECKS", "gideon.turn.hold.HOLD_ENTRY_LIMIT",
+                            "gideon.turn.hold.CheckCounts", "gideon.turn.hold.HeldEnd",
+                            "gideon.turn.hold.HoldEntry", "gideon.turn.hold.HoldReport",
+                            "gideon.turn.kinds.SentenceKind",
+                            "gideon.turn.quotes.QUOTE_RULE",
+                            "gideon.turn.repair.RepairOutcome", "gideon.turn.repair.RepairWord",
+                            "gideon.turn.repair.RewriteTagCounts", "gideon.turn.research.valid_thinking_budget",
                             "gideon.turn.tier.AUTHORITY_TIERS",
                         },
                     )

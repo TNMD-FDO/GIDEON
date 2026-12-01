@@ -3,7 +3,7 @@
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from types import MappingProxyType
 from typing import Final, Literal
@@ -91,6 +91,17 @@ class RiskSignal:
 
 
 @dataclass(frozen=True, slots=True)
+class CanonicalSpan:
+    """A chunk's text and code-point offsets in its canonical document."""
+
+    chunk_id: str
+    doc_id: str
+    char_start: int = field(repr=False)
+    char_end: int = field(repr=False)
+    text: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class CitationHit:
     """One final-set hit's ids, citation facts, and attribution."""
 
@@ -110,6 +121,7 @@ class CitationHit:
     en_banc: bool | None = field(default=None, repr=False)
     pincite: str | None = field(default=None, repr=False)
     risk: RiskSignal | None = None
+    span: CanonicalSpan | None = field(default=None, repr=False)
 
 
 def shown_cite(hit: CitationHit) -> str | None:
@@ -265,21 +277,159 @@ class GateReport:
     risk: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
 
 
-class CitationStream:
-    """Resolve source tags in the released text of one generator attempt."""
+@dataclass(frozen=True, slots=True)
+class TextPiece:
+    """One run of the model's text outside counted tags."""
+
+    text: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedTag:
+    """One source tag with its resolved hit and adjacency."""
+
+    text: str = field(repr=False)
+    hit: CitationHit
+    entry: TagEntry
+    joins_previous: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FailedTag:
+    """One source tag with its counted failure."""
+
+    text: str = field(repr=False)
+    entry: TagEntry
+
+
+type Piece = TextPiece | ResolvedTag | FailedTag
+
+
+class TagReader:
+    """Recognize and resolve source tags without changing the model's text."""
 
     def __init__(self, hits: Iterable[CitationHit]) -> None:
         self._hits = {hit.number: hit for hit in hits}
-        # Every hit renders once here, so an unrenderable record fails before any text is held.
+        # Refuse an unrenderable record before accepting any answer text.
         for hit in self._hits.values():
             render_citation(hit)
-        self._mentioned: set[str] = set()
         self._held = ""
-        self._after_citation = False
-        self._whitespace: list[str] = []
-        self._tags = 0
-        self._outside_final_set = 0
-        self._malformed = 0
+        self._after_tag = False
+        self._ordinal = 0
+
+    def feed(self, text: str) -> tuple[Piece, ...]:
+        """Read complete pieces and retain a possible tag at the end of the delta."""
+
+        pieces: list[Piece] = []
+        plain: list[str] = []
+        for char in text:
+            if len(self._held) >= len(_TAG_OPENING):
+                self._held += char
+                if char == "]" or len(self._held) == TAG_LENGTH_LIMIT:
+                    if plain:
+                        pieces.append(TextPiece("".join(plain)))
+                        plain.clear()
+                    pieces.append(self._complete_candidate())
+                continue
+
+            if self._held:
+                if _TAG_OPENING.startswith(self._held + char):
+                    self._held += char
+                    continue
+                plain.append(self._held)
+                self._after_tag = False
+                self._held = ""
+            if char == _TAG_OPENING[0]:
+                self._held = char
+            else:
+                plain.append(char)
+                if not char.isspace():
+                    self._after_tag = False
+        if plain:
+            pieces.append(TextPiece("".join(plain)))
+        return tuple(pieces)
+
+    def finish(self) -> tuple[Piece, ...]:
+        """Return any unfinished candidate as uncounted text."""
+
+        held = self._held
+        self._held = ""
+        self._after_tag = False
+        return (TextPiece(held),) if held else ()
+
+    def _complete_candidate(self) -> ResolvedTag | FailedTag:
+        candidate = self._held
+        self._held = ""
+        digits = candidate[len(_TAG_OPENING):-1]
+        number = int(digits) if candidate.endswith("]") and _TAG_NUMBER.fullmatch(digits) else None
+        hit = self._hits.get(number) if number is not None else None
+        self._ordinal += 1
+        joins_previous = self._after_tag
+        self._after_tag = hit is not None
+        if hit is not None:
+            return ResolvedTag(candidate, hit, TagEntry(self._ordinal, number, hit.chunk_id), joins_previous)
+        reason: TagFailureReason = "malformed" if number is None else "outside_final_set"
+        return FailedTag(candidate, TagEntry(self._ordinal, number, reason=reason))
+
+
+@dataclass(frozen=True, slots=True)
+class CitationUse:
+    """One rendered hit and the form selected for it."""
+
+    hit: CitationHit
+    short: bool
+
+    @property
+    def risk_state(self) -> RiskState | None:
+        """Return the risk state displayed by this mention."""
+
+        return None if self.short or self.hit.risk is None else self.hit.risk.state
+
+
+class TagTally:
+    """Count the model's original tags, one bounded entry each, with the risk its mention displayed."""
+
+    def __init__(self) -> None:
+        self.tags = 0
+        self.resolved = 0
+        self.outside_final_set = 0
+        self.malformed = 0
+        self.entries: list[TagEntry] = []
+
+    def add(self, pieces: Iterable[Piece], *, shown: Iterable[CitationUse] = ()) -> None:
+        """Count a sentence's pieces, pairing its resolved tags in order with the uses it displayed."""
+
+        uses = iter(shown)
+        for piece in pieces:
+            if isinstance(piece, TextPiece):
+                continue
+            self.tags += 1
+            entry = piece.entry
+            if isinstance(piece, ResolvedTag):
+                self.resolved += 1
+                if (use := next(uses, None)) is not None and (risk := use.risk_state) is not None:
+                    entry = replace(entry, risk=risk)
+            elif entry.reason == "outside_final_set":
+                self.outside_final_set += 1
+            else:
+                self.malformed += 1
+            if len(self.entries) < TAG_ENTRY_LIMIT:
+                self.entries.append(entry)
+
+
+@dataclass(frozen=True, slots=True)
+class RenderedSentence:
+    """One sentence's display text and its rendered citation forms."""
+
+    text: str = field(repr=False)
+    citations: tuple[CitationUse, ...] = ()
+
+
+class CitationRenderer:
+    """Render citations in display order and track which documents have a full form."""
+
+    def __init__(self) -> None:
+        self._mentioned: set[str] = set()
         self._full = 0
         self._short = 0
         self._sections: Counter[str] = Counter()
@@ -287,121 +437,74 @@ class CitationStream:
         self._risk_counts: Counter[str] = Counter()
         self._footnotes_unnumbered = 0
         self._docket_form = 0
-        self._entries: list[TagEntry] = []
-        self._report = self._snapshot()
 
-    @property
-    def report(self) -> GateReport:
-        """Return the counts as of the latest feed that counted a tag."""
-
-        return self._report
-
-    def feed(self, text: str) -> str:
-        """Transform released text and hold any suffix whose form is still undecided."""
+    def render(self, pieces: Iterable[Piece]) -> RenderedSentence:
+        """Render a sentence, joining neighbouring citations within it."""
 
         released: list[str] = []
-        for char in text:
-            if len(self._held) >= len(_TAG_OPENING):
-                self._held += char
-                if char == "]" or len(self._held) == TAG_LENGTH_LIMIT:
-                    self._complete_candidate(released)
-                continue
-
-            if self._held:
-                if _TAG_OPENING.startswith(self._held + char):
-                    self._held += char
-                    continue
-                self._release_plain(self._held, released)
-                self._held = ""
-            if char == _TAG_OPENING[0]:
-                self._held = char
-            elif self._after_citation and char.isspace():
-                self._whitespace.append(char)
+        citations: list[CitationUse] = []
+        whitespace: list[str] = []
+        after_citation = False
+        for piece in pieces:
+            if isinstance(piece, ResolvedTag):
+                if after_citation and piece.joins_previous:
+                    released.append("; ")
+                else:
+                    released.extend(whitespace)
+                whitespace.clear()
+                use = CitationUse(piece.hit, piece.hit.doc_id in self._mentioned)
+                released.append(render_citation(use.hit, short=use.short))
+                citations.append(use)
+                self._record(use)
+                after_citation = True
+            elif after_citation and not piece.text.strip():
+                whitespace.append(piece.text)
             else:
-                self._release_plain(char, released)
+                released.extend(whitespace)
+                whitespace.clear()
+                released.append(piece.text)
+                after_citation = False
+        released.extend(whitespace)
+        return RenderedSentence("".join(released), tuple(citations))
 
-        if self._tags != self._report.tags:
-            self._report = self._snapshot()
-        return "".join(released)
+    def keep(self, rendered: RenderedSentence) -> None:
+        """Record a sentence's already displayed citations in final text order."""
 
-    def finish(self) -> str:
-        """Release held whitespace and any unfinished tag as typed."""
+        for use in rendered.citations:
+            self._record(use)
 
-        released = "".join(self._whitespace) + self._held
-        self._whitespace.clear()
-        self._held = ""
-        self._after_citation = False
-        return released
-
-    def _release_plain(self, text: str, released: list[str]) -> None:
-        if self._after_citation:
-            released.extend(self._whitespace)
-            self._whitespace.clear()
-            self._after_citation = False
-        released.append(text)
-
-    def _complete_candidate(self, released: list[str]) -> None:
-        candidate = self._held
-        self._held = ""
-        digits = candidate[len(_TAG_OPENING):-1]
-        number = int(digits) if candidate.endswith("]") and _TAG_NUMBER.fullmatch(digits) else None
-        hit = self._hits.get(number) if number is not None else None
-        reason: TagFailureReason | None = None
-        risk = None
-        if hit is not None:
-            risk = self._emit_citation(hit, released)
-        else:
-            if number is None:
-                reason = "malformed"
-                self._malformed += 1
-            else:
-                reason = "outside_final_set"
-                self._outside_final_set += 1
-            self._release_plain(candidate, released)
-        self._tags += 1
-        if len(self._entries) < TAG_ENTRY_LIMIT:
-            self._entries.append(TagEntry(self._tags, number, hit.chunk_id if hit is not None else None, reason, risk))
-
-    def _emit_citation(self, hit: CitationHit, released: list[str]) -> RiskState | None:
-        short = hit.doc_id in self._mentioned
-        rendered = render_citation(hit, short=short)
-        if self._after_citation:
-            released.append("; ")
-        released.append(rendered)
-        self._whitespace.clear()
-        self._after_citation = True
-        self._mentioned.add(hit.doc_id)
-
-        risk = None
-        if short:
+    def _record(self, use: CitationUse) -> None:
+        hit = use.hit
+        if use.short:
             self._short += 1
         else:
             self._full += 1
-            if hit.risk is not None:
-                risk = hit.risk.state
-                self._risk_counts[risk] += 1
+            self._mentioned.add(hit.doc_id)
+        if (risk := use.risk_state) is not None:
+            self._risk_counts[risk] += 1
         self._sections[hit.section_type] += 1
         self._badge_counts.update(_badges(hit).keys())
         if hit.section_type == "footnote" and _bounded_footnote_label(hit.footnote_label) is None:
             self._footnotes_unnumbered += 1
         if hit.docket and shown_cite(hit) is None:
             self._docket_form += 1
-        return risk
 
-    def _snapshot(self) -> GateReport:
+    def report(self, tags: TagTally) -> GateReport:
+        """Freeze the original tag counts and the citations displayed so far."""
+
         return GateReport(
             citation_format=CITATION_FORMAT,
-            tags=self._tags,
-            resolved=self._full + self._short,
-            outside_final_set=self._outside_final_set,
-            malformed=self._malformed,
+            tags=tags.tags,
+            resolved=tags.resolved,
+            outside_final_set=tags.outside_final_set,
+            malformed=tags.malformed,
             full=self._full,
             short=self._short,
             sections=MappingProxyType(dict(self._sections)),
             badges=MappingProxyType(dict(self._badge_counts)),
             footnotes_unnumbered=self._footnotes_unnumbered,
             docket_form=self._docket_form,
-            entries=tuple(self._entries),
-            entries_truncated=self._tags > len(self._entries),
+            entries=tuple(tags.entries),
+            entries_truncated=tags.tags > len(tags.entries),
             risk=MappingProxyType(dict(self._risk_counts)),
         )

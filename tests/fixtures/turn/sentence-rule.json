@@ -1,0 +1,122 @@
+{
+  "version": 3,
+  "cases": [
+    {
+      "name": "an abbreviated month keeps its day",
+      "text": "The hearing was Jan. 3. The fictitious harbor closed on Sept. 14, 2025 [SRC:1].",
+      "paragraphs": [
+        ["The hearing was Jan. 3.", "The fictitious harbor closed on Sept. 14, 2025 [SRC:1]."]
+      ]
+    },
+    {
+      "name": "an abbreviated month before a new sentence ends its own",
+      "text": "The loss was $500k in Sept. The court heard argument [SRC:1].",
+      "paragraphs": [
+        ["The loss was $500k in Sept.", "The court heard argument [SRC:1]."]
+      ]
+    },
+    {
+      "name": "an abbreviated month keeps its day before a capitalised subject",
+      "text": "On Jan. 3 I filed the motion. The fictitious harbor closed [SRC:1].",
+      "paragraphs": [
+        ["On Jan. 3 I filed the motion.", "The fictitious harbor closed [SRC:1]."]
+      ]
+    },
+    {
+      "name": "an abbreviated month before a spelled-out code's title number ends its own",
+      "text": "The loss was $500k in Sept. 18 United States Code \u00a7 3663 governs restitution [SRC:1].",
+      "paragraphs": [
+        ["The loss was $500k in Sept.", "18 United States Code \u00a7 3663 governs restitution [SRC:1]."]
+      ]
+    },
+    {
+      "name": "an abbreviated month before a title number ends its own",
+      "text": "The loss was $500k in Sept. 18 U.S.C. \u00a7 3663 governs restitution [SRC:1].",
+      "paragraphs": [
+        ["The loss was $500k in Sept.", "18 U.S.C. \u00a7 3663 governs restitution [SRC:1]."]
+      ]
+    },
+    {
+      "name": "abbreviations and initials",
+      "text": "Dr. Ada Q. Beacon reviewed No. 7, e.g. Exhibit A. [SRC:1] The fictitious harbor closed.",
+      "paragraphs": [
+        ["Dr. Ada Q. Beacon reviewed No. 7, e.g. Exhibit A. [SRC:1] The fictitious harbor closed."]
+      ]
+    },
+    {
+      "name": "case name and reporter abbreviations",
+      "text": "Fictitious Harbor v. Beacon, 999 U.S. 42, explains the rule [SRC:1]. Another example follows.",
+      "paragraphs": [
+        ["Fictitious Harbor v. Beacon, 999 U.S. 42, explains the rule [SRC:1].", "Another example follows."]
+      ]
+    },
+    {
+      "name": "tag before and after the period",
+      "text": "The harbor closed [SRC:1]. The fictitious beacon stayed lit. [SRC:2] The passage ends.",
+      "paragraphs": [
+        ["The harbor closed [SRC:1].", "The fictitious beacon stayed lit. [SRC:2]", "The passage ends."]
+      ]
+    },
+    {
+      "name": "neighbouring and opaque tags",
+      "text": "The harbor closed. [SRC:1][SRC:2] [SRC:? No.\nNext] The next sentence survives.",
+      "paragraphs": [
+        ["The harbor closed. [SRC:1][SRC:2] [SRC:? No.\nNext]", "The next sentence survives."]
+      ]
+    },
+    {
+      "name": "quotation end and opening",
+      "text": "The keeper wrote, “The harbor closed.” [SRC:1] “The beacon stayed lit,” the fictitious log added.",
+      "spans": {"1": "The harbor closed. The beacon stayed lit."},
+      "paragraphs": [
+        ["The keeper wrote, “The harbor closed.” [SRC:1]", "“The beacon stayed lit,” the fictitious log added."]
+      ]
+    },
+    {
+      "name": "multi-sentence straight quotation",
+      "text": "The keeper wrote, \"The harbor closed. The beacon stayed lit.\" [SRC:1] The log ends.",
+      "spans": {"1": "The harbor closed. The beacon stayed lit."},
+      "paragraphs": [
+        ["The keeper wrote, \"The harbor closed. The beacon stayed lit.\" [SRC:1]", "The log ends."]
+      ]
+    },
+    {
+      "name": "multi-sentence curly quotation",
+      "text": "The keeper wrote, “The harbor closed. The beacon stayed lit.” [SRC:2] The log ends.",
+      "spans": {"2": "The harbor closed. The beacon stayed lit."},
+      "paragraphs": [
+        ["The keeper wrote, “The harbor closed. The beacon stayed lit.” [SRC:2]", "The log ends."]
+      ]
+    },
+    {
+      "name": "lone straight mark preserves the boundary",
+      "text": "The keeper wrote, \"The harbor closed. [SRC:1] The beacon stayed lit.",
+      "spans": {"1": "The harbor closed."},
+      "paragraphs": [
+        ["The keeper wrote, \"The harbor closed. [SRC:1]", "The beacon stayed lit."]
+      ]
+    },
+    {
+      "name": "heading and numbered list",
+      "text": "## Fictitious harbor\n1. The harbor closed [SRC:1].\n2. The beacon stayed lit.",
+      "paragraphs": [
+        ["## Fictitious harbor", "1. The harbor closed [SRC:1].", "2. The beacon stayed lit."]
+      ]
+    },
+    {
+      "name": "blank line and unfinished sentence",
+      "text": "The fictitious harbor closed [SRC:1].\r\n \t\r\nThe beacon stayed lit\rThe log is incomplete [SRC:2",
+      "paragraphs": [
+        ["The fictitious harbor closed [SRC:1]."],
+        ["The beacon stayed lit", "The log is incomplete [SRC:2"]
+      ]
+    },
+    {
+      "name": "lowercase continuation",
+      "text": "The fictitious panel asked: Why? because the harbor closed. The beacon stayed lit.",
+      "paragraphs": [
+        ["The fictitious panel asked: Why? because the harbor closed.", "The beacon stayed lit."]
+      ]
+    }
+  ]
+}

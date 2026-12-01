@@ -1,17 +1,28 @@
-"""The Legal instruction, evidence headings, provenance, and message order."""
+"""The Legal answer and repair instructions, evidence headings, and message order."""
 
 import json
 import unittest
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import cast
+from typing import cast, get_args
 from unittest.mock import patch
 
+from test_turn_citation import fictitious_hit
 from test_turn_history import FIXTURE, fixture_findings
 
 from gideon.extraction.contract import OBJECT_TYPES
 from gideon.turn import research
+from gideon.turn.citation import CanonicalSpan, TagReader, TextPiece
 from gideon.turn.history import HistoryEntry, prior_turn_messages
+from gideon.turn.hold import (
+    CHECKS,
+    CheckedSentence,
+    CheckFailure,
+    ParagraphHold,
+    Position,
+    Sentence,
+)
+from gideon.turn.kinds import DetailType, read_user_details
 from gideon.turn.prompt import (
     OBJECT_LABELS,
     SECTION_LABELS,
@@ -23,6 +34,7 @@ from gideon.turn.prompt import (
     PromptProvenance,
     legal_messages,
     legal_system,
+    repair_messages,
 )
 from gideon.turn.tier import AUTHORITY_TIERS, AuthorityTier
 from gideon.worker.sections import SECTION_TYPES
@@ -86,6 +98,48 @@ class LegalPrompt(unittest.TestCase):
         earlier = prior_turn_messages((self.history[0], self.history[-1]), {})
         built = legal_messages(self.question, self.hits, self.provenance, support_level="ok", prior_messages=earlier)
         self.assertEqual(built, [self.recorded[0], self.recorded[1], self.recorded[-2], self.recorded[-1]])
+
+    def test_recorded_repair_messages_keep_name_only_history_and_raw_tags(self) -> None:
+        fixture = json.loads(FIXTURE.with_name("repair-prompt.json").read_text(encoding="utf-8"))
+        earlier = prior_turn_messages(self.history, {1: fixture_findings(self.history[1].text)})
+        attempt = legal_messages(
+            self.question, self.hits, self.provenance, support_level="ok", prior_messages=earlier,
+        )
+        for name, case in (("tags and user facts", fixture), ("quotations", fixture["quotations"])):
+            with self.subTest(case=name):
+                spans: dict[str, str] = case.get("spans", {})
+                hits = []
+                for evidence in self.hits:
+                    chunk_id, doc_id = f"fixture-chunk-{evidence.number}", f"fixture-doc-{evidence.number}"
+                    text = spans.get(str(evidence.number))
+                    span = None if text is None else CanonicalSpan(chunk_id, doc_id, 0, len(text), text)
+                    hits.append(replace(fictitious_hit(), number=evidence.number, chunk_id=chunk_id, doc_id=doc_id, span=span))
+                answer: str = case["answer"]
+                reader = TagReader(hits)
+                hold = ParagraphHold[object](hits, user_details=read_user_details(self.question, self.history))
+                hold.feed(reader.feed(answer) + reader.finish())
+                hold.finish()
+
+                self.assertEqual(repair_messages(attempt, answer, hold.held_sentences), self.recorded + case["added_messages"])
+                if case is fixture:
+                    self.assertCountEqual(
+                        [failure.reason for held in hold.held_sentences for failure in held.failures.get("user_fact", ())],
+                        get_args(DetailType),
+                    )
+        self.assertEqual(attempt, self.recorded)
+
+    def test_unsupported_repair_reason_raises_without_model_text(self) -> None:
+        sentinel = "Fictitious private repair detail"
+        sentence = Sentence(Position(1, 1), (TextPiece(sentinel),))
+        for check, reason in ((CHECKS[0].id, sentinel), (sentinel, "malformed"), ("analysis_rule", "figure")):
+            held = CheckedSentence(
+                sentence, {check: (CheckFailure(reason, ()),)}, "source_claim", (),
+                "repair", False, False, None,
+            )
+            with self.subTest(check=check, reason=reason):
+                with self.assertRaisesRegex(ValueError, "unsupported repair reason at entry 1") as refused:
+                    repair_messages(self.recorded, sentinel, (held,))
+                self.assertNotIn(sentinel, str(refused.exception))
 
     def test_thin_instruction_follows_the_common_system_prefix(self) -> None:
         common = self.recorded[0]["content"]
