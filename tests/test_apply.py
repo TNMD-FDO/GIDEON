@@ -80,7 +80,12 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_TURN_SECRET_NAME,
 )
-from gideon.host.render.owui import BANNER_TIMESTAMP, BANNERS_ROUTE, GENERAL_MODEL_ID
+from gideon.host.render.owui import (
+    BANNER_TIMESTAMP,
+    BANNERS_ROUTE,
+    GENERAL_MODEL_ID,
+    LEGAL_PIPE_ID,
+)
 from gideon.host.render.services import all_service_names, store_services
 from gideon.host.site import SiteConfig, load_site
 from gideon.host.stack import compose_argv, exec_argv
@@ -98,6 +103,8 @@ TEMPLATE_PATHS = tuple(
 )
 SITE = "/etc/gideon/site.yaml"
 RENDERED = "/etc/gideon/rendered"
+_VERIFY_READY_ROW = "verify: ok — Compose services are running, ingress is verified, and Open WebUI and Grafana are ready"
+_VERIFY_GENERAL_ROW = f"{_VERIFY_READY_ROW}, {GENERAL_MODEL_ID} appeared in the Open WebUI live model listing on reading 1"
 # The fakes answer for whatever the committed lock pins, so a pin-watch bump
 # never breaks these contracts: the digests are the lock's, not the test's.
 _COMMITTED_LOCK = load_image_lock(ROOT / "images.lock").lock
@@ -247,6 +254,8 @@ class FakeFrontend:
         self.functions: list[dict[str, object]] = []
         self.models: list[dict[str, object]] = []
         self.banners: list[dict[str, object]] = []
+        self.model_listings: list[tuple[str, ...]] = []
+        self.listed_model_ids: list[tuple[object, ...]] = []
 
     def _group(self, value: Mapping[str, object]) -> dict[str, object]:
         return {
@@ -355,15 +364,19 @@ class FakeFrontend:
             assert isinstance(value, list)
             self.banners = list(value)
             return Response(200, self.banners)
-        if route == "/api/models":
-            # The live listing bootstrap reads after the models sync: the
-            # record under `info` without its params.
+        if route == "/api/models" and method == "GET":
+            # Keep the final scripted listing for subsequent requests.
+            models = self.models
+            if self.model_listings:
+                ids = self.model_listings.pop(0) if len(self.model_listings) > 1 else self.model_listings[0]
+                models = [model for model in models if model["id"] in ids]
+            self.listed_model_ids.append(tuple(model["id"] for model in models))
             return Response(
                 200,
                 {
                     "data": [
                         {"id": model["id"], "info": {key: value for key, value in model.items() if key != "params"}}
-                        for model in self.models
+                        for model in models
                     ]
                 },
             )
@@ -689,7 +702,7 @@ def apply(
     now: datetime | None = None,
 ) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
-    naps: list[float] = []
+    elapsed = 0.0
 
     def fake_pull(
         _io: Host,
@@ -725,7 +738,8 @@ def apply(
         return host.grafana
 
     def fake_sleep(seconds: float) -> None:
-        naps.append(seconds)
+        nonlocal elapsed
+        elapsed += seconds
         if sleep_calls is not None:
             sleep_calls.append(seconds)
 
@@ -738,7 +752,7 @@ def apply(
             models_path=models_path,
             pull_models=pull_models or fake_pull,
             sleep=fake_sleep,
-            clock=clock or (lambda: 0.0),
+            clock=clock or (lambda: elapsed),
             client_factory=client_factory,
             grafana_client_factory=grafana_client_factory,
             now=now,
@@ -1789,7 +1803,7 @@ class Refusals(unittest.TestCase):
         code, out, _ = apply(host, sleep_calls=sleeps)
         self.assertEqual(code, 0, out)
         self.assertGreater(sum(sleeps), _VERIFY_ATTEMPTS * _VERIFY_SLEEP_SECONDS)
-        self.assertIn("model servers healthy", out)
+        self.assertIn(f"{_VERIFY_GENERAL_ROW}, model servers healthy", out)
 
     def test_engine_failure_after_exhausted_budget_names_engine_logs(self) -> None:
         commands = healthy_commands()
@@ -1830,11 +1844,14 @@ class Refusals(unittest.TestCase):
         host = ApplyHost(commands, base_files())
         code, out, _ = apply(
             host,
-            clock=iter((100.0, 950.0, 962.0)).__next__,
+            clock=iter((100.0, 950.0, 962.0, 963.0)).__next__,
         )
         self.assertEqual(code, 0, out)
         self.assertEqual(argv_calls(host).count(PS), expected_attempts + 4)
-        self.assertIn("model servers healthy 862 s after start", out)
+        self.assertIn(
+            f"{_VERIFY_GENERAL_ROW}, model servers healthy 862 s after start",
+            out.splitlines(),
+        )
 
     def test_non_engine_failure_is_reported_before_engine_wait(self) -> None:
         commands = healthy_commands()
@@ -2099,6 +2116,92 @@ class ServedFingerprint(unittest.TestCase):
         self.assertIn(SERVED_FP, argv_calls(host))
 
 
+class VerifyModelListing(unittest.TestCase):
+    """A converge proves General is listed, as the evaluation identity sees it, before writing its record."""
+
+    def test_verify_passes_when_general_appears_after_the_manifest_stage(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        host.frontend.model_listings = [(LEGAL_PIPE_ID,), (GENERAL_MODEL_ID, LEGAL_PIPE_ID)]
+
+        with patch.object(host.frontend, "request", wraps=host.frontend.request) as request:
+            code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"{_VERIFY_GENERAL_ROW}, model servers healthy 0 s after start", out.splitlines())
+        self.assertEqual(host.frontend.listed_model_ids, [(LEGAL_PIPE_ID,), (GENERAL_MODEL_ID, LEGAL_PIPE_ID)])
+        self.assertEqual(
+            [call.args[:2] for call in request.call_args_list if call.args[1] in {"/ready", "/api/models"}],
+            [("GET", "/ready"), ("GET", "/api/models"), ("GET", "/ready"), ("GET", "/api/models")],
+        )
+        self.assertIn(f"{RENDERED}/applied.yaml", host.files)
+
+    def test_verify_refuses_when_general_never_appears(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        host.frontend.model_listings = [(LEGAL_PIPE_ID,)]
+        sleeps: list[float] = []
+
+        code, out, err = apply(host, sleep_calls=sleeps)
+
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("apply-manifest: ok", out)
+        self.assertIn(
+            f"verify: refuse — Open WebUI live model listing /api/models did not show {GENERAL_MODEL_ID} "
+            f"after 30 readings. Fix: docker compose -f {RENDERED}/compose.yaml logs open-webui",
+            out.splitlines(),
+        )
+        self.assertEqual(sum(sleeps), 60.0)
+        self.assertEqual(host.frontend.listed_model_ids, [(LEGAL_PIPE_ID,)] * 31)
+        self.assertEqual(host.grafana.calls, [])
+        self.assertEqual(stages(out)[-3:], ["apply-manifest", "verify", "clear"])
+        self.assertNotIn(f"{RENDERED}/applied.yaml", host.files)
+
+    def test_missing_eval_key_at_verify_names_apply_in_both_forms(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        key_path = str(secrets.secret_path("gideon_eval_api_key"))
+
+        def apply_with_key_loss(host: ApplyHost) -> tuple[int, str, str]:
+            request = host.frontend.request
+
+            def lose_key(method: str, path: str, body: object | None = None) -> Response:
+                if path == "/ready" and host.frontend.listed_model_ids:
+                    del host.files[key_path]
+                return request(method, path, body)
+
+            with patch.object(host.frontend, "request", side_effect=lose_key):
+                return apply(host)
+
+        for installed, command in ((False, "sudo python3 -m gideon apply"), (True, "gideon apply")):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                host = ApplyHost(healthy_commands(), base_files())
+                code, out, err = apply_with_key_loss(host)
+
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertIn("apply-manifest: ok", out)
+                self.assertIn(
+                    f"verify: refuse — Secret file is missing: {key_path}. "
+                    f"Fix: Run {command} to mint the evaluation API key.",
+                    out.splitlines(),
+                )
+                self.assertEqual(host.frontend.listed_model_ids, [(GENERAL_MODEL_ID, LEGAL_PIPE_ID)])
+                self.assertEqual(host.grafana.calls, [])
+                self.assertNotIn(f"{RENDERED}/applied.yaml", host.files)
+
+    def test_no_gpu_apply_keeps_the_verify_row_and_only_bootstrap_lists(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        host.files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
+        host.commands[PS] = done(PS, stdout=running_rows(render_inputs=inputs(EXAMPLE, no_gpu=True)))
+
+        code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(
+            [line for line in out.splitlines(keepends=True) if line.startswith("verify:")],
+            [f"{_VERIFY_READY_ROW}\n"],
+        )
+        self.assertEqual(host.frontend.listed_model_ids, [()])
+
+
 class NoGpuModeSwitch(unittest.TestCase):
     def test_no_gpu_verify_keeps_the_single_default_wait(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
@@ -2292,9 +2395,9 @@ class NewStages(unittest.TestCase):
         self.assertEqual(host.write_modes["/etc/gideon/secrets/gideon_admin_api_key"], 0o440)
         self.assertEqual(
             [item["id"] for item in host.frontend.functions],
-            [],
+            [LEGAL_PIPE_ID],
         )
-        self.assertEqual([item["id"] for item in host.frontend.models], [GENERAL_MODEL_ID])
+        self.assertEqual([item["id"] for item in host.frontend.models], [GENERAL_MODEL_ID, LEGAL_PIPE_ID])
         self.assertEqual(host.frontend.banners, [])
         code, out, _ = apply(host)
         self.assertEqual(code, 0, out)

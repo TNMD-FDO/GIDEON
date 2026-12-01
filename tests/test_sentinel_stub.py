@@ -1,4 +1,4 @@
-"""Hosted-tier contracts for the search sentinel's standard-library stub."""
+"""Hosted-tier contracts for the frontend and search sentinel's stub."""
 
 import ast
 import contextlib
@@ -10,8 +10,17 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import quote
+
+from gideon.host.render.api import (
+    API_CHAT_HEADER,
+    API_SOURCE_HEADER,
+    API_USER_ID_HEADER,
+)
+from gideon.turn import events
 
 ROOT = Path(__file__).resolve().parent.parent
 STUB_PATH = ROOT / "tests/contract/sentinel/stub.py"
@@ -248,17 +257,157 @@ class StubServerTests(unittest.TestCase):
         self.assertNotIn(STUB.SENTINEL, log)
 
 
+class TurnRouteTests(unittest.TestCase):
+    name = "fictitious-turn"
+    key = "fictitious-stub-key"
+
+    def setUp(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.scripts = directory / "scripts"
+        self.scripts.mkdir()
+        verdicts = directory / "verdicts"
+        verdicts.mkdir()
+        self.verdict = verdicts / f"{self.name}.json"
+        self.enterContext(patch.multiple(STUB, TURN_DIR=directory, API_KEY=self.key))
+        self.history = [{"role": "user", "text": "Fictitious earlier question."}]
+        self.expected = {
+            "email": "reader@example.invalid",
+            "user_id": "fictitious-user",
+            "chat_id": "fictitious-chat",
+            "message_id": "fictitious-message",
+            "history": self.history,
+        }
+        self.headers = {
+            "Authorization": f"Bearer {self.key}",
+            API_SOURCE_HEADER: self.expected["email"],
+            API_USER_ID_HEADER: self.expected["user_id"],
+            API_CHAT_HEADER: self.expected["chat_id"],
+        }
+        self.body = {
+            "message": "Fictitious latest question.",
+            "message_id": self.expected["message_id"],
+            "history": self.history,
+            "session_token": "fictitious-session-token",
+        }
+
+    def stage(self, **reply: object) -> None:
+        document = {"name": self.name, "expect": self.expected, **reply}
+        (self.scripts / "next.json").write_text(json.dumps(document), encoding="utf-8")
+
+    def gate(self, number: int) -> Path:
+        return self.scripts / f"{self.name}.{number}.gate"
+
+    def handler(self) -> Any:
+        """Provide in-memory HTTP streams to the same handler dispatched by the server."""
+
+        handler = object.__new__(STUB.StubHandler)
+        body = json.dumps(self.body).encode()
+        headers = {**self.headers, "Content-Length": str(len(body))}
+        encoded_headers = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+        handler.headers = http.client.parse_headers(io.BytesIO((encoded_headers + "\r\n").encode()))
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.command = "POST"
+        handler.path = "/turn"
+        handler.request_version = "HTTP/1.1"
+        handler.requestline = "POST /turn HTTP/1.1"
+        handler.close_connection = False
+        return handler
+
+    def post(self, handler: Any) -> tuple[bytes, bytes, str]:
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            handler.do_POST()
+        headers, _, body = handler.wfile.getvalue().partition(b"\r\n\r\n")
+        return headers, body, log.getvalue()
+
+    def test_wrong_or_missing_bearer_is_refused_before_reading_a_script(self) -> None:
+        self.stage(groups=[])
+        for bearer in ("Bearer fictitious-wrong-key", None):
+            with self.subTest(bearer=bearer):
+                handler = self.handler()
+                del handler.headers["Authorization"]
+                if bearer is not None:
+                    handler.headers["Authorization"] = bearer
+                headers, body, log = self.post(handler)
+                self.assertTrue(headers.startswith(b"HTTP/1.1 401 "))
+                self.assertEqual(body, b"unauthorized\n")
+                self.assertEqual(log, "POST /turn status=401 sentinel=no\n")
+                self.assertFalse(self.verdict.exists())
+                self.assertEqual(handler.rfile.tell(), 0)
+
+    def test_each_group_is_held_for_its_gate_and_flushed(self) -> None:
+        first = events.text("Fictitious first paragraph.\n\n")
+        last = events.answer("Fictitious final answer.", "complete", {})
+        self.stage(groups=[first.decode(), last.decode()])
+        handler = self.handler()
+        flushed: list[bytes] = []
+        gates = iter(((1, b""), (2, first)))
+
+        def release_gate(seconds: float) -> None:
+            number, sent = next(gates)
+            self.assertEqual(handler.wfile.getvalue().partition(b"\r\n\r\n")[2], sent)
+            if sent:
+                self.assertEqual(flushed[-1], sent)
+            self.assertEqual(json.loads(self.verdict.read_text()), dict.fromkeys(self.expected, True))
+            self.gate(number).touch()
+
+        def flush() -> None:
+            flushed.append(handler.wfile.getvalue().partition(b"\r\n\r\n")[2])
+
+        with patch.object(STUB.time, "sleep", side_effect=release_gate) as sleep, patch.object(handler.wfile, "flush", flush):
+            headers, body, _log = self.post(handler)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(flushed, [first, first + last])
+        self.assertIn(b"Content-Type: text/event-stream", headers)
+        self.assertEqual(body, first + last)
+
+    def test_verdicts_record_only_the_keys_and_request_matches(self) -> None:
+        self.stage(groups=[])
+        self.headers[API_SOURCE_HEADER] = "different-reader@example.invalid"
+        self.body["message_id"] = "fictitious-different-message"
+        self.body["history"] = [*self.history, {"role": "assistant", "text": "Fictitious extra text."}]
+        headers, body, log = self.post(self.handler())
+        self.assertTrue(headers.startswith(b"HTTP/1.1 200 "))
+        self.assertEqual(body, b"")
+        self.assertEqual(log, "POST /turn status=200 sentinel=no\n")
+        self.assertEqual(list(self.verdict.parent.iterdir()), [self.verdict])
+        self.assertEqual(json.loads(self.verdict.read_text()), {
+            "email": False, "user_id": True, "chat_id": True, "message_id": False, "history": False,
+        })
+
+    def test_refusal_script_sends_json_before_any_stream(self) -> None:
+        refusal = {"error": {"message": "Fictitious refusal."}}
+        self.stage(refusal={"status": 403, "body": refusal})
+        headers, body, log = self.post(self.handler())
+        self.assertTrue(headers.startswith(b"HTTP/1.1 403 "))
+        self.assertIn(b"Content-Type: application/json", headers)
+        self.assertEqual(json.loads(body), refusal)
+        self.assertEqual(log, "POST /turn status=403 sentinel=no\n")
+        self.assertEqual(json.loads(self.verdict.read_text()), dict.fromkeys(self.expected, True))
+
+    def test_stream_can_close_after_a_group_without_a_terminal_event(self) -> None:
+        partial = events.text("Fictitious partial answer.")
+        self.stage(groups=[partial.decode()])
+        self.gate(1).touch()
+        handler = self.handler()
+        headers, body, _log = self.post(handler)
+        self.assertIn(b"Connection: close", headers)
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(body, partial)
+
+
 class StandardLibraryOnly(unittest.TestCase):
     def test_stub_imports_only_the_declared_standard_library_modules(self) -> None:
         tree = ast.parse(STUB_PATH.read_text(), filename=str(STUB_PATH))
-        allowed = {"http.server", "json", "os", "sys", "time", "urllib.parse"}
+        allowed = {"http.server", "json", "os", "pathlib", "sys", "time", "urllib.parse"}
         imports: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 imports.update(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
                 module = node.module
-                self.assertIn(module, {"http.server", "urllib.parse"})
+                self.assertIn(module, {"http.server", "pathlib", "urllib.parse"})
                 if module is not None:
                     imports.add(module)
         self.assertEqual(imports, allowed)

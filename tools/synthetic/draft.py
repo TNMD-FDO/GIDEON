@@ -39,7 +39,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Final, NoReturn, TextIO, cast
+from typing import Final, TextIO, cast
 
 from gideon.evaluation import evalset, judge, record, sampling, synthetic
 from gideon.host import (
@@ -71,8 +71,15 @@ from gideon.host.sysio import PathLike, RealHost
 from gideon.host.worker import bind
 from gideon.worker import treatment
 from gideon.worker.citations import NewCitation
-from tools.segmenter.draft import DraftError, DraftHost, check_output
-from tools.segmenter.manifest import make_directory, owner_of, write_atomic
+from tools import kits
+from tools.kits import (
+    DraftError,
+    DraftHost,
+    check_output,
+    make_directory,
+    owner_of,
+    write_atomic,
+)
 from tools.synthetic import manifest
 
 DEFAULT_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
@@ -83,7 +90,6 @@ _COURT: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
 # The near-miss categories whose question asks a court the record holds no opinion of.
 _ASKED_COURT_CATEGORIES: Final[tuple[str, ...]] = ("unanswerable",)
 _SET_FIX: Final[str] = "Restore the evaluation set, then retry."
-_OUT_FIX: Final[str] = "Choose an empty output directory outside the checkout, then retry."
 DOCUMENTS_SQL: Final[str] = """SELECT COALESCE(jsonb_agg(jsonb_build_object(
     'opinion_id', o.opinion_id,
     'doc_id', d.doc_id,
@@ -379,10 +385,6 @@ def _positive(value: object) -> bool:
     return type(value) is int and value > 0
 
 
-def _hash(value: object) -> bool:
-    return isinstance(value, str) and evalset.SHA256_PATTERN.fullmatch(value) is not None
-
-
 def _span(start: object, end: object) -> bool:
     return type(start) is int and type(end) is int and 0 <= start < end
 
@@ -495,7 +497,7 @@ def _edge_rows(io: DraftHost, rendered_dir: PathLike, generation: str) -> tuple[
             not _positive(row["opinion_id"]) or not isinstance(row["source"], str)
             or row["source_id"] != indexsample.source_id(row["source"], row["opinion_id"])
             or not isinstance(row["source_id"], str) or _SOURCE_ID.fullmatch(row["source_id"]) is None
-            or not _hash(row["generation_sha256"]) or not _hash(row["doc_id"])
+            or not kits.is_hex(row["generation_sha256"]) or not kits.is_hex(row["doc_id"])
         ):
             raise DraftError("treatment", "record reply has invalid citing identity", fix)
         result.append(row)
@@ -522,7 +524,7 @@ def _pair_rows(io: DraftHost, rendered_dir: PathLike, generation: str, snapshot:
         if not isinstance(row, dict) or set(row) != keys:
             raise DraftError("pairs", "record reply has invalid pair fields", fix)
         if (
-            not _hash(row["row_id"]) or row["row_id"] in seen
+            not kits.is_hex(row["row_id"]) or row["row_id"] in seen
             or row["qualifier"] not in QUALIFIERS
             or not isinstance(row["overruling_name"], str) or not row["overruling_name"].strip()
             or not _positive(row["overruling_year"])
@@ -531,7 +533,7 @@ def _pair_rows(io: DraftHost, rendered_dir: PathLike, generation: str, snapshot:
             or not _positive(row["opinion_id"]) or not isinstance(row["source"], str)
             or row["source_id"] != indexsample.source_id(row["source"], row["opinion_id"])
             or not isinstance(row["source_id"], str) or _SOURCE_ID.fullmatch(row["source_id"]) is None
-            or not _hash(row["generation_sha256"]) or not _hash(row["doc_id"])
+            or not kits.is_hex(row["generation_sha256"]) or not kits.is_hex(row["doc_id"])
         ):
             raise DraftError("pairs", "record reply has invalid pair facts", fix)
         overruling = row["overruling"]
@@ -542,7 +544,7 @@ def _pair_rows(io: DraftHost, rendered_dir: PathLike, generation: str, snapshot:
                 not _positive(overruling["opinion_id"]) or not isinstance(overruling["source"], str)
                 or overruling["source_id"] != indexsample.source_id(overruling["source"], overruling["opinion_id"])
                 or not isinstance(overruling["source_id"], str) or _SOURCE_ID.fullmatch(overruling["source_id"]) is None
-                or not _hash(overruling["generation_sha256"]) or not _hash(overruling["doc_id"])
+                or not kits.is_hex(overruling["generation_sha256"]) or not kits.is_hex(overruling["doc_id"])
                 or not isinstance(overruling["case_name"], str) or not overruling["case_name"].strip()
                 or not isinstance(overruling["cites"], list)
                 or not all(isinstance(cite, str) for cite in overruling["cites"])
@@ -550,7 +552,7 @@ def _pair_rows(io: DraftHost, rendered_dir: PathLike, generation: str, snapshot:
                 raise DraftError("pairs", "record reply has invalid overruling identity", fix)
             citation = tuple(overruling[key] for key in ("citation_id", "char_start", "char_end", "section_type"))
             if any(value is not None for value in citation) and (
-                not _hash(overruling["citation_id"])
+                not kits.is_hex(overruling["citation_id"])
                 or not _span(overruling["char_start"], overruling["char_end"])
                 or overruling["section_type"] not in treatment.HOLDING_SECTIONS
             ):
@@ -590,7 +592,7 @@ def _edges(
             row["doc_id"] != fact.doc_id or row["court"] != fact.court
             or row["decided_date"] != fact.decided.isoformat()
             or row["reporter_cites"] != list(fact.cites) or row["case_name"] != fact.case_name
-            or not _hash(row["citation_id"]) or not _hash(row["signal_id"])
+            or not kits.is_hex(row["citation_id"]) or not kits.is_hex(row["signal_id"])
             or row["citation_id"] in seen or row["pattern_set"] != PATTERN_SET_ID
             or row["signal"] not in TREATMENT_SIGNALS or row["qualifier"] not in QUALIFIERS
             or row["standing"] not in SECTION_TYPES or row["section_type"] not in SECTION_TYPES
@@ -599,11 +601,11 @@ def _edges(
             or (row["state"] is None) == (row["no_state_reason"] is None)
             or not _span(row["verb_start"], row["verb_end"])
             or not _span(row["citation_start"], row["citation_end"])
-            or not _hash(row["section_id"])
+            or not kits.is_hex(row["section_id"])
             or (row["cluster"] is not None and not _positive(row["cluster"]))
             or row["cluster_state"] not in (None, *TREATMENT_STATES)
             or type(row["listed"]) is not bool
-            or (row["listed_row"] is not None and not _hash(row["listed_row"]))
+            or (row["listed_row"] is not None and not kits.is_hex(row["listed_row"]))
         ):
             raise DraftError("treatment", "record reply has invalid edge facts", fix)
         cited = row["cited"]
@@ -691,7 +693,7 @@ def _sections(
     for row in _record_rows(io, rendered_dir, "sections", prefix + SECTIONS_SQL):
         if (
             not isinstance(row, dict) or set(row) != {item.name for item in fields(SectionRow)}
-            or not _hash(row["section_id"]) or row["section_id"] in section_ids
+            or not kits.is_hex(row["section_id"]) or row["section_id"] in section_ids
             or row["section_type"] not in SECTION_TYPES
             or not _span(row["char_start"], row["char_end"]) or row["char_end"] > len(text)
         ):
@@ -713,11 +715,11 @@ def _document_rows(
     for row in _record_rows(io, rendered_dir, "citations", prefix + CITATIONS_SQL):
         if (
             not isinstance(row, dict) or set(row) != {item.name for item in fields(NewCitation)}
-            or not _hash(row["citation_id"]) or row["citation_id"] in citation_ids
+            or not kits.is_hex(row["citation_id"]) or row["citation_id"] in citation_ids
             or row["doc_id"] != document.doc_id
             or type(row["ordinal"]) is not int or row["ordinal"] < 0 or row["ordinal"] in ordinals
             or not _span(row["char_start"], row["char_end"]) or row["char_end"] > len(text)
-            or not _hash(row["section_id"]) or row["section_type"] not in SECTION_TYPES
+            or not kits.is_hex(row["section_id"]) or row["section_type"] not in SECTION_TYPES
             or row["cite_type"] not in CITE_TYPES or row["cite_form"] not in CITE_FORMS
             or not isinstance(row["raw_cite"], str) or row["raw_cite"] != text[row["char_start"]:row["char_end"]]
             or any(row[key] is not None and not isinstance(row[key], str) for key in ("reporter_cite", "pincite", "key"))
@@ -1065,7 +1067,7 @@ def _sheet(ordinal: int, document: synthetic.DrawDocument, facts: OpinionFacts,
             f"Cited parties: {edge.cited.case_name}",
             "Cited citations: " + ("; ".join(edge.cited.cites) or "no cite recorded"),
             f"Cited court: {edge.cited.court}",
-            "Cited original: " + manifest.original_link(edge.cited.cites),
+            "Cited original: " + kits.original_link(edge.cited.cites),
             f"Kind: {document.kind} | verb {edge.signal} | qualifier {qualifier}{qualifier_note} | standing {edge.standing}",
             f"Edge: {edge.citation_id} | signal {edge.signal_id} | pattern set {edge.pattern_set}",
             "Citations: " + "; ".join(
@@ -1110,7 +1112,7 @@ def _sheet(ordinal: int, document: synthetic.DrawDocument, facts: OpinionFacts,
         f"Source: {document.source_id} | court {document.court} | decided {facts.decided.isoformat()}",
         *((f"Case name: {facts.case_name.strip()}",) if facts.case_name and facts.case_name.strip() else ()),
         "Cited as: " + ("; ".join(document.cites) or "no cite recorded"),
-        "Original: " + manifest.original_link(document.cites),
+        "Original: " + kits.original_link(document.cites),
         *extra,
         "Question: " + proposal.question,
         "Expected answer: " + proposal.answer,
@@ -1139,7 +1141,7 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
         count = synthetic.PLANNED_COUNTS[category]
     template = max(templates, key=lambda item: int(item.id.rsplit("@", 1)[1]))
     try:
-        pin = manifest.pin_file(set_root / synthetic.case_path(category))
+        pin = kits.pin_file(set_root / synthetic.case_path(category))
     except OSError as error:
         raise DraftError("set", "category file cannot be read", _SET_FIX) from error
     check_output(out, checkout)
@@ -1225,7 +1227,7 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
             owner = owner_of(out)
             make_directory(out, owner)
         except OSError as error:
-            raise DraftError("write", "output directory cannot be created", _OUT_FIX) from error
+            raise DraftError("write", "output directory cannot be created", kits.OUTPUT_FIX) from error
         edges: dict[str, Edge] = {}
         pairs: dict[str, Pair] = {}
         overruling_windows: dict[str, tuple[int, int, int, int, str]] = {}
@@ -1381,7 +1383,7 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
                 ):
                     write_atomic(out / name, payload, owner=owner)
             except OSError as error:
-                raise DraftError("write", "draft outputs cannot be written", _OUT_FIX) from error
+                raise DraftError("write", "draft outputs cannot be written", kits.OUTPUT_FIX) from error
 
         checkpoint()
         checkpoint_discards = len(discards)
@@ -1596,25 +1598,8 @@ def _positive_count(value: str) -> int:
     return count
 
 
-class _Parser(argparse.ArgumentParser):
-    """Argument parser that writes usage errors to the caller's stream.
-
-    Kept here rather than shared with the attorney kits, whose package the
-    public export omits; this module is exported.
-    """
-
-    def __init__(self, prog: str, error_stream: TextIO) -> None:
-        super().__init__(prog=prog, description="Draft synthetic evaluation cases")
-        self.error_stream = error_stream
-
-    def error(self, message: str) -> NoReturn:
-        self.print_usage(self.error_stream)
-        self.error_stream.write(f"{self.prog}: error: {message}\n")
-        raise SystemExit(2)
-
-
 def _parser(errors: TextIO) -> argparse.ArgumentParser:
-    parser = _Parser("synthetic draft", errors)
+    parser = kits.ArgumentParser("synthetic draft", errors, description="Draft synthetic evaluation cases")
     parser.add_argument("--category", required=True)
     parser.add_argument("--count", type=_positive_count, default=None, help="default: the category's planned count")
     parser.add_argument("--seed", type=int, required=True, help="seed for the draws and generator sampling")

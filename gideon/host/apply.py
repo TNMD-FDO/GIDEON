@@ -910,6 +910,19 @@ def _manifest_detail(result: owui.BootstrapReport, banners: owui.BannerSync) -> 
     return "; ".join(changes) or "frontend state matches the manifest"
 
 
+def _load_frontend_manifest(
+    io: Host, rendered_dir: PathLike,
+) -> Mapping[str, object] | report.Problem:
+    manifest_path = Path(rendered_dir) / "open-webui" / "manifest.yaml"
+    try:
+        return owui.load_manifest(io, manifest_path)
+    except ValueError as exc:
+        return report.Problem(
+            f"manifest is unreadable: {manifest_path} ({exc})",
+            _MANIFEST_FIX,
+        )
+
+
 def _apply_manifest_stage(
     io: Host,
     rendered_dir: PathLike,
@@ -933,16 +946,9 @@ def _apply_manifest_stage(
             ready.fix,
         )
 
-    manifest_path = Path(rendered_dir) / "open-webui" / "manifest.yaml"
-    try:
-        manifest = owui.load_manifest(io, manifest_path)
-    except ValueError as exc:
-        return StageResult(
-            "apply-manifest",
-            False,
-            f"manifest is unreadable: {manifest_path} ({exc})",
-            _MANIFEST_FIX,
-        )
+    manifest = _load_frontend_manifest(io, rendered_dir)
+    if isinstance(manifest, report.Problem):
+        return StageResult("apply-manifest", False, manifest.problem, manifest.fix)
     try:
         result = owui.bootstrap(
             io,
@@ -1079,6 +1085,27 @@ def _verify_stage(
             "Open WebUI /ready did not report status true",
             _logs_fix(rendered_dir, "open-webui"),
         )
+    manifest = _load_frontend_manifest(io, rendered_dir)
+    if isinstance(manifest, report.Problem):
+        return StageResult("verify", False, manifest.problem, manifest.fix)
+    try:
+        listing = owui.verify_live_models(
+            io,
+            client_factory,
+            manifest,
+            sleep=sleep,
+            clock=clock,
+            missing_key_fix=f"Run {report.command('apply')} to mint the evaluation API key.",
+        )
+    except owui.OwuiError as exc:
+        return StageResult("verify", False, exc.problem, exc.fix or _logs_fix(rendered_dir, "open-webui"))
+    if not listing.ok:
+        return StageResult(
+            "verify",
+            False,
+            listing.problem or "Open WebUI live model listing could not be verified",
+            listing.fix or _logs_fix(rendered_dir, "open-webui"),
+        )
     # Grafana's health endpoint needs no credential; the break-glass
     # administrator is for `alerts test`, not for proving the door answers.
     try:
@@ -1099,6 +1126,7 @@ def _verify_stage(
     verify_detail = (
         "Compose services are running, ingress is verified, and Open WebUI and Grafana are ready"
     )
+    verify_detail += listing.success_clause()
     if slow_start_healthy_seconds is not None:
         verify_detail += f", model servers healthy {slow_start_healthy_seconds} s after start"
     return StageResult(

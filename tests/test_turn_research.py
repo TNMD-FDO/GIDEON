@@ -16,9 +16,7 @@ from gideon.turn.research import (
     valid_thinking_budget,
 )
 
-PENDING_READERS = {
-    "nested_citations": 21,
-}
+PENDING_READERS: dict[str, int] = {}
 
 
 class TurnResearch(unittest.TestCase):
@@ -135,6 +133,6 @@ class TurnResearch(unittest.TestCase):
             - {
                 "tag_grammar", "release_unit", "repair_bound", "max_tokens",
                 "history_form", "evidence_order", "chip_document", "analysis_marker", THINKING_BUDGET,
-                REPAIR_THINKING,
+                REPAIR_THINKING, "nested_citations",
             },
         )

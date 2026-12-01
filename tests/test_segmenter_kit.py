@@ -26,6 +26,7 @@ from gideon.host import backuplock, cas, engine, nogpu, site
 from gideon.host.report import Problem
 from gideon.host.sysio import PathLike
 from gideon.worker import opiniontext, staging
+from tools import kits
 from tools.segmenter import draft, draw, intake, manifest
 
 DRAFT_ZONE = "Etc/UTC"
@@ -300,19 +301,19 @@ class Draw(unittest.TestCase):
             stage = _stage(root)
             out = root / "made" / "sample.jsonl"
             calls: list[tuple[int, int]] = []
-            real_fchown = manifest.os.fchown
+            real_fchown = kits.os.fchown
 
             def record_fchown(descriptor: int, uid: int, gid: int) -> None:
                 calls.append((uid, gid))
                 real_fchown(descriptor, uid, gid)
 
-            with patch.object(manifest.os, "fchown", side_effect=record_fchown):
+            with patch.object(kits.os, "fchown", side_effect=record_fchown):
                 code, output, errors = _run_draw(
                     [str(stage), "--seed", "17", "--per-court", "3", "--out", str(out)],
                     root / "checkout",
                 )
             self.assertEqual((code, errors), (0, ""), output)
-            self.assertEqual(calls, [manifest.owner_of(root)])
+            self.assertEqual(calls, [kits.owner_of(root)])
             self.assertEqual(out.stat().st_mode & 0o777, 0o644)
 
     def test_replacement_keeps_the_mode_it_replaces(self) -> None:
@@ -320,7 +321,7 @@ class Draw(unittest.TestCase):
             path = Path(directory) / "labels.jsonl"
             path.write_bytes(b"old\n")
             path.chmod(0o664)
-            manifest.write_atomic(path, b"new\n")
+            kits.write_atomic(path, b"new\n")
             self.assertEqual((path.read_bytes(), path.stat().st_mode & 0o777), (b"new\n", 0o664))
 
     def test_allocation_thin_source_and_one_row_decade(self) -> None:
@@ -372,14 +373,14 @@ class Draw(unittest.TestCase):
             self.assertIn("outside the checkout", errors)
 
             failed_root = root / "eval-v10"
-            write_file = manifest.write_atomic
+            write_file = kits.write_atomic
 
             def fail_id_list(path: Path, payload: bytes) -> None:
                 if path.name == "sample.ids":
                     raise OSError("fictitious write failure")
                 write_file(path, payload)
 
-            with patch.object(manifest, "write_atomic", side_effect=fail_id_list):
+            with patch.object(kits, "write_atomic", side_effect=fail_id_list):
                 code, _output, errors = _run_draw(
                     ["--write", str(paths[0]), "--reviewer", "CSA-1", "--on", "2026-10-08", "--set", str(failed_root)],
                     root / "checkout",
@@ -442,7 +443,7 @@ class Draw(unittest.TestCase):
             with (
                 patch.object(opiniontext, "canonical_text", wraps=opiniontext.canonical_text) as canonical,
                 patch.object(opiniontext, "choose", wraps=opiniontext.choose) as choose,
-                patch.object(manifest, "write_atomic", wraps=manifest.write_atomic) as write_sample,
+                patch.object(kits, "write_atomic", wraps=kits.write_atomic) as write_sample,
             ):
                 out, header, rows, output = self._successor_sample(fixture, tuple(reversed(retired)))
             expected_checked = dict.fromkeys(draw.REQUIRED_COURTS, 0)
@@ -728,7 +729,7 @@ class Draw(unittest.TestCase):
     def test_successor_failed_replacement_restores_every_file(self) -> None:
         """A second or third replacement failure restores all previous bytes."""
 
-        atomic = manifest.write_atomic
+        atomic = kits.write_atomic
         for failed_call in (2, 3):
             for after_replace in (False, True):
                 with self.subTest(call=failed_call, after=after_replace), tempfile.TemporaryDirectory() as directory:
@@ -748,7 +749,7 @@ class Draw(unittest.TestCase):
                         if calls == failed_call and after_replace:
                             raise OSError("fictitious cleanup failure")
 
-                    with patch.object(manifest, "write_atomic", side_effect=fail):
+                    with patch.object(kits, "write_atomic", side_effect=fail):
                         result = _run_draw(fixture.write_arguments(sample), fixture.root / "checkout")
                     self._assert_refused(result, "write")
                     for relative, raw in previous.items():
@@ -897,7 +898,7 @@ class Intake(unittest.TestCase):
             self.assertIn("case segmenter-002 line 1", errors)
             self.assertFalse(segmenter_labels.path_for(set_root).exists())
             _set, sheets, manifest_path, _text = _intake_fixture(Path(directory) / "fresh")
-            with patch.object(manifest.os, "replace", side_effect=OSError):
+            with patch.object(kits.os, "replace", side_effect=OSError):
                 code, _output, errors = _run_intake(manifest_path, sheets, set_root=_set)
             self.assertEqual(code, 1)
             self.assertIn("Fix:", errors)
@@ -1137,6 +1138,25 @@ class SlicePins(unittest.TestCase):
                         changed = raw + b"Fictitious append without a newline"
                     (copy_root / path).write_bytes(changed)
                     self.assertFalse(manifest.hold_slice(copy_root, pins))
+
+    def test_missing_slice_file_raises_and_empty_slice_file_is_never_held(self) -> None:
+        for path in (manifest.CASE_PATH, manifest.IDS_PATH):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as directory:
+                set_root = Path(directory)
+                for relative_path in (manifest.CASE_PATH, manifest.IDS_PATH):
+                    target = set_root / relative_path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(b"Fictitious slice line\n")
+                pins = manifest.pin_slice(set_root)
+                target = set_root / path
+                target.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    manifest.pin_slice(set_root)
+                with self.assertRaises(FileNotFoundError):
+                    manifest.hold_slice(set_root, pins)
+
+                target.write_bytes(b"")
+                self.assertFalse(manifest.hold_slice(set_root, manifest.pin_slice(set_root)))
 
 
 class DraftHost:
@@ -1435,7 +1455,7 @@ class DraftTool(unittest.TestCase):
             self.assertEqual(host.claimed, [])
 
             host = DraftHost(text)
-            with patch.object(manifest, "write_atomic", side_effect=OSError("fictitious write error")):
+            with patch.object(kits, "write_atomic", side_effect=OSError("fictitious write error")):
                 code, _output, errors, _bodies = _run_draft(host, set_root, root / "write-error")
             self.assertEqual(code, 1)
             self.assertIn("Fix:", errors)
@@ -1459,12 +1479,38 @@ class Imports(unittest.TestCase):
                             for name in node.names
                         ))
                     elif isinstance(node, ast.ImportFrom):
-                        self.assertTrue(
-                            (node.module or "").split(".")[0] in sys.stdlib_module_names
-                            or (node.module or "").startswith(("gideon.", "tools.segmenter"))
-                            or node.module == "tools.synthetic.manifest"
+                        modules = (
+                            [f"tools.{name.name}" for name in node.names]
+                            if node.module == "tools" and node.level == 0 else [node.module or ""]
                         )
-                        self.assertFalse((node.module or "").startswith("gideon.worker"))
+                        for name in modules:
+                            self.assertTrue(
+                                name.split(".")[0] in sys.stdlib_module_names
+                                or name.startswith(("gideon.", "tools.segmenter"))
+                                or name == "tools.kits"
+                            )
+                            self.assertFalse(name.startswith("gideon.worker"))
+
+    def test_shared_kit_imports_at_every_depth(self) -> None:
+        assert kits.__file__ is not None
+        tree = ast.parse(Path(kits.__file__).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [entry.name for entry in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                if node.module == "gideon":
+                    names = [f"gideon.{entry.name}" for entry in node.names]
+                else:
+                    names = [node.module or ""]
+            else:
+                continue
+            for name in names:
+                self.assertTrue(
+                    name.split(".")[0] in sys.stdlib_module_names or name.startswith("gideon."),
+                    name,
+                )
+                self.assertFalse(name == "gideon.worker" or name.startswith("gideon.worker."), name)
 
     def test_opiniontext_import_is_only_inside_a_draw_function(self) -> None:
         """Plain draws and writes do not load the worker's parser dependencies."""

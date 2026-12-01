@@ -944,12 +944,16 @@ class Engine(unittest.TestCase):
         manifest = yaml.safe_load(
             render_all(rendered_inputs).by_path["open-webui/manifest.yaml"].content
         )
-        self.assertEqual(len(manifest["models"]), 1)
-        self.assertEqual(manifest["models"][0]["id"], GENERAL_MODEL_ID)
-        self.assertIsNone(manifest["models"][0]["base_model_id"])
+        first_model = manifest["models"][0]
+        self.assertEqual(first_model["id"], GENERAL_MODEL_ID)
+        self.assertIsNone(first_model["base_model_id"])
         frontend = yaml.safe_load(ComposeArtifact().emit(rendered_inputs))["services"]["open-webui"]
         frontend_environment = frontend["environment"]
-        self.assertEqual(frontend_environment["DEFAULT_MODELS"], manifest["models"][0]["id"])
+        self.assertEqual(frontend_environment["DEFAULT_MODELS"], first_model["id"])
+        self.assertEqual(
+            json.loads(frontend_environment["MODEL_ORDER_LIST"]),
+            [model["id"] for model in manifest["models"]],
+        )
         self.assertEqual(frontend_environment["TASK_MODEL_EXTERNAL"], GENERAL_MODEL_ID)
         self.assertEqual(urlsplit(frontend_environment["OPENAI_API_BASE_URLS"]).hostname, API_SERVICE_NAME)
         self.assertEqual(frontend_environment["OPENAI_API_BASE_URLS"], api_base_url())

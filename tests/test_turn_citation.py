@@ -64,6 +64,15 @@ class RenderedCitation(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertIn(line, expected)
 
+    def test_short_name_uses_the_named_party_and_preserves_undivided_names(self) -> None:
+        for caption, expected in (
+            ("Fictitious Harbor v. Beacon", "Fictitious Harbor"),
+            ("United States v. Fictitious Beacon", "Fictitious Beacon"),
+            ("In re Fictitious Harbor", "In re Fictitious Harbor"),
+        ):
+            with self.subTest(caption=caption):
+                self.assertEqual(citation.short_name(caption), expected)
+
     def test_a_controlling_published_hit_carries_no_badge(self) -> None:
         base = self.hit("full controlling published opinion without a pincite")
         for authority_tier in sorted(tier.CONTROLLING_TIERS - {"authority"}):
@@ -107,7 +116,9 @@ class RenderedCitation(unittest.TestCase):
             for example in examples
         ]
         reader = citation.TagReader(hits)
-        paragraph_hold = hold.ParagraphHold[object](hits)
+        from test_turn_hold import citation_inputs
+
+        paragraph_hold = hold.ParagraphHold[object](hits, **citation_inputs())
         initial = paragraph_hold.report.citations
         tags = "".join(f"[SRC:{hit.number}]" for hit in hits)
         self.assertEqual(paragraph_hold.feed(reader.feed(tags) + reader.finish()), ())

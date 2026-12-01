@@ -300,6 +300,7 @@ services:
       ENABLE_FOLLOW_UP_GENERATION: "false"
       ENABLE_AUTOCOMPLETE_GENERATION: "false"
       DEFAULT_MODELS: "gideon-general"
+      MODEL_ORDER_LIST: "[\"gideon-general\",\"gideon-legal\"]"
       ENABLE_WEB_SEARCH: "false"
       ENABLE_MESSAGE_RATING: "true"
       ENABLE_EVALUATION_ARENA_MODELS: "false"

@@ -371,6 +371,8 @@ class Command(unittest.TestCase):
         for node in tree.body:
             if isinstance(node, ast.Import):
                 modules = [entry.name for entry in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module == "tools" and node.level == 0:
+                modules = [f"tools.{entry.name}" for entry in node.names]
             elif isinstance(node, ast.ImportFrom):
                 modules = [node.module or ""]
             else:
@@ -378,6 +380,4 @@ class Command(unittest.TestCase):
             for module in modules:
                 self.assertTrue(module.split(".")[0] in sys.stdlib_module_names
                                 or module.startswith(("gideon.", "tools.segmenter"))
-                                or module == "tools.workbook"
-                                or (module == "tools" and isinstance(node, ast.ImportFrom)
-                                    and [entry.name for entry in node.names] == ["workbook"]), module)
+                                or module in {"tools.kits", "tools.workbook"}, module)

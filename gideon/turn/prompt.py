@@ -65,11 +65,13 @@ _REPAIR_REASON_LINES: Final[Mapping[tuple[str, str], str]] = MappingProxyType({
     ("tag_resolution", "malformed"): (
         "A source tag has the wrong form. Include a correctly formed tag for a supplied passage that supports the rewrite."
     ),
+    # An analysis sentence held for a citation carries its detail failures into the repair too.
     **{
-        ("user_fact", detail): (
+        (check, detail): (
             f"The sentence includes a {detail} absent from the user's messages. Keep only details the user gave, "
             "or support the rewrite with a supplied passage and include its tag."
         )
+        for check in ("user_fact", "analysis_rule")
         for detail in get_args(DetailType)
     },
     ("quote_verbatim", "not_in_passage"): (
@@ -88,6 +90,16 @@ _REPAIR_REASON_LINES: Final[Mapping[tuple[str, str], str]] = MappingProxyType({
     ("quote_verbatim", "tag_in_quotation"): (
         "A source tag appears inside the quotation marks. Put it after the closing mark."
     ),
+    ("free_citation", "reporter_cite"): "Remove the reporter citation and keep any source tag that supports the sentence.",
+    ("free_citation", "short_form"): "Remove the short-form citation and keep any source tag that supports the sentence.",
+    ("free_citation", "exact_object"): "Remove the unsupported citation and keep any source tag that supports the sentence.",
+    ("free_citation", "other_cite"): "Remove the law or journal citation and keep any source tag that supports the sentence.",
+    ("free_citation", "bare_marker"): (
+        "Drop the bracketed number or replace it with a source tag for a supplied passage that supports the sentence."
+    ),
+    ("free_citation", "rendered_line"): "Remove the pincite notice and keep any source tag that supports the sentence.",
+    ("free_citation", "unread"): "Rewrite the sentence more briefly and keep any source tag that supports it.",
+    ("nested_citation", "nested_case"): "Name the case only in the passage's quoted words and keep the passage's source tag.",
 })
 
 

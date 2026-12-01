@@ -92,7 +92,7 @@ CI_SERVICES: Final[tuple[str, ...]] = (
     WORKER_SERVICE_NAME,
 )
 _ROOT_FIX: Final = "Run sudo python3 -m tools.cistack <up|smoke|down|status>, then retry."
-_UP_ROOT_FIX: Final = "Run sudo python3 -m tools.cistack up, then retry."
+_UP_FIX: Final = "Run sudo python3 -m tools.cistack up, then retry."
 _DOWN_ROOT_FIX: Final = "Run sudo python3 -m tools.cistack down, then retry."
 _SMOKE_ROOT_FIX: Final = "Run sudo python3 -B -m tools.cistack smoke, then retry."
 _SMOKE_FAILED_FIX: Final = "Read the eval run rows above, the gate's first, then retry."
@@ -187,7 +187,7 @@ def _error_row(name: str, errors: Sequence[object], fallback: str) -> StageResul
 def _root_row(io: Host, command: str) -> StageResult | None:
     if io.geteuid() == 0:
         return None
-    fix = {"up": _UP_ROOT_FIX, "smoke": _SMOKE_ROOT_FIX}.get(command, _DOWN_ROOT_FIX)
+    fix = {"up": _UP_FIX, "smoke": _SMOKE_ROOT_FIX}.get(command, _DOWN_ROOT_FIX)
     return StageResult("preconditions", False, "root is required", fix)
 
 
@@ -611,6 +611,7 @@ def _verify_stage(
     *,
     client_factory: Callable[..., owui.Client],
     sleep: Callable[[float], None],
+    clock: Callable[[], float] = time.monotonic,
 ) -> StageResult:
     ready, detail, service = apply.wait_for_services(
         io,
@@ -633,12 +634,13 @@ def _verify_stage(
     )
     if reader is not None:
         return StageResult("verify", False, reader.problem, reader.fix)
+    frontend_logs = stack.logs_fix(ci_stack.project_dir, "open-webui")
     try:
         frontend_ready = client_factory().ready()
     except (owui.OwuiError, OSError, subprocess.SubprocessError) as exc:
-        return StageResult("verify", False, f"Open WebUI readiness failed: {exc}", stack.logs_fix(ci_stack.project_dir, "open-webui"))
+        return StageResult("verify", False, f"Open WebUI readiness failed: {exc}", frontend_logs)
     if not frontend_ready:
-        return StageResult("verify", False, "Open WebUI /ready did not report status true", stack.logs_fix(ci_stack.project_dir, "open-webui"))
+        return StageResult("verify", False, "Open WebUI /ready did not report status true", frontend_logs)
     try:
         api_health = io.run(
             stack.exec_argv(
@@ -658,12 +660,33 @@ def _verify_stage(
             f"gideon-api health probe failed: {command_detail(api_health)}",
             stack.logs_fix(ci_stack.project_dir, API_SERVICE_NAME),
         )
-    return StageResult(
-        "verify",
-        True,
-        "CI services are running and healthy; frontend and gideon-api are ready",
-        "",
-    )
+    manifest_path = ci_stack.project_dir / "open-webui" / "manifest.yaml"
+    try:
+        manifest = owui.load_manifest(io, manifest_path)
+    except (ValueError, OSError):
+        return StageResult("verify", False, f"CI Open WebUI manifest is unreadable: {manifest_path}.", _UP_FIX)
+    try:
+        listing = owui.verify_live_models(
+            io,
+            client_factory,
+            manifest,
+            sleep=sleep,
+            clock=clock,
+            missing_key_fix=_UP_FIX,
+        )
+    except (owui.OwuiError, OSError, subprocess.SubprocessError) as exc:
+        return StageResult("verify", False, f"Open WebUI live model listing failed: {exc}", frontend_logs)
+    if not listing.ok:
+        # A failure that required nothing is the manifest's own, whose fix names production's file.
+        fix = _UP_FIX if not listing.required else listing.fix or frontend_logs
+        return StageResult(
+            "verify",
+            False,
+            listing.problem or "Open WebUI live model listing could not be verified",
+            fix,
+        )
+    detail = "CI services are running and healthy; frontend and gideon-api are ready" + listing.success_clause()
+    return StageResult("verify", True, detail, "")
 
 
 def _up_stages(
@@ -1004,7 +1027,7 @@ def status(ci_stack: CiStack, io: Host) -> int:
     # an invalid one either and its logs fix would name the same file.
     declared = stack.declared_services(io, ci_stack.project_dir) if present else ()
     if isinstance(declared, Problem):
-        print_stage(StageResult("services", False, declared.problem, _UP_ROOT_FIX))
+        print_stage(StageResult("services", False, declared.problem, _UP_FIX))
         return 1
     if not present:
         services_result = StageResult("services", True, "CI stack is down", "")

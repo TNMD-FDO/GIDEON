@@ -34,6 +34,7 @@ services:
       ENABLE_LOGIN_FORM: "true"
       DEFAULT_USER_ROLE: user
       DEFAULT_MODELS: "${DEFAULT_MODELS}"
+      MODEL_ORDER_LIST: "${MODEL_ORDER_LIST}"
       ENABLE_EVALUATION_ARENA_MODELS: "false"
       WEBUI_ADMIN_EMAIL: gideon-admin@gideon.invalid
       WEBUI_ADMIN_NAME: gideon-admin
@@ -58,7 +59,7 @@ services:
       ENABLE_OLLAMA_API: "false"
       ENABLE_OPENAI_API: "true"
       OPENAI_API_BASE_URLS: "http://stub:8000/v1"
-      OPENAI_API_KEYS: "contract-test-key"
+      OPENAI_API_KEYS: "${CONTRACT_API_KEY}"
     secrets: [webui_secret_key]
     healthcheck:
       test: ["CMD-SHELL", "curl --silent --fail http://localhost:8080/health | jq -ne 'input.status == true'"]
@@ -71,9 +72,13 @@ services:
     entrypoint: ["python3", "/stub/stub.py"]
     volumes:
       - ./stub.py:/stub/stub.py:ro
+      - ./turns/scripts:/stub/turns/scripts:ro
+      - ./turns/verdicts:/stub/turns/verdicts:rw
     environment:
+      STUB_API_KEY: "${CONTRACT_API_KEY}"
       STUB_MODE: "${STUB_MODE}"
       STUB_MODEL_ID: "${STUB_MODEL_ID}"
+      STUB_TURN_DIR: /stub/turns
     healthcheck:
       test: ["CMD", "curl", "--silent", "--fail", "http://localhost:8000/health"]
       interval: 10s

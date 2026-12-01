@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TextIO
 
 from gideon.host.render.worker import SECTION_TYPES
-from tools import workbook
+from tools import kits, workbook
 from tools.segmenter import manifest
 
 CONTINUE = "-"
@@ -266,7 +266,7 @@ def import_(path: Path, sheets: Path, *, dry_run: bool, stdout: TextIO) -> None:
                       "Correct the cells named below in the workbook, then import again.", findings)
     for case_id, (payload, changed) in rewrites.items():
         if not dry_run:
-            manifest.write_atomic(sheets / f"{case_id}.txt", payload)
+            kits.write_atomic(sheets / f"{case_id}.txt", payload)
         print(f"{case_id}: {changed} marks changed from the sheet", file=stdout)
     print(f"checked {len(checked)}, unsettled {len(unsettled)}, not yet checked {len(open_)}", file=stdout)
     print("unsettled: " + (", ".join(unsettled) or "none"), file=stdout)

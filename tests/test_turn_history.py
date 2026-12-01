@@ -14,6 +14,7 @@ from gideon.turn.history import (
     CITATION_RULES,
     HistoryEntry,
     assemble_prior_turn_messages,
+    citation_end,
     counted_name_only,
     name_only,
     prior_turn_messages,
@@ -171,6 +172,28 @@ class TurnHistory(unittest.TestCase):
         finding = finding_at(text, "Kestrel v. Lantern", "reference")
         self.assertEqual(name_only(text, (finding,)), text)
         self.assertEqual(counted_name_only(text, (finding,)).citations_removed, 0)
+
+    def test_citation_end_includes_the_page_run_for_each_form(self) -> None:
+        cases: tuple[tuple[CiteForm, str, str, str | None], ...] = (
+            ("full", "2097 WL 123456", "2097 WL 123456, at *5–7", "at *5"),
+            ("short", "999 F.3d at ", "999 F.3d at 250–52, 254", None),
+            ("id", "Id. at 250", "Id. at 250–52", "at 250"),
+            ("supra", "supra.", "supra", None),
+            ("reference", "Lantern at 250", "Lantern at 250–52", "at 250"),
+        )
+        for form, fragment, whole_citation, pincite in cases:
+            with self.subTest(form=form):
+                text = f"[FICTIONAL TEST ANSWER] See {whole_citation}. The harbor remained closed."
+                finding = finding_at(text, fragment, form, pincite)
+                end = citation_end(text, finding)
+                self.assertEqual(text[finding.start:end], whole_citation)
+
+    def test_the_strip_keeps_the_named_reference_before_its_page_run(self) -> None:
+        text = "[FICTIONAL TEST ANSWER] See Lantern at 250–52, 254."
+        finding = finding_at(text, "Lantern at 250", "reference", "at 250")
+
+        self.assertEqual(citation_end(text, finding), text.rindex("."))
+        self.assertEqual(name_only(text, (finding,)), "[FICTIONAL TEST ANSWER] See Lantern.")
 
     def test_attached_page_ranges_and_lists_are_removed(self) -> None:
         full = "371 U.S. 471"

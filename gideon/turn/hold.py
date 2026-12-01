@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Final, Literal, get_args
 
 from gideon.extraction.grammar import extract
+from gideon.turn import freeform
 from gideon.turn.citation import (
     CitationHit,
     CitationRenderer,
@@ -28,9 +29,7 @@ from gideon.turn.kinds import (
     Classification,
     DetailType,
     SentenceKind,
-    UserDetails,
     classify_sentence,
-    read_user_details,
 )
 from gideon.turn.notice import (
     NOTHING_SURVIVES_NOTICE,
@@ -39,6 +38,7 @@ from gideon.turn.notice import (
 )
 from gideon.turn.pincite import read_pincites
 from gideon.turn.quotes import (
+    QuotationEntry,
     QuoteFailureReason,
     folded_prose,
     folded_quotation_pieces,
@@ -85,10 +85,11 @@ class Position:
 
 @dataclass(frozen=True, slots=True)
 class Sentence:
-    """One sentence in the model's own text, with opaque tags."""
+    """One sentence in the model's own text, with opaque tags and quotation readings."""
 
     position: Position
     pieces: tuple[Piece, ...]
+    quotations: tuple[QuotationEntry, ...] = ()
 
     @property
     def text(self) -> str:
@@ -208,10 +209,11 @@ class CheckFailure:
 
 @dataclass(frozen=True, slots=True)
 class Evidence:
-    """The final-set hits by number and the details read from the user."""
+    """The final-set hits and the citation evidence and finder for the turn."""
 
     hits: Mapping[int, CitationHit]
-    user_details: UserDetails = field(repr=False)
+    citation_evidence: freeform.CitationEvidence = field(repr=False)
+    finder: freeform.Finder = field(repr=False)
 
 
 type _RewriteCondition = Callable[[Sentence, Sequence[CheckFailure], Sequence[Sentence], Evidence], bool]
@@ -222,15 +224,17 @@ class Check:
     """One required sentence check, with its evidence input and failure vocabulary."""
 
     id: str
-    run: Callable[[Sentence, Evidence, Classification], tuple[CheckFailure, ...]]
+    run: Callable[[Sentence, Evidence, Classification, freeform.SentenceReading], tuple[CheckFailure, ...]]
     end: CheckEnd
     reasons: tuple[str, ...] = ()
-    tally: Callable[[Sentence, Evidence], Mapping[str, int]] | None = None
+    tally: Callable[[Sentence, Evidence, freeform.SentenceReading], Mapping[str, int]] | None = None
     tally_words: tuple[str, ...] = ()
     rewrite_condition: _RewriteCondition | None = None
 
 
-def _tag_resolution(sentence: Sentence, evidence: Evidence, classification: Classification) -> tuple[CheckFailure, ...]:
+def _tag_resolution(
+    sentence: Sentence, evidence: Evidence, classification: Classification, reading: freeform.SentenceReading,
+) -> tuple[CheckFailure, ...]:
     """Collect failures already resolved against the evidence by the reader."""
 
     reasons: dict[str, list[int]] = {}
@@ -244,29 +248,34 @@ def _tag_resolution(sentence: Sentence, evidence: Evidence, classification: Clas
     return tuple(CheckFailure(reason, tuple(numbers)) for reason, numbers in reasons.items())
 
 
-def _user_fact(sentence: Sentence, evidence: Evidence, classification: Classification) -> tuple[CheckFailure, ...]:
+def _user_fact(
+    sentence: Sentence, evidence: Evidence, classification: Classification, reading: freeform.SentenceReading,
+) -> tuple[CheckFailure, ...]:
     if classification.kind == "user_fact":
         return tuple(CheckFailure(reason, ()) for reason in classification.unmatched_types)
     return ()
 
 
-def _analysis_rule(sentence: Sentence, evidence: Evidence, classification: Classification) -> tuple[CheckFailure, ...]:
+def _analysis_rule(
+    sentence: Sentence, evidence: Evidence, classification: Classification, reading: freeform.SentenceReading,
+) -> tuple[CheckFailure, ...]:
     if classification.kind == "analysis":
         return tuple(CheckFailure(reason, ()) for reason in classification.unmatched_types)
     return ()
 
 
-def _quote_verbatim(sentence: Sentence, evidence: Evidence, classification: Classification) -> tuple[CheckFailure, ...]:
+def _quote_verbatim(
+    sentence: Sentence, evidence: Evidence, classification: Classification, reading: freeform.SentenceReading,
+) -> tuple[CheckFailure, ...]:
     return tuple(
         CheckFailure(entry.reason, entry.tag_numbers, entry.ordinal)
-        for entry in read_quotations(sentence.pieces, evidence.hits) if entry.reason is not None
+        for entry in sentence.quotations if entry.reason is not None
     )
 
 
-def _quote_tally(sentence: Sentence, evidence: Evidence) -> Mapping[str, int]:
-    entries = read_quotations(sentence.pieces, evidence.hits)
-    counts: Counter[str] = Counter(entry.reason or entry.verdict for entry in entries)
-    return {**counts, "read": len(entries)}
+def _quote_tally(sentence: Sentence, evidence: Evidence, reading: freeform.SentenceReading) -> Mapping[str, int]:
+    counts: Counter[str] = Counter(entry.reason or entry.verdict for entry in sentence.quotations)
+    return {**counts, "read": len(sentence.quotations)}
 
 
 def _quote_rewrite(
@@ -274,7 +283,7 @@ def _quote_rewrite(
 ) -> bool:
     quoted: set[str] = set()
     for sentence in rewrites:
-        entries = read_quotations(sentence.pieces, evidence.hits)
+        entries = sentence.quotations
         if any(entry.verdict != "passed" for entry in entries):
             return False
         if not entries and any(quotation_ranges(sentence.text)):
@@ -287,7 +296,7 @@ def _quote_rewrite(
 
     prose = tuple(folded_prose(sentence.pieces for sentence in rewrites))
     failed = {failure.ordinal for failure in failures}
-    for entry in read_quotations(held.pieces, evidence.hits):
+    for entry in held.quotations:
         if entry.ordinal not in failed:
             continue
         pieces = folded_quotation_pieces(held.pieces, entry)
@@ -302,6 +311,31 @@ def _quote_rewrite(
     return True
 
 
+def _free_citation(
+    sentence: Sentence, evidence: Evidence, classification: Classification, reading: freeform.SentenceReading,
+) -> tuple[CheckFailure, ...]:
+    reasons = dict.fromkeys(
+        finding.reason for finding in reading.findings
+        # The kind rule reads an untagged sentence's whole exact object; a cut one is this check's.
+        if not finding.passes and (
+            finding.reason != "exact_object" or classification.kind == "source_claim" or finding.cut
+        )
+    )
+    return tuple(CheckFailure(reason, ()) for reason in reasons)
+
+
+def _nested_citation(
+    sentence: Sentence, evidence: Evidence, classification: Classification, reading: freeform.SentenceReading,
+) -> tuple[CheckFailure, ...]:
+    if classification.kind == "source_claim" and reading.nested_captions:
+        return (CheckFailure("nested_case", ()),)
+    return ()
+
+
+def _nested_tally(sentence: Sentence, evidence: Evidence, reading: freeform.SentenceReading) -> Mapping[str, int]:
+    return {"names": reading.lone_names, "name_sentences": int(reading.lone_names > 0)}
+
+
 CHECKS: Final = (
     Check("tag_resolution", _tag_resolution, "repair", get_args(TagFailureReason)),
     Check("user_fact", _user_fact, "repair", get_args(DetailType)),
@@ -311,12 +345,17 @@ CHECKS: Final = (
         tally=_quote_tally, tally_words=("read", "passed", "unjudged", *get_args(QuoteFailureReason)),
         rewrite_condition=_quote_rewrite,
     ),
+    Check("free_citation", _free_citation, "repair", get_args(freeform.FreeCitationReason)),
+    Check(
+        "nested_citation", _nested_citation, "repair", get_args(freeform.NestedCitationReason),
+        tally=_nested_tally, tally_words=("names", "name_sentences"),
+    ),
 )
 
 
 @dataclass(frozen=True, slots=True)
 class CheckedSentence:
-    """A sentence's classification, check failures, and quotation boundary."""
+    """A sentence's citation reading, classification, check failures, and quotation boundary."""
 
     sentence: Sentence
     failures: Mapping[str, tuple[CheckFailure, ...]]
@@ -326,7 +365,9 @@ class CheckedSentence:
     quote_start: bool
     quote_end: bool
     quote_mark: str | None = field(repr=False)
+    reading: freeform.SentenceReading
     tallies: Mapping[str, Mapping[str, int]] = field(default_factory=lambda: MappingProxyType({}))
+    line: int = 0
 
 
 def _case_names(evidence: Evidence) -> tuple[str, ...]:
@@ -335,40 +376,50 @@ def _case_names(evidence: Evidence) -> tuple[str, ...]:
 
 def _classify_line(
     atoms: list[_Atom], paragraph: int, first_sentence: int, evidence: Evidence, quote_open: bool,
-) -> Iterator[tuple[Sentence, bool, Classification]]:
+) -> Iterator[CheckedSentence]:
     start = 0
-    case_names = _case_names(evidence)
+    sentences = []
     for number, end in enumerate(_boundaries(atoms), first_sentence):
         pieces = _pieces(atoms[start:end])
-        classification = classify_sentence(pieces, quote_open, evidence.user_details, case_names)
-        yield Sentence(Position(paragraph, number), pieces), quote_open, classification
-        quote_open = classification.quote_open
+        sentences.append(Sentence(Position(paragraph, number), pieces, read_quotations(pieces, evidence.hits)))
         start = end
+    readings = freeform.read_line(
+        tuple(sentence.pieces for sentence in sentences), evidence.finder, evidence.citation_evidence,
+        quotations=tuple(sentence.quotations for sentence in sentences),
+    )
+    case_names = _case_names(evidence)
+    for sentence, reading in zip(sentences, readings, strict=True):
+        classification = classify_sentence(
+            sentence.pieces, quote_open, evidence.citation_evidence.user_details, case_names, reading=reading,
+        )
+        yield _check_sentence(sentence, evidence, quote_open, classification, reading)
+        quote_open = classification.quote_open
 
 
 def _check_sentence(
     sentence: Sentence, evidence: Evidence, quote_start: bool, classification: Classification,
+    reading: freeform.SentenceReading,
 ) -> CheckedSentence:
     failures: dict[str, tuple[CheckFailure, ...]] = {}
     failure_end: CheckEnd | None = None
     for check in CHECKS:
-        if failed := check.run(sentence, evidence, classification):
+        if failed := check.run(sentence, evidence, classification, reading):
             failures[check.id] = failed
             if failure_end is None or check.end == "repair":
                 failure_end = check.end
     tallies = {
-        check.id: MappingProxyType(dict(check.tally(sentence, evidence)))
+        check.id: MappingProxyType(dict(check.tally(sentence, evidence, reading)))
         for check in CHECKS if check.tally is not None
     }
     return CheckedSentence(
         sentence, MappingProxyType(failures), classification.kind, classification.matched_spans, failure_end,
-        quote_start, classification.quote_open, classification.quote_mark, MappingProxyType(tallies),
+        quote_start, classification.quote_open, classification.quote_mark, reading, MappingProxyType(tallies),
     )
 
 
 def _classify_rewrite(
     pieces: Sequence[Piece], evidence: Evidence, quote_open: bool,
-) -> Iterator[tuple[Sentence, bool, Classification]]:
+) -> Iterator[CheckedSentence]:
     paragraph, number = 1, 1
     leading: list[_Atom] = []
     for atoms in _LineReader().feed(pieces, finish=True):
@@ -382,9 +433,9 @@ def _classify_rewrite(
             quote_open = False
         # Keep blank lines in the splice while classifying only its sentences.
         atoms, leading = leading + atoms, []
-        for sentence, quote_start, classification in _classify_line(atoms, paragraph, number, evidence, quote_open):
-            yield sentence, quote_start, classification
-            quote_open = classification.quote_open
+        for checked in _classify_line(atoms, paragraph, number, evidence, quote_open):
+            yield checked
+            quote_open = checked.quote_end
             number += 1
 
 
@@ -422,6 +473,7 @@ class HoldReport:
 
     sentence_rule: int
     kind_rule: int
+    freeform_rule: int
     release_unit: Literal["paragraph"]
     paragraphs_released: int
     sentences_checked: int
@@ -500,7 +552,8 @@ class _Progress:
 
     def snapshot(self) -> HoldReport:
         return HoldReport(
-            SENTENCE_RULE, KIND_RULE, self.release_unit, self.paragraphs, self.sentences, self.claims, self.claims_shown,
+            SENTENCE_RULE, KIND_RULE, freeform.FREEFORM_RULE,
+            self.release_unit, self.paragraphs, self.sentences, self.claims, self.claims_shown,
             MappingProxyType({kind: self.kinds[kind] for kind in get_args(SentenceKind)}),
             MappingProxyType({
                 check.id: CheckCounts(self.held[check.id], self.repaired[check.id], self.removed[check.id])
@@ -552,7 +605,7 @@ type _Ends = Mapping[Position, tuple[Piece, ...] | None]
 @dataclass(frozen=True, slots=True)
 class _Rewrite:
     pieces: tuple[Piece, ...] = field(repr=False)
-    sentences: tuple[tuple[Sentence, Classification], ...] = field(repr=False)
+    sentences: tuple[CheckedSentence, ...] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -609,6 +662,18 @@ def _replace_sentence(sentence: Sentence, replacement: str) -> str:
     return leading + replacement + trailing
 
 
+def _spliced_pieces(sentence: Sentence, rewrite: Sequence[Piece]) -> tuple[Piece, ...]:
+    # The rewrite's model text as it is shown: stripped, inside the original sentence's surrounding space.
+    pieces = list(rewrite)
+    if pieces and isinstance(pieces[0], TextPiece):
+        pieces[0] = TextPiece(pieces[0].text.lstrip())
+    if pieces and isinstance(pieces[-1], TextPiece):
+        pieces[-1] = TextPiece(pieces[-1].text.rstrip())
+    text = sentence.text
+    leading, trailing = text[:_leading_space(text)], text[len(text.rstrip()):]
+    return (TextPiece(leading), *pieces, TextPiece(trailing))
+
+
 def _spliced_text(
     paragraphs: Iterable[_Paragraph], replacement: Callable[[CheckedSentence], str | None],
 ) -> str:
@@ -633,10 +698,10 @@ def _render_rewrite(
 ) -> tuple[_Rendered, tuple[CitationUse, ...]]:
     parts: list[_Rendered] = []
     citations: list[CitationUse] = []
-    for sentence, classification in rewrite.sentences:
-        rendered = _render_sentence(sentence, evidence, renderer)
+    for checked in rewrite.sentences:
+        rendered = _render_sentence(checked.sentence, evidence, renderer)
         citations.extend(rendered.citations)
-        parts.append(_sentence_display(rendered.text, classification.kind, "sentence", classification.matched_spans))
+        parts.append(_sentence_display(rendered.text, checked.kind, "sentence", checked.matched_spans))
     replacement = _joined(parts)
     text = _replace_sentence(original, replacement.text.strip())
     offset = _leading_space(text) - _leading_space(replacement.text)
@@ -648,15 +713,17 @@ class ParagraphHold[RefusalToken]:
 
     def __init__(
         self, hits: Iterable[CitationHit], config: Mapping[str, object] = RESEARCH_CONFIG,
-        *, user_details: UserDetails | None = None, screen: Callable[[str], RefusalToken | None] | None = None,
+        *, citation_evidence: freeform.CitationEvidence, finder: freeform.Finder,
+        screen: Callable[[str], RefusalToken | None] | None = None,
     ) -> None:
         if config.get("release_unit") != "paragraph":
             raise ValueError("unsupported release_unit")
         if config.get("analysis_marker") != "on":
             raise ValueError("unsupported analysis_marker")
+        if config.get("nested_citations") != "strict":
+            raise ValueError("unsupported nested_citations")
         self._evidence = Evidence(
-            MappingProxyType({hit.number: hit for hit in hits}),
-            read_user_details("") if user_details is None else user_details,
+            MappingProxyType({hit.number: hit for hit in hits}), citation_evidence, finder,
         )
         self._delivery = _Progress("paragraph")
         self._lines = _LineReader()
@@ -665,6 +732,8 @@ class ParagraphHold[RefusalToken]:
         self._draft: list[CheckedSentence] = []
         self._paragraphs: list[_Paragraph] = []
         self._held: dict[Position, CheckedSentence] = {}
+        self._checked_rewrites: dict[Position, _Rewrite] = {}
+        self._lines_read = 0
         self._shown: dict[Position, RenderedSentence] = {}
         self._screen = screen
         self._displayed = ""
@@ -679,6 +748,15 @@ class ParagraphHold[RefusalToken]:
         """Return held sentences and their failures in model order."""
 
         return tuple(self._held.values())
+
+    @property
+    def repairable_sentences(self) -> tuple[CheckedSentence, ...]:
+        """Return the held sentences a rewrite could replace, in model order.
+
+        A sentence holding part of a citation the sentence rule cut is only removed, so it takes no repair slot.
+        """
+
+        return tuple(held for held in self._held.values() if not held.reading.cut_citation)
 
     @property
     def report(self) -> HoldReport:
@@ -733,23 +811,30 @@ class ParagraphHold[RefusalToken]:
 
         reader = TagReader(self._evidence.hits.values())
         pieces = reader.feed(text) + reader.finish()
-        return pieces, self._accepted_rewrite(pieces, held) is not None
+        accepted = self._accepted_rewrite(pieces, held)
+        position = held.sentence.position
+        if accepted is not None and self._state == "finished" and self._held.get(position) is held:
+            self._checked_rewrites[position] = accepted
+        return pieces, accepted is not None
 
     def _accepted_rewrite(self, pieces: tuple[Piece, ...], held: CheckedSentence) -> _Rewrite | None:
-        # A held source claim's rewrite needs a resolved tag; a held user fact's passes untagged when it classifies clean.
-        requires_tag = "user_fact" not in held.failures
-        if requires_tag and not any(isinstance(piece, ResolvedTag) for piece in pieces):
+        if held.kind == "source_claim" and not any(isinstance(piece, ResolvedTag) for piece in pieces):
             return None
-        quote_open = held.quote_start
-        sentences: list[tuple[Sentence, Classification]] = []
-        for sentence, start, classification in _classify_rewrite(pieces, self._evidence, quote_open):
-            if _check_sentence(sentence, self._evidence, start, classification).failures:
+        # A citation the sentence rule cut is read whole only across its sentences, so a fragment's
+        # rewrite, checked alone, could rejoin or change it beside a neighbour's; it is removed instead.
+        if held.reading.cut_citation:
+            return None
+        sentences = []
+        for checked in _classify_rewrite(pieces, self._evidence, held.quote_start):
+            if checked.failures:
                 return None
-            sentences.append((sentence, classification))
-            quote_open = classification.quote_open
-        if not sentences or (quote_open != held.quote_end and not self._later_sentences_unchanged(held, quote_open)):
+            sentences.append(checked)
+        if not sentences:
             return None
-        rewrites = tuple(sentence for sentence, _ in sentences)
+        quote_open = sentences[-1].quote_end
+        if quote_open != held.quote_end and not self._later_sentences_unchanged(held, quote_open):
+            return None
+        rewrites = tuple(checked.sentence for checked in sentences)
         for check in CHECKS:
             if (check.rewrite_condition is not None and (failed := held.failures.get(check.id))
                     and not check.rewrite_condition(held.sentence, failed, rewrites, self._evidence)):
@@ -768,8 +853,11 @@ class ParagraphHold[RefusalToken]:
         for checked in self._paragraphs[position.paragraph - 1].sentences:
             if checked.sentence.position.sentence <= position.sentence:
                 continue
-            classification = classify_sentence(checked.sentence.pieces, quote_open, self._evidence.user_details, case_names)
-            again = _check_sentence(checked.sentence, self._evidence, quote_open, classification)
+            classification = classify_sentence(
+                checked.sentence.pieces, quote_open, self._evidence.citation_evidence.user_details, case_names,
+                reading=checked.reading,
+            )
+            again = _check_sentence(checked.sentence, self._evidence, quote_open, classification, checked.reading)
             if (again.kind, dict(again.failures), again.failure_end, again.quote_end, again.quote_mark) != (
                 checked.kind, dict(checked.failures), checked.failure_end, checked.quote_end, checked.quote_mark,
             ):
@@ -791,14 +879,18 @@ class ParagraphHold[RefusalToken]:
                 raise ValueError("resolution names a sentence that was not held")
             if rewrite is None or not any(piece.text.strip() for piece in rewrite):
                 continue
-            accepted = self._accepted_rewrite(rewrite, held)
+            # Repair already checked these pieces against the held sentence at this position.
+            accepted = self._checked_rewrites.get(position)
+            if accepted is None or accepted.pieces != rewrite:
+                accepted = self._accepted_rewrite(rewrite, held)
             if accepted is None:
                 raise ValueError("resolution contains a rewrite that did not pass the gate")
             replacements[position] = accepted
+        replacements = self._without_rejoined_citations(replacements)
         survives = self._latch or not any(
             checked.kind == "source_claim" for paragraph in self._paragraphs for checked in paragraph.sentences
         ) or any(
-            classification.kind == "source_claim" for rewrite in replacements.values() for _, classification in rewrite.sentences
+            checked.kind == "source_claim" for rewrite in replacements.values() for checked in rewrite.sentences
         )
         if self._screen is not None:
             def splice(checked: CheckedSentence) -> str | None:
@@ -826,6 +918,53 @@ class ParagraphHold[RefusalToken]:
             "complete" if survives else "unverified", progress.snapshot(), tuple(releases), final.sentences,
         )
 
+    def _without_rejoined_citations(self, replacements: Mapping[Position, _Rewrite]) -> dict[Position, _Rewrite]:
+        """Drop each rewrite whose line, once its rewrites are spliced in, reads a failing citation.
+
+        A rewrite is checked alone, so a citation it first completes beside a neighbouring sentence is
+        read only over the spliced line. A removed sentence separates the text around it. Dropping a
+        rewrite removes its sentence, which can only shorten a segment, so the loop ends.
+        """
+
+        kept = dict(replacements)
+        while rejected := self._rejoining_rewrites(kept):
+            for position in rejected:
+                del kept[position]
+        return kept
+
+    def _rejoining_rewrites(self, kept: Mapping[Position, _Rewrite]) -> set[Position]:
+        def removed(checked: CheckedSentence) -> bool:
+            return checked.failure_end is not None and checked.sentence.position not in kept
+
+        rejected: set[Position] = set()
+        for paragraph in self._paragraphs:
+            segment: list[CheckedSentence] = []
+            for checked in (*paragraph.sentences, None):
+                if checked is None or removed(checked) or (segment and checked.line != segment[-1].line):
+                    rewritten = [entry.sentence.position for entry in segment if entry.sentence.position in kept]
+                    if rewritten and self._segment_holds_a_citation(segment, kept):
+                        rejected.update(rewritten)
+                    segment = []
+                if checked is not None and not removed(checked):
+                    segment.append(checked)
+        return rejected
+
+    def _segment_holds_a_citation(self, segment: Sequence[CheckedSentence], kept: Mapping[Position, _Rewrite]) -> bool:
+        pieces = tuple(
+            piece for entry in segment
+            for piece in (
+                _spliced_pieces(entry.sentence, kept[entry.sentence.position].pieces)
+                if entry.sentence.position in kept else entry.sentence.pieces
+            )
+        )
+        # In an untagged sentence the kind rule reads an exact object or caption, under its citation and case reasons.
+        return any(
+            check in ("free_citation", "nested_citation") or failure.reason in ("citation", "case")
+            for checked in _classify_rewrite(pieces, self._evidence, segment[0].quote_start)
+            for check, failures in checked.failures.items()
+            for failure in failures
+        )
+
     def trip(self, refusal: str, *, separator: str) -> HoldResult:
         """Discard unreleased paragraphs and append the refusal after the released text."""
 
@@ -836,6 +975,7 @@ class ParagraphHold[RefusalToken]:
         self._leading = ""
         self._quote_open = False
         self._held.clear()
+        self._checked_rewrites.clear()
         progress = _Progress(self._delivery.release_unit)
         prefix = _joined(self._render(paragraph, progress, ends={}) for paragraph in self._paragraphs)
         displayed_refusal = separator + refusal if prefix.text else refusal
@@ -865,11 +1005,12 @@ class ParagraphHold[RefusalToken]:
         if self._leading:
             atoms[:0] = list(self._leading)
             self._leading = ""
-        for sentence, start, classification in _classify_line(
+        self._lines_read += 1
+        for checked in _classify_line(
             atoms, len(self._paragraphs) + 1, len(self._draft) + 1, self._evidence, self._quote_open,
         ):
-            checked = _check_sentence(sentence, self._evidence, start, classification)
-            self._quote_open = classification.quote_open
+            checked = replace(checked, line=self._lines_read)
+            self._quote_open = checked.quote_end
             self._draft.append(checked)
             if checked.failure_end == "repair":
                 self._held[checked.sentence.position] = checked

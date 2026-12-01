@@ -36,6 +36,56 @@ MONTH = "2099-12"
 POSTGRES = PostgresService.name
 FRONTEND = OpenWebuiService.name
 
+COUNT_AND_SUMMARIZE = """wc -l fictitious-samples/README.md fictitious-guides/README.md eval/sets/eval-v1/research-qa/*.jsonl eval/sets/eval-v1/research-qa/*.ids eval/sets/eval-v1/slices/research-qa-*/*; python3 - <<'EOF'
+import json,glob
+for p in sorted(glob.glob('eval/sets/eval-v1/research-qa/synthetic-*.jsonl')):
+    with open(p) as f:
+        c=json.loads(f.readline())
+    d={k:(v if k in('id','category','suite','origin','template','expected','review','cluster_id','closed_book','supersedes') else (f'<{type(v).__name__} len {len(v)}>' if hasattr(v,'__len__') else v)) for k,v in c.items()}
+    if isinstance(d.get('expected'),dict):
+        d['expected']={k:(v if k!='answer' else '<answer>') for k,v in d['expected'].items()}
+    print(p.split('/')[-1], json.dumps(d)[:900])
+    if 'gold' in c: print('   gold[0] keys', list(c['gold'][0].keys()), 'n', len(c['gold']))
+EOF
+grep -c . fictitious-samples/harvest.jsonl; python3 - <<'EOF'
+import json,collections
+c=collections.Counter()
+for l in open('eval/sets/eval-v1/research-qa/harvest.jsonl'):
+    d=json.loads(l); c[d['category']]+=1
+print(c)
+EOF"""
+FIND_PART_REFERENCES = (
+    r'grep -rn "part (a)\|part (b)\|part (c)\|parts (a)\|(a)/(b)" --include=*.md '
+    r'fictitious-issues fictitious-reviews fictitious-briefs/brief.md fictitious-decisions '
+    r'CONTEXT.md fictitious-proposals 2>/dev/null | grep -i "treatment\|good law" '
+    r'| cut -c1-700 | head -20'
+)
+COUNT_REFERENCES = f"cd {CWD}\n" + r"""for s in ask-matt code-review codebase-design diagnosing-bugs domain-modeling grill-me grill-with-docs grilling handoff implement improve-codebase-architecture prototype research setup-matt-pocock-skills tdd teach to-questionnaire to-spec to-tickets triage wait-what wayfinder wizard writing-for-agents; do
+  n=$(grep -rlE "(/|\`)$s(\`|\b)" .claude/skills/TRIP-* .claude/skills/codex-* fictitious-bootstrap CLAUDE.md fictitious-guides fictitious-bin fictitious-tools fictitious-agents 2>/dev/null | wc -l)
+  echo "$s $n"
+done"""
+EXTRACT_MARKDOWN_LIST = (
+    r"""awk 'NR>=587 && NR<=620 && /^- \*\*/ {print NR": "substr($0,1,200)}' """
+    "fictitious-docs/box-ledger.md | tail -3; echo ----; sed -n 20,40p "
+    "fictitious-reports/19-the-pair-proof-with-gideon-transcribe.md | cut -c1-400"
+)
+APPEND_STATUS = (
+    r"""O=/tmp/fictitious-status; printf -- '- %s C: slice-4-2 01 plan asks the developer how to read after the session hook refused a grep (the ticket'"'"'s own bug)\n' "$(date '+%m-%d %H:%M')" >> $O/queue.md; $O/watch.sh $O"""
+)
+FIND_SEARCH_SYNTAX = (
+    f"cd {CWD}; "
+    r'grep -n "grep\|rg \|<<\|\*/\*\|def test" fictitious-tests/test_sessionhook.py | head -80'
+)
+FIND_DOCUMENT_REFERENCES = (
+    'ls fictitious-docs/ | head -50; ls fictitious-decisions 2>/dev/null | grep -i 0081; '
+    'grep -rln "E25" docs/*.md docs/**/ 2>/dev/null | head'
+)
+FIND_STATUS_REFERENCES = (
+    'grep -rln -i "wontfix" .claude/skills/TRIP-*/ fictitious-guides/ | head; '
+    'grep -rn -i -E "wontfix" fictitious-commands/ fictitious-guides/worktrees.md '
+    '| cut -c1-300 | head -10'
+)
+
 
 def call(tool: str, tool_input: object, cwd: str = CWD) -> dict[str, object]:
     return {"session_id": SESSION_ID, "tool_name": tool, "cwd": cwd, "tool_input": tool_input}
@@ -67,6 +117,109 @@ class DecisionTests(unittest.TestCase):
             for payload in cases:
                 with self.subTest(expected=expected, payload=payload):
                     self.assertEqual(sessionhook.decide(payload, resolve=resolve), expected)
+
+    def test_search_patterns_and_glob_tails(self) -> None:
+        drill_root = sessionhook.DRILL_ROOT
+        data_root = posixpath.dirname(drill_root)
+        search_root = posixpath.dirname(sessionhook.DATA_PATHS[0])
+        arity_cases = ("grep -r -T x", "grep -r -j x", "rg -T rust x", "rg -j 2 x")
+        self.check_rule("data-path", refused=[
+            command("ls /*/*"),
+            command("grep -r x /*"),
+            command("cd / && grep -r x"),
+            command(f"grep -r '{drill_root}' docs"),
+            command(f"grep -r '{data_root}/[a-z-]+' docs"),
+            command(f"grep -r {data_root} -e x"),
+            command(f"grep -r {data_root} 2>/dev/null -e x"),
+            # Under POSIXLY_CORRECT the first operand is the pattern and the later -e words files.
+            command(f"grep -r x -e {search_root}"),
+            command(f"POSIXLY_CORRECT=1 grep -r x -e {search_root}"),
+            command('grep -r --fictitious "(a)/(b)" docs'),
+            *(command(f"{search} {search_root}") for search in arity_cases),
+            command(f"ls x*{drill_root}"),
+        ], allowed=[
+            *(command(text) for text in (
+                COUNT_AND_SUMMARIZE, FIND_PART_REFERENCES, COUNT_REFERENCES, EXTRACT_MARKDOWN_LIST,
+                APPEND_STATUS, FIND_SEARCH_SYNTAX, FIND_DOCUMENT_REFERENCES, FIND_STATUS_REFERENCES,
+            )),
+            command('grep -rn "(a)/(b)" docs'),
+            command("ls docs/*/* *.md"),
+            command('grep -rn "^/" docs'),
+            command("which grep"),
+            command('grep -rn -e "(a)/(b)" docs'),
+            command('grep -rn --regexp="(a)/(b)" docs'),
+            command("grep -rn -ekey=^/ docs"),
+            command('rg "(a)/(b)" docs'),
+            command('grep -rn "(a)/(b)" docs 2>/dev/null'),
+            command("grep -rn x docs/*/"),
+            command(r"awk '/^ *\*/ {print}' docs/*.md"),
+            command("grep -rn 'look for grep' docs"),
+            command(r"printf '%s\n' 'look for grep'"),
+            *(command(f"{search} {CWD}") for search in arity_cases),
+        ])
+
+    def test_container_mount_after_glob_character(self) -> None:
+        worker = compose.container_name(ci.WorkerService.name)
+        mount = sessionhook.CONTAINER_SECRETS_DIR
+        self.check_rule("secret", refused=[
+            command(f"docker exec {worker} stat x*{mount}/fictitious_key"),
+        ], allowed=[])
+
+    def test_refusal_word_and_directory(self) -> None:
+        drill_root = sessionhook.DRILL_ROOT
+        drill_parent, drill_name = posixpath.split(drill_root)
+        search_root = posixpath.dirname(sessionhook.DATA_PATHS[0])
+        search_parent, search_name = posixpath.split(search_root)
+        search_cd = f"./{search_name}"
+        rendered = sessionhook.RENDERED_ROOT
+        frontend = sessionhook.FRONTEND_SERVICE
+        rendered_frontend = posixpath.join(rendered, frontend)
+        raw_path = f"{drill_root}/./fictitious"
+        brace_path = f"{drill_name}/{{fictitious,other}}"
+        home_path = f"~/{posixpath.basename(sessionhook.PACKET_HOME)}/./fictitious"
+        link_path = "fixture-record/./fictitious"
+        page = sessionhook.PACKET_PAGE.format(month=MONTH)
+        writer = " ".join(sessionhook.PACKET_COMMAND)
+        worker = compose.container_name(ci.WorkerService.name, project=sessionhook.PRODUCTION_PROJECT)
+        postgres = compose.container_name(sessionhook.POSTGRES_SERVICE, project=sessionhook.PRODUCTION_PROJECT)
+        mount = f"{sessionhook.CONTAINER_SECRETS_DIR}/{{fictitious,other}}"
+        settings_dir, settings_name = posixpath.split(sessionhook.HOOK_SETTINGS)
+        pattern_prefix = f"../{drill_name}/."
+        arity_cases = ("grep -r -T x", "grep -r -j x", "rg -T rust x", "rg -j 2 x")
+        cases: list[tuple[object, str, str | None, str | None]] = [
+            (command(f"stat {raw_path}"), "data-path", raw_path, None),
+            (command(f"find {search_root}"), "data-path", search_root, None),
+            (command("stat env", rendered_frontend), "rendered-secret", "env", rendered_frontend),
+            (command(f"cd {frontend} && stat env", rendered), "rendered-secret", "env", rendered_frontend),
+            (command(f"grep -C {rendered_frontend} -f env fictitious"),
+             "rendered-secret", "env", rendered_frontend),
+            (command("grep -r x", search_root), "data-path", None, search_root),
+            (command(f"cd {search_cd} && grep -r x", search_parent), "data-path", search_cd, search_parent),
+            (command(f"stat {brace_path}", drill_parent), "data-path", brace_path, drill_parent),
+            (command(f"stat {home_path}"), "packet", home_path, None),
+            (command(f"stat {link_path}"), "data-path", link_path, CWD),
+            (command(f"printf '%s' '{page}'"), "packet", page, None),
+            (command(f"gideon {'  '.join(sessionhook.PACKET_COMMAND)}"), "packet", writer, None),
+            (command(f"docker exec {worker} stat {mount}"), "secret", mount, None),
+            (call("Edit", {"file_path": settings_name}, settings_dir), "own-files", settings_name, settings_dir),
+            (call("Grep", {"path": drill_name, "pattern": "fictitious"}, drill_parent),
+             "data-path", drill_name, drill_parent),
+            (call("Glob", {"path": "fictitious-dir", "pattern": f"{pattern_prefix}/*"}, drill_parent),
+             "data-path", pattern_prefix, posixpath.join(drill_parent, "fictitious-dir")),
+            (call("Glob", {"path": drill_name, "pattern": "*/fictitious"}, drill_parent),
+             "data-path", drill_name, drill_parent),
+            (call("Glob", {"pattern": "*/fictitious"}, drill_root), "data-path", None, drill_root),
+            *((command(f"{search} {search_root}"), "data-path", search_root, None) for search in arity_cases),
+            (command(f"docker exec {postgres} true"), "container", None, None),
+            (command(f"psql -d {sessionhook.FRONTEND_DATABASE}"), "database-client", None, None),
+            (command("claude --bare"), "harness", None, None),
+            (None, "unreadable", None, None),
+        ]
+        for payload, rule, word, directory in cases:
+            with self.subTest(payload=payload):
+                refusal = sessionhook.judge(payload, resolve=resolve)
+                actual = None if refusal is None else (refusal.rule, refusal.word, refusal.directory)
+                self.assertEqual(actual, (rule, word, directory))
 
     def test_data_paths_and_tool_input_shapes(self) -> None:
         uploads = backupset.FRONTEND_UPLOADS
@@ -480,11 +633,11 @@ def run_hook(
     stdin: str, journal: Path, *, resolver: Callable[[str], str] = resolve, seat: bool = True,
 ) -> tuple[int, str, str]:
     stdout, stderr = io.StringIO(), io.StringIO()
-    decision = partial(sessionhook.decide, resolve=resolver)
+    judgement = partial(sessionhook.judge, resolve=resolver)
     with (
         patch("sys.stdin", io.StringIO(stdin)), redirect_stdout(stdout), redirect_stderr(stderr),
         patch.object(sessionhook, "SYSLOG_SOCKET", str(journal)),
-        patch.object(sessionhook, "decide", decision),
+        patch.object(sessionhook, "judge", judgement),
         patch.object(sessionhook, "fenced_caller", lambda _uid: seat),
     ):
         result = sessionhook.main()
@@ -500,8 +653,8 @@ class EntrypointTests(unittest.TestCase):
             self.assertEqual(run_hook(json.dumps(read("fictitious-public")), journal), (0, "", ""))
             sender.sendto.assert_not_called()
 
-            command_text = f"stat {backupset.FRONTEND_UPLOADS}/fictitious-private"
-            payload = command(command_text, tool="Bäash-1\t!")
+            path = f"{sessionhook.DRILL_ROOT}/fictitious-private"
+            payload = command(f"stat {path}", tool="Bäash-1\t!")
             payload.update(session_id="fïx-ture\r\n_7", transcript_path="/fictitious-transcript")
             status, stdout, stderr = run_hook(json.dumps(payload), journal)
             self.assertEqual(status, 2, stderr)
@@ -515,8 +668,10 @@ class EntrypointTests(unittest.TestCase):
             self.assertIn("never re-spelled", stderr)
             self.assertNotIn("docs/", stderr)
             self.assertNotIn("journal line was not written", stderr)
-            for private in ("fictitious-private", "fictitious-transcript", "fx-ture7", "Bash-1"):
+            self.assertIn(f"It matched {path}.", stderr)
+            for private in ("fictitious-transcript", "fx-ture7", "Bash-1", str(journal)):
                 self.assertNotIn(private, stderr)
+            self.assertEqual(len(stderr.splitlines()), 1)
 
     def test_journal_delivers_to_a_local_datagram_socket(self) -> None:
         with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sink:
@@ -540,15 +695,40 @@ class EntrypointTests(unittest.TestCase):
     def test_missing_journal_preserves_the_refusal(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             journal = Path(directory) / "missing-log"
-            payload = command(f"stat {backupset.FRONTEND_UPLOADS}/fictitious-private")
+            path = f"{sessionhook.DRILL_ROOT}/fictitious-private"
+            payload = command(f"stat {path}")
+            payload["transcript_path"] = "/fictitious-transcript"
             status, stdout, stderr = run_hook(json.dumps(payload), journal)
         self.assertEqual(status, 2, stderr)
         self.assertEqual(stdout, "")
         self.assertIn("(data-path)", stderr)
         self.assertIn("The journal line was not written.", stderr)
-        for private in ("fictitious-private", SESSION_ID, str(journal)):
+        self.assertIn(f"It matched {path}.", stderr)
+        for private in ("fictitious-transcript", SESSION_ID, "Bash", str(journal)):
             self.assertNotIn(private, stderr)
         self.assertEqual(len(stderr.splitlines()), 1)
+
+    def test_refusal_clause_position_escaping_and_length(self) -> None:
+        limit = sessionhook._DISPLAY_LIMIT
+        suffix = "x" * limit
+        word = "fictitious\té-" + suffix
+        directory = f"{sessionhook.DRILL_ROOT}/fictitious\né-" + suffix
+        mark = "..."
+        displayed_word = (r"fictitious\t\xe9-" + suffix)[:limit - len(mark)] + mark
+        displayed_directory = (sessionhook.DRILL_ROOT + r"/fictitious\n\xe9-" + suffix)[:limit - len(mark)] + mark
+        lead = f"{sessionhook.HOOK_IDENTIFIER} (data-path): {sessionhook._REFUSALS['data-path']}"
+        with tempfile.TemporaryDirectory() as temporary:
+            journal = Path(temporary) / "missing-log"
+            for payload, clause in (
+                (read(word, directory), f"It matched {displayed_word}, joined to {displayed_directory}."),
+                (command("grep -r x", directory), f"It searched the working directory {displayed_directory}."),
+            ):
+                with self.subTest(clause=clause):
+                    status, stdout, stderr = run_hook(json.dumps(payload), journal)
+                    self.assertEqual(status, 2, stderr)
+                    self.assertEqual(stdout, "")
+                    self.assertEqual(stderr, f"{lead} {clause} {sessionhook._FIX} The journal line was not written.\n")
+                    self.assertTrue(all(" " <= char <= "~" for char in stderr.removesuffix("\n")))
 
     def test_unreadable_stdin_uses_the_unreadable_refusal(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -590,6 +770,7 @@ class EntrypointTests(unittest.TestCase):
                     self.assertEqual(run_hook(stdin, journal, seat=False), (0, "", ""))
 
     def test_copied_program_runs_by_path(self) -> None:
+        writer = " ".join(sessionhook.PACKET_COMMAND)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             program = root / sessionhook.HOOK_IDENTIFIER
@@ -608,7 +789,7 @@ class EntrypointTests(unittest.TestCase):
             program.chmod(0o755)
             for payload, expected in (
                 (read(str(root / "fictitious-public"), str(root)), 0),
-                (command("gideon eval candidates", str(root)), 2),
+                (command(f"gideon {writer}", str(root)), 2),
             ):
                 with self.subTest(expected=expected):
                     result = subprocess.run(
@@ -621,4 +802,5 @@ class EntrypointTests(unittest.TestCase):
                         self.assertEqual(result.stderr, "")
                     else:
                         self.assertIn("(packet)", result.stderr)
+                        self.assertIn(f"It matched {writer}.", result.stderr)
                         self.assertIn("The journal line was not written.", result.stderr)

@@ -1,0 +1,431 @@
+"""Read citations in the model's text against user details and tagged passages."""
+
+import re
+from bisect import bisect_right
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
+from typing import Final, Literal, Protocol
+
+from gideon.extraction.contract import ExactObject, ObjectType
+from gideon.extraction.grammar import extract
+from gideon.turn.citation import CitationHit, Piece, ResolvedTag, TextPiece, short_name
+from gideon.turn.history import CitationFinding, citation_end
+from gideon.turn.kinds import UserDetails, citation_form, fold_detail
+from gideon.turn.notice import UNPINCITEABLE_LINE
+from gideon.turn.plan import case_name_occurrences
+from gideon.turn.quotes import QuotationEntry
+
+# exempt: a version.
+FREEFORM_RULE: Final = 1
+# exempt: bounds one in-frame read.
+READ_CHAR_LIMIT: Final = 8192
+
+# exempt: the checks' closed reason vocabularies.
+FreeCitationReason = Literal[
+    "reporter_cite", "short_form", "exact_object", "other_cite", "bare_marker", "rendered_line", "unread",
+]
+NestedCitationReason = Literal["nested_case"]
+
+type _Span = tuple[int, int]
+type _UserForm = str | tuple[str, str]
+type _PassageObject = tuple[ObjectType, str]
+
+_OPAQUE_TAG = "\0"
+_BARE_MARKER = re.compile(r"\[[0-9]+\]")
+_RENDERED_LINE = re.compile(re.escape(UNPINCITEABLE_LINE))
+_AMBIGUOUS_SUFFIX = re.compile(r"\s*(?:,\s*(?:at\s+)?|at\s+)\*{0,2}[0-9]+(?!\w)", re.IGNORECASE)
+_NAME_WORD = r"[A-ZÀ-ÖØ-Þ][\w'’&-]*(?:\.[A-ZÀ-ÖØ-Þ][\w'’&-]*)*"
+_NAME_LEADS = r"see|compare|cf|under|in|but|and|contrast|consider|citing|following|apply|note|recall|the"
+# An emphasis run is no star page: a star before a page number stays in the form.
+_EMPHASIS = re.compile(r"[*_]+(?![*_]*[0-9])")
+# A section identifier continues through a point or hyphen before more of its characters.
+_IDENTIFIER_CONTINUES = r"(?:\w|[.\-–]\w)"
+# Markdown emphasis may wrap the party name, as in *Smith* at 250.
+_NAME_AND_PIN = re.compile(
+    rf"(?<![\w.'’*-])[*_]{{0,3}}(?!(?i:{_NAME_LEADS})\b)(?P<name>{_NAME_WORD}(?:\s+{_NAME_WORD}){{0,3}})[*_]{{0,3}}"
+    r"(?:\s*,\s*|\s+)(?i:at)\s+\*{0,2}[0-9]+(?:\s*[-–—]\s*[0-9]+)?(?!\w)"
+)
+_CALENDAR_NAME = re.compile(
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|"
+    r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?|"
+    r"Mon(?:day)?|Tue(?:s(?:day)?)?|Wed(?:nesday)?|Thu(?:rs?(?:day)?)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?)",
+    re.IGNORECASE,
+)
+_NON_PIN_SUFFIX = re.compile(
+    r"\s*(?:%|[:.]\d|(?:a\.?m\.?|p\.?m\.?|percent|(?:business\s+|calendar\s+)?days?|"
+    r"(?:seconds?|minutes?|hours?|weeks?|months?|years?|cents?|dollars?|euros?|pounds?|miles?|"
+    r"feet|foot|inches|inch|yards?|(?:kilo|centi|milli)?meters?|(?:kilo|milli)?grams?|ounces?|"
+    r"hundred|thousand|million|billion|trillion|usd|gbp|eur|cad|km|cm|mm|kg|mg|lb|lbs|oz|ft))\b)",
+    re.IGNORECASE,
+)
+
+
+class FinderResult(CitationFinding, Protocol):
+    """A finder span in its input and the citation values used by the rule."""
+
+    @property
+    def reporter_cite(self) -> str | None: ...
+
+
+type Finder = Callable[[str], Sequence[FinderResult]]
+
+
+@dataclass(frozen=True, slots=True)
+class CitedCase:
+    """A corrected reporter citation and its caption from a passage."""
+
+    reporter_cite: str = field(repr=False)
+    caption: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class PassageEvidence:
+    """A passage's section keys, unkeyed object texts, and folded text."""
+
+    objects: frozenset[_PassageObject] = field(repr=False)
+    text: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class NestedCase:
+    """A case cited by a passage, with its folded caption and optional party name."""
+
+    caption: str = field(repr=False)
+    lone_name: str | None = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CitationEvidence:
+    """The user and passage evidence for the turn's citation checks."""
+
+    user_forms: frozenset[_UserForm] = field(repr=False)
+    user_details: UserDetails = field(repr=False)
+    passages: Mapping[int, PassageEvidence] = field(repr=False)
+    nested_cases: tuple[NestedCase, ...] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    """One finding's half-open offsets within its own sentence and its verdict."""
+
+    reason: FreeCitationReason
+    start: int
+    end: int
+    user_held: bool = False
+    passes: bool = False
+    ambiguous_suffix: bool = False
+    cut: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SentenceReading:
+    """Citation findings, shielded spans, and nested-case readings within a sentence."""
+
+    findings: tuple[Finding, ...] = ()
+    shielded_spans: tuple[_Span, ...] = ()
+    nested_captions: tuple[_Span, ...] = ()
+    lone_names: int = 0
+    cut_citation: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Candidate:
+    reason: FreeCitationReason
+    start: int
+    end: int
+    user_form: _UserForm | None = field(default=None, repr=False)
+    ambiguous_suffix: bool = False
+    exact: ExactObject | None = field(default=None, repr=False)
+
+
+def _fold(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _short_fold(text: str) -> str:
+    return _fold(_EMPHASIS.sub("", text))
+
+
+def _holds_whole(form: str, text: str) -> bool:
+    # A citation is held only whole, so page 42 is not read inside page 420, nor a section inside a longer one.
+    pattern = rf"(?<!\w)(?<!\w[.\-–]){re.escape(form)}(?!{_IDENTIFIER_CONTINUES})"
+    return re.search(pattern, text) is not None
+
+
+def _ordered_findings(text: str, findings: Sequence[FinderResult]) -> list[FinderResult]:
+    return sorted(
+        (found for found in findings if 0 <= found.start < found.end <= len(text)
+         and _OPAQUE_TAG not in text[found.start:found.end]),
+        key=lambda found: (found.start, found.end),
+    )
+
+
+def _case_candidates(text: str, spans: Sequence[FinderResult]) -> Iterable[_Candidate]:
+    # A tag ends a citation's page run as the bracket it was typed with does; offsets are unchanged.
+    bounded = text.replace(_OPAQUE_TAG, "[")
+    covered: list[_Span] = [(found.start, found.end) for found in spans]
+    for index, found in enumerate(spans):
+        if found.form == "full" and found.kind == "case":
+            reason: FreeCitationReason = "reporter_cite"
+        elif found.form in ("short", "id", "supra", "reference"):
+            reason = "short_form"
+        else:
+            continue
+        limit = max(found.end, spans[index + 1].start) if index + 1 < len(spans) else len(text)
+        end = citation_end(bounded, found, limit=limit)
+        if end <= found.start:
+            continue
+        form: _UserForm | None = None
+        if reason == "reporter_cite" and found.reporter_cite:
+            form = (_fold(found.reporter_cite), _fold(text[found.end:end]))
+        elif found.form in ("short", "reference"):
+            form = _short_fold(text[found.start:end])
+        covered.append((found.start, end))
+        yield _Candidate(reason, found.start, end, form, bool(_AMBIGUOUS_SUFFIX.match(bounded, end, limit)))
+
+    for match in _NAME_AND_PIN.finditer(text):
+        start, end = match.span()
+        if (
+            _CALENDAR_NAME.fullmatch(_EMPHASIS.sub("", match["name"].split()[-1]))
+            or _NON_PIN_SUFFIX.match(text, end)
+            or any(start < covered_end and covered_start < end for covered_start, covered_end in covered)
+        ):
+            continue
+        yield _Candidate("short_form", start, end, _short_fold(match[0]), bool(_AMBIGUOUS_SUFFIX.match(bounded, end)))
+
+
+def _authority_candidates(
+    text: str, spans: Sequence[FinderResult], case_spans: Sequence[_Span],
+) -> Iterable[_Candidate]:
+    # A number inside a case citation is its volume or page, never a bare section.
+    objects = tuple(
+        obj for obj in extract(text)
+        if _OPAQUE_TAG not in obj.text and not any(start <= obj.start and obj.end <= end for start, end in case_spans)
+    )
+    superseded: set[ExactObject] = set()
+    for found in spans:
+        if found.form != "full" or found.kind not in ("law", "journal"):
+            continue
+        overlaps = [obj for obj in objects if obj.start < found.end and found.start < obj.end]
+        if any(obj.start <= found.start and found.end <= obj.end for obj in overlaps):
+            continue
+        # A wider finding keeps the code or journal name that a bare section or number leaves out.
+        superseded.update(overlaps)
+        yield _Candidate("other_cite", found.start, found.end, fold_detail(text[found.start:found.end]))
+    for obj in objects:
+        if obj not in superseded:
+            yield _Candidate("exact_object", obj.start, obj.end, exact=obj)
+
+
+def _passage_object(obj: ExactObject) -> _PassageObject:
+    return obj.type, obj.key.casefold() if obj.key is not None else fold_detail(obj.text)
+
+
+def _messages_hold_name(name: str, user_details: UserDetails) -> bool:
+    folded = fold_detail(name)
+    return any(folded in text and case_name_occurrences(text, folded) for text in user_details.messages)
+
+
+def _nested_cases(
+    hits: Sequence[tuple[CitationHit, Sequence[CitedCase]]], user_details: UserDetails,
+) -> tuple[NestedCase, ...]:
+    reporters = {_fold(reporter) for hit, _ in hits for reporter in hit.reporter_cites}
+    names = {_fold(hit.case_name) for hit, _ in hits if hit.case_name}
+    cases: dict[str, NestedCase] = {}
+    for _, citations in hits:
+        for cite in citations:
+            caption = _fold(cite.caption)
+            if not caption or caption in cases or caption in names or _fold(cite.reporter_cite) in reporters:
+                continue
+            lone_name = None
+            if " v. " in caption:
+                party = short_name(caption)
+                if party and not _messages_hold_name(party, user_details) and not any(
+                    case_name_occurrences(name, party) for name in names
+                ):
+                    lone_name = party
+            cases[caption] = NestedCase(caption, lone_name)
+    return tuple(cases.values())
+
+
+def build_citation_evidence(
+    messages: Iterable[tuple[str, Sequence[FinderResult]]], user_details: UserDetails,
+    *, hits: Sequence[tuple[CitationHit, Sequence[CitedCase]]] = (),
+) -> CitationEvidence:
+    """Keep the user's citation forms and the evidence read from the final passages."""
+
+    forms = frozenset(
+        candidate.user_form
+        for text, findings in messages
+        for candidate in _case_candidates(text, _ordered_findings(text, findings))
+        if candidate.user_form is not None and not candidate.ambiguous_suffix
+    )
+    passages = {
+        hit.number: PassageEvidence(frozenset(_passage_object(obj) for obj in extract(hit.span.text)), fold_detail(hit.span.text))
+        for hit, _ in hits if hit.span is not None
+    }
+    return CitationEvidence(forms, user_details, MappingProxyType(passages), _nested_cases(hits, user_details))
+
+
+def _project_line(sentences: Sequence[Sequence[Piece]]) -> tuple[str, list[int], list[int]]:
+    chunks: list[str] = []
+    offsets: list[int] = []
+    sentence_ends: list[int] = []
+    offset = 0
+    for pieces in sentences:
+        for piece in pieces:
+            end = offset + len(piece.text)
+            if isinstance(piece, TextPiece):
+                chunks.append(piece.text)
+                offsets.extend(range(offset, end))
+            else:
+                chunks.append(_OPAQUE_TAG)
+                offsets.append(offset)
+            offset = end
+        sentence_ends.append(offset)
+    offsets.append(offset)
+    return "".join(chunks), offsets, sentence_ends
+
+
+def _unread(lengths: Sequence[int]) -> tuple[SentenceReading, ...]:
+    return tuple(SentenceReading((Finding("unread", 0, length),)) for length in lengths)
+
+
+def _user_holds(candidate: _Candidate, evidence: CitationEvidence) -> bool:
+    if candidate.exact is not None:
+        return ("citation", citation_form(candidate.exact)) in evidence.user_details.forms
+    if candidate.reason == "other_cite" and isinstance(candidate.user_form, str):
+        return any(_holds_whole(candidate.user_form, message) for message in evidence.user_details.messages)
+    return not candidate.ambiguous_suffix and candidate.user_form in evidence.user_forms
+
+
+def _passages_hold(candidate: _Candidate, passages: Sequence[PassageEvidence]) -> bool:
+    if candidate.exact is not None:
+        exact = _passage_object(candidate.exact)
+        return any(exact in passage.objects for passage in passages)
+    if candidate.reason == "other_cite" and isinstance(candidate.user_form, str):
+        return any(_holds_whole(candidate.user_form, passage.text) for passage in passages)
+    return False
+
+
+def _place_findings(
+    candidates: Iterable[_Candidate], offsets: list[int], sentence_ends: list[int],
+    quotations: Sequence[Sequence[QuotationEntry]], evidence: CitationEvidence, passages: Sequence[Sequence[PassageEvidence]],
+) -> tuple[SentenceReading, ...]:
+    findings: list[list[Finding]] = [[] for _ in sentence_ends]
+    shields: list[list[_Span]] = [[] for _ in sentence_ends]
+    cut_held = [False for _ in sentence_ends]
+    for candidate in sorted(candidates, key=lambda item: (item.start, item.end, item.reason)):
+        start, end = offsets[candidate.start], offsets[candidate.end]
+        user_held = _user_holds(candidate, evidence)
+        fragments: list[tuple[int, int, int]] = []
+        index = bisect_right(sentence_ends, start)
+        while index < len(sentence_ends):
+            floor = sentence_ends[index - 1] if index else 0
+            if floor >= end:
+                break
+            local_start, local_end = max(start, floor) - floor, min(end, sentence_ends[index]) - floor
+            if local_start < local_end:
+                fragments.append((index, local_start, local_end))
+            index += 1
+        cut = len(fragments) > 1
+        # A citation the sentence rule cuts is judged once, by every passage its fragments' sentences tag.
+        tagged = [passage for index, _, _ in fragments for passage in passages[index]]
+        supported = user_held or _passages_hold(candidate, tagged)
+        for index, local_start, local_end in fragments:
+            floor = sentence_ends[index - 1] if index else 0
+            in_quote = any(
+                quote.verdict == "passed" and floor + quote.start <= start and end <= floor + quote.end
+                for quote in quotations[index]
+            )
+            findings[index].append(Finding(
+                candidate.reason, local_start, local_end, user_held, supported or in_quote,
+                candidate.ambiguous_suffix, cut,
+            ))
+            if cut:
+                cut_held[index] = True
+            # The kind rule cannot read a cut exact object, so its fragments are no figures.
+            if candidate.reason in ("reporter_cite", "short_form", "other_cite") or (cut and candidate.exact is not None):
+                shields[index].append((local_start, local_end))
+    return tuple(
+        SentenceReading(tuple(found), tuple(shielded), cut_citation=cut)
+        for found, shielded, cut in zip(findings, shields, cut_held, strict=True)
+    )
+
+
+def _name_spans(text: str, folded: str, names: Iterable[str], passed_quotes: Sequence[_Span]) -> set[_Span]:
+    return {
+        (start, end) for name in names if name in folded
+        for start, end in case_name_occurrences(text, name)
+        if not any(left <= start and end <= right for left, right in passed_quotes)
+    }
+
+
+def _read_nested(
+    sentences: Sequence[Sequence[Piece]], quotations: Sequence[Sequence[QuotationEntry]],
+    evidence: CitationEvidence, readings: tuple[SentenceReading, ...],
+) -> tuple[SentenceReading, ...]:
+    if not evidence.nested_cases:
+        return readings
+    captions = tuple(
+        case.caption for case in evidence.nested_cases if not _messages_hold_name(case.caption, evidence.user_details)
+    )
+    names = {case.lone_name for case in evidence.nested_cases if case.lone_name is not None}
+    # The whole line is read at typed offsets, so a caption the sentence rule cuts is still found.
+    text = "".join(
+        piece.text if isinstance(piece, TextPiece) else _OPAQUE_TAG * len(piece.text)
+        for pieces in sentences for piece in pieces
+    )
+    folded = _fold(text)
+    floors: list[int] = []
+    passed: list[_Span] = []
+    floor = 0
+    for pieces, entries in zip(sentences, quotations, strict=True):
+        floors.append(floor)
+        passed.extend((floor + entry.start, floor + entry.end) for entry in entries if entry.verdict == "passed")
+        floor += sum(len(piece.text) for piece in pieces)
+    ends = [*floors[1:], floor]
+    found = _name_spans(text, folded, captions, passed)
+    lone = [
+        start for start, end in _name_spans(text, folded, names, passed)
+        if not any(start < right and left < end for left, right in found)
+    ]
+    results = []
+    for reading, low, high in zip(readings, floors, ends, strict=True):
+        captions_here = tuple(sorted(
+            (max(start, low) - low, min(end, high) - low) for start, end in found if start < high and low < end
+        ))
+        lone_names = sum(low <= start < high for start in lone)
+        cut = reading.cut_citation or any(start < high and low < end and (start < low or high < end) for start, end in found)
+        results.append(replace(reading, nested_captions=captions_here, lone_names=lone_names, cut_citation=cut))
+    return tuple(results)
+
+
+def read_line(
+    sentences: Sequence[Sequence[Piece]], finder: Finder, evidence: CitationEvidence,
+    *, quotations: Sequence[Sequence[QuotationEntry]],
+) -> tuple[SentenceReading, ...]:
+    """Read a closed line once, using quotation verdicts at typed sentence offsets."""
+
+    if len(sentences) != len(quotations):
+        raise ValueError("expected one quotation reading per sentence")
+    lengths = tuple(sum(len(piece.text) for piece in pieces) for pieces in sentences)
+    if sum(lengths) > READ_CHAR_LIMIT:
+        return _unread(lengths)
+    text, offsets, sentence_ends = _project_line(sentences)
+    try:
+        found = finder(text)
+    except Exception:  # noqa: BLE001 - a finder failure holds the line without diagnostics.
+        return _read_nested(sentences, quotations, evidence, _unread(lengths))
+    spans = _ordered_findings(text, found)
+    candidates = [*_case_candidates(text, spans)]
+    candidates.extend(_authority_candidates(text, spans, [(case.start, case.end) for case in candidates]))
+    candidates.extend(_Candidate("bare_marker", *match.span()) for match in _BARE_MARKER.finditer(text))
+    candidates.extend(_Candidate("rendered_line", *match.span()) for match in _RENDERED_LINE.finditer(text))
+    passages = tuple(tuple(
+        passage for piece in pieces
+        if isinstance(piece, ResolvedTag) and (passage := evidence.passages.get(piece.hit.number)) is not None
+    ) for pieces in sentences)
+    readings = _place_findings(candidates, offsets, sentence_ends, quotations, evidence, passages)
+    return _read_nested(sentences, quotations, evidence, readings)

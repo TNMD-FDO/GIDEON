@@ -13,6 +13,8 @@ own-files        Shell access to the hook or policy, and file tools that can edi
 harness          Nested Claude sessions in minimal mode
 unreadable       Unreadable calls and internal errors
 
+A path refusal names its word to the session and the journal never does.
+
 The open secrets support by-file proofs against services that store no user text.
 * engine_api_key authenticates a proof to the generator.
 * embed_api_key authenticates a proof to the embedding server.
@@ -163,6 +165,7 @@ _PROSE_FIELDS = frozenset({
     "description",
 })
 _ABSOLUTE_PATH = re.compile(r"(?<![\w./~+-])/[^\s'\"`;&|<>()=:,]*")
+_WORD_ABSOLUTE_PATH = re.compile(r"(?<![\w./~+*?\]-])/[^\s'\"`;&|<>()=:,]*")
 _HOME_PATH = re.compile(r"(?<![\w./~+-])~(?:root)?(/[^\s'\"`;&|<>()=:,]*)")
 _GLOB = re.compile(r"[*?\[]")
 _SHELL_SEPARATOR = re.compile(r"[;|&()`\n]+\Z")
@@ -207,6 +210,62 @@ _OPTIONAL_VALUES = frozenset({"--color", "--colour"})
 _GREP_FLAGS = _SEARCH_FLAGS | {"-E", "-G"}
 _OTHER_FLAGS = _SEARCH_FLAGS - {"-r", "-R", "-h", "-Z"}
 _RG_VALUE_OPTIONS = _SEARCH_VALUE_OPTIONS | {"-E", "-r", "--replace", *_OPTIONAL_VALUES}
+# Pattern positions require option arities shared by every program answering to the tool name.
+_PATTERN_FLAGS = {
+    "grep": frozenset({
+        "-E", "-F", "-G", "-P", "-i", "-w", "-x", "-s", "-v", "-b", "-n", "-H", "-h", "-o",
+        "-q", "-a", "-I", "-r", "-R", "-L", "-l", "-c", "-T", "-U", "-z",
+        "--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp",
+        "--ignore-case", "--word-regexp", "--line-regexp", "--no-messages", "--invert-match",
+        "--byte-offset", "--line-number", "--line-buffered", "--with-filename", "--no-filename",
+        "--only-matching", "--quiet", "--silent", "--text", "--recursive", "--dereference-recursive",
+        "--files-without-match", "--files-with-matches", "--count", "--initial-tab", "--null",
+        "--null-data", "--binary", "--no-group-separator",
+    }),
+    "rg": frozenset({
+        "-z", "-s", "-F", "-i", "-v", "-x", "-U", "-P", "-S", "-a", "-w", "-L", "-.", "-u",
+        "-b", "-n", "-N", "-0", "-o", "-p", "-q", "-H", "-I", "-c", "-l",
+        "--search-zip", "--case-sensitive", "--crlf", "--fixed-strings", "--ignore-case",
+        "--invert-match", "--line-regexp", "--mmap", "--multiline", "--multiline-dotall",
+        "--no-unicode", "--null-data", "--pcre2", "--smart-case", "--text", "--word-regexp",
+        "--binary", "--follow", "--glob-case-insensitive", "--hidden", "--no-ignore",
+        "--no-ignore-dot", "--no-ignore-vcs", "--no-ignore-parent", "--no-ignore-global",
+        "--no-ignore-files", "--no-ignore-exclude", "--no-require-git", "--one-file-system",
+        "--unrestricted", "--byte-offset", "--column", "--heading", "--no-heading",
+        "--line-buffered", "--line-number", "--no-line-number", "--null", "--only-matching",
+        "--passthru", "--pretty", "--quiet", "--trim", "--vimgrep", "--with-filename",
+        "--no-filename", "--count", "--count-matches", "--files-with-matches", "--files-without-match",
+        "--json", "--no-messages", "--stats", "--files", "--no-config", "--sort-files", "--include-zero",
+        "--max-columns-preview",
+    }),
+    "ag": frozenset({
+        "-a", "-c", "-F", "-i", "-l", "-L", "-n", "-o", "-Q", "-r", "-s", "-S", "-u", "-U",
+        "-v", "-w", "-z", "--literal", "--fixed-strings", "--ignore-case", "--case-sensitive",
+        "--smart-case", "--word-regexp", "--invert-match", "--count", "--files-with-matches",
+        "--files-without-matches", "--hidden", "--unrestricted", "--only-matching",
+    }),
+    "ack": frozenset({
+        "-i", "-I", "-S", "-w", "-v", "-c", "-l", "-L", "-h", "-H", "-Q", "-s", "-n", "-r", "-R",
+        "-o", "--ignore-case", "--no-ignore-case", "--smart-case", "--word-regexp", "--invert-match",
+        "--count", "--files-with-matches", "--files-without-matches", "--no-filename", "--with-filename",
+        "--literal", "--recurse", "--no-recurse",
+    }),
+}
+_PATTERN_VALUE_OPTIONS = {
+    "grep": frozenset({
+        "-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D", "--regexp", "--file", "--max-count",
+        "--label", "--binary-files", "--directories", "--devices", "--include", "--exclude",
+        "--exclude-from", "--exclude-dir", "--after-context", "--before-context", "--context",
+    }),
+    "rg": frozenset({
+        "-e", "-f", "-E", "-m", "-j", "-g", "-d", "-t", "-T", "-A", "-B", "-C", "-M", "-r",
+        "--regexp", "--file", "--pre", "--pre-glob", "--dfa-size-limit", "--encoding", "--engine",
+        "--max-count", "--regex-size-limit", "--threads", "--glob", "--iglob", "--ignore-file",
+        "--max-depth", "--max-filesize", "--type", "--type-not", "--type-add", "--type-clear",
+        "--after-context", "--before-context", "--color", "--colors", "--context", "--context-separator",
+        "--max-columns", "--path-separator", "--replace", "--sort", "--sortr",
+    }),
+}
 _REDIRECTION = re.compile(r"[0-9&]*[<>][<>&0-9-]*")
 _WORD = re.compile(r"[\w.-]+")
 _SAFE_ID = re.compile(r"[^a-zA-Z0-9-]")
@@ -252,6 +311,17 @@ _FIX = (
     "the session, who gives the session ids and counts. For GIDEON's own tables, use "
     "gideon tables read."
 )
+# exempt: a display bound on a diagnostic line, deciding no behaviour
+_DISPLAY_LIMIT: Final = 200
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """A refusal rule and the spelling and directory of a matching path, when available."""
+
+    rule: str
+    word: str | None = None
+    directory: str | None = None
 
 
 def _resolve(path: str) -> str:
@@ -400,7 +470,7 @@ def _field_paths(value: object, *, path_field: bool = False) -> Iterator[str]:
 
 def _file_rule(
     tool: str, inputs: dict[str, object], cwd: str, resolve: Callable[[str], str],
-) -> str | None:
+) -> Refusal | None:
     search = tool in _SEARCH_TOOLS
     paths = _field_paths(inputs)
     if search:
@@ -413,10 +483,16 @@ def _file_rule(
             prefix = _GLOB.split(pattern, maxsplit=1)[0]
             if prefix != pattern:
                 prefix = posixpath.dirname(prefix)
-            for path in _path_forms(prefix, posixpath.join(cwd, root), resolve):
+            base = posixpath.join(cwd, root)
+            for path in _path_forms(prefix, base, resolve):
                 rule = _path_rule(path, search=True, protect_hook=False)
                 if rule:
-                    return rule
+                    if prefix:
+                        return Refusal(rule, prefix, None if posixpath.isabs(prefix) else base)
+                    # A pattern opening with a wildcard has no prefix, so its search root is named.
+                    if inputs.get("path"):
+                        return Refusal(rule, root, None if posixpath.isabs(root) else cwd)
+                    return Refusal(rule, None, cwd)
         if not inputs.get("path"):
             paths = chain((root,), paths)
 
@@ -424,7 +500,7 @@ def _file_rule(
         for path in _path_forms(value, cwd, resolve):
             rule = _path_rule(path, search=search, protect_hook=tool not in _READ_TOOLS)
             if rule:
-                return rule
+                return Refusal(rule, value, None if posixpath.isabs(value) else cwd)
     return None
 
 
@@ -652,7 +728,7 @@ def _mount_fenced(path: str, project: str) -> bool:
     return mount not in OPEN_SECRETS
 
 
-def _container_rule(docker: _DockerCall, words: Sequence[str]) -> str | None:
+def _container_rule(docker: _DockerCall, words: Sequence[str]) -> Refusal | None:
     names = docker.names()
     if docker.compose:
         guarded = docker.verb in _COMPOSE_ACCESS and any(
@@ -663,27 +739,32 @@ def _container_rule(docker: _DockerCall, words: Sequence[str]) -> str | None:
     # A call whose target cannot be read, such as one fed by xargs, is judged as a protected one.
     sharing = docker.verb in {"run", "create"} and not docker.compose
     if (guarded and not names) or ((guarded or sharing) and not all(map(_determinate, names))):
-        return "container"
+        return Refusal("container")
     for project, service in docker.targets():
         if project is None:
             continue
-        if project in COMPOSE_FILES and any(
-            _mount_fenced(form, project)
-            for word in words for expanded in _braces(word) for path in _ABSOLUTE_PATH.findall(expanded)
-            for form in (path, _normal(path))
-        ):
-            return "secret"
+        if project in COMPOSE_FILES:
+            match = next((
+                (word, path)
+                for word in words for expanded in _braces(word) for path in _ABSOLUTE_PATH.findall(expanded)
+                if _mount_fenced(path, project) or _mount_fenced(_normal(path), project)
+            ), None)
+            if match is not None:
+                word, path = match
+                # Keep the source word when brace expansion produces the match.
+                spelling = path if path in _ABSOLUTE_PATH.findall(word) else word
+                return Refusal("secret", spelling)
         if project not in _PROTECTED_PROJECTS:
             continue
         access = _COMPOSE_ACCESS if docker.compose else _CONTAINER_ACCESS | {"run", "create"}
         if (docker.verb in access and service in DATA_SERVICES) or (
             docker.verb == "inspect" and service in SECRET_ENV_SERVICES
         ):
-            return "container"
+            return Refusal("container")
     if (docker.compose and docker.verb == "config"
             and any(project in _PROTECTED_PROJECTS for project in docker.projects())
             and not any(key in _CONFIG_METADATA for key, _ in docker.options)):
-        return "container"
+        return Refusal("container")
     return None
 
 
@@ -720,17 +801,21 @@ def _runs_docker(word: str) -> bool:
     )
 
 
-def _search_operands(tool: str, words: Sequence[str]) -> list[str] | None:
-    """The path operands after a search tool's pattern, or None when they cannot be established."""
+def _search_operands(
+    tool: str, words: Sequence[str], start: int,
+) -> tuple[list[str] | None, set[int] | None]:
+    """Read path operands and pattern positions using their respective option tables."""
 
-    if any(_REDIRECTION.fullmatch(word) for word in words):
-        return None
+    patterns = _search_pattern_positions(tool, words, start)
+    rest = words[start:]
+    if any(_REDIRECTION.fullmatch(word) for word in rest):
+        return None, patterns
     flags = _GREP_FLAGS if tool in _GREP_TOOLS else _OTHER_FLAGS
     values = _RG_VALUE_OPTIONS if tool == "rg" else _SEARCH_VALUE_OPTIONS
     operands: list[str] = []
     # A pattern given by option, or ripgrep's file listing, leaves every operand a path.
     pattern_given = False
-    remaining = iter(words)
+    remaining = iter(rest)
     for word in remaining:
         if word == "--":
             operands.extend(remaining)
@@ -742,7 +827,7 @@ def _search_operands(tool: str, words: Sequence[str]) -> list[str] | None:
                 if not equals:
                     next(remaining, None)
             elif key not in flags or (equals and key not in _OPTIONAL_VALUES):
-                return None
+                return None, patterns
             continue
         if word.startswith("-") and word != "-":
             letters = word[1:]
@@ -754,35 +839,107 @@ def _search_operands(tool: str, words: Sequence[str]) -> list[str] | None:
                         next(remaining, None)
                     break
                 if option not in flags:
-                    return None
+                    return None, patterns
             continue
         operands.append(word)
-    return operands if pattern_given else operands[1:]
+    return (operands if pattern_given else operands[1:]), patterns
 
 
-def _recursive_reader(words: Sequence[str]) -> tuple[bool, bool]:
-    """Whether a segment's reader descends below a directory, and whether it searches the working one."""
+def _search_pattern_positions(tool: str, words: Sequence[str], start: int) -> set[int] | None:
+    """Locate pattern words before the first redirection, if the options establish them."""
+
+    end = next(
+        (index for index in range(start, len(words)) if _REDIRECTION.fullmatch(words[index])),
+        len(words),
+    )
+    if any(word.startswith("-") for word in words[end + 1:]):
+        return None
+    family = "grep" if tool in _GREP_TOOLS else tool
+    flags = _PATTERN_FLAGS[family]
+    values = _PATTERN_VALUE_OPTIONS.get(family, frozenset())
+    positions: set[int] = set()
+    # Under POSIXLY_CORRECT, getopt stops at the first operand and takes every later word for a
+    # file, so a position is a pattern only when that ordering reads it as one too.
+    ordered: set[int] = set()
+    first_operand = None
+    pattern_given = ordered_given = False
+    remaining = iter(range(start, end))
+    for index in remaining:
+        word = words[index]
+        if word == "--":
+            if first_operand is None:
+                first_operand = next(remaining, None)
+            break
+        if not word.startswith("-") or word == "-":
+            if first_operand is None:
+                first_operand = index
+            continue
+        if word.startswith("--"):
+            option, equals, _ = word.partition("=")
+            if (option in flags and not equals) or (
+                family == "grep" and option in _OPTIONAL_VALUES
+            ):
+                pattern_given |= option == "--files"
+                ordered_given |= option == "--files" and first_operand is None
+                continue
+            if option not in values:
+                return None
+            attached = bool(equals)
+        else:
+            for offset, letter in enumerate(word[1:], start=2):
+                option = "-" + letter
+                if option in values:
+                    attached = offset < len(word)
+                    break
+                if option not in flags:
+                    return None
+            else:
+                continue
+
+        pattern_given |= option in _PATTERN_OPTIONS
+        ordered_given |= option in _PATTERN_OPTIONS and first_operand is None
+        # An attached value is read from the option word itself, as -ekey=^/ or --regexp=^/.
+        position = index if attached else next(remaining, None)
+        if position is None:
+            return None
+        if option in {"-e", "--regexp"}:
+            positions.add(position)
+            if first_operand is None:
+                ordered.add(position)
+    if first_operand is not None:
+        if not pattern_given:
+            positions.add(first_operand)
+        if not ordered_given:
+            ordered.add(first_operand)
+    return positions & ordered
+
+
+def _recursive_reader(words: Sequence[str]) -> tuple[bool, bool, set[int] | None]:
+    """Return whether the reader recurses, searches the working directory, and its pattern positions."""
 
     for index, word in enumerate(words):
         tool = posixpath.basename(word)
         if tool not in _RECURSIVE_TOOLS:
             continue
         rest = words[index + 1:]
+        recursive = True
         if tool in _GREP_TOOLS:
+            if not rest:
+                return False, False, None
             # grep reads a named file alone unless told to recurse, and then searches the working directory.
             recursive = any(
                 option in {"--recursive", "--dereference-recursive"}
                 or option.startswith("--directories=r") or re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*", option)
                 or (option in {"-d", "--directories"} and value.startswith("r"))
-                for option, value in zip(rest, [*rest[1:], ""], strict=True)
+                for option, value in zip(rest, [*rest[1:], ""], strict=False)
             )
-            return recursive, recursive and not _search_operands(tool, rest)
-        if tool in _IMPLICIT_SEARCHERS:
-            return True, not _search_operands(tool, rest)
-        if tool == "find":
-            return True, not rest or rest[0].startswith(("-", "(", "!"))
-        return True, False
-    return False, False
+        elif tool == "find":
+            return True, not rest or rest[0].startswith(("-", "(", "!")), None
+        elif tool not in _IMPLICIT_SEARCHERS:
+            return True, False, None
+        paths, patterns = _search_operands(tool, words, index + 1)
+        return recursive, recursive and not paths, patterns
+    return False, False, None
 
 
 def _uncommented(command: str) -> str:
@@ -867,8 +1024,20 @@ def _shell_scan(command: str, *, drop_comments: bool) -> str:
     return "".join(kept)
 
 
-def _implicit_search_roots(command: str, cwd: str) -> list[str]:
-    """The working directories a recursive reader searches when it names no path.
+def _changed_directory(words: Sequence[str], cwd: str) -> tuple[str, str, str | None] | None:
+    if words[0] != "cd":
+        return None
+    _, operands = _leading_options(words[1:], frozenset())
+    if not operands or operands[0] == "-":
+        return None
+    word = operands[0]
+    return posixpath.join(cwd, word), word, None if posixpath.isabs(word) else cwd
+
+
+def _implicit_search_roots(
+    command: str, cwd: str, origin: tuple[str | None, str | None],
+) -> dict[str, tuple[str | None, str | None]]:
+    """The directories a recursive reader searches without a path, with their origins.
 
     The segments are read as written and with comments removed, and a root any reading finds
     is kept: a comment word cannot pass for a named path in the second, and a comment misread
@@ -883,23 +1052,24 @@ def _implicit_search_roots(command: str, cwd: str) -> list[str]:
             list(takewhile(lambda word: not word.startswith("#"), words)) or words[:1]
             for words in readings[0]
         ])
-    roots: list[str] = []
+    roots: dict[str, tuple[str | None, str | None]] = {}
     for segments in readings:
         here = cwd
+        word, directory = origin
         for words in segments:
-            if words[0] == "cd":
-                _, operands = _leading_options(words[1:], frozenset())
-                if operands and operands[0] != "-":
-                    here = posixpath.join(here, operands[0])
-            if _recursive_reader(words)[1]:
-                roots.append(here)
+            if changed := _changed_directory(words, here):
+                here, word, directory = changed
+            _, searches_here, _ = _recursive_reader(words)
+            if searches_here:
+                roots.setdefault(here, (word, directory))
     return roots
 
 
 def _command_rule(
     command: str, cwd: str, resolve: Callable[[str], str], *, depth: int = 0,
     prior: Sequence[str] = (), scope: _DockerCall | None = None, joined: bool = False,
-) -> str | None:
+    origin: tuple[str | None, str | None] = (None, None),
+) -> Refusal | None:
     """Judge command text; an inner command takes the outer assignments and exec scope."""
 
     if "\0" in command:
@@ -908,104 +1078,126 @@ def _command_rule(
         # The shell removes a backslash-newline before reading words, except inside a comment or
         # single quotes; both the scan's joining and a plain one are judged, either refusing.
         for form in dict.fromkeys((_joined(command), command.replace("\\\n", ""))):
-            rule = _command_rule(
-                form, cwd, resolve, depth=depth, prior=prior, scope=scope, joined=True,
+            refusal = _command_rule(
+                form, cwd, resolve, depth=depth, prior=prior, scope=scope, joined=True, origin=origin,
             )
-            if rule:
-                return rule
+            if refusal:
+                return refusal
         return None
     # Under sudo a tilde can be root's home, so a home path is judged as root's too.
-    homes = ("/root" + rest for rest in _HOME_PATH.findall(command))
-    for path in chain(_ABSOLUTE_PATH.findall(command), homes):
+    absolutes = ((match[0], match[0]) for match in _ABSOLUTE_PATH.finditer(command))
+    homes = ((match[0], "/root" + match[1]) for match in _HOME_PATH.finditer(command))
+    for spelling, path in chain(absolutes, homes):
         rule = _path_rule(_normal(path))
         if rule:
-            return rule
-    if _PACKET_WORD.search(command):
-        return "packet"
+            return Refusal(rule, spelling)
+    if page := _PACKET_WORD.search(command):
+        return Refusal("packet", page[0])
 
     directories = {cwd: None}
     # Each possible path, and whether a recursive reader takes it, so an ancestor refuses too.
-    possible_paths = dict.fromkeys(_implicit_search_roots(command, cwd), True)
+    possible_paths: dict[str, bool] = {}
+    implicit_roots = _implicit_search_roots(command, cwd, origin)
     assignments = list(prior)
     minimal_mode = "CLAUDE_CODE_SIMPLE" in _assigned(assignments)
     for words in _segments(command):
-        recursive, _ = _recursive_reader(words)
-        for word in words:
+        recursive, _, patterns = _recursive_reader(words)
+        for index, word in enumerate(words):
             _, value = _option(word, _PATH_OPTIONS)
             path = (value or "") if word.startswith("-") else word
             if path and not path.startswith("-"):
                 # A quoted inner command, such as sh -c's, is read word by word too.
-                for candidate in (path, *path.split(), *_ABSOLUTE_PATH.findall(path)):
+                candidates = (path, *path.split(), *_WORD_ABSOLUTE_PATH.findall(path))
+                if patterns is not None and index in patterns:
+                    for candidate in candidates:
+                        possible_paths.setdefault(candidate, False)
+                    continue
+                for candidate in candidates:
                     possible_paths[candidate] = possible_paths.get(candidate, False) or recursive
-                for absolute in _ABSOLUTE_PATH.findall(path):
+                for absolute in _WORD_ABSOLUTE_PATH.findall(path):
                     # An open key is a file and cannot anchor a relative operand.
                     if not any(map(_open_secret_file, _path_forms(absolute, cwd, resolve))):
                         directories[absolute] = None
-        if words[0] == "cd":
-            _, operands = _leading_options(words[1:], frozenset())
-            if operands and operands[0] != "-":
-                cwd = posixpath.join(cwd, operands[0])
-                directories[cwd] = None
+        if changed := _changed_directory(words, cwd):
+            cwd, operand, base = changed
+            origin = (operand, base)
+            directories[cwd] = None
 
         docker = _docker_call(words, cwd, resolve, assignments)
         if docker:
-            rule = _container_rule(docker, words)
-            if rule:
-                return rule
+            refusal = _container_rule(docker, words)
+            if refusal:
+                return refusal
         nests = depth < _INNER_DEPTH
         # An inner command that runs its own docker call is judged inside it, where its exec target
         # is known; any other quoted word, a connection string among them, stays with its client.
         outer = [word for word in words if not (nests and _runs_docker(word))]
         rule = _database_rule(outer, docker or scope)
         if rule:
-            return rule
+            return Refusal(rule)
         if nests:
             inner_scope = docker if docker and docker.verb == "exec" else scope
             # A prefixed assignment, as in NAME=value sh -c '…', reaches the inner command.
             inner_prior = [*assignments, *(word for word in words if _ASSIGNMENT.match(word))]
             for word in words:
                 if _INNER_COMMAND.search(word):
-                    rule = _command_rule(
+                    refusal = _command_rule(
                         word, cwd, resolve, depth=depth + 1, prior=inner_prior, scope=inner_scope,
+                        origin=origin,
                     )
-                    if rule:
-                        return rule
-        if any(pair == PACKET_COMMAND for pair in zip(words, words[1:], strict=False)):
-            return "packet"
+                    if refusal:
+                        return refusal
+        for pair in zip(words, words[1:], strict=False):
+            if pair == PACKET_COMMAND:
+                return Refusal("packet", " ".join(pair))
         # An exported or prefixed assignment holds for the later segments too.
         assignments.extend(word for word in words if _ASSIGNMENT.match(word))
         minimal_mode |= "CLAUDE_CODE_SIMPLE" in _assigned(words)
         if any(posixpath.basename(word) == "claude" for word in words) and (
             minimal_mode or "--bare" in words
         ):
-            return "harness"
+            return Refusal("harness")
 
+    for root, (cd_word, cd_base) in implicit_roots.items():
+        for path in _path_forms(root, "/", resolve):
+            rule = _path_rule(path, search=True)
+            if rule:
+                return Refusal(rule, cd_word, root if cd_word is None else cd_base)
+        possible_paths.pop(root, None)
     for value, search in possible_paths.items():
-        for directory in ("/",) if value.startswith("/") else directories:
+        absolute = posixpath.isabs(value)
+        for directory in ("/",) if absolute else directories:
             for path in _path_forms(value, directory, resolve):
                 rule = _path_rule(path, search=search)
                 if rule:
-                    return rule
+                    return Refusal(rule, value, None if absolute else directory)
     return None
 
 
-def decide(call: object, *, resolve: Callable[[str], str] = _resolve) -> str | None:
-    """Return a refusal rule for a parsed hook call, or None to defer to permissions."""
+def judge(call: object, *, resolve: Callable[[str], str] = _resolve) -> Refusal | None:
+    """Return a refusal for a parsed hook call, or None to defer to permissions."""
 
     try:
         if not isinstance(call, dict):
-            return "unreadable"
+            return Refusal("unreadable")
         tool, cwd, inputs = call.get("tool_name"), call.get("cwd"), call.get("tool_input")
         if not isinstance(tool, str) or not isinstance(cwd, str) or not isinstance(inputs, dict):
-            return "unreadable"
+            return Refusal("unreadable")
         if not tool or not posixpath.isabs(cwd) or "\0" in cwd:
-            return "unreadable"
+            return Refusal("unreadable")
         command = inputs.get("command")
         if isinstance(command, str):
             return _command_rule(command, cwd, resolve)
         return _file_rule(tool, inputs, cwd, resolve)
     except Exception:  # noqa: BLE001 - the hook must refuse any decision error.
-        return "unreadable"
+        return Refusal("unreadable")
+
+
+def decide(call: object, *, resolve: Callable[[str], str] = _resolve) -> str | None:
+    """Return a refusal rule for a parsed hook call, or None to defer to permissions."""
+
+    refusal = judge(call, resolve=resolve)
+    return refusal.rule if refusal is not None else None
 
 
 def _journal_id(value: object) -> str:
@@ -1045,6 +1237,23 @@ def fenced_caller(uid: int, *, owner: Callable[[], int] = _install_home_owner) -
         return True
 
 
+def _display(value: str) -> str:
+    escaped = value.encode("unicode_escape").decode("ascii")
+    mark = "..."
+    return escaped if len(escaped) <= _DISPLAY_LIMIT else escaped[:_DISPLAY_LIMIT - len(mark)] + mark
+
+
+def _refusal_clause(refusal: Refusal) -> str:
+    if refusal.word is None:
+        if refusal.directory is None:
+            return ""
+        return f" It searched the working directory {_display(refusal.directory)}."
+    matched = f" It matched {_display(refusal.word)}"
+    if refusal.directory is not None:
+        matched += f", joined to {_display(refusal.directory)}"
+    return matched + "."
+
+
 def main() -> int:
     """Read one call and emit the hook protocol's exit status and refusal, if any."""
 
@@ -1055,20 +1264,24 @@ def main() -> int:
         if not fenced_caller(os.getuid()):
             return 0
         call = json.loads(text, parse_constant=_reject_json_constant)
-        rule = decide(call)
+        refusal = judge(call)
     except Exception:  # noqa: BLE001 - the hook must refuse any input error.
-        rule = "unreadable"
-    if rule is None:
+        refusal = Refusal("unreadable")
+    if refusal is None:
         return 0
 
+    rule = refusal.rule
     journal_note = ""
     try:
         _journal(call, rule)
     except Exception:  # noqa: BLE001 - a journal failure leaves the refusal standing.
         journal_note = " The journal line was not written."
+    clause = ""
+    with suppress(Exception):
+        clause = _refusal_clause(refusal)
     # Even a broken diagnostic stream must leave the tool blocked.
     with suppress(OSError, UnicodeError):
-        print(f"{HOOK_IDENTIFIER} ({rule}): {_REFUSALS[rule]} {_FIX}{journal_note}", file=sys.stderr)
+        print(f"{HOOK_IDENTIFIER} ({rule}): {_REFUSALS[rule]}{clause} {_FIX}{journal_note}", file=sys.stderr)
     return 2
 
 

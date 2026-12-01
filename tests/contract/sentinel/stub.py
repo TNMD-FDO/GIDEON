@@ -1,14 +1,21 @@
-"""Standard-library HTTP stub for the search sentinel's engine and web paths.
+"""Standard-library HTTP stub for the frontend and search contracts.
 
 Compose healthchecks consume ``/health``; the frontend consumes ``/v1/models``
 and ``/v1/chat/completions``; SearXNG consumes
 ``/json`` through its JSON engine, ``/search`` through the shipped Bing module,
 and ``/brave/search`` through the shipped Brave module; the frontend's failure
 path uses ``/searxng/search``, and its loader
-consumes ``/page/<n>``. Every request is logged without its query string so the
-contract can inspect the request path without writing query text. The line is
-written before the first response byte, so a reader holding the stream until
-the response is read has the line.
+consumes ``/page/<n>``. The Legal Pipe consumes ``POST /turn``. Every request
+is logged without its query string before the first response byte.
+
+Stage one turn by writing ``scripts/next.json`` with a unique ``name`` and
+``expect`` fields for ``email``, ``user_id``, ``chat_id``, ``message_id``, and
+``history``. Give it either a list of SSE strings in ``groups`` or a ``refusal``
+with a ``status`` and JSON ``body``. A gate named ``<name>.<number>.gate`` in
+``scripts`` releases each group, numbered from one. The stub writes the
+boolean request verdicts to ``verdicts/<name>.json`` before responding. The
+stream closes when its groups finish or a gate times out. Script selection
+uses the staged file, so an incorrect request id can be recorded.
 """
 
 import json
@@ -16,6 +23,7 @@ import os
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 PORT = 8000
@@ -27,6 +35,14 @@ PAGE_ORIGIN = "http://stub.sentinel.test:8000"
 MODE = os.environ.get("STUB_MODE", "ok")
 SENTINEL = os.environ.get("STUB_SENTINEL", "stub-sentinel")
 MODEL_ID = os.environ.get("STUB_MODEL_ID", "stub-model")
+API_KEY = os.environ.get("STUB_API_KEY", "")
+TURN_DIR = Path(os.environ.get("STUB_TURN_DIR", "/stub/turns"))
+TURN_GATE_TIMEOUT = 60.0
+_TURN_HEADERS = {
+    "email": "X-OpenWebUI-User-Email",
+    "user_id": "X-OpenWebUI-User-Id",
+    "chat_id": "X-OpenWebUI-Chat-Id",
+}
 _STREAM_SENTENCE = "Stub completion."
 _NOT_FOUND = b"not found\n"
 
@@ -39,8 +55,17 @@ def _route_and_query(path: str) -> tuple[str, dict[str, str]]:
     return parts.path, {name: values[0] for name, values in query.items()}
 
 
+def _await_gate(path: Path) -> bool:
+    deadline = time.monotonic() + TURN_GATE_TIMEOUT
+    while not path.is_file():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
 class StubHandler(BaseHTTPRequestHandler):
-    """Serve the deterministic engine, SearXNG, and page endpoints."""
+    """Serve the scripted turn, engine, SearXNG, and page endpoints."""
 
     protocol_version = "HTTP/1.1"
 
@@ -71,14 +96,17 @@ class StubHandler(BaseHTTPRequestHandler):
     def _completion_event(self, event: dict[str, object]) -> bytes:
         return b"data: " + json.dumps(event, separators=(",", ":")).encode() + b"\n\n"
 
-    def _stream_completion(self, route: str, query: dict[str, str]) -> None:
-        created = int(time.time())
+    def _start_stream(self, route: str, query: dict[str, str]) -> None:
         self._log_request(route, query, 200)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.end_headers()
+
+    def _stream_completion(self, route: str, query: dict[str, str]) -> None:
+        created = int(time.time())
+        self._start_stream(route, query)
         for event in (
             {
                 "id": "chatcmpl-stub",
@@ -109,6 +137,54 @@ class StubHandler(BaseHTTPRequestHandler):
             self.wfile.write(self._completion_event(event))
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
+
+    def _scripted_turn(self, route: str, query: dict[str, str], body: dict[str, object]) -> None:
+        scripts = TURN_DIR / "scripts"
+        try:
+            script = json.loads((scripts / "next.json").read_text(encoding="utf-8"))
+            name = script["name"]
+            expected = script["expect"]
+            if not isinstance(name, str) or not name.isascii() or not name.replace("-", "").isalnum():
+                raise ValueError("Invalid turn name.")
+            verdicts = {
+                field: self.headers.get_all(header) == [expected[field]]
+                for field, header in _TURN_HEADERS.items()
+            }
+            verdicts.update({field: body.get(field) == expected[field] for field in ("message_id", "history")})
+            if "refusal" in script:
+                refusal = script["refusal"]
+                status = refusal["status"]
+                if type(status) is not int or not 400 <= status <= 599:
+                    raise ValueError("Invalid refusal status.")
+                response = json.dumps(refusal["body"], separators=(",", ":")).encode()
+                groups = []
+            else:
+                status, response = 200, b""
+                raw_groups = script["groups"]
+                if not isinstance(raw_groups, list) or any(not isinstance(group, str) for group in raw_groups):
+                    raise ValueError("Invalid event groups.")
+                groups = [group.encode() for group in raw_groups]
+            verdict = TURN_DIR / "verdicts" / f"{name}.json"
+            temporary = verdict.with_suffix(".tmp")
+            temporary.write_text(json.dumps(verdicts) + "\n", encoding="utf-8")
+            temporary.replace(verdict)
+        except (OSError, ValueError, TypeError, KeyError):
+            self._send_logged(route, query, 500, b"unreadable turn script\n", "text/plain; charset=utf-8")
+            return
+
+        if status != 200:
+            self._send_logged(route, query, status, response, "application/json")
+            return
+
+        self._start_stream(route, query)
+        try:
+            for number, group in enumerate(groups, 1):
+                if not _await_gate(scripts / f"{name}.{number}.gate"):
+                    return
+                self.wfile.write(group)
+                self.wfile.flush()
+        except ConnectionError:
+            return
 
     def do_GET(self) -> None:
         route, query = _route_and_query(self.path)
@@ -172,6 +248,10 @@ class StubHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         route, query = _route_and_query(self.path)
+        if route == "/turn" and (not API_KEY or self.headers.get_all("Authorization") != [f"Bearer {API_KEY}"]):
+            self.close_connection = True
+            self._send_logged(route, query, 401, b"unauthorized\n", "text/plain; charset=utf-8")
+            return
         length = int(self.headers.get("Content-Length", "0"))
         raw_body = self.rfile.read(length)
         try:
@@ -180,6 +260,9 @@ class StubHandler(BaseHTTPRequestHandler):
             self._send_logged(
                 route, query, 400, b"invalid JSON\n", "text/plain; charset=utf-8"
             )
+            return
+        if route == "/turn" and isinstance(body, dict):
+            self._scripted_turn(route, query, body)
             return
         if route != "/v1/chat/completions" or not isinstance(body, dict):
             self._send_logged(route, query, 404, _NOT_FOUND, "text/plain; charset=utf-8")

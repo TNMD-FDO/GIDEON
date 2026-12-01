@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 from test_api_judged import seed_cases, seed_chunks, seed_documents
+from test_turn_hold import citation_inputs
 
 from gideon import guardrail
 from gideon.api.progress import REASONING_KEYS
@@ -38,7 +39,7 @@ CITATION_HIT = CitationHit(
 
 
 def mechanics_for(state: guardrail.StreamState) -> AnswerMechanics:
-    return AnswerMechanics(state, (CITATION_HIT,))
+    return AnswerMechanics(state, (CITATION_HIT,), **citation_inputs())
 
 
 def prompt_user_message(question: str, passage: str) -> str:
@@ -236,6 +237,17 @@ class TurnAnswer(unittest.TestCase):
         self.assertEqual(retry.usage, TokenUsage(51, 8, None))
         self.assertEqual(first.usage, TokenUsage(48, 23, 21))
 
+    def test_an_answer_holding_only_cut_citation_fragments_resolves_without_a_repair(self) -> None:
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        text = "The fictitious filing fell under Fed. R. Civ. P. 12."
+        finish = mechanics.process(payload({"content": text}, finish_reason="stop"))
+        self.assertIsNone(finish.pending_hold)
+        event = finish.answer_event({})
+        assert event is not None
+        answer = event_data(event, "answer")["text"]
+        self.assertNotIn("Civ.", answer)
+        self.assertIn(notice.REMOVAL_NOTICE, answer)
+
     def test_length_with_content_ends_truncated_after_releasing_its_tail(self) -> None:
         mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
         sentence = "The fictitious harbor stayed open. "
@@ -366,7 +378,7 @@ class TurnAnswer(unittest.TestCase):
                 # The seed is the guardrail input. Compare completed answers to the hold's
                 # rendering of that input without the streaming guardrail.
                 reader = TagReader((CITATION_HIT,))
-                hold = ParagraphHold[object]((CITATION_HIT,))
+                hold = ParagraphHold[object]((CITATION_HIT,), **citation_inputs())
                 hold.feed(reader.feed(answer) + reader.finish())
                 hold.finish()
                 expected = hold.resolve()

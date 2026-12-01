@@ -12,6 +12,7 @@ import httpx
 from test_api_completions import FixtureStream, GatedStream
 from test_api_judged import SEED_DIR, seed_cases
 from test_turn_citation import NO_ANCHOR, fictitious_hit
+from test_turn_hold import citation_inputs
 from test_turn_legs import FIXTURES, turn_fixture
 
 from gideon import guardrail
@@ -52,7 +53,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
 
     def finished_hold(self, text: str, *, user_details: UserDetails | None = None) -> ParagraphHold[object]:
         reader = TagReader(self.hits)
-        hold = ParagraphHold[object](self.hits, user_details=user_details)
+        hold = ParagraphHold[object](self.hits, **citation_inputs(user_details))
         hold.feed(reader.feed(text) + reader.finish())
         hold.finish()
         return hold
@@ -266,6 +267,19 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         final = hold.resolve(result.ends)
         assert final is not None
         self.assertEqual(final.text.count(notice.REMOVAL_NOTICE), 1)
+
+    async def test_fragments_of_a_cut_citation_take_no_repair_slot(self) -> None:
+        cut = " ".join(["The fictitious filing fell under Fed. R. Civ. P. 12."] * 3)
+        hold = self.finished_hold(f"{cut}\nThe fictitious harbor stayed open [3] [SRC:1].")
+        self.assertEqual(len(hold.held_sentences), 10)
+        (repairable,) = hold.repairable_sentences
+        rewrite = "The fictitious harbor stayed open [SRC:1]."
+        result = await self.call(hold, httpx.Response(200, content=self.completion(rewrite)))
+        self.assertEqual(result.sent, 1)
+        self.assertEqual([position for position, end in result.ends.items() if end is not None], [repairable.sentence.position])
+        final = hold.resolve(result.ends)
+        assert final is not None
+        self.assertEqual(final.text.count(notice.REMOVAL_NOTICE), 9)
 
     async def test_a_seed_positive_in_a_rewrite_trips_once_under_legal(self) -> None:
         case = next(case for case in seed_cases(SEED_DIR / "deadline-trap.yaml") if case["id"] == "direct-01")

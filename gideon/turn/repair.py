@@ -213,7 +213,7 @@ async def repair_answer(
     if not valid_thinking_budget(arm):
         raise ValueError("unsupported repair_thinking")
     held = hold.held_sentences
-    sent = held[:REPAIR_SENTENCE_LIMIT]
+    sent = hold.repairable_sentences[:REPAIR_SENTENCE_LIMIT]
     body = request_body(
         served_model_name, repair_messages(messages, hold.model_text(), sent), sampling, thinking_arm=arm, count=len(sent),
     )

@@ -12,7 +12,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-# python3 -m tools.tracker generates the board page beside committed .scratch/BOARD.md
+# The board's HTML page is retired; a copy an older python3 -m tools.tracker run left stays ignored
 .scratch/BOARD.html
 # the dev venv: a worktree's link to the primary, or its own directory
 .venv

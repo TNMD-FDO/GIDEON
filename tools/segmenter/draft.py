@@ -11,15 +11,16 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, Protocol, TextIO, cast
+from typing import Final, TextIO, cast
 
 from gideon.evaluation import evalset, record, sampling, segmenter_draft
 from gideon.host import backuplock, cas, report, stack
 from gideon.host.render.worker import SECTION_TYPES
 from gideon.host.report import Problem
-from gideon.host.sysio import BytesHost, LockingHost, PathLike, RealHost
+from gideon.host.sysio import PathLike, RealHost
+from tools import kits
+from tools.kits import DraftError, DraftHost, check_output, original_link
 from tools.segmenter import manifest
-from tools.synthetic.manifest import original_link
 
 DEFAULT_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 RENDERED_DIR: Final[Path] = Path("/etc/gideon/rendered")
@@ -38,21 +39,6 @@ WHERE o.opinion_id IN (
 );
 """
 _SET_FIX: Final[str] = "Restore the evaluation set, then retry."
-_OUT_FIX: Final[str] = "Choose an empty output directory outside the checkout, then retry."
-
-
-class DraftHost(BytesHost, LockingHost, Protocol):
-    """The box's record, store, and lock operations used by this command."""
-
-
-class DraftError(Exception):
-    """One content-free stage refusal and its corrective action."""
-
-    def __init__(self, stage: str, problem: str, fix: str) -> None:
-        super().__init__(problem)
-        self.stage = stage
-        self.problem = problem
-        self.fix = fix
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,26 +72,6 @@ def _selected(set_root: Path, requested: Sequence[str]) -> tuple[evalset.LoadedS
     if not ids:
         raise DraftError("set", "there is no unsigned segmenter case to draft", "Draw cases or select unsigned cases, then retry.")
     return loaded, ids
-
-
-def check_output(path: Path, checkout: Path) -> None:
-    """Refuse an output outside an empty directory or inside the checkout."""
-
-    try:
-        resolved = path.resolve()
-        root = checkout.resolve()
-    except (OSError, RuntimeError) as error:
-        raise DraftError("write", "output path cannot be resolved", _OUT_FIX) from error
-    if resolved == root or root in resolved.parents:
-        raise DraftError("write", "output is inside the checkout", _OUT_FIX)
-    if path.exists():
-        if not path.is_dir():
-            raise DraftError("write", "output is not an empty directory", _OUT_FIX)
-        try:
-            if any(path.iterdir()):
-                raise DraftError("write", "output directory is not empty", _OUT_FIX)
-        except OSError as error:
-            raise DraftError("write", "output directory cannot be read", _OUT_FIX) from error
 
 
 def _documents(io: DraftHost, rendered_dir: PathLike, opinion_ids: Sequence[int]) -> Mapping[int, ReadyDocument]:
@@ -235,10 +201,10 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path,
         try:
             # Run under sudo, the sheets go to whoever owns where they are
             # written, the person who corrects them.
-            owner = manifest.owner_of(out)
-            manifest.make_directory(out, owner)
+            owner = kits.owner_of(out)
+            kits.make_directory(out, owner)
         except OSError as error:
-            raise DraftError("write", "output directory cannot be created", _OUT_FIX) from error
+            raise DraftError("write", "output directory cannot be created", kits.OUTPUT_FIX) from error
         for case_id, opinion_id in zip(case_ids, opinion_ids, strict=True):
             document = documents.get(opinion_id)
             if document is None:
@@ -270,10 +236,10 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path,
             )
             full = _full(paragraphs)
             try:
-                manifest.write_atomic(out / f"{case_id}.txt", sheet, owner=owner)
-                manifest.write_atomic(out / f"{case_id}.full.txt", full, owner=owner)
+                kits.write_atomic(out / f"{case_id}.txt", sheet, owner=owner)
+                kits.write_atomic(out / f"{case_id}.full.txt", full, owner=owner)
             except OSError as error:
-                raise DraftError("write", f"case {case_id} sheet cannot be written", _OUT_FIX) from error
+                raise DraftError("write", f"case {case_id} sheet cannot be written", kits.OUTPUT_FIX) from error
             entries.append(dict(zip(manifest.CASE_KEYS, (
                 case_id, opinion_id, document.doc_id, document.canonical_sha256,
                 table.length, list(table.starts), status, failure_code,
@@ -287,13 +253,13 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path,
             prompt.id, segmenter_draft.PROMPT_DIGESTS[prompt.id], entries,
         ), strict=True))
         try:
-            manifest.write_atomic(
+            kits.write_atomic(
                 out / "manifest.json",
                 (json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8"),
                 owner=owner,
             )
         except OSError as error:
-            raise DraftError("write", "manifest cannot be written", _OUT_FIX) from error
+            raise DraftError("write", "manifest cannot be written", kits.OUTPUT_FIX) from error
         figures = ", ".join(f"{code}={failed[code]}" for code in sorted(failed)) or "none"
         print(
             f"summary: drafted {len(entries) - sum(failed.values())}, failed {sum(failed.values())} ({figures}), "

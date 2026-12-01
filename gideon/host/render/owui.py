@@ -7,7 +7,7 @@ engine.
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from string import Template
@@ -18,7 +18,7 @@ import yaml  # type: ignore[import-untyped]
 
 from gideon.host.images import NO_PROXY_LOCAL
 from gideon.host.ldap import bind_identity, filter_value
-from gideon.host.render import Artifact, RenderInputs
+from gideon.host.render import Artifact, RenderInputs, template_text
 from gideon.host.render.api import (
     API_INSTRUCTION_PATH,
     API_SECRET_NAME,
@@ -45,6 +45,12 @@ PERMISSIONS_TEMPLATE: Final = "open-webui/permissions.yaml"
 # one template beside the permission set; the office supplies its name and
 # nothing else.
 GENERAL_TEMPLATE: Final = "open-webui/general.yaml"
+LEGAL_TEMPLATE: Final = "open-webui/legal.yaml"
+LEGAL_PIPE_TEMPLATE: Final = "open-webui/functions/legal_pipe.py"
+# Stored Legal chats and the turn's guardrail record use this id.
+LEGAL_PIPE_ID: Final = "gideon-legal"
+LEGAL_PIPE_NAME: Final = "Legal"
+LEGAL_PIPE_DESCRIPTION: Final = "Streams GIDEON research answers, progress, and source passages into the Legal chat."
 # Effectively permanent: chat rows, URLs, the service's listing, and the
 # default-model value name the frontend's row on this id.
 GENERAL_MODEL_ID: Final = "gideon-general"
@@ -186,6 +192,14 @@ GENERAL_CAPABILITIES: Final[Mapping[str, bool]] = {
     "terminal": False,
 }
 
+# File Upload waits for Ingestion GA, and File Context stays off because the
+# service assembles its own research context. Web search belongs to General.
+# Built-in tools and terminal require tool calls the engine cannot parse.
+# Memory would inject prior chat content. Vision, code execution, and image
+# generation are outside the text-only research service's capabilities
+# (exempt: policy toggles).
+LEGAL_CAPABILITIES: Final[Mapping[str, bool]] = dict.fromkeys(GENERAL_CAPABILITIES, False)
+
 # No suggestion cards on General's new-chat screen (exempt: policy toggles).
 # The record is the one lever: at boot the pinned frontend replaces an empty
 # DEFAULT_PROMPT_SUGGESTIONS with its stock six. The screen uses that list only
@@ -203,7 +217,7 @@ GENERAL_SUGGESTION_PROMPTS: Final[tuple[Mapping[str, str], ...]] = ()
 # other gated paths sit behind capabilities that are off.
 GENERAL_FUNCTION_CALLING: Final[str] = "legacy"
 
-# Model sync forms carry these row fields. The server
+# Model and Function sync forms carry these row fields. The server
 # replaces the owner with the syncing admin's id and the update time with its
 # clock, while it stores the creation time verbatim. Shared placeholders keep
 # both deterministic.
@@ -231,6 +245,14 @@ class GeneralTexts:
     name: str
     description: str
     system_prompt: str
+
+
+@dataclass(frozen=True, slots=True)
+class LegalTexts:
+    """The release name and description for the Legal model record."""
+
+    name: str
+    description: str
 
 
 def permission_tree(inputs: RenderInputs) -> dict[str, dict[str, bool]]:
@@ -261,53 +283,64 @@ def permission_tree(inputs: RenderInputs) -> dict[str, dict[str, bool]]:
     return tree
 
 
-_GENERAL_TEXT_FIELDS: Final[tuple[str, ...]] = ("name", "description", "system_prompt")
+def _release_texts(
+    inputs: RenderInputs, template: str, fields: tuple[str, ...]
+) -> dict[str, str]:
+    """Parse the release texts before substituting the office name.
 
-
-def _general_error(leaf: str, detail: str) -> ValueError:
-    return ValueError(f"Render template {GENERAL_TEMPLATE} leaf {leaf} {detail}.")
-
-
-def general_texts(inputs: RenderInputs) -> GeneralTexts:
-    """Load General's three release texts with the office's name filled in.
-
-    The document is parsed first and each leaf substituted afterwards, so an
-    office name carrying YAML punctuation cannot break the document.  The one
-    placeholder is ``$office_name`` and a literal dollar sign is written
-    ``$$`` (``string.Template``'s own rules); the frontend's ``{{VARIABLE}}``
-    substitution is never used in these texts; the tests hold the template to
-    this rule because the frontend applies its own variable substitution.
+    This keeps punctuation in the office name from affecting YAML parsing.
+    Release texts use ``$office_name`` and escape literal dollars as ``$$``.
+    Double-brace variables are reserved for the frontend, which substitutes
+    them at request time and leaves an unresolved one empty, so the tests hold
+    each template free of them.
     """
 
+    def leaf_error(leaf: str, detail: str) -> ValueError:
+        return ValueError(f"Render template {template} leaf {leaf} {detail}.")
+
     try:
-        source = inputs.templates[GENERAL_TEMPLATE]
+        source = inputs.templates[template]
     except KeyError as exc:
-        raise ValueError(f"Render template {GENERAL_TEMPLATE} is missing.") from exc
+        raise ValueError(f"Render template {template} is missing.") from exc
     try:
         document = yaml.safe_load(source)
     except yaml.YAMLError as exc:
-        raise ValueError(f"Render template {GENERAL_TEMPLATE} is invalid: {exc}") from exc
+        raise ValueError(f"Render template {template} is invalid: {exc}") from exc
     if not isinstance(document, Mapping):
-        raise TypeError(f"Render template {GENERAL_TEMPLATE} must be a mapping.")
-    for leaf in _GENERAL_TEXT_FIELDS:
+        raise TypeError(f"Render template {template} must be a mapping.")
+    for leaf in fields:
         if leaf not in document:
-            raise _general_error(leaf, "is missing")
+            raise leaf_error(leaf, "is missing")
     for key in document:
-        if key not in _GENERAL_TEXT_FIELDS:
-            raise _general_error(str(key), "is not one of name, description, system_prompt")
+        if key not in fields:
+            raise leaf_error(str(key), f"is not one of {', '.join(fields)}")
     values: dict[str, str] = {}
-    for leaf in _GENERAL_TEXT_FIELDS:
+    for leaf in fields:
         value = document[leaf]
         if not isinstance(value, str) or not value:
-            raise _general_error(leaf, "must be a non-empty string")
+            raise leaf_error(leaf, "must be a non-empty string")
         try:
             values[leaf] = Template(value).substitute(office_name=inputs.site.office.name)
         except (KeyError, ValueError) as exc:
-            raise _general_error(
+            raise leaf_error(
                 leaf,
                 "may carry only the $office_name placeholder; write a literal dollar sign as $$",
             ) from exc
-    return GeneralTexts(**values)
+    return values
+
+
+def general_texts(inputs: RenderInputs) -> GeneralTexts:
+    """Load General's three release texts with the office name filled in."""
+
+    return GeneralTexts(
+        **_release_texts(inputs, GENERAL_TEMPLATE, ("name", "description", "system_prompt"))
+    )
+
+
+def legal_texts(inputs: RenderInputs) -> LegalTexts:
+    """Load Legal's two release texts with the office name filled in."""
+
+    return LegalTexts(**_release_texts(inputs, LEGAL_TEMPLATE, ("name", "description")))
 
 
 def general_instruction_text(inputs: RenderInputs) -> str:
@@ -481,6 +514,10 @@ def owui_environment(
                 # the frontend next starts, which apply causes only when a
                 # frontend-owned file changed.
                 "DEFAULT_MODELS": GENERAL_MODEL_ID,
+                # The pinned frontend sorts the listing only when this list is
+                # non-empty, so the rendered order puts General first for every
+                # role (exempt: policy toggles).
+                "MODEL_ORDER_LIST": model_order_list(),
             }
         )
     if searching:
@@ -584,19 +621,26 @@ def owui_environment(
 
 
 def public_read_grant(model_id: str) -> Mapping[str, object]:
-    """Build the frontend's public-to-verified-users grant for one model.
+    """Give every verified user read access to a model.
 
-    The principal, principal id, and permission triple gives authenticated
-    users visibility. The sync form also requires an id, resource type, resource
-    id, and creation time, which the server discards.
+    The ``user`` principal with the ``*`` id is the frontend's form for every
+    authenticated account.
     """
+
+    return model_read_grant(model_id, principal_type="user", principal_id="*")
+
+
+def model_read_grant(
+    model_id: str, *, principal_type: str, principal_id: str
+) -> Mapping[str, object]:
+    """Build a read grant with the placeholder fields the sync form requires."""
 
     return {
         "id": MODEL_GRANT_ID,
         "resource_type": MODEL_GRANT_RESOURCE_TYPE,
         "resource_id": model_id,
-        "principal_type": "user",
-        "principal_id": "*",
+        "principal_type": principal_type,
+        "principal_id": principal_id,
         "permission": "read",
         "created_at": MODEL_GRANT_CREATED_AT,
     }
@@ -626,6 +670,51 @@ def general_preset_record(inputs: RenderInputs) -> Mapping[str, object]:
         "updated_at": SYNC_ROW_UPDATED_AT,
         "created_at": SYNC_ROW_CREATED_AT,
     }
+
+
+def legal_preset_record(inputs: RenderInputs) -> Mapping[str, object]:
+    """Build the baseless model record on the Legal Pipe's own id."""
+
+    texts = legal_texts(inputs)
+    return {
+        "id": LEGAL_PIPE_ID,
+        "user_id": SYNC_ROW_USER_ID,
+        "base_model_id": None,
+        "name": texts.name,
+        "params": {},
+        "meta": {
+            "description": texts.description,
+            "capabilities": dict(LEGAL_CAPABILITIES),
+            "suggestion_prompts": [],
+            # An explicit empty list clears a live attachment even if sync merges meta.
+            "filterIds": [],
+        },
+        "access_grants": [
+            {"principal_type": "group", "group": name, "permission": "read"}
+            for name in (group_name(inputs.site.auth.ldap.users_group), SERVICE_GROUP)
+        ],
+        "is_active": True,
+        "updated_at": SYNC_ROW_UPDATED_AT,
+        "created_at": SYNC_ROW_CREATED_AT,
+    }
+
+
+_MODEL_RECORDS: Final[Mapping[str, Callable[[RenderInputs], Mapping[str, object]]]] = {
+    GENERAL_MODEL_ID: general_preset_record,
+    LEGAL_PIPE_ID: legal_preset_record,
+}
+
+
+def model_record_ids() -> tuple[str, ...]:
+    """Return the manifest's model IDs in registry order."""
+
+    return tuple(_MODEL_RECORDS)
+
+
+def model_order_list() -> str:
+    """Encode the manifest's model order as the compact JSON the frontend reads."""
+
+    return json.dumps(model_record_ids(), separators=(",", ":"))
 
 
 def owui_secret_names(
@@ -726,12 +815,37 @@ def _manifest_group(name: str, membership: str, permissions: Mapping[str, Mappin
     }
 
 
+def _legal_pipe_function(inputs: RenderInputs) -> Mapping[str, object]:
+    """Compile the Legal Pipe and build its Functions sync row."""
+
+    content = template_text(inputs, LEGAL_PIPE_TEMPLATE)
+    try:
+        compile(content, LEGAL_PIPE_TEMPLATE, "exec")
+    except SyntaxError as exc:
+        line = exc.lineno if exc.lineno is not None else "unknown"
+        raise ValueError(
+            f"Render template {LEGAL_PIPE_TEMPLATE} has a syntax error on line {line}: {exc.msg}."
+        ) from exc
+    return {
+        "id": LEGAL_PIPE_ID,
+        "user_id": SYNC_ROW_USER_ID,
+        "name": LEGAL_PIPE_NAME,
+        "type": "pipe",
+        "content": content,
+        "meta": {"description": LEGAL_PIPE_DESCRIPTION},
+        "valves": {},
+        "is_active": True,
+        "is_global": False,
+        "updated_at": SYNC_ROW_UPDATED_AT,
+        "created_at": SYNC_ROW_CREATED_AT,
+    }
+
+
 class ApplyManifestArtifact(Artifact):
     """Render the desired Open WebUI groups, identities, and sync sets.
 
-    The model set holds General's baseless record on a GPU host. The empty
-    functions key remains so the desired-state sync removes old or hand-added
-    Functions on every host.
+    A GPU host carries General's and Legal's baseless model records and the Legal Pipe.
+    A no-GPU host carries empty model and Function sets for desired-state sync.
     """
 
     name = "open-webui-manifest"
@@ -739,6 +853,8 @@ class ApplyManifestArtifact(Artifact):
     template_paths = (
         PERMISSIONS_TEMPLATE,
         GENERAL_TEMPLATE,
+        LEGAL_TEMPLATE,
+        LEGAL_PIPE_TEMPLATE,
     )
 
     def emit(self, inputs: RenderInputs) -> str:
@@ -773,12 +889,8 @@ class ApplyManifestArtifact(Artifact):
         document: Mapping[str, Any] = {
             "groups": groups,
             "identities": identities,
-            "functions": [],
-            "models": (
-                []
-                if inputs.no_gpu
-                else [general_preset_record(inputs)]
-            ),
+            "functions": [_legal_pipe_function(inputs)] if api_enabled(inputs.no_gpu) else [],
+            "models": [] if inputs.no_gpu else [build(inputs) for build in _MODEL_RECORDS.values()],
         }
         return dump(document)
 

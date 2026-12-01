@@ -13,20 +13,12 @@ from typing import Final, TextIO
 
 from gideon.evaluation import evalset, segmenter_draft, segmenter_labels
 from gideon.host.render.worker import SECTION_TYPES
+from tools import kits
+from tools.kits import IntakeError
 from tools.segmenter import manifest
 
 # The number leads the line; whatever an editor did to the text after it is ignored.
 _PARAGRAPH_LINE: Final[re.Pattern[str]] = re.compile(r"([0-9]{4,})(?:\s(.*))?")
-
-
-class IntakeError(Exception):
-    """A content-free, located refusal and its fix."""
-
-    def __init__(self, stage: str, problem: str, fix: str) -> None:
-        super().__init__(problem)
-        self.stage = stage
-        self.problem = problem
-        self.fix = fix
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,24 +47,27 @@ def _manifest_problem() -> IntakeError:
     return IntakeError("manifest", "manifest shape is invalid", "Use a manifest from segmenter draft, then retry.")
 
 
-def _hex(value: object) -> bool:
-    return isinstance(value, str) and evalset.SHA256_PATTERN.fullmatch(value) is not None
+def _manifest_unreadable() -> IntakeError:
+    return IntakeError("manifest", "manifest cannot be read", "Provide a readable segmenter draft manifest, then retry.")
 
 
 def _load_manifest(path: Path) -> Manifest:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError) as error:
-        raise IntakeError("manifest", "manifest cannot be read", "Provide a readable segmenter draft manifest, then retry.") from error
-    if not isinstance(value, dict) or tuple(value) != manifest.MANIFEST_KEYS:
-        raise _manifest_problem()
+    value = kits.read_manifest(
+        path,
+        keys=manifest.MANIFEST_KEYS,
+        format_field="format",
+        format_value=manifest.MANIFEST_FORMAT,
+        unreadable=_manifest_unreadable,
+        not_json=_manifest_unreadable,
+        unsupported_format=_manifest_problem,
+        invalid_shape=_manifest_problem,
+    )
     set_root, digest, prompt, prompt_digest, raw_cases = (
         value["set_root"], value["set_digest"], value["prompt"], value["prompt_digest"], value["cases"],
     )
     if (
-        type(value["format"]) is not int or value["format"] != manifest.MANIFEST_FORMAT
-        or not isinstance(set_root, str) or not Path(set_root).is_absolute()
-        or not _hex(digest) or not isinstance(prompt, str)
+        not isinstance(set_root, str) or not Path(set_root).is_absolute()
+        or not kits.is_hex(digest) or not isinstance(prompt, str)
         or prompt not in segmenter_draft.PROMPTS
         or prompt_digest != segmenter_draft.PROMPT_DIGESTS[prompt]
         or not isinstance(raw_cases, list) or not raw_cases
@@ -87,7 +82,7 @@ def _load_manifest(path: Path) -> Manifest:
     for relative_path, pin in raw_pins.items():
         if (
             not isinstance(pin, list) or len(pin) != 2
-            or type(pin[0]) is not int or pin[0] <= 0 or not _hex(pin[1])
+            or type(pin[0]) is not int or pin[0] <= 0 or not kits.is_hex(pin[1])
         ):
             raise _manifest_problem()
         slice_pins[relative_path] = (pin[0], pin[1])
@@ -101,7 +96,7 @@ def _load_manifest(path: Path) -> Manifest:
         if (
             not isinstance(case_id, str) or evalset.SEGMENTER_ID_PATTERN.fullmatch(case_id) is None
             or case_id in seen or type(raw["opinion_id"]) is not int or raw["opinion_id"] <= 0
-            or not _hex(raw["doc_id"]) or not _hex(raw["sha256"])
+            or not kits.is_hex(raw["doc_id"]) or not kits.is_hex(raw["sha256"])
             or type(raw["length"]) is not int or raw["length"] <= 0
             or not isinstance(starts, list) or not starts
             or any(type(start) is not int or start < 0 or start >= raw["length"] for start in starts)
@@ -109,7 +104,7 @@ def _load_manifest(path: Path) -> Manifest:
             or raw["status"] not in ("drafted", "failed")
             or (raw["status"] == "drafted" and raw["failure_code"] is not None)
             or (raw["status"] == "failed" and not isinstance(raw["failure_code"], str))
-            or not _hex(raw["sheet_sha256"])
+            or not kits.is_hex(raw["sheet_sha256"])
         ):
             raise _manifest_problem()
         seen.add(case_id)
@@ -245,7 +240,7 @@ def intake(manifest_path: Path, sheets: Path, *, signer: str, on: str,
     payload = existing + added
     if not dry_run:
         try:
-            manifest.write_atomic(path, payload)
+            kits.write_atomic(path, payload)
         except OSError as error:
             raise IntakeError("write", "labels cannot be appended", "Use a writable set directory, then retry.") from error
     for label in labels:

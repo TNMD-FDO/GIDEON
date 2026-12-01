@@ -18,7 +18,7 @@ import os
 import socket
 import ssl
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Final, cast
 from urllib.parse import quote, urlsplit
@@ -34,12 +34,18 @@ from gideon.host.render.owui import (
     BREAK_GLASS,
     EVAL_IDENTITY,
     EVAL_PASSWORD_SECRET,
+    GENERAL_MODEL_ID,
+    model_read_grant,
 )
 from gideon.host.secrets import SecretReadResult, read_secret, secret_path, write_secret
 from gideon.host.sysio import Host, PathLike
 
 _DEFAULT_TIMEOUT: Final[float] = 15.0
 _READY_SLEEP_SECONDS: Final[float] = 5.0
+# exempt: operational starting bounds on a converge's wait, no product figure.
+_LIVE_MODELS_DEADLINE_SECONDS: Final[float] = 60.0
+# Keep the spacing above the frontend's one-second discovery cache.
+_LIVE_MODELS_SLEEP_SECONDS: Final[float] = 2.0
 _RETRY_FIX: Final[str] = "Check Open WebUI availability, then retry."
 _VALID_ROLES: Final[frozenset[str]] = frozenset({"admin", "user", "pending"})
 _FUNCTIONS_PATH: Final[str] = "/api/v1/functions/"
@@ -55,6 +61,7 @@ _BASE_MODELS_PATH: Final[str] = "/api/v1/models/base"
 # live for every path only after one read of it; before that read, an API-path
 # managed turn still sees the stale record.
 _LIVE_MODELS_PATH: Final[str] = "/api/models"
+_EVAL_API_KEY_SECRET: Final[str] = "gideon_eval_api_key"
 _KNOWLEDGE_PATH: Final[str] = "/api/v1/knowledge/"
 _MANIFEST_FIX: Final[str] = "Correct /etc/gideon/rendered/open-webui/manifest.yaml, then retry."
 
@@ -848,6 +855,69 @@ def _manifest_payload(
     return tuple(cast(Mapping[str, object], item) for item in value)
 
 
+def _model_label(model: Mapping[str, object]) -> str:
+    identifier = model.get("id")
+    return identifier if isinstance(identifier, str) else "unknown"
+
+
+def _is_named_grant(grant: object) -> bool:
+    """A grant that names a group instead of carrying the group's id."""
+
+    return (
+        isinstance(grant, Mapping)
+        and "principal_id" not in grant
+        and grant.get("principal_type") == "group"
+    )
+
+
+def _named_grants(model: Mapping[str, object]) -> list[Mapping[str, object]]:
+    grants = model.get("access_grants")
+    if not isinstance(grants, list):
+        return []
+    return [cast(Mapping[str, object], grant) for grant in grants if _is_named_grant(grant)]
+
+
+def _check_named_grants(
+    models: Sequence[Mapping[str, object]], group_names: Collection[str]
+) -> None:
+    """Refuse a named grant before any request, so no group changes first.
+
+    A grant names a group by its manifest name because the frontend assigns
+    group ids; a name the manifest's groups do not hold would otherwise be
+    found only after the groups had converged, the omitted one deleted.
+    """
+
+    for model in models:
+        label = _model_label(model)
+        for grant in _named_grants(model):
+            name = grant.get("group")
+            if not isinstance(name, str) or name not in group_names:
+                raise OwuiError(f"Model {label} field access_grants names an unknown group.", _MANIFEST_FIX)
+            if grant.get("permission") != "read":
+                raise OwuiError(f"Model {label} field access_grants requires read for a group name.", _MANIFEST_FIX)
+
+
+def _resolve_model_grants(
+    model: Mapping[str, object], groups_by_name: Mapping[str, Group]
+) -> Mapping[str, object]:
+    """Resolve checked group names to the frontend's current group ids."""
+
+    if not _named_grants(model):
+        return model
+    label = _model_label(model)
+    resolved: list[object] = []
+    for grant in cast(list[object], model["access_grants"]):
+        if not _is_named_grant(grant):
+            resolved.append(grant)
+            continue
+        name = cast(Mapping[str, object], grant).get("group")
+        group = groups_by_name.get(name) if isinstance(name, str) else None
+        if group is None:
+            raise OwuiError(f"Model {label} field access_grants names an unknown group.", _MANIFEST_FIX)
+        resolved.append(model_read_grant(label, principal_type="group", principal_id=group.id))
+    return {**model, "access_grants": resolved}
+
+
 def _permissions_match(
     desired: Mapping[str, object], observed: Mapping[str, object]
 ) -> bool:
@@ -905,6 +975,22 @@ def _listed_models(client: Client) -> tuple[Mapping[str, object], ...]:
     )
 
 
+def _live_model_entries(client: Client) -> Iterator[tuple[str, Mapping[str, object]]]:
+    """Read the signed-in listing and yield each entry with its validated id."""
+
+    path = _LIVE_MODELS_PATH
+    body = _as_mapping(_require_success(client.request("GET", path), path), path)
+    for value in _as_list(body.get("data"), path):
+        entry = _as_mapping(value, path)
+        yield _required_text(entry, "id", path), entry
+
+
+def list_live_model_ids(client: Client) -> tuple[str, ...]:
+    """The ids in the live listing visible to this signed-in client."""
+
+    return tuple(identifier for identifier, _ in _live_model_entries(client))
+
+
 def _live_attachment_difference(
     desired: Mapping[str, object], live: Mapping[str, object]
 ) -> str | None:
@@ -935,13 +1021,8 @@ def _refresh_live_models(client: Client, desired_by_id: Mapping[str, Mapping[str
     answers — is verify's concern, not this read's.
     """
 
-    body = _as_mapping(
-        _require_success(client.request("GET", _LIVE_MODELS_PATH), _LIVE_MODELS_PATH),
-        _LIVE_MODELS_PATH,
-    )
-    for value in _as_list(body.get("data"), _LIVE_MODELS_PATH):
-        entry = _as_mapping(value, _LIVE_MODELS_PATH)
-        desired = desired_by_id.get(_required_text(entry, "id", _LIVE_MODELS_PATH))
+    for identifier, entry in _live_model_entries(client):
+        desired = desired_by_id.get(identifier)
         if desired is None:
             continue
         difference = _live_attachment_difference(desired, entry)
@@ -1226,6 +1307,88 @@ def _ensure_key(
     return minted, replace(report, minted=report.minted + (key_secret,))
 
 
+@dataclass(frozen=True, slots=True)
+class LiveModelsResult:
+    """The outcome of checking for General in the live model listing."""
+
+    required: bool
+    ok: bool
+    model_id: str | None = None
+    readings: int = 0
+    problem: str | None = None
+    fix: str = ""
+
+    def success_clause(self) -> str:
+        """The verify row's clause for a required listing that passed."""
+
+        if not self.ok or not self.required:
+            return ""
+        return f", {self.model_id} appeared in the Open WebUI live model listing on reading {self.readings}"
+
+
+def verify_live_models(
+    io: Host,
+    client_factory: Callable[..., Client],
+    manifest: Mapping[str, object],
+    *,
+    sleep: Callable[[float], None],
+    missing_key_fix: str,
+    clock: Callable[[], float] = time.monotonic,
+) -> LiveModelsResult:
+    """If the manifest has General, wait for the eval identity's listing to show it."""
+
+    try:
+        models = _manifest_payload(manifest, "models")
+        model_ids = _payload_ids(models, "models")
+    except OwuiError as exc:
+        return LiveModelsResult(False, False, problem=f"manifest: {exc.problem}", fix=exc.fix)
+    if GENERAL_MODEL_ID not in model_ids:
+        return LiveModelsResult(False, True)
+
+    result = LiveModelsResult(True, False, GENERAL_MODEL_ID)
+    secret = read_secret(io, _EVAL_API_KEY_SECRET)
+    if secret.missing:
+        return replace(result, problem=secret.problem, fix=missing_key_fix)
+    key = secret.value
+    # A minted bearer key must fit on one header line.
+    if not key or not key.isascii() or not key.isprintable() or " " in key:
+        error = _secret_failure(secret, _EVAL_API_KEY_SECRET)
+        return replace(result, problem=error.problem, fix=error.fix)
+
+    client = client_factory(api_key=key)
+    deadline = clock() + _LIVE_MODELS_DEADLINE_SECONDS
+    readings = 0
+    last_problem = None
+    while True:
+        readings += 1
+        try:
+            listed_ids = list_live_model_ids(client)
+        except OwuiError as exc:
+            last_problem = exc.problem
+        except (OSError, http.client.HTTPException):
+            last_problem = f"Open WebUI request failed for {_LIVE_MODELS_PATH}."
+        else:
+            if GENERAL_MODEL_ID in listed_ids:
+                return replace(result, ok=True, readings=readings)
+            last_problem = None
+
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleep(min(_LIVE_MODELS_SLEEP_SECONDS, remaining))
+        if clock() >= deadline:
+            break
+
+    reading_word = "reading" if readings == 1 else "readings"
+    problem = (
+        f"Open WebUI live model listing {_LIVE_MODELS_PATH} did not show "
+        f"{GENERAL_MODEL_ID} after {readings} {reading_word}."
+    )
+    if last_problem:
+        problem = f"{problem} {last_problem}"
+    return replace(result, readings=readings, problem=problem)
+
+
 def bootstrap(
     io: Host,
     client_factory: Callable[..., Client],
@@ -1236,12 +1399,14 @@ def bootstrap(
 ) -> BootstrapReport:
     """Push the rendered manifest and machine identities into Open WebUI.
 
-    Order matters and is fixed: the admin key (so everything else can be
-    called), groups (the eval identity's group must exist before its key can
-    be minted), identities, manifest-owned memberships, the eval key, then the
-    desired-state syncs.  Function rows are read back by id and valves after
-    the Functions sync, model rows are read back by listing and fields, and
-    the live model listing is then read so the frontend's per-worker cache
+    Order matters and is fixed: a model grant naming a group checked against
+    the manifest's groups before any request, the admin key (so everything
+    else can be called), groups, those names resolved to the converged ids,
+    identities, manifest-owned memberships, the eval key, then the desired-state
+    syncs. The eval identity needs its group membership to mint its key.
+    Function rows are read back by id and valves after the Functions sync.
+    Model rows are read back by listing and fields, followed by the live
+    model listing so the frontend's per-worker cache
     holds the pushed records for the next turn on any path. Banner sync runs
     last when the caller supplies an announcement set. ``None`` skips banner
     requests for callers outside the user-facing stack. A second run reports
@@ -1256,6 +1421,10 @@ def bootstrap(
     except OwuiError as exc:
         return replace(report, problem=f"manifest: {exc.problem}", fix=exc.fix)
     desired_by_name = {group.name: group for group in desired_groups}
+    try:
+        _check_named_grants(models, desired_by_name)
+    except OwuiError as exc:
+        return replace(report, problem=f"manifest: {exc.problem}", fix=exc.fix)
 
     admin_key, report = _ensure_key(
         io,
@@ -1298,7 +1467,13 @@ def bootstrap(
             client.delete_group(observed.id)
         except OwuiError as exc:
             return _failure(report, f"remove group {observed.name}", exc, rendered_dir)
+        groups_by_name.pop(observed.name, None)
         report = replace(report, removed_groups=report.removed_groups + (observed.name,))
+
+    try:
+        models = tuple(_resolve_model_grants(model, groups_by_name) for model in models)
+    except OwuiError as exc:
+        return replace(report, problem=f"manifest: {exc.problem}", fix=exc.fix)
 
     # Identities: the eval account exists with role user (the break-glass admin
     # is seeded by the frontend itself at first boot).
@@ -1350,7 +1525,7 @@ def bootstrap(
         step="evaluation API key",
         email=EVAL_IDENTITY.email,
         password_secret=EVAL_PASSWORD_SECRET,
-        key_secret="gideon_eval_api_key",
+        key_secret=_EVAL_API_KEY_SECRET,
         rendered_dir=rendered_dir,
     )
     if eval_key is None:

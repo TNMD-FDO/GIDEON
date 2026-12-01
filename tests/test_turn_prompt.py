@@ -9,9 +9,10 @@ from unittest.mock import patch
 
 from test_turn_citation import fictitious_hit
 from test_turn_history import FIXTURE, fixture_findings
+from test_turn_hold import citation_inputs
 
 from gideon.extraction.contract import OBJECT_TYPES
-from gideon.turn import research
+from gideon.turn import freeform, research
 from gideon.turn.citation import CanonicalSpan, TagReader, TextPiece
 from gideon.turn.history import HistoryEntry, prior_turn_messages
 from gideon.turn.hold import (
@@ -116,7 +117,7 @@ class LegalPrompt(unittest.TestCase):
                     hits.append(replace(fictitious_hit(), number=evidence.number, chunk_id=chunk_id, doc_id=doc_id, span=span))
                 answer: str = case["answer"]
                 reader = TagReader(hits)
-                hold = ParagraphHold[object](hits, user_details=read_user_details(self.question, self.history))
+                hold = ParagraphHold[object](hits, **citation_inputs(read_user_details(self.question, self.history)))
                 hold.feed(reader.feed(answer) + reader.finish())
                 hold.finish()
 
@@ -128,13 +129,48 @@ class LegalPrompt(unittest.TestCase):
                     )
         self.assertEqual(attempt, self.recorded)
 
+    def test_recorded_citation_repair_messages_cover_the_reason_vocabularies(self) -> None:
+        fixture = json.loads(FIXTURE.with_name("repair-prompt.json").read_text(encoding="utf-8"))
+        for name, check, vocabulary in (
+            ("free_citations", "free_citation", freeform.FreeCitationReason),
+            ("nested_citations", "nested_citation", freeform.NestedCitationReason),
+        ):
+            with self.subTest(check=check):
+                record = fixture[name]
+                self.assertCountEqual(record["reasons"], get_args(vocabulary))
+                reader = TagReader((fictitious_hit(),))
+                lines = zip(record["answer"].splitlines(), record["reasons"], strict=True)
+                held = tuple(
+                    CheckedSentence(
+                        Sentence(Position(1, position), reader.feed(text) + reader.finish()),
+                        {check: (CheckFailure(reason, ()),)},
+                        "source_claim" if "[SRC:" in text else "analysis", (), "repair", False, False, None,
+                        reading=freeform.SentenceReading(),
+                    )
+                    for position, (text, reason) in enumerate(lines, 1)
+                )
+
+                self.assertEqual(repair_messages(self.recorded, record["answer"], held), self.recorded + record["added_messages"])
+
+    def test_every_check_reason_has_a_repair_line(self) -> None:
+        # A held sentence carries every check's failures into the repair, a removing check's included.
+        sentence = Sentence(Position(1, 1), (TextPiece("Fictitious lantern sentence."),))
+        for check in CHECKS:
+            for reason in check.reasons:
+                with self.subTest(check=check.id, reason=reason):
+                    held = CheckedSentence(
+                        sentence, {check.id: (CheckFailure(reason, ()),)}, "analysis", (),
+                        "repair", False, False, None, reading=freeform.SentenceReading(),
+                    )
+                    self.assertEqual(len(repair_messages(self.recorded, sentence.text, (held,))), len(self.recorded) + 2)
+
     def test_unsupported_repair_reason_raises_without_model_text(self) -> None:
         sentinel = "Fictitious private repair detail"
         sentence = Sentence(Position(1, 1), (TextPiece(sentinel),))
-        for check, reason in ((CHECKS[0].id, sentinel), (sentinel, "malformed"), ("analysis_rule", "figure")):
+        for check, reason in ((CHECKS[0].id, sentinel), (sentinel, "malformed")):
             held = CheckedSentence(
                 sentence, {check: (CheckFailure(reason, ()),)}, "source_claim", (),
-                "repair", False, False, None,
+                "repair", False, False, None, reading=freeform.SentenceReading(),
             )
             with self.subTest(check=check, reason=reason):
                 with self.assertRaisesRegex(ValueError, "unsupported repair reason at entry 1") as refused:

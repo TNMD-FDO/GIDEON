@@ -7,15 +7,17 @@ no ``test_`` prefix so the hosted pytest run never collects it.  It brings up
 a throwaway Compose project (Postgres, Open WebUI, and a standard-library model
 stub on loopback) in production order — Postgres, ``stores.converge``, then the
 frontend — adds a Function by hand, pushes the rendered example manifest with
-``owui.bootstrap``, and proves the Function is removed and General's single
-baseless row, groups, and keys match. A hand edit of General, an added model,
-and a changed group are restored by the next push; another push changes nothing.
+``owui.bootstrap``, and proves the added Function is removed and the Legal
+Pipe, both baseless model records, groups, and keys match. The live listing shows
+General followed by Legal to the admin, the evaluation identity, and a users-group member.
+A user outside the granted groups sees General alone and gets a model-not-found
+response on a Legal request. The next push restores both hand-edited records and
+the changed group and removes the added model. Another push changes nothing.
 
-It also proves the signed-in environment facts: the rendered ``default_models``
-value and the disabled evaluation arena are visible through session-only config
-routes, survive their panel edits only until the frontend restarts, and return
-to the rendered values after restart. The banner list follows the supplied set
-and starts empty after a restart.
+It also proves that the rendered default model, model order, and disabled arena
+are visible through signed-in config routes and return to their rendered values
+after a frontend restart clears the panel edits. The banner list follows the
+supplied set and starts empty after a restart.
 
 The session reader retains socket access to GIDEON, lacks access to the frontend
 database, creates no large object, and can only set a password that stays expired
@@ -50,7 +52,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stackguard
 
 import gideon.host.secrets as secret_files
-from gideon.host import owui, stores
+from gideon.host import owui, owuiturn, stores
 from gideon.host.announcements import Announcement
 from gideon.host.images import load_image_lock, parse_registry, reference
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
@@ -62,10 +64,12 @@ from gideon.host.render.owui import (
     EVAL_IDENTITY,
     GENERAL_CAPABILITIES,
     GENERAL_MODEL_ID,
+    LEGAL_PIPE_ID,
     SERVICE_GROUP,
+    model_order_list,
 )
 from gideon.host.report import Problem
-from gideon.host.site import load_site
+from gideon.host.site import group_name, load_site
 from gideon.host.sysio import RealHost
 from gideon.improvement import owuifeedback
 from gideon.improvement.feedback import FeedbackReading
@@ -79,6 +83,7 @@ PORT = int(os.environ.get("GIDEON_CONTRACT_PORT", "18081"))
 BASE_URL = f"http://127.0.0.1:{PORT}"
 READY_ATTEMPTS = 90
 HEALTHY_ATTEMPTS = 60
+_MODELS_CONFIG_ROUTE = "/api/v1/configs/models"
 
 HAND_ADDED_FUNCTION = {
     "id": "hand_added",
@@ -137,6 +142,10 @@ class ContractStack:
     def __init__(self, guard: stackguard.LockHandle) -> None:
         self.guard = guard
         self.directory = Path(tempfile.mkdtemp(prefix="gideon-ci-contract-"))
+        self.turn_scripts = self.directory / "turns" / "scripts"
+        self.turn_scripts.mkdir(parents=True)
+        self.turn_verdicts = self.directory / "turns" / "verdicts"
+        self.turn_verdicts.mkdir()
         self.secrets = self.directory / "secrets"
         self.secrets.mkdir(mode=0o700)
         self.site_path = self.directory / "site.yaml"
@@ -177,6 +186,8 @@ class ContractStack:
             f"CONTRACT_PORT={PORT}\n"
             f"ALLOWED_ENDPOINTS={','.join(ALLOWED_ENDPOINTS)}\n"
             f"DEFAULT_MODELS={GENERAL_MODEL_ID}\n"
+            f"MODEL_ORDER_LIST={model_order_list()}\n"
+            "CONTRACT_API_KEY=contract-test-key\n"
             "STUB_MODE=ok\n"
             f"STUB_MODEL_ID={stub_model_id()}\n"
         )
@@ -228,7 +239,9 @@ def client_factory(*, api_key: str | None = None, token: str | None = None) -> o
     return owui.Client(BASE_URL, api_key=api_key, token=token)
 
 
-class ApplyManifestContract(unittest.TestCase):
+class FrontendContract(unittest.TestCase):
+    """Share the throwaway stack lifecycle and session helpers."""
+
     guard: stackguard.LockHandle
     stack: ContractStack
     original_secrets_dir: Path
@@ -272,77 +285,95 @@ class ApplyManifestContract(unittest.TestCase):
         finally:
             cls.guard.release()
 
-    def manifest(self) -> dict[str, object]:
+    @staticmethod
+    def manifest() -> dict[str, object]:
         document = owui.load_manifest(ContractHost(), MANIFEST)
         return dict(document)
 
     def admin_session(self) -> owui.Client:
-        token = client_factory().signin(BREAK_GLASS.email, self.stack.passwords["gideon_admin_password"])
+        token = owuiturn.signin(client_factory, BREAK_GLASS.email, self.stack.passwords["gideon_admin_password"])
         return client_factory(token=token)
 
-    def _assert_manifest_model_state(self, admin: owui.Client, admin_id: str) -> None:
-        """Hold General's baseless row and the empty preset listing to the manifest."""
 
-        rendered_models = self.manifest()["models"]
-        assert isinstance(rendered_models, list)
-        self.assertEqual(len(rendered_models), 1)
-        rendered_general = rendered_models[0]
-        assert isinstance(rendered_general, dict)
-        self.assertEqual(rendered_general["id"], GENERAL_MODEL_ID)
-        self.assertIsNone(rendered_general["base_model_id"])
-
+class ApplyManifestContract(FrontendContract):
+    def _base_models(self, admin: owui.Client) -> dict[str, dict[str, Any]]:
         base = admin.request("GET", "/api/v1/models/base")
         self.assertEqual(base.status, 200, base.body)
         assert isinstance(base.body, list)
-        self.assertEqual(len(base.body), 1)
-        general = base.body[0]
-        assert isinstance(general, dict)
-        self.assertEqual(general["id"], GENERAL_MODEL_ID)
-        self.assertEqual(general["name"], rendered_general["name"])
-        self.assertIsNone(general["base_model_id"])
-        self.assertTrue(general["is_active"])
-        self.assertEqual(general["params"], rendered_general["params"])
-        meta = general["meta"]
-        rendered_meta = rendered_general["meta"]
-        assert isinstance(meta, dict) and isinstance(rendered_meta, dict)
-        self.assertEqual(meta["description"], rendered_meta["description"])
-        self.assertEqual(meta["capabilities"], dict(GENERAL_CAPABILITIES))
-        self.assertEqual(meta["suggestion_prompts"], rendered_meta["suggestion_prompts"])
-        self.assertEqual(meta["filterIds"], rendered_meta["filterIds"])
-        self.assertEqual(meta["filterIds"], [])
-        self.assertTrue(
-            all(
-                value is None
-                for key, value in meta.items()
-                if key not in {"description", "capabilities", "suggestion_prompts", "filterIds"}
-            )
-        )
-        grants = general["access_grants"]
-        assert isinstance(grants, list)
-        self.assertEqual(len(grants), 1)
-        grant = grants[0]
-        assert isinstance(grant, dict)
-        self.assertEqual(
-            (grant["principal_type"], grant["principal_id"], grant["permission"]),
-            ("user", "*", "read"),
-        )
-        self.assertEqual((grant["resource_type"], grant["resource_id"]), ("model", GENERAL_MODEL_ID))
-        self.assertEqual(general["user_id"], admin_id)
+        rows = {row["id"]: row for row in base.body}
+        self.assertEqual(len(rows), len(base.body), "Duplicate model IDs in the base listing.")
+        return rows
+
+    def _assert_manifest_model_state(
+        self, admin: owui.Client, admin_id: str, users_group_name: str
+    ) -> None:
+        """Hold both discovered model records and the empty preset listing to the manifest."""
+
+        rendered_models = self.manifest()["models"]
+        assert isinstance(rendered_models, list)
+        self.assertCountEqual([row["id"] for row in rendered_models], [GENERAL_MODEL_ID, LEGAL_PIPE_ID])
+        observed = self._base_models(admin)
+        self.assertEqual(set(observed), {GENERAL_MODEL_ID, LEGAL_PIPE_ID})
+        groups = {group.name: group for group in admin.groups()}
+        grants_by_model = {
+            GENERAL_MODEL_ID: [("user", "*", "read")],
+            LEGAL_PIPE_ID: [
+                ("group", groups[users_group_name].id, "read"),
+                ("group", groups[SERVICE_GROUP].id, "read"),
+            ],
+        }
+        for rendered in rendered_models:
+            model_id = rendered["id"]
+            with self.subTest(model=model_id):
+                model = observed[model_id]
+                self.assertIsNone(rendered["base_model_id"])
+                self.assertIsNone(model["base_model_id"])
+                self.assertIs(model["is_active"], True)
+                self.assertEqual(model["name"], rendered["name"])
+                self.assertEqual(model["params"], rendered["params"])
+                self.assertEqual(model["user_id"], admin_id)
+                meta = model["meta"]
+                rendered_meta = rendered["meta"]
+                for field in ("description", "capabilities", "suggestion_prompts", "filterIds"):
+                    self.assertEqual(meta[field], rendered_meta[field], f"meta.{field}")
+                self.assertEqual(meta["filterIds"], [])
+                self.assertTrue(all(value is None for key, value in meta.items() if key not in rendered_meta))
+                if model_id == LEGAL_PIPE_ID:
+                    self.assertEqual(meta["capabilities"], {
+                        "builtin_tools": False,
+                        "file_upload": False,
+                        "file_context": False,
+                        "vision": False,
+                        "memory": False,
+                        "code_interpreter": False,
+                        "image_generation": False,
+                        "web_search": False,
+                        "terminal": False,
+                    })
+                grants = model["access_grants"]
+                self.assertCountEqual(
+                    [(grant["principal_type"], grant["principal_id"], grant["permission"]) for grant in grants],
+                    grants_by_model[model_id],
+                )
+                for grant in grants:
+                    self.assertEqual((grant["resource_type"], grant["resource_id"]), ("model", model_id))
 
         presets = admin.request("GET", "/api/v1/models/list?page=1")
         self.assertEqual(presets.status, 200, presets.body)
         assert isinstance(presets.body, dict)
         self.assertEqual(presets.body["items"], [])
 
-        for group in admin.groups():
+        for group in groups.values():
             chat = group.permissions.get("chat")
             self.assertIsInstance(chat, dict)
             assert isinstance(chat, dict)
             self.assertFalse(chat["web_upload"])
             self.assertTrue(chat["rate_response"])
 
-    def _assert_live_model_listing(self, client: owui.Client, *, arena: bool = False) -> None:
-        """Hold the chat-facing listing to General and an optional arena entry."""
+    def _assert_live_model_listing(
+        self, client: owui.Client, expected: list[str], *, arena: bool = False
+    ) -> None:
+        """Check model visibility and order for the signed-in role."""
 
         listing = client.request("GET", "/api/models")
         self.assertEqual(listing.status, 200, listing.body)
@@ -351,26 +382,66 @@ class ApplyManifestContract(unittest.TestCase):
         rows = listing.body["data"]
         self.assertIsInstance(rows, list)
         assert isinstance(rows, list)
-        ids = {
+        ids = [
             row["id"]
             for row in rows
             if isinstance(row, dict) and isinstance(row.get("id"), str)
-        }
-        expected = {GENERAL_MODEL_ID}
+        ]
+        self.assertEqual(len(ids), len(rows))
         if arena:
-            self.assertEqual(len(rows), len(expected) + 1)
-            self.assertEqual(len(ids - expected), 1)
+            self.assertEqual(len(ids), len(expected) + 1)
+            self.assertEqual(ids[:-1], expected)
+            self.assertNotIn(ids[-1], expected)
         else:
             self.assertEqual(ids, expected)
-            self.assertEqual(len(rows), len(expected))
+
+    def _assert_office_model_access(
+        self, admin: owui.Client, users_group: owui.Group, service_group: owui.Group
+    ) -> None:
+        """Prove the users-group grant and the frontend refusal for an ungranted user."""
+
+        for in_users_group, expected in (
+            (True, [GENERAL_MODEL_ID, LEGAL_PIPE_ID]),
+            (False, [GENERAL_MODEL_ID]),
+        ):
+            with self.subTest(in_users_group=in_users_group):
+                name = "fictitious-group-member" if in_users_group else "fictitious-ungrouped-user"
+                password = token_secrets.token_urlsafe(24)
+                user = admin.add_user(name, f"{name}@example.invalid", password, "user")
+                self.assertEqual(user.role, "user")
+                if in_users_group:
+                    admin.add_group_users(users_group.id, [user.id])
+                self.assertEqual(user.id in admin.group_members(users_group.id), in_users_group)
+                self.assertNotIn(user.id, admin.group_members(service_group.id))
+                token = owuiturn.signin(client_factory, user.email, password)
+                client = client_factory(token=token)
+                self._assert_live_model_listing(client, expected)
+                if not in_users_group:
+                    refused = client.request("POST", owuiturn.COMPLETIONS_PATH, {
+                        "model": LEGAL_PIPE_ID,
+                        "messages": [{"role": "user", "content": "A fictitious Legal request."}],
+                        "stream": False,
+                    })
+                    self.assertEqual(refused.status, 400, refused.body)
+                    self.assertEqual(refused.body, {"detail": "Model not found"})
 
     def _assert_manifest_function_state(self, admin: owui.Client) -> None:
-        """Hold the desired and live Function sets empty after each push."""
+        """Hold the live Legal Pipe row and its valves to the manifest."""
 
-        self.assertEqual(self.manifest()["functions"], [])
+        rendered = self.manifest()["functions"]
+        assert isinstance(rendered, list)
+        expected, = rendered
+        assert isinstance(expected, dict)
+        self.assertEqual((expected["id"], expected["type"]), (LEGAL_PIPE_ID, "pipe"))
         listing = admin.request("GET", "/api/v1/functions/")
-        self.assertEqual(listing.status, 200, listing.body)
-        self.assertEqual(listing.body, [])
+        self.assertEqual(listing.status, 200)
+        assert isinstance(listing.body, list)
+        self.assertEqual([row["id"] for row in listing.body], [LEGAL_PIPE_ID])
+        observed = admin.function_by_id(LEGAL_PIPE_ID)
+        self.assertIsNotNone(observed)
+        assert observed is not None
+        difference = owui._function_difference(expected, observed, admin.function_valves(LEGAL_PIPE_ID))
+        self.assertIsNone(difference)
 
     def _assert_banner_list(
         self, response: owui.Response, announcements: tuple[Announcement, ...]
@@ -400,6 +471,9 @@ class ApplyManifestContract(unittest.TestCase):
         return report
 
     def test_hand_added_function_and_model_are_removed_and_restorations_are_idempotent(self) -> None:
+        site = load_site(self.stack.site_path).config
+        assert site is not None
+        users_group_name = group_name(site.auth.ldap.users_group)
         session = self.admin_session()
         created = session.request("POST", "/api/v1/functions/create", HAND_ADDED_FUNCTION)
         self.assertEqual(created.status, 200, created.body)
@@ -408,7 +482,7 @@ class ApplyManifestContract(unittest.TestCase):
 
         first = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
         self.assertTrue(first.ok, first.problem)
-        self.assertEqual(first.created_groups, ("GIDEON-Users", "GIDEON-Admins", SERVICE_GROUP))
+        self.assertEqual(first.created_groups, (users_group_name, "GIDEON-Admins", SERVICE_GROUP))
         self.assertEqual(first.removed_groups, ("stray",))
         self.assertEqual(first.removed_functions, ("hand_added",))
         self.assertEqual(first.minted, ("gideon_admin_api_key", "gideon_eval_api_key"))
@@ -418,27 +492,32 @@ class ApplyManifestContract(unittest.TestCase):
         admin = client_factory(api_key=(self.stack.secrets / "gideon_admin_api_key").read_text().strip())
         self._assert_manifest_function_state(admin)
         groups = {group.name: group for group in admin.groups()}
-        self.assertEqual(set(groups), {"GIDEON-Users", "GIDEON-Admins", SERVICE_GROUP})
+        self.assertEqual(set(groups), {users_group_name, "GIDEON-Admins", SERVICE_GROUP})
 
         def features_of(group: owui.Group) -> Any:
             return group.permissions["features"]
 
         self.assertTrue(features_of(groups[SERVICE_GROUP])["api_keys"])
-        self.assertFalse(features_of(groups["GIDEON-Users"])["api_keys"])
+        self.assertFalse(features_of(groups[users_group_name])["api_keys"])
         self.assertFalse(features_of(groups["GIDEON-Admins"])["api_keys"])
         users = {user.email: user for user in admin.users_all()}
         self.assertEqual(users[EVAL_IDENTITY.email].role, "user")
         self.assertEqual(admin.group_members(groups[SERVICE_GROUP].id), (users[EVAL_IDENTITY.email].id,))
-        self._assert_manifest_model_state(admin, users[BREAK_GLASS.email].id)
+        admin_id = users[BREAK_GLASS.email].id
+        self._assert_manifest_model_state(admin, admin_id, users_group_name)
+        both_models = [GENERAL_MODEL_ID, LEGAL_PIPE_ID]
+        self._assert_live_model_listing(admin, both_models)
 
         # The eval key reaches what it is for and nothing administrative.
         eval_client = client_factory(api_key=(self.stack.secrets / "gideon_eval_api_key").read_text().strip())
-        self._assert_live_model_listing(eval_client)
+        self._assert_live_model_listing(eval_client, both_models)
         self.assertIn(eval_client.request("GET", "/api/v1/users/all").status, (401, 403))
         # The admin model-record route remains admin-only.
         self.assertIn(eval_client.request("GET", "/api/v1/models/base").status, (401, 403))
         # The admin key is bound to the allowlist too.
         self.assertEqual(admin.request("GET", "/api/v1/auths/").status, 403)
+        users_group = groups[users_group_name]
+        self._assert_office_model_access(admin, users_group, groups[SERVICE_GROUP])
 
         # The admin model editor uses full-column update and create routes; use
         # its session, not the API key, for the hand edits.
@@ -468,7 +547,30 @@ class ApplyManifestContract(unittest.TestCase):
         )
         self.assertEqual(edited_general.status, 200, edited_general.body)
 
-        users_group = next(group for group in admin.groups() if group.name == "GIDEON-Users")
+        legal = self._base_models(admin)[LEGAL_PIPE_ID]
+        legal_meta = legal["meta"]
+        edited_legal = session.request(
+            "POST",
+            "/api/v1/models/model/update",
+            {
+                "id": LEGAL_PIPE_ID,
+                "base_model_id": legal["base_model_id"],
+                "name": legal["name"],
+                "meta": {
+                    **legal_meta,
+                    "capabilities": {**legal_meta["capabilities"], "file_upload": True, "file_context": True},
+                },
+                "params": legal["params"],
+                "access_grants": [],
+                "is_active": legal["is_active"],
+            },
+        )
+        self.assertEqual(edited_legal.status, 200, edited_legal.body)
+        edited_row = self._base_models(admin)[LEGAL_PIPE_ID]
+        self.assertIs(edited_row["meta"]["capabilities"]["file_upload"], True)
+        self.assertIs(edited_row["meta"]["capabilities"]["file_context"], True)
+        self.assertEqual(edited_row["access_grants"], [])
+
         permissions = dict(users_group.permissions)
         chat = permissions["chat"]
         assert isinstance(chat, dict)
@@ -497,21 +599,28 @@ class ApplyManifestContract(unittest.TestCase):
 
         second = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
         self.assertTrue(second.ok, second.problem)
-        self.assertEqual(second.updated_groups, ("GIDEON-Users",))
+        self.assertEqual(second.updated_groups, (users_group_name,))
         self.assertEqual(second.removed_models, (old_served_name,))
         self.assertEqual(second.removed_functions, ())
         self._assert_manifest_function_state(admin)
-        self._assert_manifest_model_state(admin, users[BREAK_GLASS.email].id)
+        self._assert_manifest_model_state(admin, admin_id, users_group_name)
 
         third = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
         self.assertTrue(third.ok, third.problem)
         self.assertEqual(third, owui.BootstrapReport())
         self._assert_manifest_function_state(admin)
-        self._assert_manifest_model_state(admin, users[BREAK_GLASS.email].id)
+        self._assert_manifest_model_state(admin, admin_id, users_group_name)
+
+    def _assert_model_order_config(self, admin: owui.Client, expected: list[str]) -> None:
+        config = admin.request("GET", _MODELS_CONFIG_ROUTE)
+        self.assertEqual(config.status, 200, config.body)
+        assert isinstance(config.body, dict)
+        self.assertEqual(config.body["MODEL_ORDER_LIST"], expected)
 
     def test_rendered_environment_facts_return_after_frontend_restart(self) -> None:
         """Restart restores the rendered environment and clears process-local banners."""
 
+        self._bootstrap_banners(())
         admin = self.admin_session()
         config = admin.request("GET", "/api/config")
         self.assertEqual(config.status, 200, config.body)
@@ -523,18 +632,22 @@ class ApplyManifestContract(unittest.TestCase):
         assert isinstance(features, dict)
         self.assertIs(features["enable_message_rating"], True)
 
-        self._assert_live_model_listing(admin)
+        both_models = [GENERAL_MODEL_ID, LEGAL_PIPE_ID]
+        self._assert_model_order_config(admin, both_models)
+        self._assert_live_model_listing(admin, both_models)
 
+        panel_order = [LEGAL_PIPE_ID, GENERAL_MODEL_ID]
         edited_models = admin.request(
             "POST",
-            "/api/v1/configs/models",
+            _MODELS_CONFIG_ROUTE,
             {
                 "DEFAULT_MODELS": "fictitious-panel-default",
                 "DEFAULT_PINNED_MODELS": None,
-                "MODEL_ORDER_LIST": None,
+                "MODEL_ORDER_LIST": panel_order,
             },
         )
         self.assertEqual(edited_models.status, 200, edited_models.body)
+        self._assert_model_order_config(admin, panel_order)
 
         admin_form = admin.request("GET", "/api/v1/auths/admin/config")
         self.assertEqual(admin_form.status, 200, admin_form.body)
@@ -570,9 +683,8 @@ class ApplyManifestContract(unittest.TestCase):
         assert isinstance(arena_config.body, dict)
         self.assertTrue(arena_config.body["ENABLE_EVALUATION_ARENA_MODELS"])
 
-        # The live listing now proves the arena entry appears beside General;
-        # the config read-back is what the restart reverts.
-        self._assert_live_model_listing(admin, arena=True)
+        # The arena entry follows the two models in the panel's order.
+        self._assert_live_model_listing(admin, panel_order, arena=True)
 
         announcements = (_BANNER,)
         raised = self._bootstrap_banners(announcements)
@@ -597,7 +709,8 @@ class ApplyManifestContract(unittest.TestCase):
         self.assertIs(restored_features["enable_calendar"], False)
         self.assertIs(restored_features["enable_channels"], False)
         self.assertIs(restored_features["enable_folders"], True)
-        self._assert_live_model_listing(admin)
+        self._assert_model_order_config(admin, both_models)
+        self._assert_live_model_listing(admin, both_models)
         restored_arena = admin.request("GET", "/api/v1/evaluations/config")
         self.assertEqual(restored_arena.status, 200, restored_arena.body)
         assert isinstance(restored_arena.body, dict)

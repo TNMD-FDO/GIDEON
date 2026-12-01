@@ -45,7 +45,7 @@ class State(StrEnum):
 
 StageWord = Literal[
     "admission", "record", "extraction", "embedding", "fusion", "rerank", "retrieve", "passages", "opinions",
-    "treatment", "canonical", "generate",
+    "treatment", "canonical", "citations", "generate",
 ]
 LegWord = Literal["dense", "lexical", "objects", "controlling"]
 ReasonWord = Literal["generation", "repository", "width", "listing"]

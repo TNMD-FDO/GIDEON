@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Final, TextIO, cast
 
 from gideon.evaluation import evalset
-from tools.segmenter import manifest
+from tools import kits
 from tools.segmenter.manifest import CASE_PATH, IDS_PATH, MIRROR_IDS_PATH
 
 DEFAULT_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
@@ -425,9 +425,9 @@ def draw(stage_root: Path, *, seed: int, out: Path, per_court: int, root: Path, 
     try:
         # Run under sudo, the sample goes to whoever owns where it is written,
         # the person who runs the --write form next.
-        owner = manifest.owner_of(out.parent)
-        manifest.make_directory(out.parent, owner)
-        manifest.write_atomic(out, payload.encode("utf-8"), owner=owner)
+        owner = kits.owner_of(out.parent)
+        kits.make_directory(out.parent, owner)
+        kits.write_atomic(out, payload.encode("utf-8"), owner=owner)
     except OSError as error:
         raise DrawError("write", "sample cannot be written", "Choose a writable --out path, then retry.") from error
     for row in population_rows:
@@ -460,9 +460,9 @@ def _write_successor_sample(
         "supersedes": item.retired,
     }) for item in successors)
     try:
-        owner = manifest.owner_of(out.parent)
-        manifest.make_directory(out.parent, owner)
-        manifest.write_atomic(out, payload.encode("utf-8"), owner=owner)
+        owner = kits.owner_of(out.parent)
+        kits.make_directory(out.parent, owner)
+        kits.write_atomic(out, payload.encode("utf-8"), owner=owner)
     except OSError as error:
         raise DrawError("write", "sample cannot be written", "Choose a writable --out path, then retry.") from error
     for item in successors:
@@ -585,12 +585,12 @@ def _write_successors(
             # Include this attempt in the restore: an OSError can follow the
             # replacement itself during write_atomic's final cleanup.
             replaced.append(path)
-            manifest.write_atomic(path, payload)
+            kits.write_atomic(path, payload)
     except OSError as error:
         restore_failed = False
         for path in reversed(replaced):
             try:
-                manifest.write_atomic(path, previous[path])
+                kits.write_atomic(path, previous[path])
             except OSError:
                 restore_failed = True
         problem = "successor files cannot be restored" if restore_failed else "successor files cannot be written"
@@ -647,12 +647,12 @@ def write(sample_path: Path, *, reviewer: str, on: str, set_root: Path, stdout: 
     ids_bytes = ("\n".join(ids) + "\n").encode("utf-8")
     case_existed = case_path.exists()
     try:
-        manifest.write_atomic(case_path, case_bytes)
-        manifest.write_atomic(ids_path, ids_bytes)
+        kits.write_atomic(case_path, case_bytes)
+        kits.write_atomic(ids_path, ids_bytes)
     except OSError as error:
         try:
             if case_existed:
-                manifest.write_atomic(case_path, b"")
+                kits.write_atomic(case_path, b"")
             else:
                 case_path.unlink(missing_ok=True)
         except OSError:

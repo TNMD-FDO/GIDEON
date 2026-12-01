@@ -1,17 +1,22 @@
 """Classify Legal answer sentences using tags and details from the user's messages."""
 
+from __future__ import annotations
+
 import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from gideon.extraction.contract import ExactObject
 from gideon.extraction.grammar import extract
 from gideon.turn.citation import Piece, TextPiece
 from gideon.turn.history import USER_ROLE, HistoryEntry
 
+if TYPE_CHECKING:
+    from gideon.turn.freeform import SentenceReading
+
 # exempt: a version.
-KIND_RULE: Final = 1
+KIND_RULE: Final = 2
 
 # exempt: the kind rule's closed vocabulary.
 SentenceKind = Literal["source_claim", "user_fact", "analysis"]
@@ -151,7 +156,9 @@ class Classification:
     quote_mark: str | None = field(repr=False)
 
 
-def _fold(text: str) -> str:
+def fold_detail(text: str) -> str:
+    """Fold case, whitespace, and digit grouping for detail matching."""
+
     return _UNGROUP_DIGITS.sub("", " ".join(text.casefold().split()))
 
 
@@ -173,7 +180,7 @@ def _quotation(start: int, end: int, text: str) -> Detail | None:
     if not stripped:
         return None
     start += len(part) - len(part.lstrip())
-    return Detail("quotation", start, start + len(stripped), _fold(stripped))
+    return Detail("quotation", start, start + len(stripped), fold_detail(stripped))
 
 
 def _quotations(text: str, quote_open: bool) -> tuple[list[Detail], bool, str | None]:
@@ -192,9 +199,11 @@ def _quotations(text: str, quote_open: bool) -> tuple[list[Detail], bool, str | 
     return details, quote_open, mark
 
 
-def _citation_form(obj: ExactObject) -> tuple[str, ...]:
+def citation_form(obj: ExactObject) -> tuple[str, ...]:
+    """Return the exact object's canonical form for user-detail matching."""
+
     if obj.key is None:
-        return obj.type, _fold(obj.text)
+        return obj.type, fold_detail(obj.text)
     return obj.type, obj.key.casefold(), *(part.casefold() for part in obj.subsections)
 
 
@@ -220,7 +229,7 @@ def _cases(text: str, case_names: Iterable[str]) -> Iterator[Detail]:
         if not any(_overlaps(span, kept) for kept in spans):
             spans.append(span)
     for start, end in spans:
-        yield Detail("case", start, end, _fold(text[start:end]))
+        yield Detail("case", start, end, fold_detail(text[start:end]))
 
 
 def _figures(text: str, claimed: Iterable[_Span]) -> Iterator[Detail]:
@@ -231,18 +240,25 @@ def _figures(text: str, claimed: Iterable[_Span]) -> Iterator[Detail]:
         group = "unit" if match["unit"] is not None else "word_unit"
         form = match[0]
         if (unit := match[group]) is not None:
-            singular = _UNIT.get(_fold(unit), unit)
+            singular = _UNIT.get(fold_detail(unit), unit)
             form = f"{text[match.start():match.start(group)].rstrip(' -\t')} {singular}"
-        yield Detail("figure", *match.span(), _fold(form))
+        yield Detail("figure", *match.span(), fold_detail(form))
 
 
 def _details(
     text: str, quote_open: bool, case_names: Iterable[str] = (),
+    *, shielded_spans: Iterable[_Span] = (),
 ) -> tuple[list[Detail], bool, str | None]:
+    shielded = tuple(shielded_spans)
     details, quote_open, mark = _quotations(text, quote_open)
-    details.extend(Detail("citation", obj.start, obj.end, _citation_form(obj)) for obj in extract(text))
+    # A grammar object inside a shielded citation is that citation's number, never its own detail.
+    details.extend(
+        Detail("citation", obj.start, obj.end, citation_form(obj)) for obj in extract(text)
+        if not any(start <= obj.start and obj.end <= end for start, end in shielded)
+    )
     details.extend(_cases(text, case_names))
-    details.extend(_figures(text, tuple((detail.start, detail.end) for detail in details)))
+    claimed = (*shielded, *((detail.start, detail.end) for detail in details))
+    details.extend(_figures(text, claimed))
     details.sort(key=lambda detail: (detail.start, detail.end))
     return details, quote_open, mark
 
@@ -257,7 +273,7 @@ def read_user_details(question: str, history: Iterable[HistoryEntry] = ()) -> Us
         for paragraph in _PARAGRAPH_BREAK.split(message)
         for detail in _details(paragraph, False)[0]
     )
-    return UserDetails(forms, tuple(map(_fold, messages)))
+    return UserDetails(forms, tuple(map(fold_detail, messages)))
 
 
 def _match(detail: Detail, text: str, user_details: UserDetails) -> _Span | None:
@@ -271,6 +287,7 @@ def _match(detail: Detail, text: str, user_details: UserDetails) -> _Span | None
 
 def classify_sentence(
     pieces: Iterable[Piece], quote_open: bool, user_details: UserDetails, case_names: Iterable[str],
+    *, reading: SentenceReading | None = None,
 ) -> Classification:
     """Classify one closed sentence and carry its quotation state to the next."""
 
@@ -284,7 +301,8 @@ def classify_sentence(
             quote_open = after
         return Classification("source_claim", (), (), quote_open, mark if quote_open != quote_start else None)
 
-    details, quote_open, mark = _details(text, quote_open, case_names)
+    shielded_spans = frozenset(reading.shielded_spans if reading is not None else ())
+    details, quote_open, mark = _details(text, quote_open, case_names, shielded_spans=shielded_spans)
     matched: list[_Span] = []
     unmatched: dict[DetailType, None] = {}
     for detail in details:
@@ -292,6 +310,12 @@ def classify_sentence(
             matched.append(span)
         else:
             unmatched[detail.type] = None
+    if reading is not None:
+        for finding in reading.findings:
+            span = finding.start, finding.end
+            if finding.user_held and span in shielded_spans:
+                matched.append(span)
+        matched.sort()
     return Classification(
         "user_fact" if matched else "analysis", tuple(matched), tuple(unmatched),
         quote_open, mark if quote_open != quote_start else None,

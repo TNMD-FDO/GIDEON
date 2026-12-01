@@ -9,6 +9,7 @@ Releases before `v0.2.0` are listed without a link. A hotfix tag has a line
 like any tag. The ten hotfix tags up to `v0.1.1` that had a table row instead
 are in the repository's history at commit f06e83f.
 
+- [v0.4.12](docs/release-notes/v0.4.12.md) — 2026-12-01 — the Legal chat's Pipe and record, model-written citations held, verify reads General in the listing, for the eval alone
 - [v0.4.11](docs/release-notes/v0.4.11.md) — 2026-12-01 — pincites computed from page anchors, the nightly retry's flags kept, a matter-format census, for the eval alone
 - [v0.4.10](docs/release-notes/v0.4.10.md) — 2026-11-30 — the hold and one repair, sentence kinds, verbatim quotes, source chips, four research-qa categories, for the eval alone
 - [v0.4.9](docs/release-notes/v0.4.9.md) — 2026-11-30 — the session hook; citations code renders, their risk signal, and earlier messages in the turn, for the eval alone

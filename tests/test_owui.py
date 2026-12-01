@@ -1,4 +1,4 @@
-"""The Open WebUI client, readiness wait, and desired-state syncs."""
+"""The Open WebUI client, readiness and listing checks, and desired-state syncs."""
 
 import contextlib
 import http.server
@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, ClassVar, cast
 from unittest.mock import patch
@@ -21,13 +22,16 @@ from gideon.host.owui import (
     BannerReadbackMismatch,
     BannerSync,
     Client,
+    LiveModelsResult,
     OwuiError,
     OwuiTimeout,
     Response,
     bootstrap,
     ingress_client_factory,
+    list_live_model_ids,
     load_manifest,
     sync_banners,
+    verify_live_models,
     wait_ready,
 )
 from gideon.host.render.owui import (
@@ -36,6 +40,7 @@ from gideon.host.render.owui import (
     BREAK_GLASS,
     EVAL_IDENTITY,
     GENERAL_MODEL_ID,
+    LEGAL_PIPE_ID,
     SERVICE_GROUP,
 )
 from gideon.host.secrets import SECRETS_DIR
@@ -188,6 +193,8 @@ class Frontend:
             return Response(200, {"api_key": key})
         if (method, route) == ("GET", BANNERS_ROUTE) and user["role"] in {"admin", "user"}:
             return Response(200, list(self.banners))
+        if (method, route) == ("GET", "/api/models") and user["role"] in {"admin", "user"}:
+            return self.live_models()
         if user["role"] != "admin":
             return Response(401, {"detail": "admin required"})
         if (method, route) == ("POST", BANNERS_ROUTE):
@@ -241,27 +248,6 @@ class Frontend:
                 del self.groups[group_id]
                 del self.members[group_id]
                 return Response(200, True)
-        if route == "/api/models":
-            # The merged listing puts the record under `info` without its
-            # params, and derives the preset flag from the base id.
-            entries: list[dict[str, Any]] = []
-            for model in self.models:
-                info = {key: value for key, value in model.items() if key != "params"}
-                if self.stale_live_models and model["id"] == GENERAL_MODEL_ID and isinstance(info.get("meta"), dict):
-                    info["meta"] = {
-                        **info["meta"],
-                        "filterIds": ["stale-filter"],
-                    }
-                entries.append(
-                    {
-                        "id": model["id"],
-                        "name": model.get("name"),
-                        "object": "model",
-                        "preset": model.get("base_model_id") is not None,
-                        "info": info,
-                    }
-                )
-            return Response(200, {"data": entries})
         if route == "/api/v1/functions/":
             return Response(200, list(self.functions))
         if route.startswith("/api/v1/functions/id/"):
@@ -294,6 +280,28 @@ class Frontend:
         if route == "/api/v1/knowledge/":
             return Response(200, {"items": [], "total": 0})
         return Response(200, "<!doctype html>")
+
+    def live_models(self) -> Response:
+        # The merged listing puts the record under `info` without its
+        # params, and derives the preset flag from the base id.
+        entries: list[dict[str, Any]] = []
+        for model in self.models:
+            info = {key: value for key, value in model.items() if key != "params"}
+            if self.stale_live_models and model["id"] == GENERAL_MODEL_ID and isinstance(info.get("meta"), dict):
+                info["meta"] = {
+                    **info["meta"],
+                    "filterIds": ["stale-filter"],
+                }
+            entries.append(
+                {
+                    "id": model["id"],
+                    "name": model.get("name"),
+                    "object": "model",
+                    "preset": model.get("base_model_id") is not None,
+                    "info": info,
+                }
+            )
+        return Response(200, {"data": entries})
 
 
 class FakeClient(Client):
@@ -588,6 +596,176 @@ class WaitReady(unittest.TestCase):
         self.assertIn("/ready", result.problem or "")
 
 
+class LiveModels(unittest.TestCase):
+    """Verify the live listing visible to the evaluation identity."""
+
+    def setUp(self) -> None:
+        self.frontend = Frontend()
+        self.frontend.users["u-eval"] = {"id": "u-eval", "email": EVAL_IDENTITY.email, "role": "user"}
+        self.frontend.keys.update({"u-admin": ADMIN_KEY, "u-eval": EVAL_KEY})
+        self.host = FakeHost(secrets(admin_key=True, eval_key=True))
+        self.manifest = manifest()
+        models = self.manifest["models"]
+        assert isinstance(models, list)
+        self.frontend.models = models
+        self.legal_only = [model for model in models if model["id"] == LEGAL_PIPE_ID]
+        self.key_path = SECRETS_DIR / "gideon_eval_api_key"
+        self.missing_key_fix = "Run the fixture's converge to mint the key."
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def verify(self, desired: Mapping[str, object]) -> LiveModelsResult:
+        return verify_live_models(
+            self.host, factory_for(self.frontend), desired,
+            sleep=self.sleep, missing_key_fix=self.missing_key_fix, clock=lambda: self.now,
+        )
+
+    def test_public_read_returns_the_signed_in_listing_ids(self) -> None:
+        client = FakeClient(self.frontend, token="token:u-eval")
+        self.assertEqual(
+            list_live_model_ids(client), tuple(model["id"] for model in self.frontend.models),
+        )
+        self.assertEqual(self.frontend.calls, [("GET", "/api/models")])
+
+    def test_public_read_refuses_malformed_listings(self) -> None:
+        client = FakeClient(self.frontend, api_key=EVAL_KEY)
+        bodies: tuple[object, ...] = ([], {}, {"data": {}}, {"data": [None]}, {"data": [{"id": 123}]})
+        for body in bodies:
+            with (
+                self.subTest(body=body),
+                patch.object(self.frontend, "live_models", return_value=Response(200, body)),
+                self.assertRaisesRegex(OwuiError, "invalid response for /api/models"),
+            ):
+                list_live_model_ids(client)
+
+    def test_retries_a_legal_only_listing_with_the_eval_key(self) -> None:
+        full = self.frontend.live_models()
+        self.frontend.models = self.legal_only
+        absent = self.frontend.live_models()
+        with (
+            patch.object(self.frontend, "live_models", side_effect=(absent, full)),
+            patch.object(self.frontend, "handle", wraps=self.frontend.handle) as handle,
+            patch.object(self.host, "read_text", wraps=self.host.read_text) as read,
+        ):
+            result = self.verify(self.manifest)
+        self.assertEqual(result, LiveModelsResult(True, True, GENERAL_MODEL_ID, 2))
+        self.assertEqual(self.sleeps, [2.0])
+        read.assert_called_once_with(self.key_path)
+        self.assertEqual(
+            [call.args for call in handle.call_args_list], [("GET", "/api/models", None, EVAL_KEY)] * 2,
+        )
+
+    def test_retries_a_failed_request(self) -> None:
+        full = self.frontend.live_models()
+        with patch.object(self.frontend, "live_models", side_effect=(Response(503), full)):
+            result = self.verify(self.manifest)
+        self.assertEqual(result, LiveModelsResult(True, True, GENERAL_MODEL_ID, 2))
+        self.assertEqual(self.sleeps, [2.0])
+
+    def test_absent_id_exhausts_the_deadline_with_a_short_last_sleep(self) -> None:
+        self.frontend.models = self.legal_only
+        absent = self.frontend.live_models()
+        starts: list[float] = []
+
+        def listing() -> Response:
+            starts.append(self.now)
+            if len(starts) == 1:
+                self.now += 1.0
+            return absent
+
+        with patch.object(self.frontend, "live_models", side_effect=listing):
+            result = self.verify(self.manifest)
+        self.assertTrue(result.required)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.model_id, GENERAL_MODEL_ID)
+        self.assertEqual(starts, [0.0, *range(3, 60, 2)])
+        self.assertEqual(result.readings, len(starts))
+        self.assertEqual(self.sleeps, [2.0] * (result.readings - 1) + [1.0])
+        self.assertEqual(self.now, 60.0)
+        self.assertEqual(
+            result.problem,
+            f"Open WebUI live model listing /api/models did not show {GENERAL_MODEL_ID} after {len(starts)} readings.",
+        )
+        self.assertEqual(result.fix, "")
+
+    def test_an_in_flight_request_can_finish_past_the_deadline(self) -> None:
+        def failed_listing() -> Response:
+            self.now += 61.0
+            return Response(503, {"detail": f"Fictitious error echoing {EVAL_KEY} and {ADMIN_KEY}"})
+
+        with patch.object(self.frontend, "live_models", side_effect=failed_listing):
+            result = self.verify(self.manifest)
+        self.assertTrue(result.required)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.readings, 1)
+        self.assertEqual(self.frontend.calls, [("GET", "/api/models")])
+        self.assertEqual(self.sleeps, [])
+        self.assertIn(f"{GENERAL_MODEL_ID} after 1 reading.", result.problem or "")
+        self.assertIn("/api/models returned HTTP 503", result.problem or "")
+        self.assertEqual(result.fix, "")
+        for key in (EVAL_KEY, ADMIN_KEY):
+            self.assertNotIn(key, result.problem or "")
+            self.assertNotIn(key, repr(result))
+
+    def test_manifest_without_general_skips_the_secret_and_listing(self) -> None:
+        manifests: tuple[Mapping[str, object], ...] = ({}, {"models": []}, {"models": self.legal_only})
+        for desired in manifests:
+            with self.subTest(desired=desired), patch.object(self.host, "read_text") as read:
+                self.assertEqual(self.verify(desired), LiveModelsResult(False, True))
+                read.assert_not_called()
+        self.assertEqual(self.frontend.calls, [])
+        self.assertEqual(self.sleeps, [])
+
+    def test_malformed_manifest_refuses_in_bootstraps_wording(self) -> None:
+        for models, detail in ((None, "models are invalid"), ([{"id": 123}], "models has an invalid id")):
+            with self.subTest(models=models), patch.object(self.host, "read_text") as read:
+                result = self.verify({"models": models})
+                self.assertFalse(result.ok)
+                self.assertEqual(result.problem, f"manifest: Open WebUI manifest {detail}.")
+                self.assertIn("manifest.yaml", result.fix)
+                read.assert_not_called()
+        self.assertEqual(self.frontend.calls, [])
+
+    def test_missing_key_refuses_with_the_callers_fix(self) -> None:
+        del self.host.files[str(self.key_path)]
+        result = self.verify(self.manifest)
+        self.assertEqual(result, LiveModelsResult(
+            True, False, GENERAL_MODEL_ID, problem=f"Secret file is missing: {self.key_path}.",
+            fix=self.missing_key_fix,
+        ))
+        self.assertEqual(self.frontend.calls, [])
+        self.assertEqual(self.sleeps, [])
+
+    def test_unreadable_or_malformed_key_preserves_the_secret_refusal(self) -> None:
+        for error, detail in (
+            (PermissionError("access denied"), f"Secret file is unreadable: {self.key_path} (access denied)."),
+            (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), f"Secret file is not valid UTF-8: {self.key_path}."),
+        ):
+            with self.subTest(error=error), patch.object(self.host, "read_text", side_effect=error):
+                result = self.verify(self.manifest)
+                self.assertEqual(result, LiveModelsResult(
+                    True, False, GENERAL_MODEL_ID, problem=detail, fix="Correct the secret file, then retry.",
+                ))
+        self.assertEqual(self.frontend.calls, [])
+        self.assertEqual(self.sleeps, [])
+
+    def test_malformed_key_content_refuses_before_any_request(self) -> None:
+        for content in ("\n", f"{EVAL_KEY}\nunexpected second line\n"):
+            with self.subTest(content=content):
+                self.host.files[str(self.key_path)] = content
+                result = self.verify(self.manifest)
+                self.assertFalse(result.ok)
+                self.assertIn(str(self.key_path), result.problem or "")
+                self.assertEqual(result.fix, f"Correct {self.key_path}, then retry.")
+                self.assertNotIn(EVAL_KEY, repr(result))
+        self.assertEqual(self.frontend.calls, [])
+        self.assertEqual(self.sleeps, [])
+
+
 class Banners(unittest.TestCase):
     def setUp(self) -> None:
         self.frontend = Frontend()
@@ -713,6 +891,24 @@ class Bootstrap(unittest.TestCase):
     def run_bootstrap(self, frontend: Frontend, host: FakeHost):
         return bootstrap(host, factory_for(frontend), manifest(), rendered_dir=RENDERED)
 
+    def _assert_models_match_manifest(self, frontend: Frontend) -> None:
+        models = manifest()["models"]
+        assert isinstance(models, list)
+        general, legal = models
+        group_ids = {group["name"]: group["id"] for group in frontend.groups.values()}
+        grant_form, = general["access_grants"]
+        legal_grants = [
+            {
+                **grant_form,
+                "resource_id": legal["id"],
+                "principal_type": grant["principal_type"],
+                "principal_id": group_ids[grant["group"]],
+                "permission": grant["permission"],
+            }
+            for grant in legal["access_grants"]
+        ]
+        self.assertEqual(frontend.models, [general, {**legal, "access_grants": legal_grants}])
+
     def test_first_run_converges_everything_and_mints_both_keys(self) -> None:
         frontend = Frontend()
         host = FakeHost(secrets())
@@ -736,14 +932,100 @@ class Bootstrap(unittest.TestCase):
         add_index = frontend.calls.index(("POST", f"/api/v1/groups/id/{service_id}/users/add"))
         mint_indexes = [index for index, call in enumerate(frontend.calls) if call == ("POST", "/api/v1/auths/api_key")]
         self.assertLess(add_index, mint_indexes[-1])
+        self._assert_models_match_manifest(frontend)
 
     def test_second_run_reports_nothing(self) -> None:
         frontend = Frontend()
         host = FakeHost(secrets())
-        self.run_bootstrap(frontend, host)
+        first = self.run_bootstrap(frontend, host)
+        self.assertTrue(first.ok, first.problem)
         report = self.run_bootstrap(frontend, host)
         self.assertTrue(report.ok, report.problem)
         self.assertEqual(report, type(report)())
+        self._assert_models_match_manifest(frontend)
+
+    def test_group_grant_already_in_wire_form_passes_through(self) -> None:
+        frontend = Frontend()
+        host = FakeHost(secrets())
+        first = self.run_bootstrap(frontend, host)
+        self.assertTrue(first.ok, first.problem)
+        group_id = next(group["id"] for group in frontend.groups.values() if group["name"] == SERVICE_GROUP)
+        desired = manifest()
+        models = desired["models"]
+        assert isinstance(models, list)
+        general = next(model for model in models if model["id"] == GENERAL_MODEL_ID)
+        public_grant, = general["access_grants"]
+        wire_grant = {
+            **public_grant,
+            "id": "fictitious-existing-grant-id",
+            "principal_type": "group",
+            "principal_id": group_id,
+        }
+        general["access_grants"].append(wire_grant)
+        expected = deepcopy(general)
+        report = bootstrap(host, factory_for(frontend), desired, rendered_dir=RENDERED)
+        self.assertTrue(report.ok, report.problem)
+        stored = next(model for model in frontend.models if model["id"] == GENERAL_MODEL_ID)
+        self.assertEqual(stored, expected)
+
+    def test_group_outside_manifest_refuses_before_any_request(self) -> None:
+        unknown_group = "Fictitious Unmanaged Group"
+        for already_present in (False, True):
+            with self.subTest(already_present=already_present):
+                frontend = Frontend()
+                if already_present:
+                    group_id = frontend.fresh_id("g")
+                    frontend.groups[group_id] = {"id": group_id, "name": unknown_group, "permissions": {}}
+                    frontend.members[group_id] = set()
+                desired = manifest()
+                models = desired["models"]
+                assert isinstance(models, list)
+                legal = next(model for model in models if model["id"] == LEGAL_PIPE_ID)
+                legal["access_grants"][0]["group"] = unknown_group
+                report = bootstrap(FakeHost(secrets()), factory_for(frontend), desired, rendered_dir=RENDERED)
+                self.assertFalse(report.ok)
+                self.assertEqual(
+                    report.problem,
+                    f"manifest: Model {LEGAL_PIPE_ID} field access_grants names an unknown group.",
+                )
+                self.assertEqual(report.fix, f"Correct {RENDERED}/open-webui/manifest.yaml, then retry.")
+                # Checked before the admin key, so no group is created or deleted
+                # and a live group outside the manifest is still there.
+                self.assertEqual(frontend.calls, [])
+                self.assertEqual(
+                    [group["name"] for group in frontend.groups.values()],
+                    [unknown_group] if already_present else [],
+                )
+
+    def test_group_form_grant_with_a_non_text_name_refuses_before_any_request(self) -> None:
+        frontend = Frontend()
+        desired = manifest()
+        models = desired["models"]
+        assert isinstance(models, list)
+        legal = next(model for model in models if model["id"] == LEGAL_PIPE_ID)
+        legal["access_grants"][0]["group"] = [legal["access_grants"][0]["group"]]
+        report = bootstrap(FakeHost(secrets()), factory_for(frontend), desired, rendered_dir=RENDERED)
+        self.assertFalse(report.ok)
+        self.assertEqual(
+            report.problem,
+            f"manifest: Model {LEGAL_PIPE_ID} field access_grants names an unknown group.",
+        )
+        self.assertEqual(frontend.calls, [])
+
+    def test_group_form_grant_with_another_permission_refuses_before_any_request(self) -> None:
+        frontend = Frontend()
+        desired = manifest()
+        models = desired["models"]
+        assert isinstance(models, list)
+        legal = next(model for model in models if model["id"] == LEGAL_PIPE_ID)
+        legal["access_grants"][1]["permission"] = "write"
+        report = bootstrap(FakeHost(secrets()), factory_for(frontend), desired, rendered_dir=RENDERED)
+        self.assertFalse(report.ok)
+        self.assertEqual(
+            report.problem,
+            f"manifest: Model {LEGAL_PIPE_ID} field access_grants requires read for a group name.",
+        )
+        self.assertEqual(frontend.calls, [])
 
     def test_bootstrap_without_a_set_leaves_banners_unread_and_untouched(self) -> None:
         frontend = Frontend()
@@ -815,11 +1097,9 @@ class Bootstrap(unittest.TestCase):
         self.assertEqual(report.removed_groups, ("stray",))
         self.assertEqual(
             [item["id"] for item in frontend.functions],
-            [],
+            [LEGAL_PIPE_ID],
         )
-        expected_models = manifest()["models"]
-        assert isinstance(expected_models, list)
-        self.assertEqual(frontend.models, expected_models)
+        self._assert_models_match_manifest(frontend)
 
     def _assert_swallowed_model_correction_refuses(
         self,
@@ -829,7 +1109,8 @@ class Bootstrap(unittest.TestCase):
     ) -> None:
         frontend = Frontend()
         host = FakeHost(secrets())
-        self.run_bootstrap(frontend, host)
+        first = self.run_bootstrap(frontend, host)
+        self.assertTrue(first.ok, first.problem)
         mutate(next(model for model in frontend.models if model["id"] == model_id))
         frontend.swallow_sync = True
         report = self.run_bootstrap(frontend, host)
@@ -963,6 +1244,18 @@ class Bootstrap(unittest.TestCase):
 
         self._assert_swallowed_model_correction_refuses(mutate, "access_grants")
 
+    def test_swallowed_legal_sync_with_removed_group_grant_refuses(self) -> None:
+        def mutate(model: dict[str, Any]) -> None:
+            model["access_grants"].pop()
+
+        self._assert_swallowed_model_correction_refuses(mutate, "access_grants", LEGAL_PIPE_ID)
+
+    def test_swallowed_legal_sync_with_wrong_group_id_refuses(self) -> None:
+        def mutate(model: dict[str, Any]) -> None:
+            model["access_grants"][0]["principal_id"] = "fictitious-wrong-group-id"
+
+        self._assert_swallowed_model_correction_refuses(mutate, "access_grants", LEGAL_PIPE_ID)
+
     def test_swallowed_general_sync_with_flipped_capability_refuses(self) -> None:
         def mutate(model: dict[str, Any]) -> None:
             meta = model["meta"]
@@ -984,6 +1277,51 @@ class Bootstrap(unittest.TestCase):
         report = self.run_bootstrap(frontend, host)
         self.assertTrue(report.ok, report.problem)
         self.assertEqual(report, type(report)())
+
+    def test_legal_pipe_is_synced_and_read_back_before_the_live_model_listing(self) -> None:
+        frontend = Frontend()
+        report = self.run_bootstrap(frontend, FakeHost(secrets()))
+        self.assertTrue(report.ok, report.problem)
+        self.assertEqual(frontend.functions, manifest()["functions"])
+        function, = frontend.functions
+        self.assertEqual((function["id"], function["type"]), (LEGAL_PIPE_ID, "pipe"))
+        row_path = f"/api/v1/functions/id/{LEGAL_PIPE_ID}"
+        expected = [
+            ("POST", "/api/v1/functions/sync"),
+            ("GET", row_path),
+            ("GET", f"{row_path}/valves"),
+            ("GET", "/api/models"),
+        ]
+        self.assertEqual([call for call in frontend.calls if call in expected], expected)
+
+    def test_stale_legal_pipe_readback_names_the_field_only(self) -> None:
+        frontend = Frontend()
+        host = FakeHost(secrets())
+        first = self.run_bootstrap(frontend, host)
+        self.assertTrue(first.ok, first.problem)
+        function, = frontend.functions
+        function["content"] = "# Fictitious hand-edited Pipe\nclass Pipe: pass\n"
+        frontend.swallow_sync = True
+
+        report = self.run_bootstrap(frontend, host)
+        self.assertFalse(report.ok)
+        self.assertEqual(
+            report.problem,
+            f"functions sync: Open WebUI functions sync read-back: function {LEGAL_PIPE_ID} field content differs.",
+        )
+        self.assertIn("logs open-webui", report.fix)
+
+    def test_manifest_without_the_legal_pipe_removes_it(self) -> None:
+        frontend = Frontend()
+        host = FakeHost(secrets())
+        first = self.run_bootstrap(frontend, host)
+        self.assertTrue(first.ok, first.problem)
+
+        desired = {**manifest(), "functions": []}
+        report = bootstrap(host, factory_for(frontend), desired, rendered_dir=RENDERED)
+        self.assertTrue(report.ok, report.problem)
+        self.assertEqual(report.removed_functions, (LEGAL_PIPE_ID,))
+        self.assertEqual(frontend.functions, [])
 
     def test_swallowed_functions_sync_with_missing_row_refuses(self) -> None:
         frontend = Frontend()
@@ -1126,7 +1464,7 @@ class Manifest(unittest.TestCase):
         assert isinstance(functions, list)
         self.assertEqual(
             [function["id"] for function in functions],
-            [],
+            [LEGAL_PIPE_ID],
         )
         groups = document["groups"]
         assert isinstance(groups, list)

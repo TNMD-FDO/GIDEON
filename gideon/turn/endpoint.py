@@ -791,9 +791,6 @@ class TurnEndpoint:
         finally:
             turn_log.timings_ms["canonical"] = (self._clock() - canonical_started) * 1000
 
-        engine: EngineClient = request.app.state.engine
-        sampling, repository = await _generator_sampling(engine, settings.engine_model)
-        turn_log.generator_repository = repository
         hits = []
         citation_hits = []
         for hit, passage in zip(retrieval.final_set.hits, retrieval.selected, strict=True):
@@ -819,8 +816,23 @@ class TurnEndpoint:
                 authority_tier=tier, precedential=header.precedential, risk=citation_risk,
                 span=canonical.spans[hit.chunk_id], page_facts=canonical.page_facts[hit.chunk_id],
             ))
+
+        citations_started = self._clock()
+        try:
+            citation_finder: objects.CitationFinder | None = request.app.state.citation_finder
+            finder = objects.folding_finder(citation_finder) if citation_finder is not None else None
+            citation_evidence = await objects.read_citation_evidence(
+                question, history, read_user_details(question, history), finder,
+                hits=citation_hits, extractor=request.app.state.case_extractor,
+            )
+        finally:
+            turn_log.timings_ms["citations"] = (self._clock() - citations_started) * 1000
+        assert finder is not None
+
+        engine: EngineClient = request.app.state.engine
+        sampling, repository = await _generator_sampling(engine, settings.engine_model)
+        turn_log.generator_repository = repository
         chips = chip.build_chips(retrieval.final_set.hits, retrieval.selected, citation_hits, research_config)
-        user_details = read_user_details(question, history)
         provenance = prompt_provenance(
             lockfiles=generation.lockfiles, plan_outcome=plan_outcome, objects=extracted,
             object_leg=retrieval.object_leg, stated_scope=stated_scope, final_set=retrieval.final_set,
@@ -836,7 +848,7 @@ class TurnEndpoint:
             )
             mechanics = AnswerMechanics(
                 stream_state(question, turn_log.source, turn_log.chat_id), citation_hits, research_config,
-                user_details=user_details,
+                citation_evidence=citation_evidence, finder=finder,
             )
             return json.dumps(body, separators=(",", ":")).encode(), mechanics
 
@@ -938,7 +950,7 @@ class TurnEndpoint:
                         repair_arm = research_config.get(REPAIR_THINKING)
                         if not valid_thinking_budget(repair_arm):
                             raise ValueError("unsupported repair_thinking")
-                        sent = min(len(hold.held_sentences), repair.REPAIR_SENTENCE_LIMIT)
+                        sent = min(len(hold.repairable_sentences), repair.REPAIR_SENTENCE_LIMIT)
                         await send_event(events.phase("repair", sent, line=statusline.repair(sent)))
                         repairing = self._clock()
                         repair_outcome = None

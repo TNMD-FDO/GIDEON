@@ -49,6 +49,7 @@ from test_turn_frontend import KB_ID, KNOWLEDGE_ROUTE, SESSION_ROUTE, USER_ID
 from test_turn_generation import LiveRow, record_with_rows
 from test_turn_generator import generator_pin
 from test_turn_history import finding_at
+from test_turn_hold import empty_citation_finder
 from test_turn_legs import FIXTURES, turn_fixture
 from test_turn_objectleg import invalid_msearch_replies
 from test_turn_risk import SOURCE_QUERY, TREATMENT_QUERY
@@ -58,7 +59,7 @@ from gideon.api.app import create_app
 from gideon.api.progress import REASONING_KEYS
 from gideon.api.settings import RecordCoordinates, Settings
 from gideon.api.sse import DONE_EVENT, SSE_EVENT_BUFFER_LIMIT_BYTES, EventReassembler
-from gideon.casecite.found import CaseCiteExtraction
+from gideon.casecite.found import CaseCiteExtraction, FoundCitation
 from gideon.evaluation import baselines
 from gideon.extraction import ExactObject, extract
 from gideon.host import cas
@@ -68,6 +69,7 @@ from gideon.turn import (
     auditlog,
     denial,
     endpoint,
+    freeform,
     history,
     lexical,
     measures,
@@ -243,6 +245,15 @@ def expected_hold_checks(*, held: int = 0, repaired: int = 0, removed: int = 0) 
     return checks
 
 
+def _reporter_finder(reporter: str) -> CitationFinder:
+    def find(text: str) -> tuple[FoundCitation, ...]:
+        if reporter not in text:
+            return ()
+        return (replace(finding_at(text, reporter, "full"), reporter_cite=reporter),)
+
+    return find
+
+
 def _user_history(texts: Sequence[str]) -> list[dict[str, str]]:
     return [{"role": "user", "text": text} for text in texts]
 
@@ -337,7 +348,7 @@ class TurnEndpointFixture(unittest.TestCase):
         self.frontend_replies: dict[str, httpx.Response | Exception] = {}
         self.rerank_transport: httpx.AsyncBaseTransport | None = None
         self.case_extractor: CaseExtractor | None = lambda _: CaseCiteExtraction((), ())
-        self.citation_finder: CitationFinder | None = lambda _: ()
+        self.citation_finder: CitationFinder | None = empty_citation_finder
         self.trips: list[guardrail.TripRow] = []
         self.enterContext(patch.object(guardrail.writer, "dispatch_trip_row", self.trips.append))
         self.dispatch = self.enterContext(patch.object(guardrail, "dispatch_event_row"))
@@ -1309,7 +1320,7 @@ class TurnEndpoint(TurnEndpointFixture):
         fixture = turn_fixture("query-plan.json")
         question = fixture["message"]
         payload = {**FULL_TURN, "message": question, "history": _user_history(fixture["history"])}
-        self.citation_finder = finder = Mock()
+        self.citation_finder = finder = Mock(return_value=())
         for mode, planned, plan_line in (
             ("off", None, "Search plan mode was off. The question was searched as written."),
             (
@@ -1323,6 +1334,7 @@ class TurnEndpoint(TurnEndpointFixture):
             ),
         ):
             with self.subTest(mode=mode):
+                finder.reset_mock()
                 self.plan_reply = planned
                 self.completions = [completion(FixtureStream(self.capture))]
                 emitted = self.read_events(self.request(payload={
@@ -1349,7 +1361,8 @@ class TurnEndpoint(TurnEndpointFixture):
                     "Retrieval provenance", f"The GIDEON corpus snapshots searched were {self.lockfile}.", plan_line,
                 ])
                 self.assertEqual(question_block, f"Question\n{question}")
-        finder.assert_not_called()
+                expected_reads = [call(" ".join(text.split())) for text in (question, *fixture["history"])]
+                self.assertEqual(finder.call_args_list[:len(expected_reads)], expected_reads)
 
     def test_legal_request_receives_history_stripped_once_before_prompt_assembly(self) -> None:
         sentinels = (
@@ -1368,7 +1381,7 @@ class TurnEndpoint(TurnEndpointFixture):
             {"role": "user", "text": follow_up},
         ]
         findings = (finding_at(reporter_answer, cite, "full"),)
-        self.citation_finder = finder = Mock(side_effect=(findings, ()))
+        self.citation_finder = finder = Mock(side_effect=lambda text: findings if text == reporter_answer else ())
         self.completions = [completion(FixtureStream(self.capture))]
         representations: list[str] = []
         strip_history = objects.strip_history
@@ -1390,7 +1403,7 @@ class TurnEndpoint(TurnEndpointFixture):
             steps.attach_mock(build_prompt, "prompt")
             response = self.request(payload={**FULL_TURN, "history": entries}, private_values=sentinels)
 
-        self.assertEqual(finder.call_args_list, [call(reporter_answer), call(docket_answer)])
+        self.assertEqual(finder.call_args_list[:2], [call(reporter_answer), call(docket_answer)])
         self.assertEqual(strip.call_args_list, [call(reporter_answer, findings), call(docket_answer, ())])
         self.assertEqual([step[0] for step in steps.mock_calls], ["strip", "strip", "prompt"])
         emitted = self.read_events(response)
@@ -3897,8 +3910,9 @@ class TurnEndpoint(TurnEndpointFixture):
             "opinions": 1000.0,
             "treatment": 1000.0,
             "canonical": 1000.0,
-            "first_text": retrieval_phase["timings_ms"]["total"] + 8_000,
-            "generation": 2000, "total": retrieval_phase["timings_ms"]["total"] + 9_000,
+            "citations": 1000.0,
+            "first_text": retrieval_phase["timings_ms"]["total"] + 10_000,
+            "generation": 2000, "total": retrieval_phase["timings_ms"]["total"] + 11_000,
         })
         tick, = clock_after_answer
         self.assertGreater(tick * 1000, timings["total"])
@@ -4213,6 +4227,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "quote_rule": QUOTE_RULE,
             "pincite_rule": PINCITE_RULE,
             "quotes": dict.fromkeys(quote_check.tally_words, 0),
+            "nested": {"names": 0, "name_sentences": 0},
             "tag_resolution": {"tags": count, "resolved": count, "unresolved": 0, "malformed": 0},
             "citations": {
                 "full": 1, "short": short, "sections": {self.passage_doc["_source"]["section_type"]: count},
@@ -4228,6 +4243,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "entries_truncated": False,
             "sentence_rule": SENTENCE_RULE,
             "kind_rule": KIND_RULE,
+            "freeform_rule": freeform.FREEFORM_RULE,
             "hold": {
                 "release_unit": RESEARCH_CONFIG["release_unit"],
                 "paragraphs_released": 1, "sentences_checked": 1, "source_claims": 1, "source_claims_shown": 1,
@@ -4478,6 +4494,162 @@ class TurnEndpoint(TurnEndpointFixture):
         audit = self.audit_row()
         for sentence in (REPAIR_HELD, REPAIR_REWRITE):
             self.assertNotIn(sentence, repr(audit))
+
+    def test_citation_evidence_receives_final_hits_with_their_canonical_spans(self) -> None:
+        extractor = Mock(return_value=CaseCiteExtraction((), ()))
+        self.case_extractor = extractor
+        self.completions = [completion(FixtureStream(self.capture))]
+        with patch.object(objects, "read_citation_evidence", wraps=objects.read_citation_evidence) as read_citations:
+            emitted = self.read_events(self.request(payload=FULL_TURN))
+
+        read_citations.assert_awaited_once()
+        assert read_citations.await_args is not None
+        self.assertIs(read_citations.await_args.kwargs["extractor"], extractor)
+        hits = read_citations.await_args.kwargs["hits"]
+        row = self.assert_answer_row(emitted, "complete")
+        self.assertEqual([(hit.number, hit.chunk_id, hit.doc_id) for hit in hits], [
+            (hit["number"], hit["chunk_id"], hit["doc_id"]) for hit in json.loads(row["evidence"])
+        ])
+        texts = []
+        for hit in hits:
+            span = hit.span
+            assert span is not None
+            self.assertEqual((span.chunk_id, span.doc_id), (hit.chunk_id, hit.doc_id))
+            text = self.canonical_documents[span.doc_id][span.char_start:span.char_end]
+            self.assertEqual(span.text, text)
+            texts.append(text)
+        self.assertEqual(extractor.call_args_list, [call(FULL_TURN["message"]), *(call(text) for text in texts)])
+
+    def test_citation_read_refusals_are_json_before_generation(self) -> None:
+        reporter = "999 F.3d 73919"
+        question = f"Does the fictitious lantern rule cite {reporter}?"
+        clock = Mock(return_value=0.0)
+
+        def expire(_: str) -> tuple[FoundCitation, ...]:
+            clock.return_value = objects.EXTRACTION_TIMEOUT_SECONDS
+            return ()
+
+        cases: tuple[tuple[str, int, CitationFinder | None], ...] = (
+            ("extraction_unavailable", 503, None),
+            ("retrieval_timeout", 504, expire),
+            ("extraction_failed", 500, Mock(side_effect=ValueError(reporter))),
+        )
+        for state, status, finder in cases:
+            with (
+                self.subTest(state=state),
+                patch.object(objects, "load_case_adapter", return_value=None),
+                patch.object(objects, "monotonic", clock),
+            ):
+                clock.return_value = 0.0
+                self.citation_finder = finder
+                response = self.request(payload={**FULL_TURN, "message": question}, private_values=(reporter,))
+
+                self.assert_refused(response, status, state, "citations", pinned=True)
+                self.assertEqual(self.engine_paths(), [])
+                row = self.assert_failed_row(state, "citations")
+                self.assertIsNone(row["gate_report"])
+                timings = json.loads(row["timings_ms"])
+                self.assertGreater(timings["canonical"], 0)
+                self.assertGreater(timings["citations"], 0)
+                self.assertNotIn(reporter, repr(self.audit_row()))
+
+    def test_typed_reporter_cite_is_held_and_repaired_or_removed(self) -> None:
+        reporter = "999 F.3d 73919"
+        held = f"The fictitious lantern rule cites {reporter}."
+        draft = f"{REPAIR_SUPPORTED} [SRC:1]. {held}"
+        full_cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
+        shown = f"{REPAIR_SUPPORTED} {full_cite}. "
+        position = {"paragraph": 1, "sentence": 2}
+        self.citation_finder = _reporter_finder(reporter)
+
+        for end, rewrite in (("repaired", "The fictitious lantern rule applies."), ("removed", held)):
+            with self.subTest(end=end), patch.object(repair, "repair_answer", wraps=repair.repair_answer) as repair_attempt:
+                stream = FixtureStream(sse(payload({"content": draft}, finish_reason="stop")))
+                self.completions = [completion(stream), repair_response(rewrite)]
+                emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(reporter, held)))
+
+                self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [
+                    shown + notice.VERIFYING_PLACEHOLDER,
+                ])
+                phases = [body for kind, body in emitted if kind == "phase" and body["stage"] == "repair"]
+                self.assertEqual(phases, [{"stage": "repair", "sent": 1, "line": REPAIR_ONE_LINE}])
+                self.assertEqual(emitted[-1][1]["text"], shown + (rewrite if end == "repaired" else notice.REMOVAL_NOTICE))
+                self.assertTrue(stream.closed)
+
+                row = self.assert_answer_row(emitted, "complete")
+                self.assertGreater(json.loads(row["timings_ms"])["citations"], 0)
+                report = json.loads(row["gate_report"])
+                self.assertEqual(report["freeform_rule"], freeform.FREEFORM_RULE)
+                counts = {"held": 1, "repaired": int(end == "repaired"), "removed": int(end == "removed")}
+                self.assertEqual(report["hold"]["checks"], {**expected_hold_checks(), "free_citation": counts})
+                self.assertEqual(report["hold"]["sentences"], counts)
+                entry = {"position": position, "check": "free_citation", "reason": "reporter_cite", "chunk_ids": []}
+                self.assertEqual(report["hold"]["entries"], [{**entry, "quotation": None, "tag_numbers": [], "end": end}])
+                if end == "repaired":
+                    self.assertIsNone(row["misses"])
+                else:
+                    self.assertEqual(json.loads(row["misses"]), [
+                        {**entry, "kind": "sentence_removed", "stage2_scores": []},
+                    ])
+
+                repair_attempt.assert_awaited_once()
+                assert repair_attempt.await_args is not None
+                paragraph_hold = repair_attempt.await_args.args[-1]
+                (pending,) = paragraph_hold.held_sentences
+                self.assertEqual(pending.sentence.text.strip(), held)
+                for record in (pending, pending.sentence, pending.reading, paragraph_hold.report, row, self.audit_row()):
+                    self.assertNotIn(reporter, repr(record))
+
+    def test_nested_caption_is_held_and_repaired_and_the_lone_name_is_tallied(self) -> None:
+        caption, reporter = "Lantern v. Quay", "999 F.3d 248"
+        passage = f"The fictitious opinion cites {caption}, {reporter} (6th Cir. 2097)."
+        source = self.passage_doc["_source"]
+        doc_id = source["doc_id"]
+        self.canonical_passages[doc_id, source["section_id"]] = passage
+        document = self.canonical_documents[doc_id] + "\n\n" + passage
+        self.canonical_documents[doc_id] = document
+        self.canonical_hashes[doc_id] = self.store_canonical(document)
+
+        def read_cases(text: str) -> CaseCiteExtraction:
+            if text != passage:
+                return CaseCiteExtraction((), ())
+            start = text.index(reporter)
+            end = start + len(reporter)
+            return CaseCiteExtraction(
+                ((ExactObject("case_cite", start, end, reporter), reporter),),
+                ((text.index(caption), end),),
+            )
+
+        self.case_extractor = read_cases
+        lone = "Lantern confirmed the point."
+        draft = f"{REPAIR_SUPPORTED} [SRC:1]. The reason follows {caption} [SRC:1]. {lone}"
+        rewrite = "The passage confirms the point"
+        self.completions = [
+            completion(FixtureStream(sse(payload({"content": draft}, finish_reason="stop")))),
+            repair_response(f"{rewrite} [SRC:1]."),
+        ]
+
+        emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(caption, reporter), answer_values=(lone,)))
+
+        full_cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
+        supported = f"{REPAIR_SUPPORTED} {full_cite}. "
+        self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [
+            f"{supported}{notice.VERIFYING_PLACEHOLDER} {lone}",
+        ])
+        short, _, _ = self.opinion_name.partition(" v. ")
+        self.assertEqual(emitted[-1][1]["text"], f"{supported}{rewrite} {short} [1]. {lone}")
+        row = self.assert_answer_row(emitted, "complete")
+        self.assertIsNone(row["misses"])
+        report = json.loads(row["gate_report"])
+        self.assertEqual(report["nested"], {"names": 1, "name_sentences": 1})
+        self.assertEqual(report["hold"]["checks"], {
+            **expected_hold_checks(), "nested_citation": {"held": 1, "repaired": 1, "removed": 0},
+        })
+        first_hit, *_ = json.loads(row["evidence"])
+        self.assertEqual(report["hold"]["entries"], [{
+            "position": {"paragraph": 1, "sentence": 2}, "check": "nested_citation", "reason": "nested_case",
+            "quotation": None, "tag_numbers": [1], "chunk_ids": [first_hit["chunk_id"]], "end": "repaired",
+        }])
 
     def test_source_claim_rewrite_needs_a_resolved_tag(self) -> None:
         """A source claim with an empty, untagged, or failed rewrite is removed."""
@@ -4917,36 +5089,43 @@ class TurnEndpoint(TurnEndpointFixture):
             with self.subTest(record=type(record).__name__):
                 self.assertNotIn(sentinel, repr(record))
 
-    def test_retry_hold_reuses_the_user_details_read_for_the_first_attempt(self) -> None:
+    def test_retry_hold_reuses_the_citation_evidence_and_user_details_read_for_the_first_attempt(self) -> None:
         duration, amount = "37 days", "$819.42"
+        reporter = "999 F.3d 73919"
         question = f"I waited {duration}. What might explain the delay?"
-        prior = f"The fictitious log shows a fee of {amount}."
-        answer = f"After {duration}, I paid {amount}."
+        prior = f"The fictitious log shows a fee of {amount}. My example uses {reporter}."
+        answer = f"After {duration}, I paid {amount} and cited {reporter}."
+        self.citation_finder = _reporter_finder(reporter)
         cut = FixtureStream((FIXTURES / "generator-truncated.sse").read_bytes())
         retried = FixtureStream(sse(payload({"content": answer}, finish_reason="stop")))
         self.completions = [completion(cut), completion(retried)]
         with (
             patch.object(endpoint, "read_user_details", wraps=endpoint.read_user_details) as read_details,
+            patch.object(objects, "read_citation_evidence", wraps=objects.read_citation_evidence) as read_citations,
+            patch.object(objects, "folding_finder", wraps=objects.folding_finder) as fold_finder,
             patch("gideon.turn.answer.ParagraphHold", wraps=ParagraphHold) as hold_factory,
         ):
             emitted = self.read_events(self.request(
                 payload={"message": question, "history": _user_history((prior,))},
-                answer_values=(duration, amount),
+                answer_values=(duration, amount, reporter),
             ))
 
         read_details.assert_called_once_with(question, (history.HistoryEntry("user", prior),))
+        read_citations.assert_awaited_once()
+        fold_finder.assert_called_once_with(self.citation_finder)
         first_hold, retry_hold = hold_factory.call_args_list
-        evidence = first_hold.kwargs["user_details"]
-        self.assertIs(retry_hold.kwargs["user_details"], evidence)
-        self.assertNotIn(duration, repr(evidence))
-        self.assertNotIn(amount, repr(evidence))
+        evidence = first_hold.kwargs["citation_evidence"]
+        self.assertIs(retry_hold.kwargs["citation_evidence"], evidence)
+        self.assertIs(retry_hold.kwargs["finder"], first_hold.kwargs["finder"])
+        for detail in (duration, amount, reporter):
+            self.assertNotIn(detail, repr(evidence))
         self.assertEqual(
             [body["attempt"] for kind, body in emitted if kind == "phase" and body["stage"] == "generate"], [1, 2],
         )
         self.assertTrue(cut.closed and retried.closed)
         self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE, COMPLETIONS_ROUTE])
         span = sentence_payload(answer, "user_fact")
-        span["details"] = [[answer.index(detail), answer.index(detail) + len(detail)] for detail in (duration, amount)]
+        span["details"] = [[answer.index(detail), answer.index(detail) + len(detail)] for detail in (duration, amount, reporter)]
         self.assertEqual([body for kind, body in emitted if kind == "text"], [{"text": answer, "sentences": [span]}])
         self.assertEqual((emitted[-1][1]["text"], emitted[-1][1]["sentences"]), (answer, [span]))
         row = self.assert_answer_row(emitted, "complete")

@@ -1,10 +1,7 @@
-"""Synthetic draft formats, file-prefix holds, and public opinion links."""
+"""Synthetic draft formats and marks templates."""
 
-import hashlib
 import re
-import urllib.parse
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Final
 
 from gideon.evaluation import synthetic
@@ -40,8 +37,6 @@ DIGEST_PREFIX_CHARS: Final[int] = 12
 MARKS_HEADER_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"synthetic: (?P<role>[A-Za-z0-9-]+) (?P<digest>[0-9a-f]+) (?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})"
 )
-_REPORTER_CITE: Final[re.Pattern[str]] = re.compile(r"([0-9]+) (.+) ([0-9]+)")
-ORIGINAL_BASE: Final[str] = "https://www.courtlistener.com/c/"
 
 
 def marks_template(sheet_digest: str, read_ordinals: Sequence[int]) -> str:
@@ -51,40 +46,3 @@ def marks_template(sheet_digest: str, read_ordinals: Sequence[int]) -> str:
         f"synthetic: <CSA role id> {sheet_digest[:DIGEST_PREFIX_CHARS]} <ISO date>\n"
         + "".join(f"{ordinal:02d} \n" for ordinal in read_ordinals)
     )
-
-
-def pin_file(path: Path) -> tuple[int, str] | None:
-    """Record one file's line count and byte-prefix digest, or its absence."""
-
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        return None
-    return len(raw.splitlines()), hashlib.sha256(raw).hexdigest()
-
-
-def hold_file(path: Path, pin: tuple[int, str] | None) -> bool:
-    """Hold a recorded prefix while allowing complete-line appends."""
-
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        return pin is None
-    if raw and not raw.endswith(b"\n"):
-        return False
-    if pin is None:
-        return True
-    count, digest = pin
-    lines = raw.splitlines(keepends=True)
-    return len(lines) >= count and hashlib.sha256(b"".join(lines[:count])).hexdigest() == digest
-
-
-def original_link(cites: Sequence[str]) -> str:
-    """The public copy of the opinion, found by its first printed reporter cite."""
-
-    for cite in cites:
-        found = _REPORTER_CITE.fullmatch(cite)
-        if found is not None and "LEXIS" not in found.group(2):
-            volume, reporter, page = found.groups()
-            return f"{ORIGINAL_BASE}{urllib.parse.quote(reporter)}/{volume}/{page}/"
-    return "no printed reporter cite recorded; search the opinion id"

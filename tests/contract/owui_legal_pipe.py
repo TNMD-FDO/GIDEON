@@ -1,0 +1,367 @@
+"""Exercise the Legal Pipe on the throwaway Open WebUI contract stack.
+
+Run with ``python3 -m unittest tests/contract/owui_legal_pipe.py`` on the
+self-hosted runner with Docker and the mirrored images. The shared stack
+lifecycle holds the contract lock through teardown. The stub replays events
+under gates while the test reads each checkpoint from the stored chat.
+The evaluation identity also runs a turn through its service-group grant.
+"""
+
+import json
+import sys
+import time
+import unittest
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
+from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import owui_apply_manifest as manifest_contract
+
+from gideon.host import owui, owuiturn
+from gideon.host.render.owui import (
+    BREAK_GLASS,
+    EVAL_IDENTITY,
+    LEGAL_PIPE_ID,
+    SERVICE_GROUP,
+)
+from gideon.host.report import Problem
+from gideon.turn import events, notice
+from gideon.turn.states import State, TurnFailure
+
+_CHECKPOINT_SECONDS = 5.0
+_POLL_INTERVAL = 0.05
+_PROMPT = "What does the fictitious record say about the blue hat?"
+_FOLLOW_UP = "What else does the fictitious record show?"
+_RETRIEVE = "Searched the fictitious collection · 2 passages"
+_GENERATE = "Writing the answer from 2 passages"
+_REPAIR = "Verifying 1 sentence against the passages"
+_ANALYSIS = "That may explain the delay."
+_DETAIL = "blue hat"
+_FACT = f"The log mentioned a {_DETAIL}."
+_PASSAGES = (
+    ("fictitious-chunk-a", "Fictitious Opinion A [1]", "A blue hat appeared in the log."),
+    ("fictitious-chunk-b", "Fictitious Opinion B [2]", "The filing was delayed."),
+)
+_PASSAGE_PAYLOAD = {"section_type": "opinion"}
+_PREVIEW = f"{_ANALYSIS} {notice.VERIFYING_PLACEHOLDER}\n\n"
+_SUPPORTED = f"The log is quoted in {_PASSAGES[0][1]}."
+_FINAL = f"{_ANALYSIS} {_SUPPORTED}\n\n{_FACT}"
+_MARKED_HISTORY = f"{notice.ANALYSIS_LABEL} {_ANALYSIS} {_SUPPORTED}\n\n{notice.ANALYSIS_LABEL} {_FACT}"
+_MARKED_FINAL = _MARKED_HISTORY.replace(_DETAIL, f"<u>{_DETAIL}</u>")
+
+
+@dataclass(frozen=True, slots=True)
+class _Group:
+    data: bytes
+    checkpoint: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Turn:
+    assistant_id: str
+    assistant: Mapping[str, object]
+    problem: Problem | None
+    checkpoints: tuple[Mapping[str, object], ...]
+    verdicts: Mapping[str, object]
+    response: owui.Response
+
+
+class LegalPipeContract(manifest_contract.FrontendContract):
+    client: owui.Client
+    account: owui.User
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        try:
+            report = owui.bootstrap(
+                manifest_contract.ContractHost(), manifest_contract.client_factory, cls.manifest(),
+                rendered_dir=cls.stack.directory,
+            )
+            assert report.ok, report.problem
+            # Reuse the admin sign-in because the frontend bounds attempts per account.
+            token = owuiturn.signin(
+                manifest_contract.client_factory, BREAK_GLASS.email, cls.stack.passwords["gideon_admin_password"],
+            )
+            cls.client = manifest_contract.client_factory(token=token)
+            admin, = (user for user in cls.client.users_all() if user.email == BREAK_GLASS.email)
+            assert admin.role == "admin", admin.role
+            cls.account = admin
+        except BaseException:
+            cls.tearDownClass()
+            raise
+
+    @cached_property
+    def chat(self) -> tuple[str, frozenset[str]]:
+        """Open one chat per test after the caller's session has been selected."""
+
+        listing = self.client.request("GET", "/api/models")
+        self.assertEqual(listing.status, 200)
+        assert isinstance(listing.body, dict) and isinstance(listing.body.get("data"), list)
+        self.assertIn(LEGAL_PIPE_ID, [row["id"] for row in listing.body["data"]])
+        ids_before = owuiturn.chat_ids(self.client)
+        return self.enterContext(self._new_chat(ids_before)), ids_before
+
+    @contextmanager
+    def _new_chat(self, ids_before: frozenset[str]) -> Iterator[str]:
+        # The stub needs the server-minted chat id before accepting the request.
+        client = self.client
+        response = client.request("POST", "/api/v1/chats/new", {"chat": {
+            "title": "Fictitious Legal contract",
+            "models": [LEGAL_PIPE_ID],
+            "history": {"currentId": None, "messages": {}},
+            "messages": [],
+        }})
+        self.assertEqual(response.status, 200)
+        assert isinstance(response.body, dict)
+        chat_id = response.body.get("id")
+        assert isinstance(chat_id, str) and chat_id and chat_id not in ids_before
+        try:
+            yield chat_id
+        finally:
+            problem = owuiturn.delete_chat(client, chat_id)
+            self.assertIsNone(problem, "Legal contract chat cleanup failed")
+
+    def _checkpoint(self, chat_id: str, assistant_id: str, field: str) -> Mapping[str, object]:
+        deadline = time.monotonic() + _CHECKPOINT_SECONDS
+        while time.monotonic() < deadline:
+            messages = owuiturn.candidate_messages(self.client, chat_id)
+            message = messages.get(assistant_id) if messages is not None else None
+            if isinstance(message, dict) and message.get(field):
+                self.assertIs(message.get("done"), False)
+                return message
+            time.sleep(_POLL_INTERVAL)
+        self.fail(f"Stored assistant message did not reach the {field} checkpoint.")
+
+    def _play(
+        self, *groups: _Group, prompt: str = _PROMPT, parent_id: str | None = None,
+        history: Sequence[Mapping[str, str]] = (), system: str | None = None,
+        refusal: TurnFailure | None = None, streamed: bool = True,
+    ) -> _Turn:
+        chat_id, ids_before = self.chat
+        user_id, assistant_id = str(uuid4()), str(uuid4())
+        name = uuid4().hex
+        expected = {
+            "email": self.account.email, "user_id": self.account.id, "chat_id": chat_id,
+            "message_id": assistant_id, "history": list(history),
+        }
+        script: dict[str, object] = {"name": name, "expect": expected}
+        if refusal is None:
+            script["groups"] = [group.data.decode() for group in groups]
+        else:
+            script["refusal"] = {"status": refusal.status, "body": refusal.to_body()}
+        scripts = self.stack.turn_scripts
+        staged = scripts / f"{name}.tmp"
+        staged.write_text(json.dumps(script), encoding="utf-8")
+        staged.replace(scripts / "next.json")
+
+        messages = [{"role": "user", "content": prompt}]
+        if system is not None:
+            messages.insert(0, {"role": "system", "content": system})
+        request = {
+            "model": LEGAL_PIPE_ID, "stream": streamed, "chat_id": chat_id,
+            "id": assistant_id, "parent_id": parent_id, "messages": messages,
+            "user_message": {
+                "id": user_id, "role": "user", "content": prompt, "parentId": parent_id,
+                "childrenIds": [assistant_id], "timestamp": int(time.time()), "models": [LEGAL_PIPE_ID],
+            },
+        }
+        gates = [scripts / f"{name}.{number}.gate" for number in range(1, len(groups) + 1)]
+        checkpoints = []
+        # Without a socket session the managed request waits for the Pipe.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(self.client.request, "POST", owuiturn.COMPLETIONS_PATH, request)
+            try:
+                for gate, group in zip(gates, groups, strict=True):
+                    gate.touch()
+                    if group.checkpoint is not None:
+                        checkpoints.append(self._checkpoint(chat_id, assistant_id, group.checkpoint))
+                response = pending.result()
+            finally:
+                # Release held groups before the worker joins, even on a failed checkpoint.
+                for gate in gates:
+                    if not gate.exists():
+                        gate.touch()
+
+        self.assertEqual(response.status, 200)
+        if streamed:
+            self.assertIsNone(response.body, "Managed streamed response should be null.")
+        found = owuiturn.find_turn_chat(
+            self.client, ids_before=ids_before, user_id=user_id, assistant_id=assistant_id,
+        )
+        self.assertEqual(found.chat_id, chat_id, found.problem)
+        stored = found.stored
+        assert stored is not None and stored.assistant is not None and stored.user is not None
+        self.assertEqual(stored.user.get("content"), prompt)
+        self.assertEqual(stored.assistant.get("model"), LEGAL_PIPE_ID)
+        verdict = self.stack.turn_verdicts / f"{name}.json"
+        self.assertTrue(verdict.is_file(), "The stub did not write a verdict for this turn.")
+        verdicts = json.loads(verdict.read_text(encoding="utf-8"))
+        self.assertEqual(verdicts, dict.fromkeys(expected, True))
+        return _Turn(assistant_id, stored.assistant, stored.problem, tuple(checkpoints), verdicts, response)
+
+    def _research_turn(self) -> _Turn:
+        passages = b"".join(
+            events.passage(number, chunk, number, citation=citation, document=document, payload=_PASSAGE_PAYLOAD)
+            for number, (chunk, citation, document) in enumerate(_PASSAGES, 1)
+        )
+        analysis: events.SentencePayload = {
+            "start": 0, "end": len(_ANALYSIS), "kind": "analysis", "shown": "sentence", "details": (),
+        }
+        placeholder: events.SentencePayload = {
+            "start": len(_ANALYSIS) + 1, "end": len(_PREVIEW.rstrip("\n")),
+            "kind": "source_claim", "shown": "placeholder", "details": (),
+        }
+        detail = _FINAL.index(_DETAIL)
+        fact: events.SentencePayload = {
+            "start": _FINAL.index(_FACT), "end": len(_FINAL), "kind": "user_fact", "shown": "sentence",
+            "details": ((detail, detail + len(_DETAIL)),),
+        }
+        return self._play(
+            _Group(passages + events.phase("retrieve", {}, line=_RETRIEVE), "statusHistory"),
+            _Group(events.phase("generate", 1, line=_GENERATE) + events.text(_PREVIEW, [analysis, placeholder]), "content"),
+            _Group(events.phase("repair", 1, line=_REPAIR) + events.answer(_FINAL, "complete", {}, sentences=[analysis, fact])),
+        )
+
+    def _assert_answer(self, turn: _Turn, text: str) -> None:
+        self.assertIsNone(turn.problem)
+        self.assertIs(turn.assistant.get("done"), True)
+        self.assertEqual(turn.assistant.get("content"), text)
+        output = turn.assistant.get("output")
+        assert isinstance(output, list)
+        item, = output
+        assert isinstance(item, dict)
+        self.assertEqual(item.get("type"), "message")
+        self.assertEqual(item.get("role"), "assistant")
+        parts = item.get("content")
+        assert isinstance(parts, list)
+        texts = []
+        for part in parts:
+            assert isinstance(part, dict) and isinstance(part.get("text"), str)
+            self.assertEqual(part.get("type"), "output_text")
+            texts.append(part["text"])
+        self.assertEqual("".join(texts), text)
+
+    def _assert_stream_error(self, turn: _Turn, failure: TurnFailure) -> None:
+        detail = failure.to_body()["error"]["message"]
+        self.assertEqual(turn.assistant.get("error"), {"content": {"detail": detail}})
+        self.assertEqual(turn.assistant.get("content"), "")
+        self.assertEqual(turn.assistant.get("output"), [])
+
+    def test_sources_are_stored_before_text(self) -> None:
+        chips, _ = self._research_turn().checkpoints
+        self.assertEqual(chips.get("content"), "")
+        self.assertFalse(chips.get("output"))
+        self.assertEqual(chips.get("sources"), [
+            {"source": {"name": citation}, "document": [document], "metadata": [{**_PASSAGE_PAYLOAD, "source": chunk}]}
+            for chunk, citation, document in _PASSAGES
+        ])
+
+    def test_status_history_leaves_retrieval_last_and_done(self) -> None:
+        turn = self._research_turn()
+        self.assertEqual(turn.assistant.get("statusHistory"), [
+            {"description": _RETRIEVE, "done": False},
+            {"description": _GENERATE, "done": False},
+            {"description": _REPAIR, "done": False},
+            {"description": _RETRIEVE, "done": True},
+        ])
+
+    def test_held_text_preserves_the_placeholder_and_marks_analysis(self) -> None:
+        _, held = self._research_turn().checkpoints
+        self.assertEqual(held.get("content"), f"{notice.ANALYSIS_LABEL} {_PREVIEW}")
+        self.assertFalse(held.get("output"))
+
+    def test_final_answer_replaces_held_text_in_content_and_output(self) -> None:
+        turn = self._research_turn()
+        self._assert_answer(turn, _MARKED_FINAL)
+        content = turn.assistant["content"]
+        assert isinstance(content, str)
+        self.assertNotIn(notice.VERIFYING_PLACEHOLDER, content)
+
+    def test_caller_headers_and_message_id_match_the_signed_in_admin(self) -> None:
+        turn = self._research_turn()
+        self.assertEqual(turn.verdicts, dict.fromkeys(("email", "user_id", "chat_id", "message_id", "history"), True))
+
+    def test_evaluation_identity_runs_legal_through_its_service_group_grant(self) -> None:
+        account, = (user for user in self.client.users_all() if user.email == EVAL_IDENTITY.email)
+        self.assertEqual(account.role, "user")
+        group, = (group for group in self.client.groups() if group.name == SERVICE_GROUP)
+        self.assertIn(account.id, self.client.group_members(group.id))
+        token = owuiturn.signin(
+            manifest_contract.client_factory, EVAL_IDENTITY.email, self.stack.passwords["gideon_eval_password"],
+        )
+        self.client = manifest_contract.client_factory(token=token)
+        self.account = account
+
+        answer = "Fictitious answer for the evaluation identity."
+        turn = self._play(_Group(events.answer(answer, "complete", {})))
+        self._assert_answer(turn, answer)
+
+    def test_failure_and_http_refusal_store_errors_and_stay_out_of_history(self) -> None:
+        failure = TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")
+        refused = TurnFailure(State.CALLER_NOT_ADMITTED)
+        failed_turn = self._play(_Group(events.failure(failure)))
+        self._assert_stream_error(failed_turn, failure)
+        first_question = {"role": "user", "text": _PROMPT}
+        refused_turn = self._play(
+            prompt=_FOLLOW_UP, parent_id=failed_turn.assistant_id, history=(first_question,), refusal=refused,
+        )
+        self._assert_stream_error(refused_turn, refused)
+        answer = "Fictitious follow-up answer."
+        third = self._play(
+            _Group(events.answer(answer, "complete", {})),
+            prompt="What is in the fictitious third record?", parent_id=refused_turn.assistant_id,
+            history=(first_question, {"role": "user", "text": _FOLLOW_UP}),
+        )
+        self.assertIs(third.verdicts["history"], True)
+        self._assert_answer(third, answer)
+
+    def test_cut_short_stream_keeps_the_prefix_and_stores_an_error(self) -> None:
+        prefix = f"Fictitious held paragraph. {notice.VERIFYING_PLACEHOLDER}\n\n"
+        turn = self._play(_Group(events.text(prefix)))
+        error = turn.assistant.get("error")
+        assert isinstance(error, dict) and isinstance(error.get("content"), dict)
+        self.assertIsInstance(error["content"].get("detail"), str)
+        self.assertTrue(error["content"]["detail"])
+        self.assertEqual(turn.assistant.get("content"), prefix)
+        self.assertEqual(turn.assistant.get("output"), [])
+        # The frontend can close the stream and still record an unsuccessful turn.
+        self.assertIsNotNone(turn.problem)
+
+    def test_nonstreamed_refusal_returns_an_error_and_stores_no_answer(self) -> None:
+        refused = TurnFailure(State.CALLER_NOT_ADMITTED)
+        turn = self._play(refusal=refused, streamed=False)
+        detail = refused.to_body()["error"]["message"]
+        self.assertEqual(turn.response.body, {"error": {"detail": detail}})
+        self.assertEqual(turn.assistant.get("error"), {"content": detail})
+        self.assertEqual(turn.assistant.get("content"), "")
+        self.assertFalse(turn.assistant.get("output"))
+
+    def test_follow_up_replays_label_without_underline_or_system_message(self) -> None:
+        first = self._research_turn()
+        self._assert_answer(first, _MARKED_FINAL)
+        answer = "Fictitious answer to the follow-up."
+        second = self._play(
+            _Group(events.answer(answer, "complete", {})), prompt=_FOLLOW_UP,
+            parent_id=first.assistant_id, system="Fictitious system instruction.",
+            history=({"role": "user", "text": _PROMPT}, {"role": "assistant", "text": _MARKED_HISTORY}),
+        )
+        self.assertIs(second.verdicts["history"], True)
+        self._assert_answer(second, answer)
+
+    def test_abstention_stores_the_notice_without_sources(self) -> None:
+        text = notice.abstention_notice(("fictitious-collection",), ())
+        line = "Searched the fictitious collection · 0 passages"
+        turn = self._play(_Group(events.phase("retrieve", {}, line=line) + events.answer(text, "abstained", {})))
+        self._assert_answer(turn, text)
+        self.assertFalse(turn.assistant.get("sources"))
+
+
+if __name__ == "__main__":
+    unittest.main()

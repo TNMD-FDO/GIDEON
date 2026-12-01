@@ -18,6 +18,7 @@ from unittest.mock import patch
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import opensearch_authinfo_result
 from regenerate_render_fixtures import fixture_lockfile_courts
+from test_owui import Frontend, factory_for
 from test_render import artifact_source_files, trial_inputs
 from test_render_ci import inputs
 
@@ -46,6 +47,7 @@ from gideon.host.render.ci import (
     RERANK_RELAY_SERVICE_NAME,
     ci_compose_document,
     ci_instruction,
+    ci_manifest,
 )
 from gideon.host.render.compose import (
     INTERNAL_NETWORK_NAME,
@@ -64,6 +66,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_TURN_SECRET_NAME,
     OPENSEARCH_UID,
 )
+from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID, LEGAL_PIPE_ID
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME
 from gideon.host.render.worker import DIR_MODE
 from gideon.host.report import StageResult
@@ -1094,6 +1097,7 @@ class Stages(unittest.TestCase):
         sibling = ci_stack()
         password = "fictitious-sibling-turn-password"
         host.files[str(sibling.secrets_dir / OPENSEARCH_TURN_SECRET_NAME)] = password + "\n"
+        host.files[str(sibling.project_dir / "open-webui" / "manifest.yaml")] = "models: []\n"
         client = type("Frontend", (), {"ready": lambda self: True})()
         with (
             patch.object(cistack_run.secrets, "SECRETS_DIR", sibling.secrets_dir),
@@ -1149,6 +1153,117 @@ class Stages(unittest.TestCase):
             f"{cistack_run.command('index promote <generation>')} with the generation the build names.",
         )
         self.assertNotIn(password, repr(result))
+
+
+class VerifyListing(unittest.TestCase):
+    """The sibling proves General is listed before its smoke runs."""
+
+    def setUp(self) -> None:
+        self.sibling = ci_stack()
+        self.host = FakeHost()
+        self.inputs = inputs()
+        self.manifest_path = str(self.sibling.project_dir / "open-webui" / "manifest.yaml")
+        manifest = ci_manifest(self.inputs)
+        self.host.files[self.manifest_path] = manifest
+        self.host.files[str(self.sibling.project_dir / "compose.yaml")] = yaml.safe_dump(
+            ci_compose_document(self.inputs),
+        )
+        self.host.files[str(self.sibling.secrets_dir / OPENSEARCH_TURN_SECRET_NAME)] = "fictitious-sibling-turn-password\n"
+        self.key_path = str(self.sibling.secrets_dir / "gideon_eval_api_key")
+        key = "sk-fictitious-sibling-eval"
+        self.host.files[self.key_path] = key + "\n"
+        self.frontend = Frontend()
+        self.frontend.users["u-eval"] = {"id": "u-eval", "email": EVAL_IDENTITY.email, "role": "user"}
+        self.frontend.keys["u-eval"] = key
+        self.frontend.models = yaml.safe_load(manifest)["models"]
+        self.legal_only = [model for model in self.frontend.models if model["id"] == LEGAL_PIPE_ID]
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def verify(self) -> StageResult:
+        with patch.object(cistack_run.secrets, "SECRETS_DIR", self.sibling.secrets_dir):
+            return cistack_run._verify_stage(
+                self.sibling,
+                self.host,
+                self.inputs,
+                client_factory=factory_for(self.frontend),
+                sleep=self.sleep,
+                clock=lambda: self.now,
+            )
+
+    def test_verify_reports_general_after_the_api_health_probe(self) -> None:
+        full = self.frontend.live_models()
+        self.frontend.models = self.legal_only
+        absent = self.frontend.live_models()
+        health = tuple(host_stack.exec_argv(
+            self.sibling.project_dir, API_SERVICE_NAME, "python3", "-c", cistack_run._HEALTH_SCRIPT,
+        ))
+
+        def listing() -> owui.Response:
+            self.assertIn(health, self.host.commands)
+            return full if self.sleeps else absent
+
+        with patch.object(self.frontend, "live_models", side_effect=listing):
+            result = self.verify()
+
+        self.assertEqual(result, StageResult(
+            "verify", True,
+            "CI services are running and healthy; frontend and gideon-api are ready, "
+            f"{GENERAL_MODEL_ID} appeared in the Open WebUI live model listing on reading 2",
+            "",
+        ))
+        self.assertEqual(self.frontend.calls, [("GET", "/ready"), ("GET", "/api/models"), ("GET", "/api/models")])
+        self.assertEqual(self.sleeps, [2.0])
+
+    def test_verify_refuses_when_general_never_appears(self) -> None:
+        self.frontend.models = self.legal_only
+
+        result = self.verify()
+
+        self.assertEqual((result.name, result.ok), ("verify", False))
+        self.assertEqual(
+            result.detail,
+            f"Open WebUI live model listing /api/models did not show {GENERAL_MODEL_ID} after 30 readings.",
+        )
+        self.assertEqual(result.fix, f"docker compose -f {self.sibling.project_dir}/compose.yaml logs open-webui")
+        self.assertEqual(self.frontend.calls, [("GET", "/ready")] + [("GET", "/api/models")] * 30)
+        self.assertEqual(sum(self.sleeps), 60.0)
+
+    def test_unreadable_manifest_names_its_path_and_the_up_fix(self) -> None:
+        self.host.read_errors[self.manifest_path] = PermissionError("fixture read refused")
+
+        result = self.verify()
+
+        self.assertEqual((result.name, result.ok), ("verify", False))
+        self.assertEqual(result.detail, f"CI Open WebUI manifest is unreadable: {self.manifest_path}.")
+        self.assertEqual(result.fix, "Run sudo python3 -m tools.cistack up, then retry.")
+        self.assertEqual(self.frontend.calls, [("GET", "/ready")])
+        self.assertEqual(self.sleeps, [])
+
+    def test_malformed_manifest_models_take_the_up_fix(self) -> None:
+        self.host.files[self.manifest_path] = "models: fictitious\n"
+
+        result = self.verify()
+
+        self.assertEqual((result.name, result.ok), ("verify", False))
+        self.assertEqual(result.detail, "manifest: Open WebUI manifest models are invalid.")
+        self.assertEqual(result.fix, "Run sudo python3 -m tools.cistack up, then retry.")
+        self.assertEqual(self.frontend.calls, [("GET", "/ready")])
+
+    def test_missing_eval_key_names_its_path_and_the_up_fix(self) -> None:
+        del self.host.files[self.key_path]
+
+        result = self.verify()
+
+        self.assertEqual((result.name, result.ok), ("verify", False))
+        self.assertEqual(result.detail, f"Secret file is missing: {self.key_path}.")
+        self.assertEqual(result.fix, "Run sudo python3 -m tools.cistack up, then retry.")
+        self.assertEqual(self.frontend.calls, [("GET", "/ready")])
+        self.assertEqual(self.sleeps, [])
 
 
 class DownAndSecrets(unittest.TestCase):

@@ -17,6 +17,7 @@ from test_turn_endpoint import (
     expected_hold_checks,
     with_finishing_delta,
 )
+from test_turn_hold import citation_inputs
 
 from gideon.turn import hold, notice, objects, turnaudit, turnlog
 from gideon.turn.answer import LEGAL_BRANCH
@@ -37,7 +38,7 @@ class TurnAudit(unittest.TestCase):
         )
 
     def test_detail_contains_the_kept_values_and_sorted_grants(self) -> None:
-        paragraph_hold = hold.ParagraphHold[object](())
+        paragraph_hold = hold.ParagraphHold[object]((), **citation_inputs())
         paragraph_hold.feed(TagReader(()).feed("Fictitious answer. [SRC:7] [SRC:?]"))
         paragraph_hold.finish()
         result = paragraph_hold.resolve()
@@ -100,7 +101,7 @@ class TurnAudit(unittest.TestCase):
         # Each check held the same sentences.
         totals = hold.CheckCounts(2, 1, 1)
         self.turn.gate_report = replace(
-            hold.ParagraphHold[object](()).report,
+            hold.ParagraphHold[object]((), **citation_inputs()).report,
             checks={check.id: totals for check in hold.CHECKS},
             sentences=totals,
         )

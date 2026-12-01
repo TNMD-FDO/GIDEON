@@ -8,6 +8,7 @@ from pathlib import Path
 from test_turn_citation import fictitious_hit
 
 from gideon.turn.citation import TagReader, TextPiece
+from gideon.turn.freeform import Finding, SentenceReading
 from gideon.turn.history import HistoryEntry
 from gideon.turn.kinds import KIND_RULE, Detail, classify_sentence, read_user_details
 
@@ -33,7 +34,11 @@ class KindRule(unittest.TestCase):
                     reader = TagReader(hits)
                     text = sentence["text"]
                     pieces = reader.feed(text) + reader.finish()
-                    result = classify_sentence(pieces, quote_open, user_details, case_names)
+                    reading = SentenceReading(
+                        tuple(Finding(**found) for found in sentence.get("citation_findings", ())),
+                        tuple(map(tuple, sentence["shielded_spans"])),
+                    )
+                    result = classify_sentence(pieces, quote_open, user_details, case_names, reading=reading)
                     self.assertEqual(result.kind, sentence["kind"])
                     self.assertEqual(result.matched_spans, tuple(map(tuple, sentence["matched_spans"])))
                     self.assertEqual(result.unmatched_types, tuple(sentence["unmatched_types"]))

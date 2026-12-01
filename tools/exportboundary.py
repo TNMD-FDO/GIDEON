@@ -3,8 +3,9 @@
 The public repository receives a ``git archive`` of each release tag; the
 paths listed here are omitted from the archive. ``.gitattributes``
 mirrors the list as ``export-ignore`` lines and ``tests/test_export_boundary.py``
-holds the two equal; the tests also import ``is_file_prefix`` and
-``text_pattern``. A whole test that reads an excluded path skips in an
+holds the two equal; the tests also import ``is_file_prefix``,
+``text_pattern``, and ``excluded_modules``, the last holding every kept
+Python file's imports to the modules the list does not omit. A whole test that reads an excluded path skips in an
 exported tree by ``in_export_tree``; a single read uses ``absent_from_export``.
 A kept path's absence is never tolerated.
 A case file's ``.held-out.ids`` sidecar leaves with its excluded file, its
@@ -107,6 +108,23 @@ def is_excluded(relative_posix_path: str) -> bool:
         or relative_posix_path.startswith(prefix + "/")
         for prefix in EXCLUDED_PREFIXES
     )
+
+
+def excluded_modules() -> tuple[str, ...]:
+    """Return the dotted module names the excluded prefixes spell.
+
+    A trailing ``.py`` is dropped from the last segment, and a prefix with a
+    segment that is no Python identifier (``CLAUDE.md``, ``docs/1-plans``)
+    names no module. The names come from the spelling alone, so they read the
+    same in an exported tree, where none of the omitted files exist.
+    """
+
+    names: list[str] = []
+    for prefix in EXCLUDED_PREFIXES:
+        parts = prefix.removesuffix(".py").split("/")
+        if all(part.isidentifier() for part in parts):
+            names.append(".".join(parts))
+    return tuple(names)
 
 
 def is_file_prefix(root: Path, prefix: str) -> bool:

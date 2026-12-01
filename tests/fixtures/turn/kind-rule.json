@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "cases": [
     {
       "name": "resolved tag takes precedence and opens a quotation",
@@ -10,6 +10,7 @@
         {
           "text": "The record says “or pay $9,999. [SRC:1]",
           "kind": "source_claim",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": true
@@ -17,6 +18,7 @@
         {
           "text": "The lantern stayed lit.”",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[0, 23]],
           "unmatched_types": [],
           "quote_open": false
@@ -32,6 +34,7 @@
         {
           "text": "“The quay was empty.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["quotation"],
           "quote_open": true
@@ -39,6 +42,7 @@
         {
           "text": "It stayed empty for 14 days.” [SRC:99]",
           "kind": "source_claim",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": false
@@ -46,6 +50,7 @@
         {
           "text": "That could explain the delay.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": false
@@ -61,6 +66,7 @@
         {
           "text": "I waited 14 days [SRC:\"] then left.",
           "kind": "source_claim",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": false
@@ -68,6 +74,7 @@
         {
           "text": "That could explain the delay.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": false
@@ -83,6 +90,7 @@
         {
           "text": "That might explain why the keeper left.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": false
@@ -98,6 +106,7 @@
         {
           "text": "After 14 days, the delay might explain the keeper's decision.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[6, 13]],
           "unmatched_types": [],
           "quote_open": false
@@ -113,6 +122,7 @@
         {
           "text": "After 14 days, the keeper asked for $987.65.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[6, 13]],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -128,6 +138,7 @@
         {
           "text": "The keeper asked for $987.65.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -143,6 +154,7 @@
         {
           "text": "The keeper waited 14 years.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -158,6 +170,7 @@
         {
           "text": "The keeper waited 14 days and marked the file 17.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -173,6 +186,7 @@
         {
           "text": "The lantern was marked 41.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[23, 25]],
           "unmatched_types": [],
           "quote_open": false
@@ -188,6 +202,7 @@
         {
           "text": "It took fourteen month.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[8, 22]],
           "unmatched_types": [],
           "quote_open": false
@@ -195,6 +210,7 @@
         {
           "text": "It was a fourteen-month delay.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[9, 23]],
           "unmatched_types": [],
           "quote_open": false
@@ -210,6 +226,7 @@
         {
           "text": "It was a fourteen-month delay.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -225,6 +242,7 @@
         {
           "text": "It was twenty one days.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[7, 22]],
           "unmatched_types": [],
           "quote_open": false
@@ -240,6 +258,7 @@
         {
           "text": "I waited one hundred and twenty-one minutes.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -255,6 +274,7 @@
         {
           "text": "One must show the keeper what changed.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": false
@@ -270,6 +290,7 @@
         {
           "text": "🪧 The sign says $1 234 567.80.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[16, 29]],
           "unmatched_types": [],
           "quote_open": false
@@ -285,6 +306,7 @@
         {
           "text": "The log marks it 250.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -292,6 +314,7 @@
         {
           "text": "The sign says usd 250.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[14, 21]],
           "unmatched_types": [],
           "quote_open": false
@@ -299,6 +322,7 @@
         {
           "text": "The sign says USD 250 million.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -314,6 +338,7 @@
         {
           "text": "The chart labels it 1 feet.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[20, 26]],
           "unmatched_types": [],
           "quote_open": false
@@ -329,6 +354,7 @@
         {
           "text": "The date was 2097-04-23 at 7:19 PM.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[13, 23], [27, 34]],
           "unmatched_types": [],
           "quote_open": false
@@ -344,6 +370,7 @@
         {
           "text": "It says APRIL TWENTY-THIRD, 2097.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[8, 32]],
           "unmatched_types": [],
           "quote_open": false
@@ -351,6 +378,7 @@
         {
           "text": "It says April 23, 2097.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -366,6 +394,7 @@
         {
           "text": "The log says 7:29.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -381,6 +410,7 @@
         {
           "text": "\n  2. Consider whether the passage applies [71].",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": false
@@ -388,6 +418,7 @@
         {
           "text": "The log has [ 71 ] in the margin.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -403,6 +434,7 @@
         {
           "text": "The log has [７１] in the margin.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -418,6 +450,7 @@
         {
           "text": "The instruction was “keep the lantern”.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[21, 37]],
           "unmatched_types": [],
           "quote_open": false
@@ -433,6 +466,7 @@
         {
           "text": "The log says \"There were 19 lanterns\".",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["quotation"],
           "quote_open": false
@@ -448,6 +482,7 @@
         {
           "text": "The log called it 'the missing lantern'.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": false
@@ -463,6 +498,7 @@
         {
           "text": "The note read “The harbor closed.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["quotation"],
           "quote_open": true
@@ -470,6 +506,7 @@
         {
           "text": "  The beacon stayed lit.”",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["quotation"],
           "quote_open": false
@@ -477,6 +514,7 @@
         {
           "text": "That raises another question.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": false
@@ -492,6 +530,7 @@
         {
           "text": "The note read \"The lantern was hidden.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["quotation"],
           "quote_open": true
@@ -499,6 +538,7 @@
         {
           "text": "  The watch ended after dark.\n",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["quotation"],
           "quote_open": true
@@ -514,6 +554,7 @@
         {
           "text": "I waited 14 days.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[9, 16]],
           "unmatched_types": [],
           "quote_open": false
@@ -529,6 +570,7 @@
         {
           "text": "I waited 14 days.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -544,6 +586,7 @@
         {
           "text": "It names 18 U.S.C. § 3663a(b)(1).",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[9, 32]],
           "unmatched_types": [],
           "quote_open": false
@@ -551,6 +594,7 @@
         {
           "text": "It names 18 U.S.C. § 3663a(1)(b).",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["citation"],
           "quote_open": false
@@ -558,6 +602,7 @@
         {
           "text": "It names 18 U.S.C. § 924(e).",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["citation"],
           "quote_open": false
@@ -573,6 +618,7 @@
         {
           "text": "The notes say \u00a7 924(c) and Rule 77.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[14, 22], [27, 34]],
           "unmatched_types": [],
           "quote_open": false
@@ -580,6 +626,7 @@
         {
           "text": "The notes say 18 U.S.C. § 924(c).",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["citation"],
           "quote_open": false
@@ -595,6 +642,7 @@
         {
           "text": "See 99 C.F.R. § 12.34, Fed. R. Evid. 901(b), and USSG § 7B1.9.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[4, 21], [23, 43], [49, 61]],
           "unmatched_types": [],
           "quote_open": false
@@ -610,6 +658,7 @@
         {
           "text": "The docket is 9:98-CV-01234-QZ.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[14, 30]],
           "unmatched_types": [],
           "quote_open": false
@@ -617,6 +666,7 @@
         {
           "text": "The docket is 9:98-cv-01234-QX.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["citation"],
           "quote_open": false
@@ -624,7 +674,7 @@
       ]
     },
     {
-      "name": "a reporter cite is read as figures",
+      "name": "an unheld reporter cite contributes no figures or citation detail",
       "question": "I never gave a reporter cite.",
       "history": [],
       "case_names": [],
@@ -632,23 +682,62 @@
         {
           "text": "See 999 F.3d 4719 for the fictitious example.",
           "kind": "analysis",
+          "shielded_spans": [[4, 17]],
+          "citation_findings": [{"reason": "reporter_cite", "start": 4, "end": 17, "user_held": false}],
           "matched_spans": [],
-          "unmatched_types": ["figure"],
+          "unmatched_types": [],
           "quote_open": false
         }
       ]
     },
     {
-      "name": "only the reporter volume matches",
+      "name": "a user figure matching the reporter volume contributes no detail",
       "question": "I marked an exhibit 999.",
       "history": [],
       "case_names": [],
       "sentences": [
         {
           "text": "See 999 F.3d 4719 for the fictitious example.",
+          "kind": "analysis",
+          "shielded_spans": [[4, 17]],
+          "citation_findings": [{"reason": "reporter_cite", "start": 4, "end": 17, "user_held": false}],
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a user-held reporter cite matches as one citation alongside ordinary details",
+      "question": "I waited 19 months for the fictitious lantern permit.",
+      "history": [{"role": "user", "text": "My fictitious example cited 999 F.3d 4719."}],
+      "case_names": ["Fictitious Lantern v. Beacon"],
+      "sentences": [
+        {
+          "text": "After 19 months, see 999 F.3d 4719 for the fictitious example.",
           "kind": "user_fact",
-          "matched_spans": [[4, 7]],
+          "shielded_spans": [[21, 34]],
+          "citation_findings": [{"reason": "reporter_cite", "start": 21, "end": 34, "user_held": true, "passes": true}],
+          "matched_spans": [[6, 15], [21, 34]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "See 999 F.3d 4719 after 23 days.",
+          "kind": "user_fact",
+          "shielded_spans": [[4, 17]],
+          "citation_findings": [{"reason": "reporter_cite", "start": 4, "end": 17, "user_held": true, "passes": true}],
+          "matched_spans": [[4, 17]],
           "unmatched_types": ["figure"],
+          "quote_open": false
+        },
+        {
+          "text": "See 999 F.3d 4719 after 19 months [SRC:1].",
+          "kind": "source_claim",
+          "shielded_spans": [[4, 17]],
+          "citation_findings": [{"reason": "reporter_cite", "start": 4, "end": 17, "user_held": true, "passes": true}],
+          "matched_spans": [],
+          "unmatched_types": [],
           "quote_open": false
         }
       ]
@@ -662,6 +751,7 @@
         {
           "text": "See Fictitious Harbor vs. Beacon for that argument.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[4, 32]],
           "unmatched_types": [],
           "quote_open": false
@@ -677,6 +767,7 @@
         {
           "text": "Consider In re Fictitious Lantern.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[9, 33]],
           "unmatched_types": [],
           "quote_open": false
@@ -684,6 +775,7 @@
         {
           "text": "Consider Ex parte Fictitious Quay.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -691,6 +783,7 @@
         {
           "text": "Consider Matter of Fictitious Watch.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -698,6 +791,7 @@
         {
           "text": "Consider Fictitious Quay v. Fictitious Watch.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -713,6 +807,7 @@
         {
           "text": "Consider Fictitious Beacon Route 47.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[9, 35]],
           "unmatched_types": [],
           "quote_open": false
@@ -728,6 +823,7 @@
         {
           "text": "Consider the Fictitious Beacon Route 47.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -735,6 +831,7 @@
         {
           "text": "The Beacon might be relevant.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": false
@@ -750,6 +847,7 @@
         {
           "text": "There were 5 weeks and 27 days.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[11, 18], [23, 30]],
           "unmatched_types": [],
           "quote_open": false
@@ -757,6 +855,7 @@
         {
           "text": "The log says 89 years.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -764,6 +863,7 @@
         {
           "text": "The note reads \"turn the lantern\".",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[16, 32]],
           "unmatched_types": [],
           "quote_open": false
@@ -771,6 +871,7 @@
         {
           "text": "Consider Fictitious Harbor v. Beacon.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -786,6 +887,7 @@
         {
           "text": "After 14 days, Fictitious Quay v. Watch cited Rule 77 and said \"shut the gate\".",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[6, 13]],
           "unmatched_types": ["case", "citation", "quotation"],
           "quote_open": false
@@ -801,6 +903,7 @@
         {
           "text": "That 14 month delay is long.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[5, 13]],
           "unmatched_types": [],
           "quote_open": false
@@ -816,6 +919,7 @@
         {
           "text": "In Fictitious Harbor v. Beacon the lantern mattered.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[3, 30]],
           "unmatched_types": [],
           "quote_open": false
@@ -831,6 +935,7 @@
         {
           "text": "North Fictitious Harbor v. Lee controls.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -846,6 +951,7 @@
         {
           "text": "U.S. v. Fictitious Reed supports suppression.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -861,6 +967,7 @@
         {
           "text": "The loss was $50k.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -876,6 +983,7 @@
         {
           "text": "The hearing was Jan. 3.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[16, 22]],
           "unmatched_types": [],
           "quote_open": false
@@ -891,6 +999,7 @@
         {
           "text": "They may first seek review.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": [],
           "quote_open": false
@@ -906,6 +1015,7 @@
         {
           "text": "North Fictitious Harbor v. Lee controls.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -921,6 +1031,7 @@
         {
           "text": "The hearing was april 3.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[16, 23]],
           "unmatched_types": [],
           "quote_open": false
@@ -928,6 +1039,7 @@
         {
           "text": "The hearing was june 3.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
           "quote_open": false
@@ -943,6 +1055,7 @@
         {
           "text": "Consider Fictitious Smith v. Jones.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[9, 34]],
           "unmatched_types": [],
           "quote_open": false
@@ -958,6 +1071,7 @@
         {
           "text": "Fictitious Smith v. Jones and Fictitious Brown v. White differ.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[0, 25]],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -973,6 +1087,7 @@
         {
           "text": "Fictitious Smith v. Jones and U.S. v. White differ.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[0, 25]],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -988,6 +1103,7 @@
         {
           "text": "Fictitious Smith v. Jones and In re White control.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[0, 25]],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -1003,6 +1119,7 @@
         {
           "text": "See Fictitious Smith v. Jones re: venue.",
           "kind": "analysis",
+          "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["case"],
           "quote_open": false
@@ -1018,6 +1135,7 @@
         {
           "text": "Fictitious Smith v. Jones and Fictitious Brown v. White differ.",
           "kind": "user_fact",
+          "shielded_spans": [],
           "matched_spans": [[0, 25]],
           "unmatched_types": ["case"],
           "quote_open": false

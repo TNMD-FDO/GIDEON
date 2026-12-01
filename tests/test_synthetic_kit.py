@@ -45,7 +45,7 @@ from gideon.host.report import Problem
 from gideon.host.sysio import PathLike
 from gideon.worker import treatment
 from gideon.worker.citations import NewCitation
-from tools.segmenter import manifest as segmenter_manifest
+from tools import kits
 from tools.synthetic import draft, intake, manifest
 
 QUESTION = "FICTITIOUS PRIVATE QUESTION SENTINEL"
@@ -848,13 +848,13 @@ class Draft(unittest.TestCase):
             out = root / "draft"
             host = SyntheticHost()
             owners = []
-            original = segmenter_manifest.os.fchown
+            original = kits.os.fchown
 
             def chown(descriptor: int, uid: int, gid: int) -> None:
                 owners.append((uid, gid))
                 original(descriptor, uid, gid)
 
-            with patch.object(segmenter_manifest.os, "fchown", side_effect=chown):
+            with patch.object(kits.os, "fchown", side_effect=chown):
                 code, output, errors = _run(host, root, out)
             self.assertEqual((code, errors), (0, ""), output)
             self.assertEqual(host.released, [backuplock.ENGINE_LOCK.path])
@@ -863,7 +863,7 @@ class Draft(unittest.TestCase):
             self.assertEqual(len(host.calls), 3)
             self.assertEqual(len(host.bodies), 6)
             self.assertEqual({path.name for path in out.iterdir()}, {"sheet.txt", "drafts.jsonl", "marks.template.txt", "manifest.json"})
-            self.assertEqual(owners, [manifest_owner := segmenter_manifest.owner_of(root)] * (4 * (len(host.documents) + 1)))
+            self.assertEqual(owners, [manifest_owner := kits.owner_of(root)] * (4 * (len(host.documents) + 1)))
             for path in out.iterdir():
                 self.assertEqual((path.stat().st_uid, path.stat().st_gid), manifest_owner)
                 self.assertEqual(path.stat().st_mode & 0o777, 0o644)
@@ -1152,7 +1152,7 @@ class Draft(unittest.TestCase):
 
             def write(path: Path, payload: bytes, *, owner: tuple[int, int] | None = None) -> None:
                 writes.append(path.name)
-                self.assertEqual(owner, segmenter_manifest.owner_of(root))
+                self.assertEqual(owner, kits.owner_of(root))
                 if len(writes) <= 4:
                     self.assertEqual(host.bodies, [])
                 if path.name == "manifest.json":
@@ -1253,7 +1253,7 @@ class Draft(unittest.TestCase):
             code, output, errors = _run(host, root, root / "draft", count=2)
             self.assertEqual((code, errors), (0, ""), output)
             value = json.loads((root / "draft/manifest.json").read_bytes())
-            case_pin = manifest.pin_file(category_path)
+            case_pin = kits.pin_file(category_path)
             assert case_pin is not None
             self.assertEqual(value["case_pin"], list(case_pin))
             self.assertEqual([entry["reason"] for entry in value["discards"]], ["hash-changed", "not-ready", "already-cased"])
@@ -4921,27 +4921,27 @@ class SharedManifest(unittest.TestCase):
     def test_absent_existing_appended_and_damaged_file_holds(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cases.jsonl"
-            self.assertIsNone(manifest.pin_file(path))
-            self.assertTrue(manifest.hold_file(path, None))
+            self.assertIsNone(kits.pin_file(path))
+            self.assertTrue(kits.hold_file(path, None))
             original = b"Fictitious first line\nFictitious second line\n"
             path.write_bytes(original)
-            pin = manifest.pin_file(path)
+            pin = kits.pin_file(path)
             self.assertEqual(pin, (2, hashlib.sha256(original).hexdigest()))
-            self.assertTrue(manifest.hold_file(path, None))
+            self.assertTrue(kits.hold_file(path, None))
             for raw, held in ((original, True), (original + b"Fictitious appended\n", True),
                               (original.replace(b"first", b"edited"), False), (original.splitlines(keepends=True)[0], False),
                               (original[:-1], False), (original + b"Partial", False)):
                 path.write_bytes(raw)
-                self.assertEqual(manifest.hold_file(path, pin), held)
+                self.assertEqual(kits.hold_file(path, pin), held)
             path.unlink()
-            self.assertFalse(manifest.hold_file(path, pin))
+            self.assertFalse(kits.hold_file(path, pin))
 
     def test_original_link_matches_the_segmenter_sheet_rule(self) -> None:
-        self.assertEqual(manifest.original_link(["1959 U.S. App. LEXIS 4083", "265 F.2d 521"]),
+        self.assertEqual(kits.original_link(["1959 U.S. App. LEXIS 4083", "265 F.2d 521"]),
                          "https://www.courtlistener.com/c/F.2d/265/521/")
-        self.assertEqual(manifest.original_link([]), "no printed reporter cite recorded; search the opinion id")
+        self.assertEqual(kits.original_link([]), "no printed reporter cite recorded; search the opinion id")
 
-    def test_imports_at_every_depth_and_write_helpers_are_imported(self) -> None:
+    def test_imports_at_every_depth_and_shared_helpers_are_imported(self) -> None:
         for module in (draft, intake, manifest):
             assert module.__file__ is not None
             tree = ast.parse(Path(module.__file__).read_text())
@@ -4952,13 +4952,21 @@ class SharedManifest(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom):
                     self.assertEqual(node.level, 0)
                     # No exception for tools.judgments: the export omits it and these modules ship.
-                    names = [node.module or ""]
+                    names = (
+                        [f"tools.{alias.name}" for alias in node.names]
+                        if node.module == "tools" else [node.module or ""]
+                    )
                 for name in names:
-                    self.assertTrue(name.split(".")[0] in sys.stdlib_module_names or name.startswith(("gideon.", "tools.segmenter", "tools.synthetic")))
+                    self.assertTrue(
+                        name.split(".")[0] in sys.stdlib_module_names
+                        or name.startswith(("gideon.", "tools.segmenter", "tools.synthetic"))
+                        or name == "tools.kits"
+                    )
                     if name.startswith("gideon.worker"):
                         self.assertIn(name, {"gideon.worker", "gideon.worker.citations"})
-        for name in ("owner_of", "make_directory", "write_atomic"):
-            self.assertIs(getattr(draft, name), getattr(segmenter_manifest, name))
+        for name in ("DraftError", "DraftHost", "check_output", "owner_of", "make_directory", "write_atomic"):
+            self.assertIs(getattr(draft, name), getattr(kits, name))
+        self.assertIs(intake.IntakeError, kits.IntakeError)
 
 
 if __name__ == "__main__":

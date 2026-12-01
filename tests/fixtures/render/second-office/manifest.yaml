@@ -15,7 +15,7 @@ inputs:
   build_box: false
 files:
   compose.yaml:
-    sha256: "43c906d3b51fdc984c1977abf432132bd7e181073ac89b67eb783a3269f4c5f4"
+    sha256: "196a49bb22ec33786481fca4a2d00110c49d31cbaba6918d810c048a14875768"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -119,7 +119,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "1a08c5e59a05dc8c726e369c439dbdbaac61410012570687e5118f2bb874914b"
+    sha256: "4e7ab22f21132879c389ba4cca7cd641efc989bf67eeb59fb875bf9f82d6cc59"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":
@@ -269,7 +269,7 @@ services:
   postgres: "3b43ac0eb8dbc26b40af79838dcccf2d78b6476c3c2bbe27855cac32eeef8c7e"
   qdrant: "46b503ebd02fc1440e97937b83c10f7ab893c707cc2ca51f063e6e62c5c0a8f9"
   opensearch: "1fc19743fed0e2b426dd61178edd024f732d84e5948eb0db826c76b5aec762b0"
-  open-webui: "de394123bcd628a3cbffe86c392c04f07b91552c47c7b05636718a4b7a43650d"
+  open-webui: "03c95fbbfb91746dda2d8724baf57d883f72681f74c536c255a746c504f19bc2"
   gideon-generator: "8cdb38ca9883e9689053bb4962d060c856c461d02048d210167c53f8eb4a79b0"
   gideon-embed: "3ca04e74cdc5328c840b2cbe2dd6b8814dcf6927710d535818fe56a2b433f102"
   gideon-rerank-2: "58e3c6ac0c1ff0b3d360b6f8c4baaa44ff75a8aefd91915661789d36ecd374c7"

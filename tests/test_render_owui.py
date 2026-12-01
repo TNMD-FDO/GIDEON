@@ -54,11 +54,17 @@ from gideon.host.render.owui import (
     GENERAL_FUNCTION_CALLING,
     GENERAL_MODEL_ID,
     GENERAL_TEMPLATE,
+    LEGAL_PIPE_DESCRIPTION,
+    LEGAL_PIPE_ID,
+    LEGAL_PIPE_NAME,
+    LEGAL_PIPE_TEMPLATE,
+    LEGAL_TEMPLATE,
     MODEL_GRANT_CREATED_AT,
     MODEL_GRANT_ID,
     MODEL_GRANT_RESOURCE_TYPE,
     OWUI_COLLECTION_PREFIX,
     OWUI_SECRET_NAMES,
+    PERMISSIONS_TEMPLATE,
     SERVICE_GROUP,
     SYNC_ROW_CREATED_AT,
     SYNC_ROW_UPDATED_AT,
@@ -73,6 +79,8 @@ from gideon.host.render.owui import (
     general_instruction_text,
     general_preset_record,
     general_texts,
+    legal_texts,
+    model_record_ids,
     owui_environment,
     owui_secret_environment,
     owui_secret_names,
@@ -105,7 +113,8 @@ from gideon.host.render.systemd import (
     VerifyServiceArtifact,
     VerifyTimerArtifact,
 )
-from gideon.host.site import load_site
+from gideon.host.site import group_name, load_site
+from gideon.turn.answer import LEGAL_BRANCH
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
@@ -279,6 +288,7 @@ class Environment(unittest.TestCase):
                     "ENABLE_FOLLOW_UP_GENERATION",
                     "ENABLE_AUTOCOMPLETE_GENERATION",
                     "DEFAULT_MODELS",
+                    "MODEL_ORDER_LIST",
                 )
             },
             {
@@ -289,6 +299,7 @@ class Environment(unittest.TestCase):
                 "ENABLE_FOLLOW_UP_GENERATION": "false",
                 "ENABLE_AUTOCOMPLETE_GENERATION": "false",
                 "DEFAULT_MODELS": GENERAL_MODEL_ID,
+                "MODEL_ORDER_LIST": '["gideon-general","gideon-legal"]',
             },
         )
         self.assertEqual(
@@ -304,6 +315,7 @@ class Environment(unittest.TestCase):
                 "ENABLE_FOLLOW_UP_GENERATION",
                 "ENABLE_AUTOCOMPLETE_GENERATION",
                 "DEFAULT_MODELS",
+                "MODEL_ORDER_LIST",
                 "WEB_SEARCH_ENGINE",
                 "SEARXNG_QUERY_URL",
                 "WEB_SEARCH_RESULT_COUNT",
@@ -503,6 +515,7 @@ class Environment(unittest.TestCase):
         self.assertNotIn("ENABLE_FORWARD_USER_INFO_HEADERS", no_gpu)
         self.assertNotIn("TASK_MODEL_EXTERNAL", no_gpu)
         self.assertNotIn("DEFAULT_MODELS", no_gpu)
+        self.assertNotIn("MODEL_ORDER_LIST", no_gpu)
         self.assertNotIn("ENABLE_RETRIEVAL_QUERY_GENERATION", no_gpu)
         self.assertEqual(no_gpu["ENABLE_EVALUATION_ARENA_MODELS"], "false")
         self.assertNotIn("NO_PROXY", no_gpu)
@@ -510,6 +523,7 @@ class Environment(unittest.TestCase):
         self.assertNotIn("OPENAI_API_BASE_URLS", disconnected)
         self.assertNotIn("ENABLE_FORWARD_USER_INFO_HEADERS", disconnected)
         self.assertNotIn("DEFAULT_MODELS", disconnected)
+        self.assertNotIn("MODEL_ORDER_LIST", disconnected)
         self.assertEqual(disconnected["ENABLE_EVALUATION_ARENA_MODELS"], "false")
         self.assertEqual(disconnected["ENABLE_WEB_SEARCH"], "false")
         self.assertNotIn("USER_AGENT", disconnected)
@@ -612,7 +626,7 @@ class SecretEnv(unittest.TestCase):
 
 
 class Manifest(unittest.TestCase):
-    def test_groups_identities_and_general_record(self) -> None:
+    def test_groups_identities_and_models_in_registry_order(self) -> None:
         document = yaml.safe_load(ApplyManifestArtifact().emit(inputs(SECOND)))
         groups = {group["name"]: group for group in document["groups"]}
         self.assertEqual(list(groups), ["GIDEON-Users", "GIDEON-Admins", "EXD-Trial", "EXD-Habeas", SERVICE_GROUP])
@@ -641,8 +655,8 @@ class Manifest(unittest.TestCase):
                 {"username": EVAL_IDENTITY.username, "email": EVAL_IDENTITY.email, "role": "user", "groups": [SERVICE_GROUP]},
             ],
         )
-        self.assertEqual(document["functions"], [])
-        self.assertEqual(len(document["models"]), 1)
+        self.assertEqual(model_record_ids(), (GENERAL_MODEL_ID, LEGAL_PIPE_ID))
+        self.assertEqual(tuple(model["id"] for model in document["models"]), model_record_ids())
         general = document["models"][0]
         self.assertEqual(general, general_preset_record(inputs(SECOND)))
         self.assertEqual(general["id"], GENERAL_MODEL_ID)
@@ -684,6 +698,49 @@ class Manifest(unittest.TestCase):
             "web_search": True,
             "terminal": False,
         })
+
+    def test_legal_record_fields_and_group_read_grants(self) -> None:
+        for site_path in (EXAMPLE, SECOND, DN_GROUPS):
+            with self.subTest(site=site_path):
+                rendered_inputs = inputs(site_path)
+                document = yaml.safe_load(ApplyManifestArtifact().emit(rendered_inputs))
+                legal = next(model for model in document["models"] if model["id"] == LEGAL_PIPE_ID)
+                source = yaml.safe_load(rendered_inputs.templates[LEGAL_TEMPLATE])
+                description = Template(source["description"]).substitute(
+                    office_name=rendered_inputs.site.office.name
+                )
+                users_group = group_name(rendered_inputs.site.auth.ldap.users_group)
+                self.assertEqual(legal, {
+                    "id": LEGAL_PIPE_ID,
+                    "user_id": SYNC_ROW_USER_ID,
+                    "base_model_id": None,
+                    "name": LEGAL_PIPE_NAME,
+                    "params": {},
+                    "meta": {
+                        "description": description,
+                        "capabilities": {
+                            "builtin_tools": False,
+                            "file_upload": False,
+                            "file_context": False,
+                            "vision": False,
+                            "memory": False,
+                            "code_interpreter": False,
+                            "image_generation": False,
+                            "web_search": False,
+                            "terminal": False,
+                        },
+                        "suggestion_prompts": [],
+                        "filterIds": [],
+                    },
+                    "access_grants": [
+                        {"principal_type": "group", "group": users_group, "permission": "read"},
+                        {"principal_type": "group", "group": SERVICE_GROUP, "permission": "read"},
+                    ],
+                    "is_active": True,
+                    "updated_at": SYNC_ROW_UPDATED_AT,
+                    "created_at": SYNC_ROW_CREATED_AT,
+                })
+                self.assertEqual(source["name"], legal["name"])
 
     def test_general_records_differ_between_offices_only_by_the_office_name(self) -> None:
         first = yaml.safe_load(ApplyManifestArtifact().emit(inputs(EXAMPLE)))["models"][0]
@@ -735,46 +792,115 @@ class Manifest(unittest.TestCase):
         self.assertIn("$office_name", document["system_prompt"])
 
     def test_general_loader_refuses_invalid_template_shapes(self) -> None:
-        source = yaml.safe_load(inputs().templates["open-webui/general.yaml"])
+        base = inputs()
+        source = yaml.safe_load(base.templates[GENERAL_TEMPLATE])
+        placeholder_rule = "may carry only the $office_name placeholder; write a literal dollar sign as $$"
         cases = {
-            "missing key": ({"name": source["name"], "description": source["description"]}, "system_prompt"),
-            "extra key": ({**source, "extra": "nope"}, "extra"),
-            "empty text": ({**source, "name": ""}, "name"),
-            "non-string leaf": ({**source, "description": 1}, "description"),
-            "stray placeholder": ({**source, "description": "$unknown"}, "description"),
-            "unescaped dollar": ({**source, "system_prompt": "costs $5"}, "system_prompt"),
+            "missing key": ({"name": source["name"], "description": source["description"]}, "system_prompt is missing"),
+            "extra key": ({**source, "extra": "nope"}, "extra is not one of name, description, system_prompt"),
+            "empty text": ({**source, "name": ""}, "name must be a non-empty string"),
+            "non-string leaf": ({**source, "description": 1}, "description must be a non-empty string"),
+            "stray placeholder": ({**source, "description": "$unknown"}, f"description {placeholder_rule}"),
+            "unescaped dollar": ({**source, "system_prompt": "costs $5"}, f"system_prompt {placeholder_rule}"),
         }
-        for label, (document, leaf) in cases.items():
+        for label, (document, detail) in cases.items():
             with self.subTest(case=label):
-                rendered_inputs = inputs(
+                rendered_inputs = replace(
+                    base,
                     templates={
-                        **inputs().templates,
-                        "open-webui/general.yaml": yaml.safe_dump(document, sort_keys=False),
-                    }
+                        **base.templates,
+                        GENERAL_TEMPLATE: yaml.safe_dump(document, sort_keys=False),
+                    },
                 )
                 with self.assertRaises(ValueError) as ctx:
                     general_texts(rendered_inputs)
-                self.assertIn("open-webui/general.yaml", str(ctx.exception))
-                self.assertIn(leaf, str(ctx.exception))
+                self.assertEqual(str(ctx.exception), f"Render template {GENERAL_TEMPLATE} leaf {detail}.")
 
     def test_general_loader_refuses_a_missing_template(self) -> None:
-        rendered_inputs = inputs(templates={name: value for name, value in inputs().templates.items() if name != "open-webui/general.yaml"})
+        base = inputs()
+        templates = dict(base.templates)
+        del templates[GENERAL_TEMPLATE]
         with self.assertRaises(ValueError) as ctx:
-            general_texts(rendered_inputs)
-        self.assertIn("open-webui/general.yaml", str(ctx.exception))
+            general_texts(replace(base, templates=templates))
+        self.assertEqual(str(ctx.exception), f"Render template {GENERAL_TEMPLATE} is missing.")
 
-    def test_functions_are_empty_on_every_host_and_no_gpu_has_no_models(self) -> None:
-        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
-            with self.subTest(site_path=site_path, no_gpu=no_gpu):
-                document = yaml.safe_load(
-                    ApplyManifestArtifact().emit(inputs(site_path, no_gpu=no_gpu))
-                )
-                self.assertEqual(document["functions"], [])
-                self.assertEqual(len(document["models"]), 0 if no_gpu else 1)
+    def test_legal_texts_localize_only_the_office_placeholder(self) -> None:
+        localized_template = "name: Fictitious Research of $office_name\ndescription: Fixed fictitious text with $$5.\n"
+        for site_path in (EXAMPLE, SECOND):
+            with self.subTest(site=site_path):
+                base = inputs(site_path)
+                source = yaml.safe_load(base.templates[LEGAL_TEMPLATE])
+                texts = legal_texts(base)
+                for key, value in source.items():
+                    self.assertNotIn("{{", value)
+                    self.assertNotIn("}}", value)
+                    self.assertEqual(
+                        getattr(texts, key),
+                        Template(value).substitute(office_name=base.site.office.name),
+                    )
+                localized = legal_texts(replace(base, templates={**base.templates, LEGAL_TEMPLATE: localized_template}))
+                self.assertEqual(localized.name, f"Fictitious Research of {base.site.office.name}")
+                self.assertEqual(localized.description, "Fixed fictitious text with $5.")
+
+    def test_legal_loader_refuses_invalid_templates(self) -> None:
+        base = inputs()
+        templates = dict(base.templates)
+        source = yaml.safe_load(templates.pop(LEGAL_TEMPLATE))
+        with self.assertRaises(ValueError) as ctx:
+            legal_texts(replace(base, templates=templates))
+        self.assertEqual(str(ctx.exception), f"Render template {LEGAL_TEMPLATE} is missing.")
+        cases = (
+            ({**source, "system_prompt": "Fictitious prompt"}, "system_prompt is not one of name, description"),
+            ({**source, "name": ""}, "name must be a non-empty string"),
+            ({**source, "description": "$unknown"},
+             "description may carry only the $office_name placeholder; write a literal dollar sign as $$"),
+        )
+        for document, detail in cases:
+            with self.subTest(detail=detail):
+                templates[LEGAL_TEMPLATE] = yaml.safe_dump(document, sort_keys=False)
+                with self.assertRaises(ValueError) as ctx:
+                    legal_texts(replace(base, templates=templates))
+                self.assertEqual(str(ctx.exception), f"Render template {LEGAL_TEMPLATE} leaf {detail}.")
+
+    def test_gpu_manifest_carries_the_legal_pipe_in_the_functions_sync_form(self) -> None:
+        self.assertEqual(LEGAL_PIPE_ID, LEGAL_BRANCH)
+        self.assertEqual(LEGAL_PIPE_NAME, "Legal")
+        for site_path in (EXAMPLE, SECOND):
+            with self.subTest(site_path=site_path):
+                rendered_inputs = inputs(site_path)
+                document = yaml.safe_load(ApplyManifestArtifact().emit(rendered_inputs))
+                self.assertEqual(document["functions"], [{
+                    "id": LEGAL_PIPE_ID,
+                    "user_id": SYNC_ROW_USER_ID,
+                    "name": LEGAL_PIPE_NAME,
+                    "type": "pipe",
+                    "content": rendered_inputs.templates[LEGAL_PIPE_TEMPLATE],
+                    "meta": {"description": LEGAL_PIPE_DESCRIPTION},
+                    "valves": {},
+                    "is_active": True,
+                    "is_global": False,
+                    "updated_at": SYNC_ROW_UPDATED_AT,
+                    "created_at": SYNC_ROW_CREATED_AT,
+                }])
         self.assertEqual(
             ApplyManifestArtifact().template_paths,
-            ("open-webui/permissions.yaml", GENERAL_TEMPLATE),
+            (PERMISSIONS_TEMPLATE, GENERAL_TEMPLATE, LEGAL_TEMPLATE, LEGAL_PIPE_TEMPLATE),
         )
+
+    def test_no_gpu_manifest_has_no_functions_or_model_records(self) -> None:
+        document = yaml.safe_load(ApplyManifestArtifact().emit(inputs(no_gpu=True)))
+        self.assertEqual(document["functions"], [])
+        self.assertEqual(document["models"], [])
+
+    def test_manifest_refuses_a_broken_pipe_with_its_template_and_line(self) -> None:
+        rendered_inputs = inputs()
+        broken = replace(rendered_inputs, templates={
+            **rendered_inputs.templates, LEGAL_PIPE_TEMPLATE: "# Fictitious header\nclass Pipe(\n",
+        })
+        with self.assertRaises(ValueError) as ctx:
+            ApplyManifestArtifact().emit(broken)
+        self.assertIn(LEGAL_PIPE_TEMPLATE, str(ctx.exception))
+        self.assertIn("syntax error on line 2", str(ctx.exception))
 
     def test_dn_form_groups_are_named_by_their_cn(self) -> None:
         document = yaml.safe_load(ApplyManifestArtifact().emit(inputs(DN_GROUPS)))
@@ -1112,6 +1238,7 @@ class ComposeShape(unittest.TestCase):
         self.assertEqual(frontend_environment["WEBUI_URL"], f"http://127.0.0.1:{DRILL_PORT}")
         self.assertEqual(frontend_environment["ENABLE_OPENAI_API"], "false")
         self.assertNotIn("DEFAULT_MODELS", frontend_environment)
+        self.assertNotIn("MODEL_ORDER_LIST", frontend_environment)
         self.assertEqual(frontend_environment["ENABLE_EVALUATION_ARENA_MODELS"], "false")
         self.assertNotIn("OPENAI_API_BASE_URLS", frontend_environment)
         for name in (

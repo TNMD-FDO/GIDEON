@@ -15,8 +15,8 @@ from gideon.evaluation import evalset, judgments, sampling, synthetic
 from gideon.host import courts
 from gideon.host.index.sample import SAMPLE_SUFFIX, SOURCE_ID_MAX_LENGTH
 from gideon.host.render.worker import GENERATION_PATTERN
-from tools.segmenter.intake import IntakeError
-from tools.segmenter.manifest import write_atomic
+from tools import kits
+from tools.kits import IntakeError, write_atomic
 from tools.synthetic import manifest
 
 _MARK_LINE: Final[re.Pattern[str]] = re.compile(r"([0-9]+)\s+(accept|reject|correct)(?=\s|$)(.*)")
@@ -76,33 +76,35 @@ class Marks:
     corrections: Mapping[int, Correction]
 
 
-def _hex(value: object) -> bool:
-    return isinstance(value, str) and evalset.SHA256_PATTERN.fullmatch(value) is not None
-
-
 def _manifest_problem(rule: str = "shape") -> IntakeError:
     return IntakeError("manifest", f"manifest {rule} is invalid", _MANIFEST_FIX)
 
 
+def _manifest_unreadable() -> IntakeError:
+    return IntakeError("manifest", "manifest cannot be read", _MANIFEST_FIX)
+
+
 def _load_manifest(path: Path) -> Manifest:
-    try:
-        value = json.loads(path.read_bytes())
-    except (OSError, UnicodeError, ValueError) as error:
-        raise IntakeError("manifest", "manifest cannot be read", _MANIFEST_FIX) from error
-    if not isinstance(value, dict):
-        raise _manifest_problem()
-    if type(value.get("format")) is not int or value["format"] != manifest.MANIFEST_FORMAT:
-        raise IntakeError("manifest", "manifest format is unsupported",
-                          "Draft this category again with python3 -m tools.synthetic.draft and review the new sheet, then retry.")
-    if tuple(value) != manifest.MANIFEST_KEYS:
-        raise _manifest_problem()
+    value = kits.read_manifest(
+        path,
+        keys=manifest.MANIFEST_KEYS,
+        format_field="format",
+        format_value=manifest.MANIFEST_FORMAT,
+        unreadable=_manifest_unreadable,
+        not_json=_manifest_unreadable,
+        unsupported_format=lambda: IntakeError(
+            "manifest", "manifest format is unsupported",
+            "Draft this category again with python3 -m tools.synthetic.draft and review the new sheet, then retry.",
+        ),
+        invalid_shape=_manifest_problem,
+    )
     category = value["category"]
     template, reading = value["template"], value["reading"]
     seed, retry_seed = value["seed"], value["retry_seed"]
     spec = evalset.SHAPE_REGISTRY.get(("research-qa", category)) if isinstance(category, str) else None
     if (
         not isinstance(value["set_root"], str) or not Path(value["set_root"]).is_absolute()
-        or not _hex(value["set_digest"]) or not _hex(value["sheet_sha256"])
+        or not kits.is_hex(value["set_digest"]) or not kits.is_hex(value["sheet_sha256"])
         or spec is None or not spec.synthetic_keys
         or not isinstance(template, str) or template not in synthetic.TEMPLATES
         or not template.startswith(f"{category}@")
@@ -133,7 +135,7 @@ def _load_manifest(path: Path) -> Manifest:
     raw_pin = value["case_pin"]
     if raw_pin is not None and (
         not isinstance(raw_pin, list) or len(raw_pin) != 2
-        or type(raw_pin[0]) is not int or raw_pin[0] < 0 or not _hex(raw_pin[1])
+        or type(raw_pin[0]) is not int or raw_pin[0] < 0 or not kits.is_hex(raw_pin[1])
     ):
         raise _manifest_problem("case pin")
     entries: list[Mapping[str, object]] = []
@@ -147,7 +149,7 @@ def _load_manifest(path: Path) -> Manifest:
             type(entry["ordinal"]) is not int or entry["ordinal"] != ordinal
             or judgments.coordinate_findings(entry)
             or entry["source_id"] in seen
-            or not _hex(entry["doc_id"]) or not _hex(entry["quote_sha256"]) or not _hex(entry["draft_sha256"])
+            or not kits.is_hex(entry["doc_id"]) or not kits.is_hex(entry["quote_sha256"]) or not kits.is_hex(entry["draft_sha256"])
             or type(entry["length"]) is not int or entry["length"] != entry["end"] - entry["start"]
             or type(score) is not int or score not in (0, 1, 2, 3)
             or label != (synthetic.CLOSED_BOOK_LABEL if score >= synthetic.CLOSED_BOOK_SCORE else None)
@@ -171,7 +173,7 @@ def _load_manifest(path: Path) -> Manifest:
             or not isinstance(entry["source_id"], str)
             or not 1 <= len(entry["source_id"]) <= SOURCE_ID_MAX_LENGTH
             or judgments.SOURCE_ID_PATTERN.fullmatch(entry["source_id"]) is None
-            or (entry["edge"] is not None and not _hex(entry["edge"]))
+            or (entry["edge"] is not None and not kits.is_hex(entry["edge"]))
             or (entry["kind"] is not None and (
                 not isinstance(entry["kind"], str)
                 or entry["kind"] not in (*synthetic.TREATMENT_KINDS, *synthetic.ATTRIBUTION_KINDS)
@@ -398,7 +400,7 @@ def intake(manifest_path: Path, marks_path: Path, *, set_root: Path | None,
     relative = synthetic.case_path(provenance.category)
     path = target / relative
     try:
-        held = manifest.hold_file(path, provenance.case_pin)
+        held = kits.hold_file(path, provenance.case_pin)
         try:
             previous = path.read_bytes()
         except FileNotFoundError:

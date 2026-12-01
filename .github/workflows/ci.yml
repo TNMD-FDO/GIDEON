@@ -19,7 +19,12 @@ jobs:
     # failure, the last step lists the crash reports in /var/crash written
     # since that marker, by path and modification time, and reads none.
     runs-on: ${{ github.event_name == 'push' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "checks"]') || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    # The limit is 30 minutes in the private repository, whose hosted minutes
+    # are billed: the box's gate takes about 3 and a pull request's reduced
+    # gate fits inside it. The public export gets 60, since its hosted minutes
+    # are not billed and its whole suite takes about 34 on the slower class of
+    # hosted runner. fromJSON turns the chosen string into the number the key needs.
+    timeout-minutes: ${{ fromJSON(github.event.repository.private && '30' || '60') }}
     steps:
       - name: Mark the job start on the box
         id: mark-job-start
@@ -130,6 +135,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Frontend contract (stdlib unittest, no pip)
         run: python3 -m unittest tests/contract/owui_apply_manifest.py
+      - name: Legal Pipe contract (stdlib unittest, no pip)
+        run: python3 -m unittest tests/contract/owui_legal_pipe.py
 
   search-sentinel:
     # The search sentinel proves the query marker is absent from every log the

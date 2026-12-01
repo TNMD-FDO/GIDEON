@@ -8,7 +8,7 @@ from typing import Final, Literal, Self
 from gideon import guardrail
 from gideon.api.progress import REASONING_KEYS
 from gideon.api.sse import DONE_EVENT
-from gideon.turn import events
+from gideon.turn import events, freeform
 from gideon.turn.citation import CitationHit, TagReader
 from gideon.turn.events import EndWord, SentencePayload
 from gideon.turn.hold import (
@@ -18,7 +18,6 @@ from gideon.turn.hold import (
     Release,
     SentenceSpan,
 )
-from gideon.turn.kinds import UserDetails
 from gideon.turn.research import RESEARCH_CONFIG
 
 # The branch identifies Legal chats in the shared guardrail record.
@@ -144,12 +143,12 @@ class AnswerMechanics:
 
     def __init__(
         self, state: guardrail.StreamState, hits: Iterable[CitationHit], config: Mapping[str, object] = RESEARCH_CONFIG,
-        *, user_details: UserDetails | None = None,
+        *, citation_evidence: freeform.CitationEvidence, finder: freeform.Finder,
     ) -> None:
         self._check = guardrail.StreamCheck(state, judge=guardrail.judge_rendered)
         citations = tuple(hits)
         self._reader = TagReader(citations)
-        self._hold = ParagraphHold(citations, config, user_details=user_details, screen=self._screen)
+        self._hold = ParagraphHold(citations, config, citation_evidence=citation_evidence, finder=finder, screen=self._screen)
         # Whitespace the window released before any visible answer text: held back, so an
         # attempt whose answer is blank finishes empty and the retry never follows sent text.
         self._held = ""
@@ -274,7 +273,7 @@ class AnswerMechanics:
             step = AnswerStep(events=emitted, outcome=unfinished)
         elif not self._model_visible:
             step = AnswerStep(outcome="empty", finish_reason=finish_reason)
-        elif self._hold.held_sentences:
+        elif self._hold.repairable_sentences:
             step = AnswerStep(
                 events=emitted, outcome="finished", finish_reason=finish_reason, pending_hold=self._hold,
             )

@@ -6,6 +6,8 @@ file leaves it when its comments no longer cite excluded research notes.
 
 from __future__ import annotations
 
+import ast
+import os
 import re
 import subprocess
 import tarfile
@@ -21,6 +23,7 @@ from gideon.evaluation import evalset
 from tools.exportboundary import (
     EXCLUDED_PREFIXES,
     absent_from_export,
+    excluded_modules,
     in_export_tree,
     is_excluded,
     is_file_prefix,
@@ -340,6 +343,93 @@ def rule_links(root: Path) -> list[Finding]:
     return findings
 
 
+def _python_files(root: Path) -> tuple[Path, ...]:
+    paths: list[Path] = []
+    for directory, subdirectories, files in os.walk(root):
+        current = Path(directory)
+        subdirectories[:] = [
+            name
+            for name in subdirectories
+            if name not in _SKIP_DIRECTORIES
+            and not is_excluded((current / name).relative_to(root).as_posix())
+        ]
+        for name in files:
+            path = current / name
+            if name.endswith(".py") and not is_excluded(path.relative_to(root).as_posix()):
+                paths.append(path)
+    return tuple(sorted(paths))
+
+
+def _imported_names(node: ast.Import | ast.ImportFrom, package: tuple[str, ...]) -> list[str]:
+    """Return the module names a statement may load, a relative one resolved."""
+
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    base: list[str] = []
+    if node.level:
+        if node.level - 1 > len(package):
+            return []
+        base = list(package[: len(package) - (node.level - 1)])
+    if node.module:
+        base.extend(node.module.split("."))
+    if not base:
+        return []
+    module = ".".join(base)
+    return [module, *(f"{module}.{alias.name}" for alias in node.names if alias.name != "*")]
+
+
+def rule_imports(root: Path) -> list[Finding]:
+    """Find kept Python files importing a module the export omits.
+
+    Every ``import`` and ``from`` statement is read, nested and relative ones
+    included, and a ``from`` importing an omitted module by name counts. A
+    module named only as a string is out of the rule's reach.
+    """
+
+    omitted = excluded_modules()
+    findings: list[Finding] = []
+    for path in _python_files(root):
+        try:
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+        except (SyntaxError, ValueError) as error:
+            line = getattr(error, "lineno", None) or 1
+            findings.append(
+                _finding(
+                    root,
+                    path,
+                    line,
+                    "kept Python file does not parse, so its imports are unread",
+                    "Fix the file so it parses.",
+                )
+            )
+            continue
+        package = path.relative_to(root).parent.parts
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Import | ast.ImportFrom):
+                continue
+            hit = next(
+                (
+                    module
+                    for name in _imported_names(node, package)
+                    for module in omitted
+                    if name == module or name.startswith(module + ".")
+                ),
+                None,
+            )
+            if hit is None:
+                continue
+            findings.append(
+                _finding(
+                    root,
+                    path,
+                    node.lineno,
+                    f"import names omitted module {hit!r}",
+                    "Import a kept module, or move the code it needs to a kept one.",
+                )
+            )
+    return findings
+
+
 def findings(root: Path) -> list[Finding]:
     """Return all boundary findings in rule order."""
 
@@ -349,6 +439,7 @@ def findings(root: Path) -> list[Finding]:
     all_findings.extend(rule_held_out(root))
     all_findings.extend(rule_text(root))
     all_findings.extend(rule_links(root))
+    all_findings.extend(rule_imports(root))
     return all_findings
 
 
@@ -417,6 +508,11 @@ class CommittedTree(unittest.TestCase):
 
     def test_committed_links(self) -> None:
         items = rule_links(ROOT)
+        if items:
+            self.fail(render_findings(items))
+
+    def test_committed_imports(self) -> None:
+        items = rule_imports(ROOT)
         if items:
             self.fail(render_findings(items))
 
@@ -555,8 +651,68 @@ class SeededTrees(unittest.TestCase):
         self.assertEqual(items[0].line, 1)
         self.assertIn("backticked text", items[0].fix)
 
+    def test_imports_report_omitted_modules(self) -> None:
+        sources = {
+            "gideon/absolute.py": "import json\nfrom tools.judgments import kit\n",
+            "gideon/dotted.py": "import tools.tracker\n",
+            "gideon/nested.py": "def load():\n    from tools.signoffs import x\n    return x\n",
+            "tools/synthetic/draft.py": "from ..judgments import kit\n",
+            "tools/by_name.py": "from tools import tracker\n",
+            "tools/relative.py": "from . import judgments\n",
+            "tools/kept.py": (
+                "# tools.judgments is named here only in a comment\n"
+                "from tools.segmenter import draft\n"
+                'NAME = "tools.judgments"\n'
+            ),
+            "tools/judgments/kit.py": "import tools.tracker\n",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative, text in sources.items():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            items = rule_imports(root)
+        self.assertEqual(
+            [(item.path.as_posix(), item.line) for item in items],
+            [
+                ("gideon/absolute.py", 2),
+                ("gideon/dotted.py", 1),
+                ("gideon/nested.py", 2),
+                ("tools/by_name.py", 1),
+                ("tools/relative.py", 1),
+                ("tools/synthetic/draft.py", 1),
+            ],
+        )
+        self.assertIn("'tools.judgments'", items[0].problem)
+        self.assertIn("'tools.tracker'", items[3].problem)
+        self.assertIn("Import a kept module", items[0].fix)
+
+    def test_imports_report_an_unparsed_kept_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "gideon" / "broken.py"
+            path.parent.mkdir()
+            path.write_text("import json\ndef broken(:\n", encoding="utf-8")
+            items = rule_imports(root)
+        self.assertEqual([(item.path, item.line) for item in items], [(Path("gideon/broken.py"), 2)])
+        self.assertIn("does not parse", items[0].problem)
+
 
 class HelperContracts(unittest.TestCase):
+    def test_excluded_modules_follow_the_list_spelling(self) -> None:
+        names = excluded_modules()
+        self.assertIn("tools.judgments", names)
+        self.assertIn("tools.tracker", names)
+        self.assertIn("tests.test_archi", names)
+        self.assertNotIn("CLAUDE", names)
+        self.assertFalse(any(name.startswith(("docs.1", "eval.sets")) for name in names))
+        with patch(
+            "tools.exportboundary.EXCLUDED_PREFIXES",
+            ("tools/fictional", "tools/fictional_file.py", "docs/not-a-module", "README.dev.md"),
+        ):
+            self.assertEqual(excluded_modules(), ("tools.fictional", "tools.fictional_file"))
+
     def test_file_prefix_shape(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

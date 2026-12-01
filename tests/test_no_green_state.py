@@ -3,25 +3,29 @@
 import ast
 import re
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import test_turn_citation
 import test_turn_prompt
 from test_host_import_boundary import REPO_ROOT
+from test_render_owui import inputs
 from test_turn_answer import event_data
 from test_turn_history import fixture_findings
+from test_turn_hold import citation_inputs
 from test_turn_legs import turn_fixture
 from test_turn_notice import assert_no_green_state
 
 from gideon import guardrail
 from gideon.guardrail.families import FAMILIES
+from gideon.host.render.owui import legal_preset_record
 from gideon.turn import citation, notice, prompt, statusline
 from gideon.turn.answer import AnswerMechanics, stream_state
 from gideon.turn.history import prior_turn_messages
 from gideon.turn.states import State, TurnFailure
 
-ROOTS = [Path("gideon/turn")]
+ROOTS = [Path("gideon/turn"), Path("compose/open-webui/functions")]
 PLAN_SOURCE = Path("gideon/turn/plan.py")
 PLAN_EXCLUSION_VERSION = "query-plan@2"
 PLAN_EXCLUSIONS = ("PLAN_SYSTEM", "_CURRENT_MESSAGE_LABEL")
@@ -144,6 +148,14 @@ class FixedTurnText(unittest.TestCase):
 
 
 class RenderedTurnText(unittest.TestCase):
+    def test_legal_record_texts(self) -> None:
+        legal = legal_preset_record(inputs())
+        meta = legal["meta"]
+        assert isinstance(meta, Mapping)
+        for text in (legal["name"], meta["description"]):
+            assert isinstance(text, str)
+            assert_no_green_state(self, text)
+
     def test_each_recorded_citation(self) -> None:
         fixture = test_turn_citation.RenderedCitation()
         fixture.setUp()
@@ -209,7 +221,7 @@ class RenderedTurnText(unittest.TestCase):
             with self.subTest(family=family.name):
                 state = stream_state("What happened in the fictitious harbor?", guardrail.EVAL_SOURCE)
                 state.trip = guardrail.Trip(family.name, "fictitious-pattern")
-                step = AnswerMechanics(state, ()).fail_closed()
+                step = AnswerMechanics(state, (), **citation_inputs()).fail_closed()
                 refusal, = step.events
                 text = event_data(refusal, "text")["text"]
                 final = step.answer_event({})

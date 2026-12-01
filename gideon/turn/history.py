@@ -95,11 +95,11 @@ _CITATION_BOUNDARY = re.compile(
 _LEADING_PAGE = re.compile(r"(?:at[ \t]+)?\*{0,2}[0-9]+", re.IGNORECASE)
 
 
-def _citation_span(_: str, finding: CitationFinding) -> tuple[int, int]:
-    return finding.start, finding.end
+def _typed_end(_: str, finding: CitationFinding) -> int:
+    return finding.end
 
 
-def _full_span(text: str, finding: CitationFinding) -> tuple[int, int]:
+def _full_end(text: str, finding: CitationFinding) -> int:
     # The adapter's pin is the page itself, so it is removed wherever it directly
     # follows the comma: whole as reported, else by its leading page, whose range the
     # page-run rule then takes. The pages after it take the comma list's boundary check.
@@ -107,32 +107,31 @@ def _full_span(text: str, finding: CitationFinding) -> tuple[int, int]:
     leading = _LEADING_PAGE.match(reported)
     for pin in dict.fromkeys((reported, leading[0] if leading else "")):
         if pin and (match := re.match(rf"[ \t]*,[ \t]*{re.escape(pin)}(?![0-9])", text[finding.end:])):
-            return finding.start, finding.end + match.end()
-    return finding.start, finding.end
+            return finding.end + match.end()
+    return finding.end
 
 
-def _supra_span(text: str, finding: CitationFinding) -> tuple[int, int]:
+def _supra_end(text: str, finding: CitationFinding) -> int:
     # A bare supra finding can include the sentence's period.
-    end = finding.end - 1 if text[finding.end - 1] == "." else finding.end
-    return finding.start, end
+    return finding.end - 1 if text[finding.end - 1] == "." else finding.end
 
 
-def _reference_pin_span(text: str, finding: CitationFinding) -> tuple[int, int] | None:
+def _reference_pin_start(text: str, finding: CitationFinding) -> int | None:
     if not finding.pincite:
         return None
     pin = re.sub(r"\Aat[ \t]+", "", finding.pincite, flags=re.IGNORECASE)
     match = re.search(
         rf"[ \t]+at[ \t]+{re.escape(pin)}[ \t]*\Z", text[finding.start:finding.end], re.IGNORECASE,
     )
-    return (finding.start + match.start(), finding.end) if match else None
+    return finding.start + match.start() if match else None
 
 
-CITATION_RULES: Final[Mapping[str, Callable[[str, CitationFinding], tuple[int, int] | None]]] = MappingProxyType({
-    "full": _full_span,
-    "short": _citation_span,
-    "id": _citation_span,
-    "supra": _supra_span,
-    "reference": _reference_pin_span,
+CITATION_RULES: Final[Mapping[str, Callable[[str, CitationFinding], int]]] = MappingProxyType({
+    "full": _full_end,
+    "short": _typed_end,
+    "id": _typed_end,
+    "supra": _supra_end,
+    "reference": _typed_end,
 })
 _DOCKET_NUMBER = r"[0-9]+(?:[-:][A-Za-z0-9]+)+\b"
 _DOCKET_SEPARATOR = r"(?:[ \t]*,[ \t]*(?:and[ \t]+|&[ \t]*)?|[ \t]+and[ \t]+|[ \t]*&[ \t]*)"
@@ -152,6 +151,19 @@ def _page_run_end(text: str, start: int, end: int, limit: int) -> int:
     if match["suffix"] and not _CITATION_BOUNDARY.match(text, match.end()):
         return match.start("suffix")
     return match.end()
+
+
+def citation_end(text: str, finding: CitationFinding, *, limit: int | None = None) -> int:
+    """Return a case finding's end including its page run, bounded by the next finding if given."""
+
+    if limit is None:
+        limit = len(text)
+    end = CITATION_RULES[finding.form](text, finding)
+    if end > limit:
+        end = finding.end
+    if end < finding.end:
+        return end
+    return _page_run_end(text, finding.start, end, limit)
 
 
 def _cut(text: str, start: int, end: int, floor: int = 0) -> str:
@@ -191,15 +203,14 @@ def counted_name_only(text: str, findings: Sequence[CitationFinding]) -> NameOnl
     citations_removed = 0
     for index in range(len(ordered) - 1, -1, -1):
         finding = ordered[index]
-        if finding.kind != "case" or (span := CITATION_RULES[finding.form](text, finding)) is None:
+        if finding.kind != "case":
             continue
-        start, end = span
+        start = _reference_pin_start(text, finding) if finding.form == "reference" else finding.start
+        if start is None:
+            continue
         floor = ordered[index - 1].end if index else 0
-        limit = ordered[index + 1].start if index + 1 < len(ordered) else len(text)
-        if end > limit:
-            end = finding.end
-        if end >= finding.end:
-            end = _page_run_end(text, finding.start, end, limit)
+        limit = ordered[index + 1].start if index + 1 < len(ordered) else None
+        end = citation_end(text, finding, limit=limit)
         if start == finding.start:
             before = text[floor:start].rstrip(" \t")
             if before.endswith(","):

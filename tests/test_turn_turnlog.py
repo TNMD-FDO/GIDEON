@@ -9,12 +9,24 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Literal, cast, get_args
+from typing import Any, Literal, cast, get_args
 from unittest.mock import Mock, patch
+
+from test_turn_hold import citation_inputs
 
 from gideon import __version__, guardrail
 from gideon.evaluation import evalset
-from gideon.turn import citation, hold, kinds, pincite, plan, quotes, repair, turnlog
+from gideon.turn import (
+    citation,
+    freeform,
+    hold,
+    kinds,
+    pincite,
+    plan,
+    quotes,
+    repair,
+    turnlog,
+)
 from gideon.turn.finalset import SUPPORT_LEVELS, FinalHit, SupportLevel
 from gideon.turn.provenance import plan_provenance
 
@@ -132,7 +144,8 @@ class TurnLog(unittest.TestCase):
             hold.Position(2, 3), quote_check, "not_in_passage", (hit.number,), (hit.chunk_id,), "removed", ordinal=2,
         )
         self.turn.gate_report = hold.HoldReport(
-            sentence_rule=hold.SENTENCE_RULE, kind_rule=kinds.KIND_RULE, release_unit=cast(Literal["paragraph"], SENTINEL),
+            sentence_rule=hold.SENTENCE_RULE, kind_rule=kinds.KIND_RULE, freeform_rule=freeform.FREEFORM_RULE,
+            release_unit=cast(Literal["paragraph"], SENTINEL),
             paragraphs_released=True, sentences_checked=3, source_claims=2, source_claims_shown=-1,
             kinds={"source_claim": 2, "user_fact": True, "analysis": -1, cast(kinds.SentenceKind, SENTINEL): 7},
             checks={check: hold.CheckCounts(2, -1, 1), quote_check: hold.CheckCounts(1, 0, 1), SENTINEL: hold.CheckCounts(9, 0, 0)},
@@ -149,6 +162,7 @@ class TurnLog(unittest.TestCase):
                     "read": 3, "passed": True, "unjudged": -1, "not_in_passage": 2,
                     "bracket_too_wide": cast(int, SENTINEL), SENTINEL: 1,
                 },
+                "nested_citation": {"names": 5, "name_sentences": 2, SENTINEL: 99},
                 check: {"read": 99},
             },
         )
@@ -194,6 +208,7 @@ class TurnLog(unittest.TestCase):
             "quote_rule": quotes.QUOTE_RULE,
             "pincite_rule": pincite.PINCITE_RULE,
             "quotes": {"read": 3, "not_in_passage": 2},
+            "nested": {"names": 5, "name_sentences": 2},
             "tag_resolution": {"tags": None, "resolved": None, "unresolved": 2, "malformed": 1},
             "citations": {
                 "full": 1, "short": 0, "sections": {"majority": 1}, "badges": {"persuasive": 1},
@@ -210,6 +225,7 @@ class TurnLog(unittest.TestCase):
             "entries_truncated": False,
             "sentence_rule": hold.SENTENCE_RULE,
             "kind_rule": kinds.KIND_RULE,
+            "freeform_rule": freeform.FREEFORM_RULE,
             "hold": {
                 "release_unit": None,
                 "paragraphs_released": None, "sentences_checked": 3, "source_claims": 2, "source_claims_shown": None,
@@ -262,11 +278,43 @@ class TurnLog(unittest.TestCase):
             },
         ])
 
+    def test_free_citation_uses_the_declared_rule_and_removed_sentence_misses(self) -> None:
+        base = hold.ParagraphHold[object]((), **citation_inputs()).report
+        reasons = get_args(freeform.FreeCitationReason)
+        entries = tuple(
+            hold.HoldEntry(hold.Position(1, number), "free_citation", reason, (), (), "removed")
+            for number, reason in enumerate(reasons, 1)
+        )
+        counts = hold.CheckCounts(len(entries), 0, len(entries))
+        self.turn.gate_report = replace(base, checks={"free_citation": counts}, entries=entries, sentences=counts)
+
+        values = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+
+        projected = cast(dict[str, Any], values["gate_report"])
+        self.assertEqual(projected["freeform_rule"], freeform.FREEFORM_RULE)
+        self.assertEqual(projected["hold"]["checks"], {"free_citation": {
+            "held": len(entries), "repaired": 0, "removed": len(entries),
+        }})
+        shared = [
+            {"position": {"paragraph": 1, "sentence": number}, "check": "free_citation", "reason": reason, "chunk_ids": []}
+            for number, reason in enumerate(reasons, 1)
+        ]
+        self.assertEqual(projected["hold"]["entries"], [
+            {**entry, "quotation": None, "tag_numbers": [], "end": "removed"} for entry in shared
+        ])
+        self.assertEqual(values["misses"], [
+            {**entry, "kind": "sentence_removed", "stage2_scores": []} for entry in shared
+        ])
+
+        self.turn.gate_report = replace(self.turn.gate_report, freeform_rule=True)
+        invalid = cast(dict[str, object], turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)["gate_report"])
+        self.assertIsNone(invalid["freeform_rule"])
+
     def test_projects_bounded_pincite_counts_using_the_declared_words_and_ids(self) -> None:
         first = FinalHit(1, "fixture-pinned-chunk", 1, 1, None, "state_home", "score", None, "fixture-opinion", 3)
         second = replace(first, number=2, chunk_id="fixture-other-chunk")
         self.turn.evidence = (first, second)
-        report = hold.ParagraphHold[object](()).report
+        report = hold.ParagraphHold[object]((), **citation_inputs()).report
         counts = {"pinned": 1, "ranged": 2, "no_reporter": 3, "no_anchor": 4, "unbound": 5, "uncovered": 6}
         self.turn.gate_report = replace(report, citations=replace(
             report.citations,
@@ -297,7 +345,7 @@ class TurnLog(unittest.TestCase):
         self.assertNotIn(SENTINEL, repr(projected))
 
     def test_gate_report_is_kept_only_for_turns_that_can_send_generator_text(self) -> None:
-        paragraph_hold = hold.ParagraphHold[object](())
+        paragraph_hold = hold.ParagraphHold[object]((), **citation_inputs())
         paragraph_hold.feed(citation.TagReader(()).feed("A fictitious passage. [SRC:1]"))
         paragraph_hold.finish()
         result = paragraph_hold.resolve()
@@ -320,7 +368,7 @@ class TurnLog(unittest.TestCase):
             with self.subTest(check=check):
                 self.assertEqual(turnlog._CHECK_REASONS[check], get_args(kinds.DetailType))
 
-        paragraph_hold = hold.ParagraphHold[object](())
+        paragraph_hold = hold.ParagraphHold[object]((), **citation_inputs())
         paragraph_hold.feed((citation.TextPiece(f"{SENTINEL} charged $719."),))
         (release,) = paragraph_hold.finish()
         self.turn.outcome = "complete"
@@ -349,7 +397,7 @@ class TurnLog(unittest.TestCase):
             for sentence in range(1, limit + 2)
         )
         self.turn.gate_report = replace(
-            hold.ParagraphHold(()).report, entries=entries, entries_truncated=False,
+            hold.ParagraphHold((), **citation_inputs()).report, entries=entries, entries_truncated=False,
             checks={check: hold.CheckCounts(len(entries), 0, len(entries))},
         )
         turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)

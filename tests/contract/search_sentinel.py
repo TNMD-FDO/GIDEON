@@ -47,6 +47,7 @@ from gideon.host.render.owui import (
     EVAL_IDENTITY,
     EVAL_PASSWORD_SECRET,
     GENERAL_MODEL_ID,
+    LEGAL_PIPE_ID,
     owui_environment,
 )
 from gideon.host.render.searxng import (
@@ -187,12 +188,14 @@ def render_inputs() -> RenderInputs:
 
 def _manifest_model_id(manifest: Mapping[str, object]) -> str:
     models = manifest.get("models")
-    assert isinstance(models, list) and len(models) == 1
-    general = models[0]
-    assert isinstance(general, Mapping)
+    assert isinstance(models, list)
+    general, = (
+        model for model in models
+        if isinstance(model, Mapping) and model.get("id") == GENERAL_MODEL_ID
+    )
     assert general.get("base_model_id") is None
-    identifier = general.get("id")
-    assert isinstance(identifier, str) and identifier == GENERAL_MODEL_ID
+    identifier = general["id"]
+    assert isinstance(identifier, str)
     return identifier
 
 
@@ -791,18 +794,19 @@ class SearchSentinelContract(unittest.TestCase):
         )
         client = client_factory(token=token)
         # The chat route serves a per-worker model cache that only the listing
-        # refreshes, so the turn is preceded by one listing of General.
+        # refreshes, so read the evaluation identity's listing before the turn.
         listing = client.request("GET", "/api/models")
         if listing.status != 200 or not isinstance(listing.body, Mapping):
             raise AssertionError(f"model listing answered HTTP {listing.status}")
         listed = listing.body.get("data")
-        if (
-            not isinstance(listed, list)
-            or len(listed) != 1
-            or not isinstance(listed[0], Mapping)
-            or listed[0].get("id") != GENERAL_MODEL_ID
-        ):
-            raise AssertionError("model listing does not show General alone")
+        if not isinstance(listed, list):
+            raise AssertionError("model listing has no model list")
+        ids = {
+            row["id"] for row in listed
+            if isinstance(row, Mapping) and isinstance(row.get("id"), str)
+        }
+        if len(listed) != 2 or ids != {GENERAL_MODEL_ID, LEGAL_PIPE_ID}:
+            raise AssertionError("model listing does not show exactly General and Legal")
         before = owuiturn.chat_ids(client)
         user_id = str(uuid.uuid4())
         assistant_id = str(uuid.uuid4())

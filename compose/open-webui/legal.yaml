@@ -1,0 +1,10 @@
+# Release text for the Legal model record. The two parsed values use only the
+# $office_name placeholder. Write a literal dollar sign as $$ and avoid the
+# frontend's double-brace variables, which it substitutes at request time,
+# replacing unresolved variables with empty strings.
+# The description will end with a generated corpus coverage sentence.
+# Regenerate the GPU fixtures after editing this file.
+name: Legal
+description: >-
+  Legal researches case law in GIDEON's corpus and shows the passages it relied on.
+  It has no access to case files.

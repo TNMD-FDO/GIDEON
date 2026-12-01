@@ -1,4 +1,4 @@
-"""Check CI runner routing, label equality, concurrency, guards, gate flags, and crash reporting."""
+"""Check CI runner routing, label equality, concurrency, job limits, guards, gate flags, and crash reporting."""
 
 from __future__ import annotations
 
@@ -31,6 +31,12 @@ _STEP_GUARD = re.compile(
 _PULL_REQUEST_GATE = "runner.environment == 'github-hosted' && github.event_name == 'pull_request'"
 _HOSTED_GATE = "runner.environment == 'github-hosted' && github.event_name != 'pull_request'"
 _BOX_GATE = "runner.environment == 'self-hosted'"
+_PRIVATE_LIMIT = 30
+_PUBLIC_LIMIT = 60
+_TIMEOUT = re.compile(
+    r"\$\{\{\s*fromJSON\(\s*github\.event\.repository\.private\s*&&\s*"
+    r"'(?P<private>\d+)'\s*\|\|\s*'(?P<public>\d+)'\s*\)\s*}}"
+)
 _MARKER_ID = "mark-job-start"
 _TEMP_FILE = r"\$RUNNER_TEMP/[\w-][\w.-]*"
 _MARKER_WRITE = re.compile(rf':\s*>\s*"(?P<path>{_TEMP_FILE})"')
@@ -170,8 +176,14 @@ def workflow_findings(workflow: dict[str, Any]) -> list[str]:
     for name, job_labels in box_labels.items():
         if job_labels is None or not job_labels <= first_labels or job_labels <= checks_instance_labels:
             findings.append(f"{name}: routing")
-    if not isinstance(checks.get("timeout-minutes"), int) or checks["timeout-minutes"] <= 0:
+    timeout = _TIMEOUT.fullmatch(str(checks.get("timeout-minutes", "")).strip())
+    if timeout is None:
         findings.append("checks: timeout")
+    else:
+        if int(timeout.group("private")) != _PRIVATE_LIMIT:
+            findings.append("checks: private timeout")
+        if int(timeout.group("public")) != _PUBLIC_LIMIT:
+            findings.append("checks: public timeout")
 
     steps = checks["steps"]
     hosted: dict[str | None, list[str]] = {"==": [], "!=": [], None: []}
@@ -325,9 +337,29 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertIn(f"{name}: routing", findings)
 
     def test_seeded_checks_requires_timeout(self) -> None:
-        seed = copy.deepcopy(self.workflow)
-        del seed["jobs"]["checks"]["timeout-minutes"]
-        self.assertIn("checks: timeout", self.seeded_findings(seed))
+        for case, value in (("dropped", None), ("plain number", 30)):
+            with self.subTest(case=case):
+                seed = copy.deepcopy(self.workflow)
+                if value is None:
+                    del seed["jobs"]["checks"]["timeout-minutes"]
+                else:
+                    seed["jobs"]["checks"]["timeout-minutes"] = value
+                self.assertIn("checks: timeout", self.seeded_findings(seed))
+
+    def test_seeded_checks_timeout_holds_each_repository_limit(self) -> None:
+        limit = self.workflow["jobs"]["checks"]["timeout-minutes"]
+        for old, new, finding, other in (
+            (f"'{_PRIVATE_LIMIT}'", "'45'", "checks: private timeout", "checks: public timeout"),
+            (f"'{_PUBLIC_LIMIT}'", "'30'", "checks: public timeout", "checks: private timeout"),
+        ):
+            with self.subTest(finding=finding):
+                self.assertEqual(limit.count(old), 1)
+                seed = copy.deepcopy(self.workflow)
+                seed["jobs"]["checks"]["timeout-minutes"] = limit.replace(old, new)
+                findings = self.seeded_findings(seed)
+                self.assertIn(finding, findings)
+                self.assertNotIn(other, findings)
+                self.assertNotIn("checks: timeout", findings)
 
     def test_seeded_checks_step_requires_environment_guard(self) -> None:
         seed = copy.deepcopy(self.workflow)

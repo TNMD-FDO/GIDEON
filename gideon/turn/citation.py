@@ -181,7 +181,9 @@ def shown_cite(hit: CitationHit) -> str | None:
     return next((by_reporter[reporter] for reporter in _REPORTER_PREFERENCE if reporter in by_reporter), fallback)
 
 
-def _short_name(name: str) -> str:
+def short_name(name: str) -> str:
+    """Pick the named party used in a short citation."""
+
     first, versus, second = name.partition(" v. ")
     party = " ".join(first.casefold().removeprefix("the ").split())
     government = party in STATE_NAMES or party.partition(" of ")[0] in _GOVERNMENT_PARTIES
@@ -198,7 +200,7 @@ def render_risk(risk: RiskSignal) -> str:
     if signal is None or qualifier is None:
         raise ValueError("unsupported risk signal or qualifier")
 
-    name = _short_name(risk.name) if risk.name else ""
+    name = short_name(risk.name) if risk.name else ""
     year = str(risk.year) if risk.year is not None else ""
     court = risk.court_form if risk.source == "pattern" else None
     court_year = " ".join(part for part in (court, year) if part)
@@ -257,7 +259,7 @@ def render_citation(hit: CitationHit, *, short: bool = False, pincite: MentionPi
 
     name = hit.case_name
     if name and short:
-        name = _short_name(name)
+        name = short_name(name)
     cite = shown_cite(hit)
     reference = cite
     if cite and pincite is not None and pincite.pages:

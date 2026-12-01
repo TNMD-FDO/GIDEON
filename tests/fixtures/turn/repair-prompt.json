@@ -26,5 +26,43 @@
         "content": "Rewrite only the numbered sentences below. When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. Return one entry per numbered sentence, using its number as the position. Use empty text if you cannot rewrite a sentence as requested.\n\n1. The keeper wrote, “the violet beacon sank” [SRC:1] and “the silver pier vanished” [SRC:1].\n\nThe quotation is absent from the passage its tag names. Quote that passage's exact words and keep its tag, or return empty text for the sentence.\n\n2. The keeper wrote, “the second dock opened” [SRC:1].\n\nThe quotation comes from a different passage than its tag names. Tag the passage that contains the quotation.\n\n3. The keeper wrote, “The harbor [briefly] stayed open” [SRC:1].\n\nA bracketed change replaces too much of the passage. Quote the words as written and keep the passage's tag.\n\n4. The keeper wrote, “the lantern rested [SRC:2].\n\nA quotation mark has no partner. Close the quotation in the same sentence and keep the passage's tag.\n\n5. The keeper wrote, “the second [SRC:2] dock opened” [SRC:2].\nA source tag appears inside the quotation marks. Put it after the closing mark."
       }
     ]
+  },
+  "free_citations": {
+    "answer": "The fictitious lantern rule appears in 999 F.3d 73919.\nThe fictitious draft points to Lantern at 250.\nThe fictitious harbor rule cites 18 U.S.C. § 9999 [SRC:1].\nThe fictitious draft cites 999 Harv. L. Rev. 42 [SRC:1].\nThe fictitious harbor remained closed [7].\nThe fictitious lantern rule applies (pincite unavailable — no page data for this text).\nThe fictitious draft was unreadable.",
+    "reasons": [
+      "reporter_cite",
+      "short_form",
+      "exact_object",
+      "other_cite",
+      "bare_marker",
+      "rendered_line",
+      "unread"
+    ],
+    "added_messages": [
+      {
+        "role": "assistant",
+        "content": "The fictitious lantern rule appears in 999 F.3d 73919.\nThe fictitious draft points to Lantern at 250.\nThe fictitious harbor rule cites 18 U.S.C. § 9999 [SRC:1].\nThe fictitious draft cites 999 Harv. L. Rev. 42 [SRC:1].\nThe fictitious harbor remained closed [7].\nThe fictitious lantern rule applies (pincite unavailable — no page data for this text).\nThe fictitious draft was unreadable."
+      },
+      {
+        "role": "user",
+        "content": "Rewrite only the numbered sentences below. When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. Return one entry per numbered sentence, using its number as the position. Use empty text if you cannot rewrite a sentence as requested.\n\n1. The fictitious lantern rule appears in 999 F.3d 73919.\nRemove the reporter citation and keep any source tag that supports the sentence.\n\n2. The fictitious draft points to Lantern at 250.\nRemove the short-form citation and keep any source tag that supports the sentence.\n\n3. The fictitious harbor rule cites 18 U.S.C. § 9999 [SRC:1].\nRemove the unsupported citation and keep any source tag that supports the sentence.\n\n4. The fictitious draft cites 999 Harv. L. Rev. 42 [SRC:1].\nRemove the law or journal citation and keep any source tag that supports the sentence.\n\n5. The fictitious harbor remained closed [7].\nDrop the bracketed number or replace it with a source tag for a supplied passage that supports the sentence.\n\n6. The fictitious lantern rule applies (pincite unavailable — no page data for this text).\nRemove the pincite notice and keep any source tag that supports the sentence.\n\n7. The fictitious draft was unreadable.\nRewrite the sentence more briefly and keep any source tag that supports it."
+      }
+    ]
+  },
+  "nested_citations": {
+    "answer": "The fictitious draft follows Lantern v. Quay [SRC:1].",
+    "reasons": [
+      "nested_case"
+    ],
+    "added_messages": [
+      {
+        "role": "assistant",
+        "content": "The fictitious draft follows Lantern v. Quay [SRC:1]."
+      },
+      {
+        "role": "user",
+        "content": "Rewrite only the numbered sentences below. When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. Return one entry per numbered sentence, using its number as the position. Use empty text if you cannot rewrite a sentence as requested.\n\n1. The fictitious draft follows Lantern v. Quay [SRC:1].\nName the case only in the passage's quoted words and keep the passage's source tag."
+      }
+    ]
   }
 }

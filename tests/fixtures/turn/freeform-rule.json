@@ -1,0 +1,1624 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "the user's reporter cite with folded spaces in a tagged sentence",
+      "users": [
+        {
+          "text": "I typed 999 F.3d 246.",
+          "findings": [
+            {"start": 8, "end": 20, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+          ]
+        }
+      ],
+      "line": "The lantern rule [SRC:1] follows 999  F.3d 246.",
+      "findings": [
+        {"start": 27, "end": 40, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "The lantern rule [SRC:1] follows 999  F.3d 246.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 33, "end": 46, "user_held": true, "passes": true, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[33, 46]]
+        }
+      ]
+    },
+    {
+      "name": "additional page range at a citation boundary",
+      "users": [
+        {
+          "text": "I typed 999 F.3d 246.",
+          "findings": [
+            {"start": 8, "end": 20, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+          ]
+        }
+      ],
+      "line": "See 999 F.3d 246, 250–52.",
+      "findings": [
+        {"start": 4, "end": 16, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "See 999 F.3d 246, 250–52.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 4, "end": 24, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[4, 24]]
+        }
+      ]
+    },
+    {
+      "name": "additional page range before prose is ambiguous",
+      "users": [
+        {
+          "text": "I typed 999 F.3d 246.",
+          "findings": [
+            {"start": 8, "end": 20, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+          ]
+        }
+      ],
+      "line": "See 999 F.3d 246, 250–52 for the lantern rule.",
+      "findings": [
+        {"start": 4, "end": 16, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "See 999 F.3d 246, 250–52 for the lantern rule.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 4, "end": 16, "user_held": false, "passes": false, "ambiguous_suffix": true}
+          ],
+          "shielded_spans": [[4, 16]]
+        }
+      ]
+    },
+    {
+      "name": "the user's complete reporter cite and page range",
+      "users": [
+        {
+          "text": "I typed 999 F.3d 246, 250–52.",
+          "findings": [
+            {"start": 8, "end": 20, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+          ]
+        }
+      ],
+      "line": "See 999 F.3d 246, 250–52.",
+      "findings": [
+        {"start": 4, "end": 16, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "See 999 F.3d 246, 250–52.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 4, "end": 24, "user_held": true, "passes": true, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[4, 24]]
+        }
+      ]
+    },
+    {
+      "name": "an ambiguous page run in the question does not authorize the base cite",
+      "users": [
+        {
+          "text": "I typed 999 F.3d 246, 250–52 before the lantern rule.",
+          "findings": [
+            {"start": 8, "end": 20, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+          ]
+        }
+      ],
+      "line": "See 999 F.3d 246.",
+      "findings": [
+        {"start": 4, "end": 16, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "See 999 F.3d 246.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 4, "end": 16, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[4, 16]]
+        }
+      ]
+    },
+    {
+      "name": "reported star page belongs to the citation",
+      "users": [
+        {
+          "text": "I typed 2097 WL 123456, at *5.",
+          "findings": [
+            {"start": 8, "end": 22, "form": "full", "kind": "case", "reporter_cite": "2097 WL 123456", "pincite": "at *5"}
+          ]
+        }
+      ],
+      "line": "See 2097 WL 123456, at *5.",
+      "findings": [
+        {"start": 4, "end": 18, "form": "full", "kind": "case", "reporter_cite": "2097 WL 123456", "pincite": "at *5"}
+      ],
+      "expected": [
+        {
+          "sentence": "See 2097 WL 123456, at *5.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 4, "end": 25, "user_held": true, "passes": true, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[4, 25]]
+        }
+      ]
+    },
+    {
+      "name": "unreported star page before prose stays ambiguous",
+      "users": [
+        {
+          "text": "I typed 2097 WL 123456.",
+          "findings": [
+            {"start": 8, "end": 22, "form": "full", "kind": "case", "reporter_cite": "2097 WL 123456", "pincite": null}
+          ]
+        }
+      ],
+      "line": "See 2097 WL 123456, at *5 for the lantern rule.",
+      "findings": [
+        {"start": 4, "end": 18, "form": "full", "kind": "case", "reporter_cite": "2097 WL 123456", "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "See 2097 WL 123456, at *5 for the lantern rule.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 4, "end": 18, "user_held": false, "passes": false, "ambiguous_suffix": true}
+          ],
+          "shielded_spans": [[4, 18]]
+        }
+      ]
+    },
+    {
+      "name": "at without a comma starts an ambiguous suffix",
+      "users": [
+        {
+          "text": "I typed 999 F.3d 246.",
+          "findings": [
+            {"start": 8, "end": 20, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+          ]
+        }
+      ],
+      "line": "See 999 F.3d 246 at 250 for the lantern rule.",
+      "findings": [
+        {"start": 4, "end": 16, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "See 999 F.3d 246 at 250 for the lantern rule.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 4, "end": 16, "user_held": false, "passes": false, "ambiguous_suffix": true}
+          ],
+          "shielded_spans": [[4, 16]]
+        }
+      ]
+    },
+    {
+      "name": "the user's name and page from the pattern matches the adapter reference",
+      "users": [
+        {"text": "I typed Lantern at 250.", "findings": []}
+      ],
+      "line": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097); Lantern at 250.",
+      "findings": [
+        {"start": 19, "end": 31, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null},
+        {"start": 49, "end": 63, "form": "reference", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": "at 250"}
+      ],
+      "expected": [
+        {
+          "sentence": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097); Lantern at 250.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 19, "end": 31, "user_held": false, "passes": false, "ambiguous_suffix": false},
+            {"reason": "short_form", "start": 49, "end": 63, "user_held": true, "passes": true, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[19, 31], [49, 63]]
+        }
+      ]
+    },
+    {
+      "name": "the user's adapter reference matches the pattern without a full cite",
+      "users": [
+        {
+          "text": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097); Lantern at 250.",
+          "findings": [
+            {"start": 19, "end": 31, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null},
+            {"start": 49, "end": 63, "form": "reference", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": "at 250"}
+          ]
+        }
+      ],
+      "line": "See Lantern at 250.",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "See Lantern at 250.",
+          "findings": [
+            {"reason": "short_form", "start": 4, "end": 18, "user_held": true, "passes": true, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[4, 18]]
+        }
+      ]
+    },
+    {
+      "name": "a different party at the same page is held by the adapter reference",
+      "users": [
+        {
+          "text": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097); Lantern at 250.",
+          "findings": [
+            {"start": 19, "end": 31, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null},
+            {"start": 49, "end": 63, "form": "reference", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": "at 250"}
+          ]
+        }
+      ],
+      "line": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097); Beacon at 250.",
+      "findings": [
+        {"start": 19, "end": 31, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null},
+        {"start": 49, "end": 62, "form": "reference", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": "at 250"}
+      ],
+      "expected": [
+        {
+          "sentence": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097); Beacon at 250.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 19, "end": 31, "user_held": true, "passes": true, "ambiguous_suffix": false},
+            {"reason": "short_form", "start": 49, "end": 62, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[19, 31], [49, 62]]
+        }
+      ]
+    },
+    {
+      "name": "a different party at the same page is held by the pattern",
+      "users": [
+        {
+          "text": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097); Lantern at 250.",
+          "findings": [
+            {"start": 19, "end": 31, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null},
+            {"start": 49, "end": 63, "form": "reference", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": "at 250"}
+          ]
+        }
+      ],
+      "line": "See Beacon at 250.",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "See Beacon at 250.",
+          "findings": [
+            {"reason": "short_form", "start": 4, "end": 17, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[4, 17]]
+        }
+      ]
+    },
+    {
+      "name": "a multiword name and page range without a nearby citation",
+      "users": [],
+      "line": "See Moonbell Lantern, at 250–52.",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "See Moonbell Lantern, at 250–52.",
+          "findings": [
+            {"reason": "short_form", "start": 4, "end": 31, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[4, 31]]
+        }
+      ]
+    },
+    {
+      "name": "the pattern excludes weekdays months clock times meridiems units and percentages",
+      "users": [],
+      "line": "Lantern at 250; Monday at 5; May at 5; Beacon at 5:30; Osprey at 5 p.m.; Harbor at 5 km; Pier at 5%.",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "Lantern at 250; Monday at 5; May at 5; Beacon at 5:30; Osprey at 5 p.m.; Harbor at 5 km; Pier at 5%.",
+          "findings": [
+            {"reason": "short_form", "start": 0, "end": 14, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[0, 14]]
+        }
+      ]
+    },
+    {
+      "name": "a prose colon after a page does not make it a clock time",
+      "users": [],
+      "line": "See Lantern at 250: the harbor stayed closed.",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "See Lantern at 250: the harbor stayed closed.",
+          "findings": [
+            {"reason": "short_form", "start": 4, "end": 18, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[4, 18]]
+        }
+      ]
+    },
+    {
+      "name": "the user's reporter short form passes with folded whitespace",
+      "users": [
+        {
+          "text": "I typed 999 F.3d at 251.",
+          "findings": [
+            {"start": 8, "end": 23, "form": "short", "kind": "case", "reporter_cite": "999 F.3d at 251", "pincite": "251"}
+          ]
+        }
+      ],
+      "line": "See 999  F.3d at 251.",
+      "findings": [
+        {"start": 4, "end": 20, "form": "short", "kind": "case", "reporter_cite": "999 F.3d at 251", "pincite": "251"}
+      ],
+      "expected": [
+        {
+          "sentence": "See 999  F.3d at 251.",
+          "findings": [
+            {"reason": "short_form", "start": 4, "end": 20, "user_held": true, "passes": true, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[4, 20]]
+        }
+      ]
+    },
+    {
+      "name": "the reporter short form cannot borrow a different page",
+      "users": [
+        {
+          "text": "I typed 999 F.3d at 250.",
+          "findings": [
+            {"start": 8, "end": 23, "form": "short", "kind": "case", "reporter_cite": "999 F.3d at 250", "pincite": "250"}
+          ]
+        }
+      ],
+      "line": "See 999 F.3d at 251.",
+      "findings": [
+        {"start": 4, "end": 19, "form": "short", "kind": "case", "reporter_cite": "999 F.3d at 251", "pincite": "251"}
+      ],
+      "expected": [
+        {
+          "sentence": "See 999 F.3d at 251.",
+          "findings": [
+            {"reason": "short_form", "start": 4, "end": 19, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[4, 19]]
+        }
+      ]
+    },
+    {
+      "name": "Id. and supra stay held even if the user typed them",
+      "users": [
+        {
+          "text": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097); Id. at 250; Lantern, supra, at 252.",
+          "findings": [
+            {"start": 19, "end": 31, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null},
+            {"start": 49, "end": 59, "form": "id", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": "at 250"},
+            {"start": 70, "end": 83, "form": "supra", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": "at 252"}
+          ]
+        }
+      ],
+      "line": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097); Id. at 250; Lantern, supra, at 252.",
+      "findings": [
+        {"start": 19, "end": 31, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null},
+        {"start": 49, "end": 59, "form": "id", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": "at 250"},
+        {"start": 70, "end": 83, "form": "supra", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": "at 252"}
+      ],
+      "expected": [
+        {
+          "sentence": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097); Id. at 250; Lantern, supra, at 252.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 19, "end": 31, "user_held": true, "passes": true, "ambiguous_suffix": false},
+            {"reason": "short_form", "start": 49, "end": 59, "user_held": false, "passes": false, "ambiguous_suffix": false},
+            {"reason": "short_form", "start": 70, "end": 83, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[19, 31], [49, 59], [70, 83]]
+        }
+      ]
+    },
+    {
+      "name": "Id. after a source tag is held",
+      "users": [
+        {
+          "text": "I typed Id. at 250.",
+          "findings": [
+            {"start": 8, "end": 18, "form": "id", "kind": "unknown", "reporter_cite": null, "pincite": "at 250"}
+          ]
+        }
+      ],
+      "line": "The lantern rule [SRC:1], Id. at 250.",
+      "findings": [
+        {"start": 20, "end": 30, "form": "id", "kind": "unknown", "reporter_cite": null, "pincite": "at 250"}
+      ],
+      "expected": [
+        {
+          "sentence": "The lantern rule [SRC:1], Id. at 250.",
+          "findings": [
+            {"reason": "short_form", "start": 26, "end": 36, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[26, 36]]
+        }
+      ]
+    },
+    {
+      "name": "typed full pinned rendering and its bracket marker are found",
+      "users": [],
+      "line": "Lantern v. Beacon, 999 F.3d 246, 249 (6th Cir. 2097) [1]",
+      "findings": [
+        {"start": 19, "end": 31, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": "249"}
+      ],
+      "expected": [
+        {
+          "sentence": "Lantern v. Beacon, 999 F.3d 246, 249 (6th Cir. 2097) [1]",
+          "findings": [
+            {"reason": "reporter_cite", "start": 19, "end": 36, "user_held": false, "passes": false, "ambiguous_suffix": false},
+            {"reason": "bare_marker", "start": 53, "end": 56, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[19, 36]]
+        }
+      ]
+    },
+    {
+      "name": "typed short pinned rendering and its bracket marker are found",
+      "users": [],
+      "line": "Lantern, 999 F.3d at 251 [1]",
+      "findings": [
+        {"start": 9, "end": 24, "form": "short", "kind": "case", "reporter_cite": "999 F.3d at 251", "pincite": "251"}
+      ],
+      "expected": [
+        {
+          "sentence": "Lantern, 999 F.3d at 251 [1]",
+          "findings": [
+            {"reason": "short_form", "start": 9, "end": 24, "user_held": false, "passes": false, "ambiguous_suffix": false},
+            {"reason": "bare_marker", "start": 25, "end": 28, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[9, 24]]
+        }
+      ]
+    },
+    {
+      "name": "typed full rendering with the unavailable pincite notice is found",
+      "users": [],
+      "line": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097) (pincite unavailable — no page data for this text) [1]",
+      "findings": [
+        {"start": 19, "end": 31, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "Lantern v. Beacon, 999 F.3d 246 (6th Cir. 2097) (pincite unavailable — no page data for this text) [1]",
+          "findings": [
+            {"reason": "reporter_cite", "start": 19, "end": 31, "user_held": false, "passes": false, "ambiguous_suffix": false},
+            {"reason": "rendered_line", "start": 48, "end": 98, "user_held": false, "passes": false, "ambiguous_suffix": false},
+            {"reason": "bare_marker", "start": 99, "end": 102, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[19, 31]]
+        }
+      ]
+    },
+    {
+      "name": "source tags and unfinished candidates differ from bare markers",
+      "users": [],
+      "line": "The lantern rule [SRC:1] [3] [SRC:",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The lantern rule [SRC:1] [3] [SRC:",
+          "findings": [
+            {"reason": "bare_marker", "start": 25, "end": 28, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "opaque source tags separate citation tokens",
+      "users": [],
+      "line": "999 [SRC:1]F.3d 246; Lantern [SRC:1]at 250.",
+      "findings": [],
+      "expected": [
+        {"sentence": "999 [SRC:1]F.3d 246; Lantern [SRC:1]at 250.", "findings": [], "shielded_spans": []}
+      ]
+    },
+    {
+      "name": "passed quote after an earlier tag exempts only its own citation and bracket",
+      "users": [],
+      "line": "The first [SRC:1] “999 F.3d 246 and [2] were listed” [SRC:2], but 999 F.3d 246 was missing.",
+      "findings": [
+        {"start": 13, "end": 25, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null},
+        {"start": 54, "end": 66, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "passages": {"1": "The first lantern was blue.", "2": "999 F.3d 246 and two were listed"},
+      "expected": [
+        {
+          "sentence": "The first [SRC:1] “999 F.3d 246 and [2] were listed” [SRC:2], but 999 F.3d 246 was missing.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 19, "end": 31, "user_held": false, "passes": true, "ambiguous_suffix": false},
+            {"reason": "bare_marker", "start": 36, "end": 39, "user_held": false, "passes": true, "ambiguous_suffix": false},
+            {"reason": "reporter_cite", "start": 66, "end": 78, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[19, 31], [66, 78]]
+        }
+      ]
+    },
+    {
+      "name": "failed quotation does not exempt its citation",
+      "users": [],
+      "line": "“999 F.3d 246 was listed” [SRC:1].",
+      "findings": [
+        {"start": 1, "end": 13, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "passages": {"1": "The fictitious lantern was blue."},
+      "expected": [
+        {
+          "sentence": "“999 F.3d 246 was listed” [SRC:1].",
+          "findings": [
+            {"reason": "reporter_cite", "start": 1, "end": 13, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[1, 13]]
+        }
+      ]
+    },
+    {
+      "name": "unjudged quotation does not exempt its citation",
+      "users": [],
+      "line": "“999 F.3d 246 was listed.”",
+      "findings": [
+        {"start": 1, "end": 13, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "“999 F.3d 246 was listed.”",
+          "findings": [
+            {"reason": "reporter_cite", "start": 1, "end": 13, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[1, 13]]
+        }
+      ]
+    },
+    {
+      "name": "one reporter cite crosses the sentence rule boundary",
+      "users": [],
+      "line": "See 999 S. Ct. 246 for the lantern rule.",
+      "findings": [
+        {"start": 4, "end": 18, "form": "full", "kind": "case", "reporter_cite": "999 S. Ct. 246", "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "See 999 S. Ct.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 4, "end": 14, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": true}
+          ],
+          "cut_citation": true,
+          "shielded_spans": [[4, 14]]
+        },
+        {
+          "sentence": " 246 for the lantern rule.",
+          "findings": [
+            {"reason": "reporter_cite", "start": 0, "end": 4, "user_held": false, "passes": false, "ambiguous_suffix": false, "cut": true}
+          ],
+          "cut_citation": true,
+          "shielded_spans": [[0, 4]]
+        }
+      ]
+    },
+    {
+      "name": "a tagged passage supplies the statute section despite a different subsection",
+      "users": [],
+      "line": "The fictitious rule cites 18 U.S.C. § 9999(a) [SRC:1].",
+      "findings": [
+        {"start": 26, "end": 42, "form": "full", "kind": "law", "reporter_cite": null, "pincite": "(a)"}
+      ],
+      "passages": {"1": "The fictitious lantern register cites 18 U.S.C. § 9999(b)."},
+      "expected": [
+        {
+          "sentence": "The fictitious rule cites 18 U.S.C. § 9999(a) [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 26, "end": 45, "user_held": false, "passes": true}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a different sentence tag cannot supply the statute section",
+      "users": [],
+      "line": "A fictitious clerk reviewed the register [SRC:1]. The rule cites 18 U.S.C. § 9999(a) [SRC:2].",
+      "findings": [
+        {"start": 59, "end": 75, "form": "full", "kind": "law", "reporter_cite": null, "pincite": "(a)"}
+      ],
+      "passages": {"1": "The fictitious lantern register cites 18 U.S.C. § 9999(b).", "2": "The fictitious harbor had a wooden gate."},
+      "expected": [
+        {"sentence": "A fictitious clerk reviewed the register [SRC:1].", "findings": [], "shielded_spans": []},
+        {
+          "sentence": " The rule cites 18 U.S.C. § 9999(a) [SRC:2].",
+          "findings": [
+            {"reason": "exact_object", "start": 16, "end": 35, "user_held": false, "passes": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "the user docket passes despite being absent from the tagged passage",
+      "users": [
+        {"text": "My fictitious docket was 9:98-CV-01234-QZ.", "findings": []}
+      ],
+      "line": "The fictitious docket is 9:98-cv-01234-QZ [SRC:1].",
+      "findings": [],
+      "passages": {"1": "The fictitious harbor had a wooden gate."},
+      "expected": [
+        {
+          "sentence": "The fictitious docket is 9:98-cv-01234-QZ [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 25, "end": 41, "user_held": true, "passes": true}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "an unkeyed docket matches by folded passage text",
+      "users": [],
+      "line": "The fictitious docket is 9:98-cv-01234-QZ [SRC:1].",
+      "findings": [],
+      "passages": {"1": "The fictitious register lists docket 9:98-CV-01234-QZ."},
+      "expected": [
+        {
+          "sentence": "The fictitious docket is 9:98-cv-01234-QZ [SRC:1].",
+          "findings": [
+            {"reason": "exact_object", "start": 25, "end": 41, "user_held": false, "passes": true}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "the whole state citation is held when the passage names another code at the same section",
+      "users": [],
+      "line": "The fictitious rule cites Fla. Stat. § 9999 [SRC:1].",
+      "findings": [
+        {"start": 26, "end": 43, "form": "full", "kind": "law", "reporter_cite": null, "pincite": null}
+      ],
+      "passages": {"1": "The fictitious register cites Minn. Stat. § 9999."},
+      "expected": [
+        {
+          "sentence": "The fictitious rule cites Fla.",
+          "findings": [
+            {"reason": "other_cite", "start": 26, "end": 30, "user_held": false, "passes": false, "cut": true}
+          ],
+          "cut_citation": true,
+          "shielded_spans": [[26, 30]]
+        },
+        {
+          "sentence": " Stat. § 9999 [SRC:1].",
+          "findings": [
+            {"reason": "other_cite", "start": 0, "end": 13, "user_held": false, "passes": false, "cut": true}
+          ],
+          "cut_citation": true,
+          "shielded_spans": [[0, 13]]
+        }
+      ]
+    },
+    {
+      "name": "the whole state citation passes when the tagged passage contains its folded text",
+      "users": [],
+      "line": "The draft writes “The fictitious watch cited Fla. Stat. § 9999” [SRC:1].",
+      "findings": [
+        {"start": 45, "end": 62, "form": "full", "kind": "law", "reporter_cite": null, "pincite": null}
+      ],
+      "passages": {"1": "A different fictitious sentence contains Fla.  Stat. § 9999."},
+      "expected": [
+        {
+          "sentence": "The draft writes “The fictitious watch cited Fla. Stat. § 9999” [SRC:1].",
+          "findings": [
+            {"reason": "other_cite", "start": 45, "end": 62, "user_held": false, "passes": true}
+          ],
+          "shielded_spans": [[45, 62]]
+        }
+      ]
+    },
+    {
+      "name": "an untagged journal citation is held when the user only typed its numerals apart",
+      "users": [
+        {"text": "A fictitious report catalogued 999 lanterns and counted 42 dockets.", "findings": []}
+      ],
+      "line": "The fictitious rule cites 999 Yale L.J. 42.",
+      "findings": [
+        {"start": 26, "end": 42, "form": "full", "kind": "journal", "reporter_cite": null, "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious rule cites 999 Yale L.J.",
+          "findings": [
+            {"reason": "other_cite", "start": 26, "end": 39, "user_held": false, "passes": false, "cut": true}
+          ],
+          "cut_citation": true,
+          "shielded_spans": [[26, 39]]
+        },
+        {
+          "sentence": " 42.",
+          "findings": [
+            {"reason": "other_cite", "start": 0, "end": 3, "user_held": false, "passes": false, "cut": true}
+          ],
+          "cut_citation": true,
+          "shielded_spans": [[0, 3]]
+        }
+      ]
+    },
+    {
+      "name": "the complete journal citation in the user message passes in an untagged sentence",
+      "users": [
+        {
+          "text": "My fictitious example used 999 Yale L.J. 42.",
+          "findings": [
+            {"start": 27, "end": 43, "form": "full", "kind": "journal", "reporter_cite": null, "pincite": null}
+          ]
+        }
+      ],
+      "line": "The fictitious rule cites 999 Yale L.J. 42.",
+      "findings": [
+        {"start": 26, "end": 42, "form": "full", "kind": "journal", "reporter_cite": null, "pincite": null}
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious rule cites 999 Yale L.J.",
+          "findings": [
+            {"reason": "other_cite", "start": 26, "end": 39, "user_held": true, "passes": true, "cut": true}
+          ],
+          "cut_citation": true,
+          "shielded_spans": [[26, 39]]
+        },
+        {
+          "sentence": " 42.",
+          "findings": [
+            {"reason": "other_cite", "start": 0, "end": 3, "user_held": true, "passes": true, "cut": true}
+          ],
+          "cut_citation": true,
+          "shielded_spans": [[0, 3]]
+        }
+      ]
+    },
+    {
+      "name": "A nested caption without its reporter is held and only the separate party name is counted",
+      "users": [],
+      "passages": {
+        "1": "The fictitious opinion cites Lantern v. Quay, 999 F.3d 248 (6th Cir. 2097)."
+      },
+      "cited_cases": {
+        "1": [
+          {
+            "reporter_cite": "999 F.3d 248",
+            "caption": "Lantern v. Quay"
+          }
+        ]
+      },
+      "line": "The fictitious decision [SRC:1] follows LANTERN   v. Quay and Lantern [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious decision [SRC:1] follows LANTERN   v. Quay and Lantern [SRC:1].",
+          "findings": [],
+          "shielded_spans": [],
+          "nested_captions": [
+            [
+              40,
+              57
+            ]
+          ],
+          "lone_names": 1
+        }
+      ]
+    },
+    {
+      "name": "A nested reporter whose caption is in the final set leaves the caption alone",
+      "users": [],
+      "passages": {
+        "1": "The fictitious opinion cites Fictitious Harbor v. Beacon, 999 F.3d 249 (6th Cir. 2097)."
+      },
+      "cited_cases": {
+        "1": [
+          {
+            "reporter_cite": "999 F.3d 249",
+            "caption": "Fictitious Harbor v. Beacon"
+          }
+        ]
+      },
+      "line": "The fictitious decision follows Fictitious Harbor v. Beacon [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious decision follows Fictitious Harbor v. Beacon [SRC:1].",
+          "findings": [],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "A caption from the user's messages passes",
+      "users": [
+        {
+          "text": "I referred to Lantern v. Quay.",
+          "findings": []
+        }
+      ],
+      "passages": {
+        "1": "The fictitious opinion cites Lantern v. Quay, 999 F.3d 248 (6th Cir. 2097)."
+      },
+      "cited_cases": {
+        "1": [
+          {
+            "reporter_cite": "999 F.3d 248",
+            "caption": "Lantern v. Quay"
+          }
+        ]
+      },
+      "line": "The fictitious decision follows Lantern v. QUAY [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious decision follows Lantern v. QUAY [SRC:1].",
+          "findings": [],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "Lone names are counted at each word boundary",
+      "users": [],
+      "passages": {
+        "1": "The fictitious opinion cites Lantern v. Quay, 999 F.3d 248 (6th Cir. 2097)."
+      },
+      "cited_cases": {
+        "1": [
+          {
+            "reporter_cite": "999 F.3d 248",
+            "caption": "Lantern v. Quay"
+          }
+        ]
+      },
+      "line": "Lantern reopened the pier. Lantern and Lantern checked the ferry. Lanternfish stayed.",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "Lantern reopened the pier.",
+          "findings": [],
+          "shielded_spans": [],
+          "lone_names": 1
+        },
+        {
+          "sentence": " Lantern and Lantern checked the ferry.",
+          "findings": [],
+          "shielded_spans": [],
+          "lone_names": 2
+        },
+        {
+          "sentence": " Lanternfish stayed.",
+          "findings": [],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "A party name that is a word in a final-set caption is omitted from the tally",
+      "users": [],
+      "passages": {
+        "1": "The fictitious opinion cites Beacon v. Osprey, 999 F.3d 250 (6th Cir. 2097)."
+      },
+      "cited_cases": {
+        "1": [
+          {
+            "reporter_cite": "999 F.3d 250",
+            "caption": "Beacon v. Osprey"
+          }
+        ]
+      },
+      "line": "The Beacon stayed open.",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The Beacon stayed open.",
+          "findings": [],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "A nested caption in a passed quotation is exempt",
+      "users": [],
+      "passages": {
+        "1": "The fictitious opinion cites Lantern v. Quay, 999 F.3d 248 (6th Cir. 2097). Lantern v. Quay confirmed the step."
+      },
+      "cited_cases": {
+        "1": [
+          {
+            "reporter_cite": "999 F.3d 248",
+            "caption": "Lantern v. Quay"
+          }
+        ]
+      },
+      "line": "The passage [SRC:1] says “Lantern v. Quay confirmed the step” [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The passage [SRC:1] says “Lantern v. Quay confirmed the step” [SRC:1].",
+          "findings": [],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "a journal citation is held when the user typed a longer page that contains its page",
+      "users": [
+        {
+          "text": "I read 999 Yale L.J. 420.",
+          "findings": [
+            {
+              "start": 7,
+              "end": 24,
+              "form": "full",
+              "kind": "journal",
+              "reporter_cite": null,
+              "pincite": null
+            }
+          ]
+        }
+      ],
+      "line": "The fictitious note appears at 999 Yale L.J. 42.",
+      "findings": [
+        {
+          "start": 31,
+          "end": 47,
+          "form": "full",
+          "kind": "journal",
+          "reporter_cite": null,
+          "pincite": null
+        }
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious note appears at 999 Yale L.J.",
+          "findings": [
+            {
+              "reason": "other_cite",
+              "start": 31,
+              "end": 44,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "cut_citation": true,
+          "shielded_spans": [
+            [
+              31,
+              44
+            ]
+          ]
+        },
+        {
+          "sentence": " 42.",
+          "findings": [
+            {
+              "reason": "other_cite",
+              "start": 0,
+              "end": 3,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "cut_citation": true,
+          "shielded_spans": [
+            [
+              0,
+              3
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a journal citation stays whole when the grammar reads only its volume",
+      "users": [
+        {
+          "text": "The note falls under 125.",
+          "findings": []
+        }
+      ],
+      "line": "Under 125 Yale L.J. 42 [SRC:1].",
+      "passages": {
+        "1": "The fictitious passage names no journal."
+      },
+      "findings": [
+        {
+          "start": 6,
+          "end": 22,
+          "form": "full",
+          "kind": "journal",
+          "reporter_cite": null,
+          "pincite": null
+        }
+      ],
+      "expected": [
+        {
+          "sentence": "Under 125 Yale L.J.",
+          "findings": [
+            {
+              "reason": "other_cite",
+              "start": 6,
+              "end": 19,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "cut_citation": true,
+          "shielded_spans": [
+            [
+              6,
+              19
+            ]
+          ]
+        },
+        {
+          "sentence": " 42 [SRC:1].",
+          "findings": [
+            {
+              "reason": "other_cite",
+              "start": 0,
+              "end": 3,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "cut_citation": true,
+          "shielded_spans": [
+            [
+              0,
+              3
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "an untagged rule the sentence rule cuts is held",
+      "users": [
+        {
+          "text": "I filed 12 documents.",
+          "findings": []
+        }
+      ],
+      "line": "The fictitious filing fell under Fed. R. Civ. P. 12.",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious filing fell under Fed.",
+          "findings": [
+            {
+              "reason": "exact_object",
+              "start": 33,
+              "end": 37,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "cut_citation": true,
+          "shielded_spans": [
+            [
+              33,
+              37
+            ]
+          ]
+        },
+        {
+          "sentence": " R. Civ.",
+          "findings": [
+            {
+              "reason": "exact_object",
+              "start": 0,
+              "end": 8,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "cut_citation": true,
+          "shielded_spans": [
+            [
+              0,
+              8
+            ]
+          ]
+        },
+        {
+          "sentence": " P. 12.",
+          "findings": [
+            {
+              "reason": "exact_object",
+              "start": 0,
+              "end": 6,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "cut_citation": true,
+          "shielded_spans": [
+            [
+              0,
+              6
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a nested caption the sentence rule cuts is still found",
+      "users": [],
+      "line": "The fictitious ruling followed United States ex rel. Quay v. Osprey [SRC:1].",
+      "passages": {
+        "1": "The fictitious opinion cited United States ex rel. Quay v. Osprey, 999 F.3d 1."
+      },
+      "cited_cases": {
+        "1": [
+          {
+            "reporter_cite": "999 F.3d 1",
+            "caption": "United States ex rel. Quay v. Osprey"
+          }
+        ]
+      },
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious ruling followed United States ex rel.",
+          "findings": [],
+          "cut_citation": true,
+          "shielded_spans": [],
+          "nested_captions": [
+            [
+              31,
+              52
+            ]
+          ]
+        },
+        {
+          "sentence": " Quay v. Osprey [SRC:1].",
+          "findings": [],
+          "cut_citation": true,
+          "shielded_spans": [],
+          "nested_captions": [
+            [
+              0,
+              15
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a name and page in Markdown emphasis is held",
+      "users": [],
+      "line": "The fictitious court relied on *Lantern* at 250 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious court relied on *Lantern* at 250 [SRC:1].",
+          "findings": [
+            {
+              "reason": "short_form",
+              "start": 31,
+              "end": 47,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": false
+            }
+          ],
+          "shielded_spans": [
+            [
+              31,
+              47
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "the user's name and page passes when the answer adds Markdown emphasis",
+      "users": [
+        {
+          "text": "Lantern at 250 is my source.",
+          "findings": []
+        }
+      ],
+      "line": "The fictitious court relied on *Lantern* at 250 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious court relied on *Lantern* at 250 [SRC:1].",
+          "findings": [
+            {
+              "reason": "short_form",
+              "start": 31,
+              "end": 47,
+              "user_held": true,
+              "passes": true,
+              "ambiguous_suffix": false,
+              "cut": false
+            }
+          ],
+          "shielded_spans": [
+            [
+              31,
+              47
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a cut state citation passes by the passage its last fragment tags",
+      "users": [],
+      "line": "See Fla. Stat. § 9999 [SRC:1].",
+      "passages": {
+        "1": "The fictitious code reads Fla. Stat. § 9999 in full."
+      },
+      "findings": [
+        {
+          "start": 4,
+          "end": 21,
+          "form": "full",
+          "kind": "law",
+          "reporter_cite": null,
+          "pincite": null
+        }
+      ],
+      "expected": [
+        {
+          "sentence": "See Fla.",
+          "findings": [
+            {
+              "reason": "other_cite",
+              "start": 4,
+              "end": 8,
+              "user_held": false,
+              "passes": true,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "cut_citation": true,
+          "shielded_spans": [
+            [
+              4,
+              8
+            ]
+          ]
+        },
+        {
+          "sentence": " Stat. § 9999 [SRC:1].",
+          "findings": [
+            {
+              "reason": "other_cite",
+              "start": 0,
+              "end": 13,
+              "user_held": false,
+              "passes": true,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "cut_citation": true,
+          "shielded_spans": [
+            [
+              0,
+              13
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a number inside the user's reporter cite is no bare section",
+      "users": [
+        {
+          "text": "I typed 999 F.3d 246.",
+          "findings": [
+            {
+              "start": 8,
+              "end": 20,
+              "form": "full",
+              "kind": "case",
+              "reporter_cite": "999 F.3d 246",
+              "pincite": null
+            }
+          ]
+        }
+      ],
+      "line": "Under 999 F.3d 246, the fictitious rule held [SRC:1].",
+      "findings": [
+        {
+          "start": 6,
+          "end": 18,
+          "form": "full",
+          "kind": "case",
+          "reporter_cite": "999 F.3d 246",
+          "pincite": null
+        }
+      ],
+      "expected": [
+        {
+          "sentence": "Under 999 F.3d 246, the fictitious rule held [SRC:1].",
+          "findings": [
+            {
+              "reason": "reporter_cite",
+              "start": 6,
+              "end": 18,
+              "user_held": true,
+              "passes": true,
+              "ambiguous_suffix": false,
+              "cut": false
+            }
+          ],
+          "shielded_spans": [
+            [
+              6,
+              18
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "the user's page range directly before a tag passes",
+      "users": [
+        {
+          "text": "I typed 999 F.3d 246, 250–52.",
+          "findings": [
+            {
+              "start": 8,
+              "end": 20,
+              "form": "full",
+              "kind": "case",
+              "reporter_cite": "999 F.3d 246",
+              "pincite": null
+            }
+          ]
+        }
+      ],
+      "line": "The fictitious rule held 999 F.3d 246, 250–52[SRC:1].",
+      "findings": [
+        {
+          "start": 25,
+          "end": 37,
+          "form": "full",
+          "kind": "case",
+          "reporter_cite": "999 F.3d 246",
+          "pincite": null
+        }
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious rule held 999 F.3d 246, 250–52[SRC:1].",
+          "findings": [
+            {
+              "reason": "reporter_cite",
+              "start": 25,
+              "end": 45,
+              "user_held": true,
+              "passes": true,
+              "ambiguous_suffix": false,
+              "cut": false
+            }
+          ],
+          "shielded_spans": [
+            [
+              25,
+              45
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a state section is held when the passage holds only a longer section that begins with it",
+      "users": [],
+      "line": "The fictitious term is set by Fla. Stat. § 775 [SRC:1].",
+      "passages": {
+        "1": "The fictitious code sets the term in Fla. Stat. § 775.082 alone."
+      },
+      "findings": [
+        {
+          "start": 30,
+          "end": 46,
+          "form": "full",
+          "kind": "law",
+          "reporter_cite": null,
+          "pincite": null
+        }
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious term is set by Fla.",
+          "findings": [
+            {
+              "reason": "other_cite",
+              "start": 30,
+              "end": 34,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "shielded_spans": [
+            [
+              30,
+              34
+            ]
+          ],
+          "cut_citation": true
+        },
+        {
+          "sentence": " Stat. § 775 [SRC:1].",
+          "findings": [
+            {
+              "reason": "other_cite",
+              "start": 0,
+              "end": 12,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "shielded_spans": [
+            [
+              0,
+              12
+            ]
+          ],
+          "cut_citation": true
+        }
+      ]
+    },
+    {
+      "name": "a state section is held when the user typed only a longer section that begins with it",
+      "users": [
+        {
+          "text": "I read Fla. Stat. § 775.082.",
+          "findings": [
+            {
+              "start": 7,
+              "end": 27,
+              "form": "full",
+              "kind": "law",
+              "reporter_cite": null,
+              "pincite": null
+            }
+          ]
+        }
+      ],
+      "line": "The fictitious term is set by Fla. Stat. § 775 [SRC:1].",
+      "findings": [
+        {
+          "start": 30,
+          "end": 46,
+          "form": "full",
+          "kind": "law",
+          "reporter_cite": null,
+          "pincite": null
+        }
+      ],
+      "expected": [
+        {
+          "sentence": "The fictitious term is set by Fla.",
+          "findings": [
+            {
+              "reason": "other_cite",
+              "start": 30,
+              "end": 34,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "shielded_spans": [
+            [
+              30,
+              34
+            ]
+          ],
+          "cut_citation": true
+        },
+        {
+          "sentence": " Stat. § 775 [SRC:1].",
+          "findings": [
+            {
+              "reason": "other_cite",
+              "start": 0,
+              "end": 12,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": true
+            }
+          ],
+          "shielded_spans": [
+            [
+              0,
+              12
+            ]
+          ],
+          "cut_citation": true
+        }
+      ]
+    },
+    {
+      "name": "a name and page in bold italic emphasis is held",
+      "users": [],
+      "line": "The fictitious court relied on ***Lantern*** at 250 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious court relied on ***Lantern*** at 250 [SRC:1].",
+          "findings": [
+            {
+              "reason": "short_form",
+              "start": 31,
+              "end": 51,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": false
+            }
+          ],
+          "shielded_spans": [
+            [
+              31,
+              51
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a star page the user did not type is held although the name and number match",
+      "users": [
+        {
+          "text": "Lantern at 5 is my source.",
+          "findings": []
+        }
+      ],
+      "line": "The fictitious court relied on *Lantern* at *5 [SRC:1].",
+      "findings": [],
+      "expected": [
+        {
+          "sentence": "The fictitious court relied on *Lantern* at *5 [SRC:1].",
+          "findings": [
+            {
+              "reason": "short_form",
+              "start": 31,
+              "end": 46,
+              "user_held": false,
+              "passes": false,
+              "ambiguous_suffix": false,
+              "cut": false
+            }
+          ],
+          "shielded_spans": [
+            [
+              31,
+              46
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

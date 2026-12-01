@@ -1,4 +1,4 @@
-"""Extract turn objects, describe their lexical legs, and prepare prior messages."""
+"""Read turn citations and exact objects, prepare prior messages, and describe lexical legs."""
 
 import asyncio
 import dataclasses
@@ -10,9 +10,17 @@ from threading import Lock
 from time import monotonic
 from typing import Final, Literal
 
-from gideon.casecite.found import CaseCiteExtraction
+from gideon.casecite.found import (
+    CaseCiteExtraction,
+    CiteForm,
+    CiteKind,
+    FoundCitation,
+    fold_whitespace,
+)
 from gideon.extraction import contract, extract
-from gideon.turn import history
+from gideon.turn import freeform, history
+from gideon.turn.citation import CitationHit
+from gideon.turn.kinds import UserDetails
 from gideon.turn.plan import case_name_occurrences
 from gideon.turn.states import FailureWord, State, TurnFailure
 
@@ -23,7 +31,7 @@ CAPTION_PATTERN_ID: Final = "query-plan/caption@1"
 _EXTRACTION_LOCK = Lock()
 
 type CaseExtractor = Callable[[str], CaseCiteExtraction]
-type CitationFinder = Callable[[str], Sequence[history.CitationFinding]]
+type CitationFinder = Callable[[str], Sequence[FoundCitation]]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -32,6 +40,18 @@ class CaseAdapter:
 
     extractor: CaseExtractor
     finder: CitationFinder
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class CitationReading:
+    """A citation's typed offsets, classification, and reported spellings."""
+
+    start: int
+    end: int
+    form: CiteForm
+    kind: CiteKind
+    reporter_cite: str | None = dataclasses.field(repr=False)
+    pincite: str | None = dataclasses.field(repr=False)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -84,6 +104,23 @@ def load_case_adapter() -> CaseAdapter | None:
     except ImportError:
         return None
     return CaseAdapter(extract_turn_case_cites, find_citations)
+
+
+def folding_finder(finder: CitationFinder) -> Callable[[str], tuple[CitationReading, ...]]:
+    """Read with folded whitespace and return citations at their typed offsets."""
+
+    def find(text: str) -> tuple[CitationReading, ...]:
+        folded = fold_whitespace(text)
+        return tuple(
+            CitationReading(
+                *folded.typed_span(found.start, found.end),
+                found.form, found.kind, found.reporter_cite, found.pincite,
+            )
+            for found in finder(folded.text)
+            if 0 <= found.start < found.end <= len(folded.text)
+        )
+
+    return find
 
 
 def _check_deadline(deadline: float, word: FailureWord) -> None:
@@ -144,19 +181,19 @@ async def extract_objects(message: str, adapter: CaseExtractor | None) -> TurnEx
     return await _under_extraction_deadline(lambda _: _extract_message(message, adapter), "extraction")
 
 
-def _history_step[T, **P](work: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+def _extraction_step[T, **P](word: FailureWord, work: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
     try:
         return work(*args, **kwargs)
-    except Exception:  # noqa: BLE001 - discard finder, stripping, and assembly diagnostics.
+    except Exception:  # noqa: BLE001 - discard diagnostics from the text being read.
         pass
     # Raise outside the handler so the failure does not retain the original exception.
-    raise TurnFailure(State.EXTRACTION_FAILED, "history") from None
+    raise TurnFailure(State.EXTRACTION_FAILED, word) from None
 
 
 def _assemble_history(
     entries: Sequence[history.HistoryEntry], stripped_answers: Mapping[int, str], citations_removed: int,
 ) -> StrippedHistory:
-    messages = _history_step(history.assemble_prior_turn_messages, entries, stripped_answers)
+    messages = _extraction_step("history", history.assemble_prior_turn_messages, entries, stripped_answers)
     return StrippedHistory(messages, citations_removed)
 
 
@@ -175,14 +212,57 @@ async def strip_history(entries: Sequence[history.HistoryEntry], finder: Citatio
             if entry.role != history.ASSISTANT_ROLE:
                 continue
             _check_deadline(deadline, "history")
-            findings = _history_step(finder, entry.text)
+            findings = _extraction_step("history", finder, entry.text)
             _check_deadline(deadline, "history")
-            answer = _history_step(history.counted_name_only, entry.text, findings)
+            answer = _extraction_step("history", history.counted_name_only, entry.text, findings)
             stripped_answers[index] = answer.text
             citations_removed += answer.citations_removed
         return _assemble_history(entries, stripped_answers, citations_removed)
 
     return await _under_extraction_deadline(strip, "history")
+
+
+def _cited_cases(text: str, extractor: CaseExtractor) -> tuple[freeform.CitedCase, ...]:
+    extracted = extractor(text)
+    cases = []
+    for obj, corrected in extracted.cites:
+        if not corrected:
+            continue
+        start = max(
+            (start for start, end in extracted.name_spans if start < obj.start and obj.end <= end),
+            default=obj.start,
+        )
+        caption = text[start:obj.start].rstrip().removesuffix(",").strip()
+        cases.append(freeform.CitedCase(corrected, caption))
+    return tuple(cases)
+
+
+async def read_citation_evidence(
+    question: str, entries: Sequence[history.HistoryEntry], user_details: UserDetails, finder: freeform.Finder | None,
+    *, hits: Sequence[CitationHit], extractor: CaseExtractor | None,
+) -> freeform.CitationEvidence:
+    """Read the user's messages and final passages under the extraction deadline."""
+
+    if finder is None or extractor is None:
+        raise TurnFailure(State.EXTRACTION_UNAVAILABLE, "citations")
+
+    def read(deadline: float) -> freeform.CitationEvidence:
+        messages = (question, *(entry.text for entry in entries if entry.role == history.USER_ROLE))
+        found = []
+        for text in messages:
+            _check_deadline(deadline, "citations")
+            found.append((text, _extraction_step("citations", finder, text)))
+        passages = []
+        for hit in hits:
+            _check_deadline(deadline, "citations")
+            cases = _extraction_step("citations", _cited_cases, hit.span.text, extractor) if hit.span is not None else ()
+            passages.append((hit, cases))
+        _check_deadline(deadline, "citations")
+        evidence = _extraction_step("citations", freeform.build_citation_evidence, found, user_details, hits=passages)
+        _check_deadline(deadline, "citations")
+        return evidence
+
+    return await _under_extraction_deadline(read, "citations")
 
 
 def add_captions(
