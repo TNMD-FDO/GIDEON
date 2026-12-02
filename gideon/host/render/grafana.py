@@ -177,6 +177,12 @@ TURN_SLO_SHARE: Final = 0.95
 TURN_SLO_WINDOW_MINUTES: Final = 10
 # fixed by rule: an SLO breach pages once it has held for fifteen minutes.
 TURN_SLO_PENDING_PERIOD: Final = "15m"
+# Matches the turn service's count and the labels for an unavailable live generation.
+TURNS_METRIC: Final = "gideon_turn_turns_total"
+TURN_FAILED_OUTCOME: Final = "failed"
+TURN_NO_LIVE_GENERATION_STATE: Final = "no_live_generation"
+# exempt: sampling window, a starting value for observing unavailable Legal search.
+SEARCH_UNAVAILABLE_WINDOW_MINUTES: Final = 15
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,6 +421,11 @@ class GrafanaRulesArtifact(Artifact):
                     "slo_window_seconds": TURN_SLO_WINDOW_MINUTES * 60,
                     "slo_share": TURN_SLO_SHARE,
                     "slo_pending_period": TURN_SLO_PENDING_PERIOD,
+                    "turns_metric": TURNS_METRIC,
+                    "turn_failed_outcome": TURN_FAILED_OUTCOME,
+                    "turn_no_live_generation_state": TURN_NO_LIVE_GENERATION_STATE,
+                    "search_unavailable_window_minutes": SEARCH_UNAVAILABLE_WINDOW_MINUTES,
+                    "search_unavailable_window_seconds": SEARCH_UNAVAILABLE_WINDOW_MINUTES * 60,
                 },
             ).removesuffix("\n")
             if api_enabled(inputs.no_gpu)

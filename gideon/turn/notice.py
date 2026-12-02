@@ -26,6 +26,7 @@ _FOOTER: Final = (
 _OUT_OF_CORPUS_COURT: Final = "The court you named, {court}, is outside GIDEON's corpus."
 _CLOSING: Final = "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here."
 _EMPTY_RESULT_OPENING: Final = "Legal found no holding on this in GIDEON's corpus."
+SEARCH_UNAVAILABLE: Final = "Legal's search is unavailable right now. Try again later."
 EXISTENCE_SCOPE: Final = "Not finding a holding here is not evidence that none exists."
 VERIFYING_PLACEHOLDER: Final = "[verifying…]"
 REMOVAL_NOTICE: Final = "[A sentence has been removed. Legal could not confirm it against the passages it found.]"

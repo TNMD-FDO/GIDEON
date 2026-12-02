@@ -192,10 +192,12 @@ class Legs(unittest.TestCase):
             raise AssertionError("Fictitious store unexpectedly replied")
 
         for leg in ("dense", "lexical", "controlling"):
+            for status, state in ((404, State.NO_LIVE_GENERATION), (503, State.STORE_UNAVAILABLE)):
+                with self.subTest(leg=leg, status=status):
+                    with self.assertRaises(TurnFailure) as failure:
+                        self.search(leg, self.reply_transport({"detail": "Fictitious backend diagnostics"}, status))
+                    self.assertEqual((failure.exception.state, failure.exception.word), (state, leg))
             with self.subTest(leg=leg):
-                with self.assertRaises(TurnFailure) as unavailable:
-                    self.search(leg, self.reply_transport({"detail": "Fictitious backend diagnostics"}, 503))
-                self.assertEqual((unavailable.exception.state, unavailable.exception.word), ("store_unavailable", leg))
                 with self.assertRaises(TurnFailure) as expired:
                     self.search(leg, httpx.MockTransport(stall), timeout=0)
                 self.assertEqual((expired.exception.state, expired.exception.word), ("retrieval_timeout", leg))

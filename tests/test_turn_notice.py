@@ -104,6 +104,10 @@ class TurnNotice(unittest.TestCase):
                         self.assertEqual(text, "\n\n".join((opening, *search_paragraphs, *warnings, closing)))
                         self._assert_notice_constraints(text)
 
+    def test_search_unavailable(self) -> None:
+        self.assertEqual(notice.SEARCH_UNAVAILABLE, "Legal's search is unavailable right now. Try again later.")
+        self._assert_notice_constraints(notice.SEARCH_UNAVAILABLE)
+
     def test_fixed_hold_texts(self) -> None:
         for text, expected in (
             (notice.VERIFYING_PLACEHOLDER, "[verifying…]"),

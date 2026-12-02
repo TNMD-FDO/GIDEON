@@ -51,6 +51,13 @@ class Generation(unittest.TestCase):
                 )
                 connection.close.assert_awaited_once()
 
+    def test_live_selection_pins_an_unnamed_generation(self) -> None:
+        name = "fixture-live-generation"
+        connection, _ = record_with_rows([(name, TURN_COLLECTION, "fixture-space", ["fixture-lockfile"])])
+        pinned = asyncio.run(read_generation(self.record, connect=AsyncMock(return_value=connection)))
+        self.assertEqual(pinned.gen_id, name)
+        self.assertIs(pinned.named, False)
+
     def test_named_built_and_live_rows_pin_their_own_store_names(self) -> None:
         for state in ("built", "live"):
             with self.subTest(state=state):
@@ -62,6 +69,7 @@ class Generation(unittest.TestCase):
                     name, TURN_COLLECTION, space, (lockfile,),
                 ))
                 self.assertEqual((pinned.stores.lexical_index, pinned.stores.dense_collection), (name, name))
+                self.assertIs(pinned.named, True)
                 cursor.execute.assert_awaited_once_with(
                     "SELECT gen_id, collection, embedding_space, lockfiles "
                     "FROM public.index_generations WHERE gen_id = %s AND state IN ('built', 'live')",

@@ -69,12 +69,16 @@ from gideon.host.render.grafana import (
     PLUGINS_TEMPLATE,
     PUBLIC_REPOSITORY_URL,
     RERANK_TIMEOUTS_WINDOW_MINUTES,
+    SEARCH_UNAVAILABLE_WINDOW_MINUTES,
     START_HERE_CARD,
     START_HERE_TITLE,
+    TURN_FAILED_OUTCOME,
+    TURN_NO_LIVE_GENERATION_STATE,
     TURN_SLO_MEASURES,
     TURN_SLO_PENDING_PERIOD,
     TURN_SLO_SHARE,
     TURN_SLO_WINDOW_MINUTES,
+    TURNS_METRIC,
     UPSTREAM_NOTICE_DAYS,
     UPSTREAM_REPEAT,
     GrafanaContactPointsArtifact,
@@ -102,6 +106,7 @@ from gideon.host.steps.command import INSTALL_HOME
 from gideon.improvement import tally
 from gideon.status import attention
 from gideon.turn import caller, denial, measures, turnaudit
+from gideon.turn.states import State
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
@@ -1298,6 +1303,7 @@ class Alerting(unittest.TestCase):
             "gideon-api-probe-failing",
             "gideon-rerank-timeouts",
             "gideon-turn-slo-breach",
+            "gideon-search-unavailable",
             "gideon-nightly-run-failed",
             "gideon-nightly-run-aborted",
             "gideon-nightly-run-overdue",
@@ -1583,6 +1589,7 @@ class Alerting(unittest.TestCase):
         for uid, pending, window, operator, threshold in (
             ("gideon-rerank-timeouts", "0s", RERANK_TIMEOUTS_WINDOW_MINUTES, "gt", 0),
             ("gideon-turn-slo-breach", TURN_SLO_PENDING_PERIOD, TURN_SLO_WINDOW_MINUTES, "lt", TURN_SLO_SHARE),
+            ("gideon-search-unavailable", "0s", SEARCH_UNAVAILABLE_WINDOW_MINUTES, "gt", 0),
         ):
             with self.subTest(rule=uid):
                 rule = rules[uid]
@@ -1612,6 +1619,21 @@ class Alerting(unittest.TestCase):
             f'[{RERANK_TIMEOUTS_WINDOW_MINUTES}m]))',
         )
         self.assertIn("{{ $labels.measure }}", rules["gideon-turn-slo-breach"]["annotations"]["summary"])
+
+    def test_search_unavailable_query_counts_failed_turns_from_all_sources(self) -> None:
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
+        rule = next(rule for group in groups for rule in group["rules"] if rule["uid"] == "gideon-search-unavailable")
+        self.assertEqual(rule["title"], "Legal search unavailable")
+        self.assertEqual(rule["annotations"]["summary"], "A Legal turn found no servable generation")
+        self.assertEqual(TURNS_METRIC, measures.TURNS_METRIC)
+        self.assertEqual(TURN_FAILED_OUTCOME, "failed")
+        self.assertIn(TURN_FAILED_OUTCOME, measures.OUTCOME_VOCABULARY)
+        self.assertEqual(TURN_NO_LIVE_GENERATION_STATE, State.NO_LIVE_GENERATION.value)
+        self.assertEqual(
+            rule["data"][0]["model"]["expr"],
+            f'sum(increase({TURNS_METRIC}{{job="{API_METRICS_JOB_NAME}",outcome="{TURN_FAILED_OUTCOME}",'
+            f'state="{TURN_NO_LIVE_GENERATION_STATE}"}}[{SEARCH_UNAVAILABLE_WINDOW_MINUTES}m]))',
+        )
 
     def test_turn_slo_query_uses_exact_user_buckets_and_guards_empty_windows(self) -> None:
         groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
@@ -1732,6 +1754,7 @@ class Alerting(unittest.TestCase):
             "gideon-api-probe-failing",
             "gideon-rerank-timeouts",
             "gideon-turn-slo-breach",
+            "gideon-search-unavailable",
         }
         self.assertEqual(uids_by_host[True], uids_by_host[False] - gpu_only_rules)
 

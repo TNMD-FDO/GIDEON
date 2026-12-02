@@ -49,6 +49,7 @@ from gideon.turn import (
     rerank,
     risk,
     scope,
+    servable,
     statusline,
     turnaudit,
 )
@@ -589,6 +590,7 @@ class TurnEndpoint:
 
         objects_task = asyncio.create_task(measure_objects())
         store_tasks: list[asyncio.Task[Any]] = [*lexical_tasks.values(), objects_task]
+        servable_spans: tuple[RequestSpan, ...] = ()
         try:
             # The embedder and the space check are awaited first, so their refusal wins over a store's.
             embedding_started = self._clock()
@@ -627,14 +629,23 @@ class TurnEndpoint:
             controlling_task = asyncio.create_task(measure_controlling())
             store_tasks.append(controlling_task)
             await asyncio.gather(*dense_tasks.values(), *lexical_tasks.values(), objects_task, controlling_task)
+
+            object_leg = objects_task.result()
+            controlling_hits, controlling_span = controlling_task.result()
+            dense_legs = {name: task.result() for name, task in dense_tasks.items()}
+            lexical_legs = {name: task.result() for name, task in lexical_tasks.items()}
+            if not (any(dense_legs.values()) or any(lexical_legs.values()) or object_leg.returned or controlling_hits):
+                servable_spans = await servable.check(
+                    clients.dense, clients.lexical, generation, dense_key_file=settings.qdrant_key_file,
+                    lexical_user=settings.opensearch_user, lexical_password_file=settings.opensearch_password_file,
+                    clock=self._clock,
+                )
+        except TurnFailure as failure:
+            raise servable.for_pin(failure, generation) from None
         finally:
             with anyio.CancelScope(shield=True):
                 await _cancel_pending(*store_tasks)
 
-        object_leg = objects_task.result()
-        controlling_hits, controlling_span = controlling_task.result()
-        dense_legs = {name: task.result() for name, task in dense_tasks.items()}
-        lexical_legs = {name: task.result() for name, task in lexical_tasks.items()}
         fusion_started = self._clock()
         # A leg two objects share is seated once, by the first object that names it.
         pins = tuple(
@@ -655,7 +666,7 @@ class TurnEndpoint:
         turn_log.timings_ms["fusion"] = fusion_seconds * 1000
         dense_spans, lexical_spans = tuple(leg_spans["dense"]), tuple(leg_spans["lexical"])
         turn_log.timings_ms["retrieval"] = retrieval_milliseconds(
-            (*dense_spans, controlling_span, *lexical_spans, object_leg.span), fusion_seconds,
+            (*dense_spans, controlling_span, *lexical_spans, object_leg.span, *servable_spans), fusion_seconds,
         )
 
         ranked = fusion
@@ -737,6 +748,7 @@ class TurnEndpoint:
                 dense=dense_spans, lexical=lexical_spans, objects=object_leg.span, controlling=controlling_span,
                 fusion=fusion_seconds, rerank_passages=rerank_passages, rerank_queue=rerank_queue,
                 rerank=rerank_seconds, passages=passages_seconds, total=finished - started, plan=plan_seconds,
+                servable=servable_spans,
             ),
         )
         # A copy: later stages add their timings here, never to the reply's own mapping.

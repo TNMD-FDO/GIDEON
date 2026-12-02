@@ -100,6 +100,8 @@ async def search(
         raise TurnFailure(State.RETRIEVAL_TIMEOUT, leg) from None
     except (OSError, UnicodeError, httpx.RequestError):
         raise TurnFailure(State.STORE_UNAVAILABLE, leg) from None
+    if response.status_code == HTTPStatus.NOT_FOUND:
+        raise TurnFailure(State.NO_LIVE_GENERATION, leg)
     if response.status_code != HTTPStatus.OK:
         raise TurnFailure(State.STORE_UNAVAILABLE, leg)
     try:

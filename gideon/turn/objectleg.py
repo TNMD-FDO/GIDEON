@@ -93,10 +93,14 @@ def parse_reply(reply: object, searches: Sequence[ObjectSearch]) -> tuple[Search
 
     results: list[SearchResult] = []
     for search, item in zip(searches, items, strict=True):
-        if not isinstance(item, dict) or "error" in item:
+        if not isinstance(item, dict):
             raise TurnFailure(State.STORE_REPLY_INVALID, "objects")
         status = item.get("status")
-        if type(status) is not int or status != HTTPStatus.OK:
+        if type(status) is not int:
+            raise TurnFailure(State.STORE_REPLY_INVALID, "objects")
+        if status == HTTPStatus.NOT_FOUND:
+            raise TurnFailure(State.NO_LIVE_GENERATION, "objects")
+        if status != HTTPStatus.OK or "error" in item:
             raise TurnFailure(State.STORE_REPLY_INVALID, "objects")
         results.append(SearchResult(search, lexical.parse_reply(item, leg="objects")))
     return tuple(results)
@@ -138,6 +142,8 @@ async def search(
         raise TurnFailure(State.RETRIEVAL_TIMEOUT, "objects") from None
     except (OSError, UnicodeError, httpx.RequestError):
         raise TurnFailure(State.STORE_UNAVAILABLE, "objects") from None
+    if response.status_code == HTTPStatus.NOT_FOUND:
+        raise TurnFailure(State.NO_LIVE_GENERATION, "objects")
     if response.status_code != HTTPStatus.OK:
         raise TurnFailure(State.STORE_UNAVAILABLE, "objects")
     try:

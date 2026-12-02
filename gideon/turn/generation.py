@@ -42,6 +42,7 @@ class PinnedGeneration(_GenerationRow):
     """The generation and its store addresses for this turn."""
 
     stores: StoreNames
+    named: bool = False
 
 
 def _generation_row(row: tuple[object, ...]) -> _GenerationRow:
@@ -105,4 +106,6 @@ async def read_generation(
     if isinstance(selected, AmbiguousGeneration):
         raise TurnFailure(State.AMBIGUOUS_GENERATION)
     row = next(row for row in rows if (row.gen_id, row.collection) == (selected.gen_id, selected.collection))
-    return PinnedGeneration(row.gen_id, row.collection, row.embedding_space, row.lockfiles, store_names(selected))
+    return PinnedGeneration(
+        row.gen_id, row.collection, row.embedding_space, row.lockfiles, store_names(selected), named=name is not None,
+    )

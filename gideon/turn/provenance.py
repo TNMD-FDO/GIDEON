@@ -108,6 +108,7 @@ class TurnTimings:
     passages: float
     total: float
     history: float = 0.0
+    servable: Sequence[RequestSpan] = ()
 
     def to_milliseconds(self) -> dict[str, float]:
         return {
@@ -125,7 +126,9 @@ class TurnTimings:
             "rerank_queue": self.rerank_queue * 1000,
             "rerank": self.rerank * 1000,
             "passages": self.passages * 1000,
-            "retrieval": retrieval_milliseconds((*self.dense, self.controlling, *self.lexical, self.objects), self.fusion),
+            "retrieval": retrieval_milliseconds(
+                (*self.dense, self.controlling, *self.lexical, self.objects, *self.servable), self.fusion,
+            ),
             "total": self.total * 1000,
         }
 

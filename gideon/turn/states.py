@@ -5,6 +5,7 @@ from http import HTTPStatus
 from typing import Final, Literal, get_args
 
 from gideon.api.errors import error_body
+from gideon.turn import notice
 
 
 class State(StrEnum):
@@ -72,9 +73,9 @@ _ERRORS: Final[dict[State, tuple[HTTPStatus, str]]] = {
     State.OVERRIDE_INVALID: (HTTPStatus.BAD_REQUEST, "The override value is invalid."),
     State.STAGE_NOT_BUILT: (HTTPStatus.NOT_IMPLEMENTED, "The requested turn stage is unavailable."),
     State.KB_IDS_NOT_BUILT: (HTTPStatus.NOT_IMPLEMENTED, "Knowledge-base retrieval is unavailable."),
-    State.NO_LIVE_GENERATION: (HTTPStatus.SERVICE_UNAVAILABLE, "The collection has no live generation."),
+    State.NO_LIVE_GENERATION: (HTTPStatus.SERVICE_UNAVAILABLE, notice.SEARCH_UNAVAILABLE),
     State.AMBIGUOUS_GENERATION: (HTTPStatus.SERVICE_UNAVAILABLE, "The collection has multiple live generations."),
-    State.GENERATION_NOT_READABLE: (HTTPStatus.CONFLICT, "The named generation is not built or live."),
+    State.GENERATION_NOT_READABLE: (HTTPStatus.CONFLICT, "The named generation cannot be read."),
     State.RECORD_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The generation record is unavailable."),
     State.RECORD_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, "The record returned an invalid reply."),
     State.LOCKFILE_OUTSIDE_RELEASE: (HTTPStatus.SERVICE_UNAVAILABLE, "The generation's corpus lockfile is outside the release."),

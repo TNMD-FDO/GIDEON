@@ -231,7 +231,11 @@ class ObjectLeg(unittest.TestCase):
             await asyncio.Future()
             self.fail("The fixture request should have timed out.")
 
+        held, _ = self.reply["responses"]
+        missing = {**self.reply, "responses": [held, {"status": 404, "error": "Fictitious missing index"}]}
         for handler, state, timeout in (
+            (lambda _: httpx.Response(404), State.NO_LIVE_GENERATION, 2),
+            (lambda _: httpx.Response(200, json=missing), State.NO_LIVE_GENERATION, 2),
             (lambda _: httpx.Response(503), State.STORE_UNAVAILABLE, 2),
             (lambda _: httpx.Response(200, content="fixture invalid JSON"), State.STORE_REPLY_INVALID, 2),
             (unavailable, State.STORE_UNAVAILABLE, 2),

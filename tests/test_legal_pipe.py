@@ -555,6 +555,15 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.invoke(data, status_code=503), [error(PIPE._REFUSAL_ERROR)])
         self.assertEqual(self.emitted, [])
 
+    async def test_search_unavailable_is_reported_as_a_frontend_error(self) -> None:
+        failure = TurnFailure(State.NO_LIVE_GENERATION)
+        body = json.dumps(failure.to_body()).encode()
+        expected = error(notice.SEARCH_UNAVAILABLE)
+        self.assertEqual(failure.status, 503)
+        self.assertEqual(await self.invoke(body, status_code=failure.status), [expected])
+        self.assertEqual(await self.invoke(body, status_code=failure.status, streamed=False), expected)
+        self.assertEqual(self.emitted, [])
+
     async def test_malformed_stream_fails_closed_before_the_next_event(self) -> None:
         for bad in (
             b"event: fictitious-kind\ndata: {}\n\n", b"event: text\ndata: {\n\n", b"event: text\ndata: []\n\n",

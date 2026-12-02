@@ -20,6 +20,7 @@ from gideon.turn.objects import ObjectSearch, TurnObject
 from gideon.turn.plan import PlanFallback, QueryPlan
 from gideon.turn.prompt import OutOfCorpusCourt, OutOfCorpusObject, PromptProvenance
 from gideon.turn.provenance import (
+    RequestSpan,
     StatusLineFacts,
     TurnTimings,
     prompt_provenance,
@@ -225,6 +226,23 @@ class TurnProvenance(unittest.TestCase):
                 self.assertEqual(provenance["support"]["question"], {
                     "kind": "law", "decided_by": "default", "every_instance": every_instance,
                 })
+
+    def test_servable_spans_change_only_retrieval_and_count_overlap_once(self) -> None:
+        stages = TurnTimings(
+            record=0.5, extraction=0.25, history=0.125, plan=1, embedding=1.5,
+            dense=(RequestSpan(1, 3),), controlling=RequestSpan(0, 1), lexical=(RequestSpan(2, 4),),
+            objects=RequestSpan(5, 6), fusion=0.25, rerank_passages=0.5, rerank_queue=0.125,
+            rerank=0.75, passages=0.25, total=12,
+        )
+        expected = {
+            "record": 500, "extraction": 250, "history": 125, "plan": 1000, "embedding": 1500,
+            "dense": 2000, "controlling": 1000, "lexical": 2000, "objects": 1000, "fusion": 250,
+            "rerank_passages": 500, "rerank_queue": 125, "rerank": 750, "passages": 250, "total": 12000,
+            "retrieval": 5250,  # [0, 4] and [5, 6] plus fusion
+        }
+        self.assertEqual(stages.to_milliseconds(), expected)
+        guarded = replace(stages, servable=(RequestSpan(3, 7), RequestSpan(6, 8)))
+        self.assertEqual(guarded.to_milliseconds(), {**expected, "retrieval": 8250})  # [0, 8] plus fusion
 
     def test_prompt_uses_the_plan_outcomes_mode(self) -> None:
         plan = QueryPlan("lookup", ("Fictitious moonbell question",), (), 0, 0, None)

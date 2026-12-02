@@ -121,9 +121,13 @@ from gideon.turn.prompt import (
 from gideon.turn.quotes import QUOTE_RULE
 from gideon.turn.research import REPAIR_THINKING, RESEARCH_CONFIG, turn_hash
 from gideon.turn.scope import SearchedCorpus
+from gideon.turn.states import State, TurnFailure
 
 MESSAGE = "Fictitious turn sentinel Cobalt Widget Q7"
 PASSAGE_SENTINEL = "Fictitious violet harbor chunk sentinel."
+# Set by logging from the clock, thread, process, and call site, never from a turn's text;
+# a bare private figure such as 87349 can match their digits by chance (v0.4.14's CI).
+LOG_FRAMEWORK_FIELDS = frozenset({"created", "msecs", "relativeCreated", "thread", "process", "lineno", "levelno"})
 FULL_TURN: dict[str, object] = {"message": MESSAGE}
 RETRIEVE: dict[str, object] = {"message": MESSAGE, "stop_after": "retrieve"}
 _NO_HISTORY_BEFORE_STRIP = {"entries": 0, "assistant_entries": 0, "citations_removed": None}
@@ -304,6 +308,7 @@ class TurnEndpointFixture(unittest.TestCase):
         self.generation = self.lexical_hits[0]["_index"]
         self.lockfile, embedding_space = self.generation.split("__")[1:]
         self.dense_path = f"/collections/{self.generation}/points/query/groups"
+        self.scroll_path = f"/collections/{self.generation}/points/scroll"
         self.lexical_path = f"/{self.generation}/_search"
         self.msearch_path = f"/{self.generation}/_msearch"
         self.mget_path = f"/{self.generation}/_mget"
@@ -344,6 +349,8 @@ class TurnEndpointFixture(unittest.TestCase):
             self.dense_path: dense,
             "controlling": controlling,
             self.lexical_path: lexical,
+            self.scroll_path: {"status": "ok", "result": {"points": [{"id": self.groups[0]["hits"][0]["id"]}]}},
+            "lexical_count": {**lexical, "hits": {"total": {"value": 1, "relation": "gte"}, "hits": []}},
         }
         self.requests: dict[str, httpx.Request] = {}
         self.engine_requests: list[httpx.Request] = []
@@ -390,6 +397,8 @@ class TurnEndpointFixture(unittest.TestCase):
                 return "controlling"
             kind = "dense"
         elif path == self.lexical_path:
+            if json.loads(request.content).get("size") == 0:
+                return "lexical_count"
             kind = "lexical"
         else:
             return path
@@ -647,7 +656,8 @@ class TurnEndpointFixture(unittest.TestCase):
         for value in (MESSAGE, *private_values, *answer_values):
             for record in captured.records:
                 self.assertFalse(value in record.getMessage(), "Private text appeared in a log message.")
-                self.assertFalse(value in repr(vars(record)), "Private text appeared in a log record.")
+                fields = {key: field for key, field in vars(record).items() if key not in LOG_FRAMEWORK_FIELDS}
+                self.assertFalse(value in repr(fields), "Private text appeared in a log record.")
             for dispatched in self.dispatch.call_args_list:
                 self.assertFalse(value in repr(dispatched.args), "Private text appeared in the turn row.")
         return response
@@ -2275,7 +2285,10 @@ class TurnEndpoint(TurnEndpointFixture):
         ))
         for state, live_rows in (("no_live_generation", ()), ("ambiguous_generation", rows)):
             with self.subTest(state=state):
-                self.assert_refused(self.request(rows=live_rows), 503, state)
+                response = self.request(rows=live_rows)
+                self.assert_refused(response, 503, state)
+                if state == "no_live_generation":
+                    self.assertEqual(response.json()["error"]["message"], notice.SEARCH_UNAVAILABLE)
                 row = self.assert_failed_row(state)
                 self.assertEqual(row["stop_after"], "retrieve")
                 self.assertEqual(json.loads(row["provenance"]), {"history": _NO_HISTORY_BEFORE_STRIP})
@@ -3266,6 +3279,136 @@ class TurnEndpoint(TurnEndpointFixture):
         lexical_reply = turn_fixture("lexical-collapsed.json")
         lexical_reply["hits"].update({"hits": [], "total": {"value": 0, "relation": "eq"}, "max_score": None})
         self.upstream_replies[self.lexical_path] = lexical_reply
+
+    def empty_retrieval_with_citation(self) -> str:
+        self.empty_retrieval_legs()
+        citation = "444 U. S. 987"  # Fictitious reporter cite.
+        exact = ExactObject("case_cite", 0, len(citation), citation)
+        self.case_extractor = Mock(return_value=CaseCiteExtraction(((exact, None),), ()))
+        self.upstream_replies[self.msearch_path] = turn_fixture("objects-msearch-empty.json")
+        return citation
+
+    def test_live_generation_404_refuses_under_each_leg_before_streaming(self) -> None:
+        citation = self.empty_retrieval_with_citation()
+        sentinel = f"Fictitious missing-index details for {citation}"
+        absent = httpx.Response(404, text=sentinel)
+        multi_search = turn_fixture("objects-msearch-empty.json")
+        multi_search["responses"][1] = {"status": 404, "error": sentinel}
+        for word, key, reply in (
+            ("dense", self.dense_path, absent), ("lexical", self.lexical_path, absent),
+            ("controlling", "controlling", absent), ("objects", self.msearch_path, absent),
+            ("objects", self.msearch_path, multi_search),
+        ):
+            with self.subTest(word=word, item=reply is multi_search), patch.dict(self.upstream_replies, {key: reply}):
+                response = self.request(payload={**FULL_TURN, "message": citation}, private_values=(citation, sentinel), scrape=True)
+                self.assert_refused(response, 503, State.NO_LIVE_GENERATION, word, pinned=True)
+                self.assertEqual(response.json()["error"]["message"], notice.SEARCH_UNAVAILABLE)
+                row = self.assert_failed_row(State.NO_LIVE_GENERATION, word)
+                self.assertIsNone(row["pool"])
+                self.assertIsNone(row["misses"])
+                self.assertIn(key, self.requests)
+                self.assertNotIn(self.scroll_path, self.requests)
+                self.assertNotIn("lexical_count", self.requests)
+                self.assertEqual(self.engine_requests, [])
+                self.assert_turn_metrics(row, ())
+
+    def test_live_generation_with_empty_stores_refuses_before_stream_or_pool(self) -> None:
+        citation = self.empty_retrieval_with_citation()
+        self.upstream_replies[self.scroll_path] = {"status": "ok", "result": {"points": []}}
+        self.upstream_replies["lexical_count"] = {
+            **turn_fixture("lexical-collapsed.json"), "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []},
+        }
+        for body in (FULL_TURN, RETRIEVE):
+            with self.subTest(stop_after=body.get("stop_after")):
+                response = self.request(payload={**body, "message": citation}, private_values=(citation,), scrape=True)
+                self.assert_refused(response, 503, State.NO_LIVE_GENERATION, "dense", pinned=True)
+                self.assertEqual(response.json()["error"]["message"], notice.SEARCH_UNAVAILABLE)
+                row = self.assert_failed_row(State.NO_LIVE_GENERATION, "dense")
+                self.assertEqual(row["stop_after"], body.get("stop_after"))
+                self.assertIsNone(row["pool"])
+                self.assertIsNone(row["misses"])
+                self.assertEqual(self.requests.keys(), {
+                    MODELS_ROUTE, "/v1/embeddings", self.dense_path, self.lexical_path, self.msearch_path,
+                    "controlling", self.scroll_path, "lexical_count",
+                })
+                self.assertEqual(self.engine_requests, [])
+                self.assert_turn_metrics(row, ())
+
+    def test_absent_named_generation_from_a_leg_or_the_guard_is_not_readable(self) -> None:
+        citation = self.empty_retrieval_with_citation()
+        sentinel = "Fictitious named generation diagnostics"
+        for key, word in ((self.lexical_path, "lexical"), (self.scroll_path, "dense")):
+            with self.subTest(key=key), patch.dict(self.upstream_replies, {key: httpx.Response(404, text=sentinel)}):
+                response = self.request(
+                    payload={**RETRIEVE, "message": citation, "generation": self.generation},
+                    private_values=(citation, sentinel), scrape=True,
+                )
+                self.assert_refused(response, 409, State.GENERATION_NOT_READABLE, word, pinned=True)
+                self.assertEqual(response.json()["error"]["message"], "The named generation cannot be read.")
+                row = self.assert_failed_row(State.GENERATION_NOT_READABLE, word)
+                self.assertIsNone(row["pool"])
+                self.assertIn(key, self.requests)
+                self.assert_turn_metrics(row, ())
+
+    def test_any_leg_with_hits_skips_both_servable_reads(self) -> None:
+        citation = self.empty_retrieval_with_citation()
+        for key, fixture in (
+            (self.dense_path, "dense-grouped.json"), (self.lexical_path, "lexical-collapsed.json"),
+            ("controlling", "controlling-grouped.json"), (self.msearch_path, "objects-msearch.json"),
+        ):
+            with self.subTest(key=key), patch.dict(self.upstream_replies, {key: turn_fixture(fixture)}):
+                response = self.request(payload={**RETRIEVE, "message": citation}, private_values=(citation,))
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertTrue(response.json()["pool"])
+                self.assertNotIn(self.scroll_path, self.requests)
+                self.assertNotIn("lexical_count", self.requests)
+
+    def test_healthy_empty_retrieval_abstains_and_counts_overlapping_guard_reads_once(self) -> None:
+        citation = self.empty_retrieval_with_citation()
+        upstream = self.upstream
+        timing_keys = {
+            "record", "extraction", "history", "plan", "embedding", "dense", "controlling", "lexical", "objects",
+            "fusion", "rerank_passages", "rerank_queue", "rerank", "passages", "retrieval", "total",
+        }
+        # The four legs each take one tick. The guard spans overlap for one tick,
+        # covering three ticks in all, and fusion takes one more.
+        retrieval_ms = (4 + 3 + 1) * 1000
+        for fail_after_fusion in (False, True):
+            lexical_counted = asyncio.Event()
+
+            async def respond(request: httpx.Request, lexical_counted: asyncio.Event = lexical_counted) -> httpx.Response:
+                if request.url.path == self.scroll_path:
+                    await lexical_counted.wait()
+                key = self.store_key(request)
+                response = upstream(request)
+                if key == "lexical_count":
+                    lexical_counted.set()
+                return response
+
+            failure = TurnFailure(State.STORE_REPLY_INVALID, "passages")
+            passages_fetch = patch.object(endpoint.passages, "fetch", side_effect=failure) if fail_after_fusion else nullcontext()
+            with self.subTest(fail_after_fusion=fail_after_fusion), patch.object(self, "upstream", respond), passages_fetch:
+                response = self.request(payload={**FULL_TURN, "message": citation}, private_values=(citation,), scrape=True)
+                self.assertIn(self.scroll_path, self.requests)
+                self.assertIn("lexical_count", self.requests)
+                self.assertEqual(self.engine_requests, [])
+                if fail_after_fusion:
+                    self.assert_refused(response, 502, failure.state, failure.word, pinned=True)
+                    row = self.assert_failed_row(failure.state, failure.word)
+                else:
+                    emitted = self.read_events(response)
+                    self.assertEqual([kind for kind, _ in emitted], ["phase", "answer"])
+                    (_, phase), (_, answer) = emitted
+                    self.assertEqual(phase["stage"], "retrieve")
+                    retrieval = phase["retrieval"]
+                    self.assertEqual((retrieval["pool"], retrieval["final_set"], retrieval["support_level"]), ([], [], "none"))
+                    self.assertEqual(answer["text"], notice.abstention_notice(self.searched_fixture_corpus((self.lockfile,)), ()))
+                    self.assertEqual(set(retrieval["timings_ms"]), timing_keys)
+                    self.assertEqual(set(answer["timings_ms"]), timing_keys)
+                    self.assertEqual(retrieval["timings_ms"]["retrieval"], retrieval_ms)
+                    row = self.assert_answer_row(emitted, "abstained")
+                self.assertEqual(json.loads(row["timings_ms"])["retrieval"], retrieval_ms)
+                self.assert_turn_metrics(row, ((measures.RETRIEVAL_METRIC, measures.RETRIEVAL_BUCKETS, retrieval_ms),))
 
     def lexical_candidates(self, chunk_ids: Sequence[str]) -> None:
         self.empty_retrieval_legs()
