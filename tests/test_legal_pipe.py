@@ -15,6 +15,7 @@ from typing import Any, cast, get_args
 from unittest.mock import patch
 
 import httpx
+from test_turn_endpoint import replay_recorded_turns
 
 from gideon.api.upstream import (
     UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS,
@@ -268,6 +269,47 @@ class Marking(unittest.TestCase):
                     }]}
                     self.assertEqual(PIPE._marked_text(payload), expected)
 
+    def test_citations_at_a_shared_offset_follow_list_order_between_marks(self) -> None:
+        first, second = "Fictitious 🪧", "Fictitious bell"
+        at = len(first)
+        label = notice.ANALYSIS_LABEL
+        sentences = [
+            {"start": 0, "end": at, "kind": "user_fact", "shown": "sentence", "details": [[0, at]]},
+            {
+                "start": at, "end": at, "kind": "source_claim", "shown": "sentence", "details": [],
+                "citations": [
+                    {"offset": at, "passage": 1, "before": " ", "text": "Fictitious Quay [1]", "future_field": True},
+                    {"offset": at, "passage": 2, "before": "; ", "text": "Fictitious Zed [2]"},
+                    {"offset": at, "passage": 3, "before": "; ", "text": "Fictitious Alder [3]"},
+                ],
+                "future_field": True,
+            },
+            {
+                "start": at, "end": len(first + second), "kind": "user_fact", "shown": "sentence",
+                "details": [[at, len(first + second)]],
+            },
+        ]
+        self.assertEqual(
+            PIPE._marked_text({"text": first + second, "sentences": sentences}),
+            f"{label} <u>{first}</u> Fictitious Quay [1]; Fictitious Zed [2]; Fictitious Alder [3]{label} <u>{second}</u>",
+        )
+
+    def test_a_citation_only_event_displays_with_empty_text(self) -> None:
+        displayed = "Fictitious Quay [1]"
+        self.assertEqual(PIPE._marked_text({"text": "", "sentences": [{
+            "start": 0, "end": 0, "kind": "source_claim", "shown": "sentence", "details": [],
+            "citations": [{"offset": 0, "passage": 1, "before": "", "text": displayed}],
+            "quotations": [],
+        }]}), displayed)
+
+    def test_recorded_turns_marked_text_matches_the_original_page_text(self) -> None:
+        for record, emitted in replay_recorded_turns():
+            with self.subTest(cases=record["cases"]):
+                self.assertEqual(
+                    [(kind, PIPE._marked_text(data)) for kind, data in emitted if kind in {"text", "answer"}],
+                    [(event["kind"], event["marked_text"]) for event in record["events"]],
+                )
+
 
 class FakeStream(httpx.AsyncByteStream):
     def __init__(self, chunks: Iterable[bytes | BaseException]) -> None:
@@ -330,6 +372,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         final = first.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE) + second
         span: events.SentencePayload = {
             "start": 0, "end": len(second.rstrip()), "kind": "analysis", "shown": "sentence", "details": (),
+            "citations": [], "quotations": [],
         }
         second_start = len(final) - len(second)
         final_span: events.SentencePayload = {**span, "start": second_start, "end": second_start + span["end"]}
@@ -376,7 +419,8 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(timeout["read"], UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS)
 
     async def test_code_point_offsets_mark_two_details_and_keep_the_label_outside(self) -> None:
-        source = "Fictitious 🦉 citation [1]."
+        source = "Fictitious 🦉 “quotation”."
+        citation = "Fictitious Quay [1]"
         analysis = "That may explain the delay."
         first_detail, second_detail = "Café", "a blue hat"
         fact = f"{first_detail} received {second_detail}."
@@ -385,18 +429,23 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         fact_start = text.index(fact)
         second_start = text.index(second_detail)
         spans: list[events.SentencePayload] = [
-            {"start": 2, "end": 2 + len(source), "kind": "source_claim", "shown": "sentence", "details": ()},
+            {
+                "start": 2, "end": 2 + len(source), "kind": "source_claim", "shown": "sentence", "details": (),
+                "citations": [{"offset": 2 + len(source) - 1, "passage": 1, "before": " ", "text": citation}],
+                "quotations": [{"start": 2 + source.index("“"), "end": 2 + source.index("”") + 1, "whole": False}],
+            },
             {
                 "start": analysis_start, "end": analysis_start + len(analysis), "kind": "analysis",
-                "shown": "sentence", "details": (),
+                "shown": "sentence", "details": (), "citations": [], "quotations": [],
             },
             {
                 "start": fact_start, "end": fact_start + len(fact), "kind": "user_fact", "shown": "sentence",
                 "details": ((fact_start, fact_start + len(first_detail)), (second_start, second_start + len(second_detail))),
+                "citations": [], "quotations": [],
             },
         ]
         expected = (
-            f"  {source} {notice.ANALYSIS_LABEL} {analysis}\n\n"
+            f"  {source.removesuffix('.')} {citation}. {notice.ANALYSIS_LABEL} {analysis}\n\n"
             f"{notice.ANALYSIS_LABEL} <u>{first_detail}</u> received <u>{second_detail}</u>.  "
         )
         frames = (events.text(text, spans), events.answer(text, "complete", {}, sentences=spans))
@@ -416,6 +465,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         )
         span: events.SentencePayload = {
             "start": 0, "end": len(fact), "kind": "user_fact", "shown": "sentence", "details": details,
+            "citations": [], "quotations": [],
         }
         expected = f'{notice.ANALYSIS_LABEL} They ask "<u>922(g) conviction" ever,</u> as asked.'
         self.assertEqual(await self.invoke(events.answer(fact, "complete", {}, sentences=[span])), [expected])
@@ -431,7 +481,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.invoke(*frames), [text])
                 self.assertEqual(self.emitted, [{"type": "message", "data": {"content": text}}])
 
-    async def test_malformed_sentence_and_detail_spans_fail_closed(self) -> None:
+    async def test_malformed_sentence_spans_and_pieces_fail_closed(self) -> None:
         text = " A fictitious detail. "
         span = {"start": 1, "end": len(text) - 1, "kind": "user_fact", "shown": "sentence", "details": []}
         cases: dict[str, object] = {
@@ -453,6 +503,27 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             "detail past the text": [span | {"details": [[2, len(text) + 1]]}],
             "malformed hidden detail": [span | {"shown": "removed", "details": [[2, False]]}],
         }
+        citation = {"offset": 2, "passage": 1, "before": " ", "text": "Fictitious Quay [1]"}
+        quotation = {"start": 2, "end": 10, "whole": True}
+        bad_citations: dict[str, object] = {
+            "null list": None, "non-list": {}, "non-object": [False],
+            "before span": [citation | {"offset": 0}], "after span": [citation | {"offset": len(text)}],
+            "boolean offset": [citation | {"offset": True}], "fractional offset": [citation | {"offset": 2.0}],
+            "boolean passage": [citation | {"passage": True}], "fractional passage": [citation | {"passage": 1.5}],
+            "zero passage": [citation | {"passage": 0}], "negative passage": [citation | {"passage": -1}],
+            "non-string before": [citation | {"before": False}], "non-string text": [citation | {"text": []}],
+            **{f"missing {key}": [{field: value for field, value in citation.items() if field != key}] for key in citation},
+        }
+        bad_quotations: dict[str, object] = {
+            "null list": None, "non-list": {}, "non-object": [False],
+            "before span": [quotation | {"start": 0}], "after span": [quotation | {"end": len(text)}],
+            "empty": [quotation | {"end": quotation["start"]}], "reversed": [quotation | {"end": 1}],
+            "boolean start": [quotation | {"start": True}], "fractional end": [quotation | {"end": 10.0}],
+            "non-boolean whole": [quotation | {"whole": 1}],
+            **{f"missing {key}": [{field: value for field, value in quotation.items() if field != key}] for key in quotation},
+        }
+        cases.update({f"citation {label}": [span | {"citations": value}] for label, value in bad_citations.items()})
+        cases.update({f"quotation {label}": [span | {"quotations": value}] for label, value in bad_quotations.items()})
         later = events.answer("Fictitious later answer.", "complete", {})
         for case, sentences in cases.items():
             payload = {"text": text, "sentences": sentences}
@@ -470,6 +541,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         text = f"{detail} was blue."
         span: events.SentencePayload = {
             "start": 0, "end": len(text), "kind": "user_fact", "shown": "sentence", "details": ((0, len(detail)),),
+            "citations": [], "quotations": [],
         }
         marked, = await self.invoke(events.answer(text, "complete", {}, sentences=[span]))
         self.assertEqual(marked, f"{notice.ANALYSIS_LABEL} <u>{detail}</u> was blue.")

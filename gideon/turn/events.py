@@ -1,7 +1,7 @@
 """The research turn's event vocabulary, payloads, and SSE encoding."""
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Literal, Protocol, TypedDict, overload
 
 EventKind = Literal["passage", "phase", "text", "answer", "failure"]
@@ -12,16 +12,78 @@ SentenceKind = Literal["source_claim", "user_fact", "analysis"]
 SentenceShown = Literal["sentence", "placeholder", "removed"]
 
 
+class CitationPayload(TypedDict):
+    offset: int
+    passage: int
+    before: str
+    text: str
+
+
+class QuotationPayload(TypedDict):
+    start: int
+    end: int
+    whole: bool
+
+
 class SentencePayload(TypedDict):
     start: int
     end: int
     kind: SentenceKind
     shown: SentenceShown
     details: tuple[tuple[int, int], ...]
+    citations: list[CitationPayload]
+    quotations: list[QuotationPayload]
 
 
 class _FailureBody(Protocol):
     def to_body(self) -> dict[str, dict[str, object]]: ...
+
+
+_INLINE_ERROR = "invalid inline composition"
+
+
+def compose_inline(text: object, sentences: object) -> str:
+    """Insert a decoded event's citation strings at its code-point offsets."""
+
+    if not isinstance(text, str) or not isinstance(sentences, list):
+        raise ValueError(_INLINE_ERROR)
+    insertions: list[tuple[int, str]] = []
+    for span in sentences:
+        if not isinstance(span, dict):
+            raise ValueError(_INLINE_ERROR)
+        start, end = span.get("start"), span.get("end")
+        citations = span.get("citations", [])
+        if (
+            type(start) is not int or type(end) is not int or not 0 <= start <= end <= len(text)
+            or not isinstance(citations, list) or (start == end and not citations)
+        ):
+            raise ValueError(_INLINE_ERROR)
+        for citation in citations:
+            if not isinstance(citation, dict):
+                raise ValueError(_INLINE_ERROR)
+            offset, passage = citation.get("offset"), citation.get("passage")
+            before, rendered = citation.get("before"), citation.get("text")
+            if (
+                type(offset) is not int or not start <= offset <= end
+                or type(passage) is not int or passage < 1
+                or not isinstance(before, str) or not isinstance(rendered, str)
+            ):
+                raise ValueError(_INLINE_ERROR)
+            insertions.append((offset, before + rendered))
+    return insert_at_offsets(text, insertions)
+
+
+def insert_at_offsets(text: str, insertions: Iterable[tuple[int, str]]) -> str:
+    """Insert strings at known code-point offsets in the original text."""
+
+    parts: list[str] = []
+    cursor = 0
+    # A stable sort preserves sentence and citation order at shared offsets.
+    for offset, citation_text in sorted(insertions, key=lambda insertion: insertion[0]):
+        parts.extend((text[cursor:offset], citation_text))
+        cursor = offset
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def encode(kind: EventKind, payload: Mapping[str, object]) -> bytes:

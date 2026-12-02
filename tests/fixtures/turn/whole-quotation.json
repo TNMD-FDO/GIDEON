@@ -1,0 +1,23 @@
+[
+  {"words": "We review for clear error.", "whole": true},
+  {"words": "clearly erroneous", "whole": false},
+  {"words": "[T]he district court erred.", "whole": true},
+  {"words": "[t]he district court erred.", "whole": false},
+  {"words": "We reverse. The judgment is vacated.", "whole": true},
+  {"words": "reviewed de novo. The judgment stands.", "whole": true},
+  {"words": "We reverse", "whole": false},
+  {"words": "See Fed. R. Crim. P.", "whole": false},
+  {"words": "under Fed. R. Crim. P. 11 and its notes", "whole": false},
+  {"words": "We defer to the Court.", "whole": true},
+  {"words": "The fictitious watch stopped…", "whole": true},
+  {"words": "(The fictitious lantern stayed lit.)", "whole": true},
+  {"words": "The keeper wrote ‘The fictitious watch stopped.’", "whole": true},
+  {"words": "7 fictitious lanterns stayed lit.", "whole": true},
+  {"words": "under Fed. The fictitious keeper returned. The lantern stayed lit", "whole": true},
+  {"words": "look to Court. The fictitious question remains", "whole": false},
+  {"words": "after Beacon. The fictitious keeper returned", "whole": true},
+  {"words": "the fictitious lamp measured 2.5 units", "whole": false},
+  {"words": "the fictitious lamp measured 2.5 units. The clerk filed it", "whole": true},
+  {"words": "the keeper wrote ‘The fictitious watch stopped.’ The lantern stayed lit", "whole": true},
+  {"words": "  The fictitious ledger stayed open.  ", "whole": true}
+]

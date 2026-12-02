@@ -17,6 +17,7 @@ from gideon.turn.hold import (
     ParagraphHold,
     Release,
     SentenceSpan,
+    has_shown_content,
 )
 from gideon.turn.research import RESEARCH_CONFIG
 
@@ -39,7 +40,14 @@ class AnswerText:
 
 def _sentence_payloads(spans: Iterable[SentenceSpan]) -> list[SentencePayload]:
     return [
-        {"start": span.start, "end": span.end, "kind": span.kind, "shown": span.shown, "details": span.details}
+        {
+            "start": span.start, "end": span.end, "kind": span.kind, "shown": span.shown, "details": span.details,
+            "citations": [
+                {"offset": cite.offset, "passage": cite.passage, "before": cite.before, "text": cite.text}
+                for cite in span.citations
+            ],
+            "quotations": [{"start": quote.start, "end": quote.end, "whole": quote.whole} for quote in span.quotations],
+        }
         for span in spans
     ]
 
@@ -48,9 +56,10 @@ def _text_events(releases: Iterable[Release], *, refusal: bool = False) -> tuple
     return tuple(
         AnswerText(
             events.text(release.text, _sentence_payloads(release.sentences)),
-            release.report, not refusal and bool(release.text.strip()),
+            release.report, not refusal and has_shown_content(release),
         )
-        for release in releases if release.text
+        # A whitespace-only release still carries the stream's bytes; a citation-only one has empty text.
+        for release in releases if release.text or any(span.citations for span in release.sentences)
     )
 
 

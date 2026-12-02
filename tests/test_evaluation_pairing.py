@@ -275,7 +275,21 @@ class Figures(unittest.TestCase):
         assert isinstance(reading, pairing.Reading), reading
         self.assertEqual(
             pairing.lines(reading)[1],
-            f"tested generation {GENERATION}, door /turn, baseline none, turn overrides recorded, "
+            f"tested generation {GENERATION}, door /turn, overrides fictitious-override, config hash {CONFIG_HASH}",
+        )
+
+    def test_arm_line_names_override_keys_beyond_the_baseline_word(self) -> None:
+        loaded = _loaded()
+        tested, comparand = _arms(loaded)
+        overridden = replace(tested, overrides={"judgments": {
+            "definition": DEFINITION_ID, "config_hash": CONFIG_HASH, "baseline": "plan-off",
+            "turn_overrides": {"query_plan": "off", "stage2_depth": 20},
+        }})
+        reading = pairing.pair(loaded, overridden, comparand)
+        assert isinstance(reading, pairing.Reading), reading
+        self.assertEqual(
+            pairing.lines(reading)[1],
+            f"tested generation {GENERATION}, door /turn, baseline plan-off, overrides stage2_depth, "
             f"config hash {CONFIG_HASH}",
         )
 
@@ -428,24 +442,52 @@ class Checks(unittest.TestCase):
                             f"config hash line reads {facts['config_hash']}. Otherwise read it as this checkout's {label} arm.",
                         )
 
-    def test_overrides_without_baseline_give_no_command_or_hash_to_verify(self) -> None:
-        old = recorded_run(
-            self.loaded, TESTED_ID, ((FIRST, 1, {}),), config_hash=CONFIG_HASH,
-            turn_overrides={"fictitious-override": "off"},
-        )
-        failure = pairing.pair(self.loaded, old, self.comparand)
-        assert isinstance(failure, Problem), failure
-        self.assertIn("missing top_ten", failure.problem)
-        self.assertIn("No flag reproduces those overrides", failure.fix)
-        self.assertIn("Pass the id of a reproducible judgments run", failure.fix)
-        self.assertNotIn("eval run", failure.fix)
-        self.assertNotIn(CONFIG_HASH, failure.fix)
+    def test_fresh_run_fix_reprints_recorded_overrides_beyond_the_word(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        report.set_installed_form(True)
+        for label, facts, flags in (
+            ("word and override", {"baseline": "plan-off", "turn_overrides": {"query_plan": "off", "stage2_depth": 20}},
+             " --baseline plan-off --override stage2_depth=20"),
+            ("override alone", {"turn_overrides": {"query_plan": "on"}}, " --override query_plan=on"),
+            ("word alone", {"baseline": "plan-on", "turn_overrides": {"query_plan": "on"}}, " --baseline plan-on"),
+        ):
+            with self.subTest(label=label):
+                older = recorded_run(
+                    self.loaded, COMPARAND_ID, ((FIRST, 1, {}),),
+                    generation=f"{GENERATION}-older", config_hash=CONFIG_HASH, **facts,
+                )
+                failure = pairing.pair(self.loaded, self.tested, older)
+                assert isinstance(failure, Problem), failure
+                command = f"gideon eval run --slice judgments --generation {older.generation_id}{flags}"
+                arm = "plan-on arm" if label == "word alone" else "arm of those flags"
+                self.assertEqual(
+                    failure.fix,
+                    f"Run {command} and pair the fresh run. The fresh run is the same arm only when its "
+                    f"config hash line reads {CONFIG_HASH}. Otherwise read it as this checkout's {arm}.",
+                )
+
+    def test_overrides_no_flag_rebuilds_give_no_command_or_hash_to_verify(self) -> None:
+        for label, facts in (
+            ("outside the whitelist", {"turn_overrides": {"fictitious-override": "off"}}),
+            ("unknown word", {"baseline": "fictitious-word", "turn_overrides": {"stage2_depth": 20}}),
+            ("word's key changed", {"baseline": "plan-off", "turn_overrides": {"query_plan": "on"}}),
+        ):
+            with self.subTest(label=label):
+                old = recorded_run(self.loaded, TESTED_ID, ((FIRST, 1, {}),), config_hash=CONFIG_HASH, **facts)
+                failure = pairing.pair(self.loaded, old, self.comparand)
+                assert isinstance(failure, Problem), failure
+                self.assertIn("missing top_ten", failure.problem)
+                self.assertIn("no flag of this checkout reproduces", failure.fix)
+                self.assertIn("Pass the id of a reproducible judgments run", failure.fix)
+                self.assertNotIn("eval run", failure.fix)
+                self.assertNotIn(CONFIG_HASH, failure.fix)
 
 
 class Imports(unittest.TestCase):
     def test_reading_imports_only_scoring_and_report_dependencies(self) -> None:
         names = imports(ast.parse(inspect.getsource(pairing)))
         allowed = {
+            "gideon.evaluation.baselines",
             "gideon.evaluation.decision",
             "gideon.evaluation.omission",
             "gideon.evaluation.evalset.LoadedSet",

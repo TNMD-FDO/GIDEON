@@ -1,6 +1,8 @@
 # GIDEON's committed trigger registry. A state moves only by pull request:
 # entries are watching, acted, or retired. Conditions use above,
-# at-least, or below, and `runs` counts releases the clause must hold in a row.
+# at-least, or below, and `runs` counts a measure's successive values the
+# clause must hold in a row: releases for an eval measure, 30-day windows for
+# the demand map.
 # Thresholds are starting values; the format is the loader's,
 # gideon/improvement/triggers.py, and a refusal names
 # docs/runbooks/release-files.md §7.
@@ -33,3 +35,15 @@ triggers:
           op: at-least
           value: 1
     says: Learned or weighted fusion and provisional reranker depths may be proposed when the judgment and held-out conditions hold, opening the effort for review rather than building it automatically.
+
+  - id: slip-path
+    reopens: §8.10
+    register: M20
+    measure: unavailable
+    state: watching
+    condition:
+      figure: post_snapshot_case_cites
+      op: at-least
+      value: 10
+      runs: 2
+    says: The slip path may be proposed when users cite at least 10 cases newer than the snapshot in each of two 30-day windows running.

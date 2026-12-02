@@ -1,17 +1,54 @@
 """Named retrieval baselines and the checkout's whitelist contract."""
 
 import ast
+import shlex
 import sys
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
 
 from test_host_import_boundary import absolute_targets, iter_imports, resolve_internal
 
 from gideon.evaluation import baselines
+from gideon.evaluation.results import JSONValue
 from gideon.host.report import Problem
 from gideon.turn.config import RETRIEVAL_CONFIG, OverrideRefusal, effective_config
 from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET, turn_hash
+
+_LABEL_OVERRIDES: Mapping[str, JSONValue] = {"stage2_depth": 2, "collapse": "off"}
+LABEL_CASES: tuple[tuple[str | None, Mapping[str, JSONValue], str], ...] = (
+    (None, {}, "baseline shipped"),
+    ("plan-off", {}, "baseline plan-off"),
+    ("plan-off", _LABEL_OVERRIDES, "baseline plan-off, overrides collapse, stage2_depth"),
+    (None, _LABEL_OVERRIDES, "overrides collapse, stage2_depth"),
+)
+
+_PRIVATE_OVERRIDE = "fictitious-private-override-value"
+_UNKNOWN_KEY = "fictitious-override-key"
+OVERRIDE_REFUSALS: tuple[tuple[str | None, tuple[tuple[str, str], ...], Problem], ...] = (
+    (
+        "plan-off",
+        (("query_plan", _PRIVATE_OVERRIDE), (_UNKNOWN_KEY, _PRIVATE_OVERRIDE), (_UNKNOWN_KEY, _PRIVATE_OVERRIDE)),
+        Problem("an override key is named more than once", "Name each key once as --override <KEY=VALUE>."),
+    ),
+    (
+        "plan-off",
+        ((_UNKNOWN_KEY, _PRIVATE_OVERRIDE), ("query_plan", _PRIVATE_OVERRIDE)),
+        Problem(
+            "an override key is set by both --baseline and --override",
+            "Drop the --override for a key the --baseline word sets, or drop the word.",
+        ),
+    ),
+    (
+        None,
+        ((_UNKNOWN_KEY, _PRIVATE_OVERRIDE),),
+        Problem(
+            "the checkout's retrieval configuration refused the overrides (override_not_allowed)",
+            "Use overrides allowed by this checkout's retrieval whitelist, then retry.",
+        ),
+    ),
+)
 
 
 def assert_import_boundary(test: unittest.TestCase, module: ModuleType, allowed: set[str]) -> None:
@@ -28,12 +65,15 @@ def assert_import_boundary(test: unittest.TestCase, module: ModuleType, allowed:
 
 
 class Baselines(unittest.TestCase):
+    """The named retrieval arms and their labels, each a retrieval configuration a recorded run can name."""
+
     def test_every_named_baseline_is_accepted_and_hashed_by_the_turn(self) -> None:
-        self.assertEqual(set(baselines.BASELINES), {"off", "plan-off"})
+        self.assertEqual(tuple(baselines.BASELINES), ("off", "plan-off", "plan-on"))
         self.assertEqual(baselines.BASELINES["off"], {
             "query_plan": "off", "rerank.stage1": "off", "rerank.stage2": "off", "abstention.floor": 0,
         })
         self.assertEqual(baselines.BASELINES["plan-off"], {"query_plan": "off"})
+        self.assertEqual(baselines.BASELINES["plan-on"], {"query_plan": "on"})
         for name, overrides in baselines.BASELINES.items():
             for reranker in (True, False):
                 with self.subTest(name=name, reranker=reranker):
@@ -45,7 +85,94 @@ class Baselines(unittest.TestCase):
                     self.assertEqual(effective, {**shipped, **overrides})
                     expected_hash = baselines.expected_config_hash(overrides, reranker=reranker)
                     self.assertEqual(expected_hash, turn_hash(effective))
-                    self.assertEqual(expected_hash != turn_hash(shipped), name == "off" and reranker)
+                    self.assertEqual(expected_hash != turn_hash(shipped), effective != shipped)
+
+    def test_plan_on_hash_differs_from_shipped(self) -> None:
+        for reranker in (True, False):
+            with self.subTest(reranker=reranker):
+                planned = baselines.expected_config_hash(baselines.BASELINES["plan-on"], reranker=reranker)
+                shipped = baselines.expected_config_hash(None, reranker=reranker)
+                self.assertIsInstance(planned, str)
+                self.assertIsInstance(shipped, str)
+                self.assertNotEqual(planned, shipped)
+
+    def test_label_names_the_word_and_sorted_override_keys(self) -> None:
+        for baseline, overrides, label in LABEL_CASES:
+            with self.subTest(baseline=baseline, overrides=overrides):
+                self.assertEqual(baselines.baseline_label(baseline, tuple(overrides)), label)
+
+    def test_override_value_reads_json_or_keeps_the_original_text(self) -> None:
+        repeated_member = '{"fictitious": {"member": 1, "member": 2}}'
+        cases = (
+            ("2", 2), ("0.125", 0.125), ("off", "off"), ('"off"', "off"),
+            ('{"fictitious": 0.125}', {"fictitious": 0.125}),
+            ("NaN", "NaN"), ("Infinity", "Infinity"), ("-Infinity", "-Infinity"),
+            ("1e999", "1e999"), (repeated_member, repeated_member),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                value = baselines.read_override_value(raw)
+                self.assertIs(type(value), type(expected))
+                self.assertEqual(value, expected)
+
+    def test_merge_overrides_with_and_without_a_baseline(self) -> None:
+        pairs = tuple(_LABEL_OVERRIDES.items())
+        word = "plan-off"
+        baseline = baselines.BASELINES[word]
+        self.assertIsNone(baselines.merge_overrides(None, ()))
+        self.assertIs(baselines.merge_overrides(word, ()), baseline)
+        self.assertEqual(baselines.merge_overrides(None, pairs), _LABEL_OVERRIDES)
+        self.assertEqual(baselines.merge_overrides(word, pairs), {**baseline, **_LABEL_OVERRIDES})
+
+    def test_merge_refusals_follow_rule_order_without_echoing_the_pairs(self) -> None:
+        for baseline, pairs, expected in OVERRIDE_REFUSALS:
+            with self.subTest(rule=expected.problem):
+                problem = baselines.merge_overrides(baseline, pairs)
+                assert isinstance(problem, Problem)
+                self.assertEqual(problem.problem, expected.problem)
+                self.assertEqual(problem.fix, expected.fix)
+                for key, value in pairs:
+                    self.assertNotIn(key, problem.problem + problem.fix)
+                    self.assertNotIn(value, problem.problem + problem.fix)
+        _, pairs, expected = OVERRIDE_REFUSALS[-1]
+        self.assertEqual(baselines.expected_config_hash(dict(pairs), reranker=True), expected)
+
+    def test_override_flag_reads_back_to_its_value_on_one_line(self) -> None:
+        for value in ("off", 2, 0.125, "2", "", {"fictitious": {"member": 0.5}}, "two words"):
+            with self.subTest(value=value):
+                flag = baselines.override_flag("collapse", value)
+                self.assertNotIn("\n", flag)
+                option, token = shlex.split(flag)
+                key, _, text = token.partition("=")
+                self.assertEqual((option, key), ("--override", "collapse"))
+                self.assertEqual(baselines.read_override_value(text), value)
+        self.assertEqual(baselines.override_flag("collapse", "off"), " --override collapse=off")
+        self.assertEqual(baselines.override_flag("stage2_depth", 20), " --override stage2_depth=20")
+
+    def test_arm_flags_rebuild_a_merged_set_or_refuse(self) -> None:
+        plan_off = dict(baselines.BASELINES["plan-off"])
+        for baseline, overrides, flags in (
+            ("plan-off", plan_off, " --baseline plan-off"),
+            ("plan-off", {**plan_off, **_LABEL_OVERRIDES},
+             " --baseline plan-off --override stage2_depth=2 --override collapse=off"),
+            (None, {"query_plan": "on"}, " --override query_plan=on"),
+            ("plan-off", {"query_plan": "on"}, None),
+            ("plan-off", {"stage2_depth": 2}, None),
+            ("fictitious-word", {"stage2_depth": 2}, None),
+            (None, {_UNKNOWN_KEY: "off"}, None),
+        ):
+            with self.subTest(baseline=baseline, overrides=overrides):
+                self.assertEqual(baselines.arm_flags(baseline, overrides), flags)
+
+    def test_plan_on_and_a_query_plan_override_have_the_same_hash(self) -> None:
+        merged = baselines.merge_overrides(None, (("query_plan", "on"),))
+        self.assertEqual(merged, {"query_plan": "on"})
+        assert isinstance(merged, Mapping)
+        for reranker in (True, False):
+            with self.subTest(reranker=reranker):
+                planned = baselines.expected_config_hash(baselines.BASELINES["plan-on"], reranker=reranker)
+                self.assertIsInstance(planned, str)
+                self.assertEqual(baselines.expected_config_hash(merged, reranker=reranker), planned)
 
     def test_no_overrides_uses_the_configuration_shipped_for_the_stack(self) -> None:
         self.assertEqual(baselines.expected_config_hash(None, reranker=True), turn_hash(RETRIEVAL_CONFIG))

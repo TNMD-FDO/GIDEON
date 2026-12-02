@@ -342,12 +342,9 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
     expected_hash = context.expected_config_hash
     door_detail = "door ranked-file"
     if uses_turn:
-        baseline = next(
-            (word for word, overrides in baselines.BASELINES.items() if overrides == context.turn_overrides),
-            "shipped",
-        )
+        label = baselines.baseline_label(context.baseline, context.override_keys)
         hash_text = expected_hash if expected_hash is not None else "unavailable"
-        door_detail = f"door {research_door.TURN_PATH}, config hash {hash_text}, baseline {baseline}"
+        door_detail = f"door {research_door.TURN_PATH}, config hash {hash_text}, {label}"
     if generation is None:
         ranked_flag = "" if uses_turn else " --ranked <file>"
         assessed_flag = " --assessed <file>" if assessments is not None else ""

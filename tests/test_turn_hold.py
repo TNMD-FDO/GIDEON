@@ -19,7 +19,8 @@ from test_turn_history import finding_at
 from test_turn_legs import turn_fixture
 
 from gideon.casecite.found import FoundCitation
-from gideon.turn import citation, details, freeform, hold, kinds, notice
+from gideon.turn import citation, details, events, freeform, hold, kinds, notice
+from gideon.turn.answer import _sentence_payloads
 from gideon.turn.history import USER_ROLE, HistoryEntry
 from gideon.turn.objects import CitationReading
 from gideon.turn.prompt import repair_messages
@@ -27,6 +28,10 @@ from gideon.turn.research import RESEARCH_CONFIG
 
 FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "sentence-rule.json"
 TREATMENT = citation.RiskSignal("negative", "pattern", "overruled", "in_part", "Fictitious Lantern v. Quay", None, None)
+
+
+def composed_text(displayed: hold.Release | hold.HoldResult) -> str:
+    return events.compose_inline(displayed.text, _sentence_payloads(displayed.sentences))
 
 
 def empty_citation_finder(_: str) -> tuple[FoundCitation, ...]:
@@ -320,9 +325,14 @@ class FreeCitationHold(unittest.TestCase):
         self.assertEqual(paragraph_hold.report.checks[self.check], hold.CheckCounts(0, 0, 0))
         self.assertEqual(paragraph_hold.report.tallies["quote_verbatim"]["passed"], 1)
         self.assertEqual((paragraph_hold.report.citations.full, paragraph_hold.report.citations.short), (1, 1))
-        self.assertIn(quoted, releases[0].text)
-        self.assertIn(citation.render_citation(hit, pincite=NO_ANCHOR), releases[0].text)
-        self.assertIn(citation.render_citation(hit, short=True), releases[1].text)
+        first_claim, second_claim = f"The opinion states “{quoted}”", "The passage agrees"
+        self.assertEqual([release.text for release in releases], [first_claim + ".\n\n", second_claim + "."])
+        for release, claim, rendered in (
+            (releases[0], first_claim, citation.render_citation(hit, pincite=NO_ANCHOR)),
+            (releases[1], second_claim, citation.render_citation(hit, short=True)),
+        ):
+            (sentence,) = release.sentences
+            self.assertEqual(sentence.citations, (citation.PlacedCitation(len(claim), " ", rendered, hit.number),))
         self.assertEqual(finder.call_count, 2)
         for call in finder.call_args_list:
             self.assertNotIn(hit.reporter_cites[0], call.args[0])
@@ -571,7 +581,12 @@ class ParagraphHold(unittest.TestCase):
         first, second, third = self.feed("\n")
         self.assertEqual(first.text, "Fictitious background.\n\n")
         self.assertEqual(second.text, f"{notice.VERIFYING_PLACEHOLDER}\n\n")
-        self.assertEqual(third.text, f"Supported {self.full}.\n\n")
+        self.assertEqual(third.text, "Supported.\n\n")
+        (placeholder,) = second.sentences
+        self.assertEqual((placeholder.shown, placeholder.citations, placeholder.quotations), ("placeholder", (), ()))
+        (supported,) = third.sentences
+        placed = citation.PlacedCitation(len("Supported"), " ", self.full, self.hit.number)
+        self.assertEqual(supported.citations, (placed,))
         self.assertEqual([release.report.paragraphs_released for release in (first, second, third)], [1, 2, 3])
         self.assertEqual([release.report.sentences_checked for release in (first, second, third)], [1, 2, 3])
         self.assertEqual([release.report.source_claims for release in (first, second, third)], [0, 1, 2])
@@ -602,7 +617,11 @@ class ParagraphHold(unittest.TestCase):
         self.assertEqual(self.finish(), ())
         final = self.hold.resolve()
         assert final is not None
-        self.assertEqual(final.text, first.text + f"{notice.REMOVAL_NOTICE}\n\n" + third.text)
+        prefix = first.text + f"{notice.REMOVAL_NOTICE}\n\n"
+        self.assertEqual(final.text, prefix + third.text)
+        self.assertEqual(final.sentences[-1].citations, (replace(placed, offset=len(prefix) + placed.offset),))
+        removed = final.sentences[1]
+        self.assertEqual((removed.shown, removed.citations, removed.quotations), ("removed", (), ()))
         self.assertEqual(final.end, "complete")
         self.assertEqual(final.releases, ())
         self.assertEqual(final.report.checks[self.check], hold.CheckCounts(1, 0, 1))
@@ -612,7 +631,11 @@ class ParagraphHold(unittest.TestCase):
     def test_a_mixed_paragraph_finishes_with_a_placeholder_and_settles_without_resolution(self) -> None:
         self.assertEqual(self.feed(" First claim. [SRC:9]  Second claim [SRC:1]. "), ())
         (release,) = self.finish()
-        self.assertEqual(release.text, f" {notice.VERIFYING_PLACEHOLDER}  Second claim {self.full}. ")
+        prefix = f" {notice.VERIFYING_PLACEHOLDER}  Second claim"
+        self.assertEqual(release.text, prefix + ". ")
+        self.assertEqual(release.sentences[-1].citations, (
+            citation.PlacedCitation(len(prefix), " ", self.full, self.hit.number),
+        ))
         self.assertEqual(release.report.paragraphs_released, 1)
         self.assertEqual(release.report.sentences_checked, 2)
         self.assertEqual(release.report.source_claims, 2)
@@ -632,14 +655,19 @@ class ParagraphHold(unittest.TestCase):
         self.assertEqual([entry.risk for entry in held.report.citations.entries], [None, None])
         full = citation.render_citation(hit, pincite=NO_ANCHOR)
         self.assertIn(citation.render_risk(TREATMENT), full)
-        self.assertEqual(shown.text, f"Fictitious shown claim {full}.\n\n")
-        self.assertEqual(repeated.text, f"Fictitious repeated claim {citation.render_citation(hit, short=True)}.\n\n")
+        first_claim, second_claim = "Fictitious shown claim", "Fictitious repeated claim"
+        short = citation.render_citation(hit, short=True)
+        for release, claim, rendered in ((shown, first_claim, full), (repeated, second_claim, short)):
+            self.assertEqual(release.text, claim + ".\n\n")
+            (sentence,) = release.sentences
+            self.assertEqual(sentence.citations, (citation.PlacedCitation(len(claim), " ", rendered, hit.number),))
         self.assertEqual(repeated.report.citations.risk, {TREATMENT.state: 1})
         self.assertEqual([entry.risk for entry in repeated.report.citations.entries], [None, None, TREATMENT.state, None])
         self.assertEqual(paragraph_hold.feed(reader.finish()) + paragraph_hold.finish(), ())
         final = paragraph_hold.resolve()
         assert final is not None
         self.assertEqual(final.text, notice.REMOVAL_NOTICE + "\n\n" + shown.text + repeated.text)
+        self.assertEqual(composed_text(final), f"{notice.REMOVAL_NOTICE}\n\n{first_claim} {full}.\n\n{second_claim} {short}.\n\n")
         self.assertEqual(final.report.citations, repeated.report.citations)
 
     def test_untagged_answer_releases_whole_at_finish_with_unfinished_tag_as_typed(self) -> None:
@@ -682,8 +710,11 @@ class ParagraphHold(unittest.TestCase):
         self.assertEqual(final.end, "complete")
         first, second = final.releases
         self.assertEqual(first.text, "Fictitious preface.\n\n")
-        self.assertEqual(second.text, f"Corrected claim {self.full}. {notice.REMOVAL_NOTICE}")
+        self.assertEqual(second.text, f"Corrected claim. {notice.REMOVAL_NOTICE}")
+        placed = citation.PlacedCitation(len("Corrected claim"), " ", self.full, self.hit.number)
+        self.assertEqual(second.sentences[0].citations, (placed,))
         self.assertEqual(final.text, first.text + second.text)
+        self.assertEqual(final.sentences[1].citations, (replace(placed, offset=len(first.text) + placed.offset),))
         self.assertEqual(first.report.source_claims, 0)
         self.assertEqual(second.report, final.report)
         self.assertEqual(final.report.checks[self.check], hold.CheckCounts(2, 1, 1))
@@ -705,9 +736,9 @@ class ParagraphHold(unittest.TestCase):
         })
         assert final is not None
         self.assertEqual(
-            release.text, f"{notice.VERIFYING_PLACEHOLDER} Shown {full}. {notice.VERIFYING_PLACEHOLDER}",
+            composed_text(release), f"{notice.VERIFYING_PLACEHOLDER} Shown {full}. {notice.VERIFYING_PLACEHOLDER}",
         )
-        self.assertEqual(final.text, f"Earlier rewrite {full}. Shown {full}. Later rewrite {self.short}.")
+        self.assertEqual(composed_text(final), f"Earlier rewrite {full}. Shown {full}. Later rewrite {self.short}.")
         self.assertEqual(final.releases, ())
         self.assertEqual(final.report.citations.full, 2)
         self.assertEqual(final.report.citations.short, 1)
@@ -718,6 +749,75 @@ class ParagraphHold(unittest.TestCase):
         # Entries stay one per original tag; the rewrites' displayed risk is in the counts above.
         self.assertEqual(final.report.citations.entries, original)
         self.assertEqual(final.report.checks[self.check], hold.CheckCounts(2, 2, 0))
+
+    def test_rewrite_strips_whitespace_outside_its_leading_and_trailing_citations(self) -> None:
+        leading, trailing = "  ", " \t"
+        original = "Fictitious held claim [SRC:?]."
+        self.assertEqual(self.feed(leading + original + trailing), ())
+        self.assertEqual(self.finish(), ())
+        (held,) = self.hold.held_sentences
+        body = " The fictitious lantern stayed lit"
+        before_tail = " \t"
+        rewrite = f"\n \t[SRC:1]{body}{before_tail}[SRC:1] \t\n  "
+        pieces, accepted = self.hold.check_rewrite(rewrite, held=held)
+        self.assertTrue(accepted)
+
+        final = self.hold.resolve({held.sentence.position: pieces})
+        assert final is not None
+        start, end = len(leading), len(leading + body)
+        expected = hold.SentenceSpan(start, end, "source_claim", "sentence", citations=(
+            citation.PlacedCitation(start, "", self.full, self.hit.number),
+            citation.PlacedCitation(end, before_tail, self.short, self.hit.number),
+        ))
+        self.assertEqual(final.text, leading + body + trailing)
+        self.assertEqual(final.sentences, (expected,))
+        self.assertEqual(composed_text(final), f"{leading}{self.full}{body}{before_tail}{self.short}{trailing}")
+
+    def test_citation_spans_can_touch_at_a_zero_length_span(self) -> None:
+        first = "The fictitious heading."
+        tail = " The fictitious clerk entered."
+        renderer = citation.CitationRenderer()
+        parts = []
+        sentences: tuple[tuple[str, kinds.SentenceKind], ...] = (
+            (first, "analysis"), ("[SRC:1]", "source_claim"), (f" [SRC:1]{tail}", "source_claim"),
+        )
+        for text, kind in sentences:
+            rendered = renderer.render(self.rewrite(text))
+            parts.append(hold._sentence_display(rendered, kind, "sentence", (), ()))
+        joined = hold._joined(parts)
+        boundary = len(first)
+        self.assertEqual(joined.text, first + tail)
+        self.assertEqual(joined.sentences, (
+            hold.SentenceSpan(0, boundary, "analysis", "sentence"),
+            hold.SentenceSpan(boundary, boundary, "source_claim", "sentence", citations=(
+                citation.PlacedCitation(boundary, "", citation.render_citation(self.hit), self.hit.number),
+            )),
+            hold.SentenceSpan(boundary, len(first + tail), "source_claim", "sentence", citations=(
+                citation.PlacedCitation(boundary, " ", self.short, self.hit.number),
+            )),
+        ))
+
+    def test_citation_only_paragraph_is_released_on_resolution(self) -> None:
+        self.assertEqual(self.feed("Fictitious held claim [SRC:?]."), ())
+        self.assertEqual(self.finish(), ())
+        final = self.hold.resolve({hold.Position(1, 1): self.rewrite("[SRC:1]")})
+        assert final is not None
+        (release,) = final.releases
+        self.assertEqual(release.text, "")
+        self.assertEqual(composed_text(release), self.full)
+        self.assertEqual(release.sentences, final.sentences)
+
+    def test_trip_separates_the_refusal_from_a_citation_only_paragraph(self) -> None:
+        refusal, separator = "Fictitious refusal.", "\n\n"
+        for trailing in ("", "\n\n"):
+            with self.subTest(trailing=trailing):
+                paragraph = hold.ParagraphHold[str](self.hits, **citation_inputs())
+                (first,) = paragraph.feed(self.rewrite("[SRC:1]" + trailing)) + paragraph.finish()
+                self.assertEqual(first.text, trailing)
+                self.assertEqual(composed_text(first), self.full + trailing)
+                result = paragraph.trip(refusal, separator=separator)
+                self.assertEqual(result.releases[0].text, separator + refusal)
+                self.assertEqual(composed_text(result), self.full + trailing + separator + refusal)
 
     def test_trip_discards_waiting_paragraphs_and_the_unfinished_tail(self) -> None:
         self.assertEqual(self.feed("Fictitious held [SRC:9].\n\nAnother [SRC:1]."), ())
@@ -742,7 +842,9 @@ class ParagraphHold(unittest.TestCase):
         (shown,) = self.feed(opening + "Fictitious failed claim [SRC:?]. Fictitious second claim [SRC:1].\n\n"
                              + "Fictitious later paragraph [SRC:1].\n\n")
         self.assertEqual(inputs, [opening, attempted])
-        self.assertEqual(shown.text, f"Fictitious opening {self.full}.\n\n")
+        self.assertEqual(shown.text, "Fictitious opening.\n\n")
+        (sentence,) = shown.sentences
+        self.assertEqual(sentence.citations, (citation.PlacedCitation(len("Fictitious opening"), " ", self.full, self.hit.number),))
         self.assertEqual(self.hold.refusal, "fixture release refusal")
         self.assertEqual(self.finish(), ())
         tripped = self.hold.trip("Fictitious refusal.", separator="\n")
@@ -925,7 +1027,8 @@ class ParagraphHold(unittest.TestCase):
         rewritten = self.hold.resolve({pending.sentence.position: rewrite})
         assert rewritten is not None
         self.assertEqual(
-            rewritten.text, f"That might explain the delay. The passage agrees {self.full}.\n\n" + second.text + third.text,
+            composed_text(rewritten),
+            f"That might explain the delay. The passage agrees {self.full}.\n\n" + second.text + composed_text(third),
         )
         self.assertEqual(rewritten.report.kinds, {"source_claim": 2, "user_fact": 1, "analysis": 1})
         self.assertEqual(rewritten.report.checks["user_fact"], hold.CheckCounts(1, 1, 0))
@@ -961,8 +1064,8 @@ class ParagraphHold(unittest.TestCase):
                     final = self.hold.resolve({position: pieces})
                 assert final is not None
                 shown = expected if expected is not None else notice.REMOVAL_NOTICE
-                self.assertEqual((final.end, final.text), ("complete", opening + shown))
-                self.assertEqual([release.text for release in final.releases], [opening, shown])
+                self.assertEqual((final.end, composed_text(final)), ("complete", opening + shown))
+                self.assertEqual([composed_text(release) for release in final.releases], [opening, shown])
                 self.assertEqual(final.report.checks["user_fact"], hold.CheckCounts(1, int(accepted), int(not accepted)))
                 (entry,) = final.report.entries
                 self.assertEqual(entry.end, "repaired" if accepted else "removed")
@@ -1095,6 +1198,7 @@ class ParagraphHold(unittest.TestCase):
         final = self.hold.resolve({held.sentence.position: pieces})
         assert final is not None
         self.assertEqual(final.text, 'The note began “The watch ended.\nThe watch ended”. That might help.')
+        self.assertTrue(all(not span.quotations for span in final.sentences))
 
     def test_analysis_marker_accepts_only_on(self) -> None:
         for config in (
@@ -1109,8 +1213,8 @@ class ParagraphHold(unittest.TestCase):
         fact = f"The sign 🪧 confirms {figure}."
         question = f"The log says {figure}."
         self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(question,)))
-        source = f"The passage agrees {self.full}."
-        rewritten_source = f"The next passage agrees {self.short}."
+        source = "The passage agrees."
+        rewritten_source = "The next passage agrees."
         placeholder, removed = notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE
 
         first, second = self.feed(
@@ -1126,19 +1230,20 @@ class ParagraphHold(unittest.TestCase):
         assert final is not None
         self.assertEqual(final.text, f"{first.text}{fact} {rewritten_source}\n\n  {fact} {removed}\n\n")
 
-        source_span = (source, "source_claim", "sentence", ())
-        fact_span = (fact, "user_fact", "sentence", (figure,))
-        held_span = (placeholder, "user_fact", "placeholder", ())
-        analysis_removal = (removed, "analysis", "removed", ())
+        source_span = (source, "source_claim", "sentence", (), self.full)
+        rewritten_span = (rewritten_source, "source_claim", "sentence", (), self.short)
+        fact_span = (fact, "user_fact", "sentence", (figure,), None)
+        held_span = (placeholder, "user_fact", "placeholder", (), None)
+        analysis_removal = (removed, "analysis", "removed", (), None)
         for rendered, snippets in (
             (first, (source_span,)),
             (second, (fact_span, held_span, analysis_removal)),
-            (final, (source_span, fact_span, (rewritten_source, "source_claim", "sentence", ()), fact_span, analysis_removal)),
+            (final, (source_span, fact_span, rewritten_span, fact_span, analysis_removal)),
         ):
             with self.subTest(text=rendered.text):
                 self.assertEqual(len(rendered.sentences), len(snippets))
                 previous_end = 0
-                for span, (snippet, kind, shown, details) in zip(rendered.sentences, snippets, strict=True):
+                for span, (snippet, kind, shown, details, cited) in zip(rendered.sentences, snippets, strict=True):
                     start = rendered.text.index(snippet, previous_end)
                     end = start + len(snippet)
                     pairs = []
@@ -1148,6 +1253,8 @@ class ParagraphHold(unittest.TestCase):
                     self.assertEqual(
                         (span.start, span.end, span.kind, span.shown, span.details), (start, end, kind, shown, tuple(pairs)),
                     )
+                    placements = () if cited is None else (citation.PlacedCitation(end - 1, " ", cited, self.hit.number),)
+                    self.assertEqual((span.citations, span.quotations), (placements, ()))
                     self.assertTrue(previous_end <= span.start < span.end <= len(rendered.text))
                     previous_end = end
                 self.assertNotIn(fact, repr(rendered))
@@ -1199,6 +1306,35 @@ class QuotationHold(unittest.TestCase):
         releases.extend(paragraph_hold.finish())
         return paragraph_hold, tuple(releases)
 
+    def test_whole_quotation_reads_the_recorded_cases(self) -> None:
+        path = FIXTURE.with_name("whole-quotation.json")
+        for case in json.loads(path.read_text(encoding="utf-8")):
+            with self.subTest(words=case["words"]):
+                self.assertIs(hold._whole_quotation(case["words"]), case["whole"])
+
+    def test_quotations_map_across_a_removed_tag_and_joined_text(self) -> None:
+        lead = "A fictitious heading.\n\n"
+        preface = "The fictitious 🪧 points to a register.\n"
+        first, second = self.pier.removesuffix(".").split(". ")
+        whole, phrase = f"“{first}.”", f"“{second}”"
+        claim = f" The keeper wrote {whole} and {phrase}.\n\n"
+        paragraph_hold, (heading, release) = self.finish_draft(lead + preface + "[SRC:1]" + claim)
+        self.assertEqual((heading.text, release.text), (lead, preface + claim))
+
+        first_start = len(preface) + claim.index(whole)
+        second_start = len(preface) + claim.index(phrase)
+        quotes = (
+            hold.QuotationSpan(first_start, first_start + len(whole), True),
+            hold.QuotationSpan(second_start, second_start + len(phrase), False),
+        )
+        self.assertEqual([span.quotations for span in release.sentences], [(), quotes])
+        final = paragraph_hold.resolve()
+        assert final is not None
+        self.assertEqual(final.text, lead + preface + claim)
+        shifted = tuple(replace(quote, start=quote.start + len(lead), end=quote.end + len(lead)) for quote in quotes)
+        self.assertEqual([span.quotations for span in final.sentences], [(), (), shifted])
+        self.assertEqual(tuple(final.text[quote.start:quote.end] for quote in shifted), (whole, phrase))
+
     def test_two_quotations_of_one_hit_keep_their_own_pages_and_count_once(self) -> None:
         """Each released quotation keeps its own page through final resolution."""
         first_page, second_page = self.set_pier_pages()
@@ -1211,14 +1347,21 @@ class QuotationHold(unittest.TestCase):
         short = citation.render_citation(
             hit, short=True, pincite=citation.MentionPincite("pinned", None, "quotation", second_page),
         )
-        self.assertEqual((first.text, second.text), (f"{first_claim} {full}.\n\n", f"{second_claim} {short}."))
-        self.assertIn(first_page, first.text)
-        self.assertIn(second_page, second.text)
+        self.assertEqual((first.text, second.text), (f"{first_claim}.\n\n", f"{second_claim}."))
+        first_cite = citation.PlacedCitation(len(first_claim), " ", full, hit.number)
+        second_cite = citation.PlacedCitation(len(second_claim), " ", short, hit.number)
+        self.assertEqual(first.sentences[0].citations, (first_cite,))
+        self.assertEqual(second.sentences[0].citations, (second_cite,))
+        self.assertIn(first_page, first.sentences[0].citations[0].text)
+        self.assertIn(second_page, second.sentences[0].citations[0].text)
         self.assertEqual(first.report.citations.pincites, {"pinned": 1})
 
         final = paragraph_hold.resolve()
         assert final is not None
         self.assertEqual(final.text, first.text + second.text)
+        self.assertEqual([span.citations for span in final.sentences], [
+            (first_cite,), (replace(second_cite, offset=len(first.text) + second_cite.offset),),
+        ])
         self.assertEqual(final.report.citations, second.report.citations)
         counts = final.report.citations
         self.assertEqual((counts.full, counts.short), (1, 1))
@@ -1246,7 +1389,12 @@ class QuotationHold(unittest.TestCase):
         _, (release,) = self.finish_draft(f"{text} [SRC:1] [SRC:2].")
         quoted = citation.render_citation(first, pincite=citation.MentionPincite("pinned", None, "quotation", page))
         passage = citation.render_citation(second, pincite=citation.MentionPincite("ranged", None, "passage", "73310–11"))
-        self.assertEqual(release.text, f"{text} {quoted}; {passage}.")
+        self.assertEqual(release.text, text + ".")
+        (span,) = release.sentences
+        self.assertEqual(span.citations, (
+            citation.PlacedCitation(len(text), " ", quoted, first.number),
+            citation.PlacedCitation(len(text), "; ", passage, second.number),
+        ))
         self.assertEqual(release.report.citations.pincite_basis, {"quotation": 1, "passage": 1})
         self.assertEqual(release.report.citations.pincite_hits, (
             citation.PinciteHitCounts(first.number, first.chunk_id, {"pinned": 1}),
@@ -1263,8 +1411,12 @@ class QuotationHold(unittest.TestCase):
         unavailable = citation.MentionPincite("unpinciteable", "uncovered", "passage", None)
         full = citation.render_citation(hit, pincite=unavailable)
         short = citation.render_citation(hit, short=True, pincite=citation.MentionPincite("pinned", None, "quotation", page))
-        self.assertEqual(release.text, f"{paraphrase} {full}. {quotation} {short}.")
-        self.assertEqual(release.text.count(notice.UNPINCITEABLE_LINE), 1)
+        self.assertEqual(release.text, f"{paraphrase}. {quotation}.")
+        self.assertEqual([span.citations for span in release.sentences], [
+            (citation.PlacedCitation(len(paraphrase), " ", full, hit.number),),
+            (citation.PlacedCitation(len(f"{paraphrase}. {quotation}"), " ", short, hit.number),),
+        ])
+        self.assertEqual(composed_text(release).count(notice.UNPINCITEABLE_LINE), 1)
         self.assertEqual(release.report.citations.pincites, {"uncovered": 1, "pinned": 1})
         self.assertEqual(release.report.citations.unpinciteable_lines, 1)
 
@@ -1282,9 +1434,11 @@ class QuotationHold(unittest.TestCase):
         final = paragraph_hold.resolve({hold.Position(1, 1): pieces})
         assert final is not None
         full = citation.render_citation(hit, pincite=citation.MentionPincite("pinned", None, "quotation", second_page))
-        self.assertEqual(final.text, f"{claim} {full}.")
-        self.assertIn(second_page, final.text)
-        self.assertNotIn(first_page, final.text)
+        self.assertEqual(final.text, claim + ".")
+        (span,) = final.sentences
+        self.assertEqual(span.citations, (citation.PlacedCitation(len(claim), " ", full, hit.number),))
+        self.assertIn(second_page, span.citations[0].text)
+        self.assertNotIn(first_page, span.citations[0].text)
         self.assertEqual(final.report.sentences, hold.CheckCounts(1, 1, 0))
         self.assertEqual(final.report.citations.pincite_basis, {"quotation": 1})
         self.assertEqual(final.report.citations.pincite_hits, (
@@ -1316,7 +1470,8 @@ class QuotationHold(unittest.TestCase):
         ):
             with self.subTest(rewrite=case):
                 paragraph_hold, (release,) = self.finish_draft(f"{opening} [SRC:1]. {draft}")
-                self.assertEqual(release.text, rendered_opening + notice.VERIFYING_PLACEHOLDER)
+                self.assertEqual(composed_text(release), rendered_opening + notice.VERIFYING_PLACEHOLDER)
+                self.assertEqual(release.sentences[-1].quotations, ())
                 self.assertEqual(release.report.entries, (entry,))
                 self.assertEqual(release.report.sentences, hold.CheckCounts(1, 0, 0))
                 (held,) = paragraph_hold.held_sentences
@@ -1324,7 +1479,9 @@ class QuotationHold(unittest.TestCase):
                 self.assertEqual(passes, repaired)
                 final = paragraph_hold.resolve({position: pieces if passes else None})
                 assert final is not None
-                self.assertEqual(final.text, rendered_opening + (rendered_repair if repaired else notice.REMOVAL_NOTICE))
+                self.assertEqual(composed_text(final), rendered_opening + (rendered_repair if repaired else notice.REMOVAL_NOTICE))
+                if not repaired:
+                    self.assertEqual(final.sentences[-1].quotations, ())
                 self.assertEqual(final.report.entries, (replace(entry, end="repaired" if repaired else "removed"),))
                 counts = hold.CheckCounts(1, int(repaired), int(not repaired))
                 self.assertEqual(final.report.sentences, counts)
@@ -1341,7 +1498,14 @@ class QuotationHold(unittest.TestCase):
         paragraph_hold, (release,) = self.finish_draft(
             f"The keeper wrote “{beginning}.", f" {ending}” [SRC:1] {tail}",
         )
-        self.assertEqual(release.text, f"The keeper wrote “{self.pier}” {citation.render_citation(first, pincite=NO_ANCHOR)} {tail}")
+        claim = f"The keeper wrote “{self.pier}”"
+        self.assertEqual(release.text, f"{claim} {tail}")
+        self.assertEqual(release.sentences[0].citations, (
+            citation.PlacedCitation(len(claim), " ", citation.render_citation(first, pincite=NO_ANCHOR), first.number),
+        ))
+        self.assertEqual([span.quotations for span in release.sentences], [
+            (hold.QuotationSpan(claim.index("“"), len(claim), True),), (),
+        ])
         self.assertEqual(release.report.sentences_checked, 2)
         self.assertEqual(release.report.source_claims_shown, 1)
         self.assertEqual(release.report.entries, ())

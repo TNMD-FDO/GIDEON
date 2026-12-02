@@ -21,7 +21,7 @@ from gideon.host.nogpu import BUILD_BOX_PATH, NO_GPU_PATH
 from gideon.host.render.owui import FEEDBACK_LIST_ROUTE
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
-from gideon.improvement import proposals, tally, triggers, upstream, watch
+from gideon.improvement import demand, proposals, tally, triggers, upstream, watch
 from gideon.improvement.feedback import FeedbackReading, FeedbackRecord
 from gideon.improvement.sections import (
     Context,
@@ -600,6 +600,7 @@ triggers:
             IMPROVEMENT / "packet.py",
             IMPROVEMENT / "ratings.py",
             IMPROVEMENT / "trips.py",
+            IMPROVEMENT / "demand.py",
             IMPROVEMENT / "pairs.py",
         }
         self.assertTrue(new_modules.issubset(set(IMPROVEMENT.rglob("*.py"))))
@@ -615,20 +616,30 @@ triggers:
                 for name in names:
                     self.assertIn(name.split(".", 1)[0], allowed, path)
 
-    def test_feedback_section_follows_triggers_and_rated_is_not_fired(self) -> None:
+    def test_report_section_order_and_only_fired_rows_count(self) -> None:
+        names = ("triggers", "feedback", "guardrail", "upstream", "demand", "challenger")
         self.assertEqual(
             tuple(section.name for section in proposals.SECTIONS),
-            ("triggers", "feedback", "guardrail", "upstream", "challenger"),
+            names,
         )
         self.assertIn("rated", proposals.ROW_STATES)
-        host = self._host(build_box=True)
+        self.assertIn("counted", proposals.ROW_STATES)
+        fixed_now = 2_000_000_000.0
+        demand_sql = demand.statement(fixed_now)
+        demand_line = json.dumps({
+            "route": "existence",
+            "support_level": "ok",
+            "out_of_corpus_objects": [{"type": "court", "resolved": "fictional-missing-court"}],
+            "turns": 2,
+        })
+        host = self._host(build_box=True, run_stdout_by_sql={demand_sql: demand_line})
         host.files[str(ROOT / "config/site.example.yaml")] = (ROOT / "config/site.example.yaml").read_text()
         host.files[str(secrets.secret_path("gideon_admin_api_key"))] = "fictional-admin-key"
         page = {"items": [{
             "id": "fictional-rating-id", "type": "rating",
             "data": {"rating": 1, "model_id": "fictional-rated-model"},
             "meta": {"chat_id": "fictional-chat", "message_id": "fictional-message"},
-            "created_at": 2_000_000_000,
+            "created_at": int(fixed_now) - 10,
         }], "total": 1}
 
         class Client:
@@ -639,7 +650,10 @@ triggers:
 
         calls: list[tuple[str, str]] = []
         output = io.StringIO()
-        with contextlib.redirect_stdout(output):
+        with (
+            patch.object(proposals.time, "time", return_value=fixed_now),
+            contextlib.redirect_stdout(output),
+        ):
             code = proposals.run_proposals(
                 argparse.Namespace(), host=host, checkout_root=ROOT,
                 site_path=ROOT / "config/site.example.yaml",
@@ -647,11 +661,13 @@ triggers:
             )
         rendered = output.getvalue()
         self.assertEqual(code, 0)
-        self.assertLess(rendered.index("section triggers"), rendered.index("section feedback"))
-        self.assertLess(rendered.index("section guardrail"), rendered.index("section challenger"))
-        self.assertLess(rendered.index("section guardrail"), rendered.index("section upstream"))
-        self.assertLess(rendered.index("section upstream"), rendered.index("section challenger"))
+        self.assertEqual(
+            tuple(line.split()[1] for line in rendered.splitlines() if line.startswith("section ")),
+            names,
+        )
         self.assertIn("section upstream (office): 0 sources observed", rendered)
+        self.assertIn("section demand (office): 2 turns", rendered)
+        self.assertIn("court/fictional-missing-court/existence: counted — 2 objects in 2 turns", rendered)
         self.assertIn("section challenger (product): none set", rendered)
         self.assertIn("  newest: skipped — none set", rendered)
         self.assertIn("fictional-rated-model: rated", rendered)
@@ -664,6 +680,7 @@ triggers:
         self.assertEqual(
             sum((sql or "") == upstream.STATEMENT for _argv, sql in host.calls), 1
         )
+        self.assertEqual(sum(sql == demand_sql for _argv, sql in host.calls), 1)
         self.assertFalse(host.write_attempted)
 
     def test_guardrail_section_follows_feedback_and_reuses_its_read(self) -> None:
@@ -682,8 +699,7 @@ triggers:
         )
         trip_lines = "fictional-family|fictional-pattern-a|fictional-chat-a|2\n"
         host = self._host(
-            run_stdout=trip_lines,
-            run_stdout_by_sql={"FROM public.upstream_observations": ""},
+            run_stdout_by_sql={"FROM guardrail_trips": trip_lines},
         )
 
         class CountingFeedback:
@@ -715,11 +731,12 @@ triggers:
         self.assertIn("fictional-pattern-a: rated — 2 trips, 1 rated down", rendered)
         self.assertIn("fictional-chat-a: rated — message fictional-message-a", rendered)
         self.assertIn("section challenger (product): skipped — ", rendered)
-        self.assertTrue(rendered.rstrip().endswith("proposals: 0 fired, 5 sections, 2 skipped"))
+        self.assertTrue(rendered.rstrip().endswith("proposals: 0 fired, 6 sections, 2 skipped"))
         self.assertEqual(fake.calls, 1)
-        self.assertEqual(len(host.calls), 2)
+        self.assertEqual(len(host.calls), 3)
         self.assertIn("FROM guardrail_trips", host.calls[0][1] or "")
         self.assertEqual(host.calls[1][1], upstream.STATEMENT)
+        self.assertEqual(host.calls[2][1], demand.statement(fixed_now))
         self.assertFalse(host.write_attempted)
 
     def test_refused_feedback_read_is_one_refuse_and_exits_one_without_writes(self) -> None:

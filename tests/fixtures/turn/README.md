@@ -2,12 +2,14 @@
 
 - `canonical-documents.json` supplies two fictitious canonical documents, keyed by document ID, whose chunk slices the endpoint's temporary content-addressed store serves as the hits' canonical spans.
 - `cluster-treatment.json` records fictitious generation rows for pattern and list signals, a caution, a cluster with no row, and the citing opinions.
+- `composed-text.json` records named fictitious turns as v0.4.15 sent them, each citation still placed inside its sentence: the wire `text` and the Legal Pipe's `marked_text` for each `text` and `answer` event in order, which the composed pieces must equal byte for byte.
 - `courts.json` supplies the route's court names and geography and the installed courts for the fictitious pinned lockfile.
 - `detail-rule.json` records `DETAIL_RULE` and fictitious user messages, hits with their passage text, citation spans, and record facts, and tagged lines with each sentence's expected figures, verdicts, failures, and tally.
 - `embedding-batch.json` supplies a five-input embeddings reply with fictitious vectors at the release width.
 - `equivalence-list.json` records `EQUIVALENCE_LIST` and fictitious figure and source pairs, each with its type word and whether the source holds it.
 - `freeform-rule.json` records `FREEFORM_RULE`, fictitious user messages and answer lines, the folded finder's typed findings, and the expected free-form reading of each sentence.
 - `frozen-evidence.json` supplies the pincite turn's final passages in order, with the fixture lockfile label, opinion facts, canonical offsets, and reporter-page data.
+- `generator-astral.sse` supplies a fictitious generator stream with a character outside the Basic Multilingual Plane before a cited sentence in the same paragraph.
 - `kind-rule.json` records `KIND_RULE` and fictitious sentences with their expected kinds, matched spans, unmatched types, and quotation states.
 - `legal-prompt.json` records a fictitious Legal turn with its citation-bearing history, expected name-only answer, evidence with court-file names and treatment signals, retrieval provenance, question, and assembled messages.
 - `passages-mget.json` supplies passage text, section types, document IDs, and token counts for three chunks, plus one missing chunk.
@@ -21,3 +23,4 @@
 - `rerank-under-floor.json` scores the endpoint fixture's four candidates below the release abstention floor.
 - `sentence-rule.json` records the sentence rule version and fictitious tagged text with its expected sentences grouped by paragraph.
 - `status-line.json` records fictitious retrieval facts and the expected status lines for retrieval, generation, and repair.
+- `whole-quotation.json` records quoted words and whether each quotation contains a whole sentence or spans a sentence break for display.

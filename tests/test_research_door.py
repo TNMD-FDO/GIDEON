@@ -14,6 +14,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from test_evaluation_baselines import assert_import_boundary
+from test_turn_endpoint import replay_recorded_turns
 from test_turns_door import FakeHost
 
 from gideon.evaluation import baselines, research_door
@@ -567,6 +568,7 @@ class FullResearchTurn(unittest.TestCase):
                     repair_phase = (events.phase("repair", 2, line=self.repair_line),) if repair_seen else ()
                     delta_span: events.SentencePayload = {
                         "start": 0, "end": len(self.delta), "kind": "analysis", "shown": "sentence", "details": (),
+                        "citations": [], "quotations": [],
                     }
                     answer_span: events.SentencePayload = {**delta_span, "end": len(self.answer)}
                     delta = events.text(self.delta, (delta_span,))
@@ -607,6 +609,71 @@ class FullResearchTurn(unittest.TestCase):
                     self.assertEqual(reply.elapsed, self.elapsed)
                     for sentinel in (MESSAGE, self.answer, self.delta):
                         self.assertNotIn(sentinel, repr(reply))
+
+    def test_terminal_text_composes_citations_and_streamed_text_is_only_counted(self) -> None:
+        clause = "The fictitious 🪧 stood at the quay"
+        clean = clause + "."
+        closing = "\n\nFictitious closing text."
+        rendered = "Fictitious Quay [1]"
+        span: events.SentencePayload = {
+            "start": 0, "end": len(clean), "kind": "source_claim", "shown": "sentence", "details": (),
+            "citations": [{"offset": len(clause), "passage": 1, "before": " ", "text": rendered}], "quotations": [],
+        }
+        delta = events.encode("text", {"text": self.delta, "sentences": None})
+        terminal = events.answer(clean + closing, "complete", self.timings, sentences=(span,))
+        reply = self.send(stream_envelope((*self.prefix, delta, terminal), self.elapsed))
+        assert isinstance(reply, research_door.FullReply)
+        self.assertEqual(reply.answer, f"{clause} {rendered}.{closing}")
+        self.assertEqual(reply.text_events, 1)
+
+    def test_terminal_text_without_sentences_passes_through(self) -> None:
+        terminal = events.encode("answer", {"text": self.answer, "end": "complete", "timings_ms": self.timings})
+        reply = self.send(stream_envelope((*self.prefix, terminal), self.elapsed))
+        assert isinstance(reply, research_door.FullReply)
+        self.assertEqual(reply.answer, self.answer)
+
+    def test_terminal_spans_refuse_malformed_composition(self) -> None:
+        citation = {"offset": 2, "passage": 1, "before": " ", "text": self.delta}
+        span = {"start": 1, "end": len(self.answer) - 1, "citations": [citation]}
+        cases: dict[str, object] = {
+            "null sentences": None, "mapping instead of a list": {}, "non-object span": [False],
+            "missing start": [{"end": span["end"], "citations": [citation]}],
+            "missing end": [{"start": span["start"], "citations": [citation]}],
+            "boolean start": [span | {"start": True}], "fractional end": [span | {"end": 2.5}],
+            "negative start": [span | {"start": -1}], "end past the text": [span | {"end": len(self.answer) + 1}],
+            "reversed span": [span | {"end": 0}], "empty span without citations": [span | {"end": 1, "citations": []}],
+            "non-list citations": [span | {"citations": None}], "non-object citation": [span | {"citations": [False]}],
+        }
+        citation_changes: dict[str, dict[str, object]] = {
+            "offset before span": {"offset": 0}, "offset after span": {"offset": len(self.answer)},
+            "boolean offset": {"offset": True}, "fractional offset": {"offset": 2.0},
+            "zero passage": {"passage": 0}, "negative passage": {"passage": -1},
+            "boolean passage": {"passage": True}, "fractional passage": {"passage": 1.0},
+            "non-string before": {"before": False}, "non-string text": {"text": []},
+        }
+        cases.update({label: [span | {"citations": [citation | change]}] for label, change in citation_changes.items()})
+        cases.update({f"missing {key}": [span | {"citations": [{
+            field: value for field, value in citation.items() if field != key
+        }]}] for key in citation})
+        for label, sentences in cases.items():
+            with self.subTest(label=label):
+                terminal = events.encode("answer", {
+                    "text": self.answer, "end": "complete", "timings_ms": self.timings, "sentences": sentences,
+                })
+                reply = self.send(stream_envelope((*self.prefix, terminal), self.elapsed))
+                self.assert_failure(reply, research_door.Failure("turn-reply-invalid"))
+
+    def test_recorded_turns_compose_to_the_original_terminal_text(self) -> None:
+        for record, emitted in replay_recorded_turns():
+            with self.subTest(cases=record["cases"]):
+                # Use the door's retrieval fixture for its digest-shaped chunk IDs.
+                frames = tuple(
+                    events.encode(cast(events.EventKind, kind), data) for kind, data in emitted if kind in {"text", "answer"}
+                )
+                reply = self.send(stream_envelope((*self.prefix, *frames), self.elapsed))
+                assert isinstance(reply, research_door.FullReply)
+                (terminal,) = (event for event in record["events"] if event["kind"] == "answer")
+                self.assertEqual(reply.answer, terminal["text"])
 
     def test_source_chip_fields_leave_the_reply_unchanged_and_keep_document_text_private(self) -> None:
         document = "Fictitious wax-sealed source document sentinel."

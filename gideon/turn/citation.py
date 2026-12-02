@@ -5,9 +5,11 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
+from itertools import repeat
 from types import MappingProxyType
 from typing import Final, Literal
 
+from gideon.turn.events import insert_at_offsets
 from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
@@ -486,11 +488,28 @@ class TagTally:
 
 
 @dataclass(frozen=True, slots=True)
+class PlacedCitation:
+    """A rendered citation and its insertion point in the sentence's clean text."""
+
+    offset: int
+    before: str = field(repr=False)
+    text: str = field(repr=False)
+    passage: int
+
+
+@dataclass(frozen=True, slots=True)
 class RenderedSentence:
-    """One sentence's display text and its rendered citation forms."""
+    """A sentence's clean text, citations, and mapping from the typed offsets."""
 
     text: str = field(repr=False)
     citations: tuple[CitationUse, ...] = ()
+    placed: tuple[PlacedCitation, ...] = ()
+    offsets: tuple[int, ...] = field(default=(), repr=False)
+
+    def inline(self) -> str:
+        """Return the sentence with its citations inserted in display order."""
+
+        return insert_at_offsets(self.text, ((item.offset, item.before + item.text) for item in self.placed))
 
 
 class CitationRenderer:
@@ -513,38 +532,49 @@ class CitationRenderer:
     def render(
         self, pieces: Iterable[Piece], *, pincites: Sequence[MentionPincite] | None = None,
     ) -> RenderedSentence:
-        """Render a sentence, joining neighbouring citations within it."""
+        """Place citations and map each typed offset onto the clean sentence."""
 
         if pincites is not None:
             pieces = tuple(pieces)
             if len(pincites) != sum(isinstance(piece, ResolvedTag) for piece in pieces):
                 raise ValueError("sentence pincites must match the resolved tags")
-        released: list[str] = []
+        clean: list[str] = []
         citations: list[CitationUse] = []
+        placed: list[PlacedCitation] = []
+        offsets: list[int] = []
+        offset = 0
+        # A trailing run goes with the next citation or returns to the clean text.
         whitespace: list[str] = []
         after_citation = False
         for piece in pieces:
             if isinstance(piece, ResolvedTag):
-                if after_citation and piece.joins_previous:
-                    released.append("; ")
-                else:
-                    released.extend(whitespace)
+                pending = "".join(whitespace)
                 whitespace.clear()
+                before = "; " if after_citation and piece.joins_previous else pending
+                offsets.extend(repeat(offset, len(pending) + len(piece.text)))
                 pincite = pincites[len(citations)] if pincites is not None else None
                 use = CitationUse(piece.hit, piece.hit.doc_id in self._mentioned, pincite)
-                released.append(render_citation(use.hit, short=use.short, pincite=use.pincite))
+                rendered = render_citation(use.hit, short=use.short, pincite=use.pincite)
+                placed.append(PlacedCitation(offset, before, rendered, piece.hit.number))
                 citations.append(use)
                 self._record(use)
                 after_citation = True
-            elif after_citation and not piece.text.strip():
-                whitespace.append(piece.text)
             else:
-                released.extend(whitespace)
-                whitespace.clear()
-                released.append(piece.text)
-                after_citation = False
-        released.extend(whitespace)
-        return RenderedSentence("".join(released), tuple(citations))
+                body = piece.text.rstrip()
+                if body:
+                    committed = "".join(whitespace) + body
+                    clean.append(committed)
+                    whitespace.clear()
+                    end = offset + len(committed)
+                    offsets.extend(range(offset, end))
+                    offset = end
+                    after_citation = False
+                if len(body) < len(piece.text):
+                    whitespace.append(piece.text[len(body):])
+        tail = "".join(whitespace)
+        clean.append(tail)
+        offsets.extend(range(offset, offset + len(tail) + 1))
+        return RenderedSentence("".join(clean), tuple(citations), tuple(placed), tuple(offsets))
 
     def keep(self, rendered: RenderedSentence) -> None:
         """Record a sentence's displayed citation uses with their original pincites."""

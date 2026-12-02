@@ -17,6 +17,7 @@ from gideon.turn.citation import (
     FailedTag,
     GateReport,
     Piece,
+    PlacedCitation,
     RenderedSentence,
     ResolvedTag,
     TagFailureReason,
@@ -76,6 +77,8 @@ _LINE_PARTS: Final = re.compile(r"[^\r\n]+|\r\n?|\n")
 _TERMINAL: Final = re.compile(r"""(?P<mark>[.!?…]+)["'’”)\]}]*""")
 _LIST_MARKER: Final = re.compile(r"^\s*[0-9]+\.(?=\s)")
 _OPENING_MARKS: Final = "\"'“‘([{*_"
+# exempt: a display word length that no check reads.
+_QUOTATION_ABBREVIATION_WORD_LENGTH: Final = 5
 
 type _Atom = str | ResolvedTag | FailedTag
 type HeldEnd = Literal["repaired", "removed"]
@@ -146,6 +149,33 @@ def _opening(line: str, start: int) -> bool:
     while start < len(line) and line[start] in _OPENING_MARKS:
         start += 1
     return start < len(line) and (line[start].isupper() or line[start].isdigit())
+
+
+def _whole_quotation(words: str) -> bool:
+    """Read a quotation for a complete sentence or an interior sentence break."""
+
+    words = words.strip()
+    for match in _TERMINAL.finditer(words):
+        mark, end = match.span()
+        period = match["mark"] == "."
+        if period and _abbreviated(words, mark):
+            continue
+        if end == len(words):
+            return _opening(words, 0)
+
+        opening = end
+        while opening < len(words) and words[opening].isspace():
+            opening += 1
+        if opening == end or not _opening(words, opening):
+            continue
+        if period:
+            start = mark
+            while start and words[start - 1].isalpha():
+                start -= 1
+            if 0 < mark - start <= _QUOTATION_ABBREVIATION_WORD_LENGTH and words[start].isupper():
+                continue
+        return True
+    return False
 
 
 def _boundaries(atoms: list[_Atom]) -> Iterator[int]:
@@ -706,14 +736,25 @@ class _Progress:
 
 
 @dataclass(frozen=True, slots=True)
+class QuotationSpan:
+    """A displayed quotation's extent and whether it holds a whole sentence."""
+
+    start: int
+    end: int
+    whole: bool
+
+
+@dataclass(frozen=True, slots=True)
 class SentenceSpan:
-    """A displayed sentence and its detail offsets in the surrounding text."""
+    """A displayed sentence and its pieces in the surrounding text's offsets."""
 
     start: int
     end: int
     kind: SentenceKind
     shown: SentenceShown
     details: tuple[tuple[int, int], ...] = ()
+    citations: tuple[PlacedCitation, ...] = ()
+    quotations: tuple[QuotationSpan, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -751,6 +792,12 @@ class _Rendered:
     sentences: tuple[SentenceSpan, ...] = ()
 
 
+def has_shown_content(display: _Rendered | Release | HoldResult) -> bool:
+    """Whether the display has non-space text or a placed citation."""
+
+    return bool(display.text.strip()) or any(span.citations for span in display.sentences)
+
+
 def _leading_space(text: str) -> int:
     return len(text) - len(text.lstrip())
 
@@ -760,6 +807,10 @@ def _offset_spans(spans: Iterable[SentenceSpan], offset: int) -> Iterator[Senten
         yield replace(
             span, start=span.start + offset, end=span.end + offset,
             details=tuple((start + offset, end + offset) for start, end in span.details),
+            citations=tuple(replace(cite, offset=cite.offset + offset) for cite in span.citations),
+            quotations=tuple(
+                replace(quote, start=quote.start + offset, end=quote.end + offset) for quote in span.quotations
+            ),
         )
 
 
@@ -775,11 +826,19 @@ def _joined(parts: Iterable[_Rendered]) -> _Rendered:
 
 
 def _sentence_display(
-    text: str, kind: SentenceKind, shown: SentenceShown, matched: tuple[tuple[int, int], ...],
+    rendered: RenderedSentence, kind: SentenceKind, shown: SentenceShown, matched: tuple[tuple[int, int], ...],
+    quotations: tuple[QuotationSpan, ...],
 ) -> _Rendered:
+    text = rendered.text
     start, end = _leading_space(text), len(text.rstrip())
+    if rendered.placed:
+        start = min(start, rendered.placed[0].offset)
+        end = max(end, rendered.placed[-1].offset)
     details = tuple(sorted(matched)) if kind == "user_fact" and shown == "sentence" else ()
-    spans = (SentenceSpan(start, end, kind, shown, details),) if start < end else ()
+    spans = (
+        (SentenceSpan(start, end, kind, shown, details, citations=rendered.placed, quotations=quotations),)
+        if start < end or rendered.placed else ()
+    )
     return _Rendered(text, spans)
 
 
@@ -824,10 +883,18 @@ def _spliced_text(
     )
 
 
-def _render_sentence(sentence: Sentence, evidence: Evidence, renderer: CitationRenderer) -> RenderedSentence:
+def _render_sentence(
+    sentence: Sentence, evidence: Evidence, renderer: CitationRenderer,
+) -> tuple[RenderedSentence, tuple[QuotationSpan, ...]]:
     entries = read_quotations(sentence.pieces, evidence.hits)
     pincites = read_pincites(sentence.pieces, entries, evidence.hits)
-    return renderer.render(sentence.pieces, pincites=pincites)
+    rendered = renderer.render(sentence.pieces, pincites=pincites)
+    quotations = []
+    for entry in entries:
+        if entry.verdict == "passed":
+            start, end = rendered.offsets[entry.start], rendered.offsets[entry.end]
+            quotations.append(QuotationSpan(start, end, _whole_quotation(rendered.text[start + 1:end - 1])))
+    return rendered, tuple(quotations)
 
 
 def _render_rewrite(
@@ -836,13 +903,22 @@ def _render_rewrite(
     parts: list[_Rendered] = []
     citations: list[CitationUse] = []
     for checked in rewrite.sentences:
-        rendered = _render_sentence(checked.sentence, evidence, renderer)
+        rendered, quotations = _render_sentence(checked.sentence, evidence, renderer)
         citations.extend(rendered.citations)
-        parts.append(_sentence_display(rendered.text, checked.kind, "sentence", checked.matched_spans))
+        parts.append(_sentence_display(rendered, checked.kind, "sentence", checked.matched_spans, quotations))
     replacement = _joined(parts)
-    text = _replace_sentence(original, replacement.text.strip())
-    offset = _leading_space(text) - _leading_space(replacement.text)
-    return _Rendered(text, tuple(_offset_spans(replacement.sentences, offset))), tuple(citations)
+    spans = replacement.sentences
+    if not spans:
+        return _Rendered(_replace_sentence(original, "")), tuple(citations)
+    # The outer shown pieces bound the strip. A leading citation carries its leading space.
+    first = spans[0]
+    start, end = first.start, spans[-1].end
+    if first.citations and first.citations[0].offset == start:
+        citation, *rest = first.citations
+        spans = (replace(first, citations=(replace(citation, before=""), *rest)), *spans[1:])
+    text = _replace_sentence(original, replacement.text[start:end])
+    offset = _leading_space(original.text) - start
+    return _Rendered(text, tuple(_offset_spans(spans, offset))), tuple(citations)
 
 
 class ParagraphHold[RefusalToken]:
@@ -871,7 +947,7 @@ class ParagraphHold[RefusalToken]:
         self._held: dict[Position, CheckedSentence] = {}
         self._checked_rewrites: dict[Position, _Rewrite] = {}
         self._lines_read = 0
-        self._shown: dict[Position, RenderedSentence] = {}
+        self._shown: dict[Position, tuple[RenderedSentence, tuple[QuotationSpan, ...]]] = {}
         self._screen = screen
         self._displayed = ""
         self._displayed_removed = ""
@@ -1047,7 +1123,7 @@ class ParagraphHold[RefusalToken]:
         for paragraph in self._paragraphs:
             rendered = self._render(paragraph, progress, visible=survives, ends=replacements)
             paragraphs.append(rendered)
-            if rendered.text and not self._released:
+            if not self._released and has_shown_content(rendered):
                 releases.append(Release(rendered.text, progress.snapshot(), rendered.sentences))
         final = _joined(paragraphs)
         return HoldResult(
@@ -1115,7 +1191,7 @@ class ParagraphHold[RefusalToken]:
         self._checked_rewrites.clear()
         progress = _Progress(self._delivery.release_unit)
         prefix = _joined(self._render(paragraph, progress, ends={}) for paragraph in self._paragraphs)
-        displayed_refusal = separator + refusal if prefix.text else refusal
+        displayed_refusal = separator + refusal if has_shown_content(prefix) else refusal
         return HoldResult(
             prefix.text + displayed_refusal, "tripped", progress.snapshot(),
             (Release(displayed_refusal, self.report),), prefix.sentences,
@@ -1202,6 +1278,7 @@ class ParagraphHold[RefusalToken]:
                 part, citations = _render_rewrite(sentence, rewrite, self._evidence, progress.renderer)
             else:
                 shown: SentenceShown = "sentence"
+                quotations: tuple[QuotationSpan, ...] = ()
                 if checked.failure_end is not None:
                     if checked.failure_end == "remove" or ends is not None:
                         end = "removed"
@@ -1212,15 +1289,15 @@ class ParagraphHold[RefusalToken]:
                 elif not visible:
                     rendered = RenderedSentence("")
                 elif (prior := self._shown.get(sentence.position)) is not None:
-                    progress.renderer.keep(prior)
-                    rendered = prior
+                    rendered, quotations = prior
+                    progress.renderer.keep(rendered)
                 else:
-                    rendered = _render_sentence(sentence, self._evidence, progress.renderer)
+                    rendered, quotations = _render_sentence(sentence, self._evidence, progress.renderer)
                     if ends is None:
-                        self._shown[sentence.position] = rendered
+                        self._shown[sentence.position] = (rendered, quotations)
                 citations = rendered.citations
                 # User facts contain only TextPieces, which the renderer copies verbatim.
-                part = _sentence_display(rendered.text, checked.kind, shown, checked.matched_spans)
+                part = _sentence_display(rendered, checked.kind, shown, checked.matched_spans, quotations)
             progress.add(checked, shown=citations, end=end, kinds=(span.kind for span in part.sentences) if visible else ())
             parts.append(part)
         if not visible:

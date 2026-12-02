@@ -67,10 +67,11 @@ def event_data(encoded: bytes | AnswerText, kind: str) -> dict[str, Any]:
 
 def sentence_payload(
     snippet: str, kind: SentenceKind = "analysis", shown: SentenceShown = "sentence", *, offset: int = 0,
+    citations: Sequence[events.CitationPayload] = (),
 ) -> dict[str, object]:
     return {
         "start": offset + len(snippet) - len(snippet.lstrip()), "end": offset + len(snippet.rstrip()),
-        "kind": kind, "shown": shown, "details": [],
+        "kind": kind, "shown": shown, "details": [], "citations": list(citations), "quotations": [],
     }
 
 
@@ -156,7 +157,10 @@ class TurnAnswer(unittest.TestCase):
         timings = {"total": 125.0}
         original = events.answer(
             text, "truncated", timings,
-            sentences=[{"start": 0, "end": len(text), "kind": "analysis", "shown": "sentence", "details": ((4, 14),)}],
+            sentences=[{
+                "start": 0, "end": len(text), "kind": "analysis", "shown": "sentence", "details": ((4, 14),),
+                "citations": [], "quotations": [],
+            }],
         )
         self.assertEqual(step.answer_event(timings), original)
         self.assertEqual(step.answer_event(timings, closing_text=""), original)
@@ -164,6 +168,39 @@ class TurnAnswer(unittest.TestCase):
         extended = step.answer_event(timings, closing_text=closing)
         assert extended is not None
         self.assertEqual(event_data(extended, "answer"), {**event_data(original, "answer"), "text": f"{text}\n\n{closing}"})
+
+    def test_citation_only_release_can_be_the_first_paragraph(self) -> None:
+        rendered = render_citation(CITATION_HIT)
+        placed: events.CitationPayload = {"offset": 0, "passage": CITATION_HIT.number, "before": "", "text": rendered}
+        spans = [sentence_payload("", "source_claim", citations=(placed,))]
+        for trailing in ("", "\n"):
+            with self.subTest(trailing=trailing):
+                mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+                step = mechanics.process(payload({"content": f"[SRC:{CITATION_HIT.number}]{trailing}"}, finish_reason="stop"))
+                (released,) = step.events
+                self.assertTrue(released.is_paragraph)
+                self.assertTrue(step.has_checked_text)
+                self.assertEqual(event_data(released, "text"), {"text": trailing, "sentences": spans})
+                final = step.answer_event({})
+                assert final is not None
+                terminal = event_data(final, "answer")
+                self.assertEqual(terminal["sentences"], spans)
+                self.assertEqual(events.compose_inline(terminal["text"], terminal["sentences"]), rendered + trailing)
+
+    def test_a_whitespace_only_release_is_sent_but_is_no_paragraph(self) -> None:
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        step = mechanics.process(payload({"content": f"Supported [SRC:{CITATION_HIT.number}].\n\n\n"}, finish_reason="stop"))
+        sent = [event_data(released, "text") for released in step.events]
+        self.assertGreater(len(sent), 1)
+        self.assertEqual(sent[-1]["text"].strip(), "")
+        self.assertEqual([released.is_paragraph for released in step.events], [True] * (len(sent) - 1) + [False])
+        final = step.answer_event({})
+        assert final is not None
+        terminal = event_data(final, "answer")
+        self.assertEqual(
+            "".join(events.compose_inline(data["text"], data["sentences"]) for data in sent),
+            events.compose_inline(terminal["text"], terminal["sentences"]),
+        )
 
     def test_recorded_streams_reassemble_at_every_byte_split(self) -> None:
         for name in ("generator-stream.sse", "generator-truncated.sse", "generator-thinking-off.sse"):
@@ -356,9 +393,13 @@ class TurnAnswer(unittest.TestCase):
         finish = mechanics.process(payload({"content": tail}, finish_reason="length"))
         self.assertEqual((finish.outcome, finish.finish_reason), ("finished", "length"))
         self.assertIsNone(finish.answer_event({}))
-        sourced = f"The record ends here. {render_citation(CITATION_HIT)}"
+        sourced = "The record ends here."
         unfinished = " [SRC:"
-        rendered = sourced + unfinished
+        clean = sourced + unfinished
+        placed: events.CitationPayload = {
+            "offset": len(sourced), "passage": CITATION_HIT.number,
+            "before": " ", "text": render_citation(CITATION_HIT),
+        }
         first, second = finish.events
         analysis = [sentence_payload(sentence, offset=start) for start in range(0, len(prefix), len(sentence))]
         self.assertEqual(event_data(first, "text"), {
@@ -366,8 +407,9 @@ class TurnAnswer(unittest.TestCase):
             "sentences": [*analysis, sentence_payload(notice.VERIFYING_PLACEHOLDER, "source_claim", "placeholder", offset=len(prefix))],
         })
         self.assertEqual(event_data(second, "text"), {
-            "text": rendered, "sentences": [
-                sentence_payload(sourced, "source_claim"), sentence_payload(unfinished, offset=len(sourced)),
+            "text": clean, "sentences": [
+                sentence_payload(sourced, "source_claim", citations=(placed,)),
+                sentence_payload(unfinished, offset=len(sourced)),
             ],
         })
         self.assertEqual([event.report.citations.resolved for event in finish.events], [0, 1])
@@ -378,11 +420,13 @@ class TurnAnswer(unittest.TestCase):
         resolved = AnswerStep.from_hold(final, finish_reason=finish.finish_reason)
         self.assertEqual(resolved.events, ())
         removal = notice.REMOVAL_NOTICE
-        rendered_start = len(prefix + removal + "\n\n")
-        self.assert_answer(resolved, finish.events, prefix + removal + "\n\n" + rendered, "truncated", sentences=[
+        clean_start = len(prefix + removal + "\n\n")
+        self.assert_answer(resolved, finish.events, prefix + removal + "\n\n" + clean, "truncated", sentences=[
             *analysis, sentence_payload(removal, "source_claim", "removed", offset=len(prefix)),
-            sentence_payload(sourced, "source_claim", offset=rendered_start),
-            sentence_payload(unfinished, offset=rendered_start + len(sourced)),
+            sentence_payload(sourced, "source_claim", offset=clean_start, citations=(
+                {**placed, "offset": clean_start + placed["offset"]},
+            )),
+            sentence_payload(unfinished, offset=clean_start + len(sourced)),
         ])
         assert resolved.report is not None
         self.assertEqual(resolved.report.entries[0].end, "removed")
@@ -507,6 +551,11 @@ class TurnAnswer(unittest.TestCase):
                                 {
                                     "start": span.start, "end": span.end, "kind": span.kind, "shown": span.shown,
                                     "details": [list(detail) for detail in span.details],
+                                    "citations": [
+                                        {"offset": cite.offset, "passage": cite.passage, "before": cite.before, "text": cite.text}
+                                        for cite in span.citations
+                                    ],
+                                    "quotations": [],
                                 }
                                 for span in expected.sentences
                             ]

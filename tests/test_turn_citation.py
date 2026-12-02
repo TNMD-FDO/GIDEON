@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import cast
 
 from gideon.host.render.worker import QUALIFIERS, TREATMENT_SIGNALS
-from gideon.turn import citation, hold, prompt, tier
+from gideon.turn import citation, prompt, tier
 
 FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "rendered-citation.json"
 NO_ANCHOR = citation.MentionPincite("unpinciteable", "no_anchor", "passage", None)
@@ -46,15 +46,25 @@ class RenderedCitation(unittest.TestCase):
         facts = self.fixture["examples"][form].get("mention")
         return citation.MentionPincite(**facts) if facts is not None else None
 
+    def assert_inline_citation(
+        self, hit: citation.CitationHit, expected: str, *, short: bool, pincite: citation.MentionPincite | None = None,
+    ) -> None:
+        reader = citation.TagReader((hit,))
+        pieces = reader.feed(f"[SRC:{hit.number}]") + reader.finish()
+        renderer = citation.CitationRenderer()
+        if short:
+            renderer.render(pieces)
+        sentence = renderer.render(pieces, pincites=(pincite,) if pincite is not None else None)
+        self.assertEqual(sentence.inline(), expected)
+
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
-                self.assertEqual(
-                    citation.render_citation(hit, short=example.get("short", False), pincite=self.mention(form)),
-                    example["expected"],
-                )
+                short, pincite = example.get("short", False), self.mention(form)
+                self.assertEqual(citation.render_citation(hit, short=short, pincite=pincite), example["expected"])
+                self.assert_inline_citation(hit, example["expected"], short=short, pincite=pincite)
                 if "shown_cite" in example:
                     self.assertEqual(citation.shown_cite(hit), example["shown_cite"])
 
@@ -82,6 +92,7 @@ class RenderedCitation(unittest.TestCase):
                     rendered = citation.render_citation(hit, short=short)
                     self.assertEqual(rendered.count("["), 1)
                     self.assertTrue(rendered.endswith(" [3]"))
+                    self.assert_inline_citation(hit, rendered, short=short)
 
     def test_section_and_status_tables_match_the_turn_vocabularies(self) -> None:
         self.assertEqual(citation.SECTION_LABELS.keys(), prompt.SECTION_LABELS.keys())
@@ -116,21 +127,24 @@ class RenderedCitation(unittest.TestCase):
             for example in examples
         ]
         reader = citation.TagReader(hits)
-        from test_turn_hold import citation_inputs
-
-        paragraph_hold = hold.ParagraphHold[object](hits, **citation_inputs())
-        initial = paragraph_hold.report.citations
-        tags = "".join(f"[SRC:{hit.number}]" for hit in hits)
-        self.assertEqual(paragraph_hold.feed(reader.feed(tags) + reader.finish()), ())
-        (release,) = paragraph_hold.finish()
-        report = release.report.citations
-        self.assertEqual(release.text, "; ".join(
+        renderer = citation.CitationRenderer()
+        tally = citation.TagTally()
+        initial = renderer.report(tally)
+        tagged = "".join(f"[SRC:{hit.number}]" for hit in hits)
+        pieces = reader.feed(tagged) + reader.finish()
+        rendered = renderer.render(pieces, pincites=(NO_ANCHOR,) * len(hits))
+        tally.add(pieces, shown=rendered.citations)
+        report = renderer.report(tally)
+        self.assertEqual(rendered.inline(), "; ".join(
             citation.render_citation(hit, short=example.get("short", False), pincite=NO_ANCHOR)
             for hit, example in zip(hits, examples, strict=True)
         ))
         self.assertEqual(report.risk, Counter(state for state in states if state is not None))
         self.assertEqual([entry.risk for entry in report.entries], states)
         self.assertEqual(initial.risk, {})
+        keeper = citation.CitationRenderer()
+        keeper.keep(rendered)
+        self.assertEqual(keeper.report(tally), report)
         with self.assertRaises(TypeError):
             cast(MutableMapping[str, int], report.risk)["negative"] = 100
 
@@ -272,6 +286,7 @@ class ReleaseCitations(unittest.TestCase):
         self.tags = citation.TagTally()
         self.full = "Fictitious Harbor v. Beacon, 999 F.3d 42 (6th Cir. 2020) [persuasive] [unpublished] [1]"
         self.short = "Fictitious Harbor, 999 F.3d 42 [persuasive] [unpublished] [1]"
+        self.short_footnote = "Fictitious Harbor, 999 F.3d 42 [fn] [persuasive] [unpublished] [2]"
         self.empty = citation.GateReport(
             citation_format=citation.CITATION_FORMAT, tags=0, resolved=0, outside_final_set=0, malformed=0,
             full=0, short=0, sections={}, badges={}, footnotes_unnumbered=0, docket_form=0,
@@ -290,10 +305,10 @@ class ReleaseCitations(unittest.TestCase):
     def test_neighbouring_citations_keep_each_hit_and_shorten_by_document(self) -> None:
         full_docket = "Fictitious Harbor v. Beacon, No. 98-42 (6th Cir. Mar. 3, 2020) [publication status unknown] [3]"
         short_docket = "Fictitious Harbor, No. 98-42 [publication status unknown] [3]"
-        short_footnote = "Fictitious Harbor, 999 F.3d 42 [fn] [persuasive] [unpublished] [2]"
         shown = self.release("The harbor. [SRC:1][SRC:2] \t[SRC:3], then [SRC:1] and [SRC:3].")
         self.assertEqual(
-            shown.text, f"The harbor. {self.full}; {short_footnote}; {full_docket}, then {self.short} and {short_docket}.",
+            shown.inline(),
+            f"The harbor. {self.full}; {self.short_footnote}; {full_docket}, then {self.short} and {short_docket}.",
         )
         self.assertEqual(self.renderer.report(self.tags), replace(
             self.empty, tags=5, resolved=5, full=2, short=3, sections={"majority": 4, "footnote": 1},
@@ -306,26 +321,62 @@ class ReleaseCitations(unittest.TestCase):
     def test_a_withheld_mention_leaves_the_later_shown_citation_full(self) -> None:
         withheld = self.reader.feed("Fictitious withheld sentence [SRC:1][SRC:9].")
         shown = self.release("Fictitious shown sentence [SRC:1].")
-        self.assertEqual(shown.text, f"Fictitious shown sentence {self.full}.")
-        self.assertEqual(self.release("Next fictitious sentence [SRC:1].").text, f"Next fictitious sentence {self.short}.")
+        self.assertEqual(shown.inline(), f"Fictitious shown sentence {self.full}.")
+        self.assertEqual(self.release("Next fictitious sentence [SRC:1].").inline(), f"Next fictitious sentence {self.short}.")
         self.assertEqual(len(withheld), 4)
         self.assertEqual(self.renderer.report(self.tags).tags, 2)
         self.assertEqual(self.renderer.report(self.tags).entries[0].ordinal, 3)
 
     def test_sentence_boundary_ends_the_citation_run(self) -> None:
-        self.assertEqual(self.release("[SRC:1]\n").text, f"{self.full}\n")
-        self.assertEqual(self.release("[SRC:1]").text, self.short)
+        first = self.release("[SRC:1]\n")
+        self.assertEqual(first.inline(), f"{self.full}\n")
+        self.assertEqual(first.text, "\n")
+        self.assertEqual(first.offsets, (0,) * (len("[SRC:1]") + 1) + (1,))
+        second = self.release("[SRC:1]")
+        self.assertEqual(second.inline(), self.short)
+        self.assertEqual(second.text, "")
+        self.assertEqual(second.placed, (citation.PlacedCitation(0, "", self.short, self.majority.number),))
+        self.assertEqual(second.offsets, (0,) * (len("[SRC:1]") + 1))
+
+    def test_placement_and_offsets_survive_every_split(self) -> None:
+        opening, joined, closing = " \n[SRC:1]", "\t[SRC:2]", "\n\t[SRC:1]"
+        body = " The fictitious 🪧 reads [SRC:?]."
+        source = opening + joined + body + closing
+        placed = (
+            citation.PlacedCitation(0, " \n", self.full, self.majority.number),
+            citation.PlacedCitation(0, "; ", self.short_footnote, self.footnote.number),
+            citation.PlacedCitation(len(body), "\n\t", self.short, self.majority.number),
+        )
+        offsets = (0,) * len(opening + joined) + tuple(range(len(body))) + (len(body),) * (len(closing) + 1)
+        for split in range(len(source) + 1):
+            with self.subTest(split=split):
+                reader = citation.TagReader(self.hits)
+                pieces = reader.feed(source[:split]) + reader.feed(source[split:]) + reader.finish()
+                shown = citation.CitationRenderer().render(pieces)
+                self.assertEqual(shown.inline(), f" \n{self.full}; {self.short_footnote}{body}\n\t{self.short}")
+                self.assertEqual((shown.text, shown.placed, shown.offsets), (body, placed, offsets))
+
+    def test_non_joined_neighbour_keeps_its_whitespace(self) -> None:
+        first = self.reader.feed("[SRC:1]")
+        second = citation.TagReader(self.hits).feed(" \t[SRC:2]")
+        shown = self.renderer.render(first + second)
+        self.assertEqual(shown.inline(), f"{self.full} \t{self.short_footnote}")
+        self.assertEqual(shown.text, "")
+        self.assertEqual(shown.placed, (
+            citation.PlacedCitation(0, "", self.full, self.majority.number),
+            citation.PlacedCitation(0, " \t", self.short_footnote, self.footnote.number),
+        ))
 
     def test_report_snapshots_stay_frozen_and_content_free(self) -> None:
         initial = self.renderer.report(self.tags)
         plain = "A fictitious secret sentence. "
         shown = self.release(f"{plain}[SRC:1]")
         snapshot = self.renderer.report(self.tags)
-        self.assertEqual(shown.text, f"{plain}{self.full}")
+        self.assertEqual(shown.inline(), f"{plain}{self.full}")
         self.assertEqual(snapshot, self.first_mention)
         pieces = self.reader.feed(" \t[SRC:fictitious words]")
         self.tags.add(pieces)
-        self.assertEqual(self.renderer.render(pieces).text, " \t[SRC:fictitious words]")
+        self.assertEqual(self.renderer.render(pieces).inline(), " \t[SRC:fictitious words]")
         self.assertEqual(initial, self.empty)
         self.assertEqual(snapshot, self.first_mention)
         final = self.renderer.report(self.tags)
@@ -333,7 +384,11 @@ class ReleaseCitations(unittest.TestCase):
         for record in (shown, pieces, final):
             for text in (plain, "[SRC:fictitious words]", self.full):
                 self.assertNotIn(text, repr(record))
-        for frozen, field in ((snapshot, "tags"), (snapshot.entries[0], "ordinal")):
+        (placed,) = shown.placed
+        for field in ("before", "text", "offsets"):
+            self.assertNotIn(f"{field}=", repr(shown))
+        self.assertNotIn(self.full, repr(placed))
+        for frozen, field in ((placed, "offset"), (snapshot, "tags"), (snapshot.entries[0], "ordinal")):
             with self.assertRaises(FrozenInstanceError):
                 setattr(frozen, field, 100)
         for counts in (snapshot.sections, snapshot.badges):
@@ -348,7 +403,7 @@ class ReleaseCitations(unittest.TestCase):
         )
         self.reader = citation.TagReader((numbered, overlong))
         self.assertEqual(
-            self.release("[SRC:2][SRC:3]").text,
+            self.release("[SRC:2][SRC:3]").inline(),
             "Fictitious Harbor v. Beacon, 999 F.3d 42 (6th Cir. 2020) [fn 8] [persuasive] [unpublished] [2]; "
             "Fictitious Harbor, 999 F.3d 42 [fn] [persuasive] [unpublished] [3]",
         )
@@ -358,14 +413,14 @@ class ReleaseCitations(unittest.TestCase):
 
     def test_entry_limit_preserves_order_and_keeps_counting(self) -> None:
         limit = citation.TAG_ENTRY_LIMIT
-        self.assertEqual(self.release("[SRC:1]" * limit).text, self.full + f"; {self.short}" * (limit - 1))
+        self.assertEqual(self.release("[SRC:1]" * limit).inline(), self.full + f"; {self.short}" * (limit - 1))
         entries = tuple(citation.TagEntry(index, 1, self.majority.chunk_id) for index in range(1, limit + 1))
         expected_at_limit = replace(
             self.first_mention, tags=limit, resolved=limit, short=limit - 1, sections={"majority": limit},
             badges={"persuasive": limit, "unpublished": limit}, entries=entries,
         )
         self.assertEqual(self.renderer.report(self.tags), expected_at_limit)
-        self.assertEqual(self.release(" [SRC:9][SRC:?][SRC:1]").text, f" [SRC:9][SRC:?]{self.short}")
+        self.assertEqual(self.release(" [SRC:9][SRC:?][SRC:1]").inline(), f" [SRC:9][SRC:?]{self.short}")
         self.assertEqual(self.renderer.report(self.tags), replace(
             expected_at_limit, tags=limit + 3, resolved=limit + 1, outside_final_set=1, malformed=1, short=limit,
             sections={"majority": limit + 1}, badges={"persuasive": limit + 1, "unpublished": limit + 1},

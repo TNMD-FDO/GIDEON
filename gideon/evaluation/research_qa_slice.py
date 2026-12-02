@@ -550,10 +550,7 @@ def _head(
     slice_name: str, selected: Selection, generation: GenerationAccess | None, context: RunContext,
     *, counted: int, has_held_out: bool, unsigned_run: int = 0,
 ) -> str:
-    baseline = next(
-        (word for word, overrides in baselines.BASELINES.items() if overrides == context.turn_overrides),
-        "shipped",
-    )
+    label = baselines.baseline_label(context.baseline, context.override_keys)
     target = "unavailable" if generation is None else f"{generation.name} ({generation.corpus_lockfile})"
     mode = "tuning run, " if context.tuning else ""
     unsigned = f"{unsigned_run} unsigned run" if context.unsigned else f"{len(selected.unsigned)} unsigned excluded"
@@ -563,7 +560,7 @@ def _head(
         f"{slice_name}: {mode}{counted} counted, {len(selected.tuning)} tuning, "
         f"{held_out}, {unsigned}, "
         f"definition {DEFINITION_ID}, generation {target}, door {research_door.TURN_PATH}, "
-        f"config hash {context.expected_config_hash or 'unavailable'}, baseline {baseline}{thinking_budget_detail(budget)}"
+        f"config hash {context.expected_config_hash or 'unavailable'}, {label}{thinking_budget_detail(budget)}"
     )
 
 

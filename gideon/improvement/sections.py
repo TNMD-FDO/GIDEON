@@ -26,7 +26,7 @@ from gideon.improvement.triggers import TriggerRegistry
 
 type Scope = Literal["product", "office"]
 type RowState = Literal[
-    "fired", "not fired", "not yet measurable", "skipped", "refuse", "rated"
+    "fired", "not fired", "not yet measurable", "skipped", "refuse", "rated", "counted"
 ]
 
 

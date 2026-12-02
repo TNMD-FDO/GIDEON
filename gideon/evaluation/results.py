@@ -120,8 +120,10 @@ class RunContext:
     ``image`` is present for a slice that runs code in the pinned service image.
     ``generation`` is present for a slice that names the stores surface.
     ``turn_overrides`` is the mapping sent to the Research turn, or None for
-    the shipped configuration. ``turn_generation`` is the name sent to
-    ``/turn``, or None for its default live read.
+    the shipped configuration. ``baseline`` is the selected baseline word, or
+    None when omitted. ``override_keys`` names the explicitly supplied retrieval
+    override keys. ``turn_generation`` is the name sent to ``/turn``, or None
+    for its default live read.
     ``expected_config_hash`` is prepared for the
     selected Research stack, or None for a slice without a Research surface.
     ``assessments`` is the optional judge-derived input with grades by query
@@ -153,6 +155,8 @@ class RunContext:
     image: ImageAccess | None = None
     generation: GenerationAccess | None = None
     turn_overrides: Mapping[str, JSONValue] | None = field(default=None, kw_only=True)
+    baseline: str | None = field(default=None, kw_only=True)
+    override_keys: tuple[str, ...] = field(default=(), kw_only=True)
     turn_generation: str | None = field(default=None, kw_only=True)
     expected_config_hash: str | None = field(default=None, kw_only=True)
     unsigned: bool = field(default=False, kw_only=True)

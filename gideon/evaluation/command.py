@@ -178,13 +178,16 @@ class _Request:
     generation_name: object = None
     assessed_path: str | None = None
     baseline: str | None = None
+    retrieval_overrides: Mapping[str, JSONValue] | None = None
+    arm_flags: str = ""
     unsigned: bool = False
     tuning: bool = False
     thinking_budget: ThinkingArm = None
 
     @property
-    def retrieval_overrides(self) -> Mapping[str, JSONValue] | None:
-        return None if self.baseline is None else baselines.BASELINES[self.baseline]
+    def override_keys(self) -> tuple[str, ...]:
+        baseline_overrides = {} if self.baseline is None else baselines.BASELINES[self.baseline]
+        return tuple(key for key in self.retrieval_overrides or () if key not in baseline_overrides)
 
     @property
     def query_plan_on(self) -> bool:
@@ -816,17 +819,19 @@ def _paired_flag_problem(
 
 
 def _suite_problem(
-    names: tuple[str, ...], mode: _Mode, command_flags: str, nightly_flags: str
+    names: tuple[str, ...], mode: _Mode, command_flags: str, nightly_flags: str, *, supplied_set: bool,
 ) -> Problem | None:
     """Refuse a name given twice, or more than one name outside the nightly kind.
 
     ``command_flags`` are the run's own retry flags; ``nightly_flags`` the same
-    run's under the nightly kind, the one kind that takes a list.
+    run's under the nightly kind, the one kind that takes a list. A supplied set
+    is reprinted as its placeholder, so a retry never scores the release's set.
     """
 
     unique = tuple(dict.fromkeys(names))
     flags = command_flags if len(unique) == 1 or mode.kind == NIGHTLY_KIND else nightly_flags
-    retry = "eval run" + "".join(f" --slice {name}" for name in unique) + flags
+    set_flag = " --set <dir>" if supplied_set else ""
+    retry = "eval run" + "".join(f" --slice {name}" for name in unique) + set_flag + flags
     if len(unique) != len(names):
         return Problem(
             "a slice was named more than once",
@@ -926,26 +931,45 @@ def _flag_problem(
 
 
 def _baseline_flag_problem(
-    args: argparse.Namespace, names: tuple[str, ...], flags: str, baseline_flag: str,
+    args: argparse.Namespace, names: tuple[str, ...], flags: str, arm_flags: str,
+    retrieval_overrides: Mapping[str, JSONValue] | None,
 ) -> Problem | None:
-    """Validate the baseline against the whole run before a nightly suite can start."""
+    """Validate the arm's flags against the whole run before a nightly suite can start."""
 
+    given = tuple(f"--{name}" for name in ("baseline", "override") if getattr(args, name, None))
+    arm = " and ".join(given)
     retry = "eval run" + "".join(f" --slice {name}" for name in names)
     if getattr(args, "set", None) is not None:
         retry += " --set <dir>"
     if getattr(args, "assessed", None) is not None:
         retry += " --assessed <file>"
+
+    def fix(retry_arm: str, overrides: Mapping[str, JSONValue] | None) -> str:
+        retry_flags = flags
+        if getattr(args, "force", False):
+            query_plan_on = baselines.query_plan_on(overrides)
+            # Neither retry prints --ranked. A slice that does not call /turn
+            # cannot accept the file, and the ranked refusal drops it.
+            if not all(
+                (spec := SLICE_RUNNERS.get(name)) is not None
+                and CallSurface.ENGINE in spec.run_surfaces(has_ranked=False, query_plan_on=query_plan_on)
+                for name in names
+            ):
+                retry_flags = flags.replace(" --force", "", 1)
+        return f"Run {report.command(retry + retry_arm + retry_flags)}, then retry."
+
     for name in names:
         spec = SLICE_RUNNERS.get(name)
         if spec is None or CallSurface.RESEARCH not in spec.run_surfaces(has_ranked=False, query_plan_on=False):
+            verb = "is" if len(given) == 1 else "are"
             return Problem(
-                f"--baseline is not valid for slice {name!r}, which does not call /turn",
-                f"Run {report.command(retry + flags)}, then retry.",
+                f"{arm} {verb} not valid for slice {name!r}, which does not call /turn",
+                fix("", None),
             )
     if getattr(args, "ranked", None) is not None:
         return Problem(
-            "--baseline cannot be combined with --ranked",
-            f"Run {report.command(retry + baseline_flag + flags)}, then retry.",
+            f"{arm} cannot be combined with --ranked",
+            fix(arm_flags, retrieval_overrides),
         )
     return None
 
@@ -968,7 +992,7 @@ def _thinking_budget_flag_problem(
     fix = f"Run {retry}, then retry."
     if not valid:
         return Problem(f"--thinking-budget requires an integer from 1 to {RESEARCH_CONFIG['max_tokens']} or off", fix)
-    for name in ("ranked", "baseline", "challenger", "decision"):
+    for name in ("ranked", "baseline", "override", "challenger", "decision"):
         value = getattr(args, name, None)
         if value is not None and value is not False:
             return Problem(f"--thinking-budget cannot be combined with --{name}", fix)
@@ -1170,13 +1194,14 @@ def _prepare_research(
             retry = report.command(request.retry_command(slice_spec=slice_spec))
             fix = f"Run {promote}, then {retry}."
         elif slice_spec.accepts_ranked:
-            request_with_file = replace(request, ranked_path="<file>", baseline=None)
-            flags = request.command_flags
-            if request.baseline is not None:
-                flags = flags.removeprefix(f" --baseline {request.baseline}")
+            flags = request.command_flags.removeprefix(request.arm_flags)
             if request.force:
                 flags = flags.replace(" --force", "", 1)
-            retry = report.command(request_with_file.retry_command(slice_spec=slice_spec, flags=flags))
+            request_with_file = replace(
+                request, ranked_path="<file>", baseline=None, retrieval_overrides=None,
+                arm_flags="", force=False, command_flags=flags,
+            )
+            retry = report.command(request_with_file.retry_command(slice_spec=slice_spec))
             fix = f"Run {promote}, then retry, or score a ranked file with {retry}."
         return Problem(f"generation {resolved.name} is {resolved.state} and /turn requires a live generation", fix)
     # The sibling renders from the same site file and models lock as production,
@@ -1216,8 +1241,9 @@ def _research_preconditions(
         turn_overrides = {**(retrieval_overrides or {}), THINKING_BUDGET: request.thinking_budget}
     if turn_overrides is not None:
         facts["turn_overrides"] = dict(turn_overrides)
+    label = baselines.baseline_label(request.baseline, request.override_keys)
     detail = (
-        f", door {research_door.TURN_PATH} probed, baseline {request.baseline or 'shipped'}"
+        f", door {research_door.TURN_PATH} probed, {label}"
         f"{research_qa_slice.thinking_budget_detail(request.thinking_budget)}"
     )
     return turn_overrides, expected_hash, facts, detail
@@ -2020,6 +2046,8 @@ def _run_body(
         progress=print,
         ranked=prepared.ranked,
         turn_overrides=prepared.turn_overrides,
+        baseline=request.baseline,
+        override_keys=request.override_keys,
         turn_generation=prepared.turn_generation,
         expected_config_hash=prepared.expected_config_hash,
         assessments=prepared.assessments,
@@ -2219,7 +2247,7 @@ def _challenger_flag_problem(args: argparse.Namespace) -> Problem | None:
         " --force" if getattr(args, "force", False) else ""
     )
     fix = f"Run {report.command(_challenger_retry(flags))}, then retry."
-    for name in ("baseline", "slice", "set", "ranked", "assessed", "decision", "against", "unsigned", "tuning"):
+    for name in ("baseline", "override", "slice", "set", "ranked", "assessed", "decision", "against", "unsigned", "tuning"):
         value = getattr(args, name, None)
         if value is not None and value is not False:
             return Problem(f"--challenger cannot be combined with --{name}", fix)
@@ -2248,7 +2276,8 @@ def run_eval(
 ) -> int:
     """Run ``eval run``'s ordered stages and return the exit code.
 
-    The flag check reads the effective query plan from the request before any stage.
+    The flag check validates the merged retrieval overrides and reads the
+    effective query plan from the request before any stage.
     The record stage reads engine conditions over an engine-reaching pass's span.
     """
 
@@ -2279,13 +2308,27 @@ def run_eval(
             return 1
         budget_flag = f" --thinking-budget {thinking_budget}"
 
-    entry: challenger.ChallengerEntry | None = None
-    subject: challenger.ChallengerSubject | None = None
     if mode.challenger:
         flag_problem = _challenger_flag_problem(args)
         if flag_problem is not None:
             print(refusal(_COMMAND, flag_problem.problem, flag_problem.fix), file=sys.stderr)
             return 1
+
+    baseline = getattr(args, "baseline", None)
+    raw_pairs: tuple[tuple[str, str], ...] = tuple(getattr(args, "override", None) or ())
+    pairs = tuple((key, baselines.read_override_value(text)) for key, text in raw_pairs)
+    merged = baselines.merge_overrides(baseline, pairs)
+    if isinstance(merged, Problem):
+        print(refusal(_COMMAND, merged.problem, merged.fix), file=sys.stderr)
+        return 1
+    # The value reader yields JSON values and the turn validates their shape.
+    retrieval_overrides = cast(Mapping[str, JSONValue] | None, merged)
+    arm_flags = "" if baseline is None else f" --baseline {baseline}"
+    arm_flags += "".join(baselines.override_flag(key, value) for key, value in pairs)
+
+    entry: challenger.ChallengerEntry | None = None
+    subject: challenger.ChallengerSubject | None = None
+    if mode.challenger:
         if not nogpu.is_build_box(io):
             print_stage(
                 StageResult(
@@ -2338,11 +2381,9 @@ def run_eval(
     decision_flags = ""
     if mode.pairs and isinstance(against, str) and against:
         decision_flags = f" --decision --against {against}"
-    baseline = getattr(args, "baseline", None)
-    baseline_flag = "" if baseline is None else f" --baseline {baseline}"
     supplied_root = getattr(args, "set", None)
     flag_problem = _selection_flag_problem(
-        names, mode, baseline_flag + budget_flag + ("" if mode.challenger else stack_flag) + engine_flags,
+        names, mode, arm_flags + budget_flag + ("" if mode.challenger else stack_flag) + engine_flags,
         unsigned=unsigned, tuning=tuning,
         supplied_set=supplied_root is not None,
     )
@@ -2350,18 +2391,19 @@ def run_eval(
         print(refusal(_COMMAND, flag_problem.problem, flag_problem.fix), file=sys.stderr)
         return 1
     command_flags = budget_flag + mode_flags + decision_flags + engine_flags + selection_flags
-    if baseline is not None:
-        baseline_problem = _baseline_flag_problem(args, names, command_flags, baseline_flag)
+    if arm_flags:
+        baseline_problem = _baseline_flag_problem(args, names, command_flags, arm_flags, retrieval_overrides)
         if baseline_problem is not None:
             print(refusal(_COMMAND, baseline_problem.problem, baseline_problem.fix), file=sys.stderr)
             return 1
-        command_flags = baseline_flag + command_flags
+        command_flags = arm_flags + command_flags
     # Judged before the stack resolves, since a ci stack selects its secrets directory.
     suite_problem = _suite_problem(
         names,
         mode,
         command_flags,
-        f"{baseline_flag}{stack_flag} --kind {NIGHTLY_KIND}{force_flag}{generation_flag}",
+        f"{arm_flags}{stack_flag} --kind {NIGHTLY_KIND}{force_flag}{generation_flag}",
+        supplied_set=supplied_root is not None,
     )
     if suite_problem is not None:
         print(refusal(_COMMAND, suite_problem.problem, suite_problem.fix), file=sys.stderr)
@@ -2384,6 +2426,8 @@ def run_eval(
         assessed_path=getattr(args, "assessed", None),
         generation_name=generation_name,
         baseline=baseline,
+        retrieval_overrides=retrieval_overrides,
+        arm_flags=arm_flags,
         thinking_budget=thinking_budget,
         unsigned=unsigned,
         tuning=tuning,

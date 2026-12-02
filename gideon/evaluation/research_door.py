@@ -303,6 +303,10 @@ def _parse_answer(
         if value is not None and type(value) is not int and type(value) is not float:
             return Failure("turn-reply-invalid")
 
+    try:
+        answer = events.compose_inline(answer, data.get("sentences", []))
+    except ValueError:
+        return Failure("turn-reply-invalid")
     return FullReply(
         retrieval, evidence, answer, cast(events.EndWord, end), family,
         attempts, text_events, MappingProxyType(raw_timings), float(total), elapsed, repair_seen=repair_seen,

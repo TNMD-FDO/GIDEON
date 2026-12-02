@@ -1,0 +1,11 @@
+{"route":"lookup","support_level":"ok","out_of_corpus_objects":null,"turns":1}
+{"route":"standard","support_level":"thin","out_of_corpus_objects":[],"turns":1}
+{"route":"doctrinal","support_level":"none","out_of_corpus_objects":null,"turns":1}
+{"route":"lookup","support_level":"ok","out_of_corpus_objects":[{"type":"statute","resolved":"unresolved"}],"turns":1}
+{"route":"doctrinal","support_level":"ok","out_of_corpus_objects":[{"type":"statute","resolved":"unresolved"}],"turns":1}
+{"route":"standard","support_level":"none","out_of_corpus_objects":[{"type":"case_cite","resolved":"unresolved_in_scope"}],"turns":1}
+{"route":"existence","support_level":"ok","out_of_corpus_objects":[{"type":"court","resolved":"txctapp13A"}],"turns":1}
+{"route":"lookup","support_level":"thin","out_of_corpus_objects":[{"type":"statute","resolved":"unresolved"},{"type":"case_cite","resolved":"unresolved"}],"turns":1}
+{"route":"standard","support_level":"thin","out_of_corpus_objects":[{"type":"statute","resolved":"unresolved"},{"type":"statute","resolved":"unresolved"}],"turns":3}
+{"route":null,"support_level":"none","out_of_corpus_objects":[{"type":"regulation","resolved":"unresolved"}],"turns":1}
+{"route":"standard","support_level":null,"out_of_corpus_objects":null,"turns":1}

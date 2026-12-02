@@ -37,7 +37,7 @@ _ROOT_LINE: Final = (
 )
 # The eval run's named baselines, held equal to the evaluation registry by the CLI
 # surface test, so the parser stays free of evaluation imports.
-BASELINE_CHOICES: Final = ("off", "plan-off")
+BASELINE_CHOICES: Final = ("off", "plan-off", "plan-on")
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +138,13 @@ def _parse_thinking_budget(value: str) -> int | Literal["off"]:
     if not digits.isdecimal():
         raise argparse.ArgumentTypeError("expected a decimal integer or off")
     return int(value)
+
+
+def _parse_override(value: str) -> tuple[str, str]:
+    key, separator, text = value.partition("=")
+    if not separator or not key:
+        raise argparse.ArgumentTypeError("expected KEY=VALUE with a nonempty key")
+    return key, text
 
 
 def _index_build(args: argparse.Namespace) -> int:
@@ -529,7 +536,17 @@ def build_parser() -> argparse.ArgumentParser:
     eval_run.add_argument(
         "--baseline",
         choices=BASELINE_CHOICES,
-        help="off runs with every model-driven stage off. plan-off runs with only the query plan off.",
+        help=(
+            "off runs with every model-driven stage off. plan-off runs with only the query plan off. "
+            "plan-on runs with the query plan on."
+        ),
+    )
+    eval_run.add_argument(
+        "--override",
+        action="append",
+        type=_parse_override,
+        metavar="KEY=VALUE",
+        help="set one retrieval setting for this run; repeat for more, each laid over --baseline's settings",
     )
     eval_run.add_argument(
         "--thinking-budget",

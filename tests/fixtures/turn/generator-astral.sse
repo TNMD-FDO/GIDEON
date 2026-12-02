@@ -1,0 +1,10 @@
+data: {"id":"fixture-astral","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"fixture-astral","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":"The fictitious harbor sign 🪧 stayed up. "},"finish_reason":null}]}
+
+data: {"id":"fixture-astral","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":"The fictitious clerk filed the record [SRC:1]. That might explain the delay."},"finish_reason":null}]}
+
+data: {"id":"fixture-astral","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

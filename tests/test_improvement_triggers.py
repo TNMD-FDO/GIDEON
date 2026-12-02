@@ -147,7 +147,7 @@ def _entry_document(**overrides: object) -> dict[str, object]:
 
 
 class CommittedArtifact(unittest.TestCase):
-    """The release registry is the contract for the first two triggers."""
+    """The release registry is the contract for the committed triggers."""
 
     def test_committed_artifact_loads_with_the_ruled_entries(self) -> None:
         result = load_trigger_registry(ARTIFACT)
@@ -158,7 +158,7 @@ class CommittedArtifact(unittest.TestCase):
         self.assertEqual(result.registry.version, 1)
         self.assertEqual(
             [trigger.id for trigger in result.registry.triggers],
-            ["judge-fallback", "learned-components"],
+            ["judge-fallback", "learned-components", "slip-path"],
         )
         self.assertEqual(
             [
@@ -168,6 +168,7 @@ class CommittedArtifact(unittest.TestCase):
             [
                 ("watching", "unavailable", "M18"),
                 ("watching", "eval-set", "E20"),
+                ("watching", "unavailable", "M20"),
             ],
         )
         self.assertEqual(
@@ -197,6 +198,19 @@ class CommittedArtifact(unittest.TestCase):
                 Clause("judged_queries", "at-least", 50),
                 Clause("held_out_ids", "at-least", 1),
             ),
+        )
+
+        slip = result.registry.by_id["slip-path"]
+        self.assertEqual(slip.reopens, "§8.10")
+        assert slip.condition is not None
+        self.assertEqual(
+            slip.condition.clauses,
+            (Clause("post_snapshot_case_cites", "at-least", 10, runs=2),),
+        )
+        self.assertEqual(
+            slip.says,
+            "The slip path may be proposed when users cite at least 10 cases "
+            "newer than the snapshot in each of two 30-day windows running.",
         )
 
     def test_only_watching_entries_carry_a_condition(self) -> None:

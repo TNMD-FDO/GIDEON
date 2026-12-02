@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import cast
 
 from gideon.host.sysio import Command, Host, PathLike
-from gideon.improvement import proposals, ratings, tally, triggers, watch
+from gideon.improvement import demand, proposals, ratings, tally, triggers, watch
 from gideon.improvement.sections import Row, SectionReport
 
 CHECKOUT = Path("/tmp/fictional-checkout")
@@ -58,6 +58,7 @@ class TallyCase(unittest.TestCase):
         row = watch.render_row(
             watch.evaluate_trigger(trigger, {"fictional_figure": (2,)})
         )
+        demand_row = Row("court/fictional-missing-court/lookup", "counted", "2 objects in 2 turns")
         walk = proposals.WalkResult(
             outcomes=(
                 proposals.SectionOutcome(
@@ -66,6 +67,9 @@ class TallyCase(unittest.TestCase):
                 proposals.SectionOutcome(
                     ratings.FEEDBACK_SECTION,
                     SectionReport("fictional ratings", (Row("fictional-office", "rated", "3"),)),
+                ),
+                proposals.SectionOutcome(
+                    demand.DEMAND_SECTION, SectionReport("fictional demand", (demand_row,))
                 ),
             ),
             fired=1,
@@ -85,6 +89,8 @@ class TallyCase(unittest.TestCase):
         encoded = json.dumps(detail)
         self.assertNotIn(says, encoded)
         self.assertNotIn("fictional-office", encoded)
+        self.assertNotIn(demand_row.name, encoded)
+        self.assertNotIn(demand_row.detail, encoded)
 
         def strings(value: object) -> Sequence[str]:
             if isinstance(value, str):

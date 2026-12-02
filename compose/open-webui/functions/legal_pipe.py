@@ -170,36 +170,54 @@ def _text_field(payload: dict[str, Any], name: str) -> str:
     return value
 
 
-def _span(start: object, end: object, lower: int, upper: int) -> tuple[int, int]:
-    if type(start) is not int or type(end) is not int or not lower <= start < end <= upper:
+def _span(start: object, end: object, lower: int, upper: int, *, allow_empty: bool = False) -> tuple[int, int]:
+    if (
+        type(start) is not int or type(end) is not int or not lower <= start <= end <= upper
+        or (start == end and not allow_empty)
+    ):
         raise _PipeError(_STREAM_ERROR)
     return start, end
 
 
 def _marked_text(payload: dict[str, Any]) -> str:
-    """Insert marks at the service's code point offsets."""
+    """Insert citations and marks at the service's code point offsets."""
 
     text = _text_field(payload, "text")
     sentences = payload.get("sentences", [])
     if not isinstance(sentences, list):
         raise _PipeError(_STREAM_ERROR)
 
-    # At a shared offset, close the preceding underline, then put the label
-    # before any opening underline.
-    insertions: list[tuple[int, int, str]] = []
+    # At a shared offset, close the underline, insert citations in listed order,
+    # add the label, then open the underline.
+    insertions: list[tuple[int, int, int, str]] = []
     for sentence in sentences:
         if not isinstance(sentence, dict):
             raise _PipeError(_STREAM_ERROR)
-        start, end = _span(sentence.get("start"), sentence.get("end"), 0, len(text))
         kind, shown, details = sentence.get("kind"), sentence.get("shown"), sentence.get("details")
+        citations, quotations = sentence.get("citations", []), sentence.get("quotations", [])
         if (
             kind not in ("source_claim", "analysis", "user_fact")
             or shown not in ("sentence", "placeholder", "removed")
             or not isinstance(details, list)
+            or not isinstance(citations, list)
+            or not isinstance(quotations, list)
         ):
             raise _PipeError(_STREAM_ERROR)
+        start, end = _span(sentence.get("start"), sentence.get("end"), 0, len(text), allow_empty=bool(citations))
+        for citation in citations:
+            if not isinstance(citation, dict):
+                raise _PipeError(_STREAM_ERROR)
+            offset, passage = citation.get("offset"), citation.get("passage")
+            if type(offset) is not int or not start <= offset <= end or type(passage) is not int or passage < 1:
+                raise _PipeError(_STREAM_ERROR)
+            rendered = _text_field(citation, "before") + _text_field(citation, "text")
+            insertions.append((offset, 1, len(insertions), rendered))
+        for quotation in quotations:
+            if not isinstance(quotation, dict) or type(quotation.get("whole")) is not bool:
+                raise _PipeError(_STREAM_ERROR)
+            _span(quotation.get("start"), quotation.get("end"), start, end)
         if shown == "sentence" and kind in ("analysis", "user_fact"):
-            insertions.append((start, 1, _ANALYSIS_LABEL + " "))
+            insertions.append((start, 2, len(insertions), _ANALYSIS_LABEL + " "))
         spans: list[tuple[int, int]] = []
         for detail in details:
             if not isinstance(detail, list) or len(detail) != 2:
@@ -214,17 +232,18 @@ def _marked_text(payload: dict[str, Any]) -> str:
                 else:
                     merged.append([first, last])
             for first, last in merged:
-                insertions.extend(((first, 2, _UNDERLINE_OPEN), (last, 0, _UNDERLINE_CLOSE)))
+                insertions.append((first, 3, len(insertions), _UNDERLINE_OPEN))
+                insertions.append((last, 0, len(insertions), _UNDERLINE_CLOSE))
 
     if not insertions:
         return text
     parts: list[str] = []
-    cursor = len(text)
-    for offset, _, mark in sorted(insertions, reverse=True):
-        parts.extend((text[offset:cursor], mark))
+    cursor = 0
+    for offset, _, _, mark in sorted(insertions, key=lambda insertion: insertion[:3]):
+        parts.extend((text[cursor:offset], mark))
         cursor = offset
-    parts.append(text[:cursor])
-    return "".join(reversed(parts))
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _source(payload: dict[str, Any]) -> dict[str, Any]:

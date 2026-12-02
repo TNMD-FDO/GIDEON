@@ -24,8 +24,15 @@ from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike, RealHost
-from gideon.improvement import feedback, ratings, trips
-from gideon.improvement.sections import Context, Row, Scope, Section, SectionReport
+from gideon.improvement import demand, feedback, ratings, trips
+from gideon.improvement.sections import (
+    Context,
+    Row,
+    Scope,
+    Section,
+    SectionReport,
+    read_fix,
+)
 from gideon.status import attention, command, glance
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +43,7 @@ CHECKOUT = Path("/tmp/gideon-status/checkout")
 TRIGGERS_PATH = CHECKOUT / "config/triggers.yaml"
 STAGING = Path("/tmp/gideon-status/staging")
 NOW = datetime(2099, 1, 3, 12, tzinfo=UTC)
+DEMAND_SQL = demand.statement(NOW.timestamp())
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nFICTITIOUS\n-----END CERTIFICATE-----\n"
 SITE_TEXT = (ROOT / "config/site.example.yaml").read_text(encoding="utf-8")
 TRIGGERS_TEXT = (ROOT / "config/triggers.yaml").read_text(encoding="utf-8")
@@ -135,6 +143,8 @@ class ReadOnlyHost:
         eval_run_stdout: str = "null",
         guardrail_rc: int = 0,
         guardrail_stdout: str = "",
+        demand_rc: int = 0,
+        demand_stdout: str = "",
         df_rc: int = 0,
         df_stdout: str = "Size Avail\n2000000000 500000000\n",
         handshake_rc: int = 0,
@@ -171,6 +181,8 @@ class ReadOnlyHost:
         self.eval_run_stdout = eval_run_stdout
         self.guardrail_rc = guardrail_rc
         self.guardrail_stdout = guardrail_stdout
+        self.demand_rc = demand_rc
+        self.demand_stdout = demand_stdout
         self.df_rc = df_rc
         self.df_stdout = df_stdout
         self.handshake_rc = handshake_rc
@@ -212,6 +224,8 @@ class ReadOnlyHost:
                     )
                 if input is not None and "FROM public.upstream_observations" in input:
                     return self._completed(command_argv, self.psql_rc)
+                if input == DEMAND_SQL:
+                    return self._completed(command_argv, self.demand_rc, self.demand_stdout)
                 return self._completed(command_argv, self.psql_rc, self.psql_stdout)
             if "ps" in command_argv:
                 project = command_argv[command_argv.index("--project-directory") + 1]
@@ -1163,6 +1177,35 @@ class Status(unittest.TestCase):
         self.assertEqual(waiting.count("guardrail:"), 1)
         self.assertIn("guardrail: metrics reader failed with exit code 1 Fix:", waiting)
         self.assertTrue(waiting.endswith("then retry."))
+
+    def test_counted_demand_rows_do_not_print_in_status(self) -> None:
+        court_id = "fictional-missing-court"
+        host = self.make_host(demand_stdout=json.dumps({
+            "route": "lookup",
+            "support_level": "thin",
+            "out_of_corpus_objects": [{"type": "court", "resolved": court_id}],
+            "turns": 1,
+        }))
+        code, stdout, stderr, _ = self.run_status(
+            host, FakeGrafana(), sections=(demand.DEMAND_SECTION,)
+        )
+
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(sum(sql == DEMAND_SQL for _argv, sql in host.calls), 1)
+        self.assertIn("waiting on you\nnone\nat a glance", stdout)
+        self.assertNotIn("demand:", stdout)
+        self.assertNotIn(court_id, stdout)
+        self.assertNotIn("support/thin/lookup", stdout)
+
+    def test_refused_demand_read_is_one_waiting_line_with_its_fix(self) -> None:
+        host = self.make_host(demand_rc=1)
+        code, stdout, stderr, _ = self.run_status(
+            host, FakeGrafana(), sections=(demand.DEMAND_SECTION,)
+        )
+
+        waiting = stdout.split("waiting on you\n", 1)[1].split("\nat a glance", 1)[0]
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(waiting, f"demand: metrics reader failed with exit code 1 Fix: {read_fix()}")
 
     def test_feedback_context_fields_and_owui_factory_reach_read(self) -> None:
         host = self.make_host()

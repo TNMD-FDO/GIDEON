@@ -8,7 +8,7 @@ import tempfile
 import unittest
 import warnings
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -74,6 +74,7 @@ from gideon.turn import (
     denial,
     details,
     endpoint,
+    events,
     freeform,
     frozen,
     history,
@@ -201,6 +202,14 @@ async def scrape_metrics(client: httpx.AsyncClient) -> dict[str, float]:
 
 def sse(data: str) -> bytes:
     return f"data: {data}\n\n".encode()
+
+
+def composed_event_text(event: Mapping[str, object]) -> str:
+    return events.compose_inline(event["text"], event["sentences"])
+
+
+def placed_citation(text: str, offset: int, *, before: str = " ") -> events.CitationPayload:
+    return {"offset": offset, "before": before, "text": text, "passage": 1}
 
 
 def with_finishing_delta(capture: bytes, *, suffix: str = "", usage: dict[str, object] | None = None) -> bytes:
@@ -3974,8 +3983,8 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual((query, generation), (TREATMENT_QUERY, self.generation))
                 self.assertCountEqual(clusters, (flagged_cluster, unchecked_cluster))
 
-                rendered = "".join(data["text"] for kind, data in emitted if kind == "text")
-                self.assertEqual(emitted[-1][1]["text"], self.with_reach(rendered))
+                rendered = "".join(composed_event_text(data) for kind, data in emitted if kind == "text")
+                self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(rendered))
                 report = json.loads(row["gate_report"])
                 state = treatment_row["state"] if rows else None
                 evidence_lines = self.legal_request_messages()[-1]["content"].splitlines()
@@ -4028,6 +4037,43 @@ class TurnEndpoint(TurnEndpointFixture):
         self.opinion_cites = tuple(fixture["reporter_cites"])
         return fixture, majority, dissent
 
+    def test_recorded_turns_recompose_to_the_original_wire_text(self) -> None:
+        turns = list(replay_recorded_turns())
+        self.assertTrue(turns)
+        for record, emitted in turns:
+            with self.subTest(cases=record["cases"]):
+                displayed = [(kind, data) for kind, data in emitted if kind in {"text", "answer"}]
+                self.assertEqual(
+                    [(kind, composed_event_text(data)) for kind, data in displayed],
+                    [(event["kind"], event["text"]) for event in record["events"]],
+                )
+                if "tag-alone" in record["cases"]:
+                    self.assertEqual(displayed[0][1]["text"].strip(), "")
+                    self.assertIsNotNone(displayed[-1][1]["timings_ms"]["first_text"])
+                if "quotation-sentence-break" in record["cases"]:
+                    for (kind, data), original in zip(displayed, record["events"], strict=True):
+                        with self.subTest(event=kind):
+                            start = original["text"].index("“")
+                            end = original["text"].index("”", start) + 1
+                            (span,) = data["sentences"]
+                            self.assertEqual(span["quotations"], [{"start": start, "end": end, "whole": True}])
+                            self.assertEqual(data["text"][start:end], original["text"][start:end])
+
+    def test_recorded_turns_keep_rendered_citations_out_of_event_text(self) -> None:
+        turns = list(replay_recorded_turns())
+        self.assertTrue(turns)
+        for record, emitted in turns:
+            with self.subTest(cases=record["cases"]):
+                displayed = [(kind, data) for kind, data in emitted if kind in {"text", "answer"}]
+                citations = {
+                    cite["text"] for _, data in displayed for span in data["sentences"] for cite in span["citations"]
+                }
+                self.assertTrue(citations)
+                for number, (kind, data) in enumerate(displayed, 1):
+                    with self.subTest(event=kind, number=number):
+                        for rendered in citations:
+                            self.assertNotIn(rendered, data["text"])
+
     def test_terminal_answer_displays_a_pin_a_range_and_the_unavailable_line(self) -> None:
         """Pincites belong to answer mentions and stay out of passage citations and rows."""
         fixture, majority, dissent = self.pincite_turn_fixture()
@@ -4041,8 +4087,8 @@ class TurnEndpoint(TurnEndpointFixture):
         emitted = self.read_events(self.request(payload=FULL_TURN, answer_values=labels))
 
         row = self.assert_answer_row(emitted, "complete")
-        self.assertEqual(emitted[-1][1]["text"], self.with_reach(fixture["expected_text"], support_level="thin"))
-        self.assertEqual("".join(data["text"] for kind, data in emitted if kind == "text"), fixture["expected_text"])
+        self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(fixture["expected_text"], support_level="thin"))
+        self.assertEqual("".join(composed_event_text(data) for kind, data in emitted if kind == "text"), fixture["expected_text"])
         chips = [data["citation"] for kind, data in emitted if kind == "passage"]
         self.assertEqual(chips, [data["citation"] for kind, data in baseline if kind == "passage"])
         self.assertEqual(chips, fixture["expected_chips"])
@@ -4087,7 +4133,7 @@ class TurnEndpoint(TurnEndpointFixture):
         for hit in citations["pincite_hits"]:
             per_hit.update(hit["pincites"])
         self.assertEqual(dict(per_hit), citations["pincites"])
-        terminal = emitted[-1][1]["text"]
+        terminal = composed_event_text(emitted[-1][1])
         self.assertEqual(terminal.count(" [1]"), 2)
         self.assertEqual(terminal.count(" [2]"), over_limit)
         self.assertEqual(citations["unpinciteable_lines"], terminal.count(notice.UNPINCITEABLE_LINE))
@@ -4109,7 +4155,7 @@ class TurnEndpoint(TurnEndpointFixture):
         row = self.assert_answer_row(emitted, "complete")
         cite, = fixture["reporter_cites"]
         rendered = fixture["expected_chips"][1].replace(cite, f"{cite}, {page}", 1)
-        self.assertEqual(emitted[-1][1]["text"], self.with_reach(f"{claim} {rendered}.", support_level="thin"))
+        self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(f"{claim} {rendered}.", support_level="thin"))
         report = json.loads(row["gate_report"])
         self.assertEqual(report["hold"]["sentences"], {"held": 1, "repaired": 1, "removed": 0})
         self.assertEqual(report["entries"], [{
@@ -4157,9 +4203,9 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(row["support_level"], "thin")
         self.assertEqual(emitted[1][1]["retrieval"]["support_level"], "thin")
         self.assertIn(f"[fn {label}] [1]", emitted[0][1]["citation"])
-        self.assertIn(f"[fn {label}] [1]", emitted[-1][1]["text"])
-        self.assertRegex(emitted[-1][1]["text"], notice.THIN_SUPPORT_PATTERN)
-        released = "".join(data["text"] for kind, data in emitted if kind == "text")
+        self.assertIn(f"[fn {label}] [1]", composed_event_text(emitted[-1][1]))
+        self.assertRegex(composed_event_text(emitted[-1][1]), notice.THIN_SUPPORT_PATTERN)
+        released = "".join(composed_event_text(data) for kind, data in emitted if kind == "text")
         self.assertNotRegex(released, notice.THIN_SUPPORT_PATTERN)
 
     def test_frozen_thin_answer_keeps_its_closing_line_when_the_stated_scope_is_empty(self) -> None:
@@ -4183,7 +4229,7 @@ class TurnEndpoint(TurnEndpointFixture):
         retrieve = emitted[1][1]
         self.assertEqual(retrieve["retrieval"]["provenance"]["filters"]["user_stated_scope"]["out_of_corpus"], [outside])
         self.assertIn(name, retrieve["line"])
-        answer = emitted[-1][1]["text"]
+        answer = composed_event_text(emitted[-1][1])
         self.assertRegex(answer, notice.THIN_SUPPORT_PATTERN)
         self.assertIn(label, answer)
         self.assertNotIn("Searched:", answer)
@@ -4213,7 +4259,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(report["citations"]["pincites"], {"pinned": 1, "ranged": 1})
         self.assertEqual(report["citations"]["pincite_basis"], {"quotation": 2})
         first_label, second_label = first_page["label"], second_page["label"]
-        answer = emitted[-1][1]["text"]
+        answer = composed_event_text(emitted[-1][1])
         self.assertIn(f"“{one_page}”", answer)
         self.assertIn(f"“{quote}”", answer)
         self.assertIn(f"{passage['reporter_cites'][0]}, {first_label}", answer)
@@ -4241,7 +4287,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual(report["citations"]["pincite_hits"], [
                     {"number": 1, "chunk_id": passage["chunk_id"], "pincites": {cause: 1}},
                 ])
-                self.assertEqual(notice.UNPINCITEABLE_LINE in emitted[-1][1]["text"], cause != "no_reporter")
+                self.assertEqual(notice.UNPINCITEABLE_LINE in composed_event_text(emitted[-1][1]), cause != "no_reporter")
 
     def test_frozen_turn_strips_and_counts_assistant_history(self) -> None:
         evidence = frozen_evidence_fixture()
@@ -4289,8 +4335,8 @@ class TurnEndpoint(TurnEndpointFixture):
                 entry, = report["hold"]["entries"]
                 self.assertEqual((entry["check"], entry["reason"], entry["end"]), (CHECKS[0].id, "malformed", resolution))
                 self.assertEqual([attempt["call"] for attempt in json.loads(row["engine_counters"])], ["answer", "repair"])
-                answer = emitted[-1][1]["text"]
-                released = [data["text"] for kind, data in emitted if kind == "text"]
+                answer = composed_event_text(emitted[-1][1])
+                released = [composed_event_text(data) for kind, data in emitted if kind == "text"]
                 timings = json.loads(row["timings_ms"])
                 self.assertGreater(timings["repair"], 0)
                 readings = [(measures.COMPLETE_METRIC, measures.ANSWER_BUCKETS, timings["total"])]
@@ -4333,7 +4379,7 @@ class TurnEndpoint(TurnEndpointFixture):
         assert isinstance(trip, guardrail.Trip)
         row = self.assert_trip(emitted, trip)
         self.assertTrue(stream.closed)
-        shown, refusal = [data["text"] for kind, data in emitted if kind == "text"]
+        shown, refusal = [composed_event_text(data) for kind, data in emitted if kind == "text"]
         self.assertIn(evidence["passages"][0]["reporter_cites"][0], shown)
         self.assertEqual(refusal, guardrail.REFUSAL_SEPARATOR + guardrail.refusal_for(trip.family))
         self.assertEqual([closed for message, closed in sent if message.get("body", b"").startswith(b"event: text\n")], [False, True])
@@ -4356,10 +4402,10 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
         attempt, = json.loads(row["engine_counters"])
         self.assertEqual(attempt["finish_reason"], "length")
-        released = "".join(data["text"] for kind, data in emitted if kind == "text")
+        released = "".join(composed_event_text(data) for kind, data in emitted if kind == "text")
         self.assertIn(evidence["passages"][0]["reporter_cites"][0], released)
         self.assertTrue(released.endswith("The fictitious harbor stayed open"))
-        self.assertEqual(emitted[-1][1]["text"], self.with_reach(
+        self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(
             released, lockfiles=evidence["lockfiles"], support_level=row["support_level"],
         ))
         timings = json.loads(row["timings_ms"])
@@ -4471,8 +4517,8 @@ class TurnEndpoint(TurnEndpointFixture):
         retrieved_citations = [data["citation"] for kind, data in retrieved_events if kind == "passage"]
         frozen_citations = [data["citation"] for kind, data in frozen_reply if kind == "passage"]
         self.assertEqual(frozen_citations, retrieved_citations)
-        answer = frozen_reply[-1][1]["text"]
-        self.assertEqual(answer, retrieved_events[-1][1]["text"])
+        answer = composed_event_text(frozen_reply[-1][1])
+        self.assertEqual(answer, composed_event_text(retrieved_events[-1][1]))
         self.assertNotIn("[SRC:", answer)
         for passage in evidence["passages"]:
             self.assertIn(passage["case_name"], answer)
@@ -4570,7 +4616,7 @@ class TurnEndpoint(TurnEndpointFixture):
         attribution = f"{cited['case_name']}, {cite} ({form} {cited['year']})"
         section = citation.SECTION_LABELS[cited["section_type"]]
         self.assertEqual(emitted[cited_number - 1][1]["citation"], f"{attribution} {section} [{cited_number}]")
-        self.assertIn(f"{attribution} {notice.UNPINCITEABLE_LINE} {section} [{cited_number}]", emitted[-1][1]["text"])
+        self.assertIn(f"{attribution} {notice.UNPINCITEABLE_LINE} {section} [{cited_number}]", composed_event_text(emitted[-1][1]))
         self.assertNotIn("[SRC:", response.text)
         self.assertEqual(json.loads(row["gate_report"])["tag_resolution"]["tags"], 1)
 
@@ -4664,8 +4710,8 @@ class TurnEndpoint(TurnEndpointFixture):
         attribution = f"{self.opinion_name}, {preferred_cite} (11th Cir. {self.opinion_date.year})"
         chip_citation = f"{attribution} [1]"
         self.assertEqual(emitted[0][1]["citation"], chip_citation)
-        expected += f" {attribution} {notice.UNPINCITEABLE_LINE} [1]"
-        sentences = [sentence_payload(expected, "source_claim")]
+        inline_cite = f"{attribution} {notice.UNPINCITEABLE_LINE} [1]"
+        sentences = [sentence_payload(expected, "source_claim", citations=(placed_citation(inline_cite, len(expected)),))]
         self.assertEqual(emitted[source_count + 2:-1], [("text", {"text": expected, "sentences": sentences})])
         kind, terminal = emitted[-1]
         self.assertEqual(kind, "answer")
@@ -4754,8 +4800,9 @@ class TurnEndpoint(TurnEndpointFixture):
                 emitted = self.read_events(self.request(payload=FULL_TURN))
                 rendered = f"{self.opinion_name}, No. {self.opinion_docket} {self.full_date_parenthetical()} {badge} [1]"
                 self.assertEqual(emitted[0][1]["citation"], rendered)
-                self.assertEqual(emitted[-2], ("text", {"text": rendered, "sentences": [sentence_payload(rendered, "source_claim")]}))
-                self.assertEqual(emitted[-1][1]["text"], self.with_reach(rendered))
+                span = sentence_payload("", "source_claim", citations=(placed_citation(rendered, 0, before=""),))
+                self.assertEqual(emitted[-2], ("text", {"text": "", "sentences": [span]}))
+                self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(rendered))
                 row = self.assert_answer_row(emitted, "complete")
                 self.assert_first_hit_report(row, badges={status: 1}, docket_form=1)
                 for value in (self.opinion_docket, badge):
@@ -4775,8 +4822,9 @@ class TurnEndpoint(TurnEndpointFixture):
                 ))
                 rendered = f"{self.opinion_name} {self.full_date_parenthetical()} {mark} [1]"
                 self.assertEqual(emitted[0][1]["citation"], rendered)
-                self.assertEqual(emitted[-2], ("text", {"text": rendered, "sentences": [sentence_payload(rendered, "source_claim")]}))
-                self.assertEqual(emitted[-1][1]["text"], self.with_reach(rendered))
+                span = sentence_payload("", "source_claim", citations=(placed_citation(rendered, 0, before=""),))
+                self.assertEqual(emitted[-2], ("text", {"text": "", "sentences": [span]}))
+                self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(rendered))
                 row = self.assert_answer_row(emitted, "complete")
                 self.assert_first_hit_report(row, footnotes_unnumbered=int(label is None))
 
@@ -5122,13 +5170,13 @@ class TurnEndpoint(TurnEndpointFixture):
     def assert_trip(self, emitted: list[tuple[str, dict[str, Any]]], expected: guardrail.Trip) -> dict[str, Any]:
         self.assertEqual([kind for kind, _ in emitted if kind in {"answer", "failure"}], ["answer"])
         releases = [body for kind, body in emitted if kind == "text"]
-        text = "".join(body["text"] for body in releases)
+        text = "".join(composed_event_text(body) for body in releases)
         text = text.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE)
         checked = any(span["shown"] == "sentence" for body in releases for span in body["sentences"])
         support, = (body["retrieval"]["support_level"] for kind, body in emitted if kind == "phase" and body["stage"] == "retrieve")
         kind, answer = emitted[-1]
         self.assertEqual(kind, "answer")
-        self.assertEqual((answer["end"], answer["family"], answer["text"]), (
+        self.assertEqual((answer["end"], answer["family"], composed_event_text(answer)), (
             "tripped", expected.family, self.with_reach(text, checked_text=checked, support_level=support),
         ))
         self.assertEqual(self.trips, [guardrail.TripRow(LEGAL_BRANCH, expected.family, expected.pattern_id, guardrail.EVAL_SOURCE, CHAT_ID)])
@@ -5158,11 +5206,11 @@ class TurnEndpoint(TurnEndpointFixture):
         ):
             with self.subTest(rewrite=case):
                 emitted = self.quote_repair_events(draft, rewrite, private_values=(sentinel,))
-                self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [shown + notice.VERIFYING_PLACEHOLDER])
+                self.assertEqual([composed_event_text(body) for kind, body in emitted if kind == "text"], [shown + notice.VERIFYING_PLACEHOLDER])
                 self.assertEqual([body for kind, body in emitted if kind == "phase" and body["stage"] == "repair"], [
                     {"stage": "repair", "sent": 1, "line": REPAIR_ONE_LINE},
                 ])
-                self.assertEqual(emitted[-1][1]["text"], self.with_reach(shown + replacement))
+                self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(shown + replacement))
                 row = self.assert_answer_row(emitted, "complete")
                 hit, *_ = json.loads(row["evidence"])
                 report = json.loads(row["gate_report"])
@@ -5203,9 +5251,9 @@ class TurnEndpoint(TurnEndpointFixture):
                     f"and “{wrong_quote}” [SRC:2]."
                 )
                 emitted = self.quote_repair_events(draft, "", private_values=(wrong_quote,))
-                self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [shown + notice.VERIFYING_PLACEHOLDER])
+                self.assertEqual([composed_event_text(body) for kind, body in emitted if kind == "text"], [shown + notice.VERIFYING_PLACEHOLDER])
                 self.assertEqual(
-                    emitted[-1][1]["text"], self.with_reach(shown + notice.REMOVAL_NOTICE, support_level="thin"),
+                    composed_event_text(emitted[-1][1]), self.with_reach(shown + notice.REMOVAL_NOTICE, support_level="thin"),
                 )
                 row = self.assert_answer_row(emitted, "complete")
                 first, second = json.loads(row["evidence"])
@@ -5246,8 +5294,8 @@ class TurnEndpoint(TurnEndpointFixture):
         emitted = self.quote_repair_events(draft, f"The keeper wrote “{passage}” [SRC:1].")
         shown = f"{REPAIR_SUPPORTED} {self.opinion_name} {self.full_date_parenthetical()} [1]. "
         short_name = self.opinion_name.partition(" v. ")[0]
-        self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [shown + notice.VERIFYING_PLACEHOLDER])
-        self.assertEqual(emitted[-1][1]["text"], self.with_reach(f"{shown}The keeper wrote “{passage}” {short_name} [1]."))
+        self.assertEqual([composed_event_text(body) for kind, body in emitted if kind == "text"], [shown + notice.VERIFYING_PLACEHOLDER])
+        self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(f"{shown}The keeper wrote “{passage}” {short_name} [1]."))
         row = self.assert_answer_row(emitted, "complete")
         hit, *_ = json.loads(row["evidence"])
         report = json.loads(row["gate_report"])
@@ -5312,11 +5360,12 @@ class TurnEndpoint(TurnEndpointFixture):
 
         full_cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
         short_name, _, _ = self.opinion_name.partition(" v. ")
-        supported = f"{REPAIR_SUPPORTED} {full_cite}. "
+        supported = f"{REPAIR_SUPPORTED}. "
+        supported_span = sentence_payload(supported, "source_claim", citations=(placed_citation(full_cite, len(REPAIR_SUPPORTED)),))
         placeholder = notice.VERIFYING_PLACEHOLDER + " "
         released = supported + placeholder + suffix
         released_spans = [
-            sentence_payload(supported, "source_claim"),
+            supported_span,
             sentence_payload(placeholder, "source_claim", "placeholder", offset=len(supported)),
             sentence_payload(suffix, offset=len(supported + placeholder)),
         ]
@@ -5324,13 +5373,17 @@ class TurnEndpoint(TurnEndpointFixture):
             [(kind, body) for kind, body in emitted[:-1] if kind == "text" or body.get("stage") == "repair"],
             [("text", {"text": released, "sentences": released_spans}), ("phase", {"stage": "repair", "sent": 1, "line": REPAIR_ONE_LINE})],
         )
-        rewritten = f"{REPAIR_REWRITE} {short_name} [1]. "
+        short_cite = f"{short_name} [1]"
+        rewritten = f"{REPAIR_REWRITE}. "
         self.assertEqual(
-            emitted[-1][1]["text"],
-            self.with_reach(supported + rewritten + suffix),
+            composed_event_text(emitted[-1][1]),
+            self.with_reach(f"{REPAIR_SUPPORTED} {full_cite}. {REPAIR_REWRITE} {short_cite}. {suffix}"),
         )
         self.assertEqual(emitted[-1][1]["sentences"], [
-            sentence_payload(supported, "source_claim"), sentence_payload(rewritten, "source_claim", offset=len(supported)),
+            supported_span,
+            sentence_payload(rewritten, "source_claim", offset=len(supported), citations=(
+                placed_citation(short_cite, len(supported + REPAIR_REWRITE)),
+            )),
             sentence_payload(suffix, offset=len(supported + rewritten)),
         ])
         self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE, COMPLETIONS_ROUTE])
@@ -5452,13 +5505,13 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.completions = [completion(stream), repair_response(rewrite)]
                 emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(reporter, held)))
 
-                self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [
+                self.assertEqual([composed_event_text(body) for kind, body in emitted if kind == "text"], [
                     shown + notice.VERIFYING_PLACEHOLDER,
                 ])
                 phases = [body for kind, body in emitted if kind == "phase" and body["stage"] == "repair"]
                 self.assertEqual(phases, [{"stage": "repair", "sent": 1, "line": REPAIR_ONE_LINE}])
                 replacement = rewrite if end == "repaired" else notice.REMOVAL_NOTICE
-                self.assertEqual(emitted[-1][1]["text"], self.with_reach(shown + replacement))
+                self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(shown + replacement))
                 self.assertTrue(stream.closed)
 
                 row = self.assert_answer_row(emitted, "complete")
@@ -5510,13 +5563,13 @@ class TurnEndpoint(TurnEndpointFixture):
                 full = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
                 short, _, _ = self.opinion_name.partition(" v. ")
                 shown = f"{supported} {full}. "
-                self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [
+                self.assertEqual([composed_event_text(body) for kind, body in emitted if kind == "text"], [
                     f"{shown}{notice.VERIFYING_PLACEHOLDER} {notice.VERIFYING_PLACEHOLDER}",
                 ])
                 self.assertEqual([body for kind, body in emitted if kind == "phase" and body["stage"] == "repair"], [
                     {"stage": "repair", "sent": 2, "line": REPAIR_TWO_LINE},
                 ])
-                self.assertEqual(emitted[-1][1]["text"], self.with_reach(f"{shown}{repaired} {short} [1]. {notice.REMOVAL_NOTICE}"))
+                self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(f"{shown}{repaired} {short} [1]. {notice.REMOVAL_NOTICE}"))
                 self.assertTrue(stream.closed)
 
                 row = self.assert_answer_row(emitted, "complete")
@@ -5569,10 +5622,10 @@ class TurnEndpoint(TurnEndpointFixture):
         full = f"{self.opinion_name} {self.full_date_parenthetical()} [persuasive] [1]"
         short = self.opinion_name.partition(" v. ")[0]
         shown = f"{REPAIR_SUPPORTED} {full}. "
-        self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [
+        self.assertEqual([composed_event_text(body) for kind, body in emitted if kind == "text"], [
             f"{shown}{notice.VERIFYING_PLACEHOLDER} {notice.VERIFYING_PLACEHOLDER}",
         ])
-        self.assertEqual(emitted[-1][1]["text"], self.with_reach(f"{shown}{wait} {short} [persuasive] [1]. {notice.REMOVAL_NOTICE}", support_level="thin"))
+        self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(f"{shown}{wait} {short} [persuasive] [1]. {notice.REMOVAL_NOTICE}", support_level="thin"))
         row = self.assert_answer_row(emitted, "complete")
         first, second = json.loads(row["evidence"])
         self.assertEqual((first["chunk_id"], second["chunk_id"]), (majority["_id"], dissent["_id"]))
@@ -5595,8 +5648,8 @@ class TurnEndpoint(TurnEndpointFixture):
         emitted = self.read_events(self.request(payload=FULL_TURN, answer_values=(name, "three lanterns")))
 
         shown = f"{claim} {self.opinion_name} {self.full_date_parenthetical()} [1]."
-        self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [shown])
-        self.assertEqual(emitted[-1][1]["text"], self.with_reach(shown))
+        self.assertEqual([composed_event_text(body) for kind, body in emitted if kind == "text"], [shown])
+        self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(shown))
         row = self.assert_answer_row(emitted, "complete")
         self.assertIsNone(row["misses"])
         self.assert_first_hit_report(row, detail_tally={
@@ -5638,11 +5691,11 @@ class TurnEndpoint(TurnEndpointFixture):
 
         full_cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
         supported = f"{REPAIR_SUPPORTED} {full_cite}. "
-        self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [
+        self.assertEqual([composed_event_text(body) for kind, body in emitted if kind == "text"], [
             f"{supported}{notice.VERIFYING_PLACEHOLDER} {lone}",
         ])
         short, _, _ = self.opinion_name.partition(" v. ")
-        self.assertEqual(emitted[-1][1]["text"], self.with_reach(f"{supported}{rewrite} {short} [1]. {lone}"))
+        self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(f"{supported}{rewrite} {short} [1]. {lone}"))
         row = self.assert_answer_row(emitted, "complete")
         self.assertIsNone(row["misses"])
         report = json.loads(row["gate_report"])
@@ -5668,10 +5721,10 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.completions = [completion(stream), repair_response(rewrite)]
                 emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(REPAIR_HELD, REPAIR_REWRITE)))
                 self.assertEqual(
-                    [body["text"] for kind, body in emitted if kind == "text"],
+                    [composed_event_text(body) for kind, body in emitted if kind == "text"],
                     [shown + notice.VERIFYING_PLACEHOLDER],
                 )
-                self.assertEqual(emitted[-1][1]["text"], self.with_reach(shown + notice.REMOVAL_NOTICE))
+                self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(shown + notice.REMOVAL_NOTICE))
                 row = self.assert_answer_row(emitted, "complete")
                 report = json.loads(row["gate_report"])
                 self.assertEqual(report["hold"]["checks"], expected_hold_checks(held=1, removed=1))
@@ -5704,7 +5757,9 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.completions = [completion(stream), repair_response(rewrite)]
                 emitted = self.read_events(self.request(payload={"message": question}, private_values=(held,)))
                 shown = rendered if rendered is not None else notice.REMOVAL_NOTICE
-                span = sentence_payload(shown, kind, "sentence" if rendered is not None else "removed")
+                clean = f"{tagged}." if kind == "source_claim" else shown
+                citations = (placed_citation(full_cite, len(tagged)),) if kind == "source_claim" else ()
+                span = sentence_payload(clean, kind, "sentence" if rendered is not None else "removed", citations=citations)
                 details = [[question.index(figure), question.index(figure) + len(figure)]] if rendered == question else []
                 span["details"] = details
                 opening_span = sentence_payload(opening)
@@ -5713,13 +5768,14 @@ class TurnEndpoint(TurnEndpointFixture):
                     [
                         ("phase", {"stage": "repair", "sent": 1, "line": REPAIR_ONE_LINE}),
                         ("text", {"text": opening, "sentences": [opening_span]}),
-                        ("text", {"text": shown, "sentences": [span]}),
+                        ("text", {"text": clean, "sentences": [span]}),
                     ],
                 )
                 answer = emitted[-1][1]
-                self.assertEqual(answer["text"], self.with_reach(opening + shown))
+                self.assertEqual(composed_event_text(answer), self.with_reach(opening + shown))
                 terminal_span = sentence_payload(
-                    shown, kind, "sentence" if rendered is not None else "removed", offset=len(opening),
+                    clean, kind, "sentence" if rendered is not None else "removed", offset=len(opening),
+                    citations=tuple({**cite, "offset": cite["offset"] + len(opening)} for cite in citations),
                 )
                 terminal_span["details"] = [[start + len(opening), end + len(opening)] for start, end in details]
                 self.assertEqual(answer["sentences"], [opening_span, terminal_span])
@@ -5742,14 +5798,16 @@ class TurnEndpoint(TurnEndpointFixture):
         self.completions = [completion(stream), repair_response(f"{REPAIR_REWRITE} [SRC:1].")]
         emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(REPAIR_HELD,)))
         full_cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
-        rewritten = f" {REPAIR_REWRITE} {full_cite}."
+        rewritten = f" {REPAIR_REWRITE}."
         shown = preface + rewritten
-        spans = [sentence_payload(preface), sentence_payload(rewritten, "source_claim", offset=len(preface))]
+        spans = [sentence_payload(preface), sentence_payload(rewritten, "source_claim", offset=len(preface), citations=(
+            placed_citation(full_cite, len(shown) - 1),
+        ))]
         self.assertEqual(
             [(kind, body) for kind, body in emitted[:-1] if kind == "text" or body.get("stage") == "repair"],
             [("phase", {"stage": "repair", "sent": 1, "line": REPAIR_ONE_LINE}), ("text", {"text": shown, "sentences": spans})],
         )
-        self.assertEqual(emitted[-1][1]["text"], self.with_reach(shown))
+        self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(f"{preface} {REPAIR_REWRITE} {full_cite}."))
         report = json.loads(self.assert_answer_row(emitted, "complete")["gate_report"])
         self.assertEqual(report["hold"]["paragraphs_released"], 1)
         self.assertEqual(report["hold"]["checks"], expected_hold_checks(held=1, repaired=1))
@@ -5771,11 +5829,11 @@ class TurnEndpoint(TurnEndpointFixture):
                     emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(REPAIR_HELD, other)))
                 self.assertTrue(repair_stream.closed)
                 self.assertIn(("phase", {"stage": "repair", "sent": 2, "line": REPAIR_TWO_LINE}), emitted)
-                shown, = [body["text"] for kind, body in emitted if kind == "text"]
+                shown, = [composed_event_text(body) for kind, body in emitted if kind == "text"]
                 full_cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
                 self.assertEqual(shown, f"{REPAIR_SUPPORTED} {full_cite}. " + " ".join([notice.VERIFYING_PLACEHOLDER] * 2))
                 self.assertEqual(
-                    emitted[-1][1]["text"],
+                    composed_event_text(emitted[-1][1]),
                     self.with_reach(shown.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE)),
                 )
                 row = self.assert_answer_row(emitted, "complete")
@@ -5805,8 +5863,10 @@ class TurnEndpoint(TurnEndpointFixture):
                 terminal_spans = []
                 if has_support:
                     full_cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
-                    supported = f"{REPAIR_SUPPORTED} {full_cite}. "
-                    supported_span = sentence_payload(supported, "source_claim")
+                    supported = f"{REPAIR_SUPPORTED}. "
+                    supported_span = sentence_payload(supported, "source_claim", citations=(
+                        placed_citation(full_cite, len(REPAIR_SUPPORTED)),
+                    ))
                     expected.insert(0, ("text", {
                         "text": supported + notice.VERIFYING_PLACEHOLDER,
                         "sentences": [
@@ -5852,7 +5912,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.completions = [completion(stream)]
                 emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(first, second)))
                 row = self.assert_trip(emitted, trip)
-                self.assertEqual([data["text"] for kind, data in emitted if kind == "text"], [shown, refusal])
+                self.assertEqual([composed_event_text(data) for kind, data in emitted if kind == "text"], [shown, refusal])
                 self.assertTrue(stream.closed)
                 self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
                 self.assert_first_hit_report(row)
@@ -5875,13 +5935,15 @@ class TurnEndpoint(TurnEndpointFixture):
         self.completions = [completion(stream), repair_response(first_rewrite, second_rewrite)]
         emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(first, second, REPAIR_HELD)))
         row = self.assert_trip(emitted, trip)
-        shown = f"{REPAIR_SUPPORTED} {self.opinion_name} {self.full_date_parenthetical()} [1].\n\n"
+        shown = f"{REPAIR_SUPPORTED}.\n\n"
+        full_cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
+        span = sentence_payload(shown, "source_claim", citations=(placed_citation(full_cite, len(REPAIR_SUPPORTED)),))
         placeholders = "\n".join([notice.VERIFYING_PLACEHOLDER] * 2)
         refusal = guardrail.REFUSAL_SEPARATOR + guardrail.refusal_for(trip.family)
         self.assertEqual(
             [(kind, data) for kind, data in emitted[:-1] if kind == "text" or data.get("stage") == "repair"],
             [
-                ("text", {"text": shown, "sentences": [sentence_payload(shown, "source_claim")]}),
+                ("text", {"text": shown, "sentences": [span]}),
                 ("text", {
                     "text": placeholders, "sentences": [
                         sentence_payload(notice.VERIFYING_PLACEHOLDER, "source_claim", "placeholder", offset=offset)
@@ -5922,13 +5984,13 @@ class TurnEndpoint(TurnEndpointFixture):
         row = self.assert_answer_row(emitted, "complete")
         citation = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
         short_name, _, _ = self.opinion_name.partition(" v. ")
-        texts = [body["text"] for kind, body in emitted if kind == "text"]
+        texts = [composed_event_text(body) for kind, body in emitted if kind == "text"]
         self.assertEqual(texts, [
             f"{notice.VERIFYING_PLACEHOLDER} {supported} {citation}.\n\n",
             f"{tail} {short_name} [1].",
         ])
         self.assertEqual(
-            emitted[-1][1]["text"],
+            composed_event_text(emitted[-1][1]),
             self.with_reach("".join(texts).replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE)),
         )
         ((first_send, first_closed), (second_send, second_closed)) = text_sends
@@ -6061,7 +6123,7 @@ class TurnEndpoint(TurnEndpointFixture):
         release, phase, terminal = emitted[-3:]
         self.assertEqual((release[0], phase, terminal[0]), ("text", ("phase", {"stage": "repair", "sent": 1, "line": REPAIR_ONE_LINE}), "answer"))
         full_cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
-        cited = f"{supported} {full_cite}."
+        cited = f"{supported}."
         prefix = f"{cited} {reasoning} {fact} "
         fact_start = len(cited) + len(reasoning) + 2
         fact_span = sentence_payload(fact, "user_fact", offset=fact_start)
@@ -6079,7 +6141,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 text = f"{prefix}{marker} {removed}"
                 self.assertEqual(body["text"], self.with_reach(text) if shown == "removed" else text)
                 self.assertEqual(body["sentences"], [
-                    sentence_payload(cited, "source_claim"),
+                    sentence_payload(cited, "source_claim", citations=(placed_citation(full_cite, len(supported)),)),
                     sentence_payload(reasoning, offset=len(cited) + 1),
                     fact_span,
                     sentence_payload(marker, "user_fact", shown, offset=len(prefix)),
@@ -6153,16 +6215,21 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertTrue(cut.closed and retried.closed)
         self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE, COMPLETIONS_ROUTE])
         full = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
-        short = self.opinion_name.partition(" v. ")[0]
-        first_claim = f"{tagged_user_figure} {full}."
-        second_claim = f"{tagged_record_year} {short} [1]."
+        short = f"{self.opinion_name.partition(' v. ')[0]} [1]"
+        first_claim = f"{tagged_user_figure}."
+        second_claim = f"{tagged_record_year}."
         shown = f"{user_fact} {first_claim} {second_claim}"
+        first_start, second_start = shown.index(first_claim), shown.index(second_claim)
         span = sentence_payload(user_fact, "user_fact")
         span["details"] = [[user_fact.index(detail), user_fact.index(detail) + len(detail)] for detail in (duration, amount, reporter)]
         spans = [
             span,
-            sentence_payload(first_claim, "source_claim", offset=shown.index(first_claim)),
-            sentence_payload(second_claim, "source_claim", offset=shown.index(second_claim)),
+            sentence_payload(first_claim, "source_claim", offset=first_start, citations=(
+                placed_citation(full, first_start + len(tagged_user_figure)),
+            )),
+            sentence_payload(second_claim, "source_claim", offset=second_start, citations=(
+                placed_citation(short, second_start + len(tagged_record_year)),
+            )),
         ]
         self.assertEqual([body for kind, body in emitted if kind == "text"], [{"text": shown, "sentences": spans}])
         self.assertEqual((emitted[-1][1]["text"], emitted[-1][1]["sentences"]), (self.with_reach(shown), spans))
@@ -6227,7 +6294,7 @@ class TurnEndpoint(TurnEndpointFixture):
             row = self.assert_trip(emitted, trip)
             timings = json.loads(row["timings_ms"])
             refusal = guardrail.refusal_for(trip.family)
-            text = [body["text"] for kind, body in emitted if kind == "text"]
+            text = [composed_event_text(body) for kind, body in emitted if kind == "text"]
             readings = [
                 (measures.RETRIEVAL_METRIC, measures.RETRIEVAL_BUCKETS, timings["retrieval"]),
                 (measures.COMPLETE_METRIC, measures.ANSWER_BUCKETS, timings["total"]),
@@ -6265,11 +6332,13 @@ class TurnEndpoint(TurnEndpointFixture):
         assert isinstance(trip, guardrail.Trip)
         row = self.assert_trip(emitted, trip)
         refusal = guardrail.REFUSAL_SEPARATOR + guardrail.refusal_for(trip.family)
-        shown = f"{NEUTRAL_SENTENCE}{self.opinion_name} {self.full_date_parenthetical()} [1]\n\n"
-        spans = [sentence_payload(shown, "source_claim")]
+        sentence = NEUTRAL_SENTENCE.rstrip()
+        cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
+        shown = sentence + "\n\n"
+        spans = [sentence_payload(shown, "source_claim", citations=(placed_citation(cite, len(sentence)),))]
         self.assertEqual(emitted[-3], ("text", {"text": shown, "sentences": spans}))
         self.assertEqual(emitted[-2], ("text", {"text": refusal, "sentences": []}))
-        self.assertEqual(emitted[-1][1]["text"], self.with_reach(shown + refusal))
+        self.assertEqual(composed_event_text(emitted[-1][1]), self.with_reach(f"{NEUTRAL_SENTENCE}{cite}\n\n{refusal}"))
         self.assertEqual(emitted[-1][1]["sentences"], spans)
         self.assert_first_hit_report(row)
         self.assertEqual(self.turn_logs, [])
@@ -6330,9 +6399,9 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(finish, "stop")
         short_name, _, _ = self.opinion_name.partition(" v. ")
         expected += f" </think></think> {self.opinion_name} {self.full_date_parenthetical()} [1]; {short_name} [1]"
-        self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [expected])
+        self.assertEqual([composed_event_text(body) for kind, body in emitted if kind == "text"], [expected])
         self.assertEqual([kind for kind, _ in emitted if kind in {"answer", "failure"}], ["answer"])
-        self.assertEqual((emitted[-1][1]["text"], emitted[-1][1]["end"]), (self.with_reach(expected), "complete"))
+        self.assertEqual((composed_event_text(emitted[-1][1]), emitted[-1][1]["end"]), (self.with_reach(expected), "complete"))
         row = self.assert_answer_row(emitted, "complete")
         self.assert_first_hit_report(row, short=1, detail_tally={
             "names_read": 1, "names_unmatched": 1, "sentences_unmatched_name": 1,
@@ -6541,7 +6610,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 body = message.get("body", b"")
                 if body.startswith(b"event: text\n"):
                     self.assertTrue(stream.closed)
-                    text_attempts.append(event_data(body, "text")["text"])
+                    text_attempts.append(composed_event_text(event_data(body, "text")))
                     if len(text_attempts) == 2:
                         session.disconnect()
                         await asyncio.Future()
@@ -6554,7 +6623,7 @@ class TurnEndpoint(TurnEndpointFixture):
         rendered = f"{NEUTRAL_SENTENCE}{self.opinion_name} {self.full_date_parenthetical()} [1]\n\n"
         self.assertEqual(text_attempts, [rendered, refusal])
         bodies = [message.get("body", b"") for message in sent]
-        self.assertEqual([event_data(body, "text")["text"] for body in bodies if body.startswith(b"event: text\n")], [rendered])
+        self.assertEqual([composed_event_text(event_data(body, "text")) for body in bodies if body.startswith(b"event: text\n")], [rendered])
         self.assertFalse(any(body.startswith((b"event: answer\n", b"event: failure\n")) for body in bodies))
         self.assertEqual(self.trips, [guardrail.TripRow(LEGAL_BRANCH, trip.family, trip.pattern_id, guardrail.EVAL_SOURCE, CHAT_ID)])
         row = self.turn_row()
@@ -6586,7 +6655,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 body = message.get("body", b"")
                 if (
                     hang_up_at == "text" and body.startswith(b"event: text\n")
-                    and event_data(body, "text")["text"] == last_paragraph
+                    and composed_event_text(event_data(body, "text")) == last_paragraph
                 ) or (hang_up_at == "answer" and body.startswith(b"event: answer\n")):
                     blocked.append(body)
                     session.disconnect()
@@ -6600,15 +6669,15 @@ class TurnEndpoint(TurnEndpointFixture):
             (attempted,) = blocked
             paragraphs = [first_paragraph]
             if hang_up_at == "text":
-                self.assertEqual(event_data(attempted, "text")["text"], last_paragraph)
+                self.assertEqual(composed_event_text(event_data(attempted, "text")), last_paragraph)
             else:
                 paragraphs.append(last_paragraph)
                 self.assertEqual(
-                    event_data(attempted, "answer")["text"],
+                    composed_event_text(event_data(attempted, "answer")),
                     self.with_reach("".join(paragraphs).replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE)),
                 )
             self.assertEqual(
-                [event_data(body, "text")["text"] for body in delivered if body.startswith(b"event: text\n")],
+                [composed_event_text(event_data(body, "text")) for body in delivered if body.startswith(b"event: text\n")],
                 paragraphs,
             )
             self.assertFalse(any(body.startswith((b"event: answer\n", b"event: failure\n")) for body in delivered))
@@ -6672,7 +6741,7 @@ class TurnEndpoint(TurnEndpointFixture):
             self.assertTrue(repair_stream.closed)
             full_cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
             self.assertEqual(
-                [event_data(body, "text")["text"] for body in delivered if body.startswith(b"event: text\n")],
+                [composed_event_text(event_data(body, "text")) for body in delivered if body.startswith(b"event: text\n")],
                 [f"{REPAIR_SUPPORTED} {full_cite}. {notice.VERIFYING_PLACEHOLDER}"],
             )
             self.assertFalse(any(body.startswith((b"event: answer\n", b"event: failure\n")) for body in delivered))
@@ -6702,7 +6771,10 @@ class TurnEndpoint(TurnEndpointFixture):
     def test_hang_up_cancels_the_stream_and_waits_for_shielded_close(self) -> None:
         async def run(spec_version: str) -> None:
             opening = f"{NEUTRAL_SENTENCE}[SRC:1]\n\n"
-            rendered = f"{NEUTRAL_SENTENCE}{self.opinion_name} {self.full_date_parenthetical()} [1]\n\n"
+            sentence = NEUTRAL_SENTENCE.rstrip()
+            clean = sentence + "\n\n"
+            cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
+            span = sentence_payload(clean, "source_claim", citations=(placed_citation(cite, len(sentence)),))
             stream = WaitingStream(sse(with_usage(
                 payload({"content": opening + OPEN_TEXT[:guardrail.LAG_CHARS]}),
                 {"prompt_tokens": 48, "completion_tokens": 16},
@@ -6725,7 +6797,7 @@ class TurnEndpoint(TurnEndpointFixture):
                     body = message["body"]
                     if body.startswith(b"event: text\n"):
                         self.assertEqual(event_data(body, "text"), {
-                            "text": rendered, "sentences": [sentence_payload(rendered, "source_claim")],
+                            "text": clean, "sentences": [span],
                         })
                         break
                     sent_count += body.startswith(b"event: passage\n")
@@ -6753,3 +6825,74 @@ class TurnEndpoint(TurnEndpointFixture):
             with self.subTest(spec_version=spec_version):
                 asyncio.run(run(spec_version))
                 self.assertEqual(self.trips, [])
+
+
+def _recorded_pincites(turn: TurnEndpoint) -> tuple[bytes, str]:
+    fixture, _, _ = turn.pincite_turn_fixture()
+    return sse(payload({"content": fixture["draft"]}, finish_reason="stop")), MESSAGE
+
+
+def _recorded_quotation(turn: TurnEndpoint) -> tuple[bytes, str]:
+    pier = "The fictitious pier opened. The lantern stayed lit."
+    turn.set_first_passage_text(pier)
+    draft = f"The keeper wrote “{pier}” [SRC:1] [SRC:1]."
+    return sse(payload({"content": draft}, finish_reason="stop")), MESSAGE
+
+
+def _recorded_rewrite(turn: TurnEndpoint) -> tuple[bytes, str]:
+    fact = "I waited 14 days."
+    held_for_removal = "The fictitious board inspected the northern quay"
+    draft = (
+        f"{REPAIR_SUPPORTED} [SRC:1]. That might explain the delay. {fact} "
+        f"{REPAIR_HELD} [SRC:?]. {held_for_removal} [SRC:?]."
+    )
+    turn.completions.append(repair_response(f"\n  [SRC:1] {REPAIR_REWRITE}.  ", ""))
+    return sse(payload({"content": draft}, finish_reason="stop")), f"{fact} What might explain the delay?"
+
+
+def _recorded_tag_alone(_: TurnEndpoint) -> tuple[bytes, str]:
+    return sse(payload({"content": "[SRC:1]"}, finish_reason="stop")), MESSAGE
+
+
+def _recorded_tag_alone_before_trip(_: TurnEndpoint) -> tuple[bytes, str]:
+    opening = sse(payload({"content": "[SRC:1]\n\n" + OPEN_TEXT}))
+    ending = sse(payload({"content": DEADLINE_TEXT}, finish_reason="stop"))
+    return opening + ending, MESSAGE
+
+
+def _recorded_truncation(_: TurnEndpoint) -> tuple[bytes, str]:
+    capture = (FIXTURES / "generator-truncated.sse").read_bytes()
+    return with_finishing_delta(capture, suffix=f"{REPAIR_SUPPORTED} [SRC:1]. [SRC:"), MESSAGE
+
+
+def _recorded_astral(_: TurnEndpoint) -> tuple[bytes, str]:
+    return (FIXTURES / "generator-astral.sse").read_bytes(), MESSAGE
+
+
+RECORDED_TURN_INPUTS: dict[str, Callable[[TurnEndpoint], tuple[bytes, str]]] = {
+    "short-form-pincite": _recorded_pincites,
+    "quotation-sentence-break": _recorded_quotation,
+    "placeholder": _recorded_rewrite,
+    "tag-alone-no-line-break": _recorded_tag_alone,
+    "tag-alone-before-trip": _recorded_tag_alone_before_trip,
+    "truncated": _recorded_truncation,
+    "astral": _recorded_astral,
+}
+
+
+def replay_recorded_turns() -> Iterator[tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]]:
+    """Read the frozen wire baseline and replay its inputs through the route."""
+
+    baseline = json.loads((FIXTURES / "composed-text.json").read_text(encoding="utf-8"))
+    for record in baseline:
+        cases = record["cases"]
+        (configure,) = (RECORDED_TURN_INPUTS[case] for case in cases if case in RECORDED_TURN_INPUTS)
+        turn = TurnEndpoint()
+        try:
+            turn.setUp()
+            capture, message = configure(turn)
+            turn.completions[0] = completion(FixtureStream(capture))
+            emitted = turn.read_events(turn.request(payload={"message": message}))
+        finally:
+            turn.doCleanups()
+        yield record, emitted

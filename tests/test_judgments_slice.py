@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import patch
 
 from test_evaluation_assessments import FIXTURE_MODEL, FIXTURE_PROMPT
+from test_evaluation_baselines import LABEL_CASES
 from test_evaluation_record import read_psql_set
 from test_evaluation_run import (
     EVALUATION,
@@ -1027,7 +1028,11 @@ class ResearchRunner(unittest.TestCase):
         assert profile is not None
         coordinates_by_chunk = dict(zip((entry["chunk_id"] for entry in self.pool), self.ranked, strict=True))
         self.assertGreater(len(coordinates_by_chunk), HOLE_DEPTH)
-        for stack_name, baseline in product((PRODUCTION_STACK, CI_STACK), (None, *baselines.BASELINES)):
+        plan_off_words = ("off", "plan-off")
+        self.assertEqual(
+            len(plan_off_words), sum(overrides["query_plan"] == "off" for overrides in baselines.BASELINES.values()),
+        )
+        for stack_name, baseline in product((PRODUCTION_STACK, CI_STACK), (None, *plan_off_words)):
             with self.subTest(stack=stack_name, baseline=baseline):
                 self.host.calls.clear()
                 self.events.clear()
@@ -1133,6 +1138,24 @@ class ResearchRunner(unittest.TestCase):
                 self.assertNotIn(SENTINEL, stdout)
                 self.assertFalse(any(argv[0] == "git" for argv, _ in self.host.calls))
 
+    def test_research_head_names_the_word_and_override_keys(self) -> None:
+        case_id = self.ids[0]
+        loaded = replace(self.loaded, slices={"judgments": (case_id,)})
+        for baseline, overrides, label in LABEL_CASES:
+            with self.subTest(baseline=baseline, overrides=overrides):
+                baseline_overrides = {} if baseline is None else baselines.BASELINES[baseline]
+                turn_overrides = {**baseline_overrides, **overrides} or None
+                reply = turn_pool_reply(turn_overrides)
+                expected_hash = reply["retrieval_config_hash"]
+                context = replace(
+                    self.context, baseline=baseline, override_keys=tuple(overrides),
+                    turn_overrides=turn_overrides, expected_config_hash=expected_hash,
+                )
+                result = self._run(loaded, context, {case_id: envelope(reply, HTTPStatus.OK)})
+                self.assertTrue(result.verdict, result.report)
+                head = result.report.splitlines()[0]
+                self.assertEqual(head.partition(f", config hash {expected_hash}, ")[2], label)
+
     def test_turn_and_file_share_figures_and_assessments_in_rank_order(self) -> None:
         first, second, unsigned = self.ids[:3]
         loaded = replace(
@@ -1152,12 +1175,12 @@ class ResearchRunner(unittest.TestCase):
             [list(entry) for entry in self.ranked[:HOLE_DEPTH]], [],
         ])
         empty = {**self.reply, "pool": [], "final_set": [], "support_level": "none"}
-        options: tuple[tuple[str, Mapping[str, JSONValue] | None], ...] = (
-            ("shipped", None), *((word, dict(overrides)) for word, overrides in baselines.BASELINES.items()),
-        )
-        for baseline, overrides in options:
+        baseline_words = (None, *baselines.BASELINES)
+        self.assertEqual(len(baseline_words), 4)
+        for baseline in baseline_words:
             with self.subTest(baseline=baseline):
                 self.events.clear()
+                overrides = None if baseline is None else baselines.BASELINES[baseline]
                 expected_hash = baselines.expected_config_hash(overrides, reranker=True)
                 assert isinstance(expected_hash, str)
                 replies = {
@@ -1165,7 +1188,7 @@ class ResearchRunner(unittest.TestCase):
                     for case_id, body in ((first, self.reply), (second, empty))
                 }
                 run = self._run(loaded, replace(
-                    context, turn_overrides=overrides, expected_config_hash=expected_hash,
+                    context, baseline=baseline, turn_overrides=overrides, expected_config_hash=expected_hash,
                 ), replies)
                 self.assertTrue(run.verdict, run.report)
                 self.assertEqual([event for event in self.events if event != "checkpoint"], [
@@ -1181,7 +1204,8 @@ class ResearchRunner(unittest.TestCase):
                 )
                 header, *lines = run.report.splitlines()
                 self.assertEqual(header, file_run.report.splitlines()[0].replace(
-                    "door ranked-file", f"door {research_door.TURN_PATH}, config hash {expected_hash}, baseline {baseline}",
+                    "door ranked-file",
+                    f"door {research_door.TURN_PATH}, config hash {expected_hash}, baseline {baseline or 'shipped'}",
                 ))
                 self.assertIn("failed turns: none", lines)
                 self.assertIn("unresolved pools: none", lines)

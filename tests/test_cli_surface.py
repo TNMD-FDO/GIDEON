@@ -309,7 +309,12 @@ class Help(unittest.TestCase):
         self.assertIn("--ranked FILE ranked-list JSONL file to score in place of calling /turn", run_help)
         self.assertIn(
             f"--baseline {choices} off runs with every model-driven stage off. "
-            "plan-off runs with only the query plan off.",
+            "plan-off runs with only the query plan off. plan-on runs with the query plan on.",
+            run_help,
+        )
+        self.assertIn(
+            "--override KEY=VALUE set one retrieval setting for this run; "
+            "repeat for more, each laid over --baseline's settings",
             run_help,
         )
         self.assertIn(
@@ -377,6 +382,22 @@ class Help(unittest.TestCase):
             parser.parse_args([*argv, "fictitious-baseline"])
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("invalid choice", stderr.getvalue())
+
+    def test_eval_override_parses_ordered_keys_and_raw_values(self) -> None:
+        parser = build_parser()
+        argv = ["eval", "run", "--slice", "judgments"]
+        self.assertIsNone(parser.parse_args(argv).override)
+        parsed = parser.parse_args([*argv, "--override", "z= 1 ", "--override", 'a="x=y"', "--override", "z="])
+        self.assertEqual(parsed.override, [("z", " 1 "), ("a", '"x=y"'), ("z", "")])
+
+    def test_eval_override_requires_an_equals_sign_and_a_key(self) -> None:
+        for value in ("fictitious", "=fictitious"):
+            with self.subTest(value=value):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+                    main(["eval", "run", "--slice", "judgments", "--override", value])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("argument --override: expected KEY=VALUE with a nonempty key", stderr.getvalue())
 
     def test_eval_thinking_budget_parses_off_and_decimal_integers(self) -> None:
         """Keep the eval request's thinking flag to an integer or off."""

@@ -1,6 +1,9 @@
-"""The research turn's event payloads and wire bytes."""
+"""The research turn's event payloads, wire bytes, and inline composition."""
 
+import json
+import re
 import unittest
+from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
 
@@ -72,12 +75,73 @@ class TurnEvents(unittest.TestCase):
     def test_text_span_encodes_details_as_pairs(self) -> None:
         span: events.SentencePayload = {
             "start": 0, "end": len("14 days."), "kind": "user_fact", "shown": "sentence", "details": ((0, len("14 days")),),
+            "citations": [], "quotations": [],
         }
         self.assertEqual(
             events.text("14 days.", (span,)),
             b'event: text\ndata: {"text":"14 days.","sentences":['
-            b'{"start":0,"end":8,"kind":"user_fact","shown":"sentence","details":[[0,7]]}]}\n\n',
+            b'{"start":0,"end":8,"kind":"user_fact","shown":"sentence","details":[[0,7]],'
+            b'"citations":[],"quotations":[]}]}\n\n',
         )
+
+    def test_text_and_answer_compose_citations_in_order_at_code_point_offsets(self) -> None:
+        clean = '🪧 “Fictitious lantern”.\r\nFictitious closing.'
+        quote_end = clean.index("”") + 1
+        boundary = quote_end + 1
+        span: events.SentencePayload = {
+            "start": 0, "end": boundary, "kind": "source_claim", "shown": "sentence", "details": (),
+            "citations": [
+                {"offset": quote_end, "passage": 3, "before": " ", "text": "Fictitious Dock [3]"},
+                {"offset": boundary, "passage": 1, "before": " ", "text": "Fictitious Zed [1]"},
+                {"offset": boundary, "passage": 2, "before": "; ", "text": "Fictitious Alder [2]"},
+            ],
+            "quotations": [{"start": clean.index("“"), "end": quote_end, "whole": False}],
+        }
+        citation_only: events.SentencePayload = {
+            "start": boundary, "end": boundary, "kind": "source_claim", "shown": "sentence", "details": (),
+            "citations": [{"offset": boundary, "passage": 4, "before": "\t", "text": "Fictitious Beacon [4]"}],
+            "quotations": [],
+        }
+        spans = (span, citation_only)
+        expected = (
+            '🪧 “Fictitious lantern” Fictitious Dock [3]. Fictitious Zed [1]; Fictitious Alder [2]'
+            '\tFictitious Beacon [4]\r\nFictitious closing.'
+        )
+        for encoded in (events.text(clean, spans), events.answer(clean, "complete", {}, sentences=spans)):
+            kind, data, _ = encoded.splitlines()
+            with self.subTest(kind=kind):
+                body = json.loads(data.removeprefix(b"data: "))
+                self.assertEqual(body["text"], clean)
+                self.assertEqual(body["sentences"][0]["citations"], span["citations"])
+                self.assertEqual(body["sentences"][0]["quotations"], span["quotations"])
+                self.assertEqual(events.compose_inline(body["text"], body["sentences"]), expected)
+
+    def test_inline_composition_accepts_text_without_citations(self) -> None:
+        text = "Fictitious analysis."
+        self.assertEqual(events.compose_inline(text, []), text)
+        self.assertEqual(events.compose_inline(text, [{"start": 0, "end": len(text)}]), text)
+
+    def test_inline_composition_refuses_unreadable_spans_and_citations_without_text(self) -> None:
+        text = "A fictitious sentence."
+        citation = {"offset": 2, "passage": 1, "before": " ", "text": "Fictitious secret citation [1]"}
+        span = {"start": 1, "end": len(text) - 1, "citations": [citation]}
+        cases: list[tuple[object, object]] = [
+            (False, []), (text, None), (text, {}), (text, [False]),
+        ]
+        span_changes: tuple[dict[str, object], ...] = (
+            {"start": None}, {"start": True}, {"start": -1}, {"end": "2"}, {"end": 0}, {"end": len(text) + 1},
+            {"end": span["start"], "citations": []}, {"citations": None}, {"citations": {}}, {"citations": [False]},
+        )
+        citation_changes: tuple[dict[str, object], ...] = (
+            {"offset": None}, {"offset": True}, {"offset": 2.0}, {"offset": 0}, {"offset": len(text)},
+            {"passage": None}, {"passage": True}, {"passage": 1.0}, {"passage": 0}, {"passage": -1},
+            {"before": None}, {"text": []},
+        )
+        cases.extend((text, [span | change]) for change in span_changes)
+        cases.extend((text, [span | {"citations": [citation | change]}]) for change in citation_changes)
+        for index, (raw_text, raw_sentences) in enumerate(cases):
+            with self.subTest(case=index), self.assertRaisesRegex(ValueError, "^invalid inline composition$"):
+                events.compose_inline(raw_text, raw_sentences)
 
     def test_failure_carries_the_fixed_refusal_body(self) -> None:
         self.assertEqual(
@@ -85,3 +149,82 @@ class TurnEvents(unittest.TestCase):
             b'event: failure\ndata: {"error":{"message":"The generator is unavailable.",'
             b'"type":"server_error","param":"generate","code":"generator_unavailable"}}\n\n',
         )
+
+
+class TurnEventsDocument(unittest.TestCase):
+    def setUp(self) -> None:
+        document = Path(__file__).resolve().parents[1] / "docs" / "turn-events.md"
+        self.tables: dict[tuple[str, ...], list[list[str]]] = {}
+        headings: list[str] = []
+        for line in document.read_text(encoding="utf-8").splitlines():
+            if heading := re.fullmatch(r"(##|###) (.+)", line):
+                headings[len(heading[1]) - 2:] = [heading[2]]
+            elif line.startswith("|") and line.endswith("|"):
+                cells = [cell.strip() for cell in line[1:-1].split("|")]
+                self.tables.setdefault(tuple(headings), []).append(cells)
+
+    def table_keys(self, *heading: str) -> set[str]:
+        _, _, *rows = self.tables[heading]
+        names = [row[0] for row in rows]
+        for name in names:
+            self.assertRegex(name, r"^`[^`]+`$")
+        self.assertEqual(len(names), len(set(names)))
+        return {name[1:-1] for name in names}
+
+    def test_document_tables_match_every_encoded_event_variant(self) -> None:
+        text = "The log says “Fictitious record”."
+        quote_end = text.index("”") + 1
+        span: events.SentencePayload = {
+            "start": 0, "end": len(text), "kind": "source_claim", "shown": "sentence", "details": (),
+            "citations": [{"offset": quote_end, "passage": 1, "before": " ", "text": "Fictitious Quay [1]"}],
+            "quotations": [{"start": text.index("“"), "end": quote_end, "whole": False}],
+        }
+        variants = {
+            ("`passage`",): events.passage(
+                1, "fixture-chunk", 1, name="Fictitious Quay [1]", citation="Fictitious Quay [1]",
+                document="Fictitious record.", payload={"section_type": "majority"},
+            ),
+            ("`phase`", "`retrieve`"): events.phase("retrieve", {"pool": []}, line="Fictitious retrieval status."),
+            ("`phase`", "`generate`"): events.phase("generate", 1, line="Fictitious generation status."),
+            ("`phase`", "`repair`"): events.phase("repair", 1, line="Fictitious repair status."),
+            ("`text`",): events.text(text, (span,)),
+            ("`answer`", "Without `family`"): events.answer(text, "complete", {"total": 12.0}, sentences=(span,)),
+            ("`answer`", "With `family`"): events.answer(
+                text + "\n\nFictitious refusal.", "tripped", {"total": 12.0}, family="fixture-family", sentences=(span,),
+            ),
+            ("`failure`",): events.failure(TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")),
+        }
+        document_events = {heading for heading in self.tables if heading[0].startswith("`")}
+        self.assertEqual(document_events, variants.keys())
+        self.assertEqual({heading[0][1:-1] for heading in document_events}, set(get_args(events.EventKind)))
+
+        for heading, encoded in variants.items():
+            with self.subTest(heading=heading):
+                name, data, _ = encoded.splitlines()
+                kind = name.removeprefix(b"event: ").decode()
+                self.assertEqual(kind, heading[0][1:-1])
+                body = json.loads(data.removeprefix(b"data: "))
+                self.assertEqual(self.table_keys(*heading), body.keys())
+                if kind == "phase":
+                    self.assertEqual(body["stage"], heading[1][1:-1])
+                if kind in {"text", "answer"}:
+                    (sentence,) = body["sentences"]
+                    (citation,) = sentence["citations"]
+                    (quotation,) = sentence["quotations"]
+                    self.assertEqual(self.table_keys("Sentence spans"), sentence.keys())
+                    self.assertEqual(self.table_keys("Citation entries"), citation.keys())
+                    self.assertEqual(self.table_keys("Quotation entries"), quotation.keys())
+
+    def test_document_word_tables_match_the_wire_vocabularies(self) -> None:
+        self.assertEqual(self.table_keys("Answer end words"), set(get_args(events.EndWord)))
+        self.assertEqual(self.table_keys("Sentence spans", "Sentence kinds"), set(get_args(events.SentenceKind)))
+        self.assertEqual(self.table_keys("Sentence spans", "Shown words"), set(get_args(events.SentenceShown)))
+
+    def test_document_offset_example_counts_code_points_and_utf16_units(self) -> None:
+        _, _, (example, code_points, utf16_units) = self.tables[("Offsets", "Offset example")]
+        self.assertRegex(example, r"^`[^`]+`$")
+        text = example[1:-1]
+        prefix = text[:text.index(".")]
+        self.assertEqual(int(code_points), len(prefix))
+        self.assertEqual(int(utf16_units), len(prefix.encode("utf-16-le")) // 2)
+        self.assertGreater(int(utf16_units), int(code_points))

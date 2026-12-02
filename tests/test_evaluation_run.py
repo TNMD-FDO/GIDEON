@@ -53,6 +53,7 @@ from typing import Any, cast
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
+from test_evaluation_baselines import OVERRIDE_REFUSALS
 from test_evaluation_record import read_psql_set
 from test_judge import (
     PREMISE_CORRECTION_PROMPT,
@@ -105,11 +106,12 @@ from gideon.host.corpus.sources import SOURCES
 from gideon.host.index.generations import generation_name
 from gideon.host.index.sample import sample_name
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
+from gideon.host.render.engine import RERANK
 from gideon.host.render.owui import GENERAL_MODEL_ID
 from gideon.host.render.services.prometheus import PROMETHEUS_LOOPBACK_ADDRESS
 from gideon.host.sysio import Host, PathLike
 from gideon.turn import config as turn_config
-from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET
+from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET, turn_hash
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -3452,28 +3454,29 @@ class BaselineFlags(unittest.TestCase):
         cases = (
             (
                 ("--slice", "extraction", "--stack", "ci"),
-                "--baseline is not valid for slice 'extraction'",
-                ["extraction"], False, False,
+                "--baseline is not valid for slice 'extraction', which does not call /turn",
+                ["extraction"], False, False, "eval run --slice extraction --stack ci",
             ),
             (
                 ("--slice", "judgments", "--stack", "ci", "--ranked", "/tmp/fictitious-ranked-file"),
                 "--baseline cannot be combined with --ranked",
-                ["judgments"], True, False,
+                ["judgments"], True, False, "eval run --slice judgments --baseline {baseline} --stack ci",
             ),
             (
                 ("--challenger", "--stack", "ci"),
                 "--challenger cannot be combined with --baseline",
-                None, False, True,
+                None, False, True, "eval run --challenger --stack ci",
             ),
         )
-        for flags, detail, names, keeps_baseline, challenger_flag in cases:
+        for flags, detail, names, keeps_baseline, challenger_flag, retry_template in cases:
             for baseline in command.baselines.BASELINES:
                 with self.subTest(flags=flags, baseline=baseline):
                     host = ChallengerHost()
                     with patch.object(command.stacks.secrets, "select_directory") as select_directory:
                         code, stdout, stderr = _invoke(["eval", "run", "--baseline", baseline, *flags], **_run_kwargs(host))
                     self.assertEqual((code, stdout), (1, ""))
-                    self.assertIn(detail, stderr)
+                    retry_text = report.command(retry_template.format(baseline=baseline))
+                    self.assertEqual(stderr, f"gideon eval run: {detail} Fix: Run {retry_text}, then retry.\n")
                     self.assertNotIn("/tmp/fictitious-ranked-file", stderr)
                     select_directory.assert_not_called()
                     self.assertEqual((host.calls, host.reads, host.exists_calls, host.lock_records), ([], [], [], []))
@@ -3503,6 +3506,131 @@ class BaselineFlags(unittest.TestCase):
                 retry = build_parser().parse_args(shlex.split(match.group(1)))
                 self.assertEqual(retry.slice, list(names))
                 self.assertEqual((retry.baseline, retry.kind, retry.stack), (None, "nightly", "ci"))
+
+
+class OverrideFlags(unittest.TestCase):
+    """Retrieval arm refusals before any stage row, and the retries they print."""
+
+    def assert_refuses_before_rows(self, *flags: str) -> str:
+        host = ChallengerHost()
+        with patch.object(command.stacks.secrets, "select_directory"):
+            code, stdout, stderr = _invoke(["eval", "run", *flags], **_run_kwargs(host))
+        self.assertEqual((code, stdout), (1, ""), stderr)
+        self.assertEqual(len(stderr.splitlines()), 1, stderr)
+        self.assertEqual((host.calls, host.reads, host.exists_calls, host.lock_records), ([], [], [], []))
+        return stderr
+
+    def assert_retry_passes_flags(self, stderr: str) -> argparse.Namespace:
+        match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stderr)
+        assert match is not None, stderr
+        argv = shlex.split(match[1])
+        retry = build_parser().parse_args(argv)
+        if not retry.challenger and any(
+            absent_from_export(SET_ROOT / "slices" / name, ROOT) for name in retry.slice
+        ):
+            # In an export the judgments slice's lists and cases are absent: the retry is parsed, not run.
+            return retry
+        host = ChallengerHost(build_box=False) if retry.challenger else EvalHost(effective_uid=1000)
+        with patch.object(command.stacks.secrets, "select_directory"):
+            code, stdout, retry_stderr = _invoke(argv, **_run_kwargs(host))
+        self.assertEqual((code, retry_stderr), (1, ""), stdout)
+        if retry.challenger:
+            self.assertIn(f"challenger: refuse — {nogpu.NOT_BUILD_BOX_DETAIL}", stdout)
+        else:
+            rows = stdout.splitlines()
+            self.assertEqual(sum(line.startswith("load: ok — ") for line in rows), len(retry.slice), stdout)
+            self.assertEqual(sum(
+                line.startswith("preconditions: refuse — root privileges are required") for line in rows
+            ), len(retry.slice), stdout)
+        return retry
+
+    def test_incompatible_flags_refuse_and_the_printed_retries_pass(self) -> None:
+        ranked_path = "/tmp/fictitious-ranked-file"
+        cases = (
+            (("--slice", "judgments", "--ranked", ranked_path), "--override cannot be combined with --ranked",
+             ["judgments"], True, None),
+            (("--slice", "judgments", "--baseline", "plan-off", "--ranked", ranked_path),
+             "--baseline and --override cannot be combined with --ranked", ["judgments"], True, "plan-off"),
+            (("--slice", "research-qa-synthesis", "--thinking-budget", "off"),
+             "--thinking-budget cannot be combined with --override", ["research-qa-synthesis"], False, None),
+            (("--challenger", "--stack", CI_STACK), "--challenger cannot be combined with --override", None, False, None),
+            (("--slice", "extraction"), "--override is not valid for slice 'extraction', which does not call /turn",
+             ["extraction"], False, None),
+            (("--slice", "extraction", "--baseline", "plan-off"),
+             "--baseline and --override are not valid for slice 'extraction', which does not call /turn",
+             ["extraction"], False, None),
+        )
+        for flags, problem, slices, keeps_override, baseline in cases:
+            with self.subTest(flags=flags):
+                stderr = self.assert_refuses_before_rows(*flags, "--override", "stage2_depth=2")
+                self.assertEqual(stderr.partition(" Fix: ")[0], f"gideon eval run: {problem}")
+                self.assertNotIn(ranked_path, stderr)
+                retry = self.assert_retry_passes_flags(stderr)
+                self.assertEqual((retry.slice, retry.baseline), (slices, baseline))
+                self.assertEqual(retry.override, [("stage2_depth", "2")] if keeps_override else None)
+                self.assertIsNone(retry.ranked)
+                self.assertEqual(retry.challenger, "--challenger" in flags)
+                self.assertEqual(retry.thinking_budget, "off" if "--thinking-budget" in flags else None)
+
+    def test_merge_refusals_print_one_content_free_line_before_any_row(self) -> None:
+        for baseline, pairs, problem in OVERRIDE_REFUSALS:
+            with self.subTest(rule=problem.problem):
+                baseline_flags = () if baseline is None else ("--baseline", baseline)
+                override_flags = (arg for key, value in pairs for arg in ("--override", f"{key}={value}"))
+                stderr = self.assert_refuses_before_rows("--slice", "judgments", *baseline_flags, *override_flags)
+                self.assertEqual(stderr, f"gideon eval run: {problem.problem} Fix: {problem.fix}\n")
+
+    def test_retries_keep_force_only_when_every_slice_still_reaches_the_engine(self) -> None:
+        planned = ("--override", "query_plan=on")
+        ranked = ("--slice", "judgments", "--ranked", "/tmp/fictitious-ranked-file")
+        cases = (
+            (("--kind", "nightly", "--slice", "judgments", "--slice", "general-smoke", *planned),
+             ["judgments", "general-smoke"], "nightly", False, None, None),
+            ((*ranked, *planned), ["judgments"], "manual", True, None, [("query_plan", "on")]),
+            ((*ranked, "--baseline", "plan-on", "--override", "stage2_depth=2"),
+             ["judgments"], "manual", True, "plan-on", [("stage2_depth", "2")]),
+        )
+        for flags, slices, kind, force, baseline, overrides in cases:
+            with self.subTest(flags=flags):
+                stderr = self.assert_refuses_before_rows(*flags, "--force")
+                retry = self.assert_retry_passes_flags(stderr)
+                self.assertEqual((retry.slice, retry.kind, retry.force), (slices, kind, force))
+                self.assertEqual((retry.baseline, retry.override), (baseline, overrides))
+                self.assertIsNone(retry.ranked)
+
+    def test_suite_retries_keep_the_supplied_set_and_the_arm(self) -> None:
+        set_dir = "/tmp/fictitious-eval-set"
+        planned = ("--override", "query_plan=on")
+        cases = (
+            (("--slice", "judgments", "--slice", "research-qa-retrieval"),
+             "more than one --slice requires --kind nightly", ["judgments", "research-qa-retrieval"], "nightly"),
+            (("--slice", "judgments", "--slice", "judgments"),
+             "a slice was named more than once", ["judgments"], "manual"),
+        )
+        for flags, problem, slices, kind in cases:
+            with self.subTest(problem=problem):
+                stderr = self.assert_refuses_before_rows(*flags, "--set", set_dir, *planned)
+                self.assertEqual(stderr.partition(" Fix: ")[0], f"gideon eval run: {problem}")
+                self.assertNotIn(set_dir, stderr)
+                match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stderr)
+                assert match is not None, stderr
+                retry = build_parser().parse_args(shlex.split(match[1]))
+                self.assertEqual((retry.slice, retry.set, retry.kind), (slices, "<dir>", kind))
+                self.assertEqual(retry.override, [("query_plan", "on")])
+
+    def test_multiline_json_is_reprinted_as_a_single_shell_quoted_value(self) -> None:
+        shipped_weights = turn_config.RETRIEVAL_CONFIG["hierarchy.weights"]
+        assert isinstance(shipped_weights, Mapping)
+        weights = dict.fromkeys(shipped_weights, 0.125)
+        stderr = self.assert_refuses_before_rows(
+            "--slice", "judgments", "--ranked", "/tmp/fictitious-ranked-file",
+            "--override", "hierarchy.weights=" + json.dumps(weights, indent=2),
+        )
+        retry = self.assert_retry_passes_flags(stderr)
+        (key, raw), = retry.override
+        self.assertEqual(key, "hierarchy.weights")
+        self.assertEqual(raw, json.dumps(weights, separators=(",", ":")))
+        self.assertEqual(command.baselines.read_override_value(raw), weights)
 
 
 class ThinkingBudgetFlags(unittest.TestCase):
@@ -3797,6 +3925,41 @@ class SelectionFlags(unittest.TestCase):
         self.assertEqual(facts["baseline"], "plan-off")
         self.assertEqual(facts["turn_overrides"], {"query_plan": "off"})
         self.assertEqual(facts["config_hash"], context.expected_config_hash)
+
+    def test_records_a_baseline_an_override_and_both(self) -> None:
+        """The Research preconditions row and the run record describe the same arm."""
+        site_config = site.load_site(ROOT / "config/site.example.yaml").config
+        models_lock = models.load_models_lock(ROOT / "models.lock").lock
+        assert site_config is not None and models_lock is not None
+        profile = models_lock.profile(site_config.hardware_profile)
+        assert profile is not None
+        reranker = profile.model(RERANK.role) is not None
+        named = command.baselines.BASELINES["plan-off"]
+        cases = (
+            (("--baseline", "plan-off"), "plan-off", named, "baseline plan-off"),
+            (("--override", "stage2_depth=2"), None, {"stage2_depth": 2}, "overrides stage2_depth"),
+            (("--baseline", "plan-off", "--override", "stage2_depth=2"), "plan-off", {**named, "stage2_depth": 2},
+             "baseline plan-off, overrides stage2_depth"),
+        )
+        response = SliceResult(True, "Fictitious baseline report\n", (CaseResult(self.counted, 1, "pass", {}),))
+        for flags, baseline, overrides, label in cases:
+            with self.subTest(flags=flags):
+                host = EvalHost()
+                code, stdout, stderr, _ = self.run_results(host, response, *flags)
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                row, = (line for line in stdout.splitlines() if line.startswith("preconditions: ok — "))
+                self.assertTrue(row.endswith(f"door {command.research_door.TURN_PATH} probed, {label}"), row)
+                sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
+                line = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
+                facts = json.loads(read_psql_set(line, "overrides"))["research"]
+                effective = turn_config.effective_config(overrides, reranker=reranker)
+                assert not isinstance(effective, turn_config.OverrideRefusal)
+                self.assertEqual(facts["turn_overrides"], overrides)
+                self.assertEqual(facts["config_hash"], turn_hash(effective))
+                if baseline is None:
+                    self.assertNotIn("baseline", facts)
+                else:
+                    self.assertEqual(facts["baseline"], baseline)
 
     def test_unsigned_run_stopped_before_first_turn_counts_zero_marked_rows(self) -> None:
         host = EvalHost()

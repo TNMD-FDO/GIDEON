@@ -35,7 +35,7 @@ from shlex import quote
 from typing import TYPE_CHECKING, Final, cast
 from uuid import UUID
 
-from gideon.evaluation import decision, omission
+from gideon.evaluation import baselines, decision, omission
 from gideon.evaluation.evalset import SHA256_PATTERN, LoadedSet
 from gideon.evaluation.judgments import coordinates
 from gideon.evaluation.rankmetrics import HOLE_DEPTH, Coordinates, meets
@@ -78,8 +78,8 @@ class Arm:
     ranked_sha256: str | None
     config_hash: str | None
     baseline: str | None
-    # Overrides under no baseline word are an arm no word names, never the shipped one.
-    turn_overrides: bool
+    # Override keys beyond the word's set; any key keeps the arm from reading as shipped.
+    override_keys: tuple[str, ...]
     rows: Mapping[str, ArmRow]
 
 
@@ -205,11 +205,16 @@ def _fresh_run_fix(run: ComparandRun) -> str:
         f" The fresh run is the same arm only when its config hash line reads {config_hash}."
         if isinstance(config_hash, str) and config_hash else ""
     )
-    if ranked_sha256 is None and baseline is None and facts.get("turn_overrides"):
-        return (
-            "This arm recorded turn overrides without a baseline word. No flag reproduces those overrides. "
-            "Pass the id of a reproducible judgments run."
-        )
+    turn_overrides = facts.get("turn_overrides")
+    arm_flags = "" if baseline is None else f" --baseline {quote(baseline)}"
+    if ranked_sha256 is None and turn_overrides:
+        rebuilt = baselines.arm_flags(baseline, turn_overrides) if isinstance(turn_overrides, Mapping) else None
+        if rebuilt is None:
+            return (
+                "This arm recorded turn overrides that no flag of this checkout reproduces. "
+                "Pass the id of a reproducible judgments run."
+            )
+        arm_flags = rebuilt
     if not run.generation_id:
         return "Pass the id of a judgments run with a recorded generation."
 
@@ -221,13 +226,16 @@ def _fresh_run_fix(run: ComparandRun) -> str:
         return f"Run {retry} with a file of SHA-256 {ranked_sha256} in place of <file>, then pair the fresh run."
     if not verification:
         return "Pass the id of a judgments run with a recorded config hash or ranked-file digest."
-    if baseline is not None:
-        path += f" --baseline {quote(baseline)}"
-    retry = report.command(path)
-    return (
-        f"Run {retry} and pair the fresh run.{verification} "
-        f"Otherwise read it as this checkout's {baseline or 'shipped'} arm."
-    )
+    retry = report.command(path + arm_flags)
+    arm = "arm of those flags" if _override_keys(baseline, turn_overrides) else f"{baseline or 'shipped'} arm"
+    return f"Run {retry} and pair the fresh run.{verification} Otherwise read it as this checkout's {arm}."
+
+
+def _override_keys(baseline: str | None, turn_overrides: object) -> tuple[str, ...]:
+    if not isinstance(turn_overrides, Mapping):
+        return ()
+    baseline_overrides = baselines.BASELINES.get(baseline or "", {})
+    return tuple(str(key) for key in turn_overrides if key not in baseline_overrides)
 
 
 def _decode_top_ten(value: object) -> tuple[Coordinates, ...] | None:
@@ -301,7 +309,7 @@ def _decode_arm(run: ComparandRun, facts: Mapping[str, object]) -> Arm | Problem
         )
     return Arm(
         run.run_id, run.generation_id, run.stack, str(facts.get("definition")),
-        ranked_sha256, config_hash, baseline, bool(facts.get("turn_overrides")), rows,
+        ranked_sha256, config_hash, baseline, _override_keys(baseline, facts.get("turn_overrides")), rows,
     )
 
 
@@ -476,15 +484,9 @@ def _arm_line(label: str, arm: Arm) -> str:
     door = (
         f"door ranked-file, SHA-256 {arm.ranked_sha256}"
         if arm.ranked_sha256 is not None else
-        f"door /turn, baseline {_baseline_word(arm)}, config hash {arm.config_hash}"
+        f"door /turn, {baselines.baseline_label(arm.baseline, arm.override_keys)}, config hash {arm.config_hash}"
     )
     return f"{label} generation {arm.generation_id or 'none'}, {door}"
-
-
-def _baseline_word(arm: Arm) -> str:
-    if arm.baseline is not None:
-        return arm.baseline
-    return "none, turn overrides recorded" if arm.turn_overrides else "shipped"
 
 
 def _figure_lines(label: str, figures: ArmFigures) -> tuple[str, ...]:

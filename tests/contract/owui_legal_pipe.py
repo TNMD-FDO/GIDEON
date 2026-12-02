@@ -51,9 +51,9 @@ _PASSAGES = (
 )
 _PASSAGE_PAYLOAD = {"section_type": "opinion"}
 _PREVIEW = f"{_ANALYSIS} {notice.VERIFYING_PLACEHOLDER}\n\n"
-_SUPPORTED = f"The log is quoted in {_PASSAGES[0][2]}."
-_FINAL = f"{_ANALYSIS} {_SUPPORTED}\n\n{_FACT}"
-_MARKED_HISTORY = f"{notice.ANALYSIS_LABEL} {_ANALYSIS} {_SUPPORTED}\n\n{notice.ANALYSIS_LABEL} {_FACT}"
+_SUPPORTED = "The log is quoted in"
+_FINAL = f"{_ANALYSIS} {_SUPPORTED}.\n\n{_FACT}"
+_MARKED_HISTORY = f"{notice.ANALYSIS_LABEL} {_ANALYSIS} {_SUPPORTED} {_PASSAGES[0][2]}.\n\n{notice.ANALYSIS_LABEL} {_FACT}"
 _MARKED_FINAL = _MARKED_HISTORY.replace(_DETAIL, f"<u>{_DETAIL}</u>")
 
 
@@ -216,20 +216,29 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         )
         analysis: events.SentencePayload = {
             "start": 0, "end": len(_ANALYSIS), "kind": "analysis", "shown": "sentence", "details": (),
+            "citations": [], "quotations": [],
         }
         placeholder: events.SentencePayload = {
             "start": len(_ANALYSIS) + 1, "end": len(_PREVIEW.rstrip("\n")),
-            "kind": "source_claim", "shown": "placeholder", "details": (),
+            "kind": "source_claim", "shown": "placeholder", "details": (), "citations": [], "quotations": [],
+        }
+        claim_start = _FINAL.index(_SUPPORTED)
+        citation_offset = claim_start + len(_SUPPORTED)
+        supported: events.SentencePayload = {
+            "start": claim_start, "end": citation_offset + 1,
+            "kind": "source_claim", "shown": "sentence", "details": (),
+            "citations": [{"offset": citation_offset, "passage": 1, "before": " ", "text": _PASSAGES[0][2]}],
+            "quotations": [],
         }
         detail = _FINAL.index(_DETAIL)
         fact: events.SentencePayload = {
             "start": _FINAL.index(_FACT), "end": len(_FINAL), "kind": "user_fact", "shown": "sentence",
-            "details": ((detail, detail + len(_DETAIL)),),
+            "details": ((detail, detail + len(_DETAIL)),), "citations": [], "quotations": [],
         }
         return self._play(
             _Group(passages + events.phase("retrieve", {}, line=_RETRIEVE), "statusHistory"),
             _Group(events.phase("generate", 1, line=_GENERATE) + events.text(_PREVIEW, [analysis, placeholder]), "content"),
-            _Group(events.phase("repair", 1, line=_REPAIR) + events.answer(_FINAL, "complete", {}, sentences=[analysis, fact])),
+            _Group(events.phase("repair", 1, line=_REPAIR) + events.answer(_FINAL, "complete", {}, sentences=[analysis, supported, fact])),
         )
 
     def _assert_answer(self, turn: _Turn, text: str) -> None:

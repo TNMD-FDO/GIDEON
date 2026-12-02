@@ -16,6 +16,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from test_evaluation_baselines import LABEL_CASES
 from test_evaluation_record import read_psql_set
 from test_evaluation_set import _synthetic_case, _write
 from test_host_import_boundary import absolute_targets, iter_imports
@@ -378,7 +379,7 @@ class Retrieval(unittest.TestCase):
         host.queue_turn((decoy,), (decoy,))
 
         loaded = replace(_set(*reversed(cases)), held_out_ids=frozenset({cast(str, cases[2]["id"])}))
-        result = self.run_slice(loaded, host.context())
+        result = self.run_slice(loaded, replace(host.context(), baseline="off"))
         covered, missed, absent = result.results
         self.assertEqual(tuple(row.case_id for row in result.results), tuple(case["id"] for case in cases))
         self.assertTrue(result.verdict, result.report)
@@ -549,6 +550,20 @@ class Retrieval(unittest.TestCase):
         for court in (in_scope, outside, out_of_corpus):
             self.assertNotIn(court, repr(result))
         _assert_no_text(self, result, host)
+
+    def test_head_names_the_word_and_override_keys(self) -> None:
+        case = _case(1)
+        loaded = _set(case)
+        for baseline, overrides, label in LABEL_CASES:
+            with self.subTest(baseline=baseline, overrides=overrides):
+                baseline_overrides = {} if baseline is None else baselines.BASELINES[baseline]
+                host = ResearchQAHost({**baseline_overrides, **overrides} or None)
+                host.queue_gold_turn(case)
+                context = replace(host.context(), baseline=baseline, override_keys=tuple(overrides))
+                result = self.run_slice(loaded, context)
+                self.assertTrue(result.verdict, result.report)
+                head = result.report.splitlines()[0]
+                self.assertEqual(head.partition(f", config hash {host.config_hash}, ")[2], label)
 
     def test_head_names_the_thinking_arm_beside_the_shipped_baseline(self) -> None:
         case = _case(1)

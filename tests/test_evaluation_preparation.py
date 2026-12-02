@@ -54,7 +54,6 @@ from test_research_qa_slice import (
     UNANSWERABLE,
 )
 
-from gideon import cli
 from gideon.evaluation import (
     baselines,
     command,
@@ -1129,27 +1128,24 @@ class ResearchPreparation(unittest.TestCase):
         self.office_timezone = ZoneInfo(config.office.timezone)
         self.production_reranker = profile.model(RERANK.role) is not None
 
-    def run_judgments(self, host: EvalHost, *flags: str, started: datetime = NOW) -> tuple[int, str, str]:
+    def run_judgments(
+        self, host: EvalHost, *flags: str, started: datetime = NOW, site_path: Path | None = None,
+    ) -> tuple[int, str, str]:
         kwargs = _run_kwargs(host, checkout=self.checkout, court_path=self.checkout / "courts.yaml")
-        kwargs.update(models_path=self.models_path, clock=lambda: started)
+        kwargs.update(models_path=self.models_path, clock=lambda: started, site_path=site_path or self.site_path)
         return _invoke(
             ["eval", "run", "--slice", "judgments", *flags],
             **kwargs,
         )
 
     @contextmanager
-    def planned_judgments_flags(self, *, use_baseline: bool) -> Iterator[tuple[str, ...]]:
-        shipped = {**turn_config.RETRIEVAL_CONFIG, "query_plan": "off" if use_baseline else "on"}
+    def planned_judgments_config(self, flags: tuple[str, ...]) -> Iterator[None]:
+        if flags:
+            yield
+            return
+        shipped = {**turn_config.RETRIEVAL_CONFIG, "query_plan": "on"}
         with patch.object(turn_config, "RETRIEVAL_CONFIG", shipped):
-            if use_baseline:
-                name = "fictitious-plan-on"
-                with (
-                    patch.object(baselines, "BASELINES", {**baselines.BASELINES, name: {"query_plan": "on"}}),
-                    patch.object(cli, "BASELINE_CHOICES", (*cli.BASELINE_CHOICES, name)),
-                ):
-                    yield ("--baseline", name)
-            else:
-                yield ()
+            yield
 
     def test_planned_judgments_requires_the_window_and_records_a_forced_run(self) -> None:
         started = datetime(2026, 9, 21, 12, tzinfo=self.office_timezone)
@@ -1161,17 +1157,18 @@ class ResearchPreparation(unittest.TestCase):
         def probe(host: EvalHost, _rendered_dir: Path, *, sibling: bool) -> None:
             self.assertIn(lock_path, host.locks)
 
+        cases = (
+            (("--baseline", "plan-on"), "plan-on", "baseline plan-on"),
+            (("--override", "query_plan=on"), None, "overrides query_plan"),
+            ((), None, "baseline shipped"),
+        )
         with (
             patch.dict(command.SLICE_RUNNERS, {"judgments": replace(spec, runner=runner)}),
             patch.object(command.engine, "resolve_engine_target", return_value=target),
             patch.object(command.research_door, "probe", side_effect=probe),
         ):
-            for use_baseline in (True, False):
-                with (
-                    self.subTest(use_baseline=use_baseline),
-                    self.planned_judgments_flags(use_baseline=use_baseline) as flags,
-                ):
-                    baseline = flags[-1] if flags else None
+            for flags, baseline, label in cases:
+                with self.subTest(flags=flags), self.planned_judgments_config(flags):
                     host = EvalHost()
                     code, stdout, stderr = self.run_judgments(host, *flags, started=started)
                     self.assertEqual((code, stderr), (1, ""), stdout)
@@ -1189,20 +1186,22 @@ class ResearchPreparation(unittest.TestCase):
                     self.assertIn(", forced, engine lock taken,", preconditions)
                     self.assertTrue(preconditions.endswith(
                         f"generation {generation['gen_id']} ({generation['corpus_lockfile']}, live), "
-                        f"door {command.research_door.TURN_PATH} probed, baseline {baseline or 'shipped'}"
+                        f"door {command.research_door.TURN_PATH} probed, {label}"
                     ), preconditions)
                     self.assertEqual([path for path, _ in host.lock_records], [lock_path])
                     self.assertEqual(host.locks, {})
                     sql = _write_sql(host)
                     self.assertEqual(_binding(sql, "forced"), "true")
-                    overrides = baselines.BASELINES[baseline] if baseline is not None else None
+                    overrides = {"query_plan": "on"} if flags else None
                     effective = turn_config.effective_config(overrides, reranker=self.production_reranker)
                     assert not isinstance(effective, turn_config.OverrideRefusal)
                     facts: dict[str, object] = {
                         "definition": rankmetrics2.DEFINITION_ID, "door": "turn", "config_hash": turn_hash(effective),
                     }
+                    if baseline is not None:
+                        facts["baseline"] = baseline
                     if overrides is not None:
-                        facts.update(baseline=baseline, turn_overrides=dict(overrides))
+                        facts["turn_overrides"] = overrides
                     self.assertEqual(json.loads(_binding(sql, "overrides")), {"judgments": facts})
 
     def test_planned_judgments_refuses_no_gpu_and_held_lock_and_releases_after_a_door_refusal(self) -> None:
@@ -1219,11 +1218,8 @@ class ResearchPreparation(unittest.TestCase):
             patch.object(command.engine, "resolve_engine_target", return_value=target),
             patch.object(command.research_door, "probe", side_effect=refuse_probe),
         ):
-            for use_baseline in (True, False):
-                with (
-                    self.subTest(use_baseline=use_baseline),
-                    self.planned_judgments_flags(use_baseline=use_baseline) as flags,
-                ):
+            for flags in (("--baseline", "plan-on"), ()):
+                with self.subTest(flags=flags), self.planned_judgments_config(flags):
                     no_gpu = EvalHost(no_gpu=True)
                     code, stdout, stderr = self.run_judgments(no_gpu, *flags)
                     self.assertEqual((code, stderr), (1, ""), stdout)
@@ -1349,12 +1345,16 @@ class ResearchPreparation(unittest.TestCase):
         context, = contexts
         self.assertEqual(context.expected_config_hash, expected_hash)
 
-    def test_both_stacks_without_a_reranker_prepare_the_off_stage_hash(self) -> None:
+    def site_without_reranker(self) -> Path:
         profile = next(profile for profile in self.profiles if profile.model(RERANK.role) is None)
         site_document = yaml.safe_load(self.site_path.read_text(encoding="utf-8"))
         path = self.checkout / "fictitious-site.yaml"
         site_document["hardware_profile"] = profile.name
         path.write_text(yaml.safe_dump(site_document), encoding="utf-8")
+        return path
+
+    def test_both_stacks_without_a_reranker_prepare_the_off_stage_hash(self) -> None:
+        path = self.site_without_reranker()
         row = _generation_row()
         surfaces = _ENGINE_RESEARCH_SURFACES - {CallSurface.ENGINE}
         expected_hash = baselines.expected_config_hash(None, reranker=False)
@@ -1371,6 +1371,21 @@ class ResearchPreparation(unittest.TestCase):
                 config_hash.assert_called_once_with(None, reranker=False, thinking_budget=None)
                 context, = contexts
                 self.assertEqual(context.expected_config_hash, expected_hash)
+
+    def test_reranker_override_refuses_at_preconditions_on_a_profile_without_one(self) -> None:
+        host = EvalHost()
+        host.generation_output = json.dumps(_generation_row()) + "\n"
+        code, stdout, stderr = self.run_judgments(
+            host, "--override", "rerank.stage2=on", site_path=self.site_without_reranker(),
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        load, preconditions = stdout.splitlines()
+        self.assertTrue(load.startswith("load: ok — "), load)
+        self.assertEqual(preconditions, (
+            "preconditions: refuse — the checkout's retrieval configuration refused the overrides (override_invalid) "
+            "Fix: Use overrides allowed by this checkout's retrieval whitelist, then retry."
+        ))
+        self.assertFalse(any("INSERT INTO eval_runs" in (sql or "") for _, sql in host.calls))
 
     def test_named_built_generation_reaches_research_on_the_selected_stack(self) -> None:
         _copy_sibling_artifacts(self.checkout)
@@ -1426,7 +1441,11 @@ class ResearchPreparation(unittest.TestCase):
         host.generation_output = json.dumps(_generation_row()) + "\n"
         refused = baselines.expected_config_hash({"fictitious-override": True}, reranker=self.production_reranker)
         assert isinstance(refused, command.Problem)
-        for baseline in (None, *baselines.BASELINES):
+        plan_off_words = ("off", "plan-off")
+        self.assertEqual(
+            len(plan_off_words), sum(overrides["query_plan"] == "off" for overrides in baselines.BASELINES.values()),
+        )
+        for baseline in (None, *plan_off_words):
             with (
                 self.subTest(baseline=baseline),
                 patch.object(baselines, "expected_config_hash", return_value=refused) as expected_hash,
@@ -1477,35 +1496,37 @@ class ResearchPreparation(unittest.TestCase):
     def test_forced_planned_judgments_on_ci_prints_an_admissible_ranked_retry(self) -> None:
         _copy_sibling_artifacts(self.checkout)
         row = _sibling_row(self.checkout)
-        host = EvalHost()
-        host.generation_output = json.dumps(row) + "\n"
+        ranked_path, _ = _ranked_file(str(self.checkout.parent), {1: (1,)})
         target = command.engine.EngineTarget(self.hardware_profile, "fictitious-model", 1)
         with (
-            self.planned_judgments_flags(use_baseline=True) as flags,
             patch.object(command.engine, "resolve_engine_target", return_value=target),
             patch.object(command.stacks.secrets, "select_directory"),
         ):
-            code, stdout, stderr = self.run_judgments(host, "--stack", CI_STACK, *flags, "--force")
-            self.assertEqual((code, stderr), (1, ""), stdout)
-            preconditions = _summary_line(stdout, "preconditions: refuse")
-            self.assertIn(f"generation {row['gen_id']} is built and /turn requires a live generation", preconditions)
-            self.assertIn(report.command(f"index promote {row['gen_id']}"), preconditions)
-            _, separator, retry = preconditions.partition("or score a ranked file with ")
-            self.assertTrue(separator, preconditions)
-            words = shlex.split(retry.removesuffix("."))
-            argv = words[words.index("eval"):]
-            self.assertNotIn("--force", argv)
-            self.assertNotIn("--baseline", argv)
-            ranked_path, _ = _ranked_file(str(self.checkout.parent), {1: (1,)})
-            argv[argv.index("<file>")] = str(ranked_path)
-            ranked_host = _judgments_host((1,))
-            ranked_host.generation_output = host.generation_output
-            code, stdout, stderr = _invoke(
-                argv, **_run_kwargs(ranked_host, checkout=self.checkout, court_path=self.checkout / "courts.yaml"),
-            )
-        self.assertEqual((code, stderr), (0, ""), stdout)
-        self.assertIn("ranked: ok", stdout)
-        self.assertEqual(ranked_host.lock_records, [])
+            for extra in ((), ("--override", "stage2_depth=2")):
+                with self.subTest(extra=extra):
+                    host = EvalHost()
+                    host.generation_output = json.dumps(row) + "\n"
+                    code, stdout, stderr = self.run_judgments(
+                        host, "--stack", CI_STACK, "--baseline", "plan-on", *extra, "--force",
+                    )
+                    self.assertEqual((code, stderr), (1, ""), stdout)
+                    preconditions = _summary_line(stdout, "preconditions: refuse")
+                    self.assertIn(f"generation {row['gen_id']} is built and /turn requires a live generation", preconditions)
+                    self.assertIn(report.command(f"index promote {row['gen_id']}"), preconditions)
+                    _, separator, retry = preconditions.partition("or score a ranked file with ")
+                    self.assertTrue(separator, preconditions)
+                    words = shlex.split(retry.removesuffix("."))
+                    argv = words[words.index("eval"):]
+                    self.assertTrue({"--force", "--baseline", "--override"}.isdisjoint(argv), argv)
+                    argv[argv.index("<file>")] = str(ranked_path)
+                    ranked_host = _judgments_host((1,))
+                    ranked_host.generation_output = host.generation_output
+                    code, stdout, stderr = _invoke(
+                        argv, **_run_kwargs(ranked_host, checkout=self.checkout, court_path=self.checkout / "courts.yaml"),
+                    )
+                    self.assertEqual((code, stderr), (0, ""), stdout)
+                    self.assertIn("ranked: ok", stdout)
+                    self.assertEqual(ranked_host.lock_records, [])
 
     def test_engine_checks_research_under_the_lock_after_target_and_generation(self) -> None:
         host = EvalHost()

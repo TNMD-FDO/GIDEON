@@ -204,7 +204,7 @@ class RenderedTurnText(unittest.TestCase):
         hits = tuple(fixture.hit(form) for form in forms)
         reader = citation.TagReader(hits)
         text = "Fictitious authorities include " + " ".join(f"[SRC:{hit.number}]" for hit in hits) + "."
-        rendered = citation.CitationRenderer().render(reader.feed(text) + reader.finish()).text
+        rendered = citation.CitationRenderer().render(reader.feed(text) + reader.finish()).inline()
         for form in forms:
             self.assertIn(fixture.fixture["examples"][form]["expected"], rendered)
         assert_no_green_state(self, rendered)
