@@ -47,6 +47,7 @@ from gideon.host.models import (
 )
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
+from gideon.turn.answer import REASONING_END_MARK
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -644,6 +645,29 @@ class CommittedLock(unittest.TestCase):
         reranker = reference.model("rerank-2")
         assert reranker is not None
         self.assertIsNone(trial.memory_row(reranker.serve.served_name))
+
+    def test_generator_forced_reasoning_end_matches_the_parser_and_content_mark(self) -> None:
+        result = load_models_lock(LOCK)
+        self.assertTrue(result.ok, render_errors(result.errors))
+        assert result.lock is not None
+        for profile in result.lock.profiles:
+            with self.subTest(profile=profile.name):
+                generator = profile.model("generator")
+                assert generator is not None
+                flags = generator.serve.flags
+                if "reasoning-config" not in flags:
+                    continue
+                self.assertEqual(profile.name, result.lock.reference)
+                self.assertEqual(flags["reasoning-parser"], "qwen3")
+                value = flags["reasoning-config"]
+                self.assertIsInstance(value, str)
+                assert isinstance(value, str)
+                config = json.loads(value)
+                self.assertIsInstance(config, dict)
+                self.assertEqual(set(config), {"reasoning_end_str"})
+                end = config["reasoning_end_str"]
+                self.assertIsInstance(end, str)
+                self.assertTrue(end.endswith(REASONING_END_MARK))
 
     def test_committed_embedding_space_matches_its_model_flags(self) -> None:
         result = load_models_lock(LOCK)

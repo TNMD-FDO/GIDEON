@@ -136,7 +136,7 @@ class _HoldEntry(TypedDict):
 
 @dataclass(frozen=True, slots=True)
 class AttemptCounters:
-    """The call kind, thinking settings, finish reason, and token counts of one attempt."""
+    """The call kind, thinking settings, finish reason, and counts of one attempt."""
 
     thinking: bool
     finish_reason: str | None = None
@@ -145,6 +145,7 @@ class AttemptCounters:
     reasoning_tokens: int | None = None
     thinking_budget: int | None = None
     call: EngineCall = "answer"
+    reasoning_end_marks: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +281,7 @@ def _attempt_entry(attempt: AttemptCounters) -> dict[str, object]:
         "prompt_tokens": _nonnegative_int(attempt.prompt_tokens),
         "completion_tokens": _nonnegative_int(attempt.completion_tokens),
         "reasoning_tokens": _nonnegative_int(attempt.reasoning_tokens),
+        "reasoning_end_marks": _nonnegative_int(attempt.reasoning_end_marks),
     }
 
 

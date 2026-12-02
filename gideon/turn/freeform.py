@@ -29,7 +29,7 @@ from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.plan import case_name_occurrences
 from gideon.turn.quotes import QuotationEntry
 
-# exempt: a version.
+# exempt: a version; the acceptances it versions are E54's.
 FREEFORM_RULE: Final = 1
 # exempt: bounds one in-frame read.
 READ_CHAR_LIMIT: Final = 8192

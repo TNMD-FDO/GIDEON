@@ -11,7 +11,7 @@ from itertools import chain, pairwise
 from types import MappingProxyType
 from typing import Final, Literal
 
-# exempt: versions of the equivalence list and the details check.
+# exempt: versions of the equivalence list and the details check; the acceptances they version are E55's.
 EQUIVALENCE_LIST: Final = 1
 DETAIL_RULE: Final = 1
 FigureType = Literal["date", "time", "number", "amount"]

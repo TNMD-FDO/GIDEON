@@ -714,7 +714,7 @@ class Command(unittest.TestCase):
         )
         comparand = command.record.ComparandRun(
             comparand_id, "guardrails", loaded.version, loaded.digest,
-            1, "manual", False, (),
+            1, "manual", False, generation_id=None, overrides={}, stack=PRODUCTION_STACK, results=(),
         )
         comparison = reference.Comparison("absent", None, (), (), (), (), False)
         with (
@@ -771,7 +771,8 @@ class Command(unittest.TestCase):
         comparand_id = "22222222-3333-4444-8555-666666666666"
         comparand = command.record.ComparandRun(
             comparand_id, slice_name, loaded.version, loaded.digest, 1, "manual", False,
-            tuple((case_id, 1, {"held_gold_passages": 2, "met_in_evidence": 0}) for case_id in case_ids),
+            generation_id=_generation_row()["gen_id"], overrides={}, stack=PRODUCTION_STACK,
+            results=tuple((case_id, 1, {"held_gold_passages": 2, "met_in_evidence": 0}) for case_id in case_ids),
         )
         slice_result = SliceResult(
             True, "Fictitious Research QA results\n",

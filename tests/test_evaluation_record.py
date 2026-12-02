@@ -461,18 +461,24 @@ class ReadRows(unittest.TestCase):
 
     def test_read_run_metrics_uses_metrics_reader_and_decodes_measurements(self) -> None:
         run_id = "11111111-2222-4333-8444-555555555555"
-        document = {
-            "run": {
-                "run_id": run_id,
-                "slice": "guardrails",
-                "eval_set_version": "eval-v-fictitious-test",
-                "set_digest": "c" * 64,
-                "repeats": 1,
-                "kind": "manual",
-                "partial": False,
-            },
+        generation = "caselaw__corpus-2099-01-03__fictitious-embedding__sample"
+        overrides = {"judgments": {"ranked_sha256": "d" * 64}}
+        run = {
+            "run_id": run_id,
+            "slice": "judgments",
+            "eval_set_version": "eval-v-fictitious-test",
+            "set_digest": "c" * 64,
+            "repeats": 1,
+            "kind": "manual",
+            "partial": False,
+            "generation_id": generation,
+            "overrides": overrides,
+            "stack": "ci",
+        }
+        document: dict[str, object] = {
+            "run": run,
             "results": [
-                {"case_id": "guardrails-fixture-001", "repeat": 1, "metrics": {"false_refusal": 1.0}}
+                {"case_id": "judgments-fixture-001", "repeat": 1, "metrics": {"hole_at_10": 1.0}}
             ],
         }
         host = FakeHost(stdout=json.dumps(document))
@@ -483,18 +489,34 @@ class ReadRows(unittest.TestCase):
         self.assertIsNotNone(loaded)
         assert loaded is not None
         self.assertEqual(loaded.run_id, run_id)
-        self.assertEqual(loaded.results, (("guardrails-fixture-001", 1, {"false_refusal": 1.0}),))
-        argv, sql = host.calls[0]
+        self.assertEqual(loaded.generation_id, generation)
+        self.assertEqual(loaded.overrides, overrides)
+        self.assertEqual(loaded.stack, "ci")
+        self.assertEqual(loaded.results, (("judgments-fixture-001", 1, {"hole_at_10": 1.0}),))
+        (argv, sql), = host.calls
         self.assertEqual(argv, READER_PSQL)
         self.assertIn(record.METRICS_ROLE, argv)
         assert sql is not None
         self.assertIn(f"\\set run_id '{run_id}'", sql)
         self.assertIn("WHERE run_id = :'run_id'::uuid", sql)
+        projection = sql.split("SELECT", 1)[1].split("FROM eval_runs", 1)[0]
+        columns = [column.strip() for column in projection.split(",")]
+        for field in ("generation_id", "overrides", "stack"):
+            self.assertIn(field, columns)
+            self.assertIn(f"'{field}', {field}", sql)
         self.assertEqual(sql.count(run_id), 1)
         self.assertNotIn("judge", sql)
         self.assertNotIn("engine_in_flight_max", sql)
         self.assertNotIn("engine_preemptions", sql)
         self.assertNotIn("gated_cases", sql)
+
+        document["run"] = {**run, "generation_id": None, "overrides": {}, "stack": "production"}
+        loaded, problem = record.read_run_metrics(FakeHost(stdout=json.dumps(document)), RENDERED, run_id)
+        self.assertIsNone(problem)
+        assert loaded is not None
+        self.assertIsNone(loaded.generation_id)
+        self.assertEqual(loaded.overrides, {})
+        self.assertEqual(loaded.stack, "production")
 
     def test_read_run_metrics_refusals_carry_their_fixes(self) -> None:
         run_id = "11111111-2222-4333-8444-555555555555"
@@ -506,9 +528,12 @@ class ReadRows(unittest.TestCase):
             "repeats": 1,
             "kind": "manual",
             "partial": False,
+            "generation_id": None,
+            "overrides": {},
+            "stack": "production",
         }
         logs_fix = stack.logs_fix(RENDERED, record.POSTGRES_SERVICE)
-        cases = (
+        cases = [
             (
                 FakeHost(stdout=json.dumps({"run": None, "results": []})),
                 "no evaluation run exists",
@@ -525,7 +550,17 @@ class ReadRows(unittest.TestCase):
                 "invalid result metrics",
                 logs_fix,
             ),
-        )
+        ]
+        for field, value, name in (
+            ("generation_id", 12, "generation id"),
+            ("overrides", ["fictitious"], "overrides"),
+            ("stack", None, "stack"),
+        ):
+            document = {
+                "run": {**base_run, field: value},
+                "results": [{"case_id": "x", "repeat": 1, "metrics": {}}],
+            }
+            cases.append((FakeHost(stdout=json.dumps(document)), f"invalid {name}", logs_fix))
         for host, expected, fix in cases:
             with self.subTest(expected=expected):
                 loaded, problem = record.read_run_metrics(host, RENDERED, run_id)

@@ -342,6 +342,30 @@ class Help(unittest.TestCase):
         self.assertIn("--run ID", reference.getvalue())
         self.assertIn("recorded evaluation run id", reference.getvalue())
 
+    def test_eval_pair_help_explains_the_read_only_comparison(self) -> None:
+        group = io.StringIO()
+        with contextlib.redirect_stdout(group), self.assertRaises(SystemExit) as ctx:
+            main(["eval", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        entries = help_entries(group.getvalue())
+        self.assertEqual(
+            entries["pair"],
+            "pair two recorded judgments runs and report paired verdicts, "
+            "unjudged top-ten passages, and lost gold without writing",
+        )
+        self.assertEqual(list(entries).index("pair"), list(entries).index("reference") + 1)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            main(["eval", "pair", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = collapsed(out.getvalue())
+        for phrase in (
+            "--run <run id>", "--against <run id>", "paired verdict",
+            "unjudged top-ten passages and lost gold", "writes nothing",
+        ):
+            self.assertIn(phrase, help_text)
+
     def test_eval_baseline_choices_follow_the_closed_registry(self) -> None:
         parser = build_parser()
         argv = ["eval", "run", "--slice", "judgments", "--baseline"]
@@ -452,6 +476,37 @@ class AnnouncementsCommands(unittest.TestCase):
         with patch("gideon.host.announcesync.run_announcements_sync", side_effect=RuntimeError("fictitious failure")), contextlib.redirect_stderr(error):
             self.assertEqual(main(["announcements", "sync"]), 1)
         self.assertIn("gideon announcements sync: internal error", error.getvalue())
+        self.assertIn("Fix:", error.getvalue())
+        self.assertNotIn("Traceback", error.getvalue())
+
+
+class EvalPairCommands(unittest.TestCase):
+    def test_pair_requires_both_ids(self) -> None:
+        for supplied, missing in (("--run", "--against"), ("--against", "--run")):
+            with self.subTest(missing=missing):
+                error = io.StringIO()
+                with contextlib.redirect_stderr(error), self.assertRaises(SystemExit) as ctx:
+                    main(["eval", "pair", supplied, "fictitious-run-id"])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn(f"required: {missing}", error.getvalue())
+
+    def test_pair_dispatches_through_the_guard(self) -> None:
+        tested_id = "11111111-2222-4333-8444-555555555555"
+        comparand_id = "22222222-3333-4444-8555-666666666666"
+        argv = ["eval", "pair", "--run", tested_id, "--against", comparand_id]
+        with patch("gideon.evaluation.pair_command.run_pair", return_value=0) as run:
+            self.assertEqual(main(argv), 0)
+            run.assert_called_once()
+            args = run.call_args.args[0]
+            self.assertEqual((args.command_path, args.run, args.against), ("eval pair", tested_id, comparand_id))
+
+        error = io.StringIO()
+        with (
+            patch("gideon.evaluation.pair_command.run_pair", side_effect=RuntimeError("fictitious failure")),
+            contextlib.redirect_stderr(error),
+        ):
+            self.assertEqual(main(argv), 1)
+        self.assertIn("gideon eval pair: internal error", error.getvalue())
         self.assertIn("Fix:", error.getvalue())
         self.assertNotIn("Traceback", error.getvalue())
 

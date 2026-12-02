@@ -4000,7 +4000,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(row["generator_repository"], self.generator_listing["data"][0]["root"])
         self.assertEqual(json.loads(row["engine_counters"]), [{
             "call": "answer", "thinking": True, "thinking_budget": RESEARCH_CONFIG["thinking_budget"], "finish_reason": finish_reason,
-            "prompt_tokens": 48, "completion_tokens": 23, "reasoning_tokens": 5,
+            "prompt_tokens": 48, "completion_tokens": 23, "reasoning_tokens": 5, "reasoning_end_marks": 0,
         }])
 
         hidden = "".join(
@@ -4188,6 +4188,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual(json.loads(row["overrides"]), overrides)
                 attempt, = json.loads(row["engine_counters"])
                 self.assertEqual((attempt["thinking"], attempt["thinking_budget"]), (thinking, sent_budget))
+                self.assertEqual(attempt["reasoning_end_marks"], 0)
 
     def test_user_claim_cannot_override_repair_thinking(self) -> None:
         """Only the eval identity may submit overrides."""
@@ -4554,6 +4555,31 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual({word: count for word, count in report["quotes"].items() if count}, {"read": 1, "tag_in_quotation": 1})
         self.assertIsNone(row["misses"])
 
+    def test_mark_in_held_text_changes_only_the_answer_attempt_count(self) -> None:
+        results = []
+        for mark, expected_count in (("", 0), ("</think>", 1)):
+            with self.subTest(mark=mark):
+                text = f"{REPAIR_SUPPORTED} [SRC:1]. {REPAIR_HELD} [SRC:?{mark}]."
+                stream = FixtureStream(sse(payload({"content": text}, finish_reason="stop")))
+                self.completions = [completion(stream), repair_response(f"{REPAIR_REWRITE} [SRC:1].")]
+                emitted = self.read_events(self.request(payload=FULL_TURN, private_values=("</think>", REPAIR_HELD)))
+                row = self.assert_answer_row(emitted, "complete")
+                answer_attempt, repair_attempt = json.loads(row["engine_counters"])
+                self.assertEqual(answer_attempt["call"], "answer")
+                self.assertEqual(answer_attempt.pop("reasoning_end_marks"), expected_count)
+                self.assertEqual(repair_attempt["call"], "repair")
+                self.assertIsNone(repair_attempt["reasoning_end_marks"])
+
+                for kind, body in emitted:
+                    if kind == "phase" and body["stage"] == "retrieve":
+                        del body["retrieval"]["timings_ms"]
+                    elif kind == "answer":
+                        del body["timings_ms"]
+                results.append((emitted, row["outcome"], row["gate_report"], answer_attempt, repair_attempt))
+
+        unmarked, marked = results
+        self.assertEqual(marked, unmarked)
+
     def test_repair_splices_the_terminal_answer_and_records_the_eval_thinking_arm(self) -> None:
         """The repair preserves both sides of the placeholder and contributes to M5."""
 
@@ -4628,6 +4654,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual((report["citations"]["full"], report["citations"]["short"]), (1, 1))
         answer_attempt, repair_attempt = json.loads(row["engine_counters"])
         self.assertEqual(answer_attempt["call"], "answer")
+        self.assertEqual(answer_attempt["reasoning_end_marks"], 0)
         envelope = reply.json()
         self.assertEqual(repair_attempt, {
             "call": "repair", "thinking": True, "thinking_budget": budget,
@@ -4635,6 +4662,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "prompt_tokens": envelope["usage"]["prompt_tokens"],
             "completion_tokens": envelope["usage"]["completion_tokens"],
             "reasoning_tokens": envelope["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            "reasoning_end_marks": None,
         })
         timings = json.loads(row["timings_ms"])
         self.assertGreaterEqual(timings["repair"], repair_delay_seconds * 1000)
@@ -5566,7 +5594,7 @@ class TurnEndpoint(TurnEndpointFixture):
             usage={"prompt_tokens": 51, "completion_tokens": 44, "completion_tokens_details": {"reasoning_tokens": 39}},
         ))
         retry_capture = (FIXTURES / "generator-thinking-off.sse").read_bytes()
-        second = FixtureStream(with_finishing_delta(retry_capture, suffix=" [SRC:1] [SRC:1]"))
+        second = FixtureStream(with_finishing_delta(retry_capture, suffix=" </think></think> [SRC:1] [SRC:1]"))
         self.completions = [completion(first), completion(second)]
         retry_closed: list[bool] = []
 
@@ -5598,7 +5626,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertTrue(0 < len(expected) < guardrail.LAG_CHARS)
         self.assertEqual(finish, "stop")
         short_name, _, _ = self.opinion_name.partition(" v. ")
-        expected += f" {self.opinion_name} {self.full_date_parenthetical()} [1]; {short_name} [1]"
+        expected += f" </think></think> {self.opinion_name} {self.full_date_parenthetical()} [1]; {short_name} [1]"
         self.assertEqual([body["text"] for kind, body in emitted if kind == "text"], [expected])
         self.assertEqual([kind for kind, _ in emitted if kind in {"answer", "failure"}], ["answer"])
         self.assertEqual((emitted[-1][1]["text"], emitted[-1][1]["end"]), (self.with_reach(expected), "complete"))
@@ -5609,9 +5637,9 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(json.loads(row["overrides"]), overrides)
         self.assertEqual(json.loads(row["engine_counters"]), [
             {"call": "answer", "thinking": True, "thinking_budget": budget, "finish_reason": "length",
-             "prompt_tokens": 51, "completion_tokens": 44, "reasoning_tokens": 39},
+             "prompt_tokens": 51, "completion_tokens": 44, "reasoning_tokens": 39, "reasoning_end_marks": 0},
             {"call": "answer", "thinking": False, "thinking_budget": None, "finish_reason": finish,
-             "prompt_tokens": None, "completion_tokens": None, "reasoning_tokens": None},
+             "prompt_tokens": None, "completion_tokens": None, "reasoning_tokens": None, "reasoning_end_marks": 2},
         ])
         self.assertEqual(self.turn_logs, [])
         self.assertEqual(self.trips, [])
@@ -5630,7 +5658,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(json.loads(row["overrides"]), overrides)
         self.assertEqual(json.loads(row["engine_counters"]), [{
             "call": "answer", "thinking": False, "thinking_budget": None, "finish_reason": "length",
-            "prompt_tokens": None, "completion_tokens": None, "reasoning_tokens": None,
+            "prompt_tokens": None, "completion_tokens": None, "reasoning_tokens": None, "reasoning_end_marks": 0,
         }])
 
     def test_empty_stop_fails_on_either_attempt(self) -> None:
@@ -5955,11 +5983,12 @@ class TurnEndpoint(TurnEndpointFixture):
             self.assertEqual([entry["end"] for entry in report["hold"]["entries"]], [None])
             answer_attempt, repair_attempt = json.loads(row["engine_counters"])
             self.assertEqual(answer_attempt["call"], "answer")
+            self.assertEqual(answer_attempt["reasoning_end_marks"], 0)
             arm = RESEARCH_CONFIG[REPAIR_THINKING]
             self.assertEqual(repair_attempt, {
                 "call": "repair", "thinking": arm != "off", "thinking_budget": None if arm == "off" else arm,
                 "finish_reason": None,
-                "prompt_tokens": None, "completion_tokens": None, "reasoning_tokens": None,
+                "prompt_tokens": None, "completion_tokens": None, "reasoning_tokens": None, "reasoning_end_marks": None,
             })
             audit = self.assert_research_audit(row, sent_count=sum(body.startswith(b"event: passage\n") for body in delivered))
             self.assertNotIn(REPAIR_HELD, repr(row))
@@ -6009,7 +6038,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assert_research_audit(row, sent_count=sent_count)
                 self.assertEqual(json.loads(row["engine_counters"]), [{
                     "call": "answer", "thinking": True, "thinking_budget": RESEARCH_CONFIG["thinking_budget"], "finish_reason": None,
-                    "prompt_tokens": 48, "completion_tokens": 16, "reasoning_tokens": None,
+                    "prompt_tokens": 48, "completion_tokens": 16, "reasoning_tokens": None, "reasoning_end_marks": 0,
                 }])
                 timings = json.loads(row["timings_ms"])
                 self.assert_turn_metrics(row, (

@@ -531,6 +531,9 @@ def _comparand_document(
             "repeats": 5 if partial else 1,
             "kind": "decision" if partial else "manual",
             "partial": partial,
+            "generation_id": None,
+            "overrides": {},
+            "stack": "production",
         }
     # A partial comparand stopped after two of its five repeats.
     repeats = (1, 2) if partial else (1,)

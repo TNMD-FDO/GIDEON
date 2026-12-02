@@ -15,9 +15,9 @@ class GeneratorSampling:
     fields: Mapping[str, int | float]
 
 
-# exempt: the pinned model card's settings, corrected at a generator bump. Each entry carries the digest of the
-# generation_config.json it was read from, so a bump that moves the file is refused until the entry is read again;
-# a file without min_p leaves the engine's zero, set here explicitly.
+# exempt: the pinned model card's settings, corrected at a generator bump; E42 reads sampling per branch.
+# Each entry carries the digest of the generation_config.json it was read from, so a bump that moves the file is
+# refused until the entry is read again; a file without min_p leaves the engine's zero, set here explicitly.
 GENERATOR_SAMPLING: Final[Mapping[str, GeneratorSampling]] = {
     "Qwen/Qwen3.8-27B-FP8": GeneratorSampling(
         config_digest="sha256:e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e",

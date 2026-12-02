@@ -30,7 +30,10 @@ retrieved; this version removes that limit. The other remains: a chunk that
 swallows two graded passages still earns only the higher grade.
 
 The module is pure over integers, strings, and grades: no file, no clock, no
-host, and no text. Nothing here rounds.
+host, and no passage text. The scoring functions never round. `round_figure`
+is the precision a figure is recorded at, and `mean_figure` and
+`render_figure` the report's; the runner and the paired reading share them,
+so a recomputed figure is held to the record at the record's own precision.
 """
 
 from collections.abc import Iterable, Mapping
@@ -54,8 +57,11 @@ __all__ = [
     "foreign_entries",
     "held_passages",
     "hole_at_10",
+    "mean_figure",
     "ndcg_at_10",
     "recall_at_50",
+    "render_figure",
+    "round_figure",
 ]
 
 DEFINITION_ID: Final[str] = "judgments@2"
@@ -96,3 +102,21 @@ def foreign_entries(ranked: Iterable[Coordinates], manifest: Manifest) -> tuple[
     """Return every foreign coordinate in rank order."""
 
     return tuple(entry for entry in ranked if manifest.get(entry[0]) != entry[1])
+
+
+def round_figure(value: float | None) -> float | None:
+    """Round a defined metric at the result boundary, preserving undefined values."""
+
+    return None if value is None else round(value, 6)
+
+
+def mean_figure(values: tuple[float, ...]) -> float | None:
+    """Average the defined recorded values, preserving an empty population."""
+
+    return None if not values else sum(values) / len(values)
+
+
+def render_figure(value: float | None) -> str:
+    """Print a defined figure at the report's precision or show it as null."""
+
+    return "null" if value is None else f"{value:.6f}"

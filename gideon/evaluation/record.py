@@ -118,7 +118,7 @@ class RecordedRun:
 
 @dataclass(frozen=True, slots=True)
 class ComparandRun:
-    """The content-free measurements needed to compare a recorded run."""
+    """The identity and content-free measurements of a run read for comparison."""
 
     run_id: str
     slice: str | None
@@ -127,6 +127,9 @@ class ComparandRun:
     repeats: int
     kind: str
     partial: bool
+    generation_id: str | None
+    overrides: Mapping[str, object]
+    stack: str
     results: tuple[tuple[str, int, Mapping[str, object]], ...]
 
 
@@ -527,7 +530,8 @@ def _metrics_read_sql(run_id: str) -> str:
     bound_id = _text_variable("run_id", run_id, lines, "::uuid")
     lines.append(
         f"""WITH selected_run AS (
-    SELECT run_id, started_at, slice, eval_set_version, set_digest, repeats, kind, partial
+    SELECT run_id, started_at, slice, eval_set_version, set_digest, repeats, kind, partial,
+           generation_id, overrides, stack
     FROM eval_runs
     WHERE run_id = {bound_id}
     ORDER BY started_at DESC
@@ -542,7 +546,10 @@ SELECT json_build_object(
             'set_digest', set_digest,
             'repeats', repeats,
             'kind', kind,
-            'partial', partial
+            'partial', partial,
+            'generation_id', generation_id,
+            'overrides', overrides,
+            'stack', stack
         )
         FROM selected_run
     ),
@@ -598,6 +605,9 @@ def _decoded_comparand(stdout: str, run_id: str, fix: str) -> ComparandRun:
         repeats=_int_field(run.get("repeats"), "repeats", fix),
         kind=_text_field(run.get("kind"), "kind", fix),
         partial=_bool_field(run.get("partial"), "partial state", fix),
+        generation_id=_optional_text_field(run.get("generation_id"), "generation id", fix),
+        overrides=_mapping_field(run.get("overrides"), "overrides", fix),
+        stack=_text_field(run.get("stack"), "stack", fix),
         results=tuple(
             (
                 _text_field(row.get("case_id"), "case id", fix),
@@ -685,12 +695,12 @@ def read_run(
 def read_run_metrics(
     io: Host, rendered_dir: PathLike, run_id: str
 ) -> tuple[ComparandRun | None, Problem | None]:
-    """Read a recorded run's code-computed metrics, never its judge mapping.
+    """Read a recorded run's identity and code-computed metrics.
 
-    A decision pairs against these per-case metrics; the statement selects each
-    result's case id, repeat, and ``metrics`` alone, so no judge-derived value
-    can reach a paired figure. A reader that cannot run answers with the
-    database's logs, since the id itself was well formed.
+    This read serves a decision's comparand and both arms of a paired reading.
+    The statement selects neither ``judge`` nor the engine columns, so no
+    judge-derived value can reach a paired figure. A reader that cannot run
+    answers with the database's logs, since the id was well formed.
     """
 
     malformed = _malformed_id(run_id)

@@ -26,8 +26,11 @@ from gideon.evaluation.rankmetrics2 import (
     foreign_entries,
     held_passages,
     hole_at_10,
+    mean_figure,
     ndcg_at_10,
     recall_at_50,
+    render_figure,
+    round_figure,
 )
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
 from gideon.host import report
@@ -177,22 +180,8 @@ def _assess_query(
     )
 
 
-def _rounded(value: float | None) -> float | None:
-    """Round a defined metric at the result boundary, never producing NaN."""
-
-    return None if value is None else round(value, 6)
-
-
-def _mean(values: tuple[float, ...]) -> float | None:
-    return None if not values else sum(values) / len(values)
-
-
-def _render_figure(value: float | None) -> str:
-    return "null" if value is None else f"{value:.6f}"
-
-
 def _render_kappa(value: KappaValue) -> str:
-    return _render_figure(value) if isinstance(value, float) else value
+    return render_figure(value) if isinstance(value, float) else value
 
 
 def _assessment_lines(
@@ -222,9 +211,9 @@ def _assessment_lines(
         f"{grade_counts}, relevant {relevant_holes}",
         f"assessor disagreement {pair_count} pairs across {pair_queries} queries, "
         f"four-grade differing {comparison.four_grade_differing} "
-        f"rate {_render_figure(four_grade_rate)} kappa {_render_kappa(comparison.four_grade_kappa)}, "
+        f"rate {render_figure(four_grade_rate)} kappa {_render_kappa(comparison.four_grade_kappa)}, "
         f"relevant differing {comparison.relevant_differing} "
-        f"rate {_render_figure(relevant_rate)} kappa {_render_kappa(comparison.relevant_kappa)}",
+        f"rate {render_figure(relevant_rate)} kappa {_render_kappa(comparison.relevant_kappa)}",
     )
 
 
@@ -272,7 +261,7 @@ def _report(
             for result in results
             if isinstance(result.metrics[key], float)
         )
-        lines.append(f"{key} mean {_render_figure(_mean(values))} count {len(values)}")
+        lines.append(f"{key} mean {render_figure(mean_figure(values))} count {len(values)}")
     lines.extend(omission_lines)
     lines.extend(assessment_lines)
     touched = tuple(result for result in results if result.metrics["dropped_passages"])
@@ -326,7 +315,8 @@ def _failed(
     message_ids = {} if message_ids is None else message_ids
     results = tuple(
         CaseResult(
-            case_id, 1, "fail", {"omission": None, "problem": code}, latency_ms=reply_latencies.get(case_id),
+            case_id, 1, "fail", {"omission": None, "problem": code, "top_ten": None},
+            latency_ms=reply_latencies.get(case_id),
             provenance_ref=message_ids.get(case_id),
         )
         for case_id in case_ids
@@ -466,12 +456,13 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
         covered = case_id in ranked_lists
         foreign = foreign_by_query.get(case_id, ())
         failure = failures.get(case_id, {})
-        can_score = bool(held and covered and not foreign and not failure)
+        clean_ranking = covered and not foreign and not failure
+        can_score = bool(held) and clean_ranking
         if can_score:
             figures: tuple[float | None, float | None, float | None] = (
-                _rounded(ndcg_at_10(ranked, held)),
-                _rounded(recall_at_50(ranked, held)),
-                _rounded(hole_at_10(ranked, held)),
+                round_figure(ndcg_at_10(ranked, held)),
+                round_figure(recall_at_50(ranked, held)),
+                round_figure(hole_at_10(ranked, held)),
             )
         else:
             figures = (None, None, None)
@@ -495,6 +486,8 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
             "ranked_passages": len(ranked),
             "dropped_passages": len(dropped),
             "dropped": list[JSONValue](sorted(dropped_coordinates)),
+            # A list preserves each coordinate field without parsing delimiters in source ids.
+            "top_ten": [list(entry) for entry in ranked[:HOLE_DEPTH]] if clean_ranking else None,
             "foreign_ranked": len(foreign),
             "omission": omission_metrics,
             **failure,

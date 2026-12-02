@@ -910,13 +910,17 @@ class TurnEndpoint:
                     if "first_text" not in turn_log.timings_ms:
                         turn_log.timings_ms["first_text"] = (self._clock() - started) * 1000
 
-        def keep_attempt(call: EngineCall, arm: ThinkingArm, finish_reason: str | None, usage: TokenUsage | None) -> None:
+        def keep_attempt(
+            call: EngineCall, arm: ThinkingArm, finish_reason: str | None, usage: TokenUsage | None,
+            reasoning_end_marks: int | None,
+        ) -> None:
             turn_log.engine_counters.append(AttemptCounters(
                 call=call, thinking=arm != "off", thinking_budget=arm if isinstance(arm, int) else None,
                 finish_reason=finish_reason,
                 prompt_tokens=usage.prompt_tokens if usage is not None else None,
                 completion_tokens=usage.completion_tokens if usage is not None else None,
                 reasoning_tokens=usage.reasoning_tokens if usage is not None else None,
+                reasoning_end_marks=reasoning_end_marks,
             ))
 
         await send({
@@ -961,7 +965,7 @@ class TurnEndpoint:
                         with anyio.CancelScope(shield=True):
                             await upstream.aclose()
                 finally:
-                    keep_attempt("answer", arm, finish_reason, mechanics.usage)
+                    keep_attempt("answer", arm, finish_reason, mechanics.usage, mechanics.reasoning_end_marks)
 
                 if mechanics.failure is not None:
                     _LOG.warning("judged stream failed: %s", mechanics.failure)
@@ -982,10 +986,10 @@ class TurnEndpoint:
                         finally:
                             turn_log.timings_ms["repair"] = (self._clock() - repairing) * 1000
                             if repair_outcome is None:
-                                keep_attempt("repair", repair_arm, None, None)
+                                keep_attempt("repair", repair_arm, None, None, None)
                             else:
                                 keep_attempt(
-                                    "repair", repair_outcome.thinking_arm, repair_outcome.finish_reason, repair_outcome.usage,
+                                    "repair", repair_outcome.thinking_arm, repair_outcome.finish_reason, repair_outcome.usage, None,
                                 )
                         turn_log.repair = repair_outcome
                         resolved = hold.resolve(repair_outcome.ends) if repair_outcome.trip is None else None

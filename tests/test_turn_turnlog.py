@@ -76,6 +76,22 @@ class TurnLog(unittest.TestCase):
                 self.assertEqual(row["plan_mode"], mode)
                 self.assertEqual(json.loads(row["provenance"]), self.turn.provenance)
 
+    def test_reasoning_end_marks_accept_only_nonnegative_integers(self) -> None:
+        attempt = turnlog.AttemptCounters(thinking=True)
+        self.turn.engine_counters = [
+            attempt,
+            replace(attempt, reasoning_end_marks=0),
+            replace(attempt, reasoning_end_marks=2),
+            *(replace(attempt, reasoning_end_marks=cast(int, invalid)) for invalid in (-1, "2", 2.0, True, False)),
+        ]
+        turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+
+        self.dispatch.assert_called_once()
+        _, _, columns, values = self.dispatch.call_args.args
+        row = dict(zip(columns, values, strict=True))
+        counts = [entry["reasoning_end_marks"] for entry in json.loads(row["engine_counters"])]
+        self.assertEqual(counts, [None, 0, 2, None, None, None, None, None])
+
     def test_projects_the_row_without_free_text(self) -> None:
         self.turn.chat_id = SENTINEL
         self.turn.message_id = "x" * 129
@@ -117,7 +133,7 @@ class TurnLog(unittest.TestCase):
         )]
         budget = 23
         self.turn.engine_counters = [
-            turnlog.AttemptCounters(True, "length", 12, 7, 3, thinking_budget=budget),
+            turnlog.AttemptCounters(True, "length", 12, 7, 3, thinking_budget=budget, reasoning_end_marks=2),
             turnlog.AttemptCounters(False, SENTINEL, -1, 4, call="repair"),
         ]
         citations = citation.GateReport(
@@ -206,9 +222,9 @@ class TurnLog(unittest.TestCase):
                 self.assertEqual(kept[column], json.loads(row[column]))
         self.assertEqual(json.loads(row["engine_counters"]), [
             {"call": "answer", "thinking": True, "thinking_budget": budget, "finish_reason": "length",
-             "prompt_tokens": 12, "completion_tokens": 7, "reasoning_tokens": 3},
+             "prompt_tokens": 12, "completion_tokens": 7, "reasoning_tokens": 3, "reasoning_end_marks": 2},
             {"call": "repair", "thinking": False, "thinking_budget": None, "finish_reason": None,
-             "prompt_tokens": None, "completion_tokens": 4, "reasoning_tokens": None},
+             "prompt_tokens": None, "completion_tokens": 4, "reasoning_tokens": None, "reasoning_end_marks": None},
         ])
         self.assertEqual(json.loads(row["gate_report"]), {
             "citation_format": citation.CITATION_FORMAT,

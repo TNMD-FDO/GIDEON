@@ -160,6 +160,12 @@ def _run_reference(args: argparse.Namespace) -> int:
     return host_cli._guarded("eval reference", reference_command.run_reference, args)
 
 
+def _run_pair(args: argparse.Namespace) -> int:
+    from gideon.evaluation import pair_command
+
+    return host_cli._guarded("eval pair", pair_command.run_pair, args)
+
+
 def _run_candidates(args: argparse.Namespace) -> int:
     from gideon.improvement import packet
 
@@ -562,6 +568,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="recorded evaluation run id",
     )
     eval_reference.set_defaults(handler=_run_reference, command_path="eval reference")
+    eval_pair = eval_sub.add_parser(
+        "pair",
+        help=(
+            "pair two recorded judgments runs and report paired verdicts, "
+            "unjudged top-ten passages, and lost gold without writing"
+        ),
+        description=(
+            "Pair two recorded judgments runs and report each metric's paired verdict beside each arm's "
+            "unjudged top-ten passages and lost gold. This command writes nothing."
+        ),
+    )
+    eval_pair.add_argument("--run", required=True, metavar="<run id>", help="tested judgments run id")
+    eval_pair.add_argument("--against", required=True, metavar="<run id>", help="comparand judgments run id")
+    eval_pair.set_defaults(handler=_run_pair, command_path="eval pair")
     eval_candidates = eval_sub.add_parser(
         "candidates",
         help="write the month's rated-down turns as a candidate packet for a person; root-only",

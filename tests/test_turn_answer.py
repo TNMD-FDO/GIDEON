@@ -189,6 +189,57 @@ class TurnAnswer(unittest.TestCase):
                     self.assertEqual(released, [])
                     self.assertIsNone(terminal.answer_event({}))
 
+    def test_reasoning_end_marks_at_every_content_byte_split(self) -> None:
+        raw = (FIXTURES / "generator-thinking-off.sse").read_bytes()
+        content, finish_reason = recorded_answer(EventReassembler().feed(raw))
+        cases = (
+            ("", None, 0),
+            ("</think> ", None, 1),
+            ("</think></think> ", None, 2),
+            *(("", key, 0) for key in REASONING_KEYS),
+        )
+        for prefix, reasoning_key, expected in cases:
+            body = (prefix + content).encode("ascii")
+            for split in range(len(body) + 1):
+                with self.subTest(prefix=prefix, reasoning_key=reasoning_key, split=split):
+                    mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+                    left, right = body[:split], body[split:]
+                    self.assertEqual(mechanics.process(payload({"content": left.decode("ascii")})), AnswerStep())
+                    self.assertEqual(mechanics.reasoning_end_marks, left.count(b"</think>"))
+                    if reasoning_key is not None:
+                        self.assertEqual(mechanics.process(payload({reasoning_key: "</think>"})), AnswerStep())
+                    terminal, _ = self.consume(mechanics, (
+                        payload({"content": right.decode("ascii")}, finish_reason=finish_reason), DONE_EVENT,
+                    ))
+                    self.assertEqual(terminal.outcome, "finished")
+                    self.assertEqual(mechanics.reasoning_end_marks, expected)
+
+    def test_a_mark_fed_one_character_a_delta_counts_once(self) -> None:
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        for character in "The harbor <</think>/think stayed open.":
+            mechanics.process(payload({"content": character}))
+        self.assertEqual(mechanics.reasoning_end_marks, 1)
+
+    def test_counting_marks_preserves_steps_and_terminal_answer_bytes(self) -> None:
+        raw = (FIXTURES / "generator-thinking-off.sse").read_bytes()
+        *opening, finishing, done = EventReassembler().feed(raw)
+        items = (*opening, payload({"content": " </th"}), payload({"content": "ink>"}), finishing, done)
+        baseline = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        with patch.object(baseline, "_count_marks", return_value=None):
+            expected = [baseline.process(item) for item in items]
+
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        steps = [mechanics.process(item) for item in items]
+        self.assertEqual(steps, expected)
+        self.assertEqual([step.outcome for step in steps[-2:]], ["finished", "open"])
+        self.assertTrue(steps[-2].events)
+        timings = {"total": 2500.0}
+        answer = steps[-2].answer_event(timings)
+        self.assertIsInstance(answer, bytes)
+        self.assertEqual(answer, expected[-2].answer_event(timings))
+        self.assertEqual(baseline.reasoning_end_marks, 0)
+        self.assertEqual(mechanics.reasoning_end_marks, 1)
+
     def test_each_reasoning_name_is_withheld_and_empty_choices_are_dropped(self) -> None:
         for key in REASONING_KEYS:
             with self.subTest(key=key):
@@ -244,16 +295,17 @@ class TurnAnswer(unittest.TestCase):
         self.assert_answer(step, step.events, text, "complete")
         self.assertEqual(mechanics.usage, last)
 
-    def test_tripping_chunk_keeps_its_usage(self) -> None:
+    def test_tripping_chunk_keeps_its_usage_and_mark_count(self) -> None:
         mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
         self.assertEqual(mechanics.process(with_usage(payload({}), {"prompt_tokens": 48, "completion_tokens": 1})), AnswerStep())
         step = mechanics.process(with_usage(
-            payload({"content": "The deadline is April 7, 2034."}, finish_reason="stop"),
+            payload({"content": "The deadline is April 7, 2034. </think>"}, finish_reason="stop"),
             {"prompt_tokens": 48, "completion_tokens": 23, "completion_tokens_details": {"reasoning_tokens": 5}},
         ))
         self.assert_tripped(step, step.events, guardrail.DEADLINE_FAMILY.name)
         self.assertEqual(step.finish_reason, "stop")
         self.assertEqual(mechanics.usage, TokenUsage(48, 23, 5))
+        self.assertEqual(mechanics.reasoning_end_marks, 1)
 
     def test_retry_mechanics_starts_without_usage_and_keeps_its_own_counts(self) -> None:
         first = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
@@ -284,6 +336,14 @@ class TurnAnswer(unittest.TestCase):
         answer = event_data(event, "answer")["text"]
         self.assertNotIn("Civ.", answer)
         self.assertIn(notice.REMOVAL_NOTICE, answer)
+
+    def test_attempt_keeps_its_mark_count_while_waiting_for_repair(self) -> None:
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        step = mechanics.process(payload({"content": "The harbor </think> stayed open [SRC:9]."}, finish_reason="stop"))
+        self.assertEqual(step.outcome, "finished")
+        self.assertIsNotNone(step.pending_hold)
+        self.assertIsNone(step.answer_event({}))
+        self.assertEqual(mechanics.reasoning_end_marks, 1)
 
     def test_length_with_content_ends_truncated_after_releasing_its_tail(self) -> None:
         mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
@@ -332,9 +392,10 @@ class TurnAnswer(unittest.TestCase):
             with self.subTest(finish_reason=finish_reason):
                 mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
                 self.assertEqual(mechanics.process(payload({"content": "\n\n"})), AnswerStep())
-                step = mechanics.process(payload({"content": " "}, finish_reason=finish_reason))
+                step = mechanics.process(payload({"content": " ", "reasoning": "</think>"}, finish_reason=finish_reason))
                 self.assertEqual((step.outcome, step.finish_reason, step.events), ("empty", finish_reason, ()))
                 self.assertIsNone(step.answer_event({}))
+                self.assertEqual(mechanics.reasoning_end_marks, 0)
 
     def test_leading_whitespace_rides_with_the_first_visible_text(self) -> None:
         mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))

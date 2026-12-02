@@ -60,6 +60,7 @@ SELECTED = (
     "test_restore",
     "test_rotate",
     "test_segmenter_kit",
+    "test_settings",
     "test_skills_vendored",
     "test_toolchain_pins",
     "test_turn_frontend_sockets",

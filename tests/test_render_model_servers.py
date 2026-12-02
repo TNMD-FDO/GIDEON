@@ -1,5 +1,6 @@
 """The model-server family's pins, rendered blocks, and key refusal."""
 
+import json
 import subprocess
 import tempfile
 import unittest
@@ -73,6 +74,23 @@ class Family(unittest.TestCase):
             model_command(configured, RERANK),
             model_command(baseline, RERANK) + [token for group in projected for token in group],
         )
+
+    def test_reasoning_config_round_trips_as_one_compose_argument(self) -> None:
+        base = inputs(EXAMPLE)
+        pin = base.profile.model(GENERATOR.role)
+        assert pin is not None
+        end = "\n\nThe fictitious generator is ready to answer.\n</think>"
+        value = json.dumps({"reasoning_end_str": end})
+        flags = dict(pin.serve.flags)
+        flags.pop("reasoning-config", None)
+        baseline = replace(pin, serve=replace(pin.serve, flags=flags))
+        configured = replace(pin, serve=replace(pin.serve, flags={**flags, "reasoning-config": value}))
+        profile = replace(base.profile, models=tuple(configured if model is pin else model for model in base.profile.models))
+        document = yaml.safe_load(ComposeArtifact().emit(replace(base, profile=profile)))
+        command = document["services"][GENERATOR.service_name]["command"]
+        self.assertEqual(command, [*model_command(baseline, GENERATOR), "--reasoning-config", value])
+        self.assertNotIn("\n", command[-1])
+        self.assertEqual(json.loads(command[-1]), {"reasoning_end_str": end})
 
     def test_members_are_unique_and_match_the_committed_pins(self) -> None:
         loaded = load_models_lock(ROOT / "models.lock")

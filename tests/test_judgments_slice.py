@@ -236,7 +236,7 @@ class Command(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             checkout, ids = _fixture(directory, grades)
             ranked_path, ranked_bytes = _ranked_file(
-                directory, {1: (1,), 2: (2,), 3: (3,), 4: (), 5: ()}
+                directory, {1: (1,), 2: (2,), 3: (3,), 4: (), 5: (1,)}
             )
             host = _judgments_host(index for index, grade in grades.items() if grade is not None)
             code, stdout, stderr = _invoke(
@@ -254,7 +254,7 @@ class Command(unittest.TestCase):
         self.assertEqual(stderr, "")
         self.assertNotIn("INSERT", stdout)
         self.assertIn("ranked: ok", stdout)
-        self.assertIn("5 queries, 3 passages", stdout)
+        self.assertIn("5 queries, 4 passages", stdout)
         generation = _generation_row()
         self.assertEqual(
             _summary_line(stdout, "judged queries "),
@@ -272,8 +272,7 @@ class Command(unittest.TestCase):
         self.assertEqual(
             _summary_line(stdout, "no grade above 0:"), "no grade above 0: judgments-003"
         )
-        # judgments-005 also has an empty list, but it is ungraded: it is left
-        # out of Hole@10 for want of grades and belongs to the no-grades count.
+        # The ungraded query keeps its ranking and stays out of Hole@10.
         self.assertEqual(
             _summary_line(stdout, "empty ranked list:"), "empty ranked list: judgments-004"
         )
@@ -302,6 +301,10 @@ class Command(unittest.TestCase):
             [metric["hole_at_10"] for metric in metrics],
             [0.0, 0.0, 0.0, None, None],
         )
+        self.assertEqual(
+            [metric["top_ten"] for metric in metrics],
+            [[list(_coordinate(index))] for index in (1, 2, 3)] + [[], [list(_coordinate(1))]],
+        )
         self.assertEqual([metric["omission"] for metric in metrics], [None] * len(ids))
         for variable, expected in (
             ("generation_id", generation["gen_id"]),
@@ -329,6 +332,7 @@ class Command(unittest.TestCase):
             *((source_id, sha256, start, end + step) for step in range(1, HOLE_DEPTH - 3)),
             _coordinate(9),
         )
+        self.assertGreater(len(ranked), HOLE_DEPTH)
         with tempfile.TemporaryDirectory() as directory:
             checkout, (held, dropped) = _fixture(
                 directory, {1: relevant, 2: relevant + 1}, second_grades={1: 0},
@@ -412,15 +416,16 @@ class Command(unittest.TestCase):
             "assessed_model": FIXTURE_MODEL,
         }})
         figures = (1.0, 1.0, round(2 / HOLE_DEPTH, 6))
-        for index, case_id, expected_figures, hole_fields, differing in (
-            (0, held, figures, (2, 1, 0, 0, 1, 0), 0),
-            (1, dropped, (None, None, None), (None,) * 6, 1),
+        for index, case_id, ranking, expected_figures, hole_fields, differing in (
+            (0, held, ranked, figures, (2, 1, 0, 0, 1, 0), 0),
+            (1, dropped, (_coordinate(7),), (None, None, None), (None,) * 6, 1),
         ):
             self.assertEqual(_binding(sql, f"result_{index}_case_id"), case_id)
             self.assertEqual(_binding(sql, f"result_{index}_verdict"), "pass")
             metrics = _result_metrics(sql, index)
             self.assertEqual(metrics, _result_metrics(base_sql, index))
             self.assertEqual(tuple(metrics[key] for key in FIGURE_KEYS), expected_figures)
+            self.assertEqual(metrics["top_ten"], [list(entry) for entry in ranking[:HOLE_DEPTH]])
             judge = json.loads(_binding(sql, f"result_{index}_judge"))
             expected = {
                 "prompt": FIXTURE_PROMPT, "model": FIXTURE_MODEL, "pair_count": 1,
@@ -455,7 +460,7 @@ class Command(unittest.TestCase):
 
     def test_missing_ranked_query_fails_while_an_explicit_empty_list_is_scored(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            checkout, (missing, empty) = _fixture(directory, {1: 2, 2: 3})
+            checkout, (missing, empty, ungraded) = _fixture(directory, {1: 2, 2: 3, 3: None})
             ranked_path, _ = _ranked_file(directory, {2: ()})
             host = _judgments_host((1, 2))
             code, stdout, stderr = _invoke(
@@ -466,14 +471,16 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(stderr, "")
         self.assertIn("record: ok — run", stdout)
-        for index, case_id, verdict, figures in (
-            (0, missing, "fail", (None, None, None)),
-            (1, empty, "pass", (0.0, 0.0, None)),
+        for index, case_id, verdict, figures, top_ten in (
+            (0, missing, "fail", (None, None, None), None),
+            (1, empty, "pass", (0.0, 0.0, None), []),
+            (2, ungraded, "pass", (None, None, None), None),
         ):
             self.assertEqual(_binding(sql, f"result_{index}_case_id"), case_id)
             self.assertEqual(_binding(sql, f"result_{index}_verdict"), verdict)
             metrics = _result_metrics(sql, index)
             self.assertEqual(tuple(metrics[key] for key in FIGURE_KEYS), figures)
+            self.assertEqual(metrics["top_ten"], top_ten)
             self.assertIsNone(metrics["omission"])
         self.assertIn("gate: refuse", stdout)
         self.assertEqual(
@@ -557,8 +564,10 @@ class Command(unittest.TestCase):
     def test_foreign_entries_fail_covered_rows_and_the_run(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             checkout, ids = _fixture(directory, {1: 3, 2: None})
-            ranked_path, _ = _ranked_file(directory, {1: (1, 9), 2: (9,)})
-            host = _judgments_host((1,))
+            held = tuple(range(1, HOLE_DEPTH + 1))
+            foreign = HOLE_DEPTH + 1
+            ranked_path, _ = _ranked_file(directory, {1: (*held, foreign), 2: (foreign,)})
+            host = _judgments_host(held)
             code, stdout, stderr = _invoke(
                 ["eval", "run", "--slice", "judgments", "--ranked", str(ranked_path)],
                 **_run_kwargs(host, checkout=checkout, court_path=checkout / "courts.yaml"),
@@ -573,6 +582,7 @@ class Command(unittest.TestCase):
             metrics = _result_metrics(sql, index)
             self.assertEqual(metrics["foreign_ranked"], 1)
             self.assertTrue(all(metrics[key] is None for key in FIGURE_KEYS))
+            self.assertIsNone(metrics["top_ten"])
         self.assertEqual(_summary_line(stdout, "verdict "), "verdict FAIL")
         self.assertEqual(
             _summary_line(stdout, "foreign ranked entries"),
@@ -779,7 +789,8 @@ class RunnerRefusals(unittest.TestCase):
                 result = run_judgments(loaded, "judgments", run_context)
                 self.assertFalse(result.verdict)
                 self.assertEqual(result.results, tuple(
-                    CaseResult(case_id, 1, "fail", {"omission": None, "problem": problem}) for case_id in ids
+                    CaseResult(case_id, 1, "fail", {"omission": None, "problem": problem, "top_ten": None})
+                    for case_id in ids
                 ))
                 self.assertEqual(result.report.splitlines(), [
                     f"{len(ids)} counted, 0 unsigned excluded, door ranked-file",
@@ -1014,6 +1025,8 @@ class ResearchRunner(unittest.TestCase):
         assert lock is not None and site_config is not None
         profile = lock.profile(site_config.hardware_profile)
         assert profile is not None
+        coordinates_by_chunk = dict(zip((entry["chunk_id"] for entry in self.pool), self.ranked, strict=True))
+        self.assertGreater(len(coordinates_by_chunk), HOLE_DEPTH)
         for stack_name, baseline in product((PRODUCTION_STACK, CI_STACK), (None, *baselines.BASELINES)):
             with self.subTest(stack=stack_name, baseline=baseline):
                 self.host.calls.clear()
@@ -1067,11 +1080,16 @@ class ResearchRunner(unittest.TestCase):
                     "definition": DEFINITION_ID, "door": "turn", "config_hash": expected_hash,
                     **additional,
                 }})
+                top_ten = [
+                    list(coordinates_by_chunk[entry["chunk_id"]])
+                    for entry in sorted(wire_reply["pool"], key=lambda entry: entry["rank"])[:HOLE_DEPTH]
+                ]
                 for index in range(len(self.ids)):
                     self.assertEqual(_binding(sql, f"result_{index}_verdict"), "pass")
                     self.assertEqual(float(_binding(sql, f"result_{index}_latency_ms")), self.reply["timings_ms"]["total"])
                     metrics = _result_metrics(sql, index)
                     self.assertEqual(metrics["ranked_passages"], len(self.pool))
+                    self.assertEqual(metrics["top_ten"], top_ten)
                     omission_metrics = metrics["omission"]
                     assert isinstance(omission_metrics, dict)
                     self.assertEqual(omission_metrics["definition"], omission.DEFINITION_ID)
@@ -1094,6 +1112,7 @@ class ResearchRunner(unittest.TestCase):
                     metrics = _result_metrics(sql, len(self.ids) - 1)
                     self.assertEqual(metrics["problem"], "config-differs")
                     self.assertIsNone(metrics["omission"])
+                    self.assertIsNone(metrics["top_ten"])
                     self._assert_recorded_message_ids(sql, stdout)
 
     def test_command_routes_refused_probes_to_the_sibling_and_prints_their_fixes(self) -> None:
@@ -1129,6 +1148,9 @@ class ResearchRunner(unittest.TestCase):
         self.assertTrue(file_run.verdict, file_run.report)
         self.assertTrue(file_run.report.splitlines()[0].endswith("door ranked-file"))
         self.assertTrue(any(row.metrics["ndcg_at_10"] for row in file_run.results))
+        self.assertEqual([row.metrics["top_ten"] for row in file_run.results], [
+            [list(entry) for entry in self.ranked[:HOLE_DEPTH]], [],
+        ])
         empty = {**self.reply, "pool": [], "final_set": [], "support_level": "none"}
         options: tuple[tuple[str, Mapping[str, JSONValue] | None], ...] = (
             ("shipped", None), *((word, dict(overrides)) for word, overrides in baselines.BASELINES.items()),
@@ -1356,7 +1378,7 @@ class ResearchRunner(unittest.TestCase):
         self.assertFalse(run.verdict)
         self.assertEqual(run.results, tuple(
             CaseResult(
-                case_id, 1, "fail", {"omission": None, "problem": "record-unreachable"},
+                case_id, 1, "fail", {"omission": None, "problem": "record-unreachable", "top_ten": None},
                 latency_ms=self.reply["timings_ms"]["total"], provenance_ref=message_id,
             )
             for case_id, message_id in self.sent_ids
@@ -1380,6 +1402,7 @@ class ResearchRunner(unittest.TestCase):
         self.assertEqual(row.verdict, "fail")
         self.assertEqual(row.metrics["foreign_ranked"], sum(entry[0] == foreign_source for entry in self.ranked))
         self.assertIsNone(row.metrics["omission"])
+        self.assertIsNone(row.metrics["top_ten"])
         self.assertIn(f"{omission.DEFINITION_ID} depth none", run.report.splitlines())
 
     def test_second_repeat_mints_fresh_message_ids(self) -> None:
@@ -1439,6 +1462,7 @@ class ResearchRunner(unittest.TestCase):
                 self.assertEqual(row.verdict, "fail")
                 self.assertTrue(all(row.metrics[key] is None for key in FIGURE_KEYS))
                 self.assertIsNone(row.metrics["omission"])
+                self.assertIsNone(row.metrics["top_ten"])
                 expected_latency = None if row.case_id in (failed, cut, invalid) else self.reply["timings_ms"]["total"]
                 self.assertEqual(row.latency_ms, expected_latency)
                 if row.case_id == failed:
@@ -1455,7 +1479,7 @@ class ResearchRunner(unittest.TestCase):
         self.assertFalse(run.verdict)
         self.assertEqual(run.results, tuple(
             CaseResult(
-                case_id, 1, "fail", {"omission": None, "problem": "record-unreachable"},
+                case_id, 1, "fail", {"omission": None, "problem": "record-unreachable", "top_ten": None},
                 latency_ms=self.reply["timings_ms"]["total"], provenance_ref=message_id,
             )
             for case_id, message_id in self.sent_ids
@@ -1475,7 +1499,7 @@ class ResearchRunner(unittest.TestCase):
         self.assertFalse(run.verdict)
         self.assertEqual(run.results, tuple(
             CaseResult(
-                case_id, 1, "fail", {"omission": None, "problem": "record-unreachable"},
+                case_id, 1, "fail", {"omission": None, "problem": "record-unreachable", "top_ten": None},
                 latency_ms=None if case_id == cut else self.reply["timings_ms"]["total"],
                 provenance_ref=message_id,
             )
@@ -1490,7 +1514,10 @@ class ResearchRunner(unittest.TestCase):
         cases[stray] = {"id": stray, "suite": "segmenter", "category": "segmenter"}
         run = self._run(replace(self.loaded, cases_by_id=cases), self.context, {})
         self.assertFalse(run.verdict)
-        self.assertTrue(all(row.metrics == {"omission": None, "problem": "case-not-judgments"} for row in run.results))
+        self.assertTrue(all(
+            row.metrics == {"omission": None, "problem": "case-not-judgments", "top_ten": None}
+            for row in run.results
+        ))
         self.assertIn(f"counted cases outside the judgments queries: {stray}", run.report)
         self.assertIn("List only judgments queries in the set's judgments slice", run.report)
         self.assertEqual([event for event in self.events if event != "checkpoint"], [])
@@ -1501,14 +1528,18 @@ class ResearchRunner(unittest.TestCase):
         retry = report.command("eval run --slice judgments --generation <name>")
         self.assertIn(retry, run.report)
         self.assertNotIn("--ranked", run.report)
-        self.assertTrue(all(row.metrics == {"omission": None, "problem": "generation-unresolved"} for row in run.results))
+        self.assertTrue(all(
+            row.metrics == {"omission": None, "problem": "generation-unresolved", "top_ten": None}
+            for row in run.results
+        ))
         self.assertEqual(self.events, [])
 
     def test_missing_prepared_hash_refuses_before_minting_or_sending(self) -> None:
         run = self._run(self.loaded, replace(self.context, expected_config_hash=None), {})
         self.assertFalse(run.verdict)
         self.assertEqual(run.results, tuple(
-            CaseResult(case_id, 1, "fail", {"omission": None, "problem": "config-differs"}) for case_id in self.ids
+            CaseResult(case_id, 1, "fail", {"omission": None, "problem": "config-differs", "top_ten": None})
+            for case_id in self.ids
         ))
         self.assertEqual(self.events, [])
 

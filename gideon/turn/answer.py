@@ -22,6 +22,8 @@ from gideon.turn.research import RESEARCH_CONFIG
 
 # The branch identifies Legal chats in the shared guardrail record.
 LEGAL_BRANCH: Final = "gideon-legal"
+# The reasoning parser's natural end; one in content means reasoning reached the answer.
+REASONING_END_MARK: Final = "</think>"
 
 Outcome = Literal["open", "tripped", "finished", "empty", "engine-error"]
 
@@ -161,6 +163,8 @@ class AnswerMechanics:
         self._held = ""
         self._model_visible = False
         self._usage: TokenUsage | None = None
+        self._reasoning_end_marks = 0
+        self._reasoning_end_tail = ""
         self.failure: str | None = None
 
     def __repr__(self) -> str:
@@ -172,6 +176,23 @@ class AnswerMechanics:
         """The last well-formed usage from this attempt, if any."""
 
         return self._usage
+
+    @property
+    def reasoning_end_marks(self) -> int:
+        """Count of reasoning end marks in the content received so far."""
+
+        return self._reasoning_end_marks
+
+    def _count_marks(self, content: str) -> None:
+        """Count marks in content, carrying only a partial mark's prefix to the next delta."""
+
+        text = self._reasoning_end_tail + content
+        self._reasoning_end_marks += text.count(REASONING_END_MARK)
+        self._reasoning_end_tail = next(
+            (REASONING_END_MARK[:length] for length in range(len(REASONING_END_MARK) - 1, 0, -1)
+             if text.endswith(REASONING_END_MARK[:length])),
+            "",
+        )
 
     def _screen(self, text: str) -> guardrail.Trip | None:
         state = self._check.state
@@ -230,6 +251,8 @@ class AnswerMechanics:
         if finish_reason is not None and not isinstance(finish_reason, str):
             raise TypeError("Stream finish reason must be text or null.")
 
+        if content:
+            self._count_marks(content)
         released = self._check.append(content) if content else ""
         if (trip := self._check.state.trip) is not None:
             return self._trip_step(trip, finish_reason=finish_reason)
