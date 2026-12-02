@@ -120,7 +120,10 @@ _PROJECT_SERVICES = {
         "prometheus", "grafana", "cadvisor", "postgres-exporter", "dcgm-exporter",
         "node-exporter", "blackbox-exporter",
     }),
-    DRILL_PROJECT: DATA_SERVICES,
+    DRILL_PROJECT: DATA_SERVICES | frozenset({
+        "qdrant", "opensearch", "gideon-api",
+        "drill-engine-relay", "drill-embed-relay", "drill-rerank-relay",
+    }),
     CI_PROJECT: DATA_SERVICES | frozenset({
         *_CI_SERVICES, RECORD_RELAY, "engine-relay", "embed-relay", "rerank-relay",
     }),

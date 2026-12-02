@@ -39,7 +39,7 @@ class FinalHit:
     rank: int
     stage2_score: float | None
     authority_tier: str
-    seat: Literal["pin", "controlling", "score"]
+    seat: Literal["pin", "controlling", "score", "frozen"]
     object: int | None
     doc_id: str
     tokens: int
@@ -56,6 +56,14 @@ class FinalSet:
     counts: dict[str, object]
     support_level: SupportLevel
     floor_dropped: tuple[str, ...]
+
+
+def support_level(size: int, thin_below: int) -> SupportLevel:
+    """Classify support by the number of passages in the final set."""
+
+    if size == 0:
+        return "none"
+    return "thin" if size < thin_below else "ok"
 
 
 def support_exemption(route: PlanIntent | None, final_set: FinalSet) -> SupportExemption | None:
@@ -211,7 +219,6 @@ def choose(
             doc_id=passage.doc_id, tokens=passage.token_count,
         ))
     size = len(hits)
-    support_level: SupportLevel = "none" if size == 0 else "thin" if size < config["abstention.thin_below"] else "ok"
     return FinalSet(tuple(hits), {
         "candidates": candidate_count,
         "size": size,
@@ -227,4 +234,4 @@ def choose(
         "floor": floor,
         "floor_dropped": len(under_floor),
         "best_under_floor": raw_score(under_floor[0]) if under_floor else None,
-    }, support_level, tuple(entry.chunk_id for entry in under_floor))
+    }, support_level(size, config["abstention.thin_below"]), tuple(entry.chunk_id for entry in under_floor))

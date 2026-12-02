@@ -53,7 +53,8 @@ _SEARCHED_PATTERN = (
     .replace(re.escape("{case_law_date}"), _DATE_PATTERN)
 )
 _CLOSING_SENTENCE_PATTERN = rf"(?:{re.escape(EXISTENCE_SCOPE)}|{re.escape(_EVERY_INSTANCE)})"
-REACH_PATTERN: Final = rf"{_SEARCHED_PATTERN}(?: {re.escape(_BOUND)}(?: {_CLOSING_SENTENCE_PATTERN})?)?"
+_BOUND_PATTERN = rf"{re.escape(_BOUND)}(?: {_CLOSING_SENTENCE_PATTERN})?"
+REACH_PATTERN: Final = rf"(?:{_SEARCHED_PATTERN}(?: {_BOUND_PATTERN})?|{_BOUND_PATTERN})"
 THIN_SUPPORT_PATTERN: Final = re.escape(_THIN_SUPPORT)
 FOOTER_PATTERN: Final = re.escape(_FOOTER).replace(re.escape("{labels}"), LOCKFILE_LABELS_PATTERN)
 
@@ -94,11 +95,11 @@ def closing_block(
 ) -> str:
     """Build the closing paragraphs for the search and any displayed checked text."""
 
-    searched = searched_sentence(corpus.court_names, corpus.case_law_date)
+    searched = searched_sentence(corpus.court_names, corpus.case_law_date) if corpus.court_names else ""
     if not checked_text:
         return searched
 
-    reach = [searched, _BOUND]
+    reach = [searched, _BOUND] if searched else [_BOUND]
     if closing_sentence == "scope":
         reach.append(EXISTENCE_SCOPE)
     elif closing_sentence == "every_instance":

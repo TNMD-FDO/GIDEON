@@ -1136,7 +1136,7 @@ class ComposeShape(unittest.TestCase):
                         )
 
     def test_drill_blocks_differ_from_definitions_only_at_drill_keys(self) -> None:
-        rendered_inputs = inputs(SECOND)
+        rendered_inputs = inputs(SECOND, no_gpu=True)
         target = parse_registry(rendered_inputs.site.registry)
         assert target is not None
         document = drill_compose_document(rendered_inputs)
@@ -1199,7 +1199,7 @@ class ComposeShape(unittest.TestCase):
         )
 
     def test_drill_secrets_follow_the_definitions_mounted_lists(self) -> None:
-        rendered_inputs = inputs(SECOND)
+        rendered_inputs = inputs(SECOND, no_gpu=True)
         target = parse_registry(rendered_inputs.site.registry)
         assert target is not None
         frontend = dict(OpenWebuiService().block(rendered_inputs, target))
@@ -1220,7 +1220,7 @@ class ComposeShape(unittest.TestCase):
         self.assertEqual(drill_frontend["secrets"], [*mounted, extra_secret])
 
     def test_drill_document_is_isolated_and_does_not_archive(self) -> None:
-        document = drill_compose_document(inputs(SECOND))
+        document = drill_compose_document(inputs(SECOND, no_gpu=True))
         self.assertEqual(document["name"], DRILL_PROJECT)
         services = cast(Mapping[str, object], document["services"])
         postgres = cast(Mapping[str, object], services["postgres"])

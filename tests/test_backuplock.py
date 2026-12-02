@@ -501,6 +501,59 @@ class ModelRecordsWait(unittest.TestCase):
         self.assertEqual(self.sleeps, [])
 
 
+class WaitingClaim(unittest.TestCase):
+    def setUp(self) -> None:
+        self.io = LockFake()
+        self.host = cast(LockingHost, self.io)
+        self.lock = backuplock.ENGINE_LOCK
+        self.holder = backuplock.Record("fictitious first evaluation", os.getpid() + 1, NOW)
+        self.io.locks[self.lock.path] = self.holder.to_json()
+        self.sleeps: list[float] = []
+
+    def test_takes_the_engine_lock_after_polling(self) -> None:
+        poll = 3
+
+        def sleep(seconds: float) -> None:
+            self.sleeps.append(seconds)
+            if len(self.sleeps) == 2:
+                self.io.release_lock(self.lock.path)
+
+        claim = backuplock.claim(
+            self.host, command="backup drill", now=NOW,
+            wait_seconds=3 * poll, poll_seconds=poll, sleep=sleep,
+        )
+
+        self.assertEqual(claim, backuplock.Claim(True, "engine lock taken", None, None))
+        self.assertEqual(self.sleeps, [poll, poll])
+        self.assertEqual(self.io.take_calls, [self.lock.path] * 3)
+        self.assertEqual(
+            backuplock.parse(self.io.locks[self.lock.path]),
+            backuplock.Record("backup drill", os.getpid(), NOW),
+        )
+
+    def test_spends_the_wait_and_refuses_with_the_last_holder(self) -> None:
+        poll, remainder = 3, 2
+        last = backuplock.Record("fictitious next evaluation", self.holder.pid + 1, NOW)
+
+        def sleep(seconds: float) -> None:
+            self.sleeps.append(seconds)
+            if seconds == remainder:
+                self.io.locks[self.lock.path] = last.to_json()
+
+        claim = backuplock.claim(
+            self.host, command="backup drill", now=NOW,
+            wait_seconds=2 * poll + remainder, poll_seconds=poll, sleep=sleep,
+        )
+
+        self.assertFalse(claim.taken)
+        self.assertEqual(claim.holder, last)
+        assert claim.refusal is not None
+        self.assertIn(last.command, claim.refusal.detail)
+        self.assertIn(f"ps -p {last.pid}", claim.refusal.fix)
+        self.assertEqual(self.sleeps, [poll, poll, remainder])
+        self.assertEqual(self.io.take_calls, [self.lock.path] * 4)
+
+
 class RealLockContracts(unittest.TestCase):
     def test_real_lock_refuses_then_reopens_after_release(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

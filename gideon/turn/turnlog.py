@@ -265,7 +265,7 @@ def _evidence_entry(hit: _EvidenceHit) -> dict[str, object]:
         "rank": _nonnegative_int(hit.rank),
         "stage2_score": _stage2_score(hit.stage2_score),
         "authority_tier": _authority_tier(hit.authority_tier),
-        "seat": seat if isinstance(seat, str) and seat in ("pin", "controlling", "score") else None,
+        "seat": seat if isinstance(seat, str) and seat in ("pin", "controlling", "score", "frozen") else None,
         "object": _nonnegative_int(hit.object),
         "doc_id": guardrail.bounded_id(hit.doc_id),
         "tokens": _positive_int(hit.tokens),

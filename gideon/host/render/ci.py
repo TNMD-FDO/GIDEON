@@ -5,14 +5,13 @@ on their networks. The reranker relay follows the profile's pin.
 """
 
 import hashlib
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping
 from typing import Final
 
 from gideon.host.cas import ROOT as CAS_ROOT
-from gideon.host.images import RegistryTarget, parse_registry, reference
+from gideon.host.images import parse_registry
 from gideon.host.models import GIGABYTE
-from gideon.host.render import RenderInputs
+from gideon.host.render import RenderInputs, relay
 from gideon.host.render.api import (
     API_CORPUS_DATABASE_HOST_ENV,
     API_CORPUS_PASSWORD_FILE_ENV,
@@ -61,7 +60,6 @@ from gideon.host.render.qdrant import (
     QDRANT_STORAGE_MOUNT,
 )
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME
-from gideon.host.render.services import image_pin
 from gideon.host.render.services.api import ApiService, api_service
 from gideon.host.render.services.model_server import has_reranker
 from gideon.host.render.services.open_webui import OpenWebuiService
@@ -101,9 +99,6 @@ RELAY_SERVICE_NAME: Final[str] = "engine-relay"
 RECORD_RELAY_SERVICE_NAME: Final[str] = "record-relay"
 EMBED_RELAY_SERVICE_NAME: Final[str] = "embed-relay"
 RERANK_RELAY_SERVICE_NAME: Final[str] = "rerank-relay"
-RELAY_SOURCE: Final[str] = "tools/cistack/relay.py"
-RELAY_CONTAINER_PATH: Final[str] = "/relay/relay.py"
-RELAY_MEMORY_LIMIT: Final[int] = 128 * 1024 * 1024
 # The sibling has no recreate rule, only Compose's config diff at ``up -d``, so
 # its API block carries digests of the mounted files the service reads at startup.
 CI_INSTRUCTION_DIGEST_LABEL: Final[str] = "org.gideon.instruction-digest"
@@ -184,37 +179,27 @@ CI_WIPE_PATHS: Final[tuple[str, ...]] = (
 )
 
 
-@dataclass(frozen=True, slots=True)
-class RelayRow:
-    """One sibling relay's service name, production endpoint, and networks."""
-
-    service_name: str
-    target_host: str
-    target_port: int
-    networks: tuple[str, ...]
-
-
-def ci_relays(inputs: RenderInputs) -> tuple[RelayRow, ...]:
+def ci_relays(inputs: RenderInputs) -> tuple[relay.RelayRow, ...]:
     """Return the ordered relay table read by the document and tools.cistack."""
 
     internal_networks = (NETWORK_NAME, INTERNAL_NETWORK_NAME)
-    rows: tuple[RelayRow, ...] = (
-        RelayRow(
+    rows: tuple[relay.RelayRow, ...] = (
+        relay.RelayRow(
             RELAY_SERVICE_NAME, ENGINE_SERVICE_NAME,
             ENGINE_PORT, (NETWORK_NAME, INTEGRATION_NETWORK_NAME),
         ),
-        RelayRow(
+        relay.RelayRow(
             RECORD_RELAY_SERVICE_NAME, container_name(PostgresService.name),
             WORKER_DATABASE_PORT, internal_networks,
         ),
-        RelayRow(
+        relay.RelayRow(
             EMBED_RELAY_SERVICE_NAME, container_name(EMBED.service_name),
             EMBED.port, internal_networks,
         ),
     )
     if has_reranker(inputs.profile, no_gpu=inputs.no_gpu):
         rows += (
-            RelayRow(
+            relay.RelayRow(
                 RERANK_RELAY_SERVICE_NAME, container_name(RERANK.service_name),
                 RERANK.port, internal_networks,
             ),
@@ -237,40 +222,6 @@ def _ci_secret_file(name: str) -> str:
     if name in shared:
         return f"/etc/gideon/secrets/{shared[name]}"
     return f"{CI_SECRETS_DIR}/{name}"
-
-
-def _relay_service(
-    inputs: RenderInputs, target: RegistryTarget, service_name: str,
-    target_host: str, target_port: int, networks: Sequence[str],
-) -> tuple[str, object]:
-    """Build one relay to a production service with listener and target probes."""
-
-    block: dict[str, object] = {
-        "image": reference(target, image_pin(inputs, "gideon")),
-        "restart": "unless-stopped",
-        "entrypoint": ["python3", RELAY_CONTAINER_PATH],
-        "environment": {
-            "RELAY_TARGET": f"{target_host}:{target_port}",
-            "RELAY_PORT": str(target_port),
-        },
-        "volumes": [f"{inputs.checkout}/{RELAY_SOURCE}:{RELAY_CONTAINER_PATH}:ro"],
-        # exempt: two two-second connects fit inside the five-second probe bound.
-        "healthcheck": {
-            "test": [
-                "CMD", "python3", "-c",
-                "import os, socket; "
-                "socket.create_connection(('127.0.0.1', int(os.environ['RELAY_PORT'])), timeout=2).close(); "
-                "host, port = os.environ['RELAY_TARGET'].rsplit(':', 1); "
-                "socket.create_connection((host, int(port)), timeout=2).close()",
-            ],
-            "interval": "30s",
-            "timeout": "5s",
-            "retries": 3,
-            "start_period": "5s",
-        },
-        "networks": list(networks),
-    }
-    return service_name, with_memory_limit(block, RELAY_MEMORY_LIMIT, swap=True)
 
 
 def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
@@ -420,7 +371,7 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         ),
     }
     services.update(
-        _relay_service(inputs, target, row.service_name, row.target_host, row.target_port, row.networks)
+        relay.relay_service(inputs, target, row.service_name, row.target_host, row.target_port, row.networks)
         for row in relays
     )
 

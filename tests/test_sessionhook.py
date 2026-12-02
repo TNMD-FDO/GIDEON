@@ -602,7 +602,7 @@ class OwnerTests(unittest.TestCase):
             compose.container_name(service, project=project): (project, service)
             for project, names in (
                 (compose.PROJECT_NAME, all_service_names()),
-                (drill.DRILL_PROJECT, mapping(drill_document["services"])),
+                (drill.DRILL_PROJECT, mapping(drill_document["services"]).keys() | {drill.DRILL_RERANK_RELAY_SERVICE_NAME}),
                 (ci.CI_PROJECT, mapping(sibling["services"]).keys() | {ci.RERANK_RELAY_SERVICE_NAME}),
             )
             for service in names

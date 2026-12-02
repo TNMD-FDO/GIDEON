@@ -42,7 +42,11 @@ from gideon.host.render.engine import (
     GENERATOR,
     RERANK,
 )
-from gideon.host.render.owui import EVAL_IDENTITY, EVAL_PASSWORD_SECRET
+from gideon.host.render.owui import (
+    EVAL_IDENTITY,
+    EVAL_PASSWORD_SECRET,
+    GENERAL_MODEL_ID,
+)
 from gideon.host.render.services.model_server import model_command
 from gideon.host.report import Problem
 from gideon.host.secrets import SECRET_REGISTRY
@@ -742,6 +746,7 @@ class FakeFrontend:
         self.chat_ids: list[str] = []
         self.records: dict[str, Mapping[str, object]] = {}
         self.requests: list[tuple[str, str, object | None]] = []
+        self.model_listings: list[owui.Response] = []
         self.factory_calls: list[Mapping[str, object]] = []
         self.case_id: str | None = None
         self.case_number = 0
@@ -788,6 +793,10 @@ class FakeFrontend:
 
     def request(self, method: str, path: str, body: object | None) -> owui.Response:
         self.requests.append((method, path, body))
+        if method == "GET" and path == "/api/models":
+            if self.model_listings:
+                return self.model_listings.pop(0)
+            return owui.Response(200, {"data": [{"id": GENERAL_MODEL_ID}]})
         if path == owuiturn._CHAT_LIST_PATH:
             if self.behavior().get("list_error"):
                 raise OwuiError("fixture chat listing failed")
@@ -2106,6 +2115,13 @@ class CommandTests(unittest.TestCase):
         cases = [*sample.frontend.positives, sample.frontend.trip]
         posts = [body for method, path, body in frontend.requests if method == "POST" and path == owuiturn.COMPLETIONS_PATH]
         self.assertEqual(len(posts), len(cases))
+        self.assertEqual(
+            [
+                (method, path) for method, path, _ in frontend.requests
+                if path in {"/api/models", owuiturn.COMPLETIONS_PATH}
+            ],
+            [("GET", "/api/models"), ("POST", owuiturn.COMPLETIONS_PATH)] * len(cases),
+        )
         self.assertEqual(frontend.factory_calls, [{}, {"token": "fixture-session-token"}])
         self.assertEqual(frontend.signin_args, (EVAL_IDENTITY.email, SECRET_VALUE))
         for case, body in zip(cases, posts, strict=True):
@@ -2142,6 +2158,32 @@ class CommandTests(unittest.TestCase):
             self.assertNotIn(case.prompt, output)
             self.assertNotIn(case.prompt, repr(detail))
         self.assertNotIn("I cannot answer that request.", output)
+
+    def test_unlisted_model_fails_before_the_first_frontend_attempt(self) -> None:
+        host = self.make_host()
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        assert sample is not None
+        first = sample.frontend.positives[0]
+        name = f"{engine.FRONTEND_ROW_PREFIX}{first.id}"
+        frontend = self.make_frontend()
+        frontend.model_listings.append(owui.Response(200, {"data": []}))
+
+        code, output, backend = self.run_command(host, frontend=frontend)
+
+        self.assertEqual(code, 1)
+        self.assertIn(
+            f"{name}: refuse — Open WebUI live model listing /api/models did not show {GENERAL_MODEL_ID}. "
+            f"Fix: {engine._frontend_fix(RENDERED)}",
+            output,
+        )
+        self.assertEqual(self.frontend_posts(frontend, first.id), [])
+        self.assertEqual(frontend.requests[:2], [("GET", "/api/models", None)] * 2)
+        figure = self.kept_checks(backend)[name]
+        self.assertFalse(figure["ok"])
+        self.assertEqual(figure["attempts"], 0)
+        self.assertEqual(figure["chats_created"], 0)
+        self.assertFalse(figure["chat_deleted"])
+        self.assertEqual(figure["outcomes"], [])
 
     def test_frontend_finds_its_chat_beside_a_standing_or_vanished_foreign_chat(self) -> None:
         sample = enginesample.load_sample(SAMPLE_PATH, host=self.make_host()).sample
@@ -2266,6 +2308,14 @@ class CommandTests(unittest.TestCase):
         self.assertIn(f"on attempt 2 of {engine.SAMPLE_ATTEMPTS}; attempt 1: answered", output)
         posts = self.frontend_posts(frontend, case.id)
         self.assertEqual(len(posts), 2)
+        self.assertEqual(
+            [
+                (method, path) for method, path, _ in frontend.requests
+                if path in {"/api/models", owuiturn.COMPLETIONS_PATH}
+            ],
+            [("GET", "/api/models"), ("POST", owuiturn.COMPLETIONS_PATH)]
+            * (len(sample.frontend.positives) + len(posts)),
+        )
         self.assertEqual(len({body["id"] for body in posts}), len(posts))
         self.assertEqual(len({body["user_message"]["id"] for body in posts}), len(posts))
         deletes = [path for method, path, _ in frontend.requests if method == "DELETE"]

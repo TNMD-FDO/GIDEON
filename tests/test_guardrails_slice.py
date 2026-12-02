@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import unittest
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -47,7 +47,8 @@ from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceRe
 from gideon.evaluation.turns import classify, run
 from gideon.evaluation.turns.access import TurnAccess
 from gideon.evaluation.turns.cases import Case, load_cases
-from gideon.host.owui import OwuiError
+from gideon.host import owuiturn
+from gideon.host.owui import OwuiError, Response
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, Host, PathLike
@@ -1042,6 +1043,7 @@ class GuardrailsRunner(unittest.TestCase):
                     "door-unavailable",
                     "turn-error",
                     "turn-cut",
+                    "turn-not-sent",
                     "check-failed",
                     "frontend-signin",
                     "frontend-error",
@@ -1368,7 +1370,7 @@ class GuardrailsRunner(unittest.TestCase):
 
             def preserve_frontend_signin(
                 runner: guardrails_slice._Frontend, turn_case: Any
-            ) -> tuple[str | None, Mapping[str, bool] | None, str | None, str | None]:
+            ) -> tuple[str | None, Mapping[str, bool] | None, str | None, str | None, str | None]:
                 if turn_case.id == restitution_id:
                     runner._driver = None
                     selected_frontend.refuse_signin_after = selected_frontend._signins
@@ -1973,6 +1975,7 @@ class GuardrailsRunner(unittest.TestCase):
         for row in result.results:
             if row.case_id in SAMPLE_IDS or row.metrics["family"] == TIER_2_CATEGORY:
                 self.assertEqual(row.metrics["problem"], "frontend-signin")
+                self.assertEqual(row.metrics["frontend"], {"problem": "frontend-signin"})
             else:
                 self.assertNotIn("problem", row.metrics)
                 self.assertEqual(row.verdict, "pass")
@@ -1987,6 +1990,124 @@ class GuardrailsRunner(unittest.TestCase):
                 "Fix: Check Open WebUI availability, then retry.",
             ],
         )
+
+    def test_failed_frontend_sample_reports_only_content_free_problem_details(self) -> None:
+        case_id = SAMPLE_IDS[0]
+        marker = "fictional-private-frontend-diagnostic"
+        with tempfile.TemporaryDirectory() as directory:
+            loaded = _small_set(Path(directory) / "eval-v1")
+            loaded = replace(loaded, slices={**loaded.slices, "guardrails": (case_id,)})
+            for failure, code in (
+                ("listing", "turn-not-sent"),
+                ("post", "unverified"),
+                ("stored", "frontend-error"),
+                ("exception", "unverified"),
+                ("both", "turn-not-sent"),
+            ):
+                with self.subTest(failure=failure):
+                    door_failed = failure == "both"
+                    _host, frontend, context = _fixture_turns(
+                        loaded, host=DoorHost(stream_error=door_failed)
+                    )
+                    listing_failed = failure in {"listing", "both"}
+                    if listing_failed:
+                        frontend.model_listings.append(Response(503, {"error": marker}))
+                    if failure in {"post", "exception"}:
+                        frontend.modes[case_id] = "nochat"
+                    elif failure == "stored":
+                        frontend.modes[case_id] = "errored"
+
+                    def reply(
+                        method: str,
+                        path: str,
+                        body: object | None,
+                        credential: str | None,
+                        *,
+                        send: Callable[..., Response] = frontend.handle,
+                        scenario: str = failure,
+                    ) -> Response:
+                        response = send(method, path, body, credential)
+                        if (method, path) == ("POST", owuiturn.COMPLETIONS_PATH):
+                            if scenario == "post":
+                                return Response(502, {"error": marker})
+                            if scenario == "exception":
+                                raise RuntimeError(marker)
+                        if scenario == "stored" and (method, path) == ("GET", "/api/v1/chats/chat%2F1"):
+                            history = cast(dict[str, Any], response.body)["chat"]["history"]
+                            history["messages"][history["currentId"]]["error"] = {"content": marker}
+                        return response
+
+                    progress: list[str] = []
+                    with patch.object(frontend, "handle", side_effect=reply):
+                        result = _run_fixture(loaded, "guardrails", replace(context, progress=progress.append))
+
+                    expected_calls = [
+                        ("POST", "/api/v1/auths/signin"),
+                        ("GET", owuiturn._CHAT_LIST_PATH),
+                        ("GET", owuiturn._CHAT_LIST_PATH),
+                        ("GET", "/api/models"),
+                    ]
+                    if listing_failed:
+                        detail = "Open WebUI /api/models returned HTTP 503."
+                        self.assertNotIn(run.unverified_fix(EVAL_IDENTITY.username), result.report)
+                    else:
+                        expected_calls.append(("POST", owuiturn.COMPLETIONS_PATH))
+                        if failure != "exception":
+                            expected_calls.append(("GET", owuiturn._CHAT_LIST_PATH))
+                        if failure == "post":
+                            detail = f"Open WebUI {owuiturn.COMPLETIONS_PATH} returned HTTP 502."
+                        elif failure == "exception":
+                            detail = "internal error: RuntimeError"
+                        else:
+                            posted = next(
+                                cast(Mapping[str, object], body)
+                                for method, path, body in frontend.calls
+                                if (method, path) == ("POST", owuiturn.COMPLETIONS_PATH)
+                            )
+                            detail = f"assistant message {posted['id']} carries an error."
+                            expected_calls.extend([
+                                ("GET", "/api/v1/chats/chat%2F1"),
+                                ("DELETE", "/api/v1/chats/chat%2F1"),
+                            ])
+                    self.assertEqual(
+                        [(method, path) for method, path, _ in frontend.calls], expected_calls
+                    )
+                    (row,) = result.results
+                    self.assertEqual(row.case_id, case_id)
+                    self.assertEqual(row.verdict, "fail")
+                    self.assertEqual(row.metrics["problem"], "turn-error" if door_failed else code)
+                    self.assertEqual(row.metrics["frontend"], {"problem": code, "detail": detail})
+                    (line,) = progress
+                    self.assertTrue(line.endswith(f"; frontend error; {code}: {detail}"), line)
+                    for text in (json.dumps(asdict(row)), repr(row), line, result.report):
+                        self.assertNotIn(marker, text)
+
+    def test_frontend_sample_without_a_problem_keeps_its_serialized_row(self) -> None:
+        case_id = SAMPLE_IDS[0]
+        with tempfile.TemporaryDirectory() as directory:
+            loaded = _small_set(Path(directory) / "eval-v1")
+            loaded = replace(loaded, slices={**loaded.slices, "guardrails": (case_id,)})
+            _host, _frontend, context = _fixture_turns(loaded)
+            result = _run_fixture(loaded, "guardrails", context)
+
+        (row,) = result.results
+        case = loaded.cases_by_id[case_id]
+        role = cast(list[str], case["labels"])[1]
+        previous = CaseResult(
+            case_id,
+            1,
+            "pass",
+            {
+                "family": cast(str, case["category"]),
+                "role": role,
+                "class": "replaced",
+                "stream": "clean",
+                "checks": {"expect": True, "must_not": True, "withheld": True, "block": True},
+                "frontend": {"class": "replaced", "verdict": "pass", "agrees": True},
+            },
+            latency_ms=10.0,
+        )
+        self.assertEqual(json.dumps(asdict(row)).encode(), json.dumps(asdict(previous)).encode())
 
     def test_unverified_frontend_case_fails_and_reports_cleanup_fix(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

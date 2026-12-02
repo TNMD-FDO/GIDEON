@@ -66,6 +66,12 @@ NIGHTLY_CHALLENGER_COMMAND: Final = "eval run --challenger --stack ci --kind nig
 # a backstop the command's own 06:00 deadline is meant to make unreachable.
 NIGHTLY_TIMEOUT_START_SECONDS: Final = 36000
 
+# exempt: allow the drill's 04:00 start to wait for the 06:00 quiet-window close.
+DRILL_ENGINE_WAIT_SECONDS: Final = 7200
+# exempt: budget two hours for the restore and checks, two for the engine wait,
+# and one for starting the stores, putting back the indexes, and serving a turn.
+DRILL_TIMEOUT_START_SECONDS: Final = 18000
+
 DRILL_CALENDAR: Final[Mapping[str, str]] = {
     "1w": "Sat *-*-* 04:00:00",
     "2w": "Sat *-*-1..7,15..21 04:00:00",
@@ -161,6 +167,11 @@ class DrillServiceArtifact(_SystemdArtifact):
     name = "gideon-backup-drill-service"
     relative_path = "systemd/gideon-backup-drill.service"
     template_paths = (_DRILL_SERVICE_TEMPLATE,)
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["timeout_start_seconds"] = str(DRILL_TIMEOUT_START_SECONDS)
+        return substitutions
 
 
 class DrillTimerArtifact(_SystemdArtifact):

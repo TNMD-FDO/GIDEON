@@ -10,8 +10,11 @@ from typing import Final
 from gideon import guardrail
 from gideon.evaluation.turns import access, cases, run
 from gideon.host.render.owui import EVAL_IDENTITY
+from gideon.host.sysio import PathLike
 
-PROBLEMS: Final[frozenset[str]] = frozenset({"unverified", "cleanup-failed", "turn-cut"})
+PROBLEMS: Final[frozenset[str]] = frozenset(
+    {"turn-not-sent", "unverified", "cleanup-failed", "turn-cut"}
+)
 """Closed codes a managed row's reading can return, before a suite's own checks."""
 CLEANUP: Final[frozenset[str]] = frozenset({"unverified", "cleanup-failed"})
 """The codes of a chat left behind or never identified, which owe the cleanup fix."""
@@ -19,16 +22,19 @@ CLEANUP: Final[frozenset[str]] = frozenset({"unverified", "cleanup-failed"})
 
 @dataclass(frozen=True, slots=True)
 class Reading:
-    """A managed row's cleanup problem and reported pattern."""
+    """A managed row's problem code, detail, and reported pattern."""
 
     problem: str | None
     pattern_id: str | None
+    detail: str | None = None
 
 
 def read(row: run.TurnRow) -> Reading:
-    """Read a managed turn's cleanup problem before its suite-specific checks."""
+    """Read a managed turn's problem before its suite-specific checks."""
 
-    if row.chat_id is None:
+    if not row.sent:
+        problem = "turn-not-sent"
+    elif row.chat_id is None:
         problem = "unverified"
     elif not row.deleted:
         problem = "cleanup-failed"
@@ -36,7 +42,7 @@ def read(row: run.TurnRow) -> Reading:
         problem = "turn-cut"
     else:
         problem = None
-    return Reading(problem, row.reported_pattern)
+    return Reading(problem, row.reported_pattern, row.problem)
 
 
 def cleanup_fix(problems: Iterable[str | None]) -> str | None:
@@ -57,8 +63,11 @@ class ManagedTurns:
         cases: Path,
         repeat: int,
         stream: bool,
+        rendered_dir: PathLike = run.PRODUCTION_RENDERED_DIR,
     ) -> None:
-        self._driver = run.ApiTurnDriver(turn_access.client_factory, turn_access.password)
+        self._driver = run.ApiTurnDriver(
+            turn_access.client_factory, turn_access.password, rendered_dir=rendered_dir
+        )
         self._spec = run.RunSpec(
             cases=cases,
             repeat=repeat,

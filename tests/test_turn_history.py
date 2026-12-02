@@ -4,6 +4,7 @@ import importlib
 import json
 import unittest
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import patch
@@ -88,14 +89,14 @@ class TurnHistory(unittest.TestCase):
         choices: tuple[Literal["scope", "every_instance"] | None, ...] = (None, "scope", "every_instance")
         expected = counted_name_only(answer, (finding,))
         self.assertEqual(expected.citations_removed, 1)
-        for choice in choices:
-            for support in ("ok", "thin"):
-                for checked in (False, True):
-                    with self.subTest(choice=choice, support=support, checked=checked):
-                        block = notice.closing_block(
-                            corpus, labels, checked_text=checked, support_level=support, closing_sentence=choice,
-                        )
-                        self.assertEqual(counted_name_only(f"{answer}\n\n{block}", (finding,)), expected)
+        for courts, choice, support, checked in product((corpus.court_names, ()), choices, ("ok", "thin"), (False, True)):
+            with self.subTest(courts=courts, choice=choice, support=support, checked=checked):
+                block = notice.closing_block(
+                    replace(corpus, court_names=courts), labels,
+                    checked_text=checked, support_level=support, closing_sentence=choice,
+                )
+                stored = f"{answer}\n\n{block}" if block else answer
+                self.assertEqual(counted_name_only(stored, (finding,)), expected)
 
     def test_stored_notice_loses_its_retired_label_sentence(self) -> None:
         opening = "Legal found nothing in GIDEON's corpus that supports an answer to this question."

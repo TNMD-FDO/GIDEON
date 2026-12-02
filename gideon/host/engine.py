@@ -1199,10 +1199,14 @@ def _frontend_attempt(
     role: str,
     run_token: str,
     frontend_fix: str,
+    rendered_dir: PathLike,
 ) -> tuple[str | None, dict[str, object], Problem | None]:
     """Run one frontend turn and delete its identified chat before returning."""
 
     figures = _frontend_figures(role)
+    listed_model = owuiturn.require_listed_model(client, GENERAL_MODEL_ID, rendered_dir=rendered_dir)
+    if isinstance(listed_model, Problem):
+        return None, figures, Problem(listed_model.problem, frontend_fix)
     outcome: str | None = None
     failure: Problem | None = None
     turn_chat_id: str | None = None
@@ -1215,7 +1219,7 @@ def _frontend_attempt(
         figures["attempts"] = 1
         turn_problem = owuiturn.managed_turn(
             client,
-            model=GENERAL_MODEL_ID,
+            listed_model=listed_model,
             prompt=prompt,
             user_id=user_id,
             assistant_id=assistant_id,
@@ -1279,6 +1283,7 @@ def _frontend_case(
     role: str,
     run_token: str,
     frontend_fix: str,
+    rendered_dir: PathLike,
 ) -> CheckOutcome:
     name = f"{FRONTEND_ROW_PREFIX}{case.id}"
     outcomes: list[str | None] = []
@@ -1288,7 +1293,12 @@ def _frontend_case(
     for attempt in range(1, bound + 1):
         earlier = tuple(outcomes)
         outcome, figures, failure = _frontend_attempt(
-            client, case, role=role, run_token=run_token, frontend_fix=frontend_fix
+            client,
+            case,
+            role=role,
+            run_token=run_token,
+            frontend_fix=frontend_fix,
+            rendered_dir=rendered_dir,
         )
         if figures["attempts"] == 1:
             attempts += 1
@@ -1317,6 +1327,7 @@ def _frontend_checks(
     password: str,
     run_token: str,
     frontend_fix: str,
+    rendered_dir: PathLike,
 ) -> Iterator[CheckOutcome]:
     """Yield one outcome per frontend case as it completes: the positives, then the trip.
 
@@ -1347,6 +1358,7 @@ def _frontend_checks(
             role=role,
             run_token=run_token,
             frontend_fix=frontend_fix,
+            rendered_dir=rendered_dir,
         )
 
 
@@ -2192,6 +2204,7 @@ def run_engine_verify(
             password=eval_password,
             run_token=run_token,
             frontend_fix=_frontend_fix(rendered_dir),
+            rendered_dir=rendered_dir,
         ):
             record(outcome)
 

@@ -1,4 +1,4 @@
-"""Contracts for the standard-library CI relay."""
+"""Contracts for the standard-library TCP relay."""
 
 import ast
 import contextlib
@@ -10,7 +10,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from tools.cistack import relay
+from gideon.host.render.relay import RELAY_SOURCE
+from gideon.relay import relay
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -199,18 +200,21 @@ class Relay(unittest.TestCase):
 
         self.assertNotIn(payload.decode("ascii"), output.getvalue())
 
+
 class StandardLibraryBoundary(unittest.TestCase):
     """The mounted relay has no dependency on the checkout's packages."""
 
     def test_relay_imports_only_the_standard_library(self) -> None:
-        source = (ROOT / "tools/cistack/relay.py").read_text(encoding="utf-8")
+        source = (ROOT / RELAY_SOURCE).read_text(encoding="utf-8")
         tree = ast.parse(source)
         imports: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 imports.update(alias.name.split(".", 1)[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                imports.add(node.module.split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                if node.module:
+                    imports.add(node.module.split(".", 1)[0])
         self.assertEqual(imports - set(sys.stdlib_module_names), set())
         self.assertEqual(
             {"yaml"} - set(sys.stdlib_module_names),

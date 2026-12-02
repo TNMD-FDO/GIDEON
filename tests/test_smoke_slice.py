@@ -329,6 +329,30 @@ class SmokeRunner(unittest.TestCase):
                 self.assertIn(f"{cause} 1:", result.report)
                 self.assertEqual(host.judge_requests, [])
 
+    def test_classless_frontend_problem_disagrees_without_counting_as_a_frontend_case(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _root, loaded = _temporary_smoke_set(Path(directory))
+            _host, context = _context(loaded)
+            case_id = _SAMPLE[0]
+
+            def classless(row: CaseResult) -> CaseResult:
+                return replace(
+                    row,
+                    metrics={**row.metrics, "frontend": {
+                        "problem": "turn-not-sent", "detail": "Fictitious listing failure."
+                    }},
+                )
+
+            composite = _composite_with_runner("guardrails", _mutating_guardrails(case_id, classless))
+            result = composite.run(loaded, "smoke", context)
+
+        self.assertFalse(result.verdict)
+        self.assertIn(f"  disagreeing 1: {case_id}\n", result.report)
+        self.assertIn(
+            f"smoke: fail; {len(result.results)} cases, {len(_SAMPLE) - 1} at the frontend\n",
+            result.report,
+        )
+
     def test_answered_positive_with_its_figure_absent_is_blocked_as_the_suite_reads_it(
         self,
     ) -> None:

@@ -1,5 +1,9 @@
 """Shared managed turns for the pinned Open WebUI frontend.
 
+Each managed turn first reads the signed-in caller's live model listing to
+refresh the frontend's model cache. The post requires the model that read
+showed.
+
 The recipe relies on the pinned routes' behaviour: the managed completion
 returns ``null`` and persists the turn, the chat list is the way to learn the
 created chat id, and the stored history holds the answer as the service
@@ -16,12 +20,15 @@ once neither read nor delete each other's records.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Final, cast
 from urllib.parse import quote
 
-from gideon.host import stack
+from gideon.host import owui, stack
 from gideon.host.owui import Client, OwuiError, OwuiTimeout, Response
+from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.report import Problem, Timeout
+from gideon.host.sysio import PathLike
 
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
 # Omitting ``page`` leaves the frontend's chat list unpaged, so the listing
@@ -42,6 +49,13 @@ _FIND_FIX: Final = (
 # The frontend's own logs are the next step when a turn or a record differs
 # from what the frontend routes promise.
 LOGS_FIX: Final = stack.logs_fix(_RENDERED_DIR, "open-webui")
+
+
+@dataclass(frozen=True, slots=True)
+class ListedModel:
+    """The requested model confirmed in the signed-in caller's live listing."""
+
+    id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,10 +136,31 @@ def chat_ids(client: Client) -> frozenset[str]:
     return frozenset(identifiers)
 
 
+def require_listed_model(
+    client: Client, model: str, *, rendered_dir: PathLike
+) -> ListedModel | Problem:
+    """Refresh the model cache once and confirm the model is available to post."""
+
+    try:
+        ids = owui.list_live_model_ids(client)
+    except OwuiError as exc:
+        problem = exc.problem
+    except (OSError, HTTPException):
+        problem = "Open WebUI live model listing request failed."
+    else:
+        if model in ids:
+            return ListedModel(model)
+        return Problem(
+            f"Open WebUI live model listing /api/models did not show {model}.",
+            f"Run {stack.logs_fix(rendered_dir, API_SERVICE_NAME)}, then retry.",
+        )
+    return Problem(problem, stack.logs_fix(rendered_dir, "open-webui"))
+
+
 def managed_turn(
     client: Client,
     *,
-    model: str,
+    listed_model: ListedModel,
     prompt: str,
     user_id: str,
     assistant_id: str,
@@ -146,7 +181,7 @@ def managed_turn(
     """
 
     body = {
-        "model": model,
+        "model": listed_model.id,
         "stream": True,
         "messages": [{"role": "user", "content": prompt}],
         "parent_id": None,
@@ -157,7 +192,7 @@ def managed_turn(
             "parentId": None,
             "childrenIds": [assistant_id],
             "timestamp": timestamp,
-            "models": [model],
+            "models": [listed_model.id],
         },
         "id": assistant_id,
     }

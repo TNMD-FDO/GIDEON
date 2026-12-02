@@ -53,7 +53,7 @@ from gideon.turn import (
     statusline,
     turnaudit,
 )
-from gideon.turn.admission import claim, parse, settle
+from gideon.turn.admission import claim, parse, read_evidence, settle
 from gideon.turn.answer import (
     LEGAL_BRANCH,
     AnswerMechanics,
@@ -72,6 +72,7 @@ from gideon.turn.embedder import (
     embed_query,
     listing_repository,
 )
+from gideon.turn.frozen import FrozenEvidence
 from gideon.turn.fusion import LegHit, PinnedHit, fuse
 from gideon.turn.generation import (
     TURN_COLLECTION,
@@ -89,6 +90,7 @@ from gideon.turn.provenance import (
     LegRun,
     RequestSpan,
     TurnTimings,
+    frozen_reply_body,
     plan_provenance,
     prompt_provenance,
     reply_body,
@@ -140,6 +142,15 @@ class _Retrieval:
     exemption: finalset.SupportExemption | None
 
 
+@dataclass(frozen=True, repr=False, slots=True)
+class _AnswerEvidence:
+    """The prompt hits, citation hits, and chip passages in final-set order."""
+
+    prompt_hits: tuple[prompt.EvidenceHit, ...]
+    citation_hits: tuple[CitationHit, ...]
+    passages: tuple[passages.Passage, ...]
+
+
 async def _cancel_pending(*tasks: asyncio.Task[Any]) -> None:
     for task in tasks:
         if not task.done():
@@ -176,18 +187,18 @@ async def _generator_sampling(engine: EngineClient, served_name: str) -> tuple[G
     raise TurnFailure(State.GENERATOR_OUTSIDE_RELEASE, "generate")
 
 
-def _log_failure(failure: TurnFailure, generation: PinnedGeneration | None) -> None:
+def _log_failure(failure: TurnFailure, generation_id: str | None) -> None:
     _LOG.warning(
         "state=%s word=%s generation=%s", failure.state, failure.word or "-",
-        generation.gen_id if generation is not None else "-",
+        generation_id if generation_id is not None else "-",
     )
 
 
-def _internal_failure(error: Exception, generation: PinnedGeneration | None) -> TurnFailure:
+def _internal_failure(error: Exception, generation_id: str | None) -> TurnFailure:
     failure = TurnFailure(State.INTERNAL_ERROR)
     _LOG.error(
         "state=%s word=- generation=%s exception=%s", failure.state,
-        generation.gen_id if generation is not None else "-", type(error).__name__,
+        generation_id if generation_id is not None else "-", type(error).__name__,
     )
     return failure
 
@@ -258,6 +269,7 @@ class TurnEndpoint:
         try:
             turn = parse(await _read_body(request))
             claimed = claim(turn, request.headers.getlist(settings.source_header), settings.eval_identity)
+            turn = read_evidence(turn)
             clients: TurnClients = request.app.state.turn_clients
             caller = await admit_caller(claimed, turn.session_token, turn.kb_ids, clients.frontend)
             settled = settle(turn, reranker=settings.rerank_url is not None)
@@ -283,15 +295,19 @@ class TurnEndpoint:
             return
 
         config = settled.retrieval_config
+        frozen = turn.evidence if isinstance(turn.evidence, FrozenEvidence) else None
         history_entries = turn.history or ()
         history_counts = HistoryCounts(len(history_entries), sum(entry.role == ASSISTANT_ROLE for entry in history_entries))
+        initial_provenance: dict[str, object] = {"history": history_counts.to_wire()}
+        if frozen is not None:
+            initial_provenance["evidence"] = "frozen"
         turn_log = TurnLog(
             source=caller.kind,
             chat_id=judged.id_for_header(request.headers.getlist(settings.chat_header)),
             message_id=turn.message_id, stop_after=turn.stop_after,
             retrieval_config_hash=turn_hash(config, settled.research_config),
             overrides=turn.overrides, plan_mode="off",
-            provenance={"history": history_counts.to_wire()},
+            provenance=initial_provenance,
         )
         through_rerank_ms: float | None = None
         generator_reached = False
@@ -332,15 +348,20 @@ class TurnEndpoint:
                         turn_log.timings_ms["extraction"] = extraction_seconds * 1000
                         return extraction, extraction_seconds
 
-                    extraction_task = asyncio.create_task(extract_message())
-                    record_task = asyncio.create_task(pin_generation())
-                    try:
-                        (extraction, extraction_seconds), record_seconds = await asyncio.gather(extraction_task, record_task)
-                    finally:
-                        with anyio.CancelScope(shield=True):
-                            await _cancel_pending(extraction_task, record_task)
+                    if frozen is not None:
+                        extraction, _ = await extract_message()
+                        lockfiles = frozen.lockfiles
+                    else:
+                        extraction_task = asyncio.create_task(extract_message())
+                        record_task = asyncio.create_task(pin_generation())
+                        try:
+                            (extraction, extraction_seconds), record_seconds = await asyncio.gather(extraction_task, record_task)
+                        finally:
+                            with anyio.CancelScope(shield=True):
+                                await _cancel_pending(extraction_task, record_task)
+                        assert generation is not None
+                        lockfiles = generation.lockfiles
 
-                    assert generation is not None
                     prior_messages: Sequence[dict[str, str]] = ()
                     history_seconds = 0.0
                     if turn.stop_after != "retrieve":
@@ -356,14 +377,15 @@ class TurnEndpoint:
                             prior_messages = stripped.messages
                             citations_removed = stripped.citations_removed
                         history_counts = replace(history_counts, citations_removed=citations_removed)
-                        turn_log.provenance = {"history": history_counts.to_wire()}
+                        turn_log.provenance = {**initial_provenance, "history": history_counts.to_wire()}
 
                     extracted = extraction.objects
-                    stated_scope = self._resolve_stated_scope(turn.message, extracted, generation)
+                    stated_scope = self._resolve_stated_scope(turn.message, extracted, lockfiles)
                     plan_outcome = None
                     route: plan.PlanIntent | None = None
                     plan_seconds = 0.0
-                    if config["query_plan"] == "on":
+                    if frozen is None and config["query_plan"] == "on":
+                        assert generation is not None
                         user_history = [entry.text for entry in history_entries if entry.role == USER_ROLE]
                         plan_outcome, plan_seconds = await self._plan(request, generation, user_history, turn.message)
                         route = plan_outcome.intent if isinstance(plan_outcome, plan.QueryPlan) else None
@@ -377,27 +399,48 @@ class TurnEndpoint:
                     if isinstance(plan_outcome, plan.QueryPlan) and plan_outcome.case_names:
                         completed = objects.add_captions(turn.message, plan_outcome.case_names, extraction)
                         if len(completed) > len(extracted):
-                            stated_scope = self._resolve_stated_scope(turn.message, completed, generation)
+                            stated_scope = self._resolve_stated_scope(turn.message, completed, lockfiles)
                         extracted = completed
                     searched_corpus = (
-                        self._searched_corpus(generation, stated_scope) if turn.stop_after != "retrieve" else None
+                        self._searched_corpus(lockfiles, stated_scope) if turn.stop_after != "retrieve" else None
                     )
                     every_instance = reach.asks_for_every_instance(turn.message)
-                    retrieval = await self._retrieve(
-                        clients, generation, turn.message, extracted, config, started, record_seconds,
-                        extraction_seconds, turn_log, rerank_gate=request.app.state.rerank_gate,
-                        stated_scope=stated_scope, plan_outcome=plan_outcome, route=route, plan_seconds=plan_seconds,
-                        history_counts=history_counts, history_seconds=history_seconds,
-                        every_instance=every_instance,
-                    )
-                    through_rerank_ms = retrieval.through_rerank_ms
+                    if frozen is not None:
+                        # The carried labels reach the row only once the court file has accepted them.
+                        turn_log.corpus_lockfiles = lockfiles
+                        final_set, answer_evidence = self._frozen_answer_evidence(frozen, config)
+                        turn_log.evidence = final_set.hits
+                        turn_log.support_level = final_set.support_level
+                        turn_log.timings_ms["total"] = (self._clock() - started) * 1000
+                        retrieval_detail = frozen_reply_body(
+                            final_set, lockfiles=lockfiles, config=config, stated_scope=stated_scope,
+                            timings_ms=turn_log.timings_ms, history_counts=history_counts, every_instance=every_instance,
+                        )
+                        turn_log.provenance = cast(dict[str, object], retrieval_detail["provenance"])
+                        extracted = ()
+                        object_leg = objectleg.ObjectLegResult({}, None, 0, returned=0, searches=0, owners={})
+                        exemption = None
+                    else:
+                        assert generation is not None
+                        retrieval = await self._retrieve(
+                            clients, generation, turn.message, extracted, config, started, record_seconds,
+                            extraction_seconds, turn_log, rerank_gate=request.app.state.rerank_gate,
+                            stated_scope=stated_scope, plan_outcome=plan_outcome, route=route, plan_seconds=plan_seconds,
+                            history_counts=history_counts, history_seconds=history_seconds,
+                            every_instance=every_instance,
+                        )
+                        through_rerank_ms = retrieval.through_rerank_ms
+                        final_set = retrieval.final_set
+                        retrieval_detail = retrieval.body
+                        object_leg = retrieval.object_leg
+                        exemption = retrieval.exemption
                     if turn.stop_after == "retrieve":
-                        response = JSONResponse(retrieval.body)
+                        response = JSONResponse(retrieval_detail)
                     else:
                         assert searched_corpus is not None
                         facts = status_line_facts(
-                            lockfiles=generation.lockfiles, plan_outcome=plan_outcome, objects=extracted,
-                            object_leg=retrieval.object_leg, stated_scope=stated_scope, final_set=retrieval.final_set,
+                            lockfiles=lockfiles, plan_outcome=plan_outcome, objects=extracted,
+                            object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
                             court_file=self._court_file,
                         )
                         retrieve_line = statusline.retrieve(
@@ -406,22 +449,28 @@ class TurnEndpoint:
                             out_of_corpus_object_count=facts.out_of_corpus_object_count, fallback=facts.fallback,
                             passage_count=facts.passage_count, budget_emptied=facts.budget_emptied,
                         )
-                        if retrieval.final_set.support_level == "none":
+                        if final_set.support_level == "none":
                             # An existence route's empty result is its answer; every other turn at none abstains.
                             # Neither sends an answer request, though the turn may have planned earlier.
-                            exempt = retrieval.exemption == "existence"
+                            exempt = exemption == "existence"
                             end: events.EndWord = "complete" if exempt else "abstained"
                             build = notice.empty_result if exempt else notice.abstention_notice
                             text = build(searched_corpus, facts.out_of_corpus_courts)
                             turn_log.outcome = end
                             stream = self._fixed_answer(
-                                text, retrieval.body, started, send_message, turn_log, end=end,
+                                text, retrieval_detail, started, send_message, turn_log, end=end,
                                 retrieve_line=retrieve_line,
                             )
                         else:
+                            if frozen is None:
+                                assert generation is not None
+                                answer_evidence = await self._read_answer_evidence(generation.gen_id, retrieval, turn_log)
                             stream = await self._prepare_answer(
-                                request, generation, turn.message, retrieval, started, send_message, turn_log,
-                                extracted=extracted, stated_scope=stated_scope, plan_outcome=plan_outcome,
+                                request, turn.message, answer_evidence, final_set, retrieval_detail,
+                                started, send_message, turn_log,
+                                lockfiles=lockfiles, generation_id=turn_log.generation_id, frozen=frozen is not None,
+                                extracted=extracted, object_leg=object_leg,
+                                stated_scope=stated_scope, plan_outcome=plan_outcome,
                                 searched_corpus=searched_corpus,
                                 route=route, every_instance=every_instance,
                                 prior_messages=prior_messages, history=history_entries,
@@ -433,15 +482,15 @@ class TurnEndpoint:
                     raise
                 except TurnFailure as error:
                     failure = error
-                    _log_failure(failure, generation)
+                    _log_failure(failure, turn_log.generation_id)
                 except Exception as error:  # noqa: BLE001 - unexpected failures disclose the exception class alone.
-                    failure = _internal_failure(error, generation)
+                    failure = _internal_failure(error, turn_log.generation_id)
                 else:
                     if stream is not None:
                         await stream()
                     else:
                         await response(scope, receive, send_message)
-                        turn_log.sent_count = len(retrieval.final_set.hits)
+                        turn_log.sent_count = len(final_set.hits)
                         turn_log.outcome = "reply"
                     return
 
@@ -479,19 +528,19 @@ class TurnEndpoint:
                     _LOG.error(auditlog.error_line(row.kind, row.log_reason, "unknown", row.run_id))
 
     def _resolve_stated_scope(
-        self, message: str, extracted: tuple[objects.TurnObject, ...], generation: PinnedGeneration,
+        self, message: str, extracted: tuple[objects.TurnObject, ...], lockfiles: Sequence[str],
     ) -> scope.StatedScope | None:
         named = self._court_file.match(message, tuple(obj.exact for obj in extracted))
         try:
-            return self._court_file.resolve(named, generation.lockfiles)
+            return self._court_file.resolve(named, lockfiles)
         except LockfileOutsideRelease:
             raise TurnFailure(State.LOCKFILE_OUTSIDE_RELEASE) from None
 
     def _searched_corpus(
-        self, generation: PinnedGeneration, stated_scope: scope.StatedScope | None,
+        self, lockfiles: Sequence[str], stated_scope: scope.StatedScope | None,
     ) -> scope.SearchedCorpus:
         try:
-            return self._court_file.searched_corpus(generation.lockfiles, stated_scope)
+            return self._court_file.searched_corpus(lockfiles, stated_scope)
         except LockfileOutsideRelease:
             raise TurnFailure(State.LOCKFILE_OUTSIDE_RELEASE) from None
 
@@ -782,16 +831,9 @@ class TurnEndpoint:
 
         return work
 
-    async def _prepare_answer(
-        self, request: Request, generation: PinnedGeneration, question: str,
-        retrieval: _Retrieval, started: float, send: Send, turn_log: TurnLog,
-        *, extracted: tuple[objects.TurnObject, ...], stated_scope: scope.StatedScope | None,
-        searched_corpus: scope.SearchedCorpus,
-        plan_outcome: plan.PlanOutcome | None, prior_messages: Sequence[dict[str, str]], history: Sequence[HistoryEntry],
-        route: plan.PlanIntent | None, every_instance: bool,
-        research_config: Mapping[str, object], thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
-        retrieve_line: str, generate_line: str,
-    ) -> Callable[[], Awaitable[None]]:
+    async def _read_answer_evidence(
+        self, generation_id: str, retrieval: _Retrieval, turn_log: TurnLog,
+    ) -> _AnswerEvidence:
         settings = self._settings
         opinions_started = self._clock()
         try:
@@ -807,7 +849,7 @@ class TurnEndpoint:
             treatment_started = self._clock()
             try:
                 signals = await self._read_treatment(
-                    settings.record, settings.corpus_record, generation.gen_id,
+                    settings.record, settings.corpus_record, generation_id,
                     {header.cluster_id for header in evidence_record.headers.values()},
                 )
             finally:
@@ -822,7 +864,7 @@ class TurnEndpoint:
         finally:
             turn_log.timings_ms["canonical"] = (self._clock() - canonical_started) * 1000
 
-        hits = []
+        prompt_hits = []
         citation_hits = []
         for hit, passage in zip(retrieval.final_set.hits, retrieval.selected, strict=True):
             header = evidence_record.headers[hit.doc_id]
@@ -833,7 +875,7 @@ class TurnEndpoint:
                 citation_risk = RiskSignal(
                     signal.state, signal.source, signal.signal, signal.qualifier, signal.name, court_form, signal.year,
                 )
-            hits.append(prompt.EvidenceHit(
+            prompt_hits.append(prompt.EvidenceHit(
                 number=hit.number, case_name=header.case_name, court=self._court_file.find_court_name(header.court_id),
                 year=header.year, authority_tier=tier, section_type=passage.section_type, text=passage.text,
                 risk_state=citation_risk.state if citation_risk is not None else None,
@@ -847,30 +889,84 @@ class TurnEndpoint:
                 authority_tier=tier, precedential=header.precedential, risk=citation_risk,
                 span=canonical.spans[hit.chunk_id], page_facts=canonical.page_facts[hit.chunk_id],
             ))
+        return _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), retrieval.selected)
 
+    def _frozen_answer_evidence(
+        self, frozen: FrozenEvidence, config: RetrievalConfig,
+    ) -> tuple[finalset.FinalSet, _AnswerEvidence]:
+        hits: list[finalset.FinalHit] = []
+        prompt_hits: list[prompt.EvidenceHit] = []
+        citation_hits: list[CitationHit] = []
+        store_passages: list[passages.Passage] = []
+        for number, passage in enumerate(frozen.passages, start=1):
+            header = passage.opinion
+            court_name = self._court_file.find_court_name(header.court_id)
+            if court_name is None:
+                raise TurnFailure(State.INVALID_REQUEST, "evidence")
+            tier = authority_tier(TURN_COLLECTION, header.court_id, header.precedential, self._jurisdiction)
+            hits.append(passage.final_hit(number, tier))
+            store_passages.append(passage.store_passage(number))
+            prompt_hits.append(prompt.EvidenceHit(
+                number=number, case_name=header.case_name, court=court_name, year=header.year,
+                authority_tier=tier, section_type=passage.section_type, text=passage.text,
+            ))
+            citation_hits.append(CitationHit(
+                number=number, chunk_id=passage.chunk_id, doc_id=passage.doc_id, case_name=header.case_name,
+                reporter_cites=header.reporter_cites, docket=header.docket,
+                court_form=self._court_file.find_citation_form(header.court_id), decided_date=header.decided_date,
+                section_type=passage.section_type, footnote_label=passage.footnote_label, authority_tier=tier,
+                precedential=header.precedential, span=passage.canonical_span(), page_facts=passage.pages,
+            ))
+        size = len(hits)
+        final_set = finalset.FinalSet(
+            tuple(hits), {
+                "size": size, "tokens": sum(hit.tokens for hit in hits), "budget_dropped": 0,
+                "floor": None, "floor_dropped": 0, "best_under_floor": None,
+            }, finalset.support_level(size, config["abstention.thin_below"]), (),
+        )
+        return final_set, _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), tuple(store_passages))
+
+    async def _prepare_answer(
+        self, request: Request, question: str, evidence: _AnswerEvidence,
+        final_set: finalset.FinalSet, retrieval_detail: dict[str, object], started: float, send: Send, turn_log: TurnLog,
+        *, lockfiles: Sequence[str], generation_id: str | None, frozen: bool, extracted: tuple[objects.TurnObject, ...],
+        object_leg: objectleg.ObjectLegResult, stated_scope: scope.StatedScope | None,
+        searched_corpus: scope.SearchedCorpus,
+        plan_outcome: plan.PlanOutcome | None, prior_messages: Sequence[dict[str, str]], history: Sequence[HistoryEntry],
+        route: plan.PlanIntent | None, every_instance: bool,
+        research_config: Mapping[str, object], thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
+        retrieve_line: str, generate_line: str,
+    ) -> Callable[[], Awaitable[None]]:
         citations_started = self._clock()
         try:
             citation_finder: objects.CitationFinder | None = request.app.state.citation_finder
             finder = objects.folding_finder(citation_finder) if citation_finder is not None else None
             citation_evidence = await objects.read_citation_evidence(
                 question, history, read_user_details(question, history), finder,
-                hits=citation_hits, extractor=request.app.state.case_extractor,
+                hits=evidence.citation_hits, extractor=request.app.state.case_extractor,
             )
         finally:
             turn_log.timings_ms["citations"] = (self._clock() - citations_started) * 1000
         assert finder is not None
 
+        settings = self._settings
         engine: EngineClient = request.app.state.engine
         sampling, repository = await _generator_sampling(engine, settings.engine_model)
         turn_log.generator_repository = repository
-        chips = chip.build_chips(retrieval.final_set.hits, retrieval.selected, citation_hits, research_config)
+        try:
+            chips = chip.build_chips(final_set.hits, evidence.passages, evidence.citation_hits, research_config)
+        except ValueError:
+            # Carried passages can collide in their chip names; the request, not the service, caused it.
+            if frozen:
+                raise TurnFailure(State.INVALID_REQUEST, "evidence") from None
+            raise
         provenance = prompt_provenance(
-            lockfiles=generation.lockfiles, plan_outcome=plan_outcome, objects=extracted,
-            object_leg=retrieval.object_leg, stated_scope=stated_scope, final_set=retrieval.final_set,
+            lockfiles=lockfiles, plan_outcome=plan_outcome, objects=extracted,
+            object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
             court_file=self._court_file, searched_corpus=searched_corpus,
         )
         messages = prompt.legal_messages(
-            question, hits, provenance, support_level=retrieval.final_set.support_level, prior_messages=prior_messages,
+            question, evidence.prompt_hits, provenance, support_level=final_set.support_level, prior_messages=prior_messages,
         )
 
         def make_attempt(thinking_off: bool, thinking_budget: int | None) -> tuple[bytes, AnswerMechanics]:
@@ -878,7 +974,7 @@ class TurnEndpoint:
                 settings.engine_model, messages, sampling, thinking_off=thinking_off, thinking_budget=thinking_budget,
             )
             mechanics = AnswerMechanics(
-                stream_state(question, turn_log.source, turn_log.chat_id), citation_hits, research_config,
+                stream_state(question, turn_log.source, turn_log.chat_id), evidence.citation_hits, research_config,
                 citation_evidence=citation_evidence, finder=finder,
             )
             return json.dumps(body, separators=(",", ":")).encode(), mechanics
@@ -890,10 +986,11 @@ class TurnEndpoint:
 
         async def work() -> None:
             await self._generate(
-                engine, generation, make_attempt, retrieval.final_set.hits, chips, retrieval.body, turn_log, started, send,
+                engine, make_attempt, final_set.hits, chips, retrieval_detail, turn_log, started, send,
+                lockfiles=lockfiles, generation_id=generation_id,
                 thinking_arm=thinking_arm, mark_generator_reached=mark_generator_reached,
                 repair_attempt=repair_attempt, research_config=research_config,
-                searched_corpus=searched_corpus, support_level=retrieval.final_set.support_level,
+                searched_corpus=searched_corpus, support_level=final_set.support_level,
                 route=route, every_instance=every_instance,
                 retrieve_line=retrieve_line, generate_line=generate_line,
             )
@@ -901,11 +998,12 @@ class TurnEndpoint:
         return work
 
     async def _generate(
-        self, engine: EngineClient, generation: PinnedGeneration,
+        self, engine: EngineClient,
         make_attempt: Callable[[bool, int | None], tuple[bytes, AnswerMechanics]],
         hits: tuple[finalset.FinalHit, ...], chips: tuple[chip.Chip, ...],
-        retrieval: dict[str, object], turn_log: TurnLog, started: float,
-        send: Send, *, thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
+        retrieval_detail: dict[str, object], turn_log: TurnLog, started: float, send: Send,
+        *, lockfiles: Sequence[str], generation_id: str | None,
+        thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
         repair_attempt: Callable[[ParagraphHold[guardrail.Trip]], Awaitable[repair.RepairOutcome]],
         research_config: Mapping[str, object], retrieve_line: str, generate_line: str,
         searched_corpus: scope.SearchedCorpus, support_level: finalset.SupportLevel,
@@ -947,7 +1045,7 @@ class TurnEndpoint:
                     citation=source.citation, document=source.document, payload=source.payload,
                 ))
                 turn_log.sent_count = hit.number
-            await send_event(events.phase("retrieve", retrieval, line=retrieve_line))
+            await send_event(events.phase("retrieve", retrieval_detail, line=retrieve_line))
             await send_event(events.phase("generate", 1, line=generate_line))
             mark_generator_reached()
             generating = self._clock()
@@ -1017,7 +1115,7 @@ class TurnEndpoint:
                         "total": (finished - started) * 1000,
                     }
                     closing_text = notice.closing_block(
-                        searched_corpus, generation.lockfiles, checked_text=step.has_checked_text,
+                        searched_corpus, lockfiles, checked_text=step.has_checked_text,
                         support_level=support_level,
                         closing_sentence="scope" if route == "existence" else "every_instance" if every_instance else None,
                     )
@@ -1034,9 +1132,9 @@ class TurnEndpoint:
             raise
         except TurnFailure as error:
             failure = error
-            _log_failure(failure, generation)
+            _log_failure(failure, generation_id)
         except Exception as error:  # noqa: BLE001 - the stream discloses the exception class alone in the log.
-            failure = _internal_failure(error, generation)
+            failure = _internal_failure(error, generation_id)
         else:
             await send_event(cast(bytes, terminal))
             turn_log.timings_ms = dict(terminal_timings)

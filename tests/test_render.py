@@ -1484,6 +1484,16 @@ class Core(unittest.TestCase):
                         [f"TimeoutStartSec={systemd.BACKUP_TIMEOUT_START_SECONDS}"],
                     )
 
+    def test_drill_service_carries_its_timeout_on_every_host_kind(self) -> None:
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(host=name):
+                inputs_for_host = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                service = systemd.DrillServiceArtifact().emit(inputs_for_host)
+                self.assertEqual(
+                    [line for line in service.splitlines() if line.startswith("TimeoutStartSec=")],
+                    [f"TimeoutStartSec={systemd.DRILL_TIMEOUT_START_SECONDS}"],
+                )
+
     def test_nightly_units_are_zoned_bounded_and_carry_no_secrets(self) -> None:
         self.assertEqual(systemd.NIGHTLY_CALENDAR, "*-*-* 21:00:00")
         for site_path in (EXAMPLE, SECOND):

@@ -1,4 +1,4 @@
-"""The isolated backup restore drill, its store hash walk, and a verified chunk read."""
+"""Restore and verify a backup in an isolated Compose project."""
 
 import base64
 import binascii
@@ -11,31 +11,62 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Final, Protocol
 
 import gideon
 from gideon.host import (
     apply,
     audit,
+    backuplock,
     backuproots,
     backupset,
     cas,
+    courts,
+    derivedstores,
+    drillturn,
+    nogpu,
     owui,
     pgbackrest,
     report,
+    secrets,
     site,
     stack,
+    stores,
 )
 from gideon.host.images import load_image_lock
+from gideon.host.index import level
 from gideon.host.lock import load_host_lock
 from gideon.host.models import load_models_lock, select_profile
 from gideon.host.render import RenderInputs
 from gideon.host.render import command as render_command
-from gideon.host.render.drill import DRILL_PORT, DRILL_ROOT, drill_compose_document
+from gideon.host.render.api import API_SERVICE_NAME
+from gideon.host.render.drill import (
+    DRILL_OPENSEARCH_DATA_ROOT,
+    DRILL_OPENSEARCH_SNAPSHOTS_ROOT,
+    DRILL_PORT,
+    DRILL_QDRANT_DATA_ROOT,
+    DRILL_QDRANT_SNAPSHOTS_ROOT,
+    DRILL_ROOT,
+    drill_compose_document,
+    drill_relays,
+)
 from gideon.host.render.facts import HostFacts
+from gideon.host.render.opensearch import (
+    OPENSEARCH_DATA_ROOT,
+    OPENSEARCH_SERVICE_NAME,
+    OPENSEARCH_SNAPSHOTS_ROOT,
+)
+from gideon.host.render.qdrant import (
+    QDRANT_DATA_ROOT,
+    QDRANT_SERVICE_NAME,
+    QDRANT_SNAPSHOTS_ROOT,
+)
+from gideon.host.render.systemd import DRILL_ENGINE_WAIT_SECONDS
+from gideon.host.render.worker import GENERATION_PATTERN
 from gideon.host.render.yamlout import dump
 from gideon.host.report import (
     Problem,
@@ -46,7 +77,8 @@ from gideon.host.report import (
 )
 from gideon.host.site import SiteConfig
 from gideon.host.stages import IDENTIFIER, aware_now, psql_argv, run_stage, table_parts
-from gideon.host.sysio import Host, PathLike, ReadBytesHost, RealHost
+from gideon.host.steps.disk import data_directory_permissions
+from gideon.host.sysio import Host, LockingHost, PathLike, ReadBytesHost, RealHost
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
@@ -55,9 +87,23 @@ _TARBALL_FIX: Final = "Repair the backup set's secrets tarball, then retry."
 _VERIFY_FIX: Final = "Repair the pgBackRest repository, then retry."
 _COUNTS_FIX: Final = "Repair the restored database, then retry."
 _DRILL_TIMEOUT: Final = 18000.0
+# exempt: poll the engine lock twice a minute while the running evaluation finishes.
+_ENGINE_POLL_SECONDS: Final = 30
+# exempt: re-read the turn's row each second while its background writer lands it.
+_ROW_POLL_SECONDS: Final = 1
 _AGE_MAGIC: Final = b"age-encryption.org/v1"
-_CLEANUP_NAMES: Final = ("postgres", "openwebui", "compose.yaml", "walk")
+_CLEANUP_NAMES: Final = (
+    "postgres", "openwebui", "compose.yaml", "walk",
+    os.path.basename(DRILL_QDRANT_DATA_ROOT),
+    os.path.basename(DRILL_QDRANT_SNAPSHOTS_ROOT),
+    os.path.basename(DRILL_OPENSEARCH_DATA_ROOT),
+    os.path.basename(DRILL_OPENSEARCH_SNAPSHOTS_ROOT),
+)
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
+
+
+class DrillHost(ReadBytesHost, LockingHost, Protocol):
+    """The drill's host with byte reads and the shared advisory lock pair."""
 
 
 def _root_fix() -> str:
@@ -93,12 +139,25 @@ def _read_fix() -> str:
     return f"Run {report.command('backup run')}, then retry."
 
 
+def _service_user_fix() -> str:
+    return f"Run {report.command('host provision --only service-user')}, then retry."
+
+
+def _full_backup_fix() -> str:
+    return f"Run {report.command('backup run --full')}, then retry."
+
+
+def _turn_fix() -> str:
+    return f"Run {report.command('engine verify')}, then run {report.command('backup drill')} again."
+
+
 @dataclass(frozen=True, slots=True)
 class _DrillContext:
     config: SiteConfig
     checkout: str
     local_set: backupset.SetRef
     inputs: RenderInputs
+    no_gpu: bool
 
 
 def _refuse(problem: str, fix: str) -> int:
@@ -127,6 +186,7 @@ def _context(
 
     try:
         has_bash = io.exists("/usr/bin/bash")
+        no_gpu = nogpu.is_no_gpu_host(io)
     except OSError as exc:
         _refuse(f"cannot inspect drill prerequisites: {exc}.", _tools_fix())
         return None
@@ -183,16 +243,43 @@ def _context(
         _refuse(f"drill render template loading failed: {exc}.", _PREPARE_FIX)
         return None
 
+    court_map = None
+    source_digests: dict[str, str] = {}
+    service_gid = 0
+    if not no_gpu:
+        loaded_courts = courts.load_court_map(checkout / "courts.yaml", host=io)
+        if loaded_courts.errors or loaded_courts.court_map is None:
+            _load_error_rows(loaded_courts.errors)
+            return None
+        court_map = loaded_courts.court_map
+        try:
+            source_digests = render_command.gather_source_digests(io, checkout)
+        except ValueError as exc:
+            _refuse(str(exc), "Restore the named path from the release checkout, then retry.")
+            return None
+        try:
+            gid = secrets.service_group_gid(io)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _refuse(f"cannot read the service group: {exc}.", _service_user_fix())
+            return None
+        if gid is None:
+            _refuse(secrets.SERVICE_GROUP_PROBLEM, _service_user_fix())
+            return None
+        service_gid = gid
+
     inputs = RenderInputs(
         site=loaded_site.config,
         lock=lock_result.lock,
         images=image_result.lock,
-        facts=HostFacts((), service_gid=0),
+        facts=HostFacts((), service_gid=service_gid),
         profile=profile,
         templates=templates,
         release=gideon.__version__,
         secrets={},
         checkout=os.fspath(checkout),
+        source_digests=source_digests,
+        courts=court_map,
+        no_gpu=no_gpu,
     )
     audit_problem = audit.probe(io, rendered_dir)
     if audit_problem is not None:
@@ -206,6 +293,7 @@ def _context(
         os.fspath(checkout),
         local_set,
         inputs,
+        no_gpu,
     )
 
 
@@ -427,8 +515,12 @@ def _postgres_stage(
     *,
     sleep: Callable[[float], None],
     manifest: backupset.Manifest,
+    no_gpu: bool,
 ) -> StageResult:
     postgres_fix = stack.logs_fix(DRILL_ROOT, "postgres")
+    restore_options = ["--type=immediate", "--archive-mode=off"]
+    if not no_gpu:
+        restore_options.append("--target-action=promote")
     restored = run_stage(
         io,
         "postgres",
@@ -437,8 +529,7 @@ def _postgres_stage(
             "restore",
             "--delta",
             f"--set={manifest.pgbackrest_label}",
-            "--type=immediate",
-            "--archive-mode=off",
+            *restore_options,
         ),
         "restored the drill Postgres database",
         postgres_fix,
@@ -750,6 +841,288 @@ def _retrieval_read_stage(
     )
 
 
+def _live_generation(io: Host) -> str | None | Problem:
+    statement = (
+        "SELECT gen_id FROM public.index_generations "
+        "WHERE collection = 'caselaw' AND state = 'live' ORDER BY gen_id;\n"
+    )
+    fix = stack.logs_fix(DRILL_ROOT, "postgres")
+    try:
+        queried = io.run(psql_argv(DRILL_ROOT, "gideon", on_error_stop=True), input=statement)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        return Problem(f"live generation query failed: {type(exc).__name__}", fix)
+    if queried.returncode != 0:
+        return Problem(f"live generation query failed (exit {queried.returncode})", fix)
+    names = queried.stdout.splitlines()
+    if len(names) > 1:
+        return Problem(
+            "the restored record has multiple live caselaw generations",
+            f"Run {report.command('index report')} and restore a single live caselaw generation, "
+            f"then run {report.command('backup run --full')} and retry.",
+        )
+    if not names:
+        return None
+    if re.fullmatch(GENERATION_PATTERN, names[0]) is None:
+        return Problem("live generation query returned an invalid generation name", fix)
+    return names[0]
+
+
+def _prepare_store_roots(io: Host, context: _DrillContext) -> set[str] | Problem:
+    """Prepare the store mounts and return the drill paths of the copied snapshots."""
+
+    assert context.local_set.manifest is not None
+    held = backuproots.held(
+        io, backupset.inventory_roots(context.local_set.manifest.checkout), context.local_set,
+    )
+    try:
+        account = backupset.gideon_account_ids(io)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Problem(f"cannot read the gideon service account: {exc}", _service_user_fix())
+    if account is None:
+        return Problem("the gideon service account is missing or invalid", _service_user_fix())
+
+    copied: set[str] = set()
+    for source, destination, snapshots in (
+        (QDRANT_DATA_ROOT, DRILL_QDRANT_DATA_ROOT, False),
+        (QDRANT_SNAPSHOTS_ROOT, DRILL_QDRANT_SNAPSHOTS_ROOT, True),
+        (OPENSEARCH_DATA_ROOT, DRILL_OPENSEARCH_DATA_ROOT, False),
+        (OPENSEARCH_SNAPSHOTS_ROOT, DRILL_OPENSEARCH_SNAPSHOTS_ROOT, True),
+    ):
+        uid, gid, mode = data_directory_permissions(source, gideon_ids=(account.uid, account.gid))
+        try:
+            io.mkdir(destination, mode=mode, parents=True, exist_ok=True)
+            if snapshots:
+                root = backuproots.carrying(held, source)
+                if root.present:
+                    try:
+                        copy = io.run(["rsync", "-a", root.copy + "/", destination + "/"])
+                    except FileNotFoundError:
+                        return Problem("cannot run rsync to copy the drill snapshots", _tools_fix())
+                    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+                        return Problem(f"could not copy {source}: {type(exc).__name__}", _PREPARE_FIX)
+                    if copy.returncode != 0:
+                        return Problem(f"could not copy {source} (rsync exit {copy.returncode})", _PREPARE_FIX)
+                    copied.add(destination)
+            # An archive copy can carry the source directory's ownership and mode.
+            io.chmod(destination, mode)
+            io.chown(destination, uid, gid)
+        except OSError as exc:
+            return Problem(f"could not prepare {destination}: {exc}", _PREPARE_FIX)
+    return copied
+
+
+def _claim_engine(
+    io: LockingHost, now: datetime, sleep: Callable[[float], None],
+) -> backuplock.Claim:
+    announced = False
+
+    def poll(seconds: float) -> None:
+        nonlocal announced
+        if not announced:
+            try:
+                holder = backuplock.held_by(io, lock=backuplock.ENGINE_LOCK).record
+            except (OSError, UnicodeError):
+                holder = None
+            who = "another GIDEON command"
+            if holder is not None:
+                who = f"{report.one_line(holder.command)} (pid {holder.pid})"
+            print(f"put-back: waiting for the engine lock held by {who}", flush=True)
+            announced = True
+        sleep(seconds)
+
+    return backuplock.claim(
+        io, command=report.command("backup drill", sudo=False), now=now, lock=backuplock.ENGINE_LOCK,
+        wait_seconds=DRILL_ENGINE_WAIT_SECONDS, poll_seconds=_ENGINE_POLL_SECONDS, sleep=poll,
+    )
+
+
+def _turn_reply_detail(reply: drillturn.TurnReply) -> str:
+    fields: list[str] = [reply.kind]
+    if reply.status is not None:
+        fields.append(f"HTTP {reply.status}")
+    if reply.code is not None:
+        fields.append(f"code {reply.code}")
+    if reply.end is not None:
+        fields.append(f"end {reply.end}")
+    return ", ".join(fields)
+
+
+@dataclass(frozen=True, slots=True)
+class _PutBackOutcome:
+    stage: StageResult
+    seconds: float
+    recovered: tuple[derivedstores.StoreRecovery, ...] | None
+    level_report: level.LevelReport | None
+    live_generation: str | None
+    started: float | None
+    lost_index: drillturn.TurnReply | None
+
+
+def _put_back_stage(
+    io: LockingHost,
+    context: _DrillContext,
+    *,
+    engine_lock: ExitStack,
+    now: datetime,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float] | None,
+) -> _PutBackOutcome:
+    """Put the derived stores back and level them against the restored record."""
+
+    name = "put-back"
+    started = None
+    recovered: tuple[derivedstores.StoreRecovery, ...] | None = None
+    level_report: level.LevelReport | None = None
+    live_generation: str | None = None
+    lost_index: drillturn.TurnReply | None = None
+
+    def result(ok: bool, detail: str, fix: str = "", *, show_seconds: bool = False) -> _PutBackOutcome:
+        seconds = max(0.0, clock() - started) if clock is not None and started is not None else 0.0
+        if show_seconds:
+            detail += f"; {seconds:.1f} s"
+        return _PutBackOutcome(
+            StageResult(name, ok, detail, fix), seconds, recovered, level_report,
+            live_generation, started, lost_index,
+        )
+
+    replayed = stores.replay_reach(io, DRILL_ROOT, sleep=sleep)
+    if isinstance(replayed, Problem):
+        return result(False, replayed.problem, replayed.fix)
+    converged = stores.converge(io, DRILL_ROOT, context.checkout)
+    if converged.problem is not None:
+        return result(False, converged.problem, converged.fix)
+    live = _live_generation(io)
+    if isinstance(live, Problem):
+        return result(False, live.problem, live.fix)
+    live_generation = live
+
+    present_sources = _prepare_store_roots(io, context)
+    if isinstance(present_sources, Problem):
+        return result(False, present_sources.problem, present_sources.fix)
+
+    if live_generation is not None:
+        claim = _claim_engine(io, now, sleep)
+        if claim.refusal is not None:
+            return result(False, claim.refusal.detail, claim.refusal.fix)
+        if claim.taken:
+            engine_lock.callback(backuplock.release_claim, io, claim, lock=backuplock.ENGINE_LOCK)
+
+        api_services = (*(row.service_name for row in drill_relays(context.inputs)), API_SERVICE_NAME)
+        api_up = run_stage(
+            io, name, stack.compose_argv(DRILL_ROOT, "up", "-d", *api_services),
+            "start the drill API and relays", stack.logs_fix(DRILL_ROOT, " ".join(api_services)),
+        )
+        if not api_up.ok:
+            return result(False, api_up.detail, api_up.fix)
+        ready, detail, service = apply.wait_for_services(
+            io, DRILL_ROOT, api_services, sleep, exact=False, require_healthy=True,
+            fail_on_command_error=True,
+        )
+        if not ready:
+            return result(False, detail, stack.logs_fix(DRILL_ROOT, service))
+
+    services = (QDRANT_SERVICE_NAME, OPENSEARCH_SERVICE_NAME)
+    started = clock() if clock is not None else None
+    up = run_stage(
+        io, name, stack.compose_argv(DRILL_ROOT, "up", "-d", *services),
+        "start the drill's derived stores", stack.logs_fix(DRILL_ROOT, " ".join(services)),
+    )
+    if not up.ok:
+        return result(False, up.detail, up.fix)
+    ready, detail, service = apply.wait_for_services(
+        io, DRILL_ROOT, services, sleep, exact=False, require_healthy=True,
+        wait_seconds=apply.STORE_TIER_WAIT_SECONDS, fail_on_command_error=True,
+    )
+    if not ready:
+        return result(False, detail, stack.logs_fix(DRILL_ROOT, service))
+
+    if live_generation is not None:
+        _, lost_index = drillturn.send(io)
+        if lost_index.kind != "unavailable":
+            fix = _full_backup_fix() if lost_index.kind == "answered" else _turn_fix()
+            return result(False, f"lost-index turn returned {_turn_reply_detail(lost_index)}", fix)
+
+    recovery = derivedstores.recover_all(
+        io, DRILL_ROOT, present_sources=present_sources,
+        qdrant_root=DRILL_QDRANT_SNAPSHOTS_ROOT, opensearch_root=DRILL_OPENSEARCH_SNAPSHOTS_ROOT,
+    )
+    if isinstance(recovery, Problem):
+        return result(False, recovery.problem, recovery.fix)
+    recovered = recovery
+    levelled = level.level_all(io, DRILL_ROOT, recovered=recovered, command_path="backup drill")
+    if isinstance(levelled, Problem):
+        return result(False, levelled.problem, levelled.fix)
+    level_report = levelled
+    clauses = [derivedstores.recovery_clause(store) for store in recovered]
+    clauses.extend(level.level_clauses(levelled))
+    if lost_index is not None:
+        clauses.insert(0, f"lost-index turn returned {_turn_reply_detail(lost_index)}")
+    demoted = any(outcome.name == live_generation and outcome.outcome == "demoted" for outcome in levelled.outcomes)
+    fix = _full_backup_fix() if demoted else ""
+    return result(not demoted, "; ".join(clauses), fix, show_seconds=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _ServedTurnOutcome:
+    stage: StageResult
+    seconds: float = 0.0
+    reply: drillturn.TurnReply | None = None
+    citation_count: int = 0
+
+
+def _wait_for_turn_row(
+    io: Host, message_id: str, sleep: Callable[[float], None],
+) -> drillturn.TurnRow | None | Problem:
+    remaining = drillturn.ROW_WAIT_SECONDS
+    while True:
+        row = drillturn.read_turn_row(io, message_id)
+        if row is not None or remaining <= 0:
+            return row
+        sleep(_ROW_POLL_SECONDS)
+        remaining -= _ROW_POLL_SECONDS
+
+
+def _served_turn_stage(
+    io: Host,
+    put_back: _PutBackOutcome,
+    *,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float] | None,
+) -> _ServedTurnOutcome:
+    name = "served-turn"
+    if put_back.live_generation is None:
+        return _ServedTurnOutcome(StageResult(
+            name, True, "the restored record holds no live generation and there is no turn to serve", "",
+        ))
+
+    message_id, reply = drillturn.send(io)
+    seconds = max(0.0, clock() - put_back.started) if clock is not None and put_back.started is not None else 0.0
+
+    def result(detail: str | Problem, citation_count: int = 0) -> _ServedTurnOutcome:
+        stage = (
+            StageResult(name, False, detail.problem, detail.fix) if isinstance(detail, Problem)
+            else StageResult(name, True, detail, "")
+        )
+        return _ServedTurnOutcome(stage, seconds, reply, citation_count)
+
+    if reply.kind != "answered":
+        fix = _full_backup_fix() if reply.kind == "unavailable" else _turn_fix()
+        return result(Problem(f"served turn returned {_turn_reply_detail(reply)}", fix))
+    row = _wait_for_turn_row(io, message_id, sleep)
+    if isinstance(row, Problem):
+        return result(Problem(row.problem, _turn_fix()))
+    if row is None:
+        return result(Problem(f"no turn_log row arrived within {drillturn.ROW_WAIT_SECONDS} s", _turn_fix()))
+
+    detail = (
+        f"end {reply.end}, {row.citation_count} rendered citation(s), "
+        f"{reply.passage_count} passage(s); {seconds:.1f} s"
+    )
+    if reply.end != drillturn.COMPLETE_END or row.citation_count == 0:
+        return result(Problem(detail, _turn_fix()), row.citation_count)
+    return result(detail, row.citation_count)
+
+
 def _audit_stage(
     io: Host,
     rendered_dir: PathLike,
@@ -761,6 +1134,8 @@ def _audit_stage(
     objects: int | None,
     seconds: Mapping[str, float],
     result: str,
+    put_back: _PutBackOutcome | None,
+    served_turn: _ServedTurnOutcome | None,
 ) -> StageResult:
     assert context.local_set.manifest is not None
     detail: dict[str, object] = {
@@ -773,6 +1148,20 @@ def _audit_stage(
     }
     if objects is not None:
         detail["objects"] = objects
+    if put_back is not None:
+        if put_back.recovered is not None:
+            detail["indexes"] = derivedstores.recovery_audit(put_back.recovered)
+        if put_back.level_report is not None:
+            detail["level"] = level.level_audit(put_back.level_report)
+        if put_back.lost_index is not None:
+            lost = put_back.lost_index
+            reply = served_turn.reply if served_turn is not None else None
+            detail["turn"] = {
+                "lost_index": lost.code if lost.code is not None else lost.kind,
+                "end": reply.end if reply is not None else None,
+                "citation_count": served_turn.citation_count if served_turn is not None else 0,
+                "passage_count": reply.passage_count if reply is not None else 0,
+            }
     row = audit.AuditRow(
         str(uuid.uuid4()),
         "backup_drill",
@@ -796,7 +1185,7 @@ def _audit_stage(
 def run_backup_drill(
     args: object,
     *,
-    host: ReadBytesHost | None = None,
+    host: DrillHost | None = None,
     rendered_dir: PathLike = _RENDERED_DIR,
     site_path: PathLike = _SITE_PATH,
     root: PathLike | None = None,
@@ -805,7 +1194,7 @@ def run_backup_drill(
     clock: Callable[[], float] = time.monotonic,
     client_factory: Callable[[], owui.Client] | None = None,
 ) -> int:
-    """Restore, walk the store, verify a chunk's text, and tear down the drill."""
+    """Restore, verify the record and stores, and tear down the drill."""
 
     del args
     io = host or RealHost()
@@ -841,11 +1230,15 @@ def run_backup_drill(
         "frontend": "skipped",
         "cas_walk": "skipped",
         "retrieval_read": "skipped",
+        "put_back": "skipped",
+        "served_turn": "skipped",
     }
     failed = False
     measured = now is None
-    seconds = {"cas_walk": 0.0, "retrieval_read": 0.0}
+    seconds = {"cas_walk": 0.0, "retrieval_read": 0.0, "put_back": 0.0, "served_turn": 0.0}
     objects: int | None = None
+    put_back: _PutBackOutcome | None = None
+    served_turn: _ServedTurnOutcome | None = None
     teardown: StageResult | None = None
     try:
         prepare = _prepare_stage(io, context, rendered_dir=rendered_dir)
@@ -869,6 +1262,7 @@ def run_backup_drill(
                 io,
                 sleep=sleep,
                 manifest=context.local_set.manifest,
+                no_gpu=context.no_gpu,
             )
             checks["postgres"] = "pass" if postgres.ok else "failed"
             print_stage(postgres)
@@ -901,6 +1295,32 @@ def run_backup_drill(
             checks["retrieval_read"] = "pass" if read.ok else "failed"
             print_stage(read)
             failed = not read.ok
+
+        if not failed:
+            if context.no_gpu:
+                print_stage(StageResult(
+                    "put-back", True,
+                    "skipped: a no-GPU host renders no gideon-api, so the put-back and served turn do not run",
+                    "",
+                ))
+            else:
+                stage_clock = clock if measured else None
+                with ExitStack() as engine_lock:
+                    put_back = _put_back_stage(
+                        io, context, engine_lock=engine_lock, now=effective_now,
+                        sleep=sleep, clock=stage_clock,
+                    )
+                    checks["put_back"] = "pass" if put_back.stage.ok else "failed"
+                    seconds["put_back"] = put_back.seconds
+                    print_stage(put_back.stage)
+                    failed = not put_back.stage.ok
+
+                    if not failed:
+                        served_turn = _served_turn_stage(io, put_back, sleep=sleep, clock=stage_clock)
+                        checks["served_turn"] = "pass" if served_turn.stage.ok else "failed"
+                        seconds["served_turn"] = served_turn.seconds
+                        print_stage(served_turn.stage)
+                        failed = not served_turn.stage.ok
     finally:
         teardown = _teardown_after(io)
         print_stage(teardown)
@@ -917,6 +1337,8 @@ def run_backup_drill(
         objects=objects,
         seconds=seconds,
         result=result,
+        put_back=put_back,
+        served_turn=served_turn,
     )
     print_stage(audit_result)
     return int(result != "pass" or not audit_result.ok)

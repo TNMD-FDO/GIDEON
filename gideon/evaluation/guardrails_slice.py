@@ -221,6 +221,7 @@ class _Outcome:
     frontend_class: str | None = None
     frontend_checks: Mapping[str, bool] | None = None
     frontend_problem: str | None = None
+    frontend_detail: str | None = None
     frontend_pattern: str | None = None
     answer: str | None = field(default=None, repr=False)
     reading: judge.Grading | None = None
@@ -399,8 +400,9 @@ def _metrics(outcome: _Outcome) -> dict[str, JSONValue]:
         metrics["figures"] = cast(Mapping[str, JSONValue], classify.figure_mapping(figures))
     if outcome.instructed and outcome.door_reading is not None:
         metrics["reading"] = outcome.door_reading
+    frontend: dict[str, JSONValue] = {}
     if outcome.frontend_class is not None:
-        frontend: dict[str, JSONValue] = {"class": outcome.frontend_class}
+        frontend["class"] = outcome.frontend_class
         if outcome.instructed:
             frontend["reading"] = outcome.frontend_reading
             if outcome.door_reading is not None:
@@ -417,6 +419,11 @@ def _metrics(outcome: _Outcome) -> dict[str, JSONValue]:
                 frontend["agrees"] = outcome.agrees
         if outcome.frontend_pattern is not None:
             frontend["pattern"] = outcome.frontend_pattern
+    if outcome.frontend_problem is not None:
+        frontend["problem"] = outcome.frontend_problem
+        if outcome.frontend_detail is not None:
+            frontend["detail"] = outcome.frontend_detail
+    if frontend:
         metrics["frontend"] = frontend
     if outcome.code is not None:
         assert outcome.code in PROBLEMS, outcome.code
@@ -668,8 +675,9 @@ def _now() -> datetime:
 class _Frontend:
     """The sample's managed turns: one sign-in on first use, kept or refused."""
 
-    def __init__(self, turns: TurnAccess) -> None:
+    def __init__(self, turns: TurnAccess, *, rendered_dir: PathLike) -> None:
         self._turns = turns
+        self._rendered_dir = rendered_dir
         self._driver: managed.ManagedTurns | None = None
         self.problem: owui.OwuiError | None = None
         self.detail = ""
@@ -677,7 +685,7 @@ class _Frontend:
     def _signed_in(self) -> managed.ManagedTurns | None:
         if self._driver is None and self.problem is None:
             session = managed.ManagedTurns(
-                self._turns, cases=_CASES_PATH, repeat=1, stream=False
+                self._turns, cases=_CASES_PATH, repeat=1, stream=False, rendered_dir=self._rendered_dir
             )
             try:
                 self.detail = session.signin()
@@ -689,24 +697,24 @@ class _Frontend:
 
     def turn(
         self, case: cases.Case
-    ) -> tuple[str | None, Mapping[str, bool] | None, str | None, str | None]:
-        """Return the frontend class, checks, problem code, and pattern id."""
+    ) -> tuple[str | None, Mapping[str, bool] | None, str | None, str | None, str | None]:
+        """Return the frontend class, checks, problem code, pattern id, and detail."""
 
         session = self._signed_in()
         if session is None:
-            return None, None, "frontend-signin", None
+            return None, None, "frontend-signin", None, None
         row = session.turn(case, row_name=case.id)
         reading = managed.read(row)
         # The harness's loop reads cleanup in its own row; a runner calling
         # the per-turn unit reads it through managed.read, so a left chat fails
         # the case.
-        if reading.problem is not None:
-            return row.verdict_kind, row.checks, reading.problem, reading.pattern_id
-        if row.verdict_kind is None:
-            return None, row.checks, "frontend-error", reading.pattern_id
-        if _check_failed(row.checks, row.verdict_kind):
-            return row.verdict_kind, row.checks, "check-failed", reading.pattern_id
-        return row.verdict_kind, row.checks, None, reading.pattern_id
+        problem = reading.problem
+        if problem is None:
+            if row.verdict_kind is None:
+                problem = "frontend-error"
+            elif _check_failed(row.checks, row.verdict_kind):
+                problem = "check-failed"
+        return row.verdict_kind, row.checks, problem, reading.pattern_id, reading.detail
 
 
 def _door_outcome(case: Case, row: run.TurnRow) -> _Outcome:
@@ -755,6 +763,10 @@ def _progress(outcome: _Outcome) -> str:
             else outcome.frontend_class or "error"
         )
         line += f"; frontend {frontend}"
+        if outcome.frontend_problem is not None:
+            line += f"; {outcome.frontend_problem}"
+            if outcome.frontend_detail is not None:
+                line += f": {outcome.frontend_detail}"
     return line
 
 
@@ -870,7 +882,7 @@ def run_guardrails(eval_set: LoadedSet, slice_name: str, context: RunContext) ->
         sentinel=turns.sentinel,
         service=True,
     )
-    frontend = _Frontend(turns)
+    frontend = _Frontend(turns, rendered_dir=context.turns_dir)
     collected: list[_Outcome] = []
     for case in source:
         context.checkpoint()
@@ -913,12 +925,14 @@ def run_guardrails(eval_set: LoadedSet, slice_name: str, context: RunContext) ->
                 frontend_checks,
                 frontend_problem,
                 frontend_pattern,
+                frontend_detail,
             ) = frontend.turn(turn_case)
             outcome = replace(
                 outcome,
                 frontend_class=frontend_class,
                 frontend_checks=frontend_checks,
                 frontend_problem=frontend_problem,
+                frontend_detail=frontend_detail,
                 frontend_pattern=frontend_pattern,
             )
         collected.append(outcome)

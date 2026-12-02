@@ -37,7 +37,7 @@ from gideon.host.steps import (
     box_wide_shortfall,
     passwd_entry,
 )
-from gideon.host.sysio import Host
+from gideon.host.sysio import Host, PathLike
 
 _LSBLK = [
     "lsblk",
@@ -133,13 +133,22 @@ def _owner_ids(uid: int, gid: int) -> Mapping[str, tuple[int, int]]:
     return {**_FIXED_OWNER_IDS, "gideon": (uid, gid)}
 
 
+def data_directory_permissions(
+    path: PathLike, *, gideon_ids: tuple[int, int] | None = None,
+) -> tuple[int, int, int]:
+    """Return a managed directory's uid, gid, and mode from the layout."""
+
+    relative = str(Path(path).relative_to(DATA_MOUNT))
+    directory = next(row for row in _DATA_DIRS if row.relative_path == relative)
+    owners = _FIXED_OWNER_IDS if gideon_ids is None else _owner_ids(*gideon_ids)
+    uid, gid = owners[directory.owner]
+    return uid, gid, directory.mode
+
+
 def opensearch_data_root_permissions() -> tuple[int, int, int]:
     """Return the OpenSearch data root's uid, gid, and mode from the layout."""
 
-    relative = str(Path(OPENSEARCH_DATA_ROOT).relative_to(DATA_MOUNT))
-    directory = next(row for row in _DATA_DIRS if row.relative_path == relative)
-    uid, gid = _FIXED_OWNER_IDS[directory.owner]
-    return uid, gid, directory.mode
+    return data_directory_permissions(OPENSEARCH_DATA_ROOT)
 
 
 _BEGIN = "# GIDEON BEGIN provision:disk-layout"

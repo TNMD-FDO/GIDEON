@@ -3,6 +3,7 @@
 import ast
 import sys
 import unittest
+from itertools import product
 from pathlib import Path
 from typing import Literal
 
@@ -50,9 +51,11 @@ class TurnNotice(unittest.TestCase):
             notice.searched_sentence((), "2099-09-07")
 
     def test_closing_block_paragraphs_for_every_displayed_form(self) -> None:
-        corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
-        searched = "Searched: Western Court of Example, case law as of September 7, 2099."
-        bounded = searched + " This answer is built from the top-ranked passages and is not a complete list."
+        searched_forms = (
+            (("Western Court of Example",), "Searched: Western Court of Example, case law as of September 7, 2099."),
+            ((), ""),
+        )
+        bounded = "This answer is built from the top-ranked passages and is not a complete list."
         labels = ("corpus-2099-09-30", "corpus-2099-09-20")
         footer = (
             "Quotes and pincites verified against GIDEON's corpus text (corpus-2099-09-30, corpus-2099-09-20). "
@@ -66,21 +69,20 @@ class TurnNotice(unittest.TestCase):
             ("scope", " Not finding a holding here is not evidence that none exists."),
             ("every_instance", " A case missing from this answer is not evidence that no such case exists."),
         )
-        for checked in (False, True):
-            for support_level in ("ok", "thin"):
-                for choice, sentence in choices:
-                    with self.subTest(checked=checked, support_level=support_level, choice=choice):
-                        paragraphs: tuple[str, ...]
-                        if checked:
-                            reach_and_footer = (bounded + sentence, footer)
-                            paragraphs = (thin, *reach_and_footer) if support_level == "thin" else reach_and_footer
-                        else:
-                            paragraphs = (searched,)
-                        text = notice.closing_block(
-                            corpus, labels, checked_text=checked, support_level=support_level, closing_sentence=choice,
-                        )
-                        self.assertEqual(text, "\n\n".join(paragraphs))
-                        self._assert_notice_constraints(text)
+        for (courts, searched), checked, support_level, (choice, sentence) in product(
+            searched_forms, (False, True), ("ok", "thin"), choices,
+        ):
+            with self.subTest(courts=courts, checked=checked, support_level=support_level, choice=choice):
+                reach = f"{searched} {bounded}{sentence}" if searched else bounded + sentence
+                paragraphs = (reach, footer) if checked else (searched,)
+                if checked and support_level == "thin":
+                    paragraphs = (thin, *paragraphs)
+                text = notice.closing_block(
+                    SearchedCorpus(courts, "2099-09-07"), labels,
+                    checked_text=checked, support_level=support_level, closing_sentence=choice,
+                )
+                self.assertEqual(text, "\n\n".join(paragraphs))
+                self._assert_notice_constraints(text)
 
     def test_abstention_and_empty_result_paragraphs_with_and_without_searched_courts(self) -> None:
         names = ("Northern Court of Example", "Southern Court of Example")

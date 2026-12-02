@@ -253,6 +253,31 @@ def prompt_provenance(
     )
 
 
+def _stated_scope_provenance(stated_scope: StatedScope | None) -> dict[str, object] | None:
+    if stated_scope is None:
+        return None
+    return {
+        "named": [{"court": named.court, "start": named.start, "end": named.end} for named in stated_scope.named],
+        "courts": list(stated_scope.courts),
+        "out_of_corpus": list(stated_scope.out_of_corpus),
+    }
+
+
+def _support_provenance(
+    final_set: FinalSet, config: RetrievalConfig, *, every_instance: bool, exemption: SupportExemption | None,
+) -> dict[str, object]:
+    return {
+        "level": final_set.support_level,
+        "count": len(final_set.hits),
+        "thin_below": config["abstention.thin_below"],
+        "floor": final_set.counts.get("floor"),
+        "dropped": final_set.counts.get("floor_dropped", 0),
+        "best_under_floor": final_set.counts.get("best_under_floor"),
+        "question": {"kind": "law", "decided_by": "default", "every_instance": every_instance},
+        "exemption": exemption,
+    }
+
+
 def retrieval_provenance(
     *, config: RetrievalConfig, collection: str, legs: Mapping[str, LegRun], fusion: FusionResult,
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet,
@@ -301,14 +326,7 @@ def retrieval_provenance(
         "out_of_corpus_objects": out_of_corpus_objects,
         "filters": {
             "floor": {"collections": [collection], "kb_ids": []},
-            "user_stated_scope": None if stated_scope is None else {
-                "named": [
-                    {"court": named.court, "start": named.start, "end": named.end}
-                    for named in stated_scope.named
-                ],
-                "courts": list(stated_scope.courts),
-                "out_of_corpus": list(stated_scope.out_of_corpus),
-            },
+            "user_stated_scope": _stated_scope_provenance(stated_scope),
             "narrowing": None,
         },
         "legs": {
@@ -337,16 +355,7 @@ def retrieval_provenance(
             "budget_tokens": config["context_budget_tokens"],
             **final_set.counts,
         },
-        "support": {
-            "level": final_set.support_level,
-            "count": len(final_set.hits),
-            "thin_below": config["abstention.thin_below"],
-            "floor": final_set.counts["floor"],
-            "dropped": final_set.counts["floor_dropped"],
-            "best_under_floor": final_set.counts["best_under_floor"],
-            "question": {"kind": "law", "decided_by": "default", "every_instance": every_instance},
-            "exemption": exemption,
-        },
+        "support": _support_provenance(final_set, config, every_instance=every_instance, exemption=exemption),
     }
 
 
@@ -378,4 +387,25 @@ def reply_body(
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),
+    }
+
+
+def frozen_reply_body(
+    final_set: FinalSet, *, lockfiles: Sequence[str], config: RetrievalConfig, stated_scope: StatedScope | None,
+    timings_ms: Mapping[str, float | None], history_counts: HistoryCounts, every_instance: bool,
+) -> dict[str, object]:
+    """Build the frozen turn's retrieve detail and the provenance kept in its row."""
+
+    return {
+        "final_set": [hit.to_wire() for hit in final_set.hits],
+        "support_level": final_set.support_level,
+        "timings_ms": dict(timings_ms),
+        "provenance": {
+            "evidence": "frozen",
+            "corpus_lockfiles": list(lockfiles),
+            "plan_mode": "off",
+            "history": history_counts.to_wire(),
+            "filters": {"user_stated_scope": _stated_scope_provenance(stated_scope)},
+            "support": _support_provenance(final_set, config, every_instance=every_instance, exemption=None),
+        },
     }

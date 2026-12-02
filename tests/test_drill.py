@@ -5,25 +5,71 @@ import base64
 import contextlib
 import hashlib
 import io
+import json
 import os
+import re
 import subprocess
+import sys
 import unittest
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 from unittest import mock
 
 import yaml  # type: ignore[import-untyped]
-from test_render import artifact_source_files
+from derivedstores_fake import (
+    empty_store_secrets,
+    level_store_result,
+    opensearch_snapshot_entry,
+    recovery_store_result,
+)
+from test_drillturn import ELAPSED, END, _body, _event, _head
+from test_index_level import generation
+from test_render import EXAMPLE, artifact_source_files, declared_source_files
 
-from gideon.host import backupset, cas, drill, owui, stack
+from gideon.evaluation.turns import doorclient
+from gideon.host import (
+    backuplock,
+    backupset,
+    cas,
+    derivedstores,
+    drill,
+    drillturn,
+    nogpu,
+    owui,
+    report,
+    stack,
+    stores,
+)
+from gideon.host.index.record import DemotionOutcome, GenerationRow
 from gideon.host.render import ARTIFACTS
-from gideon.host.render.drill import DRILL_ROOT
+from gideon.host.render.api import API_SERVICE_NAME
+from gideon.host.render.drill import (
+    DRILL_OPENSEARCH_DATA_ROOT,
+    DRILL_OPENSEARCH_SNAPSHOTS_ROOT,
+    DRILL_QDRANT_DATA_ROOT,
+    DRILL_QDRANT_SNAPSHOTS_ROOT,
+    DRILL_ROOT,
+)
+from gideon.host.render.opensearch import (
+    OPENSEARCH_DATA_ROOT,
+    OPENSEARCH_SERVICE_NAME,
+    OPENSEARCH_SNAPSHOTS_ROOT,
+)
+from gideon.host.render.qdrant import (
+    QDRANT_DATA_ROOT,
+    QDRANT_SERVICE_NAME,
+    QDRANT_SNAPSHOTS_ROOT,
+)
 from gideon.host.render.services.postgres import POSTGRES_SHM_SIZE_BYTES
+from gideon.host.render.systemd import DRILL_ENGINE_WAIT_SECONDS
 from gideon.host.report import StageResult
+from gideon.host.steps.disk import data_directory_permissions
 from gideon.host.sysio import Command, Host, PathLike
+from gideon.turn import events
+from gideon.turn.states import State, TurnFailure
 
 ROOT = Path(__file__).resolve().parent.parent
 RENDERED = "/etc/gideon/rendered"
@@ -40,6 +86,10 @@ STORE_PIN = backupset.ListingPin(
     len(STORE_OBJECTS), sum(map(len, STORE_OBJECTS.values())),
 )
 DOCUMENT_ID = hashlib.sha256(b"fictitious document").hexdigest()
+GENERATION_MIGRATION = next((ROOT / "migrations").glob("*_index_generations.sql"))
+GIDEON_IDS = backupset.AccountIds(4201, 4202)
+SNAPSHOT_METADATA = "fictitious snapshot metadata from a store"
+TURN_TEXT = "fictitious passage and answer text from the drill"
 RECIPIENT = "age1" + "a" * 58
 AGE_HEADER = (
     b"age-encryption.org/v1\n"
@@ -58,17 +108,14 @@ AGE_HEADER_TWO = (
     b"ciphertext"
 )
 
-SITE = """\
+SITE = f"""\
 office:
   name: Test Office
   short_name: TEST
   timezone: Etc/UTC
 hostname: gideon.test
 lan_cidrs: [192.0.2.0/24]
-jurisdiction:
-  circuit: ca6
-  districts: [tnmd]
-  states: [TN]
+jurisdiction: {json.dumps(yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))["jurisdiction"])}
 auth:
   ldap:
     host: ad.test
@@ -93,16 +140,33 @@ TEMPLATE_PATHS = tuple(
 
 
 def completed(
-    argv: Sequence[str], *, returncode: int = 0, stdout: str = ""
+    argv: Sequence[str], *, returncode: int = 0, stdout: str = "", stderr: str = "",
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.CompletedProcess(list(argv), returncode, stdout, "")
+    return subprocess.CompletedProcess(list(argv), returncode, stdout, stderr)
+
+
+def _door_lines(*records: Mapping[str, object]) -> str:
+    return "".join(json.dumps(record) + "\n" for record in records)
+
+
+def _turn_failure(state: State) -> str:
+    failure = TurnFailure(state)
+    return _door_lines(_head(failure.status, "application/json"), _body(failure.to_body()), ELAPSED)
+
+
+def _turn_answer(end: events.EndWord = "complete") -> str:
+    return _door_lines(
+        _head(200, "text/event-stream"),
+        _event(events.passage(1, "fictitious-chunk", 1, name=TURN_TEXT, citation=TURN_TEXT, document=TURN_TEXT, payload={})),
+        _event(events.answer(TURN_TEXT, end, {})), END, ELAPSED,
+    )
 
 
 def entry(path: str, *, digest: str = "a" * 64) -> backupset.Entry:
     return backupset.Entry(path, "f", 10, 1000, 1000, 0o644, 100.0, digest)
 
 
-def make_manifest() -> backupset.Manifest:
+def make_manifest(*, snapshots: Sequence[str] = ()) -> backupset.Manifest:
     return backupset.Manifest(
         1,
         SET_LABEL,
@@ -127,6 +191,11 @@ def make_manifest() -> backupset.Manifest:
             "data-registry": (entry("image.blob"),),
             "data-bulk-openwebui": (entry("uploads/data.bin"),),
             "pgbackrest": (entry("backup.info"),),
+            **{
+                root.name: (entry("fictitious-snapshot"),)
+                for root in backupset.inventory_roots(os.fspath(ROOT))
+                if root.source in snapshots
+            },
         },
         TARBALL_SHA256,
         (RECIPIENT, "age1" + "b" * 58),
@@ -166,6 +235,9 @@ class FakeHost:
         fail_inventory: bool = False,
         planted_object: bool = False,
         fail_listing_pin: bool = False,
+        no_gpu: bool = False,
+        generations: Sequence[GenerationRow] = (),
+        has_index_generations: bool = True,
     ) -> None:
         self.manifest = manifest or make_manifest()
         self.euid = euid
@@ -185,6 +257,23 @@ class FakeHost:
             hashlib.sha256(CANONICAL_TEXT[11:17].encode()).hexdigest(), "3",
         )
         self.fail_listing_pin = fail_listing_pin
+        self.running: set[str] = set()
+        self.locks: dict[str, str] = {}
+        self.lock_events: list[tuple[str, str, int]] = []
+        self.lock_records: list[str] = []
+        self.door_replies = [(0, _turn_failure(State.NO_LIVE_GENERATION)), (0, _turn_answer())]
+        self.turn_ids: list[str] = []
+        self.turn_row_ids: list[str] = []
+        self.turn_row: drillturn.TurnRow | None = drillturn.TurnRow(drillturn.COMPLETE_END, None, 2)
+        self.turn_row_delay = 0
+        self.recovery_polls_remaining = 0
+        self.generations = {row.gen_id: row for row in generations}
+        self.has_index_generations = has_index_generations
+        self.copied_snapshots: set[str] = set()
+        self.index_counts: dict[str, dict[str, int | None]] = {
+            QDRANT_SERVICE_NAME: {}, OPENSEARCH_SERVICE_NAME: {},
+        }
+        self.index_aliases: dict[str, dict[str, tuple[str, ...]]] = {}
         self.documents = [(DOCUMENT_ID, *STORE_OBJECTS)]
         self.store_copy = backupset.store_copy(backupset.STAGING, backupset.set_dir(SET_LABEL), self.manifest, "data-bulk-cas")
         self.object_bytes = {os.fspath(cas.object_path(name, self.store_copy)): data for name, data in STORE_OBJECTS.items()}
@@ -215,6 +304,13 @@ class FakeHost:
             path = ROOT / "compose" / relative
             self.files[os.fspath(path)] = path.read_text(encoding="utf-8")
         self.files.update(artifact_source_files())
+        self.files.update(declared_source_files())
+        self.files.update(empty_store_secrets())
+        courts_path = ROOT / "courts.yaml"
+        self.files[str(courts_path)] = courts_path.read_text(encoding="utf-8")
+        self.files[str(GENERATION_MIGRATION)] = GENERATION_MIGRATION.read_text(encoding="utf-8")
+        if no_gpu:
+            self.files[str(nogpu.NO_GPU_PATH)] = "fictitious no-GPU marker"
 
     def run(
         self,
@@ -237,6 +333,14 @@ class FakeHost:
         if "id" in command:
             value = "1000" if "-u" in command else "1001"
             return completed(command, stdout=value + "\n")
+        if command == ("getent", "group", "gideon"):
+            return completed(command, stdout=f"gideon:x:{GIDEON_IDS.gid}:\n")
+        if command == ("getent", "passwd", "gideon"):
+            return completed(command, stdout=f"gideon:x:{GIDEON_IDS.uid}:{GIDEON_IDS.gid}::/home/gideon:/bin/bash\n")
+        if command[:2] == ("rsync", "-a"):
+            if command[-1].rstrip("/") in (DRILL_QDRANT_SNAPSHOTS_ROOT, DRILL_OPENSEARCH_SNAPSHOTS_ROOT):
+                self.copied_snapshots.add(command[-1].rstrip("/"))
+            return completed(command)
         if command[:2] == ("find", "."):
             if "-fprintf" in command:
                 assert cwd is not None
@@ -285,11 +389,26 @@ class FakeHost:
             return completed(command, returncode=int(self.fail_verify))
         if "pgbackrest" in command and "restore" in command:
             return completed(command, returncode=int(self.fail_postgres))
+        if command[:2] == ("docker", "compose") and "up" in command:
+            self.running.update(command[command.index("-d") + 1 :])
+            return completed(command)
         if command and command[0] == "docker" and "ps" in command:
             return completed(
                 command,
-                stdout='[{"Service":"postgres","State":"running","Health":"healthy"}]',
+                stdout=json.dumps([
+                    {"Service": service, "State": "running", "Health": "healthy"}
+                    for service in sorted(self.running)
+                ]),
             )
+        if doorclient.__name__ in command:
+            assert set(self.index_counts) | {API_SERVICE_NAME} <= self.running
+            assert backuplock.ENGINE_LOCK.path in self.locks
+            assert input is not None
+            message_id = json.loads(input)["body"]["message_id"]
+            assert message_id not in self.turn_ids
+            self.turn_ids.append(message_id)
+            returncode, stdout = self.door_replies[len(self.turn_ids) - 1]
+            return completed(command, returncode=returncode, stdout=stdout, stderr=TURN_TEXT)
         if "psql" in command and "-d" in command:
             database = command[command.index("-d") + 1]
             if "gideon_audit" in command:
@@ -314,12 +433,101 @@ class FakeHost:
                 assert "coalesce(canonical_text_sha256, '')" in input
                 assert "WHERE sha256 IS NOT NULL OR canonical_text_sha256 IS NOT NULL" in input
                 return completed(command, stdout="".join("|".join(row) + "\n" for row in self.documents))
-            raise AssertionError(f"unexpected psql statement: {input}")
+            assert input is not None
+            return self._put_back_sql(command, input)
+        if command[:2] == ("find", DRILL_QDRANT_SNAPSHOTS_ROOT):
+            assert DRILL_QDRANT_SNAPSHOTS_ROOT in self.copied_snapshots
+            return completed(command, stdout="".join(f"{name}/fictitious.snapshot\0" for name in self.generations))
+        if input is not None and any(
+            command[:len(prefix)] == prefix
+            for prefix in (tuple(stack.exec_argv(DRILL_ROOT, name)) for name in self.index_counts)
+        ):
+            return self._store_reply(command, input)
         return completed(command)
+
+    def _put_back_sql(self, command: tuple[str, ...], sql: str) -> subprocess.CompletedProcess[str]:
+        assert str(Path(DRILL_ROOT) / "compose.yaml") in command
+        if "FROM public.turn_log" in sql:
+            match = re.search(r"WHERE message_id = '([^']+)'", sql)
+            assert match is not None
+            message_id = match[1]
+            assert len(self.turn_ids) == 2 and message_id == self.turn_ids[-1]
+            self.turn_row_ids.append(message_id)
+            if self.turn_row is None or len(self.turn_row_ids) <= self.turn_row_delay:
+                return completed(command)
+            return completed(command, stdout=json.dumps(asdict(self.turn_row)) + "\n")
+        if "pg_is_in_recovery()" in sql:
+            recovering = self.recovery_polls_remaining > 0
+            self.recovery_polls_remaining -= int(recovering)
+            return completed(command, stdout="t\n" if recovering else "f\n")
+        if "pg_last_xact_replay_timestamp()" in sql:
+            assert self.recovery_polls_remaining == 0
+            return completed(command, stdout="\t0/3000000\t000000010000000000000002\t16777216\n")
+        if "FROM pg_roles" in sql:
+            return completed(command, stdout="".join(f"{role.name}\n" for role in stores.ROLE_SPECS))
+        if "FROM pg_database" in sql:
+            return completed(command, stdout="".join(f"{database.name}\n" for database in stores.DATABASE_SPECS))
+        if "FROM schema_migrations" in sql:
+            return completed(command, stdout=GENERATION_MIGRATION.stem + "\n" if self.has_index_generations else "")
+        if "INSERT INTO schema_migrations" in sql:
+            assert GENERATION_MIGRATION.stem in sql
+            self.has_index_generations = True
+            return completed(command)
+        if sql.startswith(("CREATE TABLE IF NOT EXISTS schema_migrations", "GRANT ", "ALTER ROLE ", "REVOKE ")):
+            return completed(command)
+        if "FROM public.index_generations" in sql and "ORDER BY gen_id;" in sql:
+            assert "WHERE collection = 'caselaw' AND state = 'live'" in sql
+            if not self.has_index_generations:
+                return completed(command, returncode=1)
+            return completed(command, stdout="".join(
+                f"{row.gen_id}\n" for row in self.generations.values()
+                if row.collection == "caselaw" and row.state == "live"
+            ))
+        if "SELECT row_to_json(generation)" in sql:
+            return completed(command, stdout="".join(json.dumps(asdict(row)) + "\n" for row in self.generations.values()))
+        if "DO $demotion$" in sql:
+            payload = json.loads(sql.splitlines()[0].removeprefix("\\set v_payload '").removesuffix("'"))
+            row = self.generations[payload["name"]]
+            outcome = DemotionOutcome(row.gen_id, row.state, payload["lexical_short"], payload["dense_short"])
+            self.generations[row.gen_id] = replace(
+                row, state="building", built_at=None, promoted_at=None,
+                lexical_built_at=None if outcome.lexical_cleared else row.lexical_built_at,
+                dense_built_at=None if outcome.dense_cleared else row.dense_built_at,
+            )
+            return completed(command, stdout=json.dumps(asdict(outcome)) + "\n")
+        raise AssertionError(f"unexpected psql statement: {sql}")
+
+    def _store_reply(self, command: tuple[str, ...], request: str) -> subprocess.CompletedProcess[str]:
+        level_reply = level_store_result(
+            command, request, DRILL_ROOT, counts=self.index_counts, aliases=self.index_aliases,
+        )
+        if level_reply is not None:
+            return level_reply
+
+        snapshot = opensearch_snapshot_entry(
+            "fictitious-snapshot", 1, "SUCCESS", total=1, successful=1, failed=0, indices=tuple(self.generations),
+        )
+        snapshot["metadata"] = SNAPSHOT_METADATA
+        recovered = recovery_store_result(command, request, DRILL_ROOT, opensearch_snapshots=(snapshot,))
+        assert recovered is not None
+        if QDRANT_SERVICE_NAME in command:
+            name = request.split("/", 3)[2]
+            self.index_counts[QDRANT_SERVICE_NAME][name] = self.generations[name].counts["dense_total"]
+        elif "_restore?wait_for_completion=true" in request:
+            assert DRILL_OPENSEARCH_SNAPSHOTS_ROOT in self.copied_snapshots
+            self.index_counts[OPENSEARCH_SERVICE_NAME].update({
+                name: row.counts["indexed"] + row.counts["present"] for name, row in self.generations.items()
+            })
+        return recovered
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         del encoding
         key = os.fspath(path)
+        if key == backuplock.LOCK_TABLE:
+            return "".join(f"{inode}: FLOCK ADVISORY WRITE 1 00:00:{inode} 0 EOF\n"
+                           for inode, _ in enumerate(self.locks, start=1))
+        if key in self.locks:
+            return self.locks[key]
         if key not in self.files:
             raise FileNotFoundError(key)
         return self.files[key]
@@ -347,9 +555,14 @@ class FakeHost:
         return os.fspath(path) in self.files
 
     def listdir(self, path: PathLike) -> list[str]:
-        if os.fspath(path) == backupset.SETS_DIR:
+        key = os.fspath(path)
+        if key == backupset.SETS_DIR:
             return [SET_LABEL]
-        raise FileNotFoundError(os.fspath(path))
+        prefix = key + "/"
+        names = {name[len(prefix):].split("/", 1)[0] for name in self.files if name.startswith(prefix)}
+        if not names:
+            raise FileNotFoundError(key)
+        return sorted(names)
 
     def unlink(self, path: PathLike, *, missing_ok: bool = False) -> None:
         del missing_ok
@@ -357,7 +570,10 @@ class FakeHost:
 
     def stat(self, path: PathLike) -> os.stat_result:
         key = os.fspath(path)
-        if key == self.store_copy:
+        if key in self.locks:
+            inode = tuple(self.locks).index(key) + 1
+            return os.stat_result((0o100600, inode, 0, 1, 0, 0, 0, 0, 0, 0))
+        if key == self.store_copy or any(name.startswith(key + "/") for name in self.files):
             return os.stat_result((0o40700, 0, 0, 1, 0, 0, 0, 0, 0, 0))
         if key in self.files:
             return os.stat_result((0o100644, 0, 0, 1, 0, 0, len(self.files[key].encode()), 0, 0, 0))
@@ -385,6 +601,20 @@ class FakeHost:
     def geteuid(self) -> int:
         return self.euid
 
+    def take_lock(self, path: PathLike, record: str) -> str | None:
+        key = os.fspath(path)
+        self.lock_events.append(("take", key, len(self.calls)))
+        self.lock_records.append(record)
+        if key in self.locks:
+            return self.locks[key]
+        self.locks[key] = record
+        return None
+
+    def release_lock(self, path: PathLike) -> None:
+        key = os.fspath(path)
+        self.lock_events.append(("release", key, len(self.calls)))
+        self.locks.pop(key)
+
 
 def run(
     host: FakeHost,
@@ -392,6 +622,7 @@ def run(
     ready: bool = True,
     now: datetime | None = NOW,
     clock: Callable[[], float] = lambda: 0.0,
+    sleep: Callable[[float], None] = lambda seconds: None,
 ) -> int:
     return drill.run_backup_drill(
         argparse.Namespace(),
@@ -399,7 +630,7 @@ def run(
         root=ROOT,
         now=now,
         clock=clock,
-        sleep=lambda seconds: None,
+        sleep=sleep,
         client_factory=lambda: cast(owui.Client, FakeClient(ready)),
     )
 
@@ -453,11 +684,12 @@ class Preconditions(unittest.TestCase):
 
 class StoreChecks(unittest.TestCase):
     def _observe(
-        self, host: FakeHost, *, now: datetime | None = NOW, clock: Callable[[], float] = lambda: 0.0
+        self, host: FakeHost, *, now: datetime | None = NOW, clock: Callable[[], float] = lambda: 0.0,
+        sleep: Callable[[float], None] = lambda seconds: None,
     ) -> tuple[int, str, Mapping[str, object]]:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch.object(drill.audit, "write_rows", return_value=None) as writer:
-            code = run(host, now=now, clock=clock)
+            code = run(host, now=now, clock=clock, sleep=sleep)
         return code, out.getvalue(), writer.call_args.args[2][0].detail
 
     def test_walk_row_and_audit_hold_objects_documents_and_zero_seconds_with_supplied_now(self) -> None:
@@ -470,7 +702,9 @@ class StoreChecks(unittest.TestCase):
             output,
         )
         self.assertEqual(detail["objects"], STORE_PIN.objects)
-        self.assertEqual(detail["seconds"], {"cas_walk": 0.0, "retrieval_read": 0.0})
+        self.assertEqual(detail["seconds"], {
+            "cas_walk": 0.0, "retrieval_read": 0.0, "put_back": 0.0, "served_turn": 0.0,
+        })
         self.assertEqual(cast(Mapping[str, str], detail["checks"])["cas_walk"], "pass")
         self.assertEqual(cast(Mapping[str, str], detail["checks"])["retrieval_read"], "pass")
         self.assertIn((os.path.join(DRILL_ROOT, "walk"), 0o700), host.mkdir_calls)
@@ -480,13 +714,16 @@ class StoreChecks(unittest.TestCase):
             self.assertNotIn(data.decode(), str(detail))
 
     def test_monotonic_seconds_reach_row_and_audit(self) -> None:
-        clock = mock.Mock(side_effect=(20.0, 21.25, 25.0, 25.75))
+        clock = mock.Mock(side_effect=(20.0, 21.25, 25.0, 25.75, 30.0, 32.5))
         code, output, detail = self._observe(FakeHost(), now=None, clock=clock)
         self.assertEqual(code, 0)
         self.assertIn("; 1.2 s", output)
         self.assertIn("; 0.8 s", output)
-        self.assertEqual(detail["seconds"], {"cas_walk": 1.25, "retrieval_read": 0.75})
-        self.assertEqual(clock.call_count, 4)
+        self.assertIn("; 2.5 s", output)
+        self.assertEqual(detail["seconds"], {
+            "cas_walk": 1.25, "retrieval_read": 0.75, "put_back": 2.5, "served_turn": 0.0,
+        })
+        self.assertEqual(clock.call_count, 6)
 
     def test_read_row_uses_code_point_offsets_and_audit_contains_no_text(self) -> None:
         host = FakeHost()
@@ -677,7 +914,9 @@ class StoreChecks(unittest.TestCase):
         self.assertNotIn("cas-walk:", output)
         self.assertEqual(cast(Mapping[str, str], detail["checks"])["cas_walk"], "skipped")
         self.assertNotIn("objects", detail)
-        self.assertEqual(detail["seconds"], {"cas_walk": 0.0, "retrieval_read": 0.0})
+        self.assertEqual(detail["seconds"], {
+            "cas_walk": 0.0, "retrieval_read": 0.0, "put_back": 0.0, "served_turn": 0.0,
+        })
 
     def test_empty_reference_names_pass_and_malformed_document_rows_refuse_without_echoing_text(self) -> None:
         host = FakeHost()
@@ -696,6 +935,301 @@ class StoreChecks(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("document object query returned a malformed line", output)
                 self.assertNotIn("fictitious malformed", output)
+
+    def test_no_gpu_skips_put_back_after_retrieval_and_does_not_load_gpu_inputs(self) -> None:
+        host = FakeHost(no_gpu=True)
+        del host.files[str(ROOT / "courts.yaml")]
+        with mock.patch.object(drill.render_command, "gather_source_digests", side_effect=AssertionError):
+            code, output, detail = self._observe(host)
+        self.assertEqual(code, 0)
+        row = next(line for line in output.splitlines() if line.startswith("put-back:"))
+        self.assertTrue(row.startswith("put-back: ok — skipped"), row)
+        self.assertIn("a no-GPU host renders no gideon-api", row)
+        self.assertLess(output.index("retrieval-read: ok"), output.index(row))
+        self.assertNotIn(("getent", "group", "gideon"), [call[0] for call in host.calls])
+        self.assertFalse(any("pg_is_in_recovery()" in (sql or "") for _, sql, _, _ in host.calls))
+        self.assertEqual(host.running, {"postgres", "open-webui"})
+        checks = cast(Mapping[str, str], detail["checks"])
+        self.assertEqual((checks["put_back"], checks["served_turn"]), ("skipped", "skipped"))
+        seconds = cast(Mapping[str, float], detail["seconds"])
+        self.assertEqual((seconds["put_back"], seconds["served_turn"]), (0.0, 0.0))
+        self.assertNotIn("indexes", detail)
+        self.assertNotIn("level", detail)
+
+    def test_recovery_and_convergence_precede_the_live_query_on_an_old_record(self) -> None:
+        host = FakeHost(has_index_generations=False)
+        host.recovery_polls_remaining = 1
+        code, output, detail = self._observe(host)
+        self.assertEqual(code, 0)
+        statements = [sql for _, sql, _, _ in host.calls if sql is not None]
+        recovery_polls = [index for index, sql in enumerate(statements) if "pg_is_in_recovery()" in sql]
+        self.assertEqual(len(recovery_polls), 2)
+        reach = next(index for index, sql in enumerate(statements) if "pg_last_xact_replay_timestamp()" in sql)
+        converge = next(index for index, sql in enumerate(statements) if "FROM pg_roles" in sql)
+        migration = next(index for index, sql in enumerate(statements) if "INSERT INTO schema_migrations" in sql)
+        live_query = next(index for index, sql in enumerate(statements) if "SELECT gen_id FROM public.index_generations" in sql)
+        self.assertLess(recovery_polls[-1], reach)
+        self.assertLess(reach, converge)
+        self.assertLess(converge, migration)
+        self.assertLess(migration, live_query)
+        self.assertIn("put-back: ok", output)
+        self.assertIn("level: no generation recorded", output)
+        self.assertIn(derivedstores.no_snapshot_clause(QDRANT_SERVICE_NAME), output)
+        self.assertIn(derivedstores.no_snapshot_clause(OPENSEARCH_SERVICE_NAME), output)
+        self.assertEqual(detail["level"], {})
+        self.assertIn("served-turn: ok — the restored record holds no live generation and there is no turn to serve", output)
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["served_turn"], "pass")
+        self.assertNotIn("turn", detail)
+        self.assertNotIn(API_SERVICE_NAME, host.running)
+        self.assertEqual(host.lock_events, [])
+        self.assertEqual(host.turn_ids, [])
+
+    def test_put_back_recovers_the_drill_copies_and_leaves_the_generation_live(self) -> None:
+        sources = {
+            QDRANT_SNAPSHOTS_ROOT: DRILL_QDRANT_SNAPSHOTS_ROOT,
+            OPENSEARCH_SNAPSHOTS_ROOT: DRILL_OPENSEARCH_SNAPSHOTS_ROOT,
+        }
+        live = generation("live")
+        host = FakeHost(manifest=make_manifest(snapshots=tuple(sources)), generations=(live,))
+        with mock.patch.object(derivedstores, "recover_all", wraps=derivedstores.recover_all) as recover:
+            code, output, detail = self._observe(host)
+        self.assertEqual(code, 0)
+        recover.assert_called_once_with(
+            host, DRILL_ROOT, present_sources=set(sources.values()),
+            qdrant_root=DRILL_QDRANT_SNAPSHOTS_ROOT, opensearch_root=DRILL_OPENSEARCH_SNAPSHOTS_ROOT,
+        )
+        self.assertEqual(host.generations[live.gen_id].state, "live")
+        for root in backupset.inventory_roots(host.manifest.checkout):
+            if root.source in sources:
+                copy = Path(backupset.files_dir(backupset.set_dir(host.manifest.label))) / root.name
+                self.assertIn(("rsync", "-a", f"{copy}/", f"{sources[root.source]}/"), [call[0] for call in host.calls])
+        for source, destination in {
+            **sources, QDRANT_DATA_ROOT: DRILL_QDRANT_DATA_ROOT, OPENSEARCH_DATA_ROOT: DRILL_OPENSEARCH_DATA_ROOT,
+        }.items():
+            uid, gid, mode = data_directory_permissions(source, gideon_ids=(GIDEON_IDS.uid, GIDEON_IDS.gid))
+            self.assertIn((destination, mode), host.mkdir_calls)
+            self.assertIn((destination, uid, gid), host.chown_calls)
+        index_audit = cast(Mapping[str, Mapping[str, object]], detail["indexes"])
+        self.assertEqual(set(index_audit), {QDRANT_SERVICE_NAME, OPENSEARCH_SERVICE_NAME})
+        for entry in index_audit.values():
+            self.assertEqual(set(entry), {"names", "seconds"})
+            self.assertEqual(entry["names"], [live.gen_id])
+        level_audit = cast(Mapping[str, Mapping[str, object]], detail["level"])[live.gen_id]
+        self.assertEqual(level_audit["outcome"], "aliased")
+        self.assertEqual(level_audit["lexical_count"], live.counts["indexed"] + live.counts["present"])
+        self.assertEqual(level_audit["dense_count"], live.counts["dense_total"])
+        for value in (SNAPSHOT_METADATA, *empty_store_secrets().values()):
+            self.assertNotIn(value.strip(), output)
+            self.assertNotIn(value.strip(), str(detail))
+
+    def test_missing_snapshot_demotes_the_live_generation_and_refuses_with_full_backup_fix(self) -> None:
+        live = generation("live")
+        host = FakeHost(manifest=make_manifest(snapshots=(OPENSEARCH_SNAPSHOTS_ROOT,)), generations=(live,))
+        with mock.patch.object(derivedstores, "recover_all", wraps=derivedstores.recover_all) as recover:
+            code, output, detail = self._observe(host)
+        self.assertEqual(code, 1)
+        self.assertEqual(host.copied_snapshots, {DRILL_OPENSEARCH_SNAPSHOTS_ROOT})
+        self.assertEqual(recover.call_args.kwargs["present_sources"], {DRILL_OPENSEARCH_SNAPSHOTS_ROOT})
+        row = next(line for line in output.splitlines() if line.startswith("put-back:"))
+        self.assertTrue(row.startswith("put-back: refuse"), row)
+        self.assertIn(derivedstores.no_snapshot_clause(QDRANT_SERVICE_NAME), row)
+        self.assertIn(f"level {live.gen_id}: live -> building", row)
+        self.assertIn("backup run --full", row)
+        self.assertEqual(host.generations[live.gen_id].state, "building")
+        self.assertEqual(cast(Mapping[str, Mapping[str, object]], detail["level"])[live.gen_id]["outcome"], "demoted")
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["put_back"], "failed")
+
+    def test_more_than_one_live_generation_refuses_before_store_start(self) -> None:
+        host = FakeHost(generations=(generation("live"), generation("live", label="corpus-2099-02-01")))
+        code, output, detail = self._observe(host)
+        self.assertEqual(code, 1)
+        self.assertIn("put-back: refuse — the restored record has multiple live caselaw generations", output)
+        self.assertIn("teardown: ok", output)
+        self.assertEqual(host.running, {"postgres", "open-webui"})
+        self.assertFalse(host.copied_snapshots)
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["put_back"], "failed")
+
+    def _live_host(self) -> FakeHost:
+        return FakeHost(
+            manifest=make_manifest(snapshots=(QDRANT_SNAPSHOTS_ROOT, OPENSEARCH_SNAPSHOTS_ROOT)),
+            generations=(generation("live"),),
+        )
+
+    def _assert_engine_released_before_teardown(self, host: FakeHost) -> None:
+        lock = backuplock.ENGINE_LOCK.path
+        release, = [index for action, path, index in host.lock_events if action == "release" and path == lock]
+        self.assertEqual(host.calls[release][0], tuple(stack.compose_argv(DRILL_ROOT, "down", "-v", "--remove-orphans")))
+        self.assertNotIn(lock, host.locks)
+
+    def test_served_turn_waits_for_its_row_without_adding_the_wait_to_elapsed(self) -> None:
+        host = self._live_host()
+        host.turn_row_delay = 2
+        moments = iter((20.0, 21.0, 25.0, 26.0, 30.0, 32.5, 35.5))
+        sleeps: list[float] = []
+
+        def clock() -> float:
+            moment = next(moments)
+            if moment == 30.0:
+                self.assertIn(API_SERVICE_NAME, host.running)
+                self.assertTrue(set(host.index_counts).isdisjoint(host.running))
+            if moment == 35.5:
+                self.assertEqual(len(host.turn_ids), 2)
+                self.assertEqual(host.turn_row_ids, [])
+            return moment
+
+        code, output, detail = self._observe(host, now=None, clock=clock, sleep=sleeps.append)
+        self.assertEqual(code, 0, output)
+        commands = [call[0] for call in host.calls]
+        api_start = next(index for index, argv in enumerate(commands) if "up" in argv and API_SERVICE_NAME in argv)
+        stores_start = commands.index(tuple(stack.compose_argv(
+            DRILL_ROOT, "up", "-d", QDRANT_SERVICE_NAME, OPENSEARCH_SERVICE_NAME,
+        )))
+        lost, served = [index for index, argv in enumerate(commands) if doorclient.__name__ in argv]
+        recovery = next(index for index, argv in enumerate(commands) if argv[:2] == ("find", DRILL_QDRANT_SNAPSHOTS_ROOT))
+        self.assertLess(api_start, stores_start)
+        self.assertTrue(any("ps" in argv for argv in commands[api_start + 1:stores_start]))
+        self.assertTrue(any("ps" in argv for argv in commands[stores_start + 1:lost]))
+        self.assertLess(lost, recovery)
+        self.assertLess(recovery, served)
+        self.assertEqual(host.turn_row_ids, [host.turn_ids[1]] * (host.turn_row_delay + 1))
+        self.assertEqual(len(sleeps), host.turn_row_delay)
+        self.assertGreater(sum(sleeps), 0)
+        assert host.turn_row is not None
+        self.assertIn(f"code {drillturn.NO_LIVE_GENERATION}", output)
+        self.assertIn("; 2.5 s", next(line for line in output.splitlines() if line.startswith("put-back:")))
+        self.assertIn(
+            f"served-turn: ok — end {drillturn.COMPLETE_END}, "
+            f"{host.turn_row.citation_count} rendered citation(s), 1 passage(s); 5.5 s",
+            output,
+        )
+        self.assertEqual(cast(Mapping[str, float], detail["seconds"])["put_back"], 2.5)
+        self.assertEqual(cast(Mapping[str, float], detail["seconds"])["served_turn"], 5.5)
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["served_turn"], "pass")
+        self.assertEqual(detail["turn"], {
+            "lost_index": drillturn.NO_LIVE_GENERATION,
+            "end": drillturn.COMPLETE_END, "citation_count": host.turn_row.citation_count, "passage_count": 1,
+        })
+        for text in (drillturn.QUESTION, TURN_TEXT, drillturn.SEARCH_UNAVAILABLE):
+            self.assertNotIn(text, output)
+            self.assertNotIn(text, repr(detail))
+        self._assert_engine_released_before_teardown(host)
+
+    def test_lost_index_must_be_unavailable_before_recovery(self) -> None:
+        for returncode, stdout, expected, fix in (
+            (0, _turn_answer(), "answered", "backup run --full"),
+            (127, "", "code 127", "engine verify"),
+            (0, _turn_failure(State.STORE_UNAVAILABLE), State.STORE_UNAVAILABLE.value, "engine verify"),
+        ):
+            with self.subTest(reply=expected):
+                host = self._live_host()
+                host.door_replies[0] = (returncode, stdout)
+                with mock.patch.object(derivedstores, "recover_all") as recover:
+                    code, output, detail = self._observe(host)
+                recover.assert_not_called()
+                self.assertEqual(code, 1)
+                row = next(line for line in output.splitlines() if line.startswith("put-back: refuse"))
+                self.assertIn(expected, row)
+                self.assertIn(report.command(fix), row)
+                self.assertNotIn("served-turn:", output)
+                self.assertEqual(len(host.turn_ids), 1)
+                self.assertEqual(host.turn_row_ids, [])
+                self.assertEqual(cast(Mapping[str, str], detail["checks"])["served_turn"], "skipped")
+                for text in (drillturn.QUESTION, TURN_TEXT):
+                    self.assertNotIn(text, output)
+                    self.assertNotIn(text, repr(detail))
+                self._assert_engine_released_before_teardown(host)
+
+    def test_waiting_engine_claim_announces_the_holder_before_polling_and_takes_the_lock(self) -> None:
+        host = self._live_host()
+        lock = backuplock.ENGINE_LOCK.path
+        holder = backuplock.Record("fictitious running evaluation", os.getpid() + 1, NOW)
+        host.locks[lock] = holder.to_json()
+        sleeps: list[float] = []
+        message = f"waiting for the engine lock held by {holder.command} (pid {holder.pid})"
+
+        def sleep(seconds: float) -> None:
+            self.assertIn(message, cast(io.StringIO, sys.stdout).getvalue())
+            self.assertNotIn(API_SERVICE_NAME, host.running)
+            self.assertEqual(host.copied_snapshots, {DRILL_QDRANT_SNAPSHOTS_ROOT, DRILL_OPENSEARCH_SNAPSHOTS_ROOT})
+            sleeps.append(seconds)
+            if len(sleeps) == 2:
+                del host.locks[lock]
+
+        code, output, _ = self._observe(host, sleep=sleep)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.count(message), 1)
+        self.assertEqual(sleeps, [drill._ENGINE_POLL_SECONDS] * 2)
+        claim_record = backuplock.parse(host.lock_records[-1])
+        assert claim_record is not None
+        self.assertEqual(claim_record.command, report.command("backup drill", sudo=False))
+        self._assert_engine_released_before_teardown(host)
+
+    def test_engine_wait_refuses_at_the_bound_with_the_last_holder(self) -> None:
+        host = self._live_host()
+        lock = backuplock.ENGINE_LOCK.path
+        first = backuplock.Record("fictitious first evaluation", os.getpid() + 1, NOW)
+        last = backuplock.Record("fictitious last evaluation", first.pid + 1, NOW)
+        host.locks[lock] = first.to_json()
+        sleeps: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            host.locks[lock] = last.to_json()
+
+        code, output, _ = self._observe(host, sleep=sleep)
+        self.assertEqual(code, 1)
+        self.assertEqual(sum(sleeps), DRILL_ENGINE_WAIT_SECONDS)
+        self.assertTrue(all(delay == drill._ENGINE_POLL_SECONDS for delay in sleeps))
+        self.assertEqual(output.count(f"waiting for the engine lock held by {first.command}"), 1)
+        row = next(line for line in output.splitlines() if line.startswith("put-back: refuse"))
+        self.assertIn(last.command, row)
+        self.assertIn(f"ps -p {last.pid}", row)
+        self.assertIn("teardown: ok", output)
+        self.assertEqual(host.locks[lock], last.to_json())
+        self.assertEqual(host.running, {"postgres", "open-webui"})
+        self.assertEqual(host.turn_ids, [])
+
+    def test_served_turn_refusals_have_their_fixes_and_release_the_lock(self) -> None:
+        for returncode, stdout, count, reason, fix in (
+            (0, _turn_failure(State.NO_LIVE_GENERATION), 2, drillturn.NO_LIVE_GENERATION, "backup run --full"),
+            (0, _turn_answer("truncated"), 2, "end truncated", "engine verify"),
+            (0, _turn_answer(), 0, "0 rendered citation(s)", "engine verify"),
+            (127, "", 0, "code 127", "engine verify"),
+            (0, _turn_failure(State.STORE_UNAVAILABLE), 0, State.STORE_UNAVAILABLE.value, "engine verify"),
+        ):
+            with self.subTest(reason=reason):
+                host = self._live_host()
+                host.door_replies[1] = (returncode, stdout)
+                host.turn_row = drillturn.TurnRow(drillturn.COMPLETE_END, None, count)
+                code, output, detail = self._observe(host)
+                self.assertEqual(code, 1)
+                row = next(line for line in output.splitlines() if line.startswith("served-turn: refuse"))
+                self.assertIn(reason, row)
+                self.assertIn(report.command(fix), row)
+                if fix == "engine verify":
+                    self.assertIn(report.command("backup drill"), row)
+                self.assertEqual(len(host.turn_ids), 2)
+                self.assertEqual(cast(Mapping[str, str], detail["checks"])["served_turn"], "failed")
+                for text in (drillturn.QUESTION, TURN_TEXT, drillturn.SEARCH_UNAVAILABLE):
+                    self.assertNotIn(text, output)
+                    self.assertNotIn(text, repr(detail))
+                self._assert_engine_released_before_teardown(host)
+
+    def test_missing_turn_row_spends_the_wait_without_resending(self) -> None:
+        host = self._live_host()
+        host.turn_row = None
+        sleeps: list[float] = []
+        clock = mock.Mock(side_effect=(20.0, 21.0, 25.0, 26.0, 30.0, 32.5, 35.5))
+        code, output, detail = self._observe(host, now=None, clock=clock, sleep=sleeps.append)
+        self.assertEqual(code, 1)
+        self.assertEqual(sum(sleeps), drillturn.ROW_WAIT_SECONDS)
+        self.assertEqual(len(host.turn_ids), 2)
+        self.assertEqual(host.turn_row_ids, [host.turn_ids[1]] * (len(sleeps) + 1))
+        self.assertEqual(cast(Mapping[str, float], detail["seconds"])["served_turn"], 5.5)
+        row = next(line for line in output.splitlines() if line.startswith("served-turn: refuse"))
+        self.assertIn(f"no turn_log row arrived within {drillturn.ROW_WAIT_SECONDS} s", row)
+        self.assertIn(report.command("engine verify"), row)
+        self._assert_engine_released_before_teardown(host)
 
 
 class Counts(unittest.TestCase):
@@ -811,8 +1345,12 @@ class DrillContracts(unittest.TestCase):
         )
         commands = [call[0] for call in host.calls]
         self.assertEqual(sum(command[0:2] == ("docker", "compose") and "down" in command for command in commands), 2)
-        for name in ("postgres", "openwebui", "compose.yaml", "walk"):
-            self.assertIn(("rm", "-rf", f"{DRILL_ROOT}/{name}"), commands)
+        for path in (
+            *(f"{DRILL_ROOT}/{name}" for name in ("postgres", "openwebui", "compose.yaml", "walk")),
+            DRILL_QDRANT_DATA_ROOT, DRILL_QDRANT_SNAPSHOTS_ROOT,
+            DRILL_OPENSEARCH_DATA_ROOT, DRILL_OPENSEARCH_SNAPSHOTS_ROOT,
+        ):
+            self.assertEqual(commands.count(("rm", "-rf", path)), 2)
         self.assertIn("cas-walk: ok — walked", out.getvalue())
         self.assertIn("retrieval-read: ok — read chunk", out.getvalue())
 
@@ -853,6 +1391,14 @@ class DrillContracts(unittest.TestCase):
         self.assertIn("--set=20260902-110000F", restore)
         self.assertIn("--type=immediate", restore)
         self.assertIn("--archive-mode=off", restore)
+        self.assertIn("--target-action=promote", restore)
+        no_gpu = FakeHost(no_gpu=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run(no_gpu), 0)
+        no_gpu_restore = next(
+            call[0] for call in no_gpu.calls if "pgbackrest" in call[0] and "restore" in call[0]
+        )
+        self.assertEqual(no_gpu_restore, tuple(arg for arg in restore if arg != "--target-action=promote"))
 
     def test_tarball_and_verify_fail_before_postgres_and_teardown_runs(self) -> None:
         for failure in ("tarball", "verify"):

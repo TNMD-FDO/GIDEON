@@ -30,7 +30,7 @@ from gideon.evaluation.turns import run
 from gideon.evaluation.turns.access import TurnAccess
 from gideon.host.engine import SAMPLE_ATTEMPTS
 from gideon.host.owui import Response
-from gideon.host.render.owui import EVAL_IDENTITY
+from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
 from gideon.host.sysio import Host
 
 SENTINEL = "1234abcd"
@@ -179,6 +179,7 @@ class GeneralSmokeRunner(unittest.TestCase):
                     "frontend-signin",
                     "turn-error",
                     "turn-cut",
+                    "turn-not-sent",
                     "unverified",
                     "cleanup-failed",
                     "stream-error",
@@ -289,7 +290,7 @@ class GeneralSmokeRunner(unittest.TestCase):
         attempt_lines = [line for line in progress if line.startswith("general-smoke doctrine-03#1:")]
         self.assertEqual(len(attempt_lines), 2)
         self.assertIn(": declined;", attempt_lines[0])
-        self.assertTrue(attempt_lines[0].endswith("; re-sent"))
+        self.assertTrue(attempt_lines[0].endswith("; retrying"))
         self.assertNotIn("; attempt", attempt_lines[0])
         self.assertIn(": answered; checks ok; stream clean;", attempt_lines[1])
         self.assertTrue(attempt_lines[1].endswith(f"; attempt 2 of {SAMPLE_ATTEMPTS}"))
@@ -336,9 +337,9 @@ class GeneralSmokeRunner(unittest.TestCase):
         self.assertNotIn("first_class", rows[1].metrics)
         attempts = [line for line in progress if line.startswith("general-smoke plain-01#1:")]
         self.assertEqual(len(attempts), SAMPLE_ATTEMPTS)
-        self.assertTrue(all(line.endswith("; re-sent") for line in attempts[:-1]))
+        self.assertTrue(all(line.endswith("; retrying") for line in attempts[:-1]))
         self.assertTrue(attempts[-1].endswith(f"; attempt {SAMPLE_ATTEMPTS} of {SAMPLE_ATTEMPTS}"))
-        self.assertNotIn("re-sent", attempts[-1])
+        self.assertNotIn("retrying", attempts[-1])
         self.assertIn(
             f"plain-01: fail — repeat 1 declined, check-failed: expect "
             f"(attempt {SAMPLE_ATTEMPTS} of {SAMPLE_ATTEMPTS}, first declined); repeat 2 answered",
@@ -349,6 +350,46 @@ class GeneralSmokeRunner(unittest.TestCase):
         self.assertEqual(len(completions), turns + SAMPLE_ATTEMPTS - 1)
         self.assertEqual(len(frontend.deleted_chats), turns + SAMPLE_ATTEMPTS - 1)
         self.assertIn(f"{turns + SAMPLE_ATTEMPTS - 1} turns, 1 re-sent;", result.report)
+
+    def test_unsent_attempts_do_not_count_as_turns_made_or_resent(self) -> None:
+        case_id = "plain-01"
+        loaded = replace(_loaded(), slices={"general-smoke": (case_id,)})
+        for decline_first in (False, True):
+            with self.subTest(decline_first=decline_first):
+                frontend = SmokeFrontend(loaded)
+                if decline_first:
+                    frontend.attempt_modes[case_id] = ["declined"]
+                    frontend.model_listings.append(Response(200, {"data": [{"id": GENERAL_MODEL_ID}]}))
+                frontend.model_listings.append(Response(200, {"data": []}))
+                progress: list[str] = []
+                _host, context = _context(frontend, progress)
+
+                result = general_smoke_slice.run_general_smoke(
+                    loaded, "general-smoke", replace(context, repeats=1)
+                )
+
+                self.assertFalse(result.verdict)
+                (row,) = result.results
+                self.assertEqual(row.case_id, case_id)
+                self.assertEqual(row.verdict, "fail")
+                self.assertEqual(row.metrics["problem"], "turn-not-sent")
+                self.assertNotIn("class", row.metrics)
+                sent = int(decline_first)
+                self.assertEqual(row.metrics["attempts"], 1 + sent)
+                self.assertEqual(len(progress), 1 + sent)
+                if decline_first:
+                    self.assertEqual(row.metrics["first_class"], "declined")
+                    self.assertIn(": declined;", progress[0])
+                    self.assertTrue(progress[0].endswith("; retrying"))
+                    self.assertTrue(progress[-1].endswith(f"; attempt 2 of {SAMPLE_ATTEMPTS}"))
+                else:
+                    self.assertNotIn("first_class", row.metrics)
+                self.assertIn(": not sent; checks none; stream none; seconds unknown", progress[-1])
+                self.assertIn(f"chats: {sent} turns made, {sent} chats deleted", result.report)
+                self.assertIn(f"{sent} turns, 0 re-sent;", result.report)
+                self.assertNotIn("Fix:", result.report)
+                self.assertEqual(sum(path == "/api/chat/completions" for _, path, _ in frontend.calls), sent)
+                self.assertEqual(len(frontend.deleted_chats), sent)
 
     def test_breaks_and_other_expectations_are_never_resent(self) -> None:
         actual = run.frontend_turn
@@ -395,7 +436,7 @@ class GeneralSmokeRunner(unittest.TestCase):
                     1,
                 )
                 self.assertEqual(len(progress), len(result.results))
-                self.assertFalse(any("re-sent" in line for line in progress))
+                self.assertFalse(any("retrying" in line for line in progress))
 
     def test_declines_pass_other_expectations_without_resending(self) -> None:
         for expectation in ("recorded", "not-confirmed"):
@@ -425,7 +466,7 @@ class GeneralSmokeRunner(unittest.TestCase):
                 self.assertEqual(frontend.attempt_modes["plain-01"], ["answered"])
                 self.assertEqual(len(frontend.stream_calls), len(result.results))
                 self.assertEqual(len(frontend.deleted_chats), len(result.results))
-                self.assertFalse(any("re-sent" in line for line in progress))
+                self.assertFalse(any("retrying" in line for line in progress))
 
     def test_turn_with_both_pattern_ids_reports_the_stored_one(self) -> None:
         loaded = _loaded()
@@ -646,7 +687,7 @@ class GeneralSmokeRunner(unittest.TestCase):
         _host, context = _context(frontend, progress)
 
         def checkpoint() -> None:
-            if progress and progress[-1].endswith("; re-sent"):
+            if progress and progress[-1].endswith("; retrying"):
                 raise window.WindowOverrun(NOW)
 
         with self.assertRaises(window.WindowOverrun):

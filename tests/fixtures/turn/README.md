@@ -7,6 +7,7 @@
 - `embedding-batch.json` supplies a five-input embeddings reply with fictitious vectors at the release width.
 - `equivalence-list.json` records `EQUIVALENCE_LIST` and fictitious figure and source pairs, each with its type word and whether the source holds it.
 - `freeform-rule.json` records `FREEFORM_RULE`, fictitious user messages and answer lines, the folded finder's typed findings, and the expected free-form reading of each sentence.
+- `frozen-evidence.json` supplies the pincite turn's final passages in order, with the fixture lockfile label, opinion facts, canonical offsets, and reporter-page data.
 - `kind-rule.json` records `KIND_RULE` and fictitious sentences with their expected kinds, matched spans, unmatched types, and quotation states.
 - `legal-prompt.json` records a fictitious Legal turn with its citation-bearing history, expected name-only answer, evidence with court-file names and treatment signals, retrieval provenance, question, and assembled messages.
 - `passages-mget.json` supplies passage text, section types, document IDs, and token counts for three chunks, plus one missing chunk.

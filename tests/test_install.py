@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
+import test_drill
 from test_apply import SITE, ApplyHost, apply, base_files, healthy_commands
 
 from gideon.host import audit, backuplock, backupset, install, nogpu, report
+from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.report import StageResult
 from gideon.host.site import load_site
 from gideon.host.sysio import PathLike
@@ -315,6 +317,29 @@ class InstallTests(unittest.TestCase):
         for row in backend.rows:
             self.assertIsNone(row.actor_user_id)
             self.assertEqual(row.kb_ids, ())
+
+    def test_gpu_install_passes_the_real_drill_with_no_live_generation(self) -> None:
+        host = test_drill.FakeHost(has_index_generations=False)
+        runners = FakeRunners().mapping()
+        runners["drill"] = install._default_runners(
+            host, site_path=test_drill.SITE_PATH, rendered_dir=RENDERED,
+        )["drill"]
+        output = io.StringIO()
+        with (
+            contextlib.redirect_stdout(output),
+            patch.object(install.drill.owui, "Client", return_value=test_drill.FakeClient(True)),
+        ):
+            code = install.run_install(
+                argparse.Namespace(command_path="install"), host=host,
+                site_path=test_drill.SITE_PATH, rendered_dir=RENDERED, runners=runners, audit=FakeAudit(),
+            )
+
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertIn("drill: ok — backup drill completed", output.getvalue())
+        self.assertIn("served-turn: ok — the restored record holds no live generation and there is no turn to serve", output.getvalue())
+        self.assertEqual(host.lock_events, [])
+        self.assertNotIn(API_SERVICE_NAME, host.running)
+        self.assertEqual(host.turn_ids, [])
 
     def test_in_process_holders_take_and_release_in_turn(self) -> None:
         host = FakeHost()

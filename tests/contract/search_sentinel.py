@@ -47,7 +47,6 @@ from gideon.host.render.owui import (
     EVAL_IDENTITY,
     EVAL_PASSWORD_SECRET,
     GENERAL_MODEL_ID,
-    LEGAL_PIPE_ID,
     owui_environment,
 )
 from gideon.host.render.searxng import (
@@ -63,6 +62,7 @@ from gideon.host.render.searxng import (
 from gideon.host.render.services import declared_sources
 from gideon.host.render.services.open_webui import OWUI_COMMAND
 from gideon.host.render.yamlout import dump
+from gideon.host.report import Problem
 from gideon.host.site import WEB_ENGINE_VALUES, load_site
 from gideon.host.sysio import RealHost
 
@@ -793,26 +793,17 @@ class SearchSentinelContract(unittest.TestCase):
             client_factory, EVAL_IDENTITY.email, password
         )
         client = client_factory(token=token)
-        # The chat route serves a per-worker model cache that only the listing
-        # refreshes, so read the evaluation identity's listing before the turn.
-        listing = client.request("GET", "/api/models")
-        if listing.status != 200 or not isinstance(listing.body, Mapping):
-            raise AssertionError(f"model listing answered HTTP {listing.status}")
-        listed = listing.body.get("data")
-        if not isinstance(listed, list):
-            raise AssertionError("model listing has no model list")
-        ids = {
-            row["id"] for row in listed
-            if isinstance(row, Mapping) and isinstance(row.get("id"), str)
-        }
-        if len(listed) != 2 or ids != {GENERAL_MODEL_ID, LEGAL_PIPE_ID}:
-            raise AssertionError("model listing does not show exactly General and Legal")
+        listed_model = owuiturn.require_listed_model(
+            client, GENERAL_MODEL_ID, rendered_dir=self.stack.directory
+        )
+        if isinstance(listed_model, Problem):
+            raise AssertionError(listed_model.problem)
         before = owuiturn.chat_ids(client)
         user_id = str(uuid.uuid4())
         assistant_id = str(uuid.uuid4())
         problem = owuiturn.managed_turn(
             client,
-            model=GENERAL_MODEL_ID,
+            listed_model=listed_model,
             prompt=f"Search the web for {sentinel} and summarize the result.",
             user_id=user_id,
             assistant_id=assistant_id,

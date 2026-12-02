@@ -72,11 +72,8 @@ from gideon.host.render.ci import (
     CI_WORK_ROOT,
     EMBED_RELAY_SERVICE_NAME,
     RECORD_RELAY_SERVICE_NAME,
-    RELAY_MEMORY_LIMIT,
     RELAY_SERVICE_NAME,
-    RELAY_SOURCE,
     RERANK_RELAY_SERVICE_NAME,
-    RelayRow,
     ci_compose_document,
     ci_env_file,
     ci_instruction,
@@ -128,6 +125,12 @@ from gideon.host.render.qdrant import (
     QDRANT_SERVICE_NAME,
     QDRANT_SNAPSHOTS_ROOT,
     QDRANT_STORAGE_MOUNT,
+)
+from gideon.host.render.relay import (
+    RELAY_CONTAINER_PATH,
+    RELAY_MEMORY_LIMIT,
+    RELAY_SOURCE,
+    RelayRow,
 )
 from gideon.host.render.services import declared_sources, image_pin
 from gideon.host.render.services.api import api_service
@@ -477,7 +480,7 @@ class Compose(unittest.TestCase):
                     "RELAY_PORT": str(row.target_port),
                 })
                 self.assertEqual(relay["networks"], list(row.networks))
-                self.assertEqual(relay["volumes"], [f"{render_inputs.checkout}/{RELAY_SOURCE}:/relay/relay.py:ro"])
+                self.assertEqual(relay["volumes"], [f"{render_inputs.checkout}/{RELAY_SOURCE}:{RELAY_CONTAINER_PATH}:ro"])
                 self.assertNotIn("ports", relay)
                 self.assertNotIn("secrets", relay)
                 self.assertNotIn(row.service_name, production_services)
@@ -622,12 +625,12 @@ class Compose(unittest.TestCase):
         services = mapping(ci_compose_document(render_inputs)["services"])
         relay = mapping(services[RELAY_SERVICE_NAME])
         self.assertEqual(relay["networks"], [NETWORK_NAME, INTEGRATION_NETWORK_NAME])
-        self.assertEqual(relay["entrypoint"], ["python3", "/relay/relay.py"])
+        self.assertEqual(relay["entrypoint"], ["python3", RELAY_CONTAINER_PATH])
         relay_volume = relay["volumes"]
         assert isinstance(relay_volume, list)
         self.assertEqual(
             relay_volume,
-            [f"{render_inputs.checkout}/{RELAY_SOURCE}:/relay/relay.py:ro"],
+            [f"{render_inputs.checkout}/{RELAY_SOURCE}:{RELAY_CONTAINER_PATH}:ro"],
         )
         healthcheck = mapping(relay["healthcheck"])
         healthcheck_test = healthcheck["test"]

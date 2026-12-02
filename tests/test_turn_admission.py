@@ -12,6 +12,7 @@ from gideon.turn.admission import (
     TurnRequest,
     claim,
     parse,
+    read_evidence,
     settle,
 )
 from gideon.turn.config import RETRIEVAL_CONFIG
@@ -64,7 +65,6 @@ class Admission(unittest.TestCase):
             "kb_ids": ("fixture-kb", [False], [""], ["fixture/kb"], ["fixture KB"], ["x" * 129]),
             "session_token": (None, []),
             "stop_after": (None, {}),
-            "evidence": ("fixture-evidence", [False]),
             "overrides": (None, []),
             "generation": (None, [], 42, "", "x" * (_GENERATION_NAME_LIMIT + 1)),
         }
@@ -74,6 +74,13 @@ class Admission(unittest.TestCase):
                     _request({**MESSAGE, "stop_after": "retrieve", key: value})
         with self.assert_refused("invalid_request", "message"):
             _request({"stop_after": "retrieve"})
+        for value in ("fixture-evidence", [False], None):
+            with self.subTest(evidence=value):
+                request = _request({**MESSAGE, "evidence": value})
+                self.assertEqual(request.evidence, value)
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                with self.assert_refused("invalid_request", "evidence"):
+                    read_evidence(request)
 
     def test_parse_folds_knowledge_base_ids_in_first_order_and_bounds_the_distinct_count(self) -> None:
         ids = [f"fixture-kb_{index}" for index in range(_KB_IDS_LIMIT)]
@@ -85,7 +92,7 @@ class Admission(unittest.TestCase):
 
     def test_claim_refuses_the_first_eval_field_for_a_user(self) -> None:
         body: dict[str, object] = {
-            **MESSAGE, "overrides": {"thinking_budget": "off"}, "evidence": [], "stop_after": "",
+            **MESSAGE, "overrides": {"thinking_budget": "off"}, "evidence": None, "stop_after": "",
             "generation": "fixture-generation",
         }
         sources = ("reader@example.invalid",)
@@ -114,22 +121,22 @@ class Admission(unittest.TestCase):
             with self.subTest(values=values):
                 self.assertEqual(claim(request, values, IDENTITY), "user")
 
-    def test_settle_checks_overrides_stage_and_evidence_before_knowledge_bases(self) -> None:
-        body = {**MESSAGE, "evidence": [], "kb_ids": ["fixture-kb"]}
+    def test_evidence_read_and_settlement_refusal_order(self) -> None:
+        body = {**MESSAGE, "kb_ids": ["fixture-kb"]}
         for request_fields, state, word in (
             ({**body, "overrides": {"fixture_unknown": True}}, "override_not_allowed", "overrides"),
             ({**body, "overrides": {"pool_cap": 0}}, "override_invalid", "pool_cap"),
             ({**body, "stop_after": "generate"}, "stage_not_built", "stop_after"),
-            ({**body, "stop_after": "retrieve"}, "stage_not_built", "evidence"),
-            (body, "stage_not_built", "evidence"),
-            ({**MESSAGE, "kb_ids": body["kb_ids"]}, "kb_ids_not_built", "kb_ids"),
-            ({**MESSAGE, "kb_ids": body["kb_ids"], "stop_after": "retrieve"}, "kb_ids_not_built", "kb_ids"),
+            ({**body, "stop_after": "retrieve", "evidence": []}, "invalid_request", "evidence"),
+            ({**body, "evidence": []}, "invalid_request", "evidence"),
+            (body, "kb_ids_not_built", "kb_ids"),
+            ({**body, "stop_after": "retrieve"}, "kb_ids_not_built", "kb_ids"),
         ):
             with self.subTest(request_fields=request_fields):
                 request = _request(request_fields)
                 self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
                 with self.assert_refused(state, word):
-                    settle(request, reranker=True)
+                    settle(read_evidence(request), reranker=True)
 
     def test_eval_request_without_a_stop_stage_settles_to_the_release_config(self) -> None:
         request = _request(MESSAGE)
@@ -191,13 +198,13 @@ class Admission(unittest.TestCase):
             ({**body, "overrides": {"thinking_budget": None}}, "override_invalid", "thinking_budget"),
             ({**body, "overrides": {"thinking_budget": True}}, "override_invalid", "thinking_budget"),
             ({**body, "stop_after": "retrieve"}, "override_invalid", "thinking_budget"),
-            ({**body, "stop_after": "retrieve", "evidence": []}, "stage_not_built", "evidence"),
+            ({**body, "stop_after": "retrieve", "evidence": []}, "invalid_request", "evidence"),
         ):
             with self.subTest(request_fields=request_fields):
                 request = _request(request_fields)
                 self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
                 with self.assert_refused(state, word):
-                    settle(request, reranker=True)
+                    settle(read_evidence(request), reranker=True)
 
     def test_repair_thinking_changes_only_the_eval_turns_research_config_and_hash(self) -> None:
         baseline = settle(_request(MESSAGE), reranker=True)
@@ -243,7 +250,7 @@ class Admission(unittest.TestCase):
         token = "fixture.session.token"
         request = _request({
             **MESSAGE, "history": [{"role": "user", "text": "Fictitious earlier question"}], "kb_ids": ["fixture-kb"],
-            "session_token": token, "stop_after": "retrieve", "evidence": ["fixture-evidence"],
+            "session_token": token, "stop_after": "retrieve", "evidence": {"text": "Fictitious evidence"},
             "overrides": {"pool_cap": 5}, "message_id": "fixture-message_42",
             "generation": "fixture-generation",
         })

@@ -74,7 +74,7 @@ def unverified_fix(account: str) -> str:
 
 
 _RECORD_FIX: Final[str] = "Check the --out directory's disk and permissions, then retry."
-_RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
+PRODUCTION_RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,18 +312,19 @@ class TurnOutcome:
     user_id: str = ""
     assistant_id: str = ""
     started: float | None = None
+    sent: bool = True
 
 
 @dataclass(frozen=True, slots=True)
 class TurnRow:
     """One turn's bookkeeping, with optional stored text for in-memory callers.
 
-    ``answer`` holds the service's stored assistant text only when the turn was
-    classified, and is omitted from this row's representation.
+    The legacy result, record, and stored answer are excluded from the
+    representation. ``problem`` carries the managed turn's content-free detail.
     """
 
-    result: StageResult
-    record: dict[str, object] | None
+    result: StageResult = field(repr=False)
+    record: dict[str, object] | None = field(repr=False)
     kind: str
     verdict_kind: str | None
     missed: bool
@@ -343,6 +344,8 @@ class TurnRow:
     stream_withdrawn: tuple[classify.StreamTrip, ...] = ()
     answer: str | None = field(default=None, repr=False)
     figures: classify.MatchedFigures = ()
+    sent: bool = True
+    problem: str | None = None
 
     @property
     def reported_pattern(self) -> str | None:
@@ -407,10 +410,13 @@ class ApiTurnDriver:
         client_factory: Callable[..., Client],
         password: str,
         model: str = GENERAL_MODEL_ID,
+        *,
+        rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
     ) -> None:
         self._client_factory = client_factory
         self._password = password
         self._model = model
+        self._rendered_dir = rendered_dir
         self._client: Client | None = None
 
     @property
@@ -460,6 +466,18 @@ class ApiTurnDriver:
         ids_before: frozenset[str],
         row_name: str,
     ) -> TurnOutcome:
+        listed_model = owuiturn.require_listed_model(
+            self.client, self._model, rendered_dir=self._rendered_dir
+        )
+        if isinstance(listed_model, Problem):
+            return TurnOutcome(
+                chat_id=None,
+                assistant=None,
+                user=None,
+                elapsed=None,
+                problem=listed_model,
+                sent=False,
+            )
         user_id = str(uuid.uuid4())
         assistant_id = str(uuid.uuid4())
         _in_flight.register(
@@ -477,7 +495,7 @@ class ApiTurnDriver:
             # An unsearched case's body carries no features key.
             managed_problem = owuiturn.managed_turn(
                 self.client,
-                model=self._model,
+                listed_model=listed_model,
                 prompt=prompt,
                 user_id=user_id,
                 assistant_id=assistant_id,
@@ -854,6 +872,10 @@ def _internal_error(row_name: str, exc: Exception, fix: str) -> StageResult:
         f"internal error: {type(exc).__name__}: {exc}",
         fix,
     )
+
+
+def _turn_not_sent(row_name: str, problem: Problem) -> StageResult:
+    return StageResult(row_name, False, f"turn not sent: {problem.problem}", problem.fix)
 
 
 def _problem_data(problem: Problem | None) -> dict[str, str] | None:
@@ -1655,6 +1677,8 @@ def frontend_turn(
     figures: classify.MatchedFigures = ()
     problem: Problem | None = None
     unidentified: Problem | None = None
+    deletion: Problem | None = None
+    internal_error: str | None = None
     elapsed: float | None = None
     stream_capture: session.StreamCapture | None = None
     stream_verdict: classify.StreamVerdict | None = None
@@ -1664,6 +1688,7 @@ def frontend_turn(
     live_verdict: classify.LiveVerdict | None = None
     deleted = False
     unverified = False
+    sent = False
     started: float | None = None
     result: StageResult
     try:
@@ -1671,6 +1696,7 @@ def frontend_turn(
         prompt = session.prompt_text(
             case.id, spec.sentinel, case.prompt
         )
+        sent = True
         outcome = driver.turn(
             case,
             prompt,
@@ -1679,6 +1705,7 @@ def frontend_turn(
             ids_before=ids_before,
             row_name=row_name,
         )
+        sent = outcome.sent
         user_id = outcome.user_id
         assistant_id = outcome.assistant_id
         chat_id = outcome.chat_id
@@ -1688,7 +1715,7 @@ def frontend_turn(
         elapsed = outcome.elapsed
         started = outcome.started
         problem = outcome.problem
-        cut = isinstance(problem, Timeout)
+        cut = sent and isinstance(problem, Timeout)
         unidentified = outcome.unidentified
         if isinstance(outcome.extras, browser.BrowserTurn):
             browser_turn = outcome.extras
@@ -1703,7 +1730,10 @@ def frontend_turn(
             if live_verdict is not None
             else ""
         )
-        if problem is not None:
+        if not sent:
+            assert problem is not None
+            result = _turn_not_sent(row_name, problem)
+        elif problem is not None:
             result = StageResult(
                 row_name,
                 False,
@@ -1771,20 +1801,21 @@ def frontend_turn(
             )
     except owui.OwuiError as exc:
         problem = Problem(exc.problem, exc.fix)
-        result = StageResult(
-            row_name,
-            False,
-            f"turn error: {exc.problem}",
-            _turn_fix(spec),
+        result = (
+            StageResult(row_name, False, f"turn error: {exc.problem}", _turn_fix(spec))
+            if sent
+            else _turn_not_sent(row_name, problem)
         )
     except Exception as exc:  # noqa: BLE001 - the case boundary owns the traceback.
         result = _internal_error(row_name, exc, _turn_fix(spec))
         problem = Problem(result.detail, result.fix)
+        internal_error = f"internal error: {type(exc).__name__}"
+        if not sent:
+            result = _turn_not_sent(row_name, problem)
     finally:
-        # The finder identifies only this turn's chat; a turn without an
-        # identified chat is unverified and leaves no other chat touched.
+        # Only a sent turn owes a confirmed chat identity and deletion.
         if chat_id is None:
-            unverified = True
+            unverified = sent
         else:
             try:
                 deletion = owuiturn.delete_chat(client, chat_id)
@@ -1797,6 +1828,14 @@ def frontend_turn(
                 deleted = True
         if user_id and assistant_id:
             _in_flight.release(user_id, assistant_id, deleted=deleted)
+
+    row_problem = deletion.problem if deletion is not None else None
+    if verdict_kind is None:
+        turn_problem = problem or unidentified
+        if internal_error is not None:
+            row_problem = internal_error
+        elif turn_problem is not None:
+            row_problem = turn_problem.problem
 
     record = (
         _case_record(
@@ -1851,6 +1890,8 @@ def frontend_turn(
             else None
         ),
         stream_withdrawn=stream_verdict.withdrawn if stream_verdict is not None else (),
+        sent=sent,
+        problem=row_problem,
     )
 
 
@@ -2220,7 +2261,7 @@ def run(
     now: Callable[[], datetime],
     monotonic: Callable[[], float] = time.monotonic,
     host: Host | None = None,
-    rendered_dir: PathLike = _RENDERED_DIR,
+    rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
     instruction_text: str | None = None,
     browser_setup: BrowserSetup | None = None,
     hand_back: Callable[[Host, Path], None] | None = None,
@@ -2298,7 +2339,7 @@ def run(
             )
         else:
             drivers = tuple(
-                ApiTurnDriver(client_factory, password, model=spec.model)
+                ApiTurnDriver(client_factory, password, model=spec.model, rendered_dir=rendered_dir)
                 for _ in range(spec.concurrent)
             )
         with stopping(raise_signal=raise_signal):

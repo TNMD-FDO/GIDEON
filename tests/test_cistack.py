@@ -48,6 +48,7 @@ from gideon.host.render.ci import (
     ci_compose_document,
     ci_instruction,
     ci_manifest,
+    ci_relays,
 )
 from gideon.host.render.compose import (
     INTERNAL_NETWORK_NAME,
@@ -67,6 +68,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_UID,
 )
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID, LEGAL_PIPE_ID
+from gideon.host.render.relay import RELAY_CONTAINER_PATH, RELAY_SOURCE
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME
 from gideon.host.render.worker import DIR_MODE
 from gideon.host.report import StageResult
@@ -436,7 +438,9 @@ class Preconditions(unittest.TestCase):
     def test_render_writes_store_files_and_creates_data_roots(self) -> None:
         host = FakeHost()
         lockfiles, case_law_dates = fixture_lockfile_inputs()
-        render_inputs = inputs(lockfile_courts=lockfiles, lockfile_case_law_dates=case_law_dates)
+        render_inputs = inputs(
+            checkout=str(ROOT), lockfile_courts=lockfiles, lockfile_case_law_dates=case_law_dates,
+        )
         court_artifact, = (artifact for artifact in ARTIFACTS if artifact.relative_path == API_COURTS_PATH)
         opensearch_artifacts = tuple(
             artifact
@@ -482,6 +486,13 @@ class Preconditions(unittest.TestCase):
         court_text = host.files[f"{CI_ROOT}/{API_COURTS_PATH}"]
         self.assertEqual(court_text, court_artifact.emit(render_inputs))
         compose = yaml.safe_load(host.files[f"{CI_ROOT}/compose.yaml"])
+        relay_source = ROOT / RELAY_SOURCE
+        self.assertTrue(relay_source.is_file(), relay_source)
+        for row in ci_relays(render_inputs):
+            self.assertEqual(
+                compose["services"][row.service_name]["volumes"],
+                [f"{relay_source}:{RELAY_CONTAINER_PATH}:ro"],
+            )
         self.assertEqual(
             compose["services"][API_SERVICE_NAME]["labels"][CI_COURTS_DIGEST_LABEL],
             hashlib.sha256(court_text.encode("utf-8")).hexdigest(),

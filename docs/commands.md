@@ -192,7 +192,7 @@ Backup push makes the off-server copy of a backup: it copies staging to the back
 
 ### gideon backup drill
 
-Backup drill restores a backup into a throwaway project to prove backups work, checking the restored data and frontend before tearing the project down. A timer runs it on the configured Saturday interval; a CSA also runs it to check a backup by hand, and install runs it too.
+Backup drill restores a backup into a throwaway project to prove backups work, checking the restored data and frontend, and on a GPU host putting the search indexes back and answering one fixed Legal question, before tearing the project down. A timer runs it on the configured Saturday interval; a CSA also runs it to check a backup by hand, and install runs it too.
 
 **Command.** `gideon backup drill`.\
 **Steps.** [docs/runbooks/backup-restore.md §3](runbooks/backup-restore.md).

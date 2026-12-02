@@ -1,14 +1,19 @@
 """Contracts for the shared managed-turn recipe over a fake frontend."""
 
+import http.client
 import unittest
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock, patch
 
-from gideon.host import owui, owuiturn
+from gideon.host import owui, owuiturn, stack
 from gideon.host.owui import OwuiError, OwuiTimeout, Response
+from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.report import Problem, Timeout
 
 PASSWORD = "fixture-password"
+SESSION_TOKEN = "fixture-session-token"
 USER_ID = "fixture-user-id"
 ASSISTANT_ID = "fixture-assistant-id"
 CHAT_ID = "fixture-chat-id"
@@ -17,7 +22,13 @@ CHAT_ID = "fixture-chat-id"
 class FakeClient(owui.Client):
     """Dict-backed frontend client recording requests and sign-in arguments."""
 
-    def __init__(self, responses: Mapping[tuple[str, str], object] | None = None) -> None:
+    def __init__(
+        self,
+        responses: Mapping[tuple[str, str], object] | None = None,
+        *,
+        token: str | None = None,
+    ) -> None:
+        super().__init__("http://frontend.example.invalid", token=token)
         self.responses = dict(responses or {})
         self.requests: list[tuple[str, str, object | None]] = []
         self.signin_args: tuple[str, str] | None = None
@@ -32,7 +43,7 @@ class FakeClient(owui.Client):
 
     def signin(self, email: str, password: str) -> str:
         self.signin_args = (email, password)
-        return "fixture-session-token"
+        return SESSION_TOKEN
 
 
 def history(
@@ -78,7 +89,7 @@ class SigninTests(unittest.TestCase):
 
         token = owuiturn.signin(factory, "fixture@example.invalid", PASSWORD)
 
-        self.assertEqual(token, "fixture-session-token")
+        self.assertEqual(token, SESSION_TOKEN)
         self.assertEqual(len(clients), 1)
         self.assertEqual(clients[0].signin_args, ("fixture@example.invalid", PASSWORD))
 
@@ -109,14 +120,99 @@ class ListingTests(unittest.TestCase):
                 self.assertNotIn(PASSWORD, repr(raised.exception))
 
 
+class ListedModelTests(unittest.TestCase):
+    request = ("GET", "/api/models")
+    rendered_dir = Path("/fixture/ci-rendered")
+    model = "fixture-model"
+    sentinel = "fixture-private-diagnostic"
+
+    def test_listed_model_is_returned_after_one_signed_in_read(self) -> None:
+        client = FakeClient(
+            {self.request: Response(200, {"data": [{"id": self.model}, {"id": "fixture-other-model"}]})},
+            token=SESSION_TOKEN,
+        )
+
+        result = owuiturn.require_listed_model(client, self.model, rendered_dir=self.rendered_dir)
+
+        self.assertEqual(result, owuiturn.ListedModel(self.model))
+        self.assertEqual(client.requests, [(*self.request, None)])
+        self.assertNotIn(SESSION_TOKEN, repr(result))
+
+    def assert_listing_problem(self, result: owuiturn.ListedModel | Problem) -> Problem:
+        self.assertIs(type(result), Problem)
+        self.assertNotIsInstance(result, Timeout)
+        assert isinstance(result, Problem)
+        for text in (result.problem, result.fix, repr(result)):
+            self.assertNotIn(self.sentinel, text)
+            self.assertNotIn(SESSION_TOKEN, text)
+        return result
+
+    def test_missing_model_names_the_listing_and_the_sibling_api_logs(self) -> None:
+        client = FakeClient(
+            {self.request: Response(200, {"data": [{"id": "fixture-other-model", "name": self.sentinel}]})},
+            token=SESSION_TOKEN,
+        )
+
+        result = self.assert_listing_problem(
+            owuiturn.require_listed_model(client, self.model, rendered_dir=self.rendered_dir)
+        )
+
+        self.assertEqual(client.requests, [(*self.request, None)])
+        self.assertIn(self.request[1], result.problem)
+        self.assertIn(self.model, result.problem)
+        self.assertIn(stack.logs_fix(self.rendered_dir, API_SERVICE_NAME), result.fix)
+        self.assertIn("retry", result.fix)
+
+    def test_failed_or_malformed_listing_names_the_sibling_frontend_logs(self) -> None:
+        cases = (
+            (Response(503, {"error": self.sentinel}), "HTTP 503"),
+            (Response(200, {"data": [{"id": 1, "error": self.sentinel}]}), "invalid response"),
+        )
+        for response, fragment in cases:
+            with self.subTest(fragment=fragment):
+                client = FakeClient({self.request: response}, token=SESSION_TOKEN)
+
+                result = self.assert_listing_problem(
+                    owuiturn.require_listed_model(client, self.model, rendered_dir=self.rendered_dir)
+                )
+
+                self.assertEqual(client.requests, [(*self.request, None)])
+                self.assertIn(self.request[1], result.problem)
+                self.assertIn(fragment, result.problem)
+                self.assertEqual(result.fix, stack.logs_fix(self.rendered_dir, "open-webui"))
+
+    def test_transport_failure_and_client_timeout_return_plain_problems(self) -> None:
+        cases = (
+            ("connect", OSError(self.sentinel), "request failed"),
+            ("getresponse", TimeoutError(self.sentinel), "timed out"),
+        )
+        for method, error, fragment in cases:
+            with self.subTest(method=method):
+                client = owui.Client("http://frontend.example.invalid", token=SESSION_TOKEN)
+                connection = Mock(spec=http.client.HTTPConnection)
+                getattr(connection, method).side_effect = error
+
+                with patch.object(client, "_connection", return_value=connection) as connect:
+                    result = self.assert_listing_problem(
+                        owuiturn.require_listed_model(client, self.model, rendered_dir=self.rendered_dir)
+                    )
+
+                connect.assert_called_once_with()
+                self.assertIn(self.request[1], result.problem)
+                self.assertIn(fragment, result.problem)
+                self.assertEqual(result.fix, stack.logs_fix(self.rendered_dir, "open-webui"))
+
+
 class ManagedTurnTests(unittest.TestCase):
+    listed_model = owuiturn.ListedModel("fixture-model")
+
     def test_managed_turn_sends_the_exact_new_chat_body_and_requires_null(self) -> None:
         client = FakeClient({("POST", owuiturn.COMPLETIONS_PATH): Response(200, None)})
         prompt = "fixture prompt"
 
         problem = owuiturn.managed_turn(
             client,
-            model="fixture-model",
+            listed_model=self.listed_model,
             prompt=prompt,
             user_id=USER_ID,
             assistant_id=ASSISTANT_ID,
@@ -131,7 +227,7 @@ class ManagedTurnTests(unittest.TestCase):
                     "POST",
                     owuiturn.COMPLETIONS_PATH,
                     {
-                        "model": "fixture-model",
+                        "model": self.listed_model.id,
                         "stream": True,
                         "messages": [{"role": "user", "content": prompt}],
                         "parent_id": None,
@@ -142,7 +238,7 @@ class ManagedTurnTests(unittest.TestCase):
                             "parentId": None,
                             "childrenIds": [ASSISTANT_ID],
                             "timestamp": 123456,
-                            "models": ["fixture-model"],
+                            "models": [self.listed_model.id],
                         },
                         "id": ASSISTANT_ID,
                     },
@@ -167,7 +263,7 @@ class ManagedTurnTests(unittest.TestCase):
                 client = FakeClient({("POST", owuiturn.COMPLETIONS_PATH): response})
                 problem = owuiturn.managed_turn(
                     client,
-                    model="fixture-model",
+                    listed_model=self.listed_model,
                     prompt="fixture prompt",
                     user_id=USER_ID,
                     assistant_id=ASSISTANT_ID,
@@ -186,7 +282,7 @@ class ManagedTurnTests(unittest.TestCase):
 
         problem = owuiturn.managed_turn(
             client,
-            model="fixture-model",
+            listed_model=self.listed_model,
             prompt="fixture prompt",
             user_id=USER_ID,
             assistant_id=ASSISTANT_ID,
@@ -201,7 +297,7 @@ class ManagedTurnTests(unittest.TestCase):
         self.assertEqual(
             body,
             {
-                "model": "fixture-model",
+                "model": self.listed_model.id,
                 "stream": True,
                 "messages": [{"role": "user", "content": "fixture prompt"}],
                 "parent_id": None,
@@ -212,7 +308,7 @@ class ManagedTurnTests(unittest.TestCase):
                     "parentId": None,
                     "childrenIds": [ASSISTANT_ID],
                     "timestamp": 123456,
-                    "models": ["fixture-model"],
+                    "models": [self.listed_model.id],
                 },
                 "id": ASSISTANT_ID,
                 "features": {"web_search": True},

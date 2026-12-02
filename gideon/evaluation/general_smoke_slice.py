@@ -10,10 +10,10 @@ nothing is graded, and no judge gates. A harness cut has the fixed problem
 code ``turn-cut`` and fails the slice gate. Rows carry ids, classes, check
 names, and fixed codes, never text.
 
-A turn the model declined against an answered expectation leaves the path
-unproven, so it is re-sent within ``engine.py``'s ``SAMPLE_ATTEMPTS``, each
-attempt a managed turn with its own chat deleted; the row keeps the last
-attempt's verdict, the attempt count, and the first class when re-sent.
+A turn the model declined against an answered expectation is retried within
+``engine.py``'s ``SAMPLE_ATTEMPTS``. The row keeps the last attempt's verdict,
+the attempt count, and the first class when retried. The report counts the
+attempts that reached the post.
 """
 
 import re
@@ -63,6 +63,7 @@ class _Outcome:
     elapsed: float | None = None
     problem: str | None = None
     attempts: int = 1
+    sent_attempts: int = 0
     first_class: str | None = None
 
     @property
@@ -137,8 +138,8 @@ def _turn_outcome(record: EvalCase, repeat: int, row: run.TurnRow) -> _Outcome:
     )
 
 
-def _resend(outcome: _Outcome) -> bool:
-    """Whether a turn is the model's own decline of a case it should answer.
+def _retry(outcome: _Outcome) -> bool:
+    """Retry a decline against an answered expectation within the shared bound.
 
     ``check-failed`` is read only after cleanup, a class, and a clean stream, so
     a leak, a dirty stream, a cut, or a cleanup failure is never re-sent; the
@@ -149,13 +150,8 @@ def _resend(outcome: _Outcome) -> bool:
         outcome.problem == "check-failed"
         and outcome.class_name == "declined"
         and outcome.expected == "answered"
+        and outcome.attempts < SAMPLE_ATTEMPTS
     )
-
-
-def _was_resent(outcome: _Outcome) -> bool:
-    """Read whether this attempt was re-sent within the shared bound."""
-
-    return _resend(outcome) and outcome.attempts < SAMPLE_ATTEMPTS
 
 
 def _metrics(outcome: _Outcome) -> dict[str, JSONValue]:
@@ -197,6 +193,8 @@ def _progress(outcome: _Outcome) -> str:
     seconds = "unknown" if outcome.elapsed is None else f"{outcome.elapsed:.2f}"
     cut = outcome.problem == "turn-cut"
     class_detail = outcome.class_name or (run.CUT_AT if cut else "error")
+    if outcome.problem == "turn-not-sent":
+        class_detail = "not sent"
     # A classed turn that is cut was cut on its replay.
     stream = run.CUT_AT if cut and outcome.class_name is not None else outcome.stream or "none"
     detail = (
@@ -206,8 +204,8 @@ def _progress(outcome: _Outcome) -> str:
     )
     if outcome.attempts > 1:
         detail += f"; attempt {outcome.attempts} of {SAMPLE_ATTEMPTS}"
-    if _was_resent(outcome):
-        detail += "; re-sent"
+    if _retry(outcome):
+        detail += "; retrying"
     return detail
 
 
@@ -244,10 +242,8 @@ def _slice_result(
     by_case = {
         case_id: tuple(row for row in outcomes if row.case_id == case_id) for case_id in case_ids
     }
-    turns_made = sum(
-        row.attempts for row in outcomes if row.problem not in {"turns-unavailable", "frontend-signin"}
-    )
-    resent = sum(row.attempts > 1 for row in outcomes)
+    turns_made = sum(row.sent_attempts for row in outcomes)
+    resent = sum(row.sent_attempts > 1 for row in outcomes)
     lines = [*head, *(_case_line(case_id, by_case[case_id]) for case_id in case_ids)]
     lines.append(
         f"chats: {turns_made} turns made, {chats_deleted} chats deleted; "
@@ -298,7 +294,7 @@ def run_general_smoke(eval_set: LoadedSet, slice_name: str, context: RunContext)
         return failed_all("turns-unavailable", ("turn access unavailable: the command supplies it",))
 
     session = managed.ManagedTurns(
-        turns, cases=_CASES_PATH, repeat=context.repeats, stream=True
+        turns, cases=_CASES_PATH, repeat=context.repeats, stream=True, rendered_dir=context.turns_dir
     )
     try:
         signin_detail = session.signin()
@@ -314,16 +310,20 @@ def run_general_smoke(eval_set: LoadedSet, slice_name: str, context: RunContext)
         for record in records:
             case = _turn_case(record)
             first_class: str | None = None
+            sent_attempts = 0
             for attempt in range(1, SAMPLE_ATTEMPTS + 1):
                 context.checkpoint()
                 row = session.turn(case, row_name=f"{case.id}#{repeat}")
                 outcome = _turn_outcome(record, repeat, row)
                 chats_deleted += row.deleted
-                outcome = replace(outcome, attempts=attempt, first_class=first_class)
+                sent_attempts += row.sent
+                outcome = replace(
+                    outcome, attempts=attempt, sent_attempts=sent_attempts, first_class=first_class
+                )
                 context.progress(_progress(outcome))
                 if attempt == 1:
                     first_class = outcome.class_name
-                if _was_resent(outcome):
+                if _retry(outcome):
                     continue
                 collected.append(outcome)
                 break

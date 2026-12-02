@@ -18,6 +18,7 @@ import dataclasses
 import datetime
 import enum
 import json
+import math
 import os
 import time
 from collections.abc import Callable
@@ -242,15 +243,23 @@ def take_with_wait(
     command: str,
     now: datetime.datetime,
     lock: Lock = MODEL_RECORDS_LOCK,
+    wait_seconds: float = MODEL_RECORDS_WAIT_SECONDS,
+    poll_seconds: float = MODEL_RECORDS_POLL_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Outcome:
     """Take the lock at once or poll until it is available or the wait is spent."""
 
+    if not math.isfinite(wait_seconds) or wait_seconds < 0:
+        raise ValueError("lock wait must be finite and non-negative")
+    if not math.isfinite(poll_seconds) or poll_seconds <= 0:
+        raise ValueError("lock poll must be finite and positive")
+
     outcome = take(io, command=command, now=now, lock=lock)
-    for _ in range(MODEL_RECORDS_WAIT_SECONDS // MODEL_RECORDS_POLL_SECONDS):
-        if outcome.state is not State.REFUSED:
-            break
-        sleep(MODEL_RECORDS_POLL_SECONDS)
+    remaining = wait_seconds
+    while outcome.state is State.REFUSED and remaining > 0:
+        interval = min(poll_seconds, remaining)
+        sleep(interval)
+        remaining -= interval
         outcome = take(io, command=command, now=now, lock=lock)
     return outcome
 
@@ -261,11 +270,20 @@ def claim(
     command: str,
     now: datetime.datetime,
     lock: Lock = ENGINE_LOCK,
+    wait_seconds: float | None = None,
+    poll_seconds: float = MODEL_RECORDS_POLL_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Claim:
-    """Take a command's lock and describe its passing or refusing row."""
+    """Take a command's lock, optionally waiting, and describe the outcome."""
 
     try:
-        outcome = take(io, command=command, now=now, lock=lock)
+        if wait_seconds is None:
+            outcome = take(io, command=command, now=now, lock=lock)
+        else:
+            outcome = take_with_wait(
+                io, command=command, now=now, lock=lock,
+                wait_seconds=wait_seconds, poll_seconds=poll_seconds, sleep=sleep,
+            )
     except OSError as exc:
         refusal = report.StageResult(
             "preconditions",

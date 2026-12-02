@@ -146,7 +146,11 @@ def _smoke_report(
             f"extraction bounds {'pass' if extraction.verdict else 'fail'} "
             "(reported, not gated)"
         )
-    frontend_count = sum(isinstance(row.metrics.get("frontend"), Mapping) for row in guardrail_rows)
+    frontend_count = sum(
+        isinstance(frontend := row.metrics.get("frontend"), Mapping)
+        and isinstance(frontend.get("class"), str)
+        for row in guardrail_rows
+    )
     passed = passed and not unrouted
     lines.append(
         f"smoke: {'pass' if passed else 'fail'}; {len(results)} cases, "

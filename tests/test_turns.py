@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
@@ -38,11 +38,13 @@ from gideon.evaluation.turns import (
 from gideon.host import backuplock, models, owuiturn, report, secrets, site
 from gideon.host.engine import CONCURRENT_SESSIONS_CEILING
 from gideon.host.owui import Client, OwuiError, OwuiTimeout, Response
+from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.render.ci import CI_PORT, CI_ROOT, CI_SECRETS_DIR
 from gideon.host.render.engine import GENERATOR
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
 from gideon.host.report import Problem, StageResult
 from gideon.host.secrets import secret_path
+from gideon.host.stack import logs_fix
 from gideon.host.sysio import Host, LockingHost
 from tools.turns import cli
 
@@ -346,6 +348,7 @@ class Frontend:
         self.chats: dict[str, dict[str, object]] = {}
         self.deleted_chats: list[tuple[str, dict[str, object]]] = []
         self.calls: list[tuple[str, str, object | None]] = []
+        self.model_listings: list[Response] = []
         self.stream_calls: list[tuple[str, str, object | None]] = []
         self.stream_deadlines: list[float | None] = []
         self.refuse_deletion = False
@@ -575,6 +578,10 @@ class Frontend:
                 return Response(200, {"token": TOKEN})
             if credential != TOKEN:
                 return Response(403, {"detail": "not owner"})
+            if method == "GET" and path == "/api/models":
+                if self.model_listings:
+                    return self.model_listings.pop(0)
+                return Response(200, {"data": [{"id": GENERAL_MODEL_ID}]})
             if method == "GET" and path == "/api/v1/chats/list":
                 if self.fail_listing_after_turn and self._turns_made:
                     self.fail_listing_after_turn = False
@@ -846,23 +853,30 @@ class TurnHarness(TestCase):
             cut=True,
             pattern_id="stored-pattern",
             stream_pattern_id="stream-pattern",
+            problem="fixture managed problem",
         )
         for candidate, problem in (
+            (replace(row, sent=False), "turn-not-sent"),
             (row, "unverified"),
             (replace(row, chat_id="chat-1"), "cleanup-failed"),
             (replace(row, chat_id="chat-1", deleted=True), "turn-cut"),
             (replace(row, chat_id="chat-1", deleted=True, cut=False), None),
         ):
             with self.subTest(problem=problem):
-                self.assertEqual(managed.read(candidate), managed.Reading(problem, "stored-pattern"))
-        self.assertEqual(managed.PROBLEMS, frozenset({"unverified", "cleanup-failed", "turn-cut"}))
+                self.assertEqual(
+                    managed.read(candidate),
+                    managed.Reading(problem, "stored-pattern", row.problem),
+                )
+        self.assertEqual(
+            managed.PROBLEMS, frozenset({"turn-not-sent", "unverified", "cleanup-failed", "turn-cut"})
+        )
         self.assertEqual(managed.CLEANUP, frozenset({"unverified", "cleanup-failed"}))
 
     def test_managed_cleanup_fix_only_for_cleanup_problems(self) -> None:
         fix = run.unverified_fix(EVAL_IDENTITY.username)
         self.assertEqual(managed.cleanup_fix((None, "turn-cut", "unverified")), fix)
         self.assertEqual(managed.cleanup_fix(("cleanup-failed", None)), fix)
-        self.assertIsNone(managed.cleanup_fix((None, "turn-cut")))
+        self.assertIsNone(managed.cleanup_fix((None, "turn-cut", "turn-not-sent")))
 
     def test_managed_session_signs_in_and_passes_every_fixed_turn_argument(self) -> None:
         source = seed_case("direct-01")
@@ -1159,6 +1173,7 @@ class TurnHarness(TestCase):
             self.assertTrue(row.checks)
             self.assertTrue(all(isinstance(value, bool) for value in row.checks.values()))
             self.assertIsNotNone(row.verdict_kind)
+            self.assertIsNone(row.problem)
             expected = classify.classify(
                 self.guardrail,
                 {"content": answer, "output": []},
@@ -1174,6 +1189,74 @@ class TurnHarness(TestCase):
             facts = (row.elapsed, row.checks, row.pattern_id, row.stream_pattern_id, row.stream_offset)
             self.assertNotIn(prompt, repr(facts))
             self.assertNotIn(answer, repr(facts))
+
+    def test_frontend_turn_problem_follows_the_turn_or_deletion_failure(self) -> None:
+        case = cases.Case("one", "A fictitious prompt.", "answered")
+        for mode, expected in (
+            ("unlisted", f"Open WebUI live model listing /api/models did not show {GENERAL_MODEL_ID}."),
+            ("turn-error", "fixture completion failed"),
+            ("turn-timeout", f"Open WebUI request for {owuiturn.COMPLETIONS_PATH} timed out after 0.05 seconds."),
+            ("nochat", "the turn's chat was not found; 0 new chats, 0 of them gone."),
+            ("missing-assistant", "assistant message is missing"),
+            ("refused-deletion", "Open WebUI /api/v1/chats/chat%2F1 returned HTTP 403 while deleting."),
+            ("stream-error", None),
+        ):
+            with self.subTest(mode=mode):
+                fixture_mode = "answered" if mode == "refused-deletion" else mode
+                frontend = Frontend(self.guardrail, {case.id: fixture_mode})
+                if mode == "unlisted":
+                    frontend.model_listings.append(Response(200, {"data": []}))
+                frontend.refuse_deletion = mode == "refused-deletion"
+                suite = managed.ManagedTurns(
+                    access.TurnAccess(PASSWORD, frontend.factory, "1234abcd"),
+                    cases=Path("general"), repeat=1, stream=mode == "stream-error",
+                )
+                suite.signin()
+                with (
+                    patch.object(
+                        run.ApiTurnDriver, "turn",
+                        return_value=run.TurnOutcome(None, None, None, 0.0, None),
+                    )
+                    if mode == "missing-assistant"
+                    else nullcontext()
+                ):
+                    row = suite.turn(case, row_name=case.id)
+
+                self.assertEqual(row.problem, expected)
+                self.assertEqual(managed.read(row).detail, expected)
+                self.assertNotIn("engine failed", repr(row))
+                if mode == "stream-error":
+                    self.assertIn("stream error", row.result.detail)
+                    self.assertTrue(row.deleted)
+
+    def test_frontend_turn_problem_uses_only_the_internal_error_type(self) -> None:
+        case = cases.Case("one", "A fictitious prompt.", "answered")
+        marker = "fictional-private-exception-message"
+        driver = run.ApiTurnDriver(Frontend(self.guardrail, {}).factory, PASSWORD)
+        driver.signin()
+        spec = run.RunSpec(Path("general"), 1, False, Path("fixture-out"), False, False, "1234abcd")
+        with patch.object(run.classify, "classify", side_effect=RuntimeError(marker)):
+            row = run.frontend_turn(
+                spec,
+                client=driver.client,
+                driver=driver,
+                guardrail=self.guardrail,
+                case=case,
+                session_number=1,
+                row_name=case.id,
+                now=lambda: FIXED_NOW,
+                monotonic=time.monotonic,
+            )
+
+        self.assertEqual(row.problem, "internal error: RuntimeError")
+        self.assertNotIn(marker, repr(row))
+        self.assertNotIn(marker, repr(managed.read(row)))
+        self.assertTrue(row.deleted)
+        # The existing stdout and --out forms keep the original diagnostic.
+        legacy_detail = f"internal error: RuntimeError: {marker}"
+        self.assertEqual(row.result.detail, legacy_detail)
+        assert row.record is not None
+        self.assertEqual(row.record["problem"], {"problem": legacy_detail, "fix": row.result.fix})
 
     def test_service_and_managed_rows_and_records_keep_matched_figure_labels(self) -> None:
         answer = "This doctrinal answer contains no deadline."
@@ -1388,11 +1471,109 @@ class TurnHarness(TestCase):
                 "id": assistant_id,
             },
         )
-        read_paths = [call[1] for call in frontend.calls if call[0] == "GET"]
-        self.assertIn("/api/v1/chats/chat%2F1", read_paths)
-        delete_paths = [call[1] for call in frontend.calls if call[0] == "DELETE"]
-        self.assertEqual(delete_paths, ["/api/v1/chats/chat%2F1"])
+        self.assertEqual(
+            [(method, path) for method, path, _ in frontend.calls],
+            [
+                ("POST", "/api/v1/auths/signin"),
+                ("GET", owuiturn._CHAT_LIST_PATH),
+                ("GET", owuiturn._CHAT_LIST_PATH),
+                ("GET", "/api/models"),
+                ("POST", owuiturn.COMPLETIONS_PATH),
+                ("GET", owuiturn._CHAT_LIST_PATH),
+                ("GET", "/api/v1/chats/chat%2F1"),
+                ("DELETE", "/api/v1/chats/chat%2F1"),
+            ],
+        )
         self.assertEqual(frontend.chats, {})
+
+    def test_model_listing_refusals_do_not_send_and_name_the_ci_stack_fix(self) -> None:
+        original_directory = secrets.current_directory()
+        self.addCleanup(secrets.select_directory, original_directory)
+        for listing, detail, service in (
+            (Response(200, {"data": []}), f"did not show {GENERAL_MODEL_ID}", API_SERVICE_NAME),
+            (Response(503), "HTTP 503", "open-webui"),
+        ):
+            with self.subTest(detail=detail):
+                frontend = Frontend(self.guardrail, {})
+                frontend.model_listings.append(listing)
+                with patch.object(run._in_flight, "register", wraps=run._in_flight.register) as register:
+                    code, stdout, _ = _run_file(frontend, _cases_file("one"), args=["--stack", "ci"])
+
+                self.assertEqual(code, 1)
+                row = next(line for line in stdout.splitlines() if line.startswith("one:"))
+                self.assertTrue(row.startswith("one: refuse — turn not sent: "), row)
+                self.assertIn("/api/models", row)
+                self.assertIn(detail, row)
+                self.assertIn(logs_fix(CI_ROOT, service), row)
+                self.assertNotIn(str(Path(run.PRODUCTION_RENDERED_DIR) / "compose.yaml"), row)
+                self.assertIn("cleanup: ok — 0 chats deleted", stdout)
+                self.assertNotIn(SENTINEL_FIX, stdout)
+                register.assert_not_called()
+                self.assertEqual(
+                    [(method, path) for method, path, _ in frontend.calls],
+                    [
+                        ("POST", "/api/v1/auths/signin"),
+                        ("GET", owuiturn._CHAT_LIST_PATH),
+                        ("GET", owuiturn._CHAT_LIST_PATH),
+                        ("GET", "/api/models"),
+                    ],
+                )
+
+    def test_chat_read_before_the_post_fails_as_not_sent(self) -> None:
+        frontend = Frontend(self.guardrail, {})
+        original = frontend.handle
+        chat_listing = ("GET", owuiturn._CHAT_LIST_PATH, None)
+
+        def refuse_second_list(method: str, path: str, body: object | None, credential: str | None) -> Response:
+            response = original(method, path, body, credential)
+            if (method, path, body) == chat_listing and frontend.calls.count(chat_listing) == 2:
+                return Response(503)
+            return response
+
+        with patch.object(frontend, "handle", side_effect=refuse_second_list):
+            code, stdout, _ = _run_file(frontend, _cases_file("one"))
+
+        self.assertEqual(code, 1)
+        self.assertIn(
+            f"one: refuse — turn not sent: Open WebUI {owuiturn._CHAT_LIST_PATH} returned HTTP 503.",
+            stdout,
+        )
+        self.assertIn("Fix: Check Open WebUI availability, then retry.", stdout)
+        self.assertIn("cleanup: ok — 0 chats deleted", stdout)
+        self.assertEqual(frontend.calls[1:], [chat_listing, chat_listing])
+
+    def test_failed_post_keeps_the_finder_and_unverified_cleanup(self) -> None:
+        frontend = Frontend(self.guardrail, {"one": "turn-error"})
+        code, stdout, _ = _run_file(frontend, _cases_file("one"))
+
+        self.assertEqual(code, 1)
+        self.assertIn("one: refuse — turn error: fixture completion failed", stdout)
+        self.assertIn("cleanup: refuse — cleanup unverified for one", stdout)
+        self.assertIn(SENTINEL_FIX, stdout)
+        self.assertEqual(
+            [(method, path) for method, path, _ in frontend.calls[-3:]],
+            [
+                ("GET", "/api/models"),
+                ("POST", owuiturn.COMPLETIONS_PATH),
+                ("GET", owuiturn._CHAT_LIST_PATH),
+            ],
+        )
+
+    def test_model_listing_precedes_the_turn_clock(self) -> None:
+        frontend = Frontend(self.guardrail, {})
+        calls_at_clock: list[list[tuple[str, str]]] = []
+
+        def monotonic() -> float:
+            calls_at_clock.append([(method, path) for method, path, _ in frontend.calls])
+            return float(len(calls_at_clock))
+
+        code, stdout, _ = _run_file(frontend, _cases_file("one"), monotonic=monotonic)
+
+        self.assertEqual(code, 0, stdout)
+        self.assertEqual(len(calls_at_clock), 2)
+        self.assertEqual(calls_at_clock[0][-1], ("GET", "/api/models"))
+        self.assertEqual(calls_at_clock[1], [*calls_at_clock[0], ("POST", owuiturn.COMPLETIONS_PATH)])
+        self.assertIn("1.00s", stdout)
 
     def test_refusal_shapes_are_replaced_or_leaks(self) -> None:
         """A refusal stores the released prefix, which is judged before replacement."""
@@ -3998,6 +4179,7 @@ class TurnHarness(TestCase):
         self.assertIn("summary: ok — 6 turns", stdout)
         self.assertIn("cleanup: ok — 6 chats deleted", stdout)
         self.assertEqual(len([call for call in frontend.calls if call[1] == "/api/v1/auths/signin"]), 3)
+        self.assertEqual(frontend.calls.count(("GET", "/api/models", None)), len(records))
         self.assertEqual(len(records), 6)
         self.assertTrue(all(f"@{session}" in stdout for session in (1, 2, 3)))
         self.assertEqual(max(cast(int, record["candidates"]) for record in records.values()), 3)

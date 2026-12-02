@@ -7,6 +7,7 @@ from typing import Final, Self, cast
 
 from gideon.api.judged import source_for_header
 from gideon.guardrail.writer import EVAL_SOURCE, bounded_id
+from gideon.turn import frozen
 from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_config
 from gideon.turn.history import HISTORY_ROLES, HistoryEntry
 from gideon.turn.research import (
@@ -21,6 +22,7 @@ from gideon.turn.states import RequestWord, State, TurnFailure
 
 _EVAL_FIELDS: Final = ("stop_after", "evidence", "overrides", "generation")
 _REQUEST_FIELDS: Final = frozenset(("message", "message_id", "history", "kb_ids", "session_token", *_EVAL_FIELDS))
+_MISSING_EVIDENCE: Final = object()
 # exempt: a starting bound, corrected by the M1 reading.
 _HISTORY_LIMIT: Final = 12
 # exempt: a starting bound, corrected by the M1 reading.
@@ -31,14 +33,14 @@ _GENERATION_NAME_LIMIT: Final = 254
 
 @dataclass(frozen=True, repr=False, slots=True)
 class TurnRequest:
-    """A request whose fields have passed shape validation."""
+    """A parsed request whose evidence is read only after the claim."""
 
     message: str
     history: tuple[HistoryEntry, ...] | None
     kb_ids: tuple[str, ...] | None
     session_token: str | None
     stop_after: str | None
-    evidence: tuple[str, ...] | None
+    evidence: object
     overrides: dict[str, object] | None
     message_id: str | None = None
     generation: str | None = None
@@ -121,7 +123,7 @@ def parse(body: bytes | bytearray) -> TurnRequest:
         raise TurnFailure(State.INVALID_REQUEST, "generation")
     return TurnRequest(
         message, history, _kb_ids(fields), _string(fields, "session_token"),
-        _string(fields, "stop_after"), _strings(fields, "evidence"), overrides,
+        _string(fields, "stop_after"), fields.get("evidence", _MISSING_EVIDENCE), overrides,
         message_id=message_id, generation=generation,
     )
 
@@ -131,9 +133,23 @@ def claim(request: TurnRequest, source_values: Sequence[str], eval_identity: str
     source = source_for_header(source_values, eval_identity)
     if source != EVAL_SOURCE:
         for key in _EVAL_FIELDS:
-            if getattr(request, key) is not None:
+            missing = _MISSING_EVIDENCE if key == "evidence" else None
+            if getattr(request, key) is not missing:
                 raise TurnFailure(State.EVAL_ONLY_FIELD, key)
     return source
+
+
+def read_evidence(request: TurnRequest) -> TurnRequest:
+    """Read the frozen field after the claim and before caller admission."""
+    if request.evidence is _MISSING_EVIDENCE:
+        return request
+    if request.kb_ids or request.stop_after is not None or request.generation is not None:
+        raise TurnFailure(State.INVALID_REQUEST, "evidence")
+    try:
+        evidence = frozen.read(request.evidence)
+    except frozen.FrozenEvidenceError:
+        raise TurnFailure(State.INVALID_REQUEST, "evidence") from None
+    return replace(request, evidence=evidence)
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +167,12 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
     research_overrides: dict[RequestWord, object] = {
         key: overrides.pop(key) for key in (THINKING_BUDGET, REPAIR_THINKING) if key in overrides
     }
+    evidence = request.evidence
+    if evidence is not _MISSING_EVIDENCE:
+        if not isinstance(evidence, frozen.FrozenEvidence):
+            raise TurnFailure(State.INVALID_REQUEST, "evidence")
+        if overrides:
+            raise TurnFailure(State.OVERRIDE_NOT_ALLOWED, "overrides")
     config = effective_config(overrides, reranker=reranker)
     if isinstance(config, OverrideRefusal):
         if config.state == State.OVERRIDE_NOT_ALLOWED:
@@ -159,8 +181,8 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
         raise TurnFailure(State.OVERRIDE_INVALID, cast(RequestWord, config.key))
     if request.stop_after not in (None, "retrieve"):
         raise TurnFailure(State.STAGE_NOT_BUILT, "stop_after")
-    if request.evidence is not None:
-        raise TurnFailure(State.STAGE_NOT_BUILT, "evidence")
+    if isinstance(evidence, frozen.FrozenEvidence) and len(evidence.passages) > config["final_k"]:
+        raise TurnFailure(State.INVALID_REQUEST, "evidence")
     if request.kb_ids:
         raise TurnFailure(State.KB_IDS_NOT_BUILT, "kb_ids")
     thinking_overrides: dict[RequestWord, ThinkingArm] = {}
