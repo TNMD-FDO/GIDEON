@@ -1,11 +1,13 @@
 """Fixed announcements and the set that currently stands."""
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
 from typing import Final
 
-from gideon.host import backuplock, windowrecord
+from gideon.host import backuplock, servedpins, windowrecord
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 from gideon.host.windowrecord import Window
@@ -17,6 +19,10 @@ _WINDOW_AHEAD: Final = "GIDEON will be unavailable for maintenance from {start} 
 _WINDOW_UNDER_WAY: Final = "GIDEON is under maintenance and may be unavailable until {end}."
 _COMMAND_UNAVAILABLE: Final = "GIDEON is unavailable right now."
 _COMMAND_WITH_END: Final = "GIDEON is unavailable right now, and maintenance may continue until {end}."
+_MODEL_UNDER_TEST: Final = "GIDEON is answering from a model under test."
+_MODEL_UNDER_TEST_WITH_END: Final = "GIDEON is answering from a model under test until {end}."
+# exempt: an identifier's length, no measured figure
+_MODEL_ID_HASH_LENGTH: Final = 12
 WINDOW_NOTE: Final = "The next maintenance window is from {start} until {end}."
 NO_WINDOW_NOTE: Final = "No maintenance window is announced."
 
@@ -129,11 +135,25 @@ def command_announcement(
     return Announcement(f"unavailable-{started}-{record.pid}", "warning", text, dismissible=False)
 
 
+def model_announcement(
+    pins: tuple[servedpins.ServedPin, ...], window: Window | None, now: datetime, timezone: tzinfo,
+) -> Announcement:
+    """Render the model-under-test warning for the current window phase."""
+
+    identity = json.dumps([(pin.role, pin.revision) for pin in pins])
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:_MODEL_ID_HASH_LENGTH]
+    text = _MODEL_UNDER_TEST
+    if window is not None and windowrecord.phase(window, now) == "under-way":
+        text = _MODEL_UNDER_TEST_WITH_END.format(end=office_time(window.ends_at, timezone))
+    return Announcement(f"model-under-test-{digest}", "warning", text, dismissible=False)
+
+
 def standing(
     io: Host, rendered_dir: PathLike, *, holder: backuplock.Holding | Problem,
     now: datetime, timezone: tzinfo, timeout: float | None = None,
+    install_home: PathLike = servedpins.INSTALL_HOME,
 ) -> tuple[Announcement, ...] | Problem:
-    """Combine the supplied command holder with the newest window event."""
+    """Read the standing announcements from the command holder, window, and served pins."""
 
     if isinstance(holder, Problem):
         return holder
@@ -142,7 +162,15 @@ def standing(
         return event
     window = windowrecord.standing_window(event, now)
     if holder.record is None:
-        return window_announcements(window, now, timezone)
+        desired = window_announcements(window, now, timezone)
+        if holder.held:
+            return desired
+        pins = servedpins.differing_pins(io, rendered_dir, install_home=install_home)
+        if isinstance(pins, Problem):
+            return pins
+        if not pins:
+            return desired
+        return (*desired, model_announcement(pins, window, now, timezone))
     command = command_announcement(holder.record, window, now, timezone)
     if window is not None and windowrecord.phase(window, now) == "under-way":
         return (command,)

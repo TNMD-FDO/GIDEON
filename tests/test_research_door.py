@@ -9,6 +9,7 @@ from dataclasses import fields
 from http import HTTPStatus
 from itertools import product
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -27,7 +28,7 @@ from gideon.host.render.api import (
     api_base_url,
 )
 from gideon.host.render.owui import EVAL_IDENTITY
-from gideon.turn import events
+from gideon.turn import events, plan
 from gideon.turn.config import (
     RETRIEVAL_CONFIG,
     OverrideRefusal,
@@ -53,7 +54,10 @@ def turn_pool_reply(overrides: Mapping[str, object] | None = None, *, reranker: 
     config = effective_config(overrides, reranker=reranker)
     assert not isinstance(config, OverrideRefusal)
     pool = [
-        {**entry, "rank": entry["pool_rank"], "stage2_score": None, "pinned": False, "object": None}
+        {
+            "controlling_rank": None, **entry, "rank": entry["pool_rank"],
+            "stage2_score": None, "pinned": False, "object": None,
+        }
         for entry in recorded["pool"]
     ]
     return {
@@ -70,6 +74,16 @@ def turn_pool_reply(overrides: Mapping[str, object] | None = None, *, reranker: 
             "rerank": {"depth": config["stage2_depth"]},
             "support": {"floor": config["abstention.floor"], "dropped": 0},
         },
+    }
+
+
+def expected_leg_chunk_ids(fixture: dict[str, Any]) -> dict[str, tuple[tuple[int, str], ...]]:
+    return {
+        leg: tuple(sorted(
+            (entry["leg_ranks"][leg], entry["chunk_id"])
+            for entry in fixture["pool"] if leg in entry["leg_ranks"]
+        ))
+        for leg in fixture["provenance"]["legs"] if leg not in ("controlling", "objects")
     }
 
 
@@ -157,8 +171,34 @@ class ResearchDoor(unittest.TestCase):
             stage2_depth=fixture["provenance"]["rerank"]["depth"],
             scope_courts=None,
             scope_out_of_corpus=(),
+            leg_chunk_ids=expected_leg_chunk_ids(fixture),
+            controlling_chunk_ids=(),
         )
-        self.assertEqual(self.send({**fixture, "pool": ranked[1:] + ranked[:1]}), expected)
+        reply = self.send({**fixture, "pool": ranked[1:] + ranked[:1]})
+        self.assertEqual(reply, expected)
+        assert isinstance(reply, research_door.Reply)
+        self.assertIsInstance(reply.leg_chunk_ids, MappingProxyType)
+
+    def test_reply_keeps_stated_rank_gaps_and_legs_with_no_survivors(self) -> None:
+        fixture = turn_pool_reply()
+        first, second = fixture["pool"][:2]
+        dense = "dense_1"
+        lexical = f"lexical_{plan.PLAN_MAX_SUB_QUERIES}"
+        fixture["provenance"]["legs"] = {
+            dense: {"returned": 3}, lexical: {"returned": 1},
+            "controlling": {"returned": 2}, "objects": {"returned": 0},
+        }
+        fixture["pool"] = [
+            {**first, "leg_ranks": {dense: 3}, "controlling_rank": 2},
+            {**second, "leg_ranks": {dense: 1}, "controlling_rank": 1},
+        ]
+        fixture["final_set"] = fixture["final_set"][:2]
+
+        reply = self.send(fixture)
+
+        assert isinstance(reply, research_door.Reply)
+        self.assertEqual(reply.leg_chunk_ids, {dense: ((1, second["chunk_id"]), (3, first["chunk_id"])), lexical: ()})
+        self.assertEqual(reply.controlling_chunk_ids, ((1, second["chunk_id"]), (2, first["chunk_id"])))
 
     def test_allows_an_empty_pool(self) -> None:
         fixture = turn_pool_reply()
@@ -167,6 +207,8 @@ class ResearchDoor(unittest.TestCase):
         self.assertEqual(reply.chunk_ids, ())
         self.assertEqual(reply.fused_chunk_ids, ())
         self.assertEqual(reply.final_set_chunk_ids, ())
+        self.assertEqual(reply.leg_chunk_ids, dict.fromkeys(fixture["provenance"]["legs"], ()))
+        self.assertEqual(reply.controlling_chunk_ids, ())
 
     def test_retrieval_reply_requires_a_support_level_from_the_shared_vocabulary(self) -> None:
         fixture = turn_pool_reply()
@@ -228,6 +270,48 @@ class ResearchDoor(unittest.TestCase):
             for value in invalid:
                 with self.subTest(key=key, value=value):
                     self.assert_invalid_reply({**fixture, "pool": [{**first, key: value}, *rest]})
+
+    def test_pool_requires_unique_positive_leg_and_controlling_ranks(self) -> None:
+        fixture = turn_pool_reply()
+        first, second, *rest = fixture["pool"]
+        leg, first_rank = next(iter(first["leg_ranks"].items()))
+        cases: tuple[tuple[str, tuple[object, ...]], ...] = (
+            ("leg_ranks", (None, [], {"dense_1": 1}, *({leg: rank} for rank in ("1", True, 1.0, 0, -1)))),
+            ("controlling_rank", ("1", True, 1.0, 0, -1)),
+        )
+        for key, invalid in cases:
+            with self.subTest(missing=key):
+                entry = {name: value for name, value in first.items() if name != key}
+                self.assert_invalid_reply({**fixture, "pool": [entry, second, *rest]})
+            for value in invalid:
+                with self.subTest(key=key, value=value):
+                    self.assert_invalid_reply({**fixture, "pool": [{**first, key: value}, second, *rest]})
+        duplicate_leg_rank = {**second, "leg_ranks": {**second["leg_ranks"], leg: first_rank}}
+        self.assert_invalid_reply({**fixture, "pool": [first, duplicate_leg_rank, *rest]})
+        self.assert_invalid_reply({
+            **fixture, "pool": [{**first, "controlling_rank": 1}, {**second, "controlling_rank": 1}, *rest],
+        })
+
+    def test_provenance_requires_named_leg_counts_that_cover_the_surviving_entries(self) -> None:
+        fixture = turn_pool_reply()
+        provenance = fixture["provenance"]
+        legs = provenance["legs"]
+        dense_survivors = sum("dense" in entry["leg_ranks"] for entry in fixture["pool"])
+        self.assert_invalid_reply({
+            **fixture, "provenance": {name: value for name, value in provenance.items() if name != "legs"},
+        })
+        cases: tuple[object, ...] = (
+            [], {**legs, "dense": []}, {**legs, "dense": {}},
+            {**legs, "dense": {"returned": dense_survivors - 1}},
+            {**legs, "dense_0": {"returned": 0}},
+            {**legs, f"lexical_{plan.PLAN_MAX_SUB_QUERIES + 1}": {"returned": 0}},
+            {**legs, "controlling": {"returned": -1}},
+            {**legs, "objects": None},
+            *({**legs, "dense": {"returned": count}} for count in (None, "1", True, 1.0, -1)),
+        )
+        for changed in cases:
+            with self.subTest(legs=changed):
+                self.assert_invalid_reply({**fixture, "provenance": {**provenance, "legs": changed}})
 
     def test_provenance_requires_valid_depth_floor_and_floor_drop_count(self) -> None:
         fixture = turn_pool_reply()
@@ -446,7 +530,7 @@ class ResearchDoor(unittest.TestCase):
             "gideon.evaluation.turns", "gideon.evaluation.turns.door", "gideon.host",
             "gideon.host.render.api", "gideon.host.render.engine", "gideon.host.render.worker",
             "gideon.host.report", "gideon.host.stack", "gideon.host.staging", "gideon.host.sysio",
-            "gideon.turn", "gideon.turn.events", "gideon.turn.finalset", "gideon.turn.states",
+            "gideon.turn", "gideon.turn.events", "gideon.turn.finalset", "gideon.turn.plan", "gideon.turn.states",
         })
 
 
@@ -596,6 +680,8 @@ class FullResearchTurn(unittest.TestCase):
                         stage2_depth=self.retrieval["provenance"]["rerank"]["depth"],
                         scope_courts=None,
                         scope_out_of_corpus=(),
+                        leg_chunk_ids=expected_leg_chunk_ids(self.retrieval),
+                        controlling_chunk_ids=(),
                     ))
                     self.assertEqual(reply.evidence, tuple(entry["chunk_id"] for entry in self.selected))
                     self.assertEqual(reply.answer, self.answer)
@@ -806,6 +892,16 @@ class FullResearchTurn(unittest.TestCase):
                 events.phase("retrieve", {**self.retrieval, "retrieval_config_hash": self.delta}, line=self.retrieve_line),
                 self.generate, terminal,
             ),
+            **{
+                f"bad retrieval {field}": (
+                    *self.passages,
+                    events.phase("retrieve", {
+                        **self.retrieval, "pool": [{**self.ranked_pool[0], field: self.delta}, *self.ranked_pool[1:]],
+                    }, line=self.retrieve_line),
+                    self.generate, terminal,
+                )
+                for field in ("leg_ranks", "controlling_rank")
+            },
             "missing retrieve": (*self.passages, self.generate, terminal),
             "repeated retrieve": (*self.passages, self.retrieve, self.retrieve, self.generate, terminal),
             "missing generate": (*self.passages, self.retrieve, terminal),

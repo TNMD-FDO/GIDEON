@@ -178,6 +178,7 @@ class ResearchQAHost(FakeHost):
                 {
                     "chunk_id": chunk_id, "rank": rank, "pool_rank": fused[chunk_id],
                     "stage2_score": scores.get(chunk_id), "pinned": False,
+                    "leg_ranks": {"dense": fused[chunk_id]}, "controlling_rank": None,
                 }
                 for rank, chunk_id in enumerate(pool, start=1)
             ],
@@ -187,6 +188,7 @@ class ResearchQAHost(FakeHost):
             ],
             "provenance": {
                 "filters": {"user_stated_scope": scope},
+                "legs": {"dense": {"returned": len(pool)}},
                 "rerank": {"depth": self.config["stage2_depth"]},
                 "support": support,
             },

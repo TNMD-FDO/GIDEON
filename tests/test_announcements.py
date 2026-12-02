@@ -4,24 +4,39 @@ import os
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+import yaml  # type: ignore[import-untyped]
 from test_backuplock import LockFake
+from test_servedpins import (
+    COMPOSE_PATH,
+    EXAMPLE_PROFILE,
+    EXAMPLE_RENDERED_FILES,
+    LOCK_NAME,
+    MANIFEST_PATH,
+    MODELS_LOCK_TEXT,
+    altered_revision,
+    example_compose,
+    lock_with_altered_generator,
+)
 from test_windowrecord import END, EVENT, KEY, RENDERED, START, FakeHost, reply
 
-from gideon.host import backuplock, report, stack
+from gideon.host import backuplock, report, servedpins, stack
 from gideon.host.announcements import (
     ID_PATTERN,
     LEVELS,
     Announcement,
     command_announcement,
     command_holder,
+    model_announcement,
     note_line,
     office_time,
     standing,
     window_announcements,
 )
+from gideon.host.render.engine import GENERATOR, MODEL_SERVERS
 from gideon.host.render.worker import (
     METRICS_ROLE,
     WORKER_DATABASE_HOST,
@@ -33,15 +48,18 @@ from gideon.host.windowrecord import Window
 _NOTICE_ID = "moon-cafe-1"
 _NOTICE_TEXT = "The moon cafe closes at 21:00 - reopening tomorrow."
 _COMMAND_RECORD = backuplock.Record("fixture upgrade", 1234, EVENT.at)
+_INSTALL_HOME = Path("/fictitious-announcements-release")
+_LOCK_PATH = str(_INSTALL_HOME / LOCK_NAME)
 
 
 class StandingHost(LockFake, FakeHost):
-    """Serve a window event and, by default, no announcement locks."""
+    """Serve a window event and a render without models or held locks by default."""
 
     def __init__(self, *, stdout: str = "") -> None:
         LockFake.__init__(self)
         FakeHost.__init__(self, stdout=stdout)
         self.files[backuplock.LOCK_TABLE] = ""
+        self.files[COMPOSE_PATH] = "services: {}\n"
 
     def hold(self, lock: backuplock.Lock, record: backuplock.Record) -> None:
         inode = len(self.stats) + 1
@@ -50,6 +68,15 @@ class StandingHost(LockFake, FakeHost):
         self.files[backuplock.LOCK_TABLE] = self.read_text(backuplock.LOCK_TABLE) + (
             f"{inode}: FLOCK ADVISORY WRITE {record.pid} 00:00:{inode} 0 EOF\n"
         )
+
+
+def differing_host(*, stdout: str = "") -> StandingHost:
+    """Serve the example render against an installed generator pin that differs."""
+
+    host = StandingHost(stdout=stdout)
+    host.files.update(EXAMPLE_RENDERED_FILES)
+    host.files[_LOCK_PATH] = lock_with_altered_generator(MODELS_LOCK_TEXT, EXAMPLE_PROFILE)
+    return host
 
 
 def window_query_argv(rendered_dir: PathLike) -> tuple[str, ...]:
@@ -238,13 +265,15 @@ class Standing(unittest.TestCase):
             read_lock.assert_not_called()
 
     def test_command_stands_first_ahead_and_replaces_window_under_way(self) -> None:
-        host = StandingHost(stdout=reply())
+        host = differing_host(stdout=reply())
         host.hold(backuplock.UNAVAILABLE_LOCK, _COMMAND_RECORD)
         holder = command_holder(host)
         window = Window(KEY, START, END, EVENT.at, EVENT.actor)
         zone = ZoneInfo("America/Denver")
-        ahead = standing(host, RENDERED, holder=holder, now=EVENT.at, timezone=zone)
-        under_way = standing(host, RENDERED, holder=holder, now=START, timezone=zone)
+        with patch.object(host, "read_text", wraps=host.read_text) as read:
+            ahead = standing(host, RENDERED, holder=holder, now=EVENT.at, timezone=zone, install_home=_INSTALL_HOME)
+            under_way = standing(host, RENDERED, holder=holder, now=START, timezone=zone, install_home=_INSTALL_HOME)
+        read.assert_not_called()
         assert isinstance(ahead, tuple) and isinstance(under_way, tuple)
         command_ahead, window_ahead = ahead
         [command_under_way] = under_way
@@ -274,17 +303,88 @@ class Standing(unittest.TestCase):
         self.assertEqual(command_announcement(equivalent, None, START, UTC), original)
 
     def test_unreadable_primary_record_leaves_the_window_as_it_stands(self) -> None:
-        host = StandingHost(stdout=reply())
+        host = differing_host(stdout=reply())
         host.hold(backuplock.UNAVAILABLE_LOCK, _COMMAND_RECORD)
         host.hold(backuplock.UNAVAILABLE_NESTED_LOCK, replace(_COMMAND_RECORD, pid=_COMMAND_RECORD.pid + 1))
         host.files[backuplock.UNAVAILABLE_LOCK.path] = ""
         holder = command_holder(host)
         self.assertEqual(holder, backuplock.Holding(True, None))
         window = Window(KEY, START, END, EVENT.at, EVENT.actor)
+        with patch.object(host, "read_text", wraps=host.read_text) as read:
+            self.assertEqual(
+                standing(host, RENDERED, holder=holder, now=START, timezone=UTC, install_home=_INSTALL_HOME),
+                window_announcements(window, START, UTC),
+            )
+        read.assert_not_called()
+
+    def test_each_model_role_raises_a_nondismissible_warning(self) -> None:
+        host = StandingHost()
+        host.files.update(EXAMPLE_RENDERED_FILES)
+        host.files[_LOCK_PATH] = MODELS_LOCK_TEXT
+        holder = command_holder(host)
+        ids: set[str] = set()
+        for member in MODEL_SERVERS:
+            with self.subTest(role=member.role):
+                compose = example_compose()
+                command = compose["services"][member.service_name]["command"]
+                index = command.index("--revision") + 1
+                command[index] = altered_revision(command[index])
+                host.files[COMPOSE_PATH] = yaml.safe_dump(compose)
+                result = standing(host, RENDERED, holder=holder, now=START, timezone=UTC, install_home=_INSTALL_HOME)
+                assert isinstance(result, tuple)
+                [notice] = result
+                self.assertRegex(notice.id, r"^model-under-test-[a-f0-9]{12}$")
+                self.assertEqual(notice, Announcement(
+                    notice.id, "warning", "GIDEON is answering from a model under test.", dismissible=False,
+                ))
+                self.assertNotIn(notice.id, ids)
+                ids.add(notice.id)
+
+    def test_model_warning_follows_the_window_and_keeps_its_id_across_phases(self) -> None:
+        host = differing_host(stdout=reply())
+        holder = command_holder(host)
+        window = Window(KEY, START, END, EVENT.at, EVENT.actor)
+        zone = ZoneInfo("America/Denver")
+        identifier = None
+        for now, current_window, text in (
+            (EVENT.at, window, "GIDEON is answering from a model under test."),
+            (START, window, f"GIDEON is answering from a model under test until {office_time(END, zone)}."),
+            (END, None, "GIDEON is answering from a model under test."),
+        ):
+            with self.subTest(now=now):
+                result = standing(host, RENDERED, holder=holder, now=now, timezone=zone, install_home=_INSTALL_HOME)
+                assert isinstance(result, tuple)
+                identifier = result[-1].id if identifier is None else identifier
+                self.assertEqual(result, (
+                    *window_announcements(current_window, now, zone),
+                    Announcement(identifier, "warning", text, dismissible=False),
+                ))
+        host.files[_LOCK_PATH] = MODELS_LOCK_TEXT
         self.assertEqual(
-            standing(host, RENDERED, holder=holder, now=START, timezone=UTC),
-            window_announcements(window, START, UTC),
+            standing(host, RENDERED, holder=holder, now=START, timezone=zone, install_home=_INSTALL_HOME),
+            window_announcements(window, START, zone),
         )
+
+    def test_new_served_revision_for_the_same_role_has_a_new_id(self) -> None:
+        host = differing_host()
+        pins = servedpins.differing_pins(host, RENDERED, install_home=_INSTALL_HOME)
+        assert isinstance(pins, tuple)
+        [pin] = pins
+        self.assertEqual(pin.role, GENERATOR.role)
+        changed = replace(pin, revision=altered_revision(pin.revision))
+        original = model_announcement((pin,), None, START, UTC)
+        self.assertNotEqual(model_announcement((changed,), None, START, UTC).id, original.id)
+
+    def test_each_pin_reader_problem_passes_through(self) -> None:
+        for path in (COMPOSE_PATH, MANIFEST_PATH, _LOCK_PATH):
+            with self.subTest(path=path):
+                host = differing_host(stdout=reply())
+                del host.files[path]
+                expected = servedpins.differing_pins(host, RENDERED, install_home=_INSTALL_HOME)
+                assert isinstance(expected, report.Problem)
+                self.assertEqual(standing(
+                    host, RENDERED, holder=command_holder(host), now=START, timezone=UTC, install_home=_INSTALL_HOME,
+                ), expected)
 
     def test_unreadable_lock_table_is_a_problem(self) -> None:
         host = StandingHost()

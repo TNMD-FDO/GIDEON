@@ -20,7 +20,7 @@ from gideon.host.render.worker import COURT_PATTERN, GENERATION_PATTERN
 from gideon.host.report import Problem, Timeout
 from gideon.host.staging import DIGEST_PATTERN, LABEL_PATTERN
 from gideon.host.sysio import Host, PathLike
-from gideon.turn import events
+from gideon.turn import events, plan
 from gideon.turn.finalset import (
     SUPPORT_EXEMPTIONS,
     SUPPORT_LEVELS,
@@ -41,6 +41,11 @@ PROBE_MESSAGE: Final = "Research availability probe."
 SIBLING_FIX_COMMAND: Final = "sudo python3 -m tools.cistack up"
 _EVENT_KINDS: Final = get_args(events.EventKind)
 _END_WORDS: Final = get_args(events.EndWord)
+_VOTING_LEGS: Final = frozenset(
+    leg if index == 0 else f"{leg}_{index}"
+    for leg in ("dense", "lexical")
+    for index in range(plan.PLAN_MAX_SUB_QUERIES + 1)
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +65,8 @@ class Reply:
     stage2_depth: int
     scope_courts: tuple[str, ...] | None
     scope_out_of_corpus: tuple[str, ...]
+    leg_chunk_ids: Mapping[str, tuple[tuple[int, str], ...]]
+    controlling_chunk_ids: tuple[tuple[int, str], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,15 +134,38 @@ def _unit_number(value: object) -> TypeGuard[int | float]:
     return (type(value) is int or type(value) is float) and 0 <= value <= 1
 
 
+def _voting_leg_counts(legs: object) -> dict[str, int] | None:
+    """Check the legs that ran and keep each voting leg's returned count."""
+
+    if not isinstance(legs, dict):
+        return None
+    counts: dict[str, int] = {}
+    for name, run in legs.items():
+        returned = run.get("returned") if isinstance(run, dict) else None
+        if type(returned) is not int or returned < 0:
+            return None
+        if name in ("controlling", "objects"):
+            continue
+        if name not in _VOTING_LEGS:
+            return None
+        counts[name] = returned
+    return counts
+
+
 def _chunk_ids(
-    pool: object, floor: int | float,
-) -> tuple[tuple[str, ...], tuple[str, ...], frozenset[str]] | None:
-    """Validate both pool orders and identify the chunks dropped by the floor."""
+    pool: object, floor: int | float, returned_by_leg: Mapping[str, int],
+) -> tuple[
+    tuple[str, ...], tuple[str, ...], frozenset[str],
+    Mapping[str, tuple[tuple[int, str], ...]], tuple[tuple[int, str], ...],
+] | None:
+    """Validate the pool orders, floor drops, and stated leg and seat ranks."""
 
     if not isinstance(pool, list):
         return None
     by_rank: dict[int, str] = {}
     by_pool_rank: dict[int, str] = {}
+    by_leg: dict[str, dict[int, str]] = {leg: {} for leg in returned_by_leg}
+    controlling: dict[int, str] = {}
     seen: set[str] = set()
     floor_dropped: set[str] = set()
     for entry in pool:
@@ -143,6 +173,7 @@ def _chunk_ids(
             return None
         rank, pool_rank, chunk_id = entry.get("rank"), entry.get("pool_rank"), entry.get("chunk_id")
         score, pinned = entry.get("stage2_score"), entry.get("pinned")
+        leg_ranks, controlling_rank = entry.get("leg_ranks"), entry.get("controlling_rank")
         if (
             type(rank) is not int or not 1 <= rank <= len(pool) or rank in by_rank
             or type(pool_rank) is not int or not 1 <= pool_rank <= len(pool) or pool_rank in by_pool_rank
@@ -150,8 +181,20 @@ def _chunk_ids(
             or chunk_id in seen
             or type(pinned) is not bool
             or "stage2_score" not in entry or (score is not None and not _unit_number(score))
+            or not isinstance(leg_ranks, dict) or "controlling_rank" not in entry
         ):
             return None
+        for leg, leg_rank in leg_ranks.items():
+            if leg not in by_leg or type(leg_rank) is not int or leg_rank <= 0:
+                return None
+            entries = by_leg[leg]
+            if leg_rank in entries or len(entries) >= returned_by_leg[leg]:
+                return None
+            entries[leg_rank] = chunk_id
+        if controlling_rank is not None:
+            if type(controlling_rank) is not int or controlling_rank <= 0 or controlling_rank in controlling:
+                return None
+            controlling[controlling_rank] = chunk_id
         by_rank[rank] = chunk_id
         by_pool_rank[pool_rank] = chunk_id
         seen.add(chunk_id)
@@ -161,6 +204,8 @@ def _chunk_ids(
     return (
         tuple(by_rank[rank] for rank in ranks), tuple(by_pool_rank[rank] for rank in ranks),
         frozenset(floor_dropped),
+        MappingProxyType({leg: tuple(sorted(entries.items())) for leg, entries in by_leg.items()}),
+        tuple(sorted(controlling.items())),
     )
 
 
@@ -246,10 +291,13 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
         return Failure("turn-reply-invalid")
     scope_courts, scope_out_of_corpus = scope
 
-    pool = _chunk_ids(data.get("pool"), floor)
+    returned_by_leg = _voting_leg_counts(provenance.get("legs"))
+    if returned_by_leg is None:
+        return Failure("turn-reply-invalid")
+    pool = _chunk_ids(data.get("pool"), floor, returned_by_leg)
     if pool is None:
         return Failure("turn-reply-invalid")
-    chunk_ids, fused_chunk_ids, floor_dropped_chunk_ids = pool
+    chunk_ids, fused_chunk_ids, floor_dropped_chunk_ids, leg_chunk_ids, controlling_chunk_ids = pool
     if len(floor_dropped_chunk_ids) != dropped:
         return Failure("turn-reply-invalid")
     final_set_chunk_ids = _final_set_chunk_ids(data.get("final_set"), fused_chunk_ids)
@@ -269,6 +317,8 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
         stage2_depth=depth,
         scope_courts=scope_courts,
         scope_out_of_corpus=scope_out_of_corpus,
+        leg_chunk_ids=leg_chunk_ids,
+        controlling_chunk_ids=controlling_chunk_ids,
     )
 
 

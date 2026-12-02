@@ -9,6 +9,7 @@ from itertools import repeat
 from types import MappingProxyType
 from typing import Final, Literal
 
+from gideon.turn import partynames
 from gideon.turn.events import insert_at_offsets
 from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
@@ -66,6 +67,34 @@ _MONTHS: Final = (
     "Jan.", "Feb.", "Mar.", "Apr.", "May", "June", "July", "Aug.", "Sept.", "Oct.", "Nov.", "Dec.",
 )
 _GOVERNMENT_PARTIES: Final = frozenset({"united states", "state", "commonwealth", "people"})
+
+# The readings that explain the party shown in a source name.
+PARTY_READINGS: Final = (
+    "proceeding", "ampersand", "alias", "mark or digit", "comma", "connective", "entity word",
+    "place name", "lower-case word", "capitals", "contraction or possessive", "abbreviated last word",
+    "long", "family name first", "descriptive first word", "particle after two names", "second name",
+    "no given name", "one word", "surname alone", "reduced", "suffix dropped",
+    "reduced, a title first", "reduced, the United States opposite", "first named, alias",
+    "first named, inverted", "first named, comma", "first named, and",
+)
+_PARTICLE_WORDS: Final = frozenset(word for particle in partynames.PARTICLES for word in particle)
+_SPLITTABLE: Final = frozenset({"alias", "mark or digit", "comma", "connective"})
+_EDGE: Final = ".,;:()[]'\"’“”"
+_INITIAL: Final = re.compile(r"(?:[A-Z]\.){1,3}")
+_CONTRACTION: Final = re.compile(r"^[^\W\d_]{2,}['’][a-z]{1,3}\.?$")
+_PLACES: Final = re.compile(
+    r"(?<![^\W\d_])(?:"
+    + "|".join(re.escape(name) for name in sorted(STATE_NAMES, key=len, reverse=True))
+    + r")(?![^\W\d_])"
+)
+_ALIAS_SPLIT: Final = re.compile(
+    r"(?:,\s*|\s+)(?:a/k/a|aka|d/b/a|dba|f/k/a|fka|n/k/a|nka|also known as|alias)(?=[\s,]|$)",
+    re.IGNORECASE,
+)
+_INVERTED: Final = re.compile(r"([^()]+?)\s*\(([^()]*)\)")
+_SUFFIX_NEXT: Final = re.compile(r"\s*(?:Jr\.?|Sr\.?|II|III|IV)\s*(?:,|$)", re.IGNORECASE)
+_AND_SPLIT: Final = re.compile(r"\s+(?:and|et)\s+", re.IGNORECASE)
+_TAIL_SPLIT: Final = re.compile(r"[\s,]+")
 
 # exempt: a rendered label's bound, in characters.
 FOOTNOTE_LABEL_LIMIT: Final = 16
@@ -183,13 +212,198 @@ def shown_cite(hit: CitationHit) -> str | None:
     return next((by_reporter[reporter] for reporter in _REPORTER_PREFERENCE if reporter in by_reporter), fallback)
 
 
-def short_name(name: str) -> str:
-    """Pick the named party used in a short citation."""
+def _split_party(name: str) -> tuple[str, bool]:
+    """Pick the short-form party and report whether the United States was dropped."""
 
     first, versus, second = name.partition(" v. ")
     party = " ".join(first.casefold().removeprefix("the ").split())
     government = party in STATE_NAMES or party.partition(" of ")[0] in _GOVERNMENT_PARTIES
-    return second if versus and government else first
+    if versus and government:
+        return second, party.startswith("united states") and second.strip() != first.strip()
+    return first, False
+
+
+def short_name(name: str) -> str:
+    """Pick the named party used in a short citation."""
+
+    party, _ = _split_party(name)
+    return party
+
+
+def read_party(party: str, united_states: bool) -> tuple[str, str]:
+    """Return the party as shown in a source name and the reason for that reading."""
+
+    kept, evidence = _guard(party, united_states)
+    if kept is None:
+        return _reduce(party, evidence)
+    if kept in _SPLITTABLE and (found := _first_named(party)) is not None:
+        head, kind = found
+        head_kept, _ = _guard(head, united_states)
+        if head_kept is None:
+            result, why = _reduce(head, "reduced")
+            if kind != "and" or why in {"reduced", "suffix dropped"}:
+                return result, f"first named, {kind}"
+    return party, kept
+
+
+def source_party(case_name: str) -> str:
+    """Return the short-form party in the form used by a source name."""
+
+    selected, united_states = _split_party(case_name)
+    party = selected.strip()
+    return read_party(party, united_states)[0] if party else ""
+
+
+def _fold(word: str) -> str:
+    return word.casefold().strip(_EDGE)
+
+
+def _spaced_designator(words: list[str]) -> bool:
+    """Say whether a run of single letters among the words spells a designator."""
+
+    run = ""
+    for word in words:
+        letter = word.strip(".,")
+        if len(letter) == 1 and letter.isalpha():
+            run += letter.casefold()
+            # A designator may end a longer run of letters (``M. D., P. C.``).
+            if any(run[start:] in partynames.DESIGNATORS for start in range(len(run) - 1)):
+                return True
+        else:
+            run = ""
+    return False
+
+
+def _first_named(party: str) -> tuple[str, str] | None:
+    """Return the first-named party's text and the split's kind, or None."""
+
+    if "&" in party or any(mark.isdigit() for mark in party):
+        return None
+    found = _ALIAS_SPLIT.search(party)
+    if found is not None:
+        head, tail, kind = party[:found.start()], party[found.end():], "alias"
+    elif (inverted := _INVERTED.fullmatch(party)) is not None:
+        head, tail, kind = inverted.group(1), inverted.group(2), "inverted"
+    else:
+        comma = next(
+            (mark for mark in re.finditer(",", party) if not _SUFFIX_NEXT.match(party, mark.end())), None,
+        )
+        if comma is not None:
+            head, tail, kind = party[:comma.start()], party[comma.end():], "comma"
+        elif (joined := _AND_SPLIT.search(party)) is not None:
+            head, tail, kind = party[:joined.start()], party[joined.end():], "and"
+        else:
+            return None
+    head = head.strip().rstrip(",").strip()
+    # A comma separates words even where no space follows it (``D.D.S.,P.L.L.C.``).
+    after = [word for word in _TAIL_SPLIT.split(tail) if word]
+    if not head or _spaced_designator(after) or any(
+        _fold(word).replace(".", "") in partynames.DESIGNATORS for word in after
+    ):
+        return None
+    if kind == "and" and any(_fold(word) in partynames.ENTITY_WORDS for word in after):
+        return None
+    if kind == "comma" and len(partynames.SUFFIX.sub("", head).split()) == 1:
+        first = after[0] if after else ""
+        if not (first[:1].islower() or _fold(first) in partynames.ROLE_WORDS or _fold(first) in partynames.GIVEN_NAMES):
+            return None
+    return head, kind
+
+
+def _guard(party: str, united_states: bool) -> tuple[str | None, str]:
+    """Return the guard that keeps the party whole or the evidence for reducing it."""
+
+    folded = party.casefold()
+    if folded.startswith(partynames.PROCEEDINGS):
+        return "proceeding", ""
+    if "&" in party:
+        return "ampersand", ""
+    padded = f" {folded} "
+    if any(f" {alias} " in padded or f" {alias}, " in padded for alias in partynames.ALIASES):
+        return "alias", ""
+    if any(mark in partynames.MARKS for mark in party) or any(mark.isdigit() for mark in party):
+        return "mark or digit", ""
+    bare = partynames.SUFFIX.sub("", party)
+    if "," in bare:
+        return "comma", ""
+    words = bare.split()
+    folds = [_fold(word) for word in words]
+    if any(word in partynames.CONNECTIVES for word in folds):
+        return "connective", ""
+    if any(word in partynames.ENTITY_WORDS for word in folds):
+        return "entity word", ""
+    if _PLACES.search(folded):
+        return "place name", ""
+    if any(word[:1].islower() and word.casefold() not in _PARTICLE_WORDS for word in words):
+        return "lower-case word", ""
+    if len(words) > 1 and any(
+        len(word.strip(_EDGE)) > 1 and word.strip(_EDGE).isupper() and "." not in word.strip(_EDGE) for word in words
+    ):
+        return "capitals", ""
+    if any(_CONTRACTION.match(word) for word in words):
+        return "contraction or possessive", ""
+    if len(words) > 1 and (words[-1].endswith(".") or len(words[-1].strip(_EDGE)) < 2):
+        return "abbreviated last word", ""
+    take = _particle(words)
+    head = words[:-take]
+    if len(head) > partynames.HEAD_LIMIT:
+        return "long", ""
+    if len(words) > 1 and (
+        folds[0] in partynames.FAMILY_FIRST or any(word in partynames.FAMILY_BEFORE for word in folds[:-1])
+    ):
+        return "family name first", ""
+    if len(words) > 1 and folds[0] in partynames.DESCRIPTIVE_FIRST:
+        return "descriptive first word", ""
+    if take > 1 and head:
+        if folds[-1] in partynames.FAMILY_AFTER_MIDDLE:
+            head = words[:-1]
+        elif sum(1 for word in head if len(word.strip(_EDGE)) > 1) > 1:
+            return "particle after two names", ""
+    if not head:
+        return None, "reduced"
+    named = [
+        fold in partynames.GIVEN_NAMES or bool(_INITIAL.fullmatch(word))
+        for word, fold in zip(head, folds, strict=False)
+    ]
+    if len(head) > 2 and folds[0] in _PARTICLE_WORDS and named[1]:
+        named[0] = True
+    if len(head) == partynames.HEAD_LIMIT and not named[1]:
+        return "second name", ""
+    if named[0] or bare != party or (
+        len(head) < partynames.HEAD_LIMIT and any(_INITIAL.fullmatch(word) for word in head)
+    ):
+        return None, "reduced"
+    if folds[0] in partynames.TITLES:
+        return None, "reduced, a title first"
+    if united_states and folds[0] not in partynames.ORGANIZATION_FIRST:
+        return None, "reduced, the United States opposite"
+    return "no given name", ""
+
+
+def _particle(words: list[str]) -> int:
+    """Count the words in the surname including any preceding particle."""
+
+    for particle in partynames.PARTICLES:
+        size = len(particle)
+        if len(words) > size and tuple(word.casefold() for word in words[-size - 1:-1]) == particle:
+            return size + 1
+    return 1
+
+
+def _reduce(party: str, evidence: str) -> tuple[str, str]:
+    bare = partynames.SUFFIX.sub("", party)
+    words = bare.split()
+    if len(words) < 2:
+        return (bare, "suffix dropped") if bare != party else (party, "one word")
+    take = _particle(words)
+    if take > 1 and len(words) > take and _fold(words[-1]) in partynames.FAMILY_AFTER_MIDDLE:
+        take = 1
+    if take == 1 and len(words) > 2 and _fold(words[-1]) in partynames.SURNAME_TAILS:
+        take = 2
+    result = " ".join(words[-take:])
+    if result == party:
+        return party, "surname alone"
+    return result, evidence
 
 
 def render_risk(risk: RiskSignal) -> str:

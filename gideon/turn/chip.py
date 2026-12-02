@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from gideon.turn.citation import render_citation, short_name
+from gideon.turn.citation import render_citation, source_party
 
 if TYPE_CHECKING:
     from gideon.turn.citation import CitationHit
@@ -26,9 +26,9 @@ class Chip:
 
 
 def render_name(hit: CitationHit) -> str:
-    """Render the party, court, year, and marker for a source chip."""
+    """Render the party's surname form, court, year, and marker for a source chip."""
 
-    party = short_name(hit.case_name).strip() if hit.case_name else ""
+    party = source_party(hit.case_name) if hit.case_name else ""
     if not party:
         return render_citation(hit)
 

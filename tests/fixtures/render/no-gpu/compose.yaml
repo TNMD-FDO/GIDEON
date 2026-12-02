@@ -300,6 +300,7 @@ services:
       ENABLE_WEB_SEARCH_CONFIRMATION: "true"
       WEB_SEARCH_CONFIRMATION_CONTENT: "Turning on search sends what you type — as search queries — to internet search engines, and fetches pages from the web. Do not paste client or case material here."
       WEB_SEARCH_DOMAIN_FILTER_LIST: "[]"
+      DEFAULT_INTERFACE_SETTINGS: "{\"richTextInput\":false}"
       ENABLE_MESSAGE_RATING: "true"
       ENABLE_EVALUATION_ARENA_MODELS: "false"
       ENABLE_NOTES: "false"

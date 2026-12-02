@@ -16,9 +16,11 @@ Notes, Calendar, and Channels are off by switch and permission on every frontend
 
 Apply's `apply-manifest` stage and the announcements sync timer keep the frontend's banner list in agreement with the standing announcements (row 11). After a restart outside apply, the next successful timer run restores the list. A second frontend is given none.
 
+Every rendered frontend is given `DEFAULT_INTERFACE_SETTINGS` with `richTextInput` set to `false`, so no input rule rewrites what a user types (row 23). By default the composer hides the formatting toolbar, disables Markdown shortcuts, and pastes as plain text. The frontend merges this default under each user's own settings, so a user who turns rich text on keeps that choice. A second frontend is given no interface defaults.
+
 ## 2. What General and the Legal chat take from the frontend
 
-Rows 1 to 11 are General's and rows 12 to 22 the Legal chat's; row 9 holds for both, and the Legal chat's sign-in is row 1's, the service reading the person's session token besides (row 13).
+Rows 1 to 11 are General's and rows 12 to 22 the Legal chat's; rows 9 and 23 hold for both, and the Legal chat's sign-in is row 1's, the service reading the person's session token besides (row 13).
 
 | # | Dependency | What GIDEON relies on | If it changes |
 |---|---|---|---|
@@ -44,6 +46,7 @@ Rows 1 to 11 are General's and rows 12 to 22 the Legal chat's; row 9 holds for b
 | 20 | **The task calls** | A title, tag, follow-up, or search-query task reaches the Pipe, with its task flag set, only when General is absent from the model listing; the Pipe returns an empty text, sends nothing to `/turn`, and emits no event. | The task case in `tests/test_legal_pipe.py`. |
 | 21 | **The rating's join** | The message id the Pipe sends is the assistant message's, the one row 9's rating carries as `meta.message_id`, so a rating joins its `turn_log` row; the chat id travels in the forwarded chat header. | The contract job's caller case and an on-box `turn_log` read. |
 | 22 | **The Legal chat's record** | One record on the Pipe's own id, `gideon-legal`, with no base, after General's in the manifest: its name `Legal` and its description are release text from `compose/open-webui/legal.yaml`, every capability is off, File Upload until Ingestion GA and File Context because the service assembles its own context, and read is granted to the users group and `gideon-service`. The manifest names each group, since a group's id is the frontend's to assign; `bootstrap` refuses a name its groups do not hold before any request, resolves each name to the converged group's id before the model sync, and reads the resolved grants back. The record's `file_upload: false` is what refuses an attach, a drop, and a paste in a Legal chat. Thumbs need no record field (row 9). | `bootstrap`'s resolution and read-back tests (`tests/test_owui.py`); the frontend contract job's hand edit turning File Upload and File Context on reverted by the next push; the on-box seat's selector, Legal turn, and three refused uploads. |
+| 23 | **The composer** | A send posts the text the user typed, without an input rule rewriting any character. On the pinned frontend the typography extension loads its 22 input rules only with rich text on. With rich text off, the editor still converts its HTML to Markdown with escaping disabled, so typed characters pass through unchanged. | The render tests hold the interface default on each frontend shape. At every frontend pin bump, rerun the browser seat proof and check that each rule's test string matches what was typed in both the painted text and the draft. |
 
 ## 3. What the frontend stopped carrying
 

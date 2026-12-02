@@ -1,6 +1,7 @@
 """Contracts for the standing CI sibling render."""
 
 import hashlib
+import json
 import unittest
 from collections.abc import Mapping
 from dataclasses import replace
@@ -310,6 +311,10 @@ class Compose(unittest.TestCase):
         }
         self.assertEqual(frontend["environment"], expected_environment)
         environment = mapping(frontend["environment"])
+        self.assertEqual(
+            json.loads(str(environment["DEFAULT_INTERFACE_SETTINGS"])),
+            {"richTextInput": False},
+        )
         self.assertEqual(environment["VECTOR_DB"], QDRANT_SERVICE_NAME)
         self.assertEqual(urlsplit(str(environment["QDRANT_URI"])).hostname, QDRANT_SERVICE_NAME)
         self.assertEqual(frontend["volumes"], [f"{CI_ROOT}/openwebui:/app/backend/data"])

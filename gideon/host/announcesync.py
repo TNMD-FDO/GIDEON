@@ -1,4 +1,4 @@
-"""Synchronize Open WebUI's banners with the current announcements."""
+"""Sync Open WebUI's banners with the standing window, command, and model notices."""
 
 import os
 import sys
@@ -15,6 +15,7 @@ from gideon.host import (
     owui,
     report,
     secrets,
+    servedpins,
     site,
     stack,
     tls,
@@ -113,8 +114,9 @@ def sync(
     now: datetime,
     client_factory: Callable[..., owui.Client] | None = None,
     timeout: float | None = None,
+    install_home: PathLike = servedpins.INSTALL_HOME,
 ) -> SyncResult | Problem:
-    """Reconcile the banner list and verify the holder after each round's read-back."""
+    """Reconcile window, command, and model banners and verify the holder after read-back."""
 
     make_client = client_factory
     if make_client is None:
@@ -126,7 +128,10 @@ def sync(
     ids: tuple[str, ...] = ()
     for _ in range(_SYNC_ROUNDS):
         holder = announcements.command_holder(io)
-        desired = announcements.standing(io, rendered_dir, holder=holder, now=now, timezone=timezone, timeout=timeout)
+        desired = announcements.standing(
+            io, rendered_dir, holder=holder, now=now, timezone=timezone, timeout=timeout,
+            install_home=install_home,
+        )
         if isinstance(desired, Problem):
             return desired
         ids = tuple(item.id for item in desired)
@@ -235,6 +240,7 @@ def run_announcements_sync(
     host: Host | None = None,
     rendered_dir: PathLike = _RENDERED_DIR,
     site_path: PathLike = _SITE_PATH,
+    install_home: PathLike = servedpins.INSTALL_HOME,
     client_factory: Callable[..., owui.Client] | None = None,
     now: datetime | None = None,
 ) -> int:
@@ -263,6 +269,7 @@ def run_announcements_sync(
 
     result = sync(
         io, rendered_dir, hostname=config.hostname, timezone=timezone, now=instant, client_factory=client_factory,
+        install_home=install_home,
     )
     if isinstance(result, Problem) and not isinstance(result, _BannerProblem):
         report.print_stage(StageResult("standing", False, result.problem, result.fix))

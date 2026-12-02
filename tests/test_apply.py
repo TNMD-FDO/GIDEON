@@ -24,6 +24,13 @@ from test_announcements import window_query_argv
 from test_imagestore import image_listing
 from test_render import artifact_source_files, declared_source_files, inputs
 from test_secrets import answer_pair_command
+from test_servedpins import (
+    INVALID_LOCK_TEXT,
+    LOCK_NAME,
+    LOCK_PRIVATE_VALUE,
+    MODELS_LOCK_TEXT,
+    lock_with_altered_generator,
+)
 from test_windowrecord import END, EVENT, KEY, START, reply
 
 from gideon.host import (
@@ -38,6 +45,7 @@ from gideon.host import (
     pgbackrest,
     report,
     secrets,
+    servedpins,
     stack,
     weights,
     worker,
@@ -106,6 +114,7 @@ TEMPLATE_PATHS = tuple(
 )
 SITE = "/etc/gideon/site.yaml"
 RENDERED = "/etc/gideon/rendered"
+_INSTALL_LOCK = str(servedpins.INSTALL_HOME / LOCK_NAME)
 _VERIFY_READY_ROW = "verify: ok — Compose services are running, ingress is verified, and Open WebUI and Grafana are ready"
 _VERIFY_GENERAL_ROW = f"{_VERIFY_READY_ROW}, {GENERAL_MODEL_ID} appeared in the Open WebUI live model listing on reading 1"
 # The fakes answer for whatever the committed lock pins, so a pin-watch bump
@@ -573,7 +582,8 @@ def base_files(site: Path = EXAMPLE) -> dict[str, str]:
     files = {
         str(ROOT / "host.lock"): (ROOT / "host.lock").read_text(),
         str(ROOT / "images.lock"): (ROOT / "images.lock").read_text(),
-        str(ROOT / "models.lock"): (ROOT / "models.lock").read_text(),
+        str(ROOT / LOCK_NAME): MODELS_LOCK_TEXT,
+        _INSTALL_LOCK: MODELS_LOCK_TEXT,
         str(ROOT / "config/egress.yaml"): (ROOT / "config/egress.yaml").read_text(),
         str(ROOT / "courts.yaml"): (ROOT / "courts.yaml").read_text(),
         str(ROOT / "corpus/lockfiles/README.md"): (ROOT / "corpus/lockfiles/README.md").read_text(),
@@ -1303,6 +1313,89 @@ class PruneStage(unittest.TestCase):
 
 
 class CommandAnnouncements(unittest.TestCase):
+    def _applied_host(self) -> ApplyHost:
+        host = ApplyHost(healthy_commands(), base_files())
+        code, out, err = apply(host, now=START)
+        self.assertEqual((code, err), (0, ""), out)
+        return host
+
+    def _generator_swap_host(self) -> ApplyHost:
+        host = self._applied_host()
+        checkout_lock = str(ROOT / LOCK_NAME)
+        host.files[checkout_lock] = lock_with_altered_generator(
+            host.files[checkout_lock], _EXAMPLE_INPUTS.profile.name,
+        )
+        return host
+
+    def test_nondisruptive_apply_adds_the_model_warning_in_apply_manifest(self) -> None:
+        host = self._applied_host()
+        host.files[_INSTALL_LOCK] = lock_with_altered_generator(MODELS_LOCK_TEXT, _EXAMPLE_INPUTS.profile.name)
+
+        code, out, err = apply(host, now=START)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("announce: ok — nothing raised", out)
+        self.assertNotIn("clear", stages(out))
+        [banner] = host.frontend.banners
+        identifier = str(banner["id"])
+        self.assertRegex(identifier, r"^model-under-test-[a-f0-9]{12}$")
+        manifest_row = next(line for line in out.splitlines() if line.startswith("apply-manifest: ok"))
+        self.assertIn(f"added banners: {identifier}", manifest_row)
+        self.assertEqual(banner["type"], "warning")
+        self.assertIs(banner["dismissible"], False)
+
+    def test_generator_swap_reads_pins_and_adds_the_model_warning_during_clear(self) -> None:
+        host = self._generator_swap_host()
+        lock = backuplock.UNAVAILABLE_LOCK.path
+        read_pins = servedpins.served_pins
+        request = host.frontend.request
+        read_lock_states: list[bool] = []
+        banner_posts: list[tuple[bool, list[object]]] = []
+
+        def track_pin_read(io: Host, rendered_dir: PathLike) -> tuple[servedpins.ServedPin, ...] | report.Problem:
+            read_lock_states.append(lock in host.locks)
+            return read_pins(io, rendered_dir)
+
+        def track_banner_post(method: str, path: str, body: object | None = None) -> Response:
+            response = request(method, path, body)
+            if method == "POST" and path == BANNERS_ROUTE:
+                banner_posts.append((lock in host.locks, [banner["id"] for banner in host.frontend.banners]))
+            return response
+
+        with (
+            patch.object(servedpins, "served_pins", side_effect=track_pin_read),
+            patch.object(host.frontend, "request", side_effect=track_banner_post),
+        ):
+            code, out, err = apply(host, now=START)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(read_lock_states, [False])
+        (raise_held, [command_id]), (clear_held, [model_id]) = banner_posts
+        self.assertTrue(raise_held)
+        self.assertFalse(clear_held)
+        self.assertRegex(str(model_id), r"^model-under-test-[a-f0-9]{12}$")
+        self.assertIn(f"announce: ok — raised {command_id} (disrupted services: {ENGINE_SERVICE_NAME})", out)
+        self.assertTrue(out.endswith(f"clear: ok — cleared {command_id}\n"), out)
+        self.assertEqual([banner["id"] for banner in host.frontend.banners], [model_id])
+
+    def test_generator_swap_leaves_the_command_banner_to_the_timer_when_clear_cannot_load_the_lock(self) -> None:
+        host = self._generator_swap_host()
+        host.files[_INSTALL_LOCK] = INVALID_LOCK_TEXT
+
+        code, out, err = apply(host, now=START)
+
+        self.assertEqual((code, err), (0, ""), out)
+        [banner] = host.frontend.banners
+        self.assertRegex(str(banner["id"]), r"^unavailable-")
+        self.assertIn(f"announce: ok — raised {banner['id']} (disrupted services: {ENGINE_SERVICE_NAME})", out)
+        self.assertIn("apply-manifest: ok", out)
+        self.assertTrue(out.endswith(
+            "clear: ok — lock released, banner left to the next announcements sync firing: "
+            f"the installed models lock could not be loaded from {_INSTALL_LOCK}\n",
+        ), out)
+        self.assertNotIn(backuplock.UNAVAILABLE_LOCK.path, host.locks)
+        self.assertNotIn(LOCK_PRIVATE_VALUE, out + err)
+
     def test_disruption_counts_only_rendered_turn_path_services_recreated_or_down(self) -> None:
         applied = ApplyHost(healthy_commands(), base_files())
         self.assertEqual(apply(applied)[0], 0)

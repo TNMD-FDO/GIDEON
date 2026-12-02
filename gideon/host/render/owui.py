@@ -208,6 +208,9 @@ LEGAL_CAPABILITIES: Final[Mapping[str, bool]] = dict.fromkeys(GENERAL_CAPABILITI
 # has been watched under general.yaml's rules.
 GENERAL_SUGGESTION_PROMPTS: Final[tuple[Mapping[str, str], ...]] = ()
 
+# The composer's interface default (exempt: policy toggles).
+INTERFACE_DEFAULTS: Final[Mapping[str, bool]] = {"richTextInput": False}
+
 # This is the request shape the engine can serve, not a sampling override.
 # The per-chat search toggle runs the non-tool path, using queries from the
 # task model and loading whole pages into context, only under this mode. Under
@@ -554,6 +557,16 @@ def owui_environment(
         environment["ENABLE_WEB_SEARCH"] = "false"
     environment.update(
         {
+            # The editor loads its typography rules only with rich text on.
+            # They rewrite typed forms such as "(c)". With rich text off,
+            # the formatting toolbar and Markdown shortcuts are hidden and
+            # pasted content arrives as plain text. The frontend merges this
+            # default under the user's settings, so turning rich text back on
+            # is a saved choice. Re-read the frontend contract's row 23 at a
+            # pin bump.
+            "DEFAULT_INTERFACE_SETTINGS": json.dumps(
+                INTERFACE_DEFAULTS, separators=(",", ":"), sort_keys=True
+            ),
             # Thumbs on for every chat the frontend shows: the pinned frontend
             # shows them when this switch and the chat.rate_response permission
             # both hold and reads no model record for either, so there is no

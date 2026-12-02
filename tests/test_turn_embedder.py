@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 from test_turn_legs import turn_fixture
 
+from gideon.host import enginesample
 from gideon.turn.embedder import (
     EmbeddedQuery,
     EmbeddingSpace,
@@ -19,10 +20,21 @@ from gideon.turn.embedder import (
     listing_repository,
     parse_embedding,
 )
-from gideon.turn.instruction import INSTRUCTED_FORM, RETRIEVAL_INSTRUCTION
+from gideon.turn.instruction import INSTRUCTED_FORM, RETRIEVAL_INSTRUCTION, instructed
 from gideon.turn.states import TurnFailure
 
 MESSAGE = "Fictitious embedding question"
+
+
+class QueryInstruction(unittest.TestCase):
+    def test_instruction_is_the_exact_query_side_form(self) -> None:
+        self.assertEqual(instructed(MESSAGE).encode(), f"Instruct: {RETRIEVAL_INSTRUCTION}\nQuery: {MESSAGE}".encode())
+
+    def test_engine_verify_query_takes_the_turn_form(self) -> None:
+        task = "Fictitious verify task"
+        run_token = "fictitious-run-token"
+        expected = INSTRUCTED_FORM.format(task=task, query=f"{run_token} {MESSAGE}")
+        self.assertEqual(enginesample.build_embed_query(task, MESSAGE, run_token), expected)
 
 
 class Embedder(unittest.TestCase):

@@ -36,6 +36,24 @@ PLAN_SOURCE = Path("gideon/turn/plan.py")
 PLAN_EXCLUSION_VERSION = "query-plan@2"
 PLAN_EXCLUSIONS = ("PLAN_SYSTEM", "_CURRENT_MESSAGE_LABEL")
 PLAN_REWORD = 'Ticket 76 rewords "current message" as "latest message" in query-plan@3.'
+# Words read from the record's case captions and matched against a party, never written into a turn.
+VOCABULARY_SOURCE = Path("gideon/turn/partynames.py")
+VOCABULARY_EXCLUSIONS = frozenset({"GIVEN_NAMES", "ORGANIZATION_FIRST"})
+
+
+def _excluded_vocabulary_constants(case: unittest.TestCase, tree: ast.Module) -> set[ast.expr]:
+    excluded: set[ast.expr] = set()
+    found = set()
+    for statement in tree.body:
+        if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name) and statement.value:
+            name, value = statement.target.id, statement.value
+        else:
+            continue
+        if name in VOCABULARY_EXCLUSIONS:
+            found.add(name)
+            excluded.update(node for node in ast.walk(value) if isinstance(node, ast.Constant))
+    case.assertEqual(found, VOCABULARY_EXCLUSIONS, "a vocabulary exclusion names no list in the module")
+    return excluded
 
 
 def _excluded_plan_constants(case: unittest.TestCase, tree: ast.Module) -> set[ast.Constant]:
@@ -89,6 +107,8 @@ def _assert_fixed_text(case: unittest.TestCase, root: Path) -> None:
                     skipped.add(first.value)
             if relative == PLAN_SOURCE and PLAN_EXCLUSIONS:
                 skipped.update(_excluded_plan_constants(case, tree))
+            if relative == VOCABULARY_SOURCE:
+                skipped.update(_excluded_vocabulary_constants(case, tree))
             for node in nodes:
                 if isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in skipped:
                     try:

@@ -1481,6 +1481,7 @@ class AnnouncementLifecycle(CommandRunner):
         frontend = Frontend()
         frontend.keys["u-admin"] = ADMIN_KEY
         host.files[os.fspath(secrets.secret_path("gideon_admin_api_key"))] = ADMIN_KEY
+        host.files[f"{RENDERED}/compose.yaml"] = "services: {}\n"
         return frontend
 
     def assert_announcement_spans_disruption(self, *, rollback: bool) -> None:

@@ -34,7 +34,7 @@ Who: The CSAs.\
 Command: Record the weekend maintenance span with `gideon window set --start "<start>" --end "<end>"` and create the planned Grafana silences.\
 Failure: If the announcement is late, move the swap to the next weekend.
 
-From go-live, announce the span at least one working day ahead and inform the supervisor. It begins with the branch swap and ends with the closing apply, whether that is the tagged upgrade or the return. Say explicitly that the box will serve a model under test during that span. Tell any other project sharing the GPU host. Choose a weekend because the decision run is allowed only in its weekend window. Before the first user is on the box, no announcement is owed, but the same order applies.
+From go-live, announce the span at least one working day ahead and inform the supervisor. It begins with the branch swap and ends with the closing apply, whether that is the tagged upgrade or the return. Say explicitly that the box will serve a model under test during that span. The frontend shows the model-under-test announcement at the first banner sync after the swap's apply. The announcement includes the window's end time while the recorded window is under way. The first sync after the closing apply or the return removes the announcement automatically. Tell any other project sharing the GPU host. Choose a weekend because the decision run is allowed only in its weekend window. Before the first user is on the box, no announcement is owed, but the same order applies.
 
 Use `docs/runbooks/observability.md` §5 for the two planned silences: `Engine down` if the cold recreate may outlast its page period, and `Nightly run overdue` for the nightly runs deliberately skipped during the decision span. Let each silence expire at its planned end.
 
@@ -58,7 +58,7 @@ Begin before the nightly timer's 21:00 office hour, or after that night's run ha
 
 Run every Python command from the proposal checkout with `-B`, including the two commands above, so root leaves no bytecode cache there. The preview's `Services apply would recreate:` row must name exactly `gideon-generator` and `gideon-api`: the engine's Compose command contains the pinned `--revision`, and `gideon-api` has a read-only mount of the applying checkout. If the row names another service, upgrade the box to the newest tag and reassess before applying this branch.
 
-The `models` stage of `apply` fetches and verifies the new files before `start` recreates the engine. Judge every stage by the command's exit code and its rows. **After** a successful apply, stop `gideon-eval-nightly.timer` with `sudo systemctl stop gideon-eval-nightly.timer`, then confirm `systemctl is-active gideon-eval-nightly.service` reports `inactive`. Apply's `timers` stage enables and starts every rendered timer, so stopping this timer earlier would be undone. If the service is active, wait for its run to finish before continuing.
+The `models` stage of `apply` fetches and verifies the new files before `start` recreates the engine. Judge every stage by the command's exit code and its rows. The first banner sync after a successful apply raises the announcement described in `docs/runbooks/model-upgrade.md` §4. **After** a successful apply, stop `gideon-eval-nightly.timer` with `sudo systemctl stop gideon-eval-nightly.timer`, then confirm `systemctl is-active gideon-eval-nightly.service` reports `inactive`. Apply's `timers` stage enables and starts every rendered timer, so stopping this timer earlier would be undone. If the service is active, wait for its run to finish before continuing.
 
 ## 7. Engine verification
 
@@ -122,7 +122,7 @@ gideon apply
 gideon engine verify
 ```
 
-The preview's `Services apply would recreate:` row should name `gideon-generator` and `gideon-api`. Apply's `models` stage can reuse the outgoing files: the pull record retains the previous complete set. Check the actual stage result; a refusal includes its fix. The closing `timers` stage resumes the nightly. Keep the proposal open and add one comment naming the failed step, run id, and figures, without prompts or answers. Remove the separate checkout only after the rendered units again name the install directory.
+The preview's `Services apply would recreate:` row should name `gideon-generator` and `gideon-api`. Apply's `models` stage can reuse the outgoing files: the pull record retains the previous complete set. Check the actual stage result; a refusal includes its fix. The closing `timers` stage resumes the nightly, and the first banner sync after apply removes the model-under-test announcement described in `docs/runbooks/model-upgrade.md` §4. Keep the proposal open and add one comment naming the failed step, run id, and figures, without prompts or answers. Remove the separate checkout only after the rendered units again name the install directory.
 
 ## 13. The record
 

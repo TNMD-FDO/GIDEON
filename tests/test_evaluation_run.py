@@ -3125,9 +3125,6 @@ class Imports(unittest.TestCase):
                     ):
                         # test_turns_browser.py owns the function-or-TYPE_CHECKING boundary.
                         continue
-                    if path == EVALUATION / "pool_leg.py" and top in {"httpx", "psycopg"}:
-                        # test_pool_leg.py holds the image's clients inside functions.
-                        continue
                     self.assertTrue(
                         top in standard_library or top == "gideon"
                         or (top == "yaml" and path not in {

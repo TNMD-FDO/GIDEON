@@ -215,6 +215,7 @@ class InstallTests(unittest.TestCase):
         self.assertLess(out.index("render: ok"), out.index("announce: ok — lock held, announcement not shown yet"))
         self.assertLess(out.index("announce: ok"), out.index("network: ok"))
         self.assertLess(out.index("clear: ok — cleared "), out.index("apply: ok — apply completed"))
+        self.assertEqual(host.frontend.banners, [])
 
     def test_fixes_follow_the_run_form(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())

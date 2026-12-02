@@ -1,9 +1,11 @@
-"""Resolve pool coordinates and gold documents' courts across the record and manifest."""
+"""Resolve pool coordinates, passage facts, and gold documents' courts from the record."""
 
 import json
 import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date
 from typing import Final, TypeGuard
 
 from gideon.evaluation import record
@@ -24,6 +26,11 @@ _CHUNKS_SQL: Final = """SELECT row_to_json(chunk) FROM (
     WHERE chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
     ORDER BY chunk_id
 ) AS chunk;"""
+_PASSAGE_CHUNKS_SQL: Final = """SELECT row_to_json(chunk) FROM (
+    SELECT chunk_id, doc_id, char_start, char_end, content_hash FROM public.chunks
+    WHERE chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY chunk_id
+) AS chunk;"""
 _MANIFEST_SQL: Final = """SELECT row_to_json(manifest) FROM (
     SELECT doc_id, source_id, canonical_text_sha256 FROM public.generation_documents
     WHERE gen_id = :'v_name' AND doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
@@ -39,6 +46,31 @@ _COURTS_SQL: Final = """SELECT row_to_json(opinion) FROM (
     WHERE doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
     ORDER BY doc_id
 ) AS opinion;"""
+_PASSAGE_OPINIONS_SQL: Final = """SELECT row_to_json(opinion) FROM (
+    SELECT doc_id, case_name, reporter_cites, docket, court, decided_date FROM public.opinions
+    WHERE doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY doc_id
+) AS opinion;"""
+
+
+@dataclass(frozen=True, slots=True)
+class PassageFacts:
+    """A chunk's coordinates, content hash, and recorded caption facts."""
+
+    coordinates: Coordinates
+    content_hash: str
+    case_name: str | None = field(repr=False)
+    reporter_cites: tuple[str, ...] = field(repr=False)
+    docket: str | None = field(repr=False)
+    court: str = field(repr=False)
+    decided_date: date = field(repr=False)
+
+
+def caption_for(facts: PassageFacts) -> str:
+    """Compose the caption by gideon/worker/lexical.py's rule, held by tests/test_pool_coordinates.py."""
+
+    parts = (facts.case_name, *facts.reporter_cites, facts.docket, facts.court, facts.decided_date.isoformat())
+    return " ".join(" ".join(part.split()) for part in parts if part)
 
 
 def _digest(value: object) -> TypeGuard[str]:
@@ -62,6 +94,16 @@ def _chunk_row(row: dict[str, object]) -> tuple[str, tuple[str, int, int]] | Non
     ):
         return None
     return chunk_id, (doc_id, start, end)
+
+
+def _passage_chunk_row(row: dict[str, object]) -> tuple[str, tuple[str, int, int, str]] | None:
+    fields = row.copy()
+    content_hash = fields.pop("content_hash", None)
+    parsed = _chunk_row(fields)
+    if parsed is None or not _digest(content_hash):
+        return None
+    chunk_id, (doc_id, start, end) = parsed
+    return chunk_id, (doc_id, start, end, content_hash)
 
 
 def _manifest_row(row: dict[str, object]) -> tuple[str, tuple[str, str]] | None:
@@ -89,6 +131,30 @@ def _court_row(row: dict[str, object]) -> tuple[str, str] | None:
     ):
         return None
     return doc_id, court
+
+
+def _passage_opinion_row(
+    row: dict[str, object],
+) -> tuple[str, tuple[str | None, tuple[str, ...], str | None, str, date]] | None:
+    case_name, reporter_cites, docket = row.get("case_name"), row.get("reporter_cites"), row.get("docket")
+    decided_date = row.get("decided_date")
+    court_row = _court_row({"doc_id": row.get("doc_id"), "court": row.get("court")})
+    if (
+        row.keys() != {"doc_id", "case_name", "reporter_cites", "docket", "court", "decided_date"}
+        or court_row is None or not isinstance(decided_date, str)
+        or (case_name is not None and not isinstance(case_name, str))
+        or (docket is not None and not isinstance(docket, str))
+        or not isinstance(reporter_cites, list) or not all(isinstance(cite, str) for cite in reporter_cites)
+    ):
+        return None
+    try:
+        decided = date.fromisoformat(decided_date)
+    except ValueError:
+        return None
+    if decided.isoformat() != decided_date:
+        return None
+    doc_id, court = court_row
+    return doc_id, (case_name, tuple(reporter_cites), docket, court, decided)
 
 
 def _read_rows[T](
@@ -158,6 +224,41 @@ def read_coordinates(
             source_id, digest = document
             resolved[chunk_id] = (source_id, digest, start, end)
     return {query: tuple(resolved.get(chunk_id) for chunk_id in pool) for query, pool in pools.items()}
+
+
+def read_passage_facts(
+    name: str, chunk_ids: set[str], host: Host, *, production_dir: PathLike, turns_dir: PathLike,
+) -> dict[str, PassageFacts | None] | Problem:
+    """Read passage facts for distinct chunks, with absence for any missing row."""
+
+    if re.fullmatch(GENERATION_PATTERN, name) is None:
+        return Problem("generation name is invalid", "Select a recorded generation, then retry.")
+
+    chunks = _read_rows(
+        host, production_dir, chunk_ids, label="pool chunk", statement=_PASSAGE_CHUNKS_SQL, parse=_passage_chunk_row,
+    )
+    if isinstance(chunks, Problem):
+        return chunks
+    document_ids = {doc_id for doc_id, _, _, _ in chunks.values()}
+    manifest = _read_rows(
+        host, turns_dir, document_ids, label="generation manifest",
+        statement=_MANIFEST_SQL, parse=_manifest_row, header=bind("v_name", name),
+    )
+    if isinstance(manifest, Problem):
+        return manifest
+    opinions = _read_rows(
+        host, production_dir, document_ids, label="opinion caption",
+        statement=_PASSAGE_OPINIONS_SQL, parse=_passage_opinion_row,
+    )
+    if isinstance(opinions, Problem):
+        return opinions
+
+    resolved: dict[str, PassageFacts | None] = dict.fromkeys(sorted(chunk_ids))
+    for chunk_id, (doc_id, start, end, content_hash) in chunks.items():
+        document, opinion = manifest.get(doc_id), opinions.get(doc_id)
+        if document is not None and opinion is not None:
+            resolved[chunk_id] = PassageFacts((*document, start, end), content_hash, *opinion)
+    return resolved
 
 
 def read_courts(name: str, source_ids: set[str], context: RunContext) -> dict[str, str] | Problem:

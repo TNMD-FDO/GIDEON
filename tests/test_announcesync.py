@@ -17,6 +17,17 @@ from zoneinfo import ZoneInfo
 from test_announcements import window_query_argv
 from test_owui import ADMIN_KEY, Frontend, banner_row, factory_for
 from test_owui import FakeHost as FrontendHost
+from test_servedpins import (
+    COMPOSE_PATH,
+    EXAMPLE_PROFILE,
+    EXAMPLE_RENDERED_FILES,
+    INVALID_LOCK_TEXT,
+    LOCK_NAME,
+    LOCK_PRIVATE_VALUE,
+    MANIFEST_PATH,
+    MODELS_LOCK_TEXT,
+    lock_with_altered_generator,
+)
 from test_windowrecord import END, EVENT, KEY, RENDERED, START, reply
 
 from gideon.host import (
@@ -26,6 +37,7 @@ from gideon.host import (
     owui,
     report,
     secrets,
+    servedpins,
     site,
     stack,
     tls,
@@ -46,6 +58,9 @@ BANNER_ID = f"window-{KEY}-ahead"
 PARENT = backuplock.Record("fixture upgrade", os.getpid() + 1, EVENT.at)
 CHILD = backuplock.Record("fixture apply", os.getpid() + 2, START)
 LOCK_PATHS = (backuplock.UNAVAILABLE_LOCK.path, backuplock.UNAVAILABLE_NESTED_LOCK.path)
+_DEFAULT_INSTALL_LOCK = str(servedpins.INSTALL_HOME / LOCK_NAME)
+_INSTALL_HOME = Path("/fictitious-sync-release")
+_INSTALL_LOCK = str(_INSTALL_HOME / LOCK_NAME)
 
 
 def command_banner(record: backuplock.Record) -> announcements.Announcement:
@@ -54,7 +69,7 @@ def command_banner(record: backuplock.Record) -> announcements.Announcement:
 
 class FakeHost(FrontendHost):
     def __init__(self) -> None:
-        super().__init__({SITE_PATH: SITE_TEXT, KEY_PATH: ADMIN_KEY + "\n"})
+        super().__init__({SITE_PATH: SITE_TEXT, KEY_PATH: ADMIN_KEY + "\n", COMPOSE_PATH: "services: {}\n"})
         self.uid = 0
         self.reads = 0
         self.timeouts: list[float | None] = []
@@ -131,7 +146,9 @@ class SyncFixture(unittest.TestCase):
 
 
 class Sync(SyncFixture):
-    def run_sync(self, now: datetime = EVENT.at) -> tuple[int, str, str]:
+    def run_sync(
+        self, now: datetime = EVENT.at, *, install_home: PathLike = servedpins.INSTALL_HOME,
+    ) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with (
             patch.object(owui, "ingress_client_factory", return_value=factory_for(self.frontend)) as ingress,
@@ -140,6 +157,7 @@ class Sync(SyncFixture):
         ):
             code = announcesync.run_announcements_sync(
                 argparse.Namespace(), host=self.host, rendered_dir=RENDERED, site_path=SITE_PATH, now=now,
+                install_home=install_home,
             )
         if ingress.called:
             ingress.assert_called_once_with(HOSTNAME, ca_path=tls.CA_PATH)
@@ -153,6 +171,58 @@ class Sync(SyncFixture):
         self.assertEqual(self.host.reads, 1)
         self.assertEqual(self.host.timeouts, [None])
         self.assertEqual(self.frontend.calls, [("GET", BANNERS_ROUTE)])
+
+    def test_override_install_home_adds_and_clears_only_the_model_banner(self) -> None:
+        self.host.files.update(EXAMPLE_RENDERED_FILES)
+        self.host.files[_DEFAULT_INSTALL_LOCK] = MODELS_LOCK_TEXT
+        self.host.files[_INSTALL_LOCK] = lock_with_altered_generator(MODELS_LOCK_TEXT, EXAMPLE_PROFILE)
+        self.assertEqual(self.run_sync(), (
+            0, f"standing: ok — {BANNER_ID}\nbanners: ok — added: {BANNER_ID}\n", "",
+        ))
+        [window] = self.frontend.banners
+
+        code, out, err = self.run_sync(install_home=_INSTALL_HOME)
+        self.assertEqual((code, err), (0, ""))
+        still_standing, model = self.frontend.banners
+        self.assertEqual(still_standing, window)
+        identifier = model["id"]
+        assert isinstance(identifier, str)
+        self.assertRegex(identifier, r"^model-under-test-[a-f0-9]{12}$")
+        self.assertEqual(out, f"standing: ok — {BANNER_ID}, {identifier}\nbanners: ok — added: {identifier}\n")
+        self.assertEqual(model, {"title": None, **banner_row(announcements.Announcement(
+            identifier, "warning", "GIDEON is answering from a model under test.", dismissible=False,
+        ))})
+        self.assertEqual(self.run_sync(install_home=_INSTALL_HOME), (
+            0, f"standing: ok — {BANNER_ID}, {identifier}\nbanners: ok — banner list matches\n", "",
+        ))
+        self.host.files[_INSTALL_LOCK] = MODELS_LOCK_TEXT
+        self.assertEqual(self.run_sync(install_home=_INSTALL_HOME), (
+            0, f"standing: ok — {BANNER_ID}\nbanners: ok — removed: {identifier}\n", "",
+        ))
+        self.assertEqual(self.frontend.banners, [window])
+
+    def test_unreadable_or_invalid_install_lock_refuses_without_lock_text_or_banner_requests(self) -> None:
+        self.host.files.update(EXAMPLE_RENDERED_FILES)
+        self.host.files[_DEFAULT_INSTALL_LOCK] = MODELS_LOCK_TEXT
+        read = self.host.read_text
+        self.host.files[_INSTALL_LOCK] = INVALID_LOCK_TEXT
+
+        def read_lock(path: PathLike, *, encoding: str = "utf-8") -> str:
+            if os.fspath(path) == _INSTALL_LOCK:
+                raise PermissionError(LOCK_PRIVATE_VALUE)
+            return read(path, encoding=encoding)
+
+        with patch.object(self.host, "read_text", side_effect=read_lock):
+            unreadable = self.run_sync(install_home=_INSTALL_HOME)
+        invalid = self.run_sync(install_home=_INSTALL_HOME)
+        for result in (unreadable, invalid):
+            with self.subTest(result=result):
+                self.assertEqual(result, (
+                    1, f"standing: refuse — the installed models lock could not be loaded from {_INSTALL_LOCK} "
+                    f"Fix: Restore {LOCK_NAME} from the installed release checkout in {_INSTALL_HOME}, then retry.\n", "",
+                ))
+                self.assertNotIn(LOCK_PRIVATE_VALUE, result[1] + result[2])
+        self.assertEqual(self.frontend.calls, [])
 
     def test_sync_adds_replaces_and_removes_banners_and_prints_only_ids(self) -> None:
         self.frontend.banners = [{"id": "moon-cafe", "content": PRIVATE}]
@@ -431,6 +501,27 @@ class Hooks(SyncFixture):
         self.assertEqual(self.host.releases, [backuplock.UNAVAILABLE_LOCK.path])
         self.assertEqual(self.host.held_files, {})
 
+    def test_raise_skips_pins_and_clear_reads_them_after_releasing_its_lock(self) -> None:
+        self.host.files.update(EXAMPLE_RENDERED_FILES)
+        self.host.files[_DEFAULT_INSTALL_LOCK] = lock_with_altered_generator(MODELS_LOCK_TEXT, EXAMPLE_PROFILE)
+        read = self.host.read_text
+        pin_reads: list[tuple[str, tuple[str, ...]]] = []
+
+        def track_pin_reads(path: PathLike, *, encoding: str = "utf-8") -> str:
+            key = os.fspath(path)
+            if key in (COMPOSE_PATH, MANIFEST_PATH, _DEFAULT_INSTALL_LOCK):
+                pin_reads.append((key, tuple(self.host.held_files)))
+            return read(path, encoding=encoding)
+
+        with patch.object(self.host, "read_text", side_effect=track_pin_reads):
+            handle, raised = self.raise_banner()
+            self.assertEqual(raised, report.StageResult("announce", True, f"raised {handle.id}", ""))
+            self.assertEqual(pin_reads, [])
+            self.assertEqual(self.clear_banner(handle), report.StageResult("clear", True, f"cleared {handle.id}", ""))
+        self.assertEqual(pin_reads, [(path, ()) for path in (COMPOSE_PATH, MANIFEST_PATH, _DEFAULT_INSTALL_LOCK)])
+        [model] = self.frontend.banners
+        self.assertRegex(str(model["id"]), r"^model-under-test-[a-f0-9]{12}$")
+
     def test_interrupt_during_the_raise_read_back_takes_its_banner_down(self) -> None:
         handle = self.frontend.handle
         posted = False
@@ -535,7 +626,10 @@ class Hooks(SyncFixture):
 class ModuleShape(unittest.TestCase):
     def test_sync_path_has_no_function_level_imports(self) -> None:
         host = Path(__file__).resolve().parents[1] / "gideon" / "host"
-        for name in ("announcesync", "announcements", "windowrecord", "owui", "secrets", "audit", "stack", "tls", "backuplock"):
+        for name in (
+            "announcesync", "announcements", "windowrecord", "owui", "secrets", "audit", "stack", "tls",
+            "backuplock", "servedpins", "models", "render/engine",
+        ):
             path = host / f"{name}.py"
             with self.subTest(module=name):
                 tree = ast.parse(path.read_text(encoding="utf-8"))

@@ -78,13 +78,12 @@ class SourceHomes(TestCase):
             {"gideon/evaluation/sampling.py": 1},
         )
 
-    def test_sha256_literal_has_one_home_outside_the_legs(self) -> None:
+    def test_sha256_literal_has_one_home_outside_the_segmenter_leg(self) -> None:
         counts = _literal_counts("[0-9a-f]{64}", "gideon/evaluation", "tools/segmenter", "tools/synthetic")
         home = "gideon/evaluation/evalset.py"
         self.assertEqual(counts.get(home), 1)
         self.assertEqual(set(counts), {
             home,
-            "gideon/evaluation/pool_leg.py",
             "gideon/evaluation/segmenter_leg.py",
         })
 

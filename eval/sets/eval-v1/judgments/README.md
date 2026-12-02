@@ -44,15 +44,30 @@ because the corpus is later re-chunked and a grade must survive that change.
 
 ### The pool file
 
-The contract the pool builder writes to: UTF-8 JSONL kept outside the checkout, one line per query, keys `query_id` and `passages` and no others. Each passage carries `source_id`, `sha256`, `start`, `end`, `caption`, `text`, and an optional `provenance` object. `provenance` is where a pool may keep a passage's legs, ranks, and scores; the packet builder checks only that it is an object and never reads into it, which is the mechanism behind "no packet shows a score, a rank, or which leg found a passage".
+The pool file is UTF-8 JSONL kept outside the checkout, with one line per pooled query and two keys, `query_id` and `passages`. Each passage carries `source_id`, `sha256`, `start`, `end`, `caption`, `text`, and an optional `provenance` object. The builder records each retrieval stage that lists the passage and its stated rank, even beyond that stage's pool depth. The packet builder validates `provenance` as an object and omits it from the packet.
 
-The pool builder runs on the box, as root, from a checkout — under the default `--stack ci` one the CI sibling's worker mounts; under `--stack production` production's worker must be healthy and able to import the pool leg:
+The pool builder runs on the box as root. The selected stack's Research API serves the turns. The default stack is `ci`.
 
 ```
-sudo python3 -B -m tools.judgments.pool <generation> [--stack production] --out <dir>
+sudo python3 -B -m tools.judgments.pool <generation> [--stack ci|production] --out <dir>
 ```
 
-It reads the named generation in the chosen stack's record and queries it three ways for every active query: a dense query with the release's retrieval instruction, a lexical query, and the controlling leg, the dense query filtered to the site's home courts and the Supreme Court. A query's stated jurisdiction narrows every leg to its courts, a state's high court widened to that state's appellate courts, and the Supreme Court always kept. The pool is the top ten dense, the top ten lexical, and the top five controlling passages, deduplicated by coordinates, each passage's `provenance` naming every leg that found it with that leg's rank and score. Into the empty output directory it writes `pool.jsonl`, the three ranked lists below, and a content-free `summary.json`; a query no leg answers is left out of the pool and written to the ranked lists with an empty list.
+For each active query the builder sends one retrieve-only turn (`POST /turn`, `stop_after: retrieve`) as the eval identity on the named generation. The turn takes its scope from courts it recognizes in the question; the case's `jurisdiction` field does not narrow the pool.
+
+The builder takes passages from the reply in this order, keeping the first occurrence of each set of coordinates.
+
+| Stage | Pool depth |
+| --- | --- |
+| Dense | First 10 surviving entries in dense rank order |
+| Lexical | First 10 surviving entries in lexical rank order |
+| Controlling | First 5 surviving controlling seats in seat order |
+| Fused | First 10 in fused order |
+| Reranked | First 10 in reranked order |
+| Final set | Every hit in order |
+
+Rank gaps leave the stated ranks intact. A reply with an empty final set can still contribute passages from earlier stages. The builder reads text from the canonical text store, checks each slice against the chunk's recorded hash, and composes captions from the opinion record.
+
+The builder publishes `pool.jsonl`, the five ranked lists below, and a content-free `summary.json` together after checking the files. The destination may be absent or empty and must be outside the checkout. A query with no passages has an empty list in every ranked file and is omitted from `pool.jsonl`. Earlier pools drew candidates from three independent builder queries for dense, lexical, and controlling retrieval.
 
 A grader who already graded a query against one pool takes the rest of a fuller pool as a top-up, run from a checkout without root:
 
@@ -67,8 +82,23 @@ line, query id, and passage ordinal alone: the query id is a known active id
 and appears once; the coordinates are valid by
 `gideon/evaluation/judgments.py`'s rule; `end − start` equals the length of
 `text` **in code points**; the caption is non-empty and one line; and no
-coordinate repeats within a query. Pool size is reported per query and never
-bounded — twenty to twenty-five is a starting value.
+coordinate repeats within a query. The builder reports the pool size per query.
+
+### Choosing the next batch, for a CSA
+
+Attorney hours are the scarce input, so a selector proposes which queries to send next. It runs from a checkout without root, over a pool directory the pool builder wrote:
+
+```text
+python3 -m tools.judgments.batch <pool dir> --passages <n> --out <dir>
+```
+
+A pooled passage is a **hole** when no primary grade of its query has its coordinates or meets them by the metrics' overlap rule; a hole found by any stage counts. A **candidate** is an active query with at least one hole, and a query with no primary grade is a candidate whole. Each candidate is scored by how far its dense, lexical, and controlling lists disagree: the mean, over the three pairs, of one minus the shared passages over the distinct passages, each pair cut at the shorter of the two legs' longest lists in the directory. The rule is `grading-batch@1`, and its one definition is the `tools.judgments.batch` module's docstring.
+
+Candidates are taken in score order, ties by query id, while their holes fit within `--passages`; the walk stops at the first that does not fit, so a batch is always the top of the ranking. `--passages` has no default: 96 passages is about one attorney-hour.
+
+The output directory, absent or empty and outside the checkout, receives two files published together. `batch.jsonl` is a pool file holding each proposed query's holes in the pool's order with their `provenance`. `proposal.json` is content-free: the rule, the budget, the pool's facts, every input's digest, every candidate's rank, score, and distances, and the grader pins. A run stopped while its rows print has lost only the rows, since `proposal.json` holds everything they say. The pool directory is held to its `summary.json`'s file digests and to the checkout's queries file, so a directory altered after its draw, or a queries file appended to since, is refused with the fix to pool again.
+
+The selector proposes and a person sends: it builds no packet and writes nothing in the checkout.
 
 ### The packet and the grades file
 
@@ -124,6 +154,8 @@ When any of them is given, the summary adds the skipped ids and the assigned pri
 python3 -m tools.judgments.packets <top-up file> --out <dir> --grader CHU-attorney-1 --grader CHU-attorney-2 --grader TRAD-attorney-1 --grader TRAD-attorney-2 --assign judgments-008=CHU-attorney-1 --second judgments-008=TRAD-attorney-1
 ```
 
+A batch file is built as a top-up file is, with the `--assign` and `--second` flags the selector's `next:` line prints.
+
 The refusals, each printed with its fix:
 
 - **the pool file is inside the checkout**, **cannot be read**, or **is not UTF-8** — move it outside and save it as UTF-8.
@@ -167,18 +199,16 @@ Append the summary's file line count and SHA-256 as a pair in `PINNED_PREFIXES` 
 `gideon eval run --slice judgments` scores the suite through `/turn` with
 `stop_after: retrieve` by default: each query is sent to the Research service
 as the eval identity and the returned pool is scored on the selected stack's
-live generation. The ranked-list file is the second door, for a ranking the
-turn does not serve — one retrieval leg alone, or a built generation not yet
-promoted — given with `--ranked <file>`.
+live generation. Use `--ranked <file>` to score a single stage separately or to
+score a file drawn from a built generation before promotion.
 
-The pool builder writes the file to this contract, one per leg — `ranked-dense.jsonl`,
-`ranked-lexical.jsonl`, and `ranked-controlling.jsonl`, each the leg's top fifty.
-It mirrors the pool file less everything a packet needed: UTF-8 JSONL kept outside
-the checkout and never committed, one line per query, keys `query_id` and
-`ranked` and no others. Each entry of `ranked` carries `source_id`, `sha256`,
-`start`, and `end` and nothing else — no caption, no text, no score, no
-`provenance` — so the file is content-free by its shape and a `text` key is a
-refusal. Rank is list position, rank 1 first.
+The pool builder writes `ranked-dense.jsonl`, `ranked-lexical.jsonl`,
+`ranked-controlling.jsonl`, `ranked-fused.jsonl`, and `ranked-reranked.jsonl`.
+Each file holds the whole list for its stage as the turn's pool holds it.
+The files are UTF-8 JSONL kept outside the checkout, with one line per query and
+two keys, `query_id` and `ranked`. Each entry of `ranked` carries only
+`source_id`, `sha256`, `start`, and `end`. The scorer uses list position as rank,
+starting at 1.
 
 The file is checked whole, every finding reported at once, each located by line,
 query id, and entry ordinal alone: the query id is of the judgments pattern,
@@ -189,14 +219,14 @@ fifty — and the run reports the file's SHA-256, which the run row keeps beside
 the definition id.
 
 Run it with `gideon eval run --slice judgments --ranked <file> --generation <name>`,
-once per leg's file, adding `--stack ci` when the file was drawn from the CI
+once per stage's file, adding `--stack ci` when the file was drawn from the CI
 sibling. The run needs root and the record, because it scores the file against
 the generation it was drawn from: it reads that generation's manifest, and an
 entry the manifest does not hold fails the run. The file names no generation,
 so the pairing is kept by procedure. The pool builder writes a `summary.json`
-beside the ranked files naming the stack, the generation, and each file's
-SHA-256; take `--stack` and `--generation` from it, and compare the SHA-256 the
-run's `ranked` row prints with the summary's entry for the leg. The check
+beside the ranked files naming the stack and generation, with a line count and
+SHA-256 for each file. Take `--stack` and `--generation` from the summary and
+compare the SHA-256 the run's `ranked` row prints with the entry for that file. The check
 against the manifest cannot do this alone, since two generations holding the
 same documents under the same hashes, such as two arms built over one sample,
 pass each other's files.

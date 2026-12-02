@@ -302,6 +302,7 @@ services:
       DEFAULT_MODELS: "gideon-general"
       MODEL_ORDER_LIST: "[\"gideon-general\",\"gideon-legal\"]"
       ENABLE_WEB_SEARCH: "false"
+      DEFAULT_INTERFACE_SETTINGS: "{\"richTextInput\":false}"
       ENABLE_MESSAGE_RATING: "true"
       ENABLE_EVALUATION_ARENA_MODELS: "false"
       ENABLE_NOTES: "false"

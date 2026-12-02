@@ -1,9 +1,12 @@
-"""Pool coordinates and courts resolve through separate metrics-role record reads."""
+"""Pool coordinates, passage facts, and courts resolve through metrics-role record reads."""
 
+import hashlib
 import json
 import subprocess
 import unittest
 from collections import Counter
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -12,11 +15,13 @@ from test_evaluation_baselines import assert_import_boundary
 from test_evaluation_record import read_psql_set
 from test_research_door import turn_pool_fixture, turn_pool_reply
 from test_turns_door import FakeHost
+from test_worker_lexical import opinion_for
 
 from gideon.evaluation import pool_coordinates, record
 from gideon.evaluation.results import RunContext
 from gideon.host import stack
 from gideon.host.report import Problem
+from gideon.worker import lexical
 
 PRODUCTION = Path("/fictitious/production-rendered")
 SIBLING = Path("/fictitious/sibling-rendered")
@@ -128,6 +133,36 @@ class CoordinateReads(unittest.TestCase):
             result = pool_coordinates.read_coordinates(self.name, {"fictitious-empty": ()}, self.context)
         run.assert_not_called()
         self.assertEqual(result, {"fictitious-empty": ()})
+
+    def test_read_coordinates_keeps_both_scripts_byte_stable(self) -> None:
+        chunk_id = self.ordered_ids[0]
+        chunk = self.chunks[chunk_id]
+        doc_id = chunk["doc_id"]
+        document = self.manifest[doc_id]
+        with patch.object(self.host, "run", side_effect=(completed(chunk), completed(document))) as run:
+            result = pool_coordinates.read_coordinates(self.name, {"fictitious": (chunk_id,)}, self.context)
+
+        self.assertEqual(result, {"fictitious": ((
+            document["source_id"], document["canonical_text_sha256"], chunk["char_start"], chunk["char_end"],
+        ),)})
+        chunk_call, manifest_call = run.call_args_list
+        self.assertEqual(chunk_call.args[0], record.reader_argv(PRODUCTION))
+        self.assertEqual(chunk_call.kwargs["input"], f"""\\set v_ids '["{chunk_id}"]'
+SELECT row_to_json(chunk) FROM (
+    SELECT chunk_id, doc_id, char_start, char_end FROM public.chunks
+    WHERE chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY chunk_id
+) AS chunk;
+""")
+        self.assertEqual(manifest_call.args[0], record.reader_argv(SIBLING))
+        self.assertEqual(manifest_call.kwargs["input"], f"""\\set v_name '{self.name}'
+\\set v_ids '["{doc_id}"]'
+SELECT row_to_json(manifest) FROM (
+    SELECT doc_id, source_id, canonical_text_sha256 FROM public.generation_documents
+    WHERE gen_id = :'v_name' AND doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY doc_id, source_id
+) AS manifest;
+""")
 
     def assert_problem(self, result: object, directory: Path, detail: str) -> None:
         assert isinstance(result, Problem)
@@ -311,3 +346,183 @@ class CoordinateReads(unittest.TestCase):
             "gideon.host", "gideon.host.index.sample", "gideon.host.render.worker", "gideon.host.report", "gideon.host.stack",
             "gideon.host.staging", "gideon.host.sysio", "gideon.host.worker",
         })
+
+
+class PassageFactReads(unittest.TestCase):
+    def setUp(self) -> None:
+        self.host = FakeHost()
+        self.name = turn_pool_reply()["generation"]["gen_id"]
+        fixture = turn_pool_fixture("coordinates.json")
+        self.chunks: dict[str, dict[str, Any]] = {
+            row["chunk_id"]: {
+                **row, "content_hash": hashlib.sha256(f"Fictitious passage {row['chunk_id']}".encode()).hexdigest(),
+            }
+            for row in fixture["chunks"]
+        }
+        self.manifest: dict[str, dict[str, Any]] = {row["doc_id"]: row for row in fixture["manifest"]}
+        self.decided = date(2099, 1, 2)
+        self.opinions: dict[str, dict[str, Any]] = {
+            doc_id: {
+                "doc_id": doc_id, "case_name": f"{SENTINEL} v. Example {ordinal}" if ordinal % 2 else None,
+                "reporter_cites": ["3 Fiction 4", "7 Fiction 8"],
+                "docket": "Fictitious docket" if ordinal % 2 == 0 else None,
+                "court": "fictitious1", "decided_date": self.decided.isoformat(),
+            }
+            for ordinal, doc_id in enumerate(self.manifest)
+        }
+
+    def read(self, ids: set[str], turns_dir: Path = SIBLING) -> dict[str, pool_coordinates.PassageFacts | None] | Problem:
+        return pool_coordinates.read_passage_facts(
+            self.name, ids, self.host, production_dir=PRODUCTION, turns_dir=turns_dir,
+        )
+
+    def test_bounded_reads_join_chunk_hashes_manifest_and_opinions_on_both_stacks(self) -> None:
+        batch_size = min(len(self.chunks), len(self.manifest)) // 2
+        chunk_ids = set(self.chunks)
+        document_ids = {chunk["doc_id"] for chunk in self.chunks.values()}
+        self.assertLess(len(document_ids), len(chunk_ids))
+        for turns_dir in (SIBLING, PRODUCTION):
+            with (
+                self.subTest(turns_dir=turns_dir),
+                patch.object(pool_coordinates, "BATCH_SIZE", batch_size),
+                patch.object(self.host, "run", side_effect=(
+                    completed(*self.chunks.values()), completed(*self.manifest.values()), completed(*self.opinions.values()),
+                )) as run,
+            ):
+                result = self.read(chunk_ids, turns_dir)
+
+            reads = (
+                (PRODUCTION, chunk_ids, "SELECT chunk_id, doc_id, char_start, char_end, content_hash FROM public.chunks"),
+                (turns_dir, document_ids, "SELECT doc_id, source_id, canonical_text_sha256 FROM public.generation_documents"),
+                (PRODUCTION, document_ids, "SELECT doc_id, case_name, reporter_cites, docket, court, decided_date FROM public.opinions"),
+            )
+            for call, (directory, ids, select) in zip(run.call_args_list, reads, strict=True):
+                self.assertEqual(call.args[0], record.reader_argv(directory))
+                sql = call.kwargs["input"]
+                batches = [
+                    json.loads(read_psql_set(line, "v_ids"))
+                    for line in sql.splitlines() if line.startswith("\\set v_ids ")
+                ]
+                self.assertGreater(len(batches), 1)
+                self.assertTrue(all(0 < len(batch) <= batch_size for batch in batches))
+                self.assertEqual(Counter(key for batch in batches for key in batch), Counter(ids))
+                self.assertEqual(sql.count(select), len(batches))
+                self.assertEqual(sql.count("jsonb_array_elements_text(:'v_ids'::jsonb)"), len(batches))
+                self.assertFalse(ids.intersection(call.args[0]))
+                self.assertNotIn(self.name, call.args[0])
+                generation = [line for line in sql.splitlines() if line.startswith("\\set v_name ")]
+                self.assertEqual([read_psql_set(line, "v_name") for line in generation],
+                                 [self.name] if "generation_documents" in select else [])
+
+            assert isinstance(result, dict)
+            self.assertEqual(result.keys(), self.chunks.keys())
+            for chunk_id, chunk in self.chunks.items():
+                doc_id = chunk["doc_id"]
+                document, opinion = self.manifest[doc_id], self.opinions[doc_id]
+                facts = result[chunk_id]
+                self.assertEqual(facts, pool_coordinates.PassageFacts(
+                    (document["source_id"], document["canonical_text_sha256"], chunk["char_start"], chunk["char_end"]),
+                    chunk["content_hash"], opinion["case_name"], tuple(opinion["reporter_cites"]),
+                    opinion["docket"], opinion["court"], self.decided,
+                ))
+                for sentinel in (SENTINEL, "Fiction 4", "Fictitious docket", opinion["court"], self.decided.isoformat()):
+                    self.assertNotIn(sentinel, repr(facts))
+
+    def test_missing_chunk_manifest_or_opinion_leaves_absence_for_that_id(self) -> None:
+        by_document = {row["doc_id"]: row for row in self.chunks.values()}
+        absent_chunk, absent_document, absent_opinion, held = list(by_document.values())[:4]
+        ids = {row["chunk_id"] for row in (absent_chunk, absent_document, absent_opinion, held)}
+        with patch.object(self.host, "run", side_effect=(
+            completed(absent_document, absent_opinion, held),
+            completed(self.manifest[absent_opinion["doc_id"]], self.manifest[held["doc_id"]]),
+            completed(self.opinions[absent_document["doc_id"]], self.opinions[held["doc_id"]]),
+        )):
+            result = self.read(ids)
+
+        assert isinstance(result, dict)
+        self.assertEqual(result.keys(), ids)
+        self.assertIsInstance(result[held["chunk_id"]], pool_coordinates.PassageFacts)
+        self.assertTrue(all(result[row["chunk_id"]] is None for row in (absent_chunk, absent_document, absent_opinion)))
+
+    def test_invalid_generation_and_empty_ids_skip_reads(self) -> None:
+        with patch.object(self.host, "run", return_value=completed()) as run:
+            self.assertEqual(self.read(set()), {})
+            self.name = SENTINEL
+            result = self.read(set(self.chunks))
+            self.assertEqual(result, Problem("generation name is invalid", "Select a recorded generation, then retry."))
+            run.assert_not_called()
+
+    def test_malformed_duplicate_and_unrequested_rows_are_refused(self) -> None:
+        chunk = next(iter(self.chunks.values()))
+        doc_id = chunk["doc_id"]
+        document, opinion = self.manifest[doc_id], self.opinions[doc_id]
+        other = next(identifier for identifier in self.manifest if identifier != doc_id)
+        cases = (
+            ((), PRODUCTION, "pool chunk", (
+                completed({name: value for name, value in chunk.items() if name != "content_hash"}),
+                completed({**chunk, "content_hash": SENTINEL}), completed({**chunk, "char_start": True}),
+                completed({**chunk, "extra": SENTINEL}),
+                completed(next(row for row in self.chunks.values() if row != chunk)), completed(chunk, chunk),
+            )),
+            ((completed(chunk),), SIBLING, "generation manifest", (
+                completed({**document, "source_id": SENTINEL}), completed(self.manifest[other]), completed(document, document),
+            )),
+            ((completed(chunk), completed(document)), PRODUCTION, "opinion caption", (
+                completed({name: value for name, value in opinion.items() if name != "case_name"}),
+                completed({**opinion, "case_name": True}), completed({**opinion, "docket": []}),
+                completed({**opinion, "reporter_cites": SENTINEL}), completed({**opinion, "reporter_cites": [None]}),
+                completed({**opinion, "court": SENTINEL}), completed({**opinion, "decided_date": None}),
+                completed({**opinion, "decided_date": "2099-02-30"}),
+                completed({**opinion, "decided_date": self.decided.isoformat().replace("-", "")}),
+                completed({**opinion, "extra": SENTINEL}), completed(self.opinions[other]), completed(opinion, opinion),
+            )),
+        )
+        for preceding, directory, label, outputs in cases:
+            for index, output in enumerate(outputs):
+                with (
+                    self.subTest(label=label, index=index),
+                    patch.object(self.host, "run", side_effect=(*preceding, output)) as run,
+                ):
+                    result = self.read({chunk["chunk_id"]})
+                self.assertEqual(result, Problem(
+                    f"{label} row is invalid", f"Run {stack.logs_fix(directory, record.POSTGRES_SERVICE)}, then retry.",
+                ))
+                self.assertEqual(run.call_count, len(preceding) + 1)
+                self.assertNotIn(SENTINEL, repr(result))
+
+    def test_unavailable_and_nonzero_reads_refuse_with_their_record_fix(self) -> None:
+        chunk = next(iter(self.chunks.values()))
+        doc_id = chunk["doc_id"]
+        rows = (chunk, self.manifest[doc_id], self.opinions[doc_id])
+        stages = ((PRODUCTION, "pool chunk"), (SIBLING, "generation manifest"), (PRODUCTION, "opinion caption"))
+        exit_code = 27
+        for index, (directory, label) in enumerate(stages):
+            for output, detail in (
+                (OSError(SENTINEL), "could not run"),
+                (completed(rows[index], returncode=exit_code), f"failed (exit {exit_code})"),
+            ):
+                with (
+                    self.subTest(label=label, detail=detail),
+                    patch.object(self.host, "run", side_effect=(*(completed(row) for row in rows[:index]), output)) as run,
+                ):
+                    result = self.read({chunk["chunk_id"]})
+                self.assertEqual(result, Problem(
+                    f"{label} read {detail}", f"Run {stack.logs_fix(directory, record.POSTGRES_SERVICE)}, then retry.",
+                ))
+                self.assertEqual(run.call_count, index + 1)
+
+
+class PassageCaptions(unittest.TestCase):
+    def test_caption_matches_the_worker_with_missing_parts_and_whitespace(self) -> None:
+        opinion = replace(
+            opinion_for(), case_name="  Fictitious\tName\n v.  Example ",
+            reporter_cites=("3\tFiction   4", "", "  7 Fiction\n8 "), docket="  Fictitious\tDocket\n 1 ",
+        )
+        coordinate = ("fictitious:opinion", hashlib.sha256(b"Fictitious canonical text").hexdigest(), 0, 1)
+        content_hash = hashlib.sha256(b"F").hexdigest()
+        for case in (opinion, replace(opinion, case_name=None), replace(opinion, docket=None)):
+            with self.subTest(has_name=case.case_name is not None, has_docket=case.docket is not None):
+                facts = pool_coordinates.PassageFacts(
+                    coordinate, content_hash, case.case_name, case.reporter_cites, case.docket, case.court, case.decided_date,
+                )
+                self.assertEqual(pool_coordinates.caption_for(facts), lexical.caption_for(case))

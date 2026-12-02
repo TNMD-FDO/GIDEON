@@ -9,6 +9,7 @@ Releases before `v0.2.0` are listed without a link. A hotfix tag has a line
 like any tag. The ten hotfix tags up to `v0.1.1` that had a table row instead
 are in the repository's history at commit f06e83f.
 
+- [v0.4.18](docs/release-notes/v0.4.18.md) — 2026-12-02 — a typed (c) stays as typed; a banner warns of a model under test; Legal case sources are named by surname
 - [v0.4.17](docs/release-notes/v0.4.17.md) — 2026-12-02 — the proposals report counts what Legal users ask that the corpus lacks; Legal answers travel in labelled pieces
 - [v0.4.16](docs/release-notes/v0.4.16.md) — 2026-12-02 — the restore drill puts the indexes back and serves a Legal turn; frozen-evidence turns for the eval alone
 - [v0.4.15](docs/release-notes/v0.4.15.md) — 2026-12-02 — the December 4 tag, a pre-go-live v0.5.0 candidate; Legal says when its search is unavailable, and pages, for the eval alone

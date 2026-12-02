@@ -25,6 +25,7 @@ from test_secrets import (
     answer_pair_command,
     seed_pair,
 )
+from test_servedpins import LOCK_NAME, MODELS_LOCK_TEXT
 
 from gideon.host import (
     backuplock,
@@ -36,6 +37,7 @@ from gideon.host import (
     report,
     rotate,
     secrets,
+    servedpins,
     weights,
 )
 from gideon.host.apply import run_apply
@@ -635,7 +637,8 @@ def base_files(site: Path = EXAMPLE) -> dict[str, str]:
     files = {
         str(ROOT / "host.lock"): (ROOT / "host.lock").read_text(),
         str(ROOT / "images.lock"): (ROOT / "images.lock").read_text(),
-        str(ROOT / "models.lock"): (ROOT / "models.lock").read_text(),
+        str(ROOT / LOCK_NAME): MODELS_LOCK_TEXT,
+        str(servedpins.INSTALL_HOME / LOCK_NAME): MODELS_LOCK_TEXT,
         str(ROOT / "config/egress.yaml"): (ROOT / "config/egress.yaml").read_text(),
         str(ROOT / "courts.yaml"): (ROOT / "courts.yaml").read_text(),
         str(ROOT / "corpus/lockfiles/README.md"): (ROOT / "corpus/lockfiles/README.md").read_text(),

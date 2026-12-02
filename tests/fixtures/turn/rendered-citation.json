@@ -450,6 +450,210 @@
     "blank case name falls back to the citation": {
       "hit": {"case_name": "   "},
       "expected": "   , 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "three given and middle words (reduced)": {
+      "hit": {"case_name": "United States v. Terrence Wayne VanOchten"},
+      "expected": "VanOchten (6th Cir. 2020) [1]"
+    },
+    "second initial with junior suffix (reduced)": {
+      "hit": {"case_name": "United States v. Darell Wm. Craft, Jr."},
+      "expected": "Craft (6th Cir. 2020) [1]"
+    },
+    "fourth generation suffix (reduced)": {
+      "hit": {"case_name": "United States v. William Suggs, IV"},
+      "expected": "Suggs (6th Cir. 2020) [1]"
+    },
+    "surname with junior suffix (suffix dropped)": {
+      "hit": {"case_name": "Burris, Jr."},
+      "expected": "Burris (6th Cir. 2020) [1]"
+    },
+    "two-word surname particle (reduced)": {
+      "hit": {"case_name": "Maria de la Lantern"},
+      "expected": "de la Lantern (6th Cir. 2020) [1]"
+    },
+    "capitalized surname particle (reduced)": {
+      "hit": {"case_name": "Anna Van Beacon"},
+      "expected": "Van Beacon (6th Cir. 2020) [1]"
+    },
+    "surname particle with a period (reduced)": {
+      "hit": {"case_name": "Mary St. Lantern"},
+      "expected": "St. Lantern (6th Cir. 2020) [1]"
+    },
+    "particle word before given and middle names (reduced)": {
+      "hit": {"case_name": "Da Shawn Lee Martin"},
+      "expected": "Martin (6th Cir. 2020) [1]"
+    },
+    "given initial (reduced)": {
+      "hit": {"case_name": "J. Beacon"},
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
+    "middle initial (reduced)": {
+      "hit": {"case_name": "John Q. Beacon"},
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
+    "surname tail (reduced)": {
+      "hit": {"case_name": "John Lantern Bey"},
+      "expected": "Lantern Bey (6th Cir. 2020) [1]"
+    },
+    "given name opposite a state (reduced)": {
+      "hit": {"case_name": "Ohio v. Mary Lantern"},
+      "expected": "Lantern (6th Cir. 2020) [1]"
+    },
+    "unlisted given name (reduced, the United States opposite)": {
+      "hit": {"case_name": "United States v. Fictitious Lantern"},
+      "expected": "Lantern (6th Cir. 2020) [1]"
+    },
+    "opposite a state (no given name)": {
+      "hit": {"case_name": "Ohio v. Fictitious Lantern"},
+      "expected": "Fictitious Lantern (6th Cir. 2020) [1]"
+    },
+    "private first party (no given name)": {
+      "hit": {"case_name": "Fictitious Lantern v. Beacon"},
+      "expected": "Fictitious Lantern (6th Cir. 2020) [1]"
+    },
+    "middle name shaped like a particle (reduced, the United States opposite)": {
+      "hit": {"case_name": "United States v. Hung Van Nguyen"},
+      "expected": "Nguyen (6th Cir. 2020) [1]"
+    },
+    "title before an unlisted given name (reduced, a title first)": {
+      "hit": {"case_name": "Dr. Fictitious Beacon"},
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
+    "alias after a full name (first named, alias)": {
+      "hit": {"case_name": "John Beacon a/k/a Jack Lantern"},
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
+    "parenthesized name (first named, inverted)": {
+      "hit": {"case_name": "John Beacon (Jack)"},
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
+    "role after a full name (first named, comma)": {
+      "hit": {"case_name": "John Beacon, Warden"},
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
+    "given name after the surname (first named, comma)": {
+      "hit": {"case_name": "Beacon, John"},
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
+    "two named people (first named, and)": {
+      "hit": {"case_name": "John Q. Beacon and Mary Lantern"},
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
+    "given name begins with a designator's letters (first named, comma)": {
+      "hit": {"case_name": "Anderson, Sarah"},
+      "expected": "Anderson (6th Cir. 2020) [1]"
+    },
+    "entity word after and (connective)": {
+      "hit": {"case_name": "John Wiley and Sons"},
+      "expected": "John Wiley and Sons (6th Cir. 2020) [1]"
+    },
+    "parenthesized company designator (mark or digit)": {
+      "hit": {"case_name": "John Beacon (LLC)"},
+      "expected": "John Beacon (LLC) (6th Cir. 2020) [1]"
+    },
+    "spaced company designator (comma)": {
+      "hit": {"case_name": "Axis, S. p. A."},
+      "expected": "Axis, S. p. A. (6th Cir. 2020) [1]"
+    },
+    "abbreviated company designator (comma)": {
+      "hit": {"case_name": "John Beacon, S.p.A."},
+      "expected": "John Beacon, S.p.A. (6th Cir. 2020) [1]"
+    },
+    "limited liability company designator (comma)": {
+      "hit": {"case_name": "John Beacon, L.L.C."},
+      "expected": "John Beacon, L.L.C. (6th Cir. 2020) [1]"
+    },
+    "professional company designator (comma)": {
+      "hit": {"case_name": "John Beacon, D.D.S., P.L.L.C."},
+      "expected": "John Beacon, D.D.S., P.L.L.C. (6th Cir. 2020) [1]"
+    },
+    "spaced designator after spaced initials (comma)": {
+      "hit": {"case_name": "John Q. Beacon, M. D., P. C."},
+      "expected": "John Q. Beacon, M. D., P. C. (6th Cir. 2020) [1]"
+    },
+    "company designator after a comma with no space (comma)": {
+      "hit": {"case_name": "John Q. Beacon, D.D.S.,P.L.L.C. v. Lantern AG"},
+      "expected": "John Q. Beacon, D.D.S.,P.L.L.C. (6th Cir. 2020) [1]"
+    },
+    "vessel prefix (entity word)": {
+      "hit": {"case_name": "S.S. Nancy Lantern"},
+      "expected": "S.S. Nancy Lantern (6th Cir. 2020) [1]"
+    },
+    "surname with particles and no given name (surname alone)": {
+      "hit": {"case_name": "De La Lantern"},
+      "expected": "De La Lantern (6th Cir. 2020) [1]"
+    },
+    "ex parte (proceeding)": {
+      "hit": {"case_name": "Ex parte Beacon"},
+      "expected": "Ex parte Beacon (6th Cir. 2020) [1]"
+    },
+    "estate of (proceeding)": {
+      "hit": {"case_name": "Estate of Beacon"},
+      "expected": "Estate of Beacon (6th Cir. 2020) [1]"
+    },
+    "joined by ampersand (ampersand)": {
+      "hit": {"case_name": "Beacon & Lantern"},
+      "expected": "Beacon & Lantern (6th Cir. 2020) [1]"
+    },
+    "entity with an alias (alias)": {
+      "hit": {"case_name": "Beacon Works a/k/a Lantern Works"},
+      "expected": "Beacon Works a/k/a Lantern Works (6th Cir. 2020) [1]"
+    },
+    "digit in the party (mark or digit)": {
+      "hit": {"case_name": "One 1998 Lantern"},
+      "expected": "One 1998 Lantern (6th Cir. 2020) [1]"
+    },
+    "comma before a company designator (comma)": {
+      "hit": {"case_name": "John Beacon, Inc."},
+      "expected": "John Beacon, Inc. (6th Cir. 2020) [1]"
+    },
+    "company designator without a comma (entity word)": {
+      "hit": {"case_name": "John Beacon Inc."},
+      "expected": "John Beacon Inc. (6th Cir. 2020) [1]"
+    },
+    "state in the party (place name)": {
+      "hit": {"case_name": "Ohio Lantern"},
+      "expected": "Ohio Lantern (6th Cir. 2020) [1]"
+    },
+    "non-particle lower-case word (lower-case word)": {
+      "hit": {"case_name": "John deBeacon y Lantern"},
+      "expected": "John deBeacon y Lantern (6th Cir. 2020) [1]"
+    },
+    "word in capitals (capitals)": {
+      "hit": {"case_name": "ABC Lantern"},
+      "expected": "ABC Lantern (6th Cir. 2020) [1]"
+    },
+    "possessive ending (contraction or possessive)": {
+      "hit": {"case_name": "Mary Beacon's"},
+      "expected": "Mary Beacon's (6th Cir. 2020) [1]"
+    },
+    "last word is an initial (abbreviated last word)": {
+      "hit": {"case_name": "John B."},
+      "expected": "John B. (6th Cir. 2020) [1]"
+    },
+    "four words before the surname (long)": {
+      "hit": {"case_name": "John Paul George Ringo Beacon"},
+      "expected": "John Paul George Ringo Beacon (6th Cir. 2020) [1]"
+    },
+    "family name before another surname (family name first)": {
+      "hit": {"case_name": "Garcia Lantern"},
+      "expected": "Garcia Lantern (6th Cir. 2020) [1]"
+    },
+    "family name before given names (family name first)": {
+      "hit": {"case_name": "Wong Kim Beacon"},
+      "expected": "Wong Kim Beacon (6th Cir. 2020) [1]"
+    },
+    "description before the party (descriptive first word)": {
+      "hit": {"case_name": "Red Lantern"},
+      "expected": "Red Lantern (6th Cir. 2020) [1]"
+    },
+    "particle after two names (particle after two names)": {
+      "hit": {"case_name": "Maria Lantern de Beacon"},
+      "expected": "Maria Lantern de Beacon (6th Cir. 2020) [1]"
+    },
+    "unrecognized second name (second name)": {
+      "hit": {"case_name": "John Beacon Mary Lantern"},
+      "expected": "John Beacon Mary Lantern (6th Cir. 2020) [1]"
     }
   },
   "reserved": {

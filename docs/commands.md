@@ -66,7 +66,7 @@ Check the current maintenance window, including its times, whether it has starte
 
 ### gideon announcements sync
 
-Bring the frontend's banner list into agreement with the current maintenance window and any running command's unavailability announcement. A timer runs the command every minute. Run it by hand to refresh the list immediately after a change or restart.
+Bring the frontend's banner list into agreement with the current maintenance window, any running command's unavailability announcement, and any model under test. A timer runs the command every minute. Run it by hand to refresh the list immediately after a change or restart.
 
 **Command.** `gideon announcements sync`.\
 **Steps.** [docs/runbooks/observability.md §1](runbooks/observability.md).

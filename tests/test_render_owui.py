@@ -1,5 +1,6 @@
 """The frontend's rendered artifacts: env, env_file, manifest, and reconcile units."""
 
+import json
 import unittest
 from collections.abc import Mapping
 from copy import deepcopy
@@ -164,6 +165,17 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
     return replace(base, **overrides)  # type: ignore[arg-type]
 
 
+def _frontend_environments() -> dict[str, Mapping[str, str]]:
+    rendered_inputs = inputs()
+    return {
+        "gpu": owui_environment(rendered_inputs),
+        "no-gpu": owui_environment(inputs(no_gpu=True)),
+        "disconnected": owui_environment(rendered_inputs, engine=False),
+        "drill": owui_environment(rendered_inputs, engine=False, store=False),
+        "sibling": owui_environment(rendered_inputs, search=False, directory=False),
+    }
+
+
 class Environment(unittest.TestCase):
     def test_store_settings_apply_on_every_host_independent_of_engine(self) -> None:
         expected = {
@@ -210,19 +222,18 @@ class Environment(unittest.TestCase):
         self.assertNotIn("/api/v1/configs", ALLOWED_ENDPOINTS)
 
     def test_feature_switches_apply_to_every_frontend_environment(self) -> None:
-        rendered_inputs = inputs()
-        environments = {
-            "gpu": owui_environment(rendered_inputs),
-            "no-gpu": owui_environment(inputs(no_gpu=True)),
-            "disconnected": owui_environment(rendered_inputs, engine=False),
-            "drill": owui_environment(rendered_inputs, engine=False, store=False),
-            "sibling": owui_environment(rendered_inputs, search=False, directory=False),
-        }
-        for frontend, environment in environments.items():
+        for frontend, environment in _frontend_environments().items():
             with self.subTest(frontend=frontend):
                 for name in ("ENABLE_NOTES", "ENABLE_CALENDAR", "ENABLE_CHANNELS"):
                     self.assertEqual(environment[name], "false", name)
                 self.assertNotIn("ENABLE_FOLDERS", environment)
+
+    def test_interface_defaults_apply_to_every_frontend_environment(self) -> None:
+        for frontend, environment in _frontend_environments().items():
+            with self.subTest(frontend=frontend):
+                settings = json.loads(environment["DEFAULT_INTERFACE_SETTINGS"])
+                self.assertEqual(settings, {"richTextInput": False})
+                self.assertIs(settings["richTextInput"], False)
 
     def test_the_identity_and_policy_env_is_the_spec_verbatim(self) -> None:
         env = owui_environment(inputs())
@@ -1060,6 +1071,10 @@ class ComposeShape(unittest.TestCase):
         rendered = render_all(inputs())
         compose = yaml.safe_load(rendered.by_path["compose.yaml"].content)
         frontend = compose["services"]["open-webui"]
+        self.assertEqual(
+            json.loads(frontend["environment"]["DEFAULT_INTERFACE_SETTINGS"]),
+            {"richTextInput": False},
+        )
         self.assertEqual(frontend["depends_on"], {"postgres": {"condition": "service_healthy"}})
         self.assertEqual(frontend["env_file"], [{"path": "/etc/gideon/rendered/open-webui/env", "format": "raw"}])
         self.assertIn("/data/bulk/openwebui:/app/backend/data", frontend["volumes"])
@@ -1173,12 +1188,17 @@ class ComposeShape(unittest.TestCase):
         self.assertEqual(postgres["shm_size"], POSTGRES_SHM_SIZE_BYTES)
 
         frontend = cast(Mapping[str, object], services[OpenWebuiService.name])
+        environment = cast(Mapping[str, str], frontend["environment"])
         self.assertEqual(
-            frontend["environment"],
+            environment,
             {
                 **owui_environment(rendered_inputs, engine=False, store=False),
                 "WEBUI_URL": f"http://127.0.0.1:{DRILL_PORT}",
             },
+        )
+        self.assertEqual(
+            json.loads(environment["DEFAULT_INTERFACE_SETTINGS"]),
+            {"richTextInput": False},
         )
         self.assertEqual(frontend["ports"], [f"127.0.0.1:{DRILL_PORT}:8080"])
         self.assertEqual(

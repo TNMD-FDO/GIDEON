@@ -29,6 +29,7 @@ SHARED_TURN_SOURCES = (
     "gideon/turn/generator.py", "gideon/turn/research.py", "gideon/turn/history.py", "gideon/turn/finalset.py",
     "gideon/turn/measures.py",
     "gideon/turn/notice.py", "gideon/turn/plan.py", "gideon/turn/citation.py", "gideon/turn/scope.py",
+    "gideon/turn/partynames.py",
     "gideon/turn/hold.py", "gideon/turn/kinds.py", "gideon/turn/pincite.py", "gideon/turn/quotes.py",
     "gideon/turn/freeform.py", "gideon/turn/details.py",
     "gideon/extraction/__init__.py", "gideon/extraction/contract.py", "gideon/extraction/grammar.py",

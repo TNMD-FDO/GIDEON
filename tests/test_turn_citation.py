@@ -172,6 +172,65 @@ class RenderedCitation(unittest.TestCase):
         self.assertNotIn(flagged.risk.name, repr(flagged.risk))
 
 
+class SourceParty(unittest.TestCase):
+    """Case parties and the surname forms a source name writes."""
+
+    def test_reading_words_are_closed_and_reachable(self) -> None:
+        unlisted_name = "Fictitious Lantern"
+        cases = {
+            "proceeding": ("In re Beacon", False, None),
+            "ampersand": ("Beacon & Lantern", False, None),
+            "alias": ("Beacon Works a/k/a Lantern Works", False, None),
+            "mark or digit": ("One 1998 Lantern", False, None),
+            "comma": ("John Beacon, Inc.", False, None),
+            "connective": ("Beacon of Lantern", False, None),
+            "entity word": ("Beacon Works", False, None),
+            "place name": ("Ohio Lantern", False, None),
+            "lower-case word": ("John deBeacon", False, None),
+            "capitals": ("ABC Lantern", False, None),
+            "contraction or possessive": ("Mary Beacon's", False, None),
+            "abbreviated last word": ("John B.", False, None),
+            "long": ("John Paul George Ringo Beacon", False, None),
+            "family name first": ("Garcia Lantern", False, None),
+            "descriptive first word": ("Red Lantern", False, None),
+            "particle after two names": ("Maria Lantern de Beacon", False, None),
+            "second name": ("John Beacon Mary Lantern", False, None),
+            "no given name": (unlisted_name, False, None),
+            "one word": ("Beacon", False, None),
+            "surname alone": ("De La Lantern", False, None),
+            "reduced": ("John Q. Beacon", False, "Beacon"),
+            "suffix dropped": ("Beacon, Jr.", False, "Beacon"),
+            "reduced, a title first": ("Dr. Fictitious Beacon", False, "Beacon"),
+            "reduced, the United States opposite": (unlisted_name, True, "Lantern"),
+            "first named, alias": ("John Beacon a/k/a Jack Lantern", False, "Beacon"),
+            "first named, inverted": ("John Beacon (Jack)", False, "Beacon"),
+            "first named, comma": ("Beacon, John", False, "Beacon"),
+            "first named, and": ("John Beacon and Mary Lantern", False, "Beacon"),
+        }
+        self.assertEqual(citation.PARTY_READINGS, tuple(cases))
+        for reason, (party, united_states, shown) in cases.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(citation.read_party(party, united_states), (shown or party, reason))
+
+    def test_source_party_selects_the_party_and_applies_federal_evidence(self) -> None:
+        for caption, shown in (
+            ("The UNITED  STATES of America v.  Fictitious Lantern  ", "Lantern"),
+            ("Ohio v. Fictitious Lantern", "Fictitious Lantern"),
+            ("Fictitious Lantern v. United States", "Fictitious Lantern"),
+            ("Ohio v. Mary Lantern", "Lantern"),
+            ("Mary Lantern v. Beacon", "Lantern"),
+        ):
+            with self.subTest(caption=caption):
+                self.assertEqual(citation.source_party(caption), shown)
+
+    def test_empty_or_blank_parties_are_read_without_raising(self) -> None:
+        for party in ("", " \t\n "):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (party, "one word"))
+                self.assertEqual(citation.read_party(party, True), (party, "one word"))
+                self.assertEqual(citation.source_party(party), "")
+
+
 def fictitious_hit() -> citation.CitationHit:
     return citation.CitationHit(
         number=1, chunk_id="fictitious-majority", doc_id="fictitious-harbor", case_name="Fictitious Harbor v. Beacon",
