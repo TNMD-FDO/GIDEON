@@ -10,7 +10,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import yaml  # type: ignore[import-untyped]
-from regenerate_render_fixtures import fixture_lockfile_courts
+from regenerate_render_fixtures import fixture_lockfile_inputs
 from test_render import render_templates, trial_inputs
 from test_secrets import FakeHost
 
@@ -869,23 +869,24 @@ class Compose(unittest.TestCase):
             after_labels[CI_INSTRUCTION_DIGEST_LABEL],
         )
 
-    def test_lockfile_change_moves_only_the_api_court_file_digest_label(self) -> None:
-        lockfiles = fixture_lockfile_courts()
-        original = inputs(lockfile_courts=lockfiles)
+    def test_lockfile_date_change_moves_only_the_api_court_file_digest_label(self) -> None:
+        lockfiles, case_law_dates = fixture_lockfile_inputs()
+        original = inputs(lockfile_courts=lockfiles, lockfile_case_law_dates=case_law_dates)
         court_map = original.courts
         assert court_map is not None
-        removed = next(iter(lockfiles))
-        remaining = {label: ids for label, ids in lockfiles.items() if label != removed}
-        moved = replace(original, lockfile_courts=remaining)
+        changed = next(iter(lockfiles))
+        moved_dates = {**case_law_dates, changed: "2099-01-01"}
+        self.assertNotEqual(case_law_dates[changed], moved_dates[changed])
+        moved = replace(original, lockfile_case_law_dates=moved_dates)
 
         before = ci_compose_document(original)
         services = mapping(before["services"])
         api = mapping(services[API_SERVICE_NAME])
         labels = mapping(api["labels"])
-        after_digest = hashlib.sha256(api_courts_text(court_map, remaining).encode("utf-8")).hexdigest()
+        after_digest = hashlib.sha256(api_courts_text(court_map, lockfiles, moved_dates).encode("utf-8")).hexdigest()
         self.assertEqual(
             labels[CI_COURTS_DIGEST_LABEL],
-            hashlib.sha256(api_courts_text(court_map, lockfiles).encode("utf-8")).hexdigest(),
+            hashlib.sha256(api_courts_text(court_map, lockfiles, case_law_dates).encode("utf-8")).hexdigest(),
         )
         self.assertNotEqual(labels[CI_COURTS_DIGEST_LABEL], after_digest)
         self.assertEqual(ci_compose_document(moved), {

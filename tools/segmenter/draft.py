@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import subprocess
 import sys
 import time
 from collections import Counter
@@ -13,12 +12,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, TextIO, cast
 
-from gideon.evaluation import evalset, record, sampling, segmenter_draft
-from gideon.host import backuplock, cas, report, stack
+from gideon.evaluation import evalset, sampling, segmenter_draft
+from gideon.host import backuplock, cas
 from gideon.host.render.worker import SECTION_TYPES
 from gideon.host.report import Problem
 from gideon.host.sysio import PathLike, RealHost
-from tools import kits
+from tools import kits, recordread
 from tools.kits import DraftError, DraftHost, check_output, original_link
 from tools.segmenter import manifest
 
@@ -77,22 +76,11 @@ def _selected(set_root: Path, requested: Sequence[str]) -> tuple[evalset.LoadedS
 def _documents(io: DraftHost, rendered_dir: PathLike, opinion_ids: Sequence[int]) -> Mapping[int, ReadyDocument]:
     ids = json.dumps(sorted(set(opinion_ids)))
     sql = f"\\set opinion_ids '{ids}'\n{DOCUMENTS_SQL}"
-    fix = f"Run {report.command('apply')}, then {stack.logs_fix(rendered_dir, record.POSTGRES_SERVICE)} and retry."
-    try:
-        result = io.run(record.reader_argv(rendered_dir), input=sql)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise DraftError("resolve", "record read could not run", fix) from error
-    if result.returncode != 0:
-        raise DraftError("resolve", f"record read exited {result.returncode}", fix)
-    try:
-        value = json.loads(result.stdout)
-    except ValueError as error:
-        raise DraftError("resolve", "record reply is not JSON", fix) from error
-    if not isinstance(value, list):
-        raise DraftError("resolve", "record reply is not a list", fix)
+    rows = recordread.read_rows(io, rendered_dir, "resolve", sql)
+    fix = recordread.record_fix(rendered_dir)
     documents: dict[int, ReadyDocument] = {}
     requested = set(opinion_ids)
-    for row in value:
+    for row in rows:
         if not isinstance(row, dict) or set(row) != {"opinion_id", "doc_id", "text_source", "canonical_sha256", "reporter_cites"}:
             raise DraftError("resolve", "record reply has invalid document fields", fix)
         opinion_id, doc_id, source, sha256, cites = (

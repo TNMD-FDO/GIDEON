@@ -1,0 +1,701 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "equivalent spelling and unit",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious permit lasted 14 months."}
+      ],
+      "line": "The fictitious wait lasted fourteen months [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [27, 42], "run_start": 43, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "two unmatched figures give one number failure",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious sentence was ten years."}
+      ],
+      "line": "The fictitious sentence was 120 months and the delay was 14 days [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [28, 38], "run_start": 65, "tags": [1], "verdict": "unmatched"}, {"type": "number", "span": [57, 64], "run_start": 65, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 2, "unmatched_number": 2, "sentences_number": 1}
+    },
+    {
+      "name": "a figure paired with the wrong tag is unmatched",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious keeper waited fourteen days."},
+        {"number": 2, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious wait lasted 14 days [SRC:2], and the lamp stayed lit [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [27, 34], "run_start": 35, "tags": [2], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "swapping the tags gives the figure its passage",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious keeper waited fourteen days."},
+        {"number": 2, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious wait lasted 14 days [SRC:1], and the lamp stayed lit [SRC:2].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [27, 34], "run_start": 35, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "a figure past the final tag takes the last run",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious keeper waited fourteen days."},
+        {"number": 2, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious lamp stayed lit [SRC:2] and the watch ended [SRC:1] after 14 days.",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [73, 80], "run_start": 59, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "adjacent tags are opaque and both hits lend figures",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."},
+        {"number": 71, "passage": "The fictitious file number was 383."}
+      ],
+      "line": "The fictitious file was labelled 383[SRC:1][SRC:71].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [33, 36], "run_start": 36, "tags": [1, 71], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "user support is counted after passage support",
+      "users": [
+        {"text": "I waited 14 days while the fictitious lamp flashed 729 times."}
+      ],
+      "hits": [
+        {"number": 1, "passage": "The fictitious keeper waited fourteen days."}
+      ],
+      "line": "The fictitious wait was 14 days and the lamp flashed 729 times [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [24, 31], "run_start": 63, "tags": [1], "verdict": "passage_or_record"}, {"type": "number", "span": [53, 56], "run_start": 63, "tags": [1], "verdict": "user"}], "failures": {}}
+      ],
+      "tally": {"read": 2, "matched": 2, "user_held": 1}
+    },
+    {
+      "name": "a passed quotation exempts its figure",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious beacon stayed lit for 87 days"}
+      ],
+      "line": "The register reads “The fictitious beacon stayed lit for 87 days” [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [], "failures": {}}
+      ],
+      "tally": {}
+    },
+    {
+      "name": "a failed quotation exempts its figure",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The register reads “The fictitious beacon stayed lit for 87 days” [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [], "failures": {"quote_verbatim": ["not_in_passage"]}}
+      ],
+      "tally": {}
+    },
+    {
+      "name": "an unjudged quotation leaves a figure without a verdict",
+      "users": [
+        {"text": "The fictitious watch lasted 87 days."}
+      ],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The register reads “The fictitious beacon stayed lit for 87 days” [SRC:98].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [57, 64], "run_start": 66, "tags": [98], "verdict": null}], "failures": {"tag_resolution": ["outside_final_set"]}}
+      ],
+      "tally": {"read": 1}
+    },
+    {
+      "name": "a run of failed tags cannot lend a figure",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The mark on the fictitious crate was 291 [SRC:96][SRC:?].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [37, 40], "run_start": 41, "tags": [96, null], "verdict": null}], "failures": {"tag_resolution": ["outside_final_set", "malformed"]}}
+      ],
+      "tally": {"read": 1}
+    },
+    {
+      "name": "a carried quotation does not hide a figure in the next sentence",
+      "users": [
+        {"text": "The fictitious lantern failed."}
+      ],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The keeper wrote “The fictitious lantern failed.\nThe fictitious wait lasted 683 days [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [], "failures": {}},
+        {"figures": [{"type": "number", "span": [27, 35], "run_start": 36, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}, "quote_start": true}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "case names exact objects and shielded citations claim their figures",
+      "users": [
+        {"text": "My fictitious example cites 999 F.3d 246.", "findings": [{"text": "999 F.3d 246", "form": "full"}]}
+      ],
+      "hits": [
+        {"number": 1, "passage": "The fictitious filing invokes Rule 987.", "case_name": "Fictitious Beacon Route 417"}
+      ],
+      "line": "Fictitious Beacon Route 417 controls under Rule 987 while citing 999 F.3d 246 [SRC:1].",
+      "answer_findings": [
+        {"text": "999 F.3d 246", "form": "full"}
+      ],
+      "sentences": [
+        {"figures": [], "failures": {}}
+      ],
+      "tally": {}
+    },
+    {
+      "name": "a figure beside an exact object is still read",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious filing invokes Rule 987."}
+      ],
+      "line": "The fictitious delay was 14 days under Rule 987 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [25, 32], "run_start": 48, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "reporter cite in a passage does not lend a figure",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "See 999 F.3d 246.", "findings": [{"text": "999 F.3d 246", "form": "full"}]}
+      ],
+      "line": "The fictitious crate's marking was 246 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [35, 38], "run_start": 39, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "Id. cite in a passage does not lend a figure",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "See Id. at 250.", "findings": [{"text": "Id. at 250", "form": "id"}]}
+      ],
+      "line": "The fictitious crate's marking was 250 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [35, 38], "run_start": 39, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "name and pin in a passage does not lend a figure",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "See *Lantern* at 252."}
+      ],
+      "line": "The fictitious crate's marking was 252 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [35, 38], "run_start": 39, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "pin beyond the finder span in a passage does not lend a figure",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "See 999 F.3d 246, 398–400 for the fictitious rule.", "findings": [{"text": "999 F.3d 246", "form": "full"}]}
+      ],
+      "line": "The fictitious crate's marking was 400 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [35, 38], "run_start": 39, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "reporter cite in a user does not lend a figure",
+      "users": [
+        {"text": "See 999 F.3d 246.", "findings": [{"text": "999 F.3d 246", "form": "full"}]}
+      ],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious crate's marking was 246 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [35, 38], "run_start": 39, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "Id. cite in a user does not lend a figure",
+      "users": [
+        {"text": "See Id. at 250.", "findings": [{"text": "Id. at 250", "form": "id"}]}
+      ],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious crate's marking was 250 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [35, 38], "run_start": 39, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "name and pin in a user does not lend a figure",
+      "users": [
+        {"text": "See *Lantern* at 252."}
+      ],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious crate's marking was 252 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [35, 38], "run_start": 39, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "pin beyond the finder span in a user does not lend a figure",
+      "users": [
+        {"text": "See 999 F.3d 246, 398–400 for the fictitious rule.", "findings": [{"text": "999 F.3d 246", "form": "full"}]}
+      ],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious crate's marking was 400 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [35, 38], "run_start": 39, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "a user statute does not lend its section as a figure",
+      "users": [
+        {"text": "The fictitious question cites 18 U.S.C. § 9237."}
+      ],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious marking was 9237 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [27, 31], "run_start": 32, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "a duration directly after a reporter cite lends its figure",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "See 999 F.3d 246, 14 days remained.", "findings": [{"text": "999 F.3d 246", "form": "full"}]}
+      ],
+      "line": "The fictitious wait lasted 14 days [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [27, 34], "run_start": 35, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "an untagged number belongs to the kind rule",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious wait lasted 111 days.",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [], "failures": {"analysis_rule": ["figure"]}}
+      ],
+      "tally": {}
+    },
+    {
+      "name": "a date unsupported by the passage is held",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious permit was filed Monday."}
+      ],
+      "line": "The fictitious permit was filed April 23, 2097 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "date", "span": [32, 46], "run_start": 47, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["date"]}}
+      ],
+      "tally": {"read": 1, "unmatched_date": 1, "sentences_date": 1}
+    },
+    {
+      "name": "a year in a citation parenthetical supports a stated year",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "See 999 F.3d 246 (D. Del. 2097).", "findings": [{"text": "999 F.3d 246", "form": "full"}]}
+      ],
+      "line": "The fictitious permit was filed in 2097 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "date", "span": [35, 39], "run_start": 40, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "a duration cannot support a clock time",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious beacon stayed lit for nine hours and five minutes."}
+      ],
+      "line": "The fictitious beacon went dark at 21:05 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "time", "span": [35, 40], "run_start": 41, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["time"]}}
+      ],
+      "tally": {"read": 1, "unmatched_time": 1, "sentences_time": 1}
+    },
+    {
+      "name": "a clock form can be supported by its number reading",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious lantern ran for 2,105 hours."}
+      ],
+      "line": "The fictitious lantern ran for 2105 hours [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "time", "span": [31, 41], "run_start": 42, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "noon matches a stated clock time",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious beacon was lit at 12:00 p.m."}
+      ],
+      "line": "The fictitious beacon was lit at noon [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "time", "span": [33, 37], "run_start": 38, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "noon is held when the passage has no clock time",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious beacon was lit at noon [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "time", "span": [33, 37], "run_start": 38, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["time"]}}
+      ],
+      "tally": {"read": 1, "unmatched_time": 1, "sentences_time": 1}
+    },
+    {
+      "name": "midnight matches a stated clock time",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious beacon went dark at 00:00."}
+      ],
+      "line": "The fictitious beacon went dark at midnight [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "time", "span": [35, 43], "run_start": 44, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "midnight is held when the passage has no clock time",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious beacon went dark at midnight [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "time", "span": [35, 43], "run_start": 44, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["time"]}}
+      ],
+      "tally": {"read": 1, "unmatched_time": 1, "sentences_time": 1}
+    },
+    {
+      "name": "a scaled amount matches the same currency and value",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious lighthouse cost USD 1,500,000."}
+      ],
+      "line": "The fictitious lighthouse cost $1.5 million [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "amount", "span": [31, 43], "run_start": 44, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "a rounded amount is held",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious lighthouse cost $1,499,999."}
+      ],
+      "line": "The fictitious lighthouse cost $1.5 million [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "amount", "span": [31, 43], "run_start": 44, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["amount"]}}
+      ],
+      "tally": {"read": 1, "unmatched_amount": 1, "sentences_amount": 1}
+    },
+    {
+      "name": "precision matching also reads the user's values",
+      "users": [
+        {"text": "I saw the fictitious beacon on April 23, 2097 at 9:05 p.m."}
+      ],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious keeper remembers April 23 at 21:05 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "date", "span": [32, 40], "run_start": 50, "tags": [1], "verdict": "user"}, {"type": "time", "span": [44, 49], "run_start": 50, "tags": [1], "verdict": "user"}], "failures": {}}
+      ],
+      "tally": {"read": 2, "matched": 2, "user_held": 2}
+    },
+    {
+      "name": "one sentence can fail under each of its unmatched types",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lantern."}
+      ],
+      "line": "The fictitious filing was on April 23, 2097 at 21:05 with a $900 fee [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "date", "span": [29, 43], "run_start": 69, "tags": [1], "verdict": "unmatched"}, {"type": "time", "span": [47, 52], "run_start": 69, "tags": [1], "verdict": "unmatched"}, {"type": "amount", "span": [60, 64], "run_start": 69, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["date", "time", "amount"]}}
+      ],
+      "tally": {"read": 3, "unmatched_date": 1, "sentences_date": 1, "unmatched_time": 1, "sentences_time": 1, "unmatched_amount": 1, "sentences_amount": 1}
+    },
+    {
+      "name": "the hit record supplies its year",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the permit.", "record": {"decided_date": "2097-04-23"}}
+      ],
+      "line": "The fictitious permit was filed in 2097 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "date", "span": [35, 39], "run_start": 40, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "the hit record supplies its exact date",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the permit.", "record": {"decided_date": "2097-04-23"}}
+      ],
+      "line": "The fictitious permit was filed on April 23, 2097 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "date", "span": [35, 49], "run_start": 50, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "the hit record supplies the risk signal year",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the permit.", "record": {"risk_year": 2098}}
+      ],
+      "line": "The fictitious permit was overruled in 2098 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "date", "span": [39, 43], "run_start": 44, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "a record without an exact date cannot lend one",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the permit.", "record": {"decided_date": null}}
+      ],
+      "line": "The fictitious permit was filed in 2097 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "date", "span": [35, 39], "run_start": 40, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["date"]}}
+      ],
+      "tally": {"read": 1, "unmatched_date": 1, "sentences_date": 1}
+    },
+    {
+      "name": "a tagged statement can repeat the user's figure in another form",
+      "users": [{"text": "My fictitious permit took 14 months."}],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the permit."}
+      ],
+      "line": "The fictitious permit took fourteen months [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [27, 42], "run_start": 43, "tags": [1], "verdict": "user"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1, "user_held": 1}
+    },
+    {
+      "name": "the passage supplies a whole name in another case",
+      "users": [],
+      "hits": [{"number": 1, "passage": "The fictitious register lists rowan finch."}],
+      "line": "The fictitious clerk spoke to Rowan Finch [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"names_read": 1}
+    },
+    {
+      "name": "the record supplies the name of its section author",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the filing.",
+         "record": {"section_type": "dissent", "section_author": "rowan finch"}}
+      ],
+      "line": "The dissent by Judge Rowan Finch described the filing [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"names_read": 1}
+    },
+    {
+      "name": "the user supplies a whole name",
+      "users": [{"text": "My fictional example mentions rowan   finch."}],
+      "hits": [{"number": 1, "passage": "The fictitious register describes the filing."}],
+      "line": "The fictitious clerk spoke to Rowan Finch [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"names_read": 1}
+    },
+    {
+      "name": "a longer token and a different hit do not supply the name",
+      "users": [{"text": "My fictitious example mentions rowan finchton."}],
+      "hits": [
+        {"number": 1, "passage": "The register lists rowan finchton."},
+        {"number": 2, "passage": "The register lists rowan finch."}
+      ],
+      "line": "The clerk spoke to Rowan Finch [SRC:1] and filed the note [SRC:2].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"names_read": 1, "names_unmatched": 1, "sentences_unmatched_name": 1}
+    },
+    {
+      "name": "a solitary first word and calendar and role words are skipped",
+      "users": [],
+      "hits": [{"number": 1, "passage": "The fictitious record describes the filing."}],
+      "line": "Harbor was the heading on Monday when the Court heard the Defendant in October [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {}
+    },
+    {
+      "name": "names within a quotation, reporter cite, or case caption are skipped",
+      "users": [{"text": "My example cites 999 U.S. 42.", "findings": [{"text": "999 U.S. 42", "form": "full"}]}],
+      "hits": [
+        {"number": 1, "passage": "The clerk mentioned Rowan Finch.",
+         "case_name": "Luminous Harbor"}
+      ],
+      "line": "The clerk wrote “Rowan Finch” and cited Maple v. Lantern, 999 U.S. 42, in Luminous Harbor [SRC:1].",
+      "answer_findings": [{"text": "999 U.S. 42", "form": "full"}],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {}
+    },
+    {
+      "name": "a passage numeral supplies the bare number word's value",
+      "users": [],
+      "hits": [{"number": 1, "passage": "The fictitious clerk recorded 3 lanterns."}],
+      "line": "The fictitious clerk recorded three lanterns [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"number_words_read": 1}
+    },
+    {
+      "name": "the user alone supplies the bare number word",
+      "users": [{"text": "My fictitious register lists 3 lanterns."}],
+      "hits": [{"number": 1, "passage": "The fictitious register describes the lanterns."}],
+      "line": "The fictitious clerk recorded three lanterns [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"number_words_read": 1, "number_words_passages_lack": 1}
+    },
+    {
+      "name": "a footnote label supplies the value only in the record",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lanterns.",
+         "record": {"section_type": "footnote", "footnote_label": "3"}}
+      ],
+      "line": "The fictitious clerk recorded three lanterns [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"number_words_read": 1, "number_words_passages_lack": 1}
+    },
+    {
+      "name": "a number word absent from its run and the user is counted",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register describes the lanterns."},
+        {"number": 2, "passage": "The fictitious clerk recorded 3 lanterns."}
+      ],
+      "line": "The fictitious clerk recorded three lanterns [SRC:1] and filed the note [SRC:2].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"number_words_read": 1, "number_words_passages_lack": 1, "number_words_all_sources_lack": 1}
+    },
+    {
+      "name": "one is skipped",
+      "users": [],
+      "hits": [{"number": 1, "passage": "The fictitious register describes the lantern."}],
+      "line": "The fictitious clerk recorded one lantern [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {}
+    },
+    {
+      "name": "an untagged sentence has neither measure",
+      "users": [],
+      "hits": [],
+      "line": "The fictitious Rowan Finch recorded three lanterns.",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {}
+    }
+  ]
+}

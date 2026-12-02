@@ -9,7 +9,20 @@ from typing import Final, Literal, Protocol
 
 from gideon.extraction.contract import ExactObject, ObjectType
 from gideon.extraction.grammar import extract
-from gideon.turn.citation import CitationHit, Piece, ResolvedTag, TextPiece, short_name
+from gideon.turn.citation import (
+    CitationHit,
+    Piece,
+    ResolvedTag,
+    TextPiece,
+    short_name,
+    shown_section_attribution,
+)
+from gideon.turn.details import (
+    NAME_WORD,
+    DetailEvidence,
+    RecordFacts,
+    build_detail_evidence,
+)
 from gideon.turn.history import CitationFinding, citation_end
 from gideon.turn.kinds import UserDetails, citation_form, fold_detail
 from gideon.turn.notice import UNPINCITEABLE_LINE
@@ -34,8 +47,10 @@ type _PassageObject = tuple[ObjectType, str]
 _OPAQUE_TAG = "\0"
 _BARE_MARKER = re.compile(r"\[[0-9]+\]")
 _RENDERED_LINE = re.compile(re.escape(UNPINCITEABLE_LINE))
-_AMBIGUOUS_SUFFIX = re.compile(r"\s*(?:,\s*(?:at\s+)?|at\s+)\*{0,2}[0-9]+(?!\w)", re.IGNORECASE)
-_NAME_WORD = r"[A-ZÀ-ÖØ-Þ][\w'’&-]*(?:\.[A-ZÀ-ÖØ-Þ][\w'’&-]*)*"
+_PIN_RANGE = r"\s*[-–—]\s*[0-9]+"
+_AMBIGUOUS_SUFFIX = re.compile(
+    rf"\s*(?:,\s*(?:at\s+)?|at\s+)\*{{0,2}}[0-9]+(?!\w)(?:{_PIN_RANGE}(?!\w))?", re.IGNORECASE,
+)
 _NAME_LEADS = r"see|compare|cf|under|in|but|and|contrast|consider|citing|following|apply|note|recall|the"
 # An emphasis run is no star page: a star before a page number stays in the form.
 _EMPHASIS = re.compile(r"[*_]+(?![*_]*[0-9])")
@@ -43,8 +58,8 @@ _EMPHASIS = re.compile(r"[*_]+(?![*_]*[0-9])")
 _IDENTIFIER_CONTINUES = r"(?:\w|[.\-–]\w)"
 # Markdown emphasis may wrap the party name, as in *Smith* at 250.
 _NAME_AND_PIN = re.compile(
-    rf"(?<![\w.'’*-])[*_]{{0,3}}(?!(?i:{_NAME_LEADS})\b)(?P<name>{_NAME_WORD}(?:\s+{_NAME_WORD}){{0,3}})[*_]{{0,3}}"
-    r"(?:\s*,\s*|\s+)(?i:at)\s+\*{0,2}[0-9]+(?:\s*[-–—]\s*[0-9]+)?(?!\w)"
+    rf"(?<![\w.'’*-])[*_]{{0,3}}(?!(?i:{_NAME_LEADS})\b)(?P<name>{NAME_WORD}(?:\s+{NAME_WORD}){{0,3}})[*_]{{0,3}}"
+    rf"(?:\s*,\s*|\s+)(?i:at)\s+\*{{0,2}}[0-9]+(?:{_PIN_RANGE})?(?!\w)"
 )
 _CALENDAR_NAME = re.compile(
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|"
@@ -97,12 +112,13 @@ class NestedCase:
 
 @dataclass(frozen=True, slots=True)
 class CitationEvidence:
-    """The user and passage evidence for the turn's citation checks."""
+    """Citation and detail evidence read from the user's messages and the passages."""
 
     user_forms: frozenset[_UserForm] = field(repr=False)
     user_details: UserDetails = field(repr=False)
     passages: Mapping[int, PassageEvidence] = field(repr=False)
     nested_cases: tuple[NestedCase, ...] = field(repr=False)
+    detail_evidence: DetailEvidence = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +177,26 @@ def _ordered_findings(text: str, findings: Sequence[FinderResult]) -> list[Finde
     )
 
 
-def _case_candidates(text: str, spans: Sequence[FinderResult]) -> Iterable[_Candidate]:
+def _source_case_end(text: str, found_end: int, end: int, limit: int) -> int:
+    # Recheck a reported pin as well as an ambiguous suffix. The finder can
+    # report a prose figure after the citation's comma as its first pin page.
+    cursor = end
+    if found_end < end:
+        if _AMBIGUOUS_SUFFIX.match(text, found_end, limit):
+            cursor = found_end
+        elif _NON_PIN_SUFFIX.match(text, end, limit):
+            return found_end
+    while suffix := _AMBIGUOUS_SUFFIX.match(text, cursor, limit):
+        unit_start = suffix.end()
+        if text.startswith("-", unit_start, limit):
+            unit_start += 1
+        if _NON_PIN_SUFFIX.match(text, unit_start, limit):
+            return cursor
+        cursor = suffix.end()
+    return max(end, cursor)
+
+
+def _case_candidates(text: str, spans: Sequence[FinderResult], *, source: bool = False) -> Iterable[_Candidate]:
     # A tag ends a citation's page run as the bracket it was typed with does; offsets are unchanged.
     bounded = text.replace(_OPAQUE_TAG, "[")
     covered: list[_Span] = [(found.start, found.end) for found in spans]
@@ -182,7 +217,10 @@ def _case_candidates(text: str, spans: Sequence[FinderResult]) -> Iterable[_Cand
         elif found.form in ("short", "reference"):
             form = _short_fold(text[found.start:end])
         covered.append((found.start, end))
-        yield _Candidate(reason, found.start, end, form, bool(_AMBIGUOUS_SUFFIX.match(bounded, end, limit)))
+        ambiguous = bool(_AMBIGUOUS_SUFFIX.match(bounded, end, limit))
+        if source:
+            end = _source_case_end(bounded, found.end, end, limit)
+        yield _Candidate(reason, found.start, end, form, ambiguous)
 
     for match in _NAME_AND_PIN.finditer(text):
         start, end = match.span()
@@ -192,7 +230,23 @@ def _case_candidates(text: str, spans: Sequence[FinderResult]) -> Iterable[_Cand
             or any(start < covered_end and covered_start < end for covered_start, covered_end in covered)
         ):
             continue
-        yield _Candidate("short_form", start, end, _short_fold(match[0]), bool(_AMBIGUOUS_SUFFIX.match(bounded, end)))
+        ambiguous = bool(_AMBIGUOUS_SUFFIX.match(bounded, end))
+        if source:
+            end = _source_case_end(bounded, end, end, len(text))
+        yield _Candidate("short_form", start, end, _short_fold(match[0]), ambiguous)
+
+
+def _source_spans(spans: Sequence[FinderResult], cases: Iterable[_Candidate]) -> tuple[_Span, ...]:
+    excluded = {(case.start, case.end) for case in cases}
+    excluded.update((found.start, found.end) for found in spans if found.form == "full" and found.kind in ("law", "journal"))
+    return tuple(sorted(excluded))
+
+
+def citation_spans(text: str, findings: Sequence[FinderResult]) -> tuple[_Span, ...]:
+    """Return source citation spans, including page runs and name-and-pin references."""
+
+    spans = _ordered_findings(text, findings)
+    return _source_spans(spans, _case_candidates(text, spans, source=True))
 
 
 def _authority_candidates(
@@ -252,20 +306,42 @@ def _nested_cases(
 def build_citation_evidence(
     messages: Iterable[tuple[str, Sequence[FinderResult]]], user_details: UserDetails,
     *, hits: Sequence[tuple[CitationHit, Sequence[CitedCase]]] = (),
+    passage_findings: Mapping[int, Sequence[FinderResult]] | None = None,
 ) -> CitationEvidence:
-    """Keep the user's citation forms and the evidence read from the final passages."""
+    """Read citation evidence and the figures outside citations in each source."""
 
-    forms = frozenset(
-        candidate.user_form
-        for text, findings in messages
-        for candidate in _case_candidates(text, _ordered_findings(text, findings))
-        if candidate.user_form is not None and not candidate.ambiguous_suffix
+    forms: set[_UserForm] = set()
+    message_sources = []
+    for text, findings in messages:
+        spans = _ordered_findings(text, findings)
+        cases = tuple(_case_candidates(text, spans, source=True))
+        forms.update(case.user_form for case in cases if case.user_form is not None and not case.ambiguous_suffix)
+        excluded = (*_source_spans(spans, cases), *((obj.start, obj.end) for obj in extract(text)))
+        message_sources.append((text, excluded))
+
+    findings_by_hit = passage_findings or {}
+    passages = {}
+    passage_sources = {}
+    record_sources = {}
+    for hit, _ in hits:
+        footnote, author = shown_section_attribution(hit)
+        record_sources[hit.number] = RecordFacts(
+            decided_date=hit.decided_date, case_name=hit.case_name, court_form=hit.court_form,
+            footnote_label=footnote, section_author=author, risk_year=None if hit.risk is None else hit.risk.year,
+        )
+        if hit.span is None:
+            continue
+        text = hit.span.text
+        objects = extract(text)
+        passages[hit.number] = PassageEvidence(frozenset(map(_passage_object, objects)), fold_detail(text))
+        excluded = (*citation_spans(text, findings_by_hit.get(hit.number, ())), *((obj.start, obj.end) for obj in objects))
+        passage_sources[hit.number] = (text, excluded)
+
+    detail_evidence = build_detail_evidence(passage_sources, message_sources, records=record_sources)
+    user_details = replace(user_details, values=detail_evidence.user_values)
+    return CitationEvidence(
+        frozenset(forms), user_details, MappingProxyType(passages), _nested_cases(hits, user_details), detail_evidence,
     )
-    passages = {
-        hit.number: PassageEvidence(frozenset(_passage_object(obj) for obj in extract(hit.span.text)), fold_detail(hit.span.text))
-        for hit, _ in hits if hit.span is not None
-    }
-    return CitationEvidence(forms, user_details, MappingProxyType(passages), _nested_cases(hits, user_details))
 
 
 def _project_line(sentences: Sequence[Sequence[Piece]]) -> tuple[str, list[int], list[int]]:

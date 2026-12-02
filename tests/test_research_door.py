@@ -470,7 +470,8 @@ def passage_frame(number: int, chunk_id: str, pool_rank: int, document: str) -> 
     """Encode a passage fixture with fictitious chip content."""
 
     return events.passage(
-        number, chunk_id, pool_rank, citation=f"Fictitious case [{number}]", document=document,
+        number, chunk_id, pool_rank, name=f"Fictitious party [{number}]",
+        citation=f"Fictitious case [{number}]", document=document,
         payload={"number": number, "chunk_id": chunk_id, "pool_rank": pool_rank, "section_type": "majority"},
     )
 

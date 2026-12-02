@@ -97,5 +97,19 @@
       "role": "user",
       "content": "Evidence\n\n[SRC:1] Osprey v. Flint (Supreme Court of the United States 1963) | U.S. Supreme Court | Majority opinion\nThe harbor board must post notice before closing a pier to the public.\n\n[SRC:2] Kestrel v. Lantern (Court of Appeals for the Sixth Circuit 2019) | Published home-circuit decision | Majority opinion | Treatment signal: negative (overruled in part — see Fictitious Lantern, 11th Cir. 2097)\nThe opinion discusses Tenn. Code Ann. § 79-42-900. Night closures were subject to the same notice rule.\n\n[SRC:3] Spruce v. Bayfront (Court of Appeals for the Sixth Circuit 2022) | Published home-circuit decision | Dissenting opinion | Treatment signal: caution (negative cite: Fictitious Kestrel, 1st Cir. — check)\nI would excuse notice when a storm makes posting impossible.\n\nRetrieval provenance\nThe GIDEON corpus snapshots searched were corpus-2099-01-01, corpus-2099-02-01.\nSearch plan mode was off. The question was searched as written.\nThe state code provision identified as object 1 in the question was not found in the courts searched. At least one passage in the evidence cites it.\nThe case citation identified as object 2 in the question was not found in the courts searched.\nThe court you named, Court of Appeals for the First Circuit, is outside GIDEON's corpus.\n\nQuestion\nIn the fictitious harbor dispute, what did the First and Sixth Circuits say about notice under Tenn. Code Ann. § 79-42-900 and 777 U.S. 901?"
     }
-  ]
+  ],
+  "stated_scope": {
+    "named_courts": [
+      "Court of Appeals for the First Circuit",
+      "Court of Appeals for the Sixth Circuit"
+    ],
+    "searched_courts": [
+      "Supreme Court of the United States",
+      "Court of Appeals for the Sixth Circuit"
+    ],
+    "last_message": {
+      "role": "user",
+      "content": "Evidence\n\n[SRC:1] Osprey v. Flint (Supreme Court of the United States 1963) | U.S. Supreme Court | Majority opinion\nThe harbor board must post notice before closing a pier to the public.\n\n[SRC:2] Kestrel v. Lantern (Court of Appeals for the Sixth Circuit 2019) | Published home-circuit decision | Majority opinion | Treatment signal: negative (overruled in part — see Fictitious Lantern, 11th Cir. 2097)\nThe opinion discusses Tenn. Code Ann. § 79-42-900. Night closures were subject to the same notice rule.\n\n[SRC:3] Spruce v. Bayfront (Court of Appeals for the Sixth Circuit 2022) | Published home-circuit decision | Dissenting opinion | Treatment signal: caution (negative cite: Fictitious Kestrel, 1st Cir. — check)\nI would excuse notice when a storm makes posting impossible.\n\nRetrieval provenance\nThe GIDEON corpus snapshots searched were corpus-2099-01-01, corpus-2099-02-01.\nSearch plan mode was off. The question was searched as written.\nThe courts named in the question were Court of Appeals for the First Circuit, Court of Appeals for the Sixth Circuit. The courts searched within that scope were Supreme Court of the United States, Court of Appeals for the Sixth Circuit.\nThe state code provision identified as object 1 in the question was not found in the courts searched. At least one passage in the evidence cites it.\nThe case citation identified as object 2 in the question was not found in the courts searched.\nThe court you named, Court of Appeals for the First Circuit, is outside GIDEON's corpus.\n\nQuestion\nIn the fictitious harbor dispute, what did the First and Sixth Circuits say about notice under Tenn. Code Ann. § 79-42-900 and 777 U.S. 901?"
+    }
+  }
 }

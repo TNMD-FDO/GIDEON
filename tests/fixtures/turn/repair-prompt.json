@@ -1,13 +1,13 @@
 {
-  "answer": "The fictitious harbor board must post notice before closing a pier. [SRC:1]\n\nThe fictitious notice rule applies at night. [SRC:9] The storm exception applied. [SRC:01] The note says “the fictitious notice rule” and lists a fee of $719. The note says “the fictitious notice rule” and calls the gate “locked until dawn”. The note says “the fictitious notice rule” and cites Rule 77. The note says “the fictitious notice rule” and names Fictitious Quay v. Lantern.",
+  "answer": "The fictitious harbor board must post notice before closing a pier. [SRC:1]\n\nThe fictitious notice rule applies at night. [SRC:9] The storm exception applied. [SRC:01] The note says “the fictitious notice rule” and lists a fee of $719. The note says “the fictitious notice rule” and calls the gate “locked until dawn”. The note says “the fictitious notice rule” and cites Rule 77. The note says “the fictitious notice rule” and names Fictitious Quay v. Lantern.\nThe fictitious record states a wait of 37 days [SRC:1].",
   "added_messages": [
     {
       "role": "assistant",
-      "content": "The fictitious harbor board must post notice before closing a pier. [SRC:1]\n\nThe fictitious notice rule applies at night. [SRC:9] The storm exception applied. [SRC:01] The note says “the fictitious notice rule” and lists a fee of $719. The note says “the fictitious notice rule” and calls the gate “locked until dawn”. The note says “the fictitious notice rule” and cites Rule 77. The note says “the fictitious notice rule” and names Fictitious Quay v. Lantern."
+      "content": "The fictitious harbor board must post notice before closing a pier. [SRC:1]\n\nThe fictitious notice rule applies at night. [SRC:9] The storm exception applied. [SRC:01] The note says “the fictitious notice rule” and lists a fee of $719. The note says “the fictitious notice rule” and calls the gate “locked until dawn”. The note says “the fictitious notice rule” and cites Rule 77. The note says “the fictitious notice rule” and names Fictitious Quay v. Lantern.\nThe fictitious record states a wait of 37 days [SRC:1]."
     },
     {
       "role": "user",
-      "content": "Rewrite only the numbered sentences below. When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. Return one entry per numbered sentence, using its number as the position. Use empty text if you cannot rewrite a sentence as requested.\n\n1. The fictitious notice rule applies at night. [SRC:9]\nA source tag points to an unavailable passage. Include a tag for a supplied passage that supports the rewrite.\n\n2.  The storm exception applied. [SRC:01]\nA source tag has the wrong form. Include a correctly formed tag for a supplied passage that supports the rewrite.\n\n3.  The note says “the fictitious notice rule” and lists a fee of $719.\nThe sentence includes a figure absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag.\n\n4.  The note says “the fictitious notice rule” and calls the gate “locked until dawn”.\nThe sentence includes a quotation absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag.\n\n5.  The note says “the fictitious notice rule” and cites Rule 77.\nThe sentence includes a citation absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag.\n\n6.  The note says “the fictitious notice rule” and names Fictitious Quay v. Lantern.\nThe sentence includes a case absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag."
+      "content": "Rewrite only the numbered sentences below. When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. Return one entry per numbered sentence, using its number as the position. Use empty text if you cannot rewrite a sentence as requested.\n\n1. The fictitious notice rule applies at night. [SRC:9]\nA source tag points to an unavailable passage. Include a tag for a supplied passage that supports the rewrite.\n\n2.  The storm exception applied. [SRC:01]\nA source tag has the wrong form. Include a correctly formed tag for a supplied passage that supports the rewrite.\n\n3.  The note says “the fictitious notice rule” and lists a fee of $719.\nThe sentence includes a figure absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag.\n\n4.  The note says “the fictitious notice rule” and calls the gate “locked until dawn”.\nThe sentence includes a quotation absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag.\n\n5.  The note says “the fictitious notice rule” and cites Rule 77.\nThe sentence includes a citation absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag.\n\n6.  The note says “the fictitious notice rule” and names Fictitious Quay v. Lantern.\n\nThe sentence includes a case absent from the user's messages. Keep only details the user gave, or support the rewrite with a supplied passage and include its tag.\n\n7. The fictitious record states a wait of 37 days [SRC:1].\nThe sentence states a number absent from the passage its tag names and from that source's heading. State it as the passage does, without converting or computing it, and keep the tag, or return empty text for the sentence."
     }
   ],
   "quotations": {
@@ -62,6 +62,28 @@
       {
         "role": "user",
         "content": "Rewrite only the numbered sentences below. When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. Return one entry per numbered sentence, using its number as the position. Use empty text if you cannot rewrite a sentence as requested.\n\n1. The fictitious draft follows Lantern v. Quay [SRC:1].\nName the case only in the passage's quoted words and keep the passage's source tag."
+      }
+    ]
+  },
+  "details": {
+    "spans": {
+      "1": "The fictitious register describes the lighthouse and permit."
+    },
+    "answer": "The fictitious permit was filed on March 3, 2097 [SRC:1].\nThe fictitious beacon went dark at 7:19 p.m. [SRC:1].\nThe fictitious record states a wait of 37 days [SRC:1].\nThe fictitious lighthouse cost $826.35 [SRC:1].",
+    "reasons": [
+      "date",
+      "time",
+      "number",
+      "amount"
+    ],
+    "added_messages": [
+      {
+        "role": "assistant",
+        "content": "The fictitious permit was filed on March 3, 2097 [SRC:1].\nThe fictitious beacon went dark at 7:19 p.m. [SRC:1].\nThe fictitious record states a wait of 37 days [SRC:1].\nThe fictitious lighthouse cost $826.35 [SRC:1]."
+      },
+      {
+        "role": "user",
+        "content": "Rewrite only the numbered sentences below. When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. Return one entry per numbered sentence, using its number as the position. Use empty text if you cannot rewrite a sentence as requested.\n\n1. The fictitious permit was filed on March 3, 2097 [SRC:1].\n\nThe sentence states a date absent from the passage its tag names and from that source's heading. State it as the passage does, without converting or computing it, and keep the tag, or return empty text for the sentence.\n\n2. The fictitious beacon went dark at 7:19 p.m. [SRC:1].\n\nThe sentence states a time absent from the passage its tag names and from that source's heading. State it as the passage does, without converting or computing it, and keep the tag, or return empty text for the sentence.\n\n3. The fictitious record states a wait of 37 days [SRC:1].\n\nThe sentence states a number absent from the passage its tag names and from that source's heading. State it as the passage does, without converting or computing it, and keep the tag, or return empty text for the sentence.\n\n4. The fictitious lighthouse cost $826.35 [SRC:1].\nThe sentence states an amount absent from the passage its tag names and from that source's heading. State it as the passage does, without converting or computing it, and keep the tag, or return empty text for the sentence."
       }
     ]
   }

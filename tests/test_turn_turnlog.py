@@ -18,6 +18,7 @@ from gideon import __version__, guardrail
 from gideon.evaluation import evalset
 from gideon.turn import (
     citation,
+    details,
     freeform,
     hold,
     kinds,
@@ -163,6 +164,12 @@ class TurnLog(unittest.TestCase):
                     "bracket_too_wide": cast(int, SENTINEL), SENTINEL: 1,
                 },
                 "nested_citation": {"names": 5, "name_sentences": 2, SENTINEL: 99},
+                "details": {
+                    "read": 3, "matched": 2, "unmatched_number": 1, "sentences_number": 1,
+                    "names_read": 9, "names_unmatched": 4, "sentences_unmatched_name": 2,
+                    "number_words_read": 12, "number_words_passages_lack": 6, "number_words_all_sources_lack": 3,
+                    "user_held": True, "sentences_time": -1, "unmatched_date": cast(int, SENTINEL), SENTINEL: 9,
+                },
                 check: {"read": 99},
             },
         )
@@ -209,6 +216,11 @@ class TurnLog(unittest.TestCase):
             "pincite_rule": pincite.PINCITE_RULE,
             "quotes": {"read": 3, "not_in_passage": 2},
             "nested": {"names": 5, "name_sentences": 2},
+            "details": {
+                "read": 3, "matched": 2, "unmatched_number": 1, "sentences_number": 1,
+                "names_read": 9, "names_unmatched": 4, "sentences_unmatched_name": 2,
+                "number_words_read": 12, "number_words_passages_lack": 6, "number_words_all_sources_lack": 3,
+            },
             "tag_resolution": {"tags": None, "resolved": None, "unresolved": 2, "malformed": 1},
             "citations": {
                 "full": 1, "short": 0, "sections": {"majority": 1}, "badges": {"persuasive": 1},
@@ -226,6 +238,8 @@ class TurnLog(unittest.TestCase):
             "sentence_rule": hold.SENTENCE_RULE,
             "kind_rule": kinds.KIND_RULE,
             "freeform_rule": freeform.FREEFORM_RULE,
+            "detail_rule": details.DETAIL_RULE,
+            "equivalence_list": details.EQUIVALENCE_LIST,
             "hold": {
                 "release_unit": None,
                 "paragraphs_released": None, "sentences_checked": 3, "source_claims": 2, "source_claims_shown": None,
@@ -309,6 +323,16 @@ class TurnLog(unittest.TestCase):
         self.turn.gate_report = replace(self.turn.gate_report, freeform_rule=True)
         invalid = cast(dict[str, object], turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)["gate_report"])
         self.assertIsNone(invalid["freeform_rule"])
+
+    def test_details_reasons_and_versions_use_the_declared_shape(self) -> None:
+        self.assertEqual(turnlog._CHECK_REASONS["details"], get_args(details.FigureType))
+        base = hold.ParagraphHold[object]((), **citation_inputs()).report
+        for versions, expected in (((7101, 7102), (7101, 7102)), ((True, 0), (None, None))):
+            with self.subTest(versions=versions):
+                self.turn.gate_report = replace(base, detail_rule=versions[0], equivalence_list=versions[1])
+                row = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+                report = cast(dict[str, object], row["gate_report"])
+                self.assertEqual((report["detail_rule"], report["equivalence_list"]), expected)
 
     def test_projects_bounded_pincite_counts_using_the_declared_words_and_ids(self) -> None:
         first = FinalHit(1, "fixture-pinned-chunk", 1, 1, None, "state_home", "score", None, "fixture-opinion", 3)

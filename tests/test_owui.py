@@ -22,7 +22,9 @@ from gideon.host.owui import (
     BannerReadbackMismatch,
     BannerSync,
     Client,
+    CoverageSync,
     LiveModelsResult,
+    ModelWriteState,
     OwuiError,
     OwuiTimeout,
     Response,
@@ -31,6 +33,7 @@ from gideon.host.owui import (
     list_live_model_ids,
     load_manifest,
     sync_banners,
+    sync_legal_coverage,
     verify_live_models,
     wait_ready,
 )
@@ -58,6 +61,7 @@ _CAFE = Announcement("moon-cafe", "info", "The moon cafe will close at dusk.", T
 _BAKERY = Announcement("moon-bakery", "warning", "The moon bakery is out of craters.", False)
 _STRAY = Announcement("moon-arcade", "success", "The moon arcade has reopened.", True)
 _EDITED_TEXT = "The moon cafe will close at dawn."
+_COVERAGE = "Covers: Fictitious Harbor Court. Case law as of February 3, 2099."
 
 
 def fixture_function() -> dict[str, object]:
@@ -891,7 +895,7 @@ class Bootstrap(unittest.TestCase):
     def run_bootstrap(self, frontend: Frontend, host: FakeHost):
         return bootstrap(host, factory_for(frontend), manifest(), rendered_dir=RENDERED)
 
-    def _assert_models_match_manifest(self, frontend: Frontend) -> None:
+    def _assert_models_match_manifest(self, frontend: Frontend, *, legal_coverage: str | None = None) -> None:
         models = manifest()["models"]
         assert isinstance(models, list)
         general, legal = models
@@ -907,7 +911,11 @@ class Bootstrap(unittest.TestCase):
             }
             for grant in legal["access_grants"]
         ]
-        self.assertEqual(frontend.models, [general, {**legal, "access_grants": legal_grants}])
+        expected_legal = {**legal, "access_grants": legal_grants}
+        if legal_coverage is not None:
+            meta = legal["meta"]
+            expected_legal["meta"] = {**meta, "description": f"{meta['description']} {legal_coverage}"}
+        self.assertEqual(frontend.models, [general, expected_legal])
 
     def test_first_run_converges_everything_and_mints_both_keys(self) -> None:
         frontend = Frontend()
@@ -942,6 +950,54 @@ class Bootstrap(unittest.TestCase):
         report = self.run_bootstrap(frontend, host)
         self.assertTrue(report.ok, report.problem)
         self.assertEqual(report, type(report)())
+        self._assert_models_match_manifest(frontend)
+
+    def test_legal_coverage_appends_to_the_manifest_description_on_each_run(self) -> None:
+        frontend = Frontend()
+        host = FakeHost(secrets())
+        desired = manifest()
+        original = deepcopy(desired)
+
+        first = bootstrap(host, factory_for(frontend), desired, rendered_dir=RENDERED, legal_coverage=_COVERAGE)
+        self.assertTrue(first.ok, first.problem)
+        self._assert_models_match_manifest(frontend, legal_coverage=_COVERAGE)
+
+        second = bootstrap(host, factory_for(frontend), desired, rendered_dir=RENDERED, legal_coverage=_COVERAGE)
+        self.assertEqual(second, type(second)())
+        self._assert_models_match_manifest(frontend, legal_coverage=_COVERAGE)
+        self.assertEqual(desired, original)
+
+        cleared = bootstrap(host, factory_for(frontend), desired, rendered_dir=RENDERED)
+        self.assertTrue(cleared.ok, cleared.problem)
+        self._assert_models_match_manifest(frontend)
+
+    def test_legal_coverage_restores_a_hand_edited_description(self) -> None:
+        frontend = Frontend()
+        host = FakeHost(secrets())
+        desired = manifest()
+        first = bootstrap(host, factory_for(frontend), desired, rendered_dir=RENDERED, legal_coverage=_COVERAGE)
+        self.assertTrue(first.ok, first.problem)
+        legal = next(model for model in frontend.models if model["id"] == LEGAL_PIPE_ID)
+        legal["meta"]["description"] = "Fictitious hand-edited Legal description."
+
+        corrected = bootstrap(host, factory_for(frontend), desired, rendered_dir=RENDERED, legal_coverage=_COVERAGE)
+        self.assertTrue(corrected.ok, corrected.problem)
+        self._assert_models_match_manifest(frontend, legal_coverage=_COVERAGE)
+
+    def test_stale_legal_coverage_read_back_names_the_description_field(self) -> None:
+        frontend = Frontend()
+        host = FakeHost(secrets())
+        first = self.run_bootstrap(frontend, host)
+        self.assertTrue(first.ok, first.problem)
+        frontend.swallow_sync = True
+
+        refused = bootstrap(host, factory_for(frontend), manifest(), rendered_dir=RENDERED, legal_coverage=_COVERAGE)
+        self.assertFalse(refused.ok)
+        self.assertEqual(
+            refused.problem,
+            f"models sync: Open WebUI models sync read-back: model {LEGAL_PIPE_ID} field meta.description differs.",
+        )
+        self.assertIn("logs open-webui", refused.fix)
         self._assert_models_match_manifest(frontend)
 
     def test_group_grant_already_in_wire_form_passes_through(self) -> None:
@@ -1454,6 +1510,152 @@ class Bootstrap(unittest.TestCase):
         self.assertIn("HTTP 500", report.problem or "")
         self.assertIn("logs open-webui", report.fix)
         self.assertNotIn("sk-", report.problem or "")
+
+
+class InstallCoverage(unittest.TestCase):
+    def setUp(self) -> None:
+        self.frontend = Frontend()
+        self.host = FakeHost(secrets())
+        self.make_client = factory_for(self.frontend)
+        self.desired = manifest()
+        self.missing_key_fix = "Run the fictitious apply command to mint the key."
+        self.missing_group_fix = "Run the fictitious apply command to converge the groups."
+
+    def _sync(self, desired: Mapping[str, object]) -> CoverageSync:
+        return sync_legal_coverage(
+            self.host, self.make_client, desired, rendered_dir=RENDERED, legal_coverage=_COVERAGE,
+            missing_key_fix=self.missing_key_fix, missing_group_fix=self.missing_group_fix,
+        )
+
+    def _bootstrap(self, *, legal_coverage: str | None = None) -> None:
+        result = bootstrap(
+            self.host, self.make_client, self.desired, rendered_dir=RENDERED,
+            legal_coverage=legal_coverage,
+        )
+        self.assertTrue(result.ok, result.problem)
+
+    def test_manifest_without_legal_reads_no_secret_and_makes_no_request(self) -> None:
+        models = self.desired["models"]
+        assert isinstance(models, list)
+        desired = {**self.desired, "models": [model for model in models if model["id"] != LEGAL_PIPE_ID]}
+
+        with (
+            patch.object(self.host, "read_text", side_effect=AssertionError) as read,
+            patch.object(self, "make_client", side_effect=AssertionError) as make,
+        ):
+            result = self._sync(desired)
+
+        self.assertTrue(result.ok, result.problem)
+        self.assertFalse(result.has_legal)
+        self.assertIs(result.state, ModelWriteState.NOT_WRITTEN)
+        read.assert_not_called()
+        make.assert_not_called()
+        self.assertEqual(self.frontend.calls, [])
+
+    def test_missing_key_refuses_with_the_callers_fix(self) -> None:
+        with patch.object(self, "make_client", side_effect=AssertionError) as make:
+            result = self._sync(self.desired)
+
+        self.assertFalse(result.ok)
+        self.assertTrue(result.has_legal)
+        self.assertIs(result.state, ModelWriteState.NOT_WRITTEN)
+        self.assertIn("gideon_admin_api_key", result.problem or "")
+        self.assertEqual(result.fix, self.missing_key_fix)
+        make.assert_not_called()
+        self.assertEqual(self.frontend.calls, [])
+
+    def test_a_client_that_cannot_be_built_keeps_its_own_repair(self) -> None:
+        self._bootstrap()
+        calls = list(self.frontend.calls)
+        refusal = OwuiError("Fictitious office CA is unreadable.", "Restore the fictitious office CA.")
+        with patch.object(self, "make_client", side_effect=refusal):
+            result = self._sync(self.desired)
+
+        self.assertFalse(result.ok)
+        self.assertIs(result.state, ModelWriteState.NOT_WRITTEN)
+        self.assertEqual(result.problem, "client: Fictitious office CA is unreadable.")
+        self.assertEqual(result.fix, "Restore the fictitious office CA.")
+        self.assertEqual(self.frontend.calls, calls)
+
+    def test_missing_frontend_group_refuses_with_the_callers_fix(self) -> None:
+        self._bootstrap()
+        service_id = next(group_id for group_id, group in self.frontend.groups.items() if group["name"] == SERVICE_GROUP)
+        del self.frontend.groups[service_id]
+        self.frontend.calls.clear()
+
+        result = self._sync(self.desired)
+
+        self.assertFalse(result.ok)
+        self.assertTrue(result.has_legal)
+        self.assertIs(result.state, ModelWriteState.NOT_WRITTEN)
+        self.assertEqual(result.problem, f"Model {LEGAL_PIPE_ID} field access_grants names an unknown group.")
+        self.assertEqual(result.fix, self.missing_group_fix)
+        self.assertEqual(self.frontend.calls, [("GET", "/api/v1/groups/")])
+
+    def test_install_uses_the_bootstrap_model_sequence_and_reports_removed_models(self) -> None:
+        self._bootstrap(legal_coverage=_COVERAGE)
+        first_model_call = self.frontend.calls.index(("GET", "/api/v1/models/list?page=1"))
+        model_calls = self.frontend.calls[first_model_call:]
+        wanted = deepcopy(self.frontend.models)
+        stray = "fictitious-retired-model"
+        self.frontend.models.append({"id": stray, "base_model_id": None})
+        self.frontend.calls.clear()
+        key_path = Path(SECRETS_DIR) / "gideon_admin_api_key"
+
+        with (
+            patch.object(self.host, "read_text", wraps=self.host.read_text) as read,
+            patch.object(self, "make_client", wraps=self.make_client) as make,
+        ):
+            result = self._sync(self.desired)
+
+        self.assertTrue(result.ok, result.problem)
+        self.assertTrue(result.has_legal)
+        self.assertIs(result.state, ModelWriteState.WRITTEN)
+        self.assertEqual(result.removed_models, (stray,))
+        self.assertEqual(self.frontend.models, wanted)
+        self.assertEqual(self.frontend.calls, [("GET", "/api/v1/groups/"), *model_calls])
+        read.assert_called_once_with(key_path)
+        make.assert_called_once_with(api_key=self.host.files[str(key_path)].rstrip("\r\n"))
+
+    def test_frontend_failures_report_the_last_confirmed_write_state(self) -> None:
+        self._bootstrap()
+        handle = self.frontend.handle
+        sync_call = ("POST", "/api/v1/models/sync")
+        stray = "fictitious-retired-model"
+        standing = [*self.frontend.models, {"id": stray, "base_model_id": None}]
+        private_detail = "Fictitious private frontend reply."
+        for route, after_post, state in (
+            ("/api/v1/models/list", False, ModelWriteState.NOT_WRITTEN),
+            ("/api/v1/models/list", True, ModelWriteState.UNCONFIRMED),
+            ("/api/models", True, ModelWriteState.WRITTEN),
+        ):
+            def fail_listing(
+                method: str, path: str, body: object | None, credential: str | None,
+                *, route: str = route, after_post: bool = after_post,
+            ) -> Response:
+                response = handle(method, path, body, credential)
+                if method == "GET" and path.partition("?")[0] == route and (sync_call in self.frontend.calls) == after_post:
+                    return Response(503, {"detail": private_detail})
+                return response
+
+            with self.subTest(state=state), patch.object(self.frontend, "handle", side_effect=fail_listing):
+                self.frontend.calls.clear()
+                self.frontend.models = deepcopy(standing)
+                result = self._sync(self.desired)
+
+                self.assertFalse(result.ok)
+                self.assertTrue(result.has_legal)
+                self.assertIs(result.state, state)
+                self.assertIn("HTTP 503", result.problem or "")
+                self.assertNotIn(private_detail, repr(result))
+                self.assertIn("logs open-webui", result.fix)
+                self.assertEqual(self.frontend.calls.count(sync_call), int(after_post))
+                self.assertEqual(result.removed_models, (stray,) if state is ModelWriteState.WRITTEN else ())
+                if after_post:
+                    legal = next(model for model in self.frontend.models if model["id"] == LEGAL_PIPE_ID)
+                    self.assertTrue(legal["meta"]["description"].endswith(_COVERAGE))
+                else:
+                    self.assertEqual(self.frontend.models, standing)
 
 
 class Manifest(unittest.TestCase):

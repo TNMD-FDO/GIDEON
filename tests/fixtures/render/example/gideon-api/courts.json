@@ -20167,20 +20167,32 @@
       "state": null
     }
   },
-  "format": 1,
+  "format": 2,
   "lockfiles": {
-    "corpus-2099-01-02": [
-      "ca6"
-    ],
-    "corpus-2099-01-03": [
-      "ca6"
-    ],
-    "corpus-2099-01-07": [
-      "ca6",
-      "scotus"
-    ],
-    "corpus-2099-01-09": [
-      "ca6"
-    ]
+    "corpus-2099-01-02": {
+      "case_law_date": "2099-01-02",
+      "courts": [
+        "ca6"
+      ]
+    },
+    "corpus-2099-01-03": {
+      "case_law_date": "2099-01-02",
+      "courts": [
+        "ca6"
+      ]
+    },
+    "corpus-2099-01-07": {
+      "case_law_date": "2099-01-02",
+      "courts": [
+        "ca6",
+        "scotus"
+      ]
+    },
+    "corpus-2099-01-09": {
+      "case_law_date": "2099-01-02",
+      "courts": [
+        "ca6"
+      ]
+    }
   }
 }

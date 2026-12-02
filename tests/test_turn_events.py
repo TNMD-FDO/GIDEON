@@ -19,11 +19,12 @@ class TurnEvents(unittest.TestCase):
     def test_passage_carries_its_number_id_rank_and_source_chip(self) -> None:
         self.assertEqual(
             events.passage(
-                2, "fixture-chunk", 7, citation="Fictitious case [2]", document="Fictitious chunk.\nSecond line.",
+                2, "fixture-chunk", 7, name="Fictitious party [2]",
+                citation="Fictitious case [2]", document="Fictitious chunk.\nSecond line.",
                 payload=MappingProxyType({"doc_id": "fixture-doc", "section_type": "majority"}),
             ),
             b'event: passage\ndata: {"number":2,"chunk_id":"fixture-chunk","pool_rank":7,'
-            b'"citation":"Fictitious case [2]","document":"Fictitious chunk.\\nSecond line.",'
+            b'"name":"Fictitious party [2]","citation":"Fictitious case [2]","document":"Fictitious chunk.\\nSecond line.",'
             b'"payload":{"doc_id":"fixture-doc","section_type":"majority"}}\n\n',
         )
 

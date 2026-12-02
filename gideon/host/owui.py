@@ -20,6 +20,7 @@ import ssl
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import Final, cast
 from urllib.parse import quote, urlsplit
 
@@ -35,6 +36,7 @@ from gideon.host.render.owui import (
     EVAL_IDENTITY,
     EVAL_PASSWORD_SECRET,
     GENERAL_MODEL_ID,
+    LEGAL_PIPE_ID,
     model_read_grant,
 )
 from gideon.host.secrets import SecretReadResult, read_secret, secret_path, write_secret
@@ -77,6 +79,10 @@ class OwuiError(Exception):
 
 class OwuiTimeout(OwuiError):
     """The client's request or stream bound expired."""
+
+
+class _RequestNotSent(OwuiError):
+    """Preparing the request or establishing its connection failed before sending it."""
 
 
 class BannerReadbackMismatch(OwuiError):
@@ -233,18 +239,18 @@ class Client:
     def request(self, method: str, path: str, body: object | None = None) -> Response:
         """Send one JSON request and return its status without raising for HTTP errors."""
 
-        encoded, headers, target = self._prepare(path, body, "application/json")
         connection: http.client.HTTPConnection | None = None
         try:
+            encoded, headers, target = self._prepare(path, body, "application/json")
             connection = self._connection()
             connection.connect()
-        except OwuiError:
-            raise
+        except OwuiError as exc:
+            raise _RequestNotSent(exc.problem, exc.fix) from exc
         except OSError as exc:
             if connection is not None:
                 with contextlib.suppress(OSError):
                     connection.close()
-            raise OwuiError(
+            raise _RequestNotSent(
                 f"Open WebUI request failed for {path}.",
                 _RETRY_FIX,
             ) from exc
@@ -878,13 +884,18 @@ def _named_grants(model: Mapping[str, object]) -> list[Mapping[str, object]]:
 
 
 def _check_named_grants(
-    models: Sequence[Mapping[str, object]], group_names: Collection[str]
+    models: Sequence[Mapping[str, object]],
+    group_names: Collection[str],
+    *,
+    missing_group_fix: str = _MANIFEST_FIX,
 ) -> None:
     """Refuse a named grant before any request, so no group changes first.
 
     A grant names a group by its manifest name because the frontend assigns
     group ids; a name the manifest's groups do not hold would otherwise be
     found only after the groups had converged, the omitted one deleted.
+    A caller checking against the frontend's own groups passes its fix for
+    a name they lack.
     """
 
     for model in models:
@@ -892,7 +903,8 @@ def _check_named_grants(
         for grant in _named_grants(model):
             name = grant.get("group")
             if not isinstance(name, str) or name not in group_names:
-                raise OwuiError(f"Model {label} field access_grants names an unknown group.", _MANIFEST_FIX)
+                fix = missing_group_fix if isinstance(name, str) else _MANIFEST_FIX
+                raise OwuiError(f"Model {label} field access_grants names an unknown group.", fix)
             if grant.get("permission") != "read":
                 raise OwuiError(f"Model {label} field access_grants requires read for a group name.", _MANIFEST_FIX)
 
@@ -947,6 +959,12 @@ def _payload_ids(payload: Sequence[Mapping[str, object]], key: str) -> frozenset
                 )
             identifiers.add(identifier)
     return frozenset(identifiers)
+
+
+def has_legal_record(manifest: Mapping[str, object]) -> bool:
+    """Check a loaded manifest's model ids for the Legal record."""
+
+    return LEGAL_PIPE_ID in _payload_ids(_manifest_payload(manifest, "models"), "models")
 
 
 def _listed_rows(client: Client, path: str, *, paged: bool) -> tuple[Mapping[str, object], ...]:
@@ -1109,6 +1127,95 @@ def _model_difference(
     if desired_grants is None or observed_grants is None or desired_grants != observed_grants:
         return f"model {label} field access_grants differs."
     return None
+
+
+class ModelWriteState(Enum):
+    """How far a model records push reached."""
+
+    NOT_WRITTEN = "not written"
+    UNCONFIRMED = "unconfirmed"
+    WRITTEN = "written"
+
+
+@dataclass(frozen=True, slots=True)
+class CoverageSync:
+    """The outcome of syncing model records for Legal's coverage line."""
+
+    has_legal: bool
+    state: ModelWriteState = ModelWriteState.NOT_WRITTEN
+    removed_models: tuple[str, ...] = ()
+    problem: str | None = None
+    fix: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.problem is None
+
+
+class _ModelPushError(OwuiError):
+    """A model records failure with its step, write state, and planned removals."""
+
+    def __init__(
+        self, error: OwuiError, step: str, state: ModelWriteState, removed_models: tuple[str, ...],
+    ) -> None:
+        super().__init__(error.problem, error.fix)
+        self.step = step
+        self.state = state
+        self.removed_models = removed_models
+
+
+def _push_models(
+    client: Client, models: Sequence[Mapping[str, object]], legal_coverage: str | None,
+) -> tuple[str, ...]:
+    """Push the model records, verify storage, and refresh the live listing."""
+
+    step = "models sync"
+    state = ModelWriteState.NOT_WRITTEN
+    removed: tuple[str, ...] = ()
+    try:
+        if legal_coverage is not None:
+            composed = list(models)
+            for index, model in enumerate(models):
+                if model.get("id") != LEGAL_PIPE_ID:
+                    continue
+                meta = model.get("meta")
+                description = meta.get("description") if isinstance(meta, Mapping) else None
+                if not isinstance(meta, Mapping) or not isinstance(description, str):
+                    raise OwuiError(f"Model {LEGAL_PIPE_ID} field meta.description must be text.", _MANIFEST_FIX)
+                composed[index] = {**model, "meta": {**meta, "description": f"{description} {legal_coverage}"}}
+            models = composed
+
+        step = "resource listings"
+        listed_ids = _ids(_listed_models(client), _MODELS_PATH)
+        model_ids = _payload_ids(models, "models")
+        removed = tuple(identifier for identifier in listed_ids if identifier not in model_ids)
+        desired_by_id = {
+            identifier: item for item in models if isinstance(identifier := item.get("id"), str)
+        }
+
+        step = "models sync"
+        # A transport failure during or after sending can leave a write behind.
+        state = ModelWriteState.UNCONFIRMED
+        try:
+            client.models_sync(models)
+        except _RequestNotSent:
+            state = ModelWriteState.NOT_WRITTEN
+            raise
+        observed_models = _listed_models(client)
+        _read_back("models", _ids(observed_models, _MODELS_PATH), model_ids)
+        for model_row in observed_models:
+            difference = _model_difference(
+                desired_by_id[_required_text(model_row, "id", _MODELS_PATH)], model_row
+            )
+            if difference is not None:
+                raise OwuiError(f"Open WebUI models sync read-back: {difference}")
+
+        step = "models refresh"
+        state = ModelWriteState.WRITTEN
+        _refresh_live_models(client, desired_by_id)
+    except OwuiError as exc:
+        raise _ModelPushError(exc, step, state, removed) from exc
+    return removed
 
 
 def _function_difference(
@@ -1396,6 +1503,7 @@ def bootstrap(
     *,
     rendered_dir: PathLike,
     announcements: Sequence[Announcement] | None = None,
+    legal_coverage: str | None = None,
 ) -> BootstrapReport:
     """Push the rendered manifest and machine identities into Open WebUI.
 
@@ -1407,7 +1515,9 @@ def bootstrap(
     Function rows are read back by id and valves after the Functions sync.
     Model rows are read back by listing and fields, followed by the live
     model listing so the frontend's per-worker cache
-    holds the pushed records for the next turn on any path. Banner sync runs
+    holds the pushed records for the next turn on any path. ``legal_coverage``
+    appends the corpus coverage sentence to Legal's manifest description.
+    ``None`` leaves that description as rendered. Banner sync runs
     last when the caller supplies an announcement set. ``None`` skips banner
     requests for callers outside the user-facing stack. A second run reports
     nothing changed.
@@ -1531,19 +1641,15 @@ def bootstrap(
     if eval_key is None:
         return report
 
-    # Desired-state syncs, listed first so removals are reported by id, and
-    # read back after each push (_read_back says why the status is not enough).
+    # List Functions for the removal report, then push and read them back.
     try:
         listed_function_ids = _ids(_listed_rows(client, _FUNCTIONS_PATH, paged=False), _FUNCTIONS_PATH)
-        listed_model_ids = _ids(_listed_models(client), _MODELS_PATH)
         function_ids = _payload_ids(functions, "functions")
-        model_ids = _payload_ids(models, "models")
     except OwuiError as exc:
         return _failure(report, "resource listings", exc, rendered_dir)
     report = replace(
         report,
         removed_functions=tuple(identifier for identifier in listed_function_ids if identifier not in function_ids),
-        removed_models=tuple(identifier for identifier in listed_model_ids if identifier not in model_ids),
     )
     try:
         client.functions_sync(functions)
@@ -1564,30 +1670,11 @@ def bootstrap(
                 raise OwuiError(f"Open WebUI functions sync read-back: {difference}")
     except OwuiError as exc:
         return _failure(report, "functions sync", exc, rendered_dir)
-    desired_by_id: dict[str, Mapping[str, object]] = {}
-    for item in models:
-        model_id_value = item.get("id")
-        if isinstance(model_id_value, str):
-            desired_by_id[model_id_value] = item
     try:
-        client.models_sync(models)
-        observed_models = _listed_models(client)
-        _read_back("models", _ids(observed_models, _MODELS_PATH), model_ids)
-        # Every observed id is now a manifest id; a same-id row may still be stale.
-        for model_row in observed_models:
-            difference = _model_difference(
-                desired_by_id[_required_text(model_row, "id", _MODELS_PATH)], model_row
-            )
-            if difference is not None:
-                raise OwuiError(f"Open WebUI models sync read-back: {difference}")
-    except OwuiError as exc:
-        return _failure(report, "models sync", exc, rendered_dir)
-    # The stored rows are the manifest's; the live listing makes them the
-    # frontend's too, for the next turn on any path (_LIVE_MODELS_PATH says why).
-    try:
-        _refresh_live_models(client, desired_by_id)
-    except OwuiError as exc:
-        return _failure(report, "models refresh", exc, rendered_dir)
+        removed_models = _push_models(client, models, legal_coverage)
+    except _ModelPushError as exc:
+        return _failure(replace(report, removed_models=exc.removed_models), exc.step, exc, rendered_dir)
+    report = replace(report, removed_models=removed_models)
     if announcements is not None:
         try:
             banners = sync_banners(client, announcements)
@@ -1600,3 +1687,64 @@ def bootstrap(
             replaced_banners=banners.replaced,
         )
     return report
+
+
+def sync_legal_coverage(
+    io: Host,
+    client_factory: Callable[..., Client],
+    manifest: Mapping[str, object],
+    *,
+    rendered_dir: PathLike,
+    legal_coverage: str | None,
+    missing_key_fix: str,
+    missing_group_fix: str,
+) -> CoverageSync:
+    """Sync the manifest's whole model list under the caller's model-records lock.
+
+    Bootstrap checks named grants against the manifest groups it converges.
+    This entry checks the groups already held by the frontend and resolves
+    grants against their ids. It uses the existing admin key.
+    """
+
+    try:
+        models = _manifest_payload(manifest, "models")
+        has_legal = LEGAL_PIPE_ID in _payload_ids(models, "models")
+    except OwuiError as exc:
+        return CoverageSync(has_legal=False, problem=exc.problem, fix=exc.fix)
+    result = CoverageSync(has_legal=has_legal)
+    if not has_legal:
+        return result
+
+    key_name = "gideon_admin_api_key"
+    key = read_secret(io, key_name)
+    if not key.ok or key.value is None:
+        error = _secret_failure(key, key_name)
+        return replace(result, problem=error.problem, fix=missing_key_fix if key.missing else error.fix)
+
+    try:
+        client = client_factory(api_key=key.value)
+    except OwuiError as exc:
+        # A client that cannot be built (the office CA unreadable) carries its own repair.
+        return replace(result, problem=f"client: {exc.problem}", fix=exc.fix or _logs_fix(rendered_dir))
+    try:
+        groups_by_name = {group.name: group for group in client.groups()}
+    except OwuiError as exc:
+        return replace(result, problem=f"groups: {exc.problem}", fix=_logs_fix(rendered_dir))
+
+    try:
+        _check_named_grants(models, groups_by_name, missing_group_fix=missing_group_fix)
+        models = tuple(_resolve_model_grants(model, groups_by_name) for model in models)
+    except OwuiError as exc:
+        return replace(result, problem=exc.problem, fix=exc.fix)
+
+    try:
+        removed_models = _push_models(client, models, legal_coverage)
+    except _ModelPushError as exc:
+        return replace(
+            result,
+            state=exc.state,
+            removed_models=exc.removed_models if exc.state is ModelWriteState.WRITTEN else (),
+            problem=f"{exc.step}: {exc.problem}",
+            fix=exc.fix if exc.fix == _MANIFEST_FIX else _logs_fix(rendered_dir),
+        )
+    return replace(result, state=ModelWriteState.WRITTEN, removed_models=removed_models)

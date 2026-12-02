@@ -305,7 +305,8 @@ class ApplyManifestContract(FrontendContract):
         return rows
 
     def _assert_manifest_model_state(
-        self, admin: owui.Client, admin_id: str, users_group_name: str
+        self, admin: owui.Client, admin_id: str, users_group_name: str, *,
+        legal_description: str | None = None,
     ) -> None:
         """Hold both discovered model records and the empty preset listing to the manifest."""
 
@@ -335,7 +336,10 @@ class ApplyManifestContract(FrontendContract):
                 meta = model["meta"]
                 rendered_meta = rendered["meta"]
                 for field in ("description", "capabilities", "suggestion_prompts", "filterIds"):
-                    self.assertEqual(meta[field], rendered_meta[field], f"meta.{field}")
+                    expected = rendered_meta[field]
+                    if model_id == LEGAL_PIPE_ID and field == "description" and legal_description is not None:
+                        expected = legal_description
+                    self.assertEqual(meta[field], expected, f"meta.{field}")
                 self.assertEqual(meta["filterIds"], [])
                 self.assertTrue(all(value is None for key, value in meta.items() if key not in rendered_meta))
                 if model_id == LEGAL_PIPE_ID:
@@ -371,7 +375,8 @@ class ApplyManifestContract(FrontendContract):
             self.assertTrue(chat["rate_response"])
 
     def _assert_live_model_listing(
-        self, client: owui.Client, expected: list[str], *, arena: bool = False
+        self, client: owui.Client, expected: list[str], *, arena: bool = False,
+        legal_description: str | None = None,
     ) -> None:
         """Check model visibility and order for the signed-in role."""
 
@@ -394,6 +399,9 @@ class ApplyManifestContract(FrontendContract):
             self.assertNotIn(ids[-1], expected)
         else:
             self.assertEqual(ids, expected)
+        if legal_description is not None:
+            legal = next(row for row in rows if row["id"] == LEGAL_PIPE_ID)
+            self.assertEqual(legal["info"]["meta"]["description"], legal_description)
 
     def _assert_office_model_access(
         self, admin: owui.Client, users_group: owui.Group, service_group: owui.Group
@@ -610,6 +618,70 @@ class ApplyManifestContract(FrontendContract):
         self.assertEqual(third, owui.BootstrapReport())
         self._assert_manifest_function_state(admin)
         self._assert_manifest_model_state(admin, admin_id, users_group_name)
+
+    def test_legal_coverage_is_written_by_both_manifest_entries(self) -> None:
+        host = ContractHost()
+        manifest = self.manifest()
+        rendered_models = manifest["models"]
+        assert isinstance(rendered_models, list)
+        rendered_legal = next(row for row in rendered_models if row["id"] == LEGAL_PIPE_ID)
+        sentence = "Covers: Fictitious Harbor Court. Case law as of February 3, 2099."
+        description = f"{rendered_legal['meta']['description']} {sentence}"
+        rendered_dir = self.stack.directory
+
+        def restore_manifest() -> None:
+            restored = owui.bootstrap(host, client_factory, manifest, rendered_dir=rendered_dir)
+            self.assertTrue(restored.ok, restored.problem)
+
+        bootstrapped = owui.bootstrap(
+            host, client_factory, manifest, rendered_dir=rendered_dir, legal_coverage=sentence,
+        )
+        self.assertTrue(bootstrapped.ok, bootstrapped.problem)
+        self.addCleanup(restore_manifest)
+        admin = client_factory(api_key=(self.stack.secrets / "gideon_admin_api_key").read_text().strip())
+        eval_client = client_factory(api_key=(self.stack.secrets / "gideon_eval_api_key").read_text().strip())
+        session = self.admin_session()
+        admin_id = next(user.id for user in admin.users_all() if user.email == BREAK_GLASS.email)
+        site = load_site(self.stack.site_path).config
+        assert site is not None
+        users_group_name = group_name(site.auth.ldap.users_group)
+
+        def read_back() -> None:
+            self._assert_manifest_model_state(admin, admin_id, users_group_name, legal_description=description)
+            self._assert_live_model_listing(
+                eval_client, [GENERAL_MODEL_ID, LEGAL_PIPE_ID], legal_description=description,
+            )
+
+        def hand_edit() -> None:
+            edited = "Fictitious hand-edited Legal description."
+            changed = session.request("POST", "/api/v1/models/model/update", {
+                **rendered_legal,
+                "meta": {**rendered_legal["meta"], "description": edited},
+                "access_grants": [],
+            })
+            self.assertEqual(changed.status, 200, changed.body)
+            legal = self._base_models(admin)[LEGAL_PIPE_ID]
+            self.assertEqual(legal["meta"]["description"], edited)
+            self.assertEqual(legal["access_grants"], [])
+
+        read_back()
+        hand_edit()
+        bootstrapped = owui.bootstrap(
+            host, client_factory, manifest, rendered_dir=rendered_dir, legal_coverage=sentence,
+        )
+        self.assertTrue(bootstrapped.ok, bootstrapped.problem)
+        read_back()
+
+        hand_edit()
+        synced = owui.sync_legal_coverage(
+            host, client_factory, manifest, rendered_dir=rendered_dir, legal_coverage=sentence,
+            missing_key_fix="Bootstrap the contract stack to mint the admin key.",
+            missing_group_fix="Bootstrap the contract stack to converge the model groups.",
+        )
+        self.assertTrue(synced.ok, synced.problem)
+        self.assertTrue(synced.has_legal)
+        self.assertIs(synced.state, owui.ModelWriteState.WRITTEN)
+        read_back()
 
     def _assert_model_order_config(self, admin: owui.Client, expected: list[str]) -> None:
         config = admin.request("GET", _MODELS_CONFIG_ROUTE)

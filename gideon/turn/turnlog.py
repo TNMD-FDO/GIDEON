@@ -79,6 +79,7 @@ _PINCITE_WORDS: Final = tuple(state for state in get_args(PinciteState) if state
 _CHECK_REASONS: Final = {check.id: check.reasons for check in CHECKS}
 _QUOTE_CHECK: Final = next(check for check in CHECKS if check.id == "quote_verbatim")
 _NESTED_CHECK: Final = next(check for check in CHECKS if check.id == "nested_citation")
+_DETAIL_CHECK: Final = next(check for check in CHECKS if check.id == "details")
 _HELD_ENDS: Final = get_args(HeldEnd.__value__)
 _REPAIR_WORDS: Final = get_args(RepairWord.__value__)
 
@@ -364,6 +365,7 @@ def _gate_report(
         "pincite_rule": _positive_int(PINCITE_RULE),
         "quotes": _vocabulary_counts(tallies.get(_QUOTE_CHECK.id), _QUOTE_CHECK.tally_words),
         "nested": _vocabulary_counts(tallies.get(_NESTED_CHECK.id), _NESTED_CHECK.tally_words),
+        "details": _vocabulary_counts(tallies.get(_DETAIL_CHECK.id), _DETAIL_CHECK.tally_words),
         "tag_resolution": _tag_resolution(citations),
         "citations": {
             "full": _nonnegative_int(citations.full),
@@ -399,6 +401,8 @@ def _gate_report(
         "sentence_rule": _positive_int(report.sentence_rule),
         "kind_rule": _positive_int(report.kind_rule),
         "freeform_rule": _positive_int(report.freeform_rule),
+        "detail_rule": _positive_int(report.detail_rule),
+        "equivalence_list": _positive_int(report.equivalence_list),
         "hold": {
             "release_unit": _word(report.release_unit, ("paragraph",)),
             "paragraphs_released": _nonnegative_int(report.paragraphs_released),

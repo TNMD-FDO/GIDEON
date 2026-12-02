@@ -134,13 +134,13 @@ def quotation_ranges(text: str) -> Iterator[tuple[int, int, bool]]:
         yield start, len(text), False
 
 
-def _sentence_text(pieces: Sequence[Piece]) -> str:
-    # Keep tags opaque while preserving the offsets of the model's original text.
+def opaque_sentence_text(pieces: Sequence[Piece]) -> str:
+    """Keep tags opaque while preserving the offsets of the model's original text."""
     return "".join(piece.text if isinstance(piece, TextPiece) else _TAG_PLACEHOLDER * len(piece.text) for piece in pieces)
 
 
 def _quotation_ranges(pieces: Sequence[Piece]) -> Iterator[tuple[int, int, bool]]:
-    return quotation_ranges(_sentence_text(pieces))
+    return quotation_ranges(opaque_sentence_text(pieces))
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,7 +220,7 @@ def _without_terminal(pieces: tuple[str, ...]) -> tuple[str, ...]:
 def folded_quotation_pieces(pieces: Sequence[Piece], entry: QuotationEntry) -> tuple[str, ...]:
     """Return the quotation's folded literal pieces for the rewrite comparison."""
 
-    text = _sentence_text(pieces)
+    text = opaque_sentence_text(pieces)
     if entry.reason == "unclosed" and text[entry.start] == "”":
         # A closing mark with no opening one quotes the words since the last paired quotation.
         start = max((end for _, end, closed in quotation_ranges(text) if closed and end <= entry.start), default=0)
@@ -249,7 +249,7 @@ def folded_prose(sentences: Iterable[Sequence[Piece]]) -> Iterator[str]:
     # break or a sentence edge is still read whole.
     carried = ""
     for pieces in sentences:
-        text = _sentence_text(pieces)
+        text = opaque_sentence_text(pieces)
         start = 0
         for opening, end, closed in quotation_ranges(text):
             if closed:

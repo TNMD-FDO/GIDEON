@@ -30,6 +30,7 @@ class RenderInputs:
     egress: EgressAllowlist | None = None
     courts: CourtMap | None = None
     lockfile_courts: Mapping[str, tuple[str, ...]] | None = None
+    lockfile_case_law_dates: Mapping[str, str] | None = None
     no_gpu: bool = False
     build_box: bool = False
 

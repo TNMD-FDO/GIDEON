@@ -8,7 +8,11 @@ from typing import Final, Protocol
 
 from gideon.turn.notice import (
     ANALYSIS_LABEL,
+    FOOTER_PATTERN,
+    LOCKFILE_LABELS_PATTERN,
+    REACH_PATTERN,
     REMOVAL_NOTICE,
+    THIN_SUPPORT_PATTERN,
     UNPINCITEABLE_LINE,
     VERIFYING_PLACEHOLDER,
 )
@@ -71,9 +75,15 @@ class CitationFinding(Protocol):
     def pincite(self) -> str | None: ...
 
 
+# Chats stored before the reach paragraph was added still carry the label sentence.
+_RETIRED_SEARCHED_PATTERN = rf"Searched: case law as of {LOCKFILE_LABELS_PATTERN}\."
+_PARAGRAPH_BREAK = r"(?:\r?\n){2}"
 _MARKER = re.compile(
     rf"\[(?:SRC:)?[0-9]+\]|{re.escape(REMOVAL_NOTICE)}|{re.escape(VERIFYING_PLACEHOLDER)}|{re.escape(ANALYSIS_LABEL)}"
     rf"|{re.escape(UNPINCITEABLE_LINE)}"
+    rf"|(?:\A|{_PARAGRAPH_BREAK})"
+    rf"(?:{THIN_SUPPORT_PATTERN}|{REACH_PATTERN}|{FOOTER_PATTERN}|{_RETIRED_SEARCHED_PATTERN})"
+    rf"(?={_PARAGRAPH_BREAK}|\Z)"
 )
 _AT = re.compile(r"\bat[ \t]*\Z", re.IGNORECASE)
 _DASH_PAGE = r"[ \t]*[-–—][ \t]*[0-9]+"
@@ -179,7 +189,7 @@ def _cut(text: str, start: int, end: int, floor: int = 0) -> str:
 
 
 def counted_name_only(text: str, findings: Sequence[CitationFinding]) -> NameOnlyResult:
-    """Strip case citations, dockets, source markers, notices, and the analysis label.
+    """Strip case references and display text from an earlier answer.
 
     Drop the comma before a removed citation and keep the sentence's period
     when a bare supra span includes it. At each cut, fold adjoining

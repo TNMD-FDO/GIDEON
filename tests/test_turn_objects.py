@@ -9,7 +9,9 @@ import unittest
 import warnings
 from collections.abc import Iterator
 from dataclasses import replace
-from threading import Event, Lock
+from decimal import Decimal
+from functools import partial
+from threading import Event, Lock, get_ident
 from types import ModuleType
 from typing import cast
 from unittest.mock import DEFAULT, Mock, call, patch
@@ -27,7 +29,7 @@ from gideon.casecite.found import CaseCiteExtraction, FoundCitation
 from gideon.extraction import OBJECT_TYPES, ExactObject, contract, extract
 from gideon.extraction.grammar import registry_types
 from gideon.extraction.scoring import active_cases
-from gideon.turn import freeform, history, objects
+from gideon.turn import details, freeform, history, objects
 from gideon.turn.citation import CanonicalSpan
 from gideon.turn.kinds import read_user_details
 from gideon.turn.states import State, TurnFailure
@@ -329,12 +331,12 @@ class CitationEvidenceRead(unittest.TestCase):
         pin = ", 250–52"
         question = f"Fictitious question about {reporter.replace(' ', '  ')}{pin}."
         folded = f"Fictitious question about {reporter}{pin}."
-        history_text = "See Fictitious Lantern at 250. I know River."
+        history_text = "See Fictitious Lantern at 250. I know River. The wait lasted fourteen days."
         entries = (
             history.HistoryEntry("assistant", "Fictitious assistant reply about Beacon at 250."),
             history.HistoryEntry("user", history_text),
         )
-        details = read_user_details(question, entries)
+        user_details = read_user_details(question, entries)
         raw_finding = replace(finding_at(folded, reporter, "full"), reporter_cite=reporter)
         lock = Lock()
         base = replace(fictitious_hit(), case_name="Beacon v. Lantern")
@@ -350,12 +352,22 @@ class CitationEvidenceRead(unittest.TestCase):
         docket = "9:98-cv-01234-QZ"
         passage = f"The fictitious register lists {statute} and docket {docket}. " + "; ".join(
             f"{caption},  {cite}" for caption, cite in cases
-        )
+        ) + "; Id. at 601. The lamp stayed lit for 27 hours."
+        folded_passage = " ".join(passage.split())
         hit = replace(base, span=CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
+        without_span = replace(base, number=hit.number + 1)
+        caller = get_ident()
 
         def find(text: str) -> tuple[FoundCitation, ...]:
             self.assertTrue(lock.locked())
-            return (raw_finding,) if text == folded else ()
+            if text == folded:
+                return (raw_finding,)
+            if text == folded_passage:
+                return (
+                    *(finding_at(text, cite, "full") for _, cite in cases),
+                    finding_at(text, "Id. at 601", "id"),
+                )
+            return ()
 
         def extract_cases(text: str) -> CaseCiteExtraction:
             self.assertTrue(lock.locked())
@@ -372,15 +384,33 @@ class CitationEvidenceRead(unittest.TestCase):
 
         raw = Mock(side_effect=find)
         extractor = Mock(side_effect=extract_cases)
-        with patch.object(objects, "_EXTRACTION_LOCK", lock):
+        read_source = details.read_source
+
+        def read_values(text: str, excluded: tuple[details.Span, ...] = ()) -> frozenset[details.DetailValue]:
+            self.assertTrue(lock.locked())
+            self.assertNotEqual(get_ident(), caller)
+            return read_source(text, excluded)
+
+        self.assertIsNone(user_details.values)
+        with (
+            patch.object(objects, "_EXTRACTION_LOCK", lock),
+            patch.object(details, "read_source", side_effect=read_values) as sources,
+        ):
             evidence = asyncio.run(objects.read_citation_evidence(
-                question, entries, details, objects.folding_finder(raw), hits=(hit,), extractor=extractor,
+                question, entries, user_details, objects.folding_finder(raw), hits=(hit, without_span), extractor=extractor,
             ))
 
-        self.assertEqual(raw.call_args_list, [call(folded), call(history_text)])
+        self.assertEqual(raw.call_args_list, [call(folded), call(history_text), call(folded_passage)])
         extractor.assert_called_once_with(passage)
+        source_texts = (passage, question, history_text)
+        self.assertCountEqual((read.args[0] for read in sources.call_args_list if read.args[0] in source_texts), source_texts)
         self.assertEqual(evidence.user_forms, frozenset({(reporter.casefold(), pin), "fictitious lantern at 250"}))
-        self.assertIs(evidence.user_details, details)
+        self.assertEqual(evidence.user_details, replace(user_details, values=evidence.detail_evidence.user_values))
+        self.assertIs(evidence.user_details.values, evidence.detail_evidence.user_values)
+        self.assertEqual(evidence.detail_evidence.passages, {
+            hit.number: frozenset({details.NumberValue(Decimal(27), "hour")}),
+        })
+        self.assertEqual(evidence.detail_evidence.user_values, frozenset({details.NumberValue(Decimal(14), "day")}))
         self.assertEqual(evidence.passages[hit.number].objects, {("statute", "/us/usc/t18/s9999"), ("docket", docket.casefold())})
         self.assertEqual(evidence.passages[hit.number].text, " ".join(passage.casefold().split()))
         self.assertEqual(evidence.nested_cases, (
@@ -428,18 +458,27 @@ class CitationEvidenceRead(unittest.TestCase):
         entries = tuple(history.HistoryEntry("user", text) for text in texts[1:])
         details = read_user_details(texts[0], entries)
         lock = Lock()
-        for last, expiry_text in enumerate((*texts, *passages)):
-            with self.subTest(last=last):
+        steps = (
+            *(("finder", text) for text in texts),
+            *((stage, text) for text in passages for stage in ("extractor", "finder")),
+        )
+        for last, expiry in enumerate(steps):
+            with self.subTest(expiry=expiry):
                 clock = Mock(return_value=0.0)
+                reads = Mock()
 
-                def mark_read(text: str, expiry: str = expiry_text, worker_clock: Mock = clock) -> object:
+                def mark_read(
+                    stage: str, text: str, *, record: Mock = reads, expires_at: tuple[str, str] = expiry,
+                    worker_clock: Mock = clock,
+                ) -> object:
                     self.assertTrue(lock.locked())
-                    if text == expiry:
+                    record(stage, text)
+                    if (stage, text) == expires_at:
                         worker_clock.return_value = objects.EXTRACTION_TIMEOUT_SECONDS
                     return DEFAULT
 
-                finder = Mock(side_effect=mark_read, return_value=())
-                extractor = Mock(side_effect=mark_read, return_value=CaseCiteExtraction((), ()))
+                finder = Mock(side_effect=partial(mark_read, "finder"), return_value=())
+                extractor = Mock(side_effect=partial(mark_read, "extractor"), return_value=CaseCiteExtraction((), ()))
                 with (
                     patch.object(objects, "monotonic", clock),
                     patch.object(objects, "_EXTRACTION_LOCK", lock),
@@ -451,36 +490,39 @@ class CitationEvidenceRead(unittest.TestCase):
                     ))
 
                 self.assert_citation_failure(raised.exception, State.RETRIEVAL_TIMEOUT, 504)
-                self.assertEqual(finder.call_args_list, [call(text) for text in texts[:last + 1]])
-                self.assertEqual(extractor.call_args_list, [
-                    call(text) for text in passages[:max(0, last + 1 - len(texts))]
-                ])
+                self.assertEqual(reads.call_args_list, [call(stage, text) for stage, text in steps[:last + 1]])
                 build.assert_not_called()
                 self.assertFalse(lock.locked())
 
-    def test_finder_and_builder_errors_refuse_without_retaining_citation_text(self) -> None:
+    def test_citation_read_errors_refuse_without_retaining_citation_text(self) -> None:
         question = "Fictitious citation sentinel 999 F.3d 246."
+        passage = "Fictitious passage citation sentinel Id. at 601."
+        base = fictitious_hit()
+        hit = replace(base, span=CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
         details = read_user_details(question)
-        for failing in ("finder", "builder"):
+        for failing in ("question finder", "passage finder", "extractor", "detail builder"):
             with self.subTest(failing=failing):
-                finder = Mock(return_value=())
-                failing_step = Mock(side_effect=ValueError(question))
-                if failing == "finder":
-                    finder = failing_step
-                builder = failing_step if failing == "builder" else freeform.build_citation_evidence
+                failing_step = Mock(side_effect=ValueError(passage))
+                finder = Mock(side_effect=(
+                    ValueError(question) if failing == "question finder" else (),
+                    ValueError(passage) if failing == "passage finder" else (),
+                ))
+                extractor = failing_step if failing == "extractor" else self.empty_extractor
+                builder = failing_step if failing == "detail builder" else freeform.build_detail_evidence
                 with (
-                    patch.object(freeform, "build_citation_evidence", builder),
+                    patch.object(freeform, "build_detail_evidence", builder),
                     self.assertRaises(TurnFailure) as raised,
                 ):
                     asyncio.run(objects.read_citation_evidence(question, (), details, finder,
-                                                               hits=(), extractor=self.empty_extractor))
+                                                               hits=(hit,), extractor=extractor))
 
                 failure = raised.exception
                 self.assert_citation_failure(failure, State.EXTRACTION_FAILED, 500)
                 self.assertIsNone(failure.__context__)
                 self.assertIsNone(failure.__cause__)
-                self.assertNotIn(question, repr(failure.to_body()))
-                self.assertNotIn(question, "".join(traceback.format_exception(failure)))
+                for private in (question, passage):
+                    self.assertNotIn(private, repr(failure.to_body()))
+                    self.assertNotIn(private, "".join(traceback.format_exception(failure)))
 
 
 class Extraction(unittest.TestCase):

@@ -1,13 +1,15 @@
 {
-  "format": 1,
+  "format": 2,
   "courts": {
     "alnd": {"level": "district", "circuit": "ca11", "state": "AL", "name": "District Court, N.D. Alabama"},
     "ca1": {"level": "circuit", "circuit": "ca1", "state": null, "name": "Court of Appeals for the First Circuit"},
     "ca11": {"level": "circuit", "circuit": "ca11", "state": null, "name": "Court of Appeals for the Eleventh Circuit"},
+    "ca8": {"level": "circuit", "circuit": "ca8", "state": null, "name": "Court of Appeals for the Eighth Circuit"},
     "fx-sup-al": {"level": "state_supreme", "circuit": "ca11", "state": "AL", "name": "Fixture Alabama Supreme Court"},
     "scotus": {"level": "scotus", "circuit": null, "state": null, "name": "Supreme Court of the United States"}
   },
   "lockfiles": {
-    "corpus-2099-01-01": ["ca11", "scotus"]
+    "corpus-2099-01-01": {"courts": ["ca11", "scotus"], "case_law_date": "2098-12-31"},
+    "corpus-2099-02-01": {"courts": ["alnd", "ca11", "ca8", "fx-sup-al"], "case_law_date": "2098-11-30"}
   }
 }

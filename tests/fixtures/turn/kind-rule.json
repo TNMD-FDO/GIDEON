@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "cases": [
     {
       "name": "resolved tag takes precedence and opens a quotation",
@@ -162,16 +162,16 @@
       ]
     },
     {
-      "name": "bare numeral and a figure with a unit stay distinct",
+      "name": "a bare numeral can match a source figure with a unit",
       "question": "My number was 14. I waited 17 days.",
       "history": [],
       "case_names": [],
       "sentences": [
         {
           "text": "The keeper waited 14 days and marked the file 17.",
-          "kind": "analysis",
+          "kind": "user_fact",
           "shielded_spans": [],
-          "matched_spans": [],
+          "matched_spans": [[46, 48]],
           "unmatched_types": ["figure"],
           "quote_open": false
         }
@@ -218,17 +218,17 @@
       ]
     },
     {
-      "name": "spelled and numeric forms stay distinct",
+      "name": "spelled and numeric forms match by value and unit",
       "question": "I waited 14 months.",
       "history": [],
       "case_names": [],
       "sentences": [
         {
           "text": "It was a fourteen-month delay.",
-          "kind": "analysis",
+          "kind": "user_fact",
           "shielded_spans": [],
-          "matched_spans": [],
-          "unmatched_types": ["figure"],
+          "matched_spans": [[9, 23]],
+          "unmatched_types": [],
           "quote_open": false
         }
       ]
@@ -362,7 +362,7 @@
       ]
     },
     {
-      "name": "spelled date and numeric date stay distinct",
+      "name": "spelled and numeric dates match by value",
       "question": "The log says April twenty-third, 2097.",
       "history": [],
       "case_names": [],
@@ -377,10 +377,10 @@
         },
         {
           "text": "It says April 23, 2097.",
-          "kind": "analysis",
+          "kind": "user_fact",
           "shielded_spans": [],
-          "matched_spans": [],
-          "unmatched_types": ["figure"],
+          "matched_spans": [[8, 22]],
+          "unmatched_types": [],
           "quote_open": false
         }
       ]
@@ -562,17 +562,17 @@
       ]
     },
     {
-      "name": "a CRLF inside a paragraph keeps the quotation open",
+      "name": "a quoted user message can supply a figure",
       "question": "The note opened \"Stay put.\r\nI waited 14 days.",
       "history": [],
       "case_names": [],
       "sentences": [
         {
           "text": "I waited 14 days.",
-          "kind": "analysis",
+          "kind": "user_fact",
           "shielded_spans": [],
-          "matched_spans": [],
-          "unmatched_types": ["figure"],
+          "matched_spans": [[9, 16]],
+          "unmatched_types": [],
           "quote_open": false
         }
       ]
@@ -711,6 +711,7 @@
       "name": "a user-held reporter cite matches as one citation alongside ordinary details",
       "question": "I waited 19 months for the fictitious lantern permit.",
       "history": [{"role": "user", "text": "My fictitious example cited 999 F.3d 4719."}],
+      "message_findings": {"1": [{"start": 28, "end": 41, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 4719", "pincite": null}]},
       "case_names": ["Fictitious Lantern v. Beacon"],
       "sentences": [
         {
@@ -1138,6 +1139,127 @@
           "shielded_spans": [],
           "matched_spans": [[0, 25]],
           "unmatched_types": ["case"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a full date supplies its year",
+      "question": "The fictitious keeper filed on April 23, 2097.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The fictitious keeper filed in 2097.",
+          "kind": "user_fact",
+          "shielded_spans": [],
+          "matched_spans": [[31, 35]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a converted length remains unmatched",
+      "question": "The fictitious permit lasted ten years.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The fictitious permit lasted 120 months.",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "clock words in untagged sentences use the user's time",
+      "question": "The fictitious beacon went dark at 12:00 p.m.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The fictitious beacon went dark at noon.",
+          "kind": "user_fact",
+          "shielded_spans": [],
+          "matched_spans": [[35, 39]],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "The fictitious beacon went dark at midnight.",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "both ends of a range take its stated unit",
+      "question": "The fictitious permit lasted between ten and fifteen years.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The fictitious permit lasted 10 to 15 years.",
+          "kind": "user_fact",
+          "shielded_spans": [],
+          "matched_spans": [[29, 31], [35, 43]],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a range cannot borrow an endpoint with another unit",
+      "question": "The fictitious keeper marked 10 days and 15 years.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The fictitious permit lasted 10 to 15 years.",
+          "kind": "user_fact",
+          "shielded_spans": [],
+          "matched_spans": [[35, 43]],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a numeral from a statute alone is unsupported",
+      "question": "My fictitious example cites 18 U.S.C. \u00a7 9237.",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The fictitious clerk counted 9237.",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a numeral from a reporter cite alone is unsupported",
+      "question": "My fictitious example cited 999 F.3d 4719.",
+      "history": [],
+      "case_names": [],
+      "message_findings": {"0": [{"start": 28, "end": 41, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 4719", "pincite": null}]},
+      "sentences": [
+        {
+          "text": "The fictitious clerk counted 4719.",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
           "quote_open": false
         }
       ]

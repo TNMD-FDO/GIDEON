@@ -1,7 +1,7 @@
 """Install corpus lockfiles through worker jobs and changed collection builds.
 
 Fetch, verify, record, stage, ingest, overruled, and agreement lead to collections,
-installed, clean, and retain.
+installed, clean, retain, and coverage.
 
 A stage counts write is one transaction: an interrupt leaves either no rows or
 the source's rows, which the next run compares.
@@ -10,7 +10,7 @@ the source's rows, which the next run compares.
 import argparse
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,11 +23,14 @@ from gideon.host import (
     fetch,
     models,
     overruled,
+    owui,
     report,
+    site,
     stack,
     staging,
+    tls,
 )
-from gideon.host.corpus import artifacts, record, snapshots
+from gideon.host.corpus import artifacts, coverage, record, snapshots
 from gideon.host.corpus.lockfile import (
     LABEL,
     Lockfile,
@@ -255,6 +258,9 @@ def _run_install_stages(
     sleep: Callable[[float], None],
     monotonic: Callable[[], float],
     active_stage: list[str],
+    *,
+    site_path: PathLike,
+    client_factory: Callable[..., owui.Client] | None,
 ) -> int:
     """Run the worker stages, changed generation builds, installed move, and cleanup."""
 
@@ -371,10 +377,20 @@ def _run_install_stages(
     code = _retain(host, rendered_dir, snapshots_root)
     if code:
         return code
+    active_stage[0] = "coverage"
+    try:
+        coverage_row = _coverage_stage(
+            host, rendered_dir, checkout, site_path, lockfile.label, clock, sleep, client_factory,
+        )
+    except KeyboardInterrupt:
+        coverage_row = StageResult(
+            "coverage", False, f"interrupted; {lockfile.label} is installed", _coverage_fix(lockfile.label),
+        )
+    report.print_stage(coverage_row)
     for generation in rows:
         if generation.state == "built":
             print(f"Next: run {report.command(f'index promote {generation.gen_id}')} to serve it.")
-    return 0
+    return int(not coverage_row.ok)
 
 
 def _collections(
@@ -1173,6 +1189,140 @@ def _retain(host: CorpusHost, rendered_dir: PathLike, snapshots_root: PathLike) 
     return 0
 
 
+def _coverage_fix(label: str, repair: str = "") -> str:
+    apply_command = report.command("apply")
+    if apply_command not in repair:
+        repair = f"{repair} Run {apply_command} to write and verify Legal's description.".lstrip()
+    return (
+        f"{repair} "
+        f"Running {report.command(f'{COMMAND_PATH} {label}')} again also writes it "
+        "after re-reading every pinned file."
+    )
+
+
+def _coverage_removals(detail: str, removed_models: tuple[str, ...]) -> str:
+    if removed_models:
+        return f"{detail}; removed models: {', '.join(removed_models)}"
+    return detail
+
+
+def _coverage_refusal(
+    label: str, problem: Problem, *, state: owui.ModelWriteState = owui.ModelWriteState.NOT_WRITTEN,
+    removed_models: tuple[str, ...] = (), description: str = "the coverage line",
+) -> StageResult:
+    if state is owui.ModelWriteState.WRITTEN:
+        status = f"{description.capitalize()} was written and the live listing was not refreshed"
+    elif state is owui.ModelWriteState.UNCONFIRMED:
+        status = f"{label} is installed and the stage could not confirm whether {description} was written"
+    else:
+        status = f"{label} is installed and Legal's description was not written"
+    detail = _coverage_removals(f"{status}. {problem.problem}", removed_models)
+    fix = _coverage_fix(label)
+    if problem.fix and problem.fix != fix:
+        fix = _coverage_fix(label, problem.fix)
+    return StageResult("coverage", False, detail, fix)
+
+
+def _coverage_manifest(host: CorpusHost, path: Path) -> Mapping[str, object] | Problem | None:
+    try:
+        manifest = owui.load_manifest(host, path)
+        return manifest if owui.has_legal_record(manifest) else None
+    except ValueError as exc:
+        return Problem(str(exc), "")
+    except owui.OwuiError as exc:
+        return Problem(exc.problem, exc.fix)
+
+
+def _coverage_input_problem(errors: Sequence[site.SiteError | models.ModelsLockError]) -> Problem:
+    return Problem(
+        "; ".join(error.problem for error in errors),
+        " ".join(dict.fromkeys(error.fix for error in errors)),
+    )
+
+
+def _coverage_stage(
+    host: CorpusHost,
+    rendered_dir: PathLike,
+    checkout: Path,
+    site_path: PathLike,
+    label: str,
+    clock: Callable[[], datetime],
+    sleep: Callable[[float], None],
+    client_factory: Callable[..., owui.Client] | None,
+) -> StageResult:
+    manifest_path = Path(rendered_dir) / "open-webui/manifest.yaml"
+    no_legal = StageResult("coverage", True, "this host has no Legal record; nothing was written", "")
+    manifest = _coverage_manifest(host, manifest_path)
+    if isinstance(manifest, Problem):
+        return _coverage_refusal(label, manifest)
+    if manifest is None:
+        return no_legal
+
+    model_lock = backuplock.MODEL_RECORDS_LOCK
+    try:
+        outcome = backuplock.take_with_wait(
+            host, command=report.command_name(f"{COMMAND_PATH} {label}"),
+            now=clock(), lock=model_lock, sleep=sleep,
+        )
+    except OSError as exc:
+        return _coverage_refusal(label, Problem(
+            f"the {model_lock.noun} lock could not be taken: {exc}",
+            f"Repair access to the {model_lock.noun} lock.",
+        ))
+    if outcome.problem is not None:
+        return _coverage_refusal(label, Problem(outcome.problem.problem, "Wait for the lock holder to finish."))
+
+    try:
+        manifest = _coverage_manifest(host, manifest_path)
+        if isinstance(manifest, Problem):
+            return _coverage_refusal(label, manifest)
+        if manifest is None:
+            return no_legal
+
+        loaded_site = site.load_site(Path(site_path), host=host)
+        if loaded_site.errors:
+            return _coverage_refusal(label, _coverage_input_problem(loaded_site.errors))
+        assert loaded_site.config is not None
+        config = loaded_site.config
+        loaded_models = models.load_models_lock(checkout / "models.lock", host=host)
+        if loaded_models.errors:
+            return _coverage_refusal(label, _coverage_input_problem(loaded_models.errors))
+        assert loaded_models.lock is not None
+        profile = models.select_profile(loaded_models.lock, config.hardware_profile)
+        if isinstance(profile, Problem):
+            return _coverage_refusal(label, profile)
+
+        # Apply can recover this last stage without repeating snapshot verification.
+        source = coverage.read_coverage(host, rendered_dir, checkout, profile.corpus_line, command_path="apply")
+        if isinstance(source, Problem):
+            return _coverage_refusal(label, source)
+        make_client = client_factory or owui.ingress_client_factory(config.hostname, ca_path=tls.CA_PATH)
+        retry = _coverage_fix(label)
+        pushed = owui.sync_legal_coverage(
+            host, make_client, manifest, rendered_dir=rendered_dir, legal_coverage=source.sentence,
+            missing_key_fix=retry, missing_group_fix=retry,
+        )
+        if pushed.problem is not None:
+            fix = pushed.fix
+            if fix == stack.logs_fix(rendered_dir, "open-webui"):
+                fix = f"Run {fix}."
+            return _coverage_refusal(
+                label, Problem(pushed.problem, fix), state=pushed.state, removed_models=pushed.removed_models,
+                description="the coverage line" if source.sentence is not None else "Legal's fixed description",
+            )
+        if source.label is None:
+            detail = f"Legal's description is its fixed text because no installed lockfile is on line {source.line!r}"
+        else:
+            detail = (
+                f"Legal coverage is from {source.label}: {source.court_count} "
+                f"{'court' if source.court_count == 1 else 'courts'}, snapshot date {source.snapshot_date}"
+            )
+        return StageResult("coverage", True, _coverage_removals(detail, pushed.removed_models), "")
+    finally:
+        if outcome.state is backuplock.State.HELD:
+            backuplock.release(host, lock=model_lock)
+
+
 def run_corpus_install(
     args: argparse.Namespace,
     *,
@@ -1186,6 +1336,7 @@ def run_corpus_install(
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
     sources: Sequence[SourceDefinition] = SOURCES,
+    client_factory: Callable[..., owui.Client] | None = None,
 ) -> int:
     """Install a lockfile, build changed generations, clean its work, and retain snapshots."""
     io = host if host is not None else RealHost()
@@ -1207,6 +1358,7 @@ def run_corpus_install(
         return _run_install_stages(
             io, rendered_dir, root, snapshots_root, work_root, lockfile, court_map,
             inputs_by_collection, chunk_guards, clock, sleep, monotonic, active_stage,
+            site_path=site_path, client_factory=client_factory,
         )
     except KeyboardInterrupt:
         if active_stage[0] == "fetch":
@@ -1283,6 +1435,11 @@ def run_corpus_install(
             return _refuse(
                 "retain", "interrupted; a directory removed in part is removed whole by the next run",
                 f"Run {report.command(COMMAND_PATH)} again to finish retention.",
+            )
+        if active_stage[0] == "coverage":
+            return _refuse(
+                "coverage", "interrupted; the label is installed and Legal's description may not be written",
+                _coverage_fix(args.label),
             )
         return _refuse(
             active_stage[0], "interrupted; nothing was recorded",

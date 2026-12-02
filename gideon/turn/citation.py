@@ -218,16 +218,23 @@ def _bounded_footnote_label(label: str | None) -> str | None:
     return label if label and len(label) <= FOOTNOTE_LABEL_LIMIT else None
 
 
+def shown_section_attribution(hit: CitationHit) -> tuple[str | None, str | None]:
+    """Return the footnote label and section author shown in the citation."""
+
+    if hit.section_type == "footnote":
+        return _bounded_footnote_label(hit.footnote_label), None
+    return None, hit.section_author if hit.section_type in _NAMED_SECTIONS else None
+
+
 def _section_label(hit: CitationHit) -> str:
     label = SECTION_LABELS.get(hit.section_type)
     if label is None:
         raise ValueError("unsupported citation section type")
+    footnote, author = shown_section_attribution(hit)
     if hit.section_type == "footnote":
-        footnote = _bounded_footnote_label(hit.footnote_label)
         return f"[fn {footnote}]" if footnote else "[fn]"
-    named_section = _NAMED_SECTIONS.get(hit.section_type)
-    if hit.section_author and named_section:
-        return f"({hit.section_author}, J., {named_section})"
+    if author:
+        return f"({author}, J., {_NAMED_SECTIONS[hit.section_type]})"
     return label
 
 

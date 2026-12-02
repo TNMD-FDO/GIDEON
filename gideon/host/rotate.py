@@ -38,7 +38,7 @@ from gideon.host.render.services import slow_start_services
 from gideon.host.report import StageResult, print_stage, refusal
 from gideon.host.secrets import registry_entry, secret_path
 from gideon.host.stores import ROLE_SPECS
-from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+from gideon.host.sysio import Host, PathLike, RealHost
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
@@ -462,7 +462,7 @@ def _recreate(
 def run_secrets_rotate(
     args: object,
     *,
-    host: LockingHost | None = None,
+    host: apply.ApplyHost | None = None,
     rendered_dir: PathLike = _RENDERED_DIR,
     site_path: PathLike = _SITE_PATH,
     lock_path: PathLike | None = None,

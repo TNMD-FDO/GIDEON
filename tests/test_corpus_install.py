@@ -32,13 +32,14 @@ from gideon.host import (
     derivedstores,
     fetch,
     models,
+    owui,
     report,
     secrets,
     stack,
     staging,
     worker,
 )
-from gideon.host.corpus import install, snapshots
+from gideon.host.corpus import coverage, install, snapshots
 from gideon.host.corpus.lockfile import (
     IndexDocument,
     Lockfile,
@@ -69,6 +70,8 @@ from gideon.host.sysio import Command, PathLike, RealHost
 
 ROOT = Path(__file__).resolve().parent.parent
 RENDERED = "/rendered"
+MANIFEST_PATH = Path(RENDERED) / "open-webui/manifest.yaml"
+NO_LEGAL_ROW = "coverage: ok — this host has no Legal record; nothing was written"
 NOW = datetime(2099, 1, 5, 4, 5, 6, tzinfo=UTC)
 FILE_PATH = "objects/fictitious.txt"
 SITE_PATH = "/etc/gideon/site.yaml"
@@ -100,6 +103,9 @@ class FakeHost(RealHost):
         self.supersede_on_write = False
         self.lock_holder: str | None = None
         self.lock_releases = 0
+        self.model_records_holder: str | None = None
+        self.model_records_releases = 0
+        self.manifest_text: str | None = "models: []\n"
         self.reseed_entries: list[str] = []
         self.reseed_lock_reads: list[str | None] = []
         self.calls: list[list[str]] = []
@@ -378,6 +384,11 @@ class FakeHost(RealHost):
                 return self.engine_holder
             self.engine_holder = record
             return None
+        if str(path) == backuplock.MODEL_RECORDS_LOCK.path:
+            if self.model_records_holder is not None:
+                return self.model_records_holder
+            self.model_records_holder = record
+            return None
         assert str(path) == backuplock.CORPUS_LOCK.path
         if self.lock_holder is not None:
             return self.lock_holder
@@ -388,6 +399,10 @@ class FakeHost(RealHost):
         if str(path) == backuplock.ENGINE_LOCK.path:
             self.engine_holder = None
             self.engine_releases += 1
+            return
+        if str(path) == backuplock.MODEL_RECORDS_LOCK.path:
+            self.model_records_holder = None
+            self.model_records_releases += 1
             return
         assert str(path) == backuplock.CORPUS_LOCK.path
         self.lock_holder = None
@@ -401,6 +416,10 @@ class FakeHost(RealHost):
             if self.site_text is None:
                 raise FileNotFoundError(str(path))
             return self.site_text
+        if Path(path) == MANIFEST_PATH:
+            if self.manifest_text is None:
+                raise FileNotFoundError(str(path))
+            return self.manifest_text
         if str(path) in {f"{RENDERED}/compose.yaml", f"{CI_ROOT}/compose.yaml"}:
             return yaml.safe_dump({"services": {name: {} for name in self.declared}})
         return super().read_text(path, encoding=encoding)
@@ -1321,6 +1340,7 @@ class Install(unittest.TestCase):
         monotonic: Callable[[], float] | None = None,
         sources: tuple[SourceDefinition, ...] | None = None,
         clock: Callable[[], datetime] = lambda: NOW,
+        client_factory: Callable[..., owui.Client] | None = None,
     ) -> tuple[int, str, str]:
         self.host.current_label = label or self.labels[0]
         out, err = io.StringIO(), io.StringIO()
@@ -1332,6 +1352,7 @@ class Install(unittest.TestCase):
                 sleep=sleep or (lambda _seconds: None),
                 monotonic=monotonic or (lambda: 0.0),
                 sources=sources if sources is not None else (self.source,),
+                client_factory=client_factory,
             )
         return code, out.getvalue(), err.getvalue()
 
@@ -1433,6 +1454,7 @@ class Install(unittest.TestCase):
             f"installed: ok — {lockfile.label}: installed at {NOW.isoformat()}; none superseded",
             f"clean: ok — removed {self.work / lockfile.label}",
             f"retain: ok — 1 kept ({lockfile.label}), 0 removed, 1 unpinned",
+            NO_LEGAL_ROW,
             f"Next: run {report.command(f'index promote {name}')} to serve it.",
         ])
 
@@ -1623,6 +1645,25 @@ class Install(unittest.TestCase):
         self.assertEqual(self.host.seed_writes, [])
         self.assertEqual(self.host.deferred_urls, [])
         self.assertEqual(self.host.record_writes, 0)
+
+    def test_no_legal_record_skips_the_model_lock_corpus_reader_and_frontend(self) -> None:
+        def unexpected_client(**_credentials: str) -> owui.Client:
+            self.fail("the coverage stage requested a frontend client")
+
+        with (
+            patch.object(coverage, "read_coverage", side_effect=AssertionError) as read,
+            patch.object(owui, "sync_legal_coverage", side_effect=AssertionError) as sync,
+        ):
+            code, out, err = self.run_install(client_factory=unexpected_client)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(NO_LEGAL_ROW, out)
+        self.assertLess(out.index("retain: ok"), out.index(NO_LEGAL_ROW))
+        self.assertLess(out.index(NO_LEGAL_ROW), out.index("Next:"))
+        self.assertNotIn(backuplock.MODEL_RECORDS_LOCK.path, self.host.lock_paths)
+        self.assertNotIn(str(secrets.secret_path("gideon_admin_api_key")), self.host.secret_reads)
+        read.assert_not_called()
+        sync.assert_not_called()
 
     def test_ok_path_keeps_existing_file(self) -> None:
         code, out, err = self.run_install()

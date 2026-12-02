@@ -31,7 +31,7 @@ Render produces the release's configuration, with `--diff` showing the changes b
 
 ### gideon apply
 
-Apply brings the running stack into agreement with the site file and the release: it converges the stack, generates absent secrets, fetches the profile's models, and verifies the services. A CSA runs it after editing `/etc/gideon/site.yaml`. It needs root, and it refuses while an evaluation holds the engine lock. An apply that recreates or finds down a service a user's turn passes through tells users that GIDEON is unavailable before it changes anything, and takes the announcement down when it exits.
+Apply brings the running stack into agreement with the site file and the release: it converges the stack, generates absent secrets, fetches the profile's models, and verifies the services. A CSA runs it after editing `/etc/gideon/site.yaml`. It needs root, and it refuses while an evaluation holds the engine lock. An apply that recreates or finds down a service a user's turn passes through tells users that GIDEON is unavailable before it changes anything, and takes the announcement down when it exits. It also ends the Legal chat's description with its coverage line, the courts and case-law date of the installed corpus, or leaves the fixed description when no corpus is installed on the profile's line.
 
 **Command.** `gideon apply`.\
 **Steps.** [docs/runbooks/install-upgrade.md §4](runbooks/install-upgrade.md).
@@ -220,7 +220,7 @@ Corpus watch reads fetched sources' indexes and captured sources' recorded bindi
 
 ### gideon corpus install <label>
 
-Corpus install fetches, verifies, records, stages, and ingests the pinned corpus, measures agreement, applies known overrulings, and builds generations whose inputs changed. Once that work succeeds, it marks the label installed, removes its work directory, and retains needed snapshots. A CSA runs it after installation, with a passing smoke run over the sibling's sample before a production build.
+Corpus install fetches, verifies, records, stages, and ingests the pinned corpus, measures agreement, applies known overrulings, and builds generations whose inputs changed. Once that work succeeds, it marks the label installed, removes its work directory, and retains needed snapshots. Last, it rewrites the Legal chat's coverage line, the courts and case-law date of the newest installed corpus; if that write fails, `gideon apply` writes it. A CSA runs it after installation, with a passing smoke run over the sibling's sample before a production build.
 
 **Command.** `gideon corpus install <label>`.\
 **Steps.** [docs/runbooks/install-upgrade.md §1](runbooks/install-upgrade.md).

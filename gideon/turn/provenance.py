@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 from gideon.turn.fusion import FusionResult
 from gideon.turn.plan import PLAN_VERSION, QueryPlan
-from gideon.turn.prompt import OutOfCorpusCourt, OutOfCorpusObject, PromptProvenance
+from gideon.turn.prompt import (
+    OutOfCorpusCourt,
+    OutOfCorpusObject,
+    PromptProvenance,
+    stated_scope_line,
+)
 
 if TYPE_CHECKING:
     from gideon.turn.config import RetrievalConfig
@@ -18,7 +23,7 @@ if TYPE_CHECKING:
     from gideon.turn.objectleg import ObjectLegResult
     from gideon.turn.objects import TurnObject
     from gideon.turn.plan import PlanIntent, PlanOutcome
-    from gideon.turn.scope import CourtFile, StatedScope
+    from gideon.turn.scope import CourtFile, SearchedCorpus, StatedScope
 
 
 class _Generation(Protocol):
@@ -185,6 +190,11 @@ def _out_of_corpus_courts(
     return tuple(OutOfCorpusCourt(court, court_file.court_name(court)) for court in outside_courts)
 
 
+def _named_courts(stated_scope: StatedScope | None, court_file: CourtFile) -> tuple[str, ...]:
+    named = () if stated_scope is None else stated_scope.named
+    return tuple(court_file.court_name(match.court) for match in named)
+
+
 @dataclass(frozen=True, slots=True)
 class StatusLineFacts:
     """The retrieval facts shown on the turn's status line."""
@@ -204,11 +214,10 @@ def status_line_facts(
 ) -> StatusLineFacts:
     """Read the searched labels, named scope, unresolved references, and final set size."""
 
-    named = () if stated_scope is None else stated_scope.named
     passage_count = len(final_set.hits)
     return StatusLineFacts(
         lockfiles=tuple(lockfiles),
-        named_courts=tuple(court_file.court_name(match.court) for match in named),
+        named_courts=_named_courts(stated_scope, court_file),
         out_of_corpus_courts=tuple(court.name for court in _out_of_corpus_courts(stated_scope, court_file)),
         out_of_corpus_object_count=len(_out_of_corpus_objects(objects, object_leg, stated_scope)),
         fallback=plan_outcome is not None and plan_outcome.mode == "fallback",
@@ -220,14 +229,19 @@ def status_line_facts(
 def prompt_provenance(
     *, lockfiles: Sequence[str], plan_outcome: PlanOutcome | None, objects: Sequence[TurnObject],
     object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet, court_file: CourtFile,
+    searched_corpus: SearchedCorpus,
 ) -> PromptProvenance:
     """Describe the searched corpus and the unresolved references for the Legal prompt."""
 
     final_chunk_ids = {hit.chunk_id for hit in final_set.hits}
     unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
+    filter_lines: tuple[str, ...] = ()
+    if stated_scope is not None:
+        filter_lines = (stated_scope_line(_named_courts(stated_scope, court_file), searched_corpus.court_names),)
     return PromptProvenance(
         lockfiles=tuple(lockfiles),
         plan_mode="off" if plan_outcome is None else plan_outcome.mode,
+        filter_lines=filter_lines,
         out_of_corpus_objects=tuple(
             OutOfCorpusObject(index, obj.object_type, obj.resolved, not final_chunk_ids.isdisjoint(obj.citing_chunk_ids))
             for index, obj in unresolved.items()
@@ -240,7 +254,7 @@ def retrieval_provenance(
     *, config: RetrievalConfig, collection: str, legs: Mapping[str, LegRun], fusion: FusionResult,
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
-    exemption: SupportExemption | None, history_counts: HistoryCounts,
+    exemption: SupportExemption | None, history_counts: HistoryCounts, every_instance: bool,
 ) -> dict[str, object]:
     """Describe how the turn's search queries produced the pool and final set."""
 
@@ -327,7 +341,7 @@ def retrieval_provenance(
             "floor": final_set.counts["floor"],
             "dropped": final_set.counts["floor_dropped"],
             "best_under_floor": final_set.counts["best_under_floor"],
-            "question": {"kind": "law", "decided_by": "default"},
+            "question": {"kind": "law", "decided_by": "default", "every_instance": every_instance},
             "exemption": exemption,
         },
     }
@@ -338,7 +352,7 @@ def reply_body(
     legs: Mapping[str, LegRun], objects: Sequence[TurnObject], object_leg: ObjectLegResult,
     stated_scope: StatedScope | None, retrieval_config_hash: str, timings: TurnTimings,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
-    exemption: SupportExemption | None, history_counts: HistoryCounts,
+    exemption: SupportExemption | None, history_counts: HistoryCounts, every_instance: bool,
 ) -> dict[str, object]:
     """Build the JSON-ready reply for a turn that reached retrieval."""
 
@@ -357,7 +371,7 @@ def reply_body(
             config=config, collection=generation.collection, legs=legs, fusion=fusion,
             objects=objects, object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
             plan_outcome=plan_outcome, route=route, sub_queries=sub_queries, exemption=exemption,
-            history_counts=history_counts,
+            history_counts=history_counts, every_instance=every_instance,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),

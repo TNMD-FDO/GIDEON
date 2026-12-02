@@ -77,10 +77,12 @@ class TurnProvenance(unittest.TestCase):
                     config=config, collection="fixture-caselaw", legs={}, fusion=FusionResult((), {}),
                     objects=objects, object_leg=object_leg, stated_scope=scope, final_set=self.final_set,
                     plan_outcome=None, route=None, sub_queries=(), exemption=None, history_counts=HistoryCounts(0, 0),
+                    every_instance=False,
                 )
+                searched = self.court_file.searched_corpus(self.lockfiles, scope)
                 prompt = prompt_provenance(
                     lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
-                    stated_scope=scope, final_set=self.final_set, court_file=self.court_file,
+                    stated_scope=scope, final_set=self.final_set, court_file=self.court_file, searched_corpus=searched,
                 )
                 resolved = "unresolved" if scope is None else "unresolved_in_scope"
                 entries = [
@@ -90,9 +92,16 @@ class TurnProvenance(unittest.TestCase):
                     {"index": 6, "type": "docket", "resolved": resolved, "citing_hits": 0},
                 ]
                 expected_courts: tuple[OutOfCorpusCourt, ...] = ()
+                filter_lines: tuple[str, ...] = ()
                 if scope is not None:
                     entries.append({"type": "court", "resolved": outside})
                     expected_courts = (OutOfCorpusCourt(outside, courts[outside]["name"]),)
+                    named_names = ", ".join(courts[court]["name"] for court in (outside, inside))
+                    searched_names = ", ".join(courts[court]["name"] for court in ("scotus", inside, "alnd"))
+                    filter_lines = (
+                        f"The courts named in the question were {named_names}. "
+                        f"The courts searched within that scope were {searched_names}.",
+                    )
                 self.assertEqual(json.dumps(reply["out_of_corpus_objects"]), json.dumps(entries))
                 reply_objects = reply["objects"]
                 assert isinstance(reply_objects, list)
@@ -101,7 +110,7 @@ class TurnProvenance(unittest.TestCase):
                     [False, True, True, True, False, True],
                 )
                 self.assertEqual(prompt, PromptProvenance(
-                    self.lockfiles, "off", out_of_corpus_objects=(
+                    self.lockfiles, "off", filter_lines=filter_lines, out_of_corpus_objects=(
                         OutOfCorpusObject(2, "case_cite", resolved, True),
                         OutOfCorpusObject(3, "case_cite", resolved, False),
                         OutOfCorpusObject(4, "case_cite", resolved, False),
@@ -123,7 +132,9 @@ class TurnProvenance(unittest.TestCase):
                 **self.fixture["courts"],
                 inside_id: {"level": "circuit", "circuit": inside_id, "state": None, "name": inside_name},
             },
-            "lockfiles": {label: [inside_id] for label in lockfiles},
+            "lockfiles": {
+                label: {**self.fixture["lockfiles"][label], "courts": [inside_id, "scotus"]} for label in lockfiles
+            },
         }
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "courts.json"
@@ -156,9 +167,12 @@ class TurnProvenance(unittest.TestCase):
         prompt = prompt_provenance(
             lockfiles=lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
             stated_scope=scope, final_set=final_set, court_file=court_file,
+            searched_corpus=court_file.searched_corpus(lockfiles, scope),
         )
         self.assertEqual(prompt.lockfiles, lockfiles)
         self.assertEqual(prompt.plan_mode, recorded["plan_mode"])
+        _, provenance_block, _ = fixture["stated_scope"]["last_message"]["content"].rsplit("\n\n", 2)
+        self.assertEqual(prompt.filter_lines, (provenance_block.splitlines()[3],))
         self.assertEqual(prompt.out_of_corpus_courts, (OutOfCorpusCourt(**outside),))
         self.assertEqual(
             [(obj.index, obj.object_type, obj.resolved) for obj in prompt.out_of_corpus_objects],
@@ -181,7 +195,7 @@ class TurnProvenance(unittest.TestCase):
         for value in (*named_courts, *lockfiles):
             self.assertNotIn(value, repr(facts))
 
-    def test_reply_serializes_history_counts_and_elapsed_milliseconds(self) -> None:
+    def test_reply_serializes_history_counts_timing_and_every_instance(self) -> None:
         config = effective_config(reranker=False)
         assert isinstance(config, dict)
         generation = PinnedGeneration(
@@ -192,9 +206,9 @@ class TurnProvenance(unittest.TestCase):
             record=0, extraction=0, plan=0, embedding=0, dense=(), controlling=None, lexical=(), objects=None,
             fusion=0, rerank_passages=0, rerank_queue=0, rerank=0, passages=0, total=1,
         )
-        for counts, stages, removed, milliseconds in (
-            (HistoryCounts(2, 1), timings, None, 0.0),
-            (HistoryCounts(2, 1, 3), replace(timings, history=0.25), 3, 250.0),
+        for counts, stages, removed, milliseconds, every_instance in (
+            (HistoryCounts(2, 1), timings, None, 0.0, False),
+            (HistoryCounts(2, 1, 3), replace(timings, history=0.25), 3, 250.0, True),
         ):
             with self.subTest(removed=removed):
                 reply = reply_body(
@@ -202,11 +216,15 @@ class TurnProvenance(unittest.TestCase):
                     legs={}, objects=(), object_leg=ObjectLegResult({}, None, 3, 0, 0, {}), stated_scope=None,
                     retrieval_config_hash="fixture-config-hash", timings=stages, plan_outcome=None, route=None,
                     sub_queries=(), exemption=None, history_counts=counts,
+                    every_instance=every_instance,
                 )
                 provenance, timing_ms = reply["provenance"], reply["timings_ms"]
                 assert isinstance(provenance, dict) and isinstance(timing_ms, dict)
                 self.assertEqual(provenance["history"], {"entries": 2, "assistant_entries": 1, "citations_removed": removed})
                 self.assertEqual(timing_ms["history"], milliseconds)
+                self.assertEqual(provenance["support"]["question"], {
+                    "kind": "law", "decided_by": "default", "every_instance": every_instance,
+                })
 
     def test_prompt_uses_the_plan_outcomes_mode(self) -> None:
         plan = QueryPlan("lookup", ("Fictitious moonbell question",), (), 0, 0, None)
@@ -216,4 +234,5 @@ class TurnProvenance(unittest.TestCase):
                     lockfiles=self.lockfiles, plan_outcome=outcome, objects=(),
                     object_leg=ObjectLegResult({}, None, 3, 0, 0, {}),
                     stated_scope=None, final_set=self.final_set, court_file=self.court_file,
+                    searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
                 ), PromptProvenance(self.lockfiles, mode))

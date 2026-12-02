@@ -45,7 +45,7 @@ from gideon.host.report import Problem
 from gideon.host.sysio import PathLike
 from gideon.worker import treatment
 from gideon.worker.citations import NewCitation
-from tools import kits
+from tools import kits, recordread
 from tools.synthetic import draft, intake, manifest
 
 QUESTION = "FICTITIOUS PRIVATE QUESTION SENTINEL"
@@ -976,9 +976,12 @@ class Draft(unittest.TestCase):
                 source = next(i for i, line in enumerate(sheet) if line.startswith("Source:"))
                 self.assertEqual(sheet[source + 1], f"Case name: {CASE_NAME}")
                 self.assert_private_absent(output + errors + (out / "manifest.json").read_text())
-                facts = draft._facts(cast(draft.DraftHost, host), RENDERED, tuple(
+                rows = tuple(
                     (row["source_id"], row["canonical_text_sha256"], row["doc_id"]) for row in host.manifest_rows
-                ))
+                )
+                facts = recordread.opinion_facts(
+                    cast(draft.DraftHost, host), RENDERED, rows, source_id_fix="Use a fictitious opinion identity.",
+                )
                 self.assertEqual(facts[101].case_name, host.documents[0]["case_name"])
                 self.assertNotIn(CASE_NAME, repr(facts))
 
@@ -1024,6 +1027,26 @@ class Draft(unittest.TestCase):
                     self.assertEqual(provenance["discards"], [{"reason": reason, "source_id": source, "edge": None, "kind": None}])
                     self.assert_private_absent(output + errors)
 
+    def test_source_id_without_an_opinion_identity_refuses_with_the_sample_fix(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host = SyntheticHost(1)
+            host.manifest_rows[0]["source_id"] = "fictitious:not-an-opinion"
+            out = root / "draft"
+
+            code, output, errors = _run(host, root, out, count=1)
+
+            self.assertEqual((code, output), (1, WINDOW_ROW))
+            self.assertEqual(
+                errors,
+                "facts: refused — generation source id is not an opinion identity. "
+                "Fix: For treatment and trap, name a production caselaw generation; for other categories, "
+                "Run sudo python3 -m gideon index build caselaw --sample, then retry.\n",
+            )
+            self.assertFalse(any(argv == tuple(record.reader_argv(RENDERED)) for argv, _ in host.calls))
+            self.assertEqual(host.bodies, [])
+            self.assertFalse(out.exists())
+
     def test_new_document_facts_are_required_typed_and_withheld_from_repr(self) -> None:
         cases: tuple[tuple[str, object], ...] = (
             ("precedential", None), ("precedential", "invented"), ("precedential", []),
@@ -1046,7 +1069,9 @@ class Draft(unittest.TestCase):
         host = SyntheticHost(1)
         host.documents[0]["case_name"] = QUESTION
         rows = tuple((row["source_id"], row["canonical_text_sha256"], row["doc_id"]) for row in host.manifest_rows)
-        facts = draft._facts(cast(draft.DraftHost, host), RENDERED, rows)
+        facts = recordread.opinion_facts(
+            cast(draft.DraftHost, host), RENDERED, rows, source_id_fix="Use a fictitious opinion identity.",
+        )
         self.assertEqual(facts[101].case_name, QUESTION)
         self.assertEqual(facts[101].precedential, "published")
         self.assertNotIn(QUESTION, repr(facts[101]))
@@ -2091,7 +2116,7 @@ class PairDraft(unittest.TestCase):
             ):
                 self.assertIn(condition, sql)
             facts_sql = host.calls[3][1] or ""
-            self.assertIn(draft.DOCUMENTS_SQL, facts_sql)
+            self.assertIn(recordread.DOCUMENTS_SQL, facts_sql)
             self.assertEqual(json.loads(read_psql_set(facts_sql.splitlines()[0], "opinion_ids")),
                              [host.pair_rows[0]["opinion_id"]])
             self.assert_private_absent(host, output + errors)
@@ -2288,7 +2313,7 @@ class TreatmentDraft(unittest.TestCase):
             self.assertNotIn("opinion_ids", sql)
             self.assertEqual(read_psql_set(sql.splitlines()[0], "generation"), host.generations[0].gen_id)
             facts_sql = host.calls[2][1] or ""
-            self.assertIn(draft.DOCUMENTS_SQL, facts_sql)
+            self.assertIn(recordread.DOCUMENTS_SQL, facts_sql)
             self.assertEqual(json.loads(read_psql_set(facts_sql.splitlines()[0], "opinion_ids")), [first["opinion_id"]])
             for condition in (
                 "JOIN generation_documents gd ON gd.doc_id = s.doc_id AND gd.gen_id = :'generation'",
@@ -3331,7 +3356,7 @@ class TreatmentDraft(unittest.TestCase):
                 else:
                     sql = next(sql for _, sql in host.calls if sql and "AS treatment_edges" in sql)
                     self.assertEqual(read_psql_set(sql.splitlines()[0], "generation"), host.generations[0].gen_id)
-                    facts_sql = next(sql for _, sql in host.calls if sql and draft.DOCUMENTS_SQL in sql)
+                    facts_sql = next(sql for _, sql in host.calls if sql and recordread.DOCUMENTS_SQL in sql)
                     self.assertEqual(json.loads(read_psql_set(facts_sql.splitlines()[0], "opinion_ids")),
                                      [host.documents[0]["opinion_id"]])
 
@@ -4960,7 +4985,7 @@ class SharedManifest(unittest.TestCase):
                     self.assertTrue(
                         name.split(".")[0] in sys.stdlib_module_names
                         or name.startswith(("gideon.", "tools.segmenter", "tools.synthetic"))
-                        or name == "tools.kits"
+                        or name in {"tools.kits", "tools.recordread"}
                     )
                     if name.startswith("gideon.worker"):
                         self.assertIn(name, {"gideon.worker", "gideon.worker.citations"})

@@ -892,6 +892,9 @@ def load_render_inputs(
             egress=egress_result.allowlist,
             courts=courts_result.court_map,
             lockfile_courts={item.label: item.courts for item in lockfiles_result.lockfiles},
+            lockfile_case_law_dates={
+                item.label: item.sources["caselaw"].snapshot_date for item in lockfiles_result.lockfiles
+            },
             no_gpu=no_gpu,
             build_box=build_box,
         ),

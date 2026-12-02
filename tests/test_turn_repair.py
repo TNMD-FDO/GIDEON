@@ -22,9 +22,8 @@ from gideon.turn import notice, repair
 from gideon.turn.answer import LEGAL_BRANCH, TokenUsage
 from gideon.turn.citation import TagReader, render_citation
 from gideon.turn.generator import GeneratorSampling
-from gideon.turn.history import HistoryEntry
-from gideon.turn.hold import ParagraphHold
-from gideon.turn.kinds import UserDetails, read_user_details
+from gideon.turn.history import USER_ROLE
+from gideon.turn.hold import CheckCounts, ParagraphHold
 from gideon.turn.research import REPAIR_THINKING, RESEARCH_CONFIG
 
 QUESTION = "What did the fictitious harbor board require?"
@@ -44,16 +43,16 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         self.prompt = turn_fixture("repair-prompt.json")
         legal = turn_fixture("legal-prompt.json")
         self.messages: list[dict[str, str]] = legal["messages"]
-        self.recorded_user_details = read_user_details(legal["question"], (HistoryEntry(**entry) for entry in legal["history"]))
+        self.recorded_user_messages = (legal["question"], *(entry["text"] for entry in legal["history"] if entry["role"] == USER_ROLE))
         first = fictitious_hit()
         self.hits = (first, replace(first, number=2, chunk_id="fixture-second-chunk", doc_id="fixture-second-doc"))
         self.requests: list[httpx.Request] = []
         self.trips: list[guardrail.TripRow] = []
         self.enterContext(patch.object(guardrail.writer, "dispatch_trip_row", self.trips.append))
 
-    def finished_hold(self, text: str, *, user_details: UserDetails | None = None) -> ParagraphHold[object]:
+    def finished_hold(self, text: str, *, messages: tuple[str, ...] = ()) -> ParagraphHold[object]:
         reader = TagReader(self.hits)
-        hold = ParagraphHold[object](self.hits, **citation_inputs(user_details))
+        hold = ParagraphHold[object](self.hits, **citation_inputs(messages=messages))
         hold.feed(reader.feed(text) + reader.finish())
         hold.finish()
         return hold
@@ -93,7 +92,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         for arm in ("off", 23):
             with self.subTest(arm=arm):
                 self.requests.clear()
-                hold = self.finished_hold(self.prompt["answer"], user_details=self.recorded_user_details)
+                hold = self.finished_hold(self.prompt["answer"], messages=self.recorded_user_messages)
                 count = len(hold.held_sentences)
                 rewrites = [entry["text"] for entry in self.rewrites] + [""] * (count - len(self.rewrites))
                 stream = FixtureStream(self.completion(*rewrites))
@@ -139,6 +138,10 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
                 assert final is not None
                 self.assertEqual(final.end, "complete")
                 self.assertEqual([entry.end for entry in final.report.entries], ["repaired"] + ["removed"] * (count - 1))
+                self.assertEqual(final.report.checks["details"], CheckCounts(1, 0, 1))
+                self.assertEqual([(entry.reason, entry.end) for entry in final.report.entries if entry.check == "details"], [
+                    ("number", "removed"),
+                ])
                 self.assertIn(render_citation(self.hits[1], pincite=NO_ANCHOR), final.text)
                 self.assertIn(notice.REMOVAL_NOTICE, final.text)
                 self.assertNotIn(self.rewrites[0]["text"], repr(result))
@@ -175,7 +178,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
             "",
             " \t ",
         )
-        hold = self.finished_hold("\n\n".join([held] * len(rewrites)), user_details=read_user_details(question))
+        hold = self.finished_hold("\n\n".join([held] * len(rewrites)), messages=(question,))
         result = await self.call(hold, httpx.Response(200, content=self.completion(*rewrites)), question=question)
         self.assertEqual((result.outcome, result.sent, result.trip), ("complete", len(rewrites), None))
         self.assertEqual(result.tag_counts, repair.RewriteTagCounts(2, 1, 1, 0))
@@ -206,7 +209,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
             ("invalid", httpx.Response(200, content=abnormal)),
         ):
             with self.subTest(outcome=outcome):
-                hold = self.finished_hold(self.prompt["answer"], user_details=self.recorded_user_details)
+                hold = self.finished_hold(self.prompt["answer"], messages=self.recorded_user_messages)
                 held = hold.held_sentences
                 timeout = 0 if outcome == "timed_out" else repair.REPAIR_TIMEOUT_SECONDS
                 with patch.object(repair, "REPAIR_TIMEOUT_SECONDS", timeout):

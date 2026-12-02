@@ -32,11 +32,12 @@ def encode(kind: EventKind, payload: Mapping[str, object]) -> bytes:
 
 
 def passage(
-    number: int, chunk_id: str, pool_rank: int, *, citation: str, document: str, payload: Mapping[str, object],
+    number: int, chunk_id: str, pool_rank: int, *,
+    name: str, citation: str, document: str, payload: Mapping[str, object],
 ) -> bytes:
     return encode("passage", {
         "number": number, "chunk_id": chunk_id, "pool_rank": pool_rank,
-        "citation": citation, "document": document, "payload": dict(payload),
+        "name": name, "citation": citation, "document": document, "payload": dict(payload),
     })
 
 

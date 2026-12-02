@@ -18,6 +18,7 @@ from test_turn_endpoint import (
     with_finishing_delta,
 )
 from test_turn_hold import citation_inputs
+from test_turn_legs import FIXTURES
 
 from gideon.turn import hold, notice, objects, turnaudit, turnlog
 from gideon.turn.answer import LEGAL_BRANCH
@@ -25,6 +26,7 @@ from gideon.turn.citation import CITATION_FORMAT, TagReader
 from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.finalset import FinalHit
 from gideon.turn.pincite import PINCITE_RULE
+from gideon.turn.scope import read_court_file
 from gideon.turn.states import State
 
 
@@ -176,7 +178,12 @@ class GateCounts(TurnEndpointFixture):
         self.assertNotIn(number, [body["number"] for kind, body in emitted if kind == "passage"])
         self.assertNotIn("text", [kind for kind, _ in emitted])
         kind, answer = emitted[-1]
-        self.assertEqual((kind, answer["text"], answer["end"]), ("answer", notice.NOTHING_SURVIVES_NOTICE, "unverified"))
+        corpus = read_court_file(FIXTURES / "courts.json").searched_corpus((self.lockfile,), None)
+        searched = notice.searched_sentence(corpus.court_names, corpus.case_law_date)
+        self.assertEqual(
+            (kind, answer["text"], answer["end"]),
+            ("answer", f"{notice.NOTHING_SURVIVES_NOTICE}\n\n{searched}", "unverified"),
+        )
         self.assertIsNone(answer["timings_ms"]["first_text"])
         row = self.turn_row()
         self.assertEqual(row["outcome"], "unverified")

@@ -443,6 +443,64 @@ class LockContracts(unittest.TestCase):
         self.assertIn(holder.command, refused.refusal.detail)
 
 
+class ModelRecordsWait(unittest.TestCase):
+    def setUp(self) -> None:
+        self.io = LockFake()
+        self.host = cast(LockingHost, self.io)
+        self.lock = backuplock.MODEL_RECORDS_LOCK
+        self.holder = backuplock.Record("fictitious model write", os.getpid() + 1, NOW)
+        self.sleeps: list[float] = []
+
+    def test_free_lock_is_taken_immediately(self) -> None:
+        result = backuplock.take_with_wait(self.host, command="apply", now=NOW, sleep=self.sleeps.append)
+        self.assertEqual(result, backuplock.Outcome(backuplock.State.HELD))
+        self.assertEqual(self.lock.path, f"{backuplock.LOCK_DIR}/model-records.lock")
+        self.assertEqual(self.io.take_calls, [self.lock.path])
+        self.assertEqual(self.sleeps, [])
+
+    def test_wait_takes_the_lock_after_the_holder_releases(self) -> None:
+        self.io.locks[self.lock.path] = self.holder.to_json()
+
+        def sleep(seconds: float) -> None:
+            self.sleeps.append(seconds)
+            if len(self.sleeps) == 2:
+                self.io.release_lock(self.lock.path)
+
+        result = backuplock.take_with_wait(self.host, command="apply", now=NOW, sleep=sleep)
+        self.assertEqual(result, backuplock.Outcome(backuplock.State.HELD))
+        self.assertEqual(self.sleeps, [backuplock.MODEL_RECORDS_POLL_SECONDS] * 2)
+        self.assertEqual(self.io.take_calls, [self.lock.path] * 3)
+
+    def test_expired_wait_returns_the_last_holder_without_another_sleep(self) -> None:
+        self.io.locks[self.lock.path] = self.holder.to_json()
+        last = backuplock.Record("fictitious next model write", os.getpid() + 2, NOW)
+        spacing = backuplock.MODEL_RECORDS_POLL_SECONDS
+        retries = backuplock.MODEL_RECORDS_WAIT_SECONDS // spacing
+
+        def sleep(seconds: float) -> None:
+            self.sleeps.append(seconds)
+            if len(self.sleeps) == retries:
+                self.io.locks[self.lock.path] = last.to_json()
+
+        result = backuplock.take_with_wait(self.host, command="apply", now=NOW, sleep=sleep)
+        self.assertEqual(result.state, backuplock.State.REFUSED)
+        self.assertEqual(result.holder, last)
+        assert result.problem is not None
+        self.assertIn(last.command, result.problem.problem)
+        self.assertIn(f"pid {last.pid}", result.problem.problem)
+        self.assertEqual(self.io.take_calls, [self.lock.path] * (retries + 1))
+        self.assertEqual(self.sleeps, [spacing] * retries)
+
+    def test_nested_lock_returns_immediately(self) -> None:
+        stored = backuplock.Record(self.holder.command, os.getpid(), NOW).to_json()
+        self.io.locks[self.lock.path] = stored
+        result = backuplock.take_with_wait(self.host, command="apply", now=NOW, sleep=self.sleeps.append)
+        self.assertEqual(result, backuplock.Outcome(backuplock.State.NESTED))
+        self.assertEqual(self.io.locks[self.lock.path], stored)
+        self.assertEqual(self.io.take_calls, [self.lock.path])
+        self.assertEqual(self.sleeps, [])
+
+
 class RealLockContracts(unittest.TestCase):
     def test_real_lock_refuses_then_reopens_after_release(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

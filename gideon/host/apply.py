@@ -32,6 +32,7 @@ from gideon.host import (
     tls,
     weights,
 )
+from gideon.host.corpus import coverage
 from gideon.host.egress import EgressAllowlist
 from gideon.host.images import (
     RegistryTarget,
@@ -63,7 +64,7 @@ from gideon.host.render.owui import BREAK_GLASS
 from gideon.host.render.services import slow_start_services
 from gideon.host.report import StageResult, command_detail, print_stage, refusal
 from gideon.host.site import SiteConfig
-from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+from gideon.host.sysio import Host, LockingHost, PathLike, ReadBytesHost, RealHost
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
@@ -107,6 +108,10 @@ class _ApplyContext:
     references: tuple[str, ...]
     judgment: RecreateJudgment
     applied: AppliedManifest | None
+
+
+class ApplyHost(LockingHost, ReadBytesHost, Protocol):
+    """Host operations for apply's locks and corpus artifacts."""
 
 
 def preconditions(io: Host) -> StageResult:
@@ -885,7 +890,9 @@ def _stores_stage(
     )
 
 
-def _manifest_detail(result: owui.BootstrapReport, banners: owui.BannerSync) -> str:
+def _manifest_detail(
+    result: owui.BootstrapReport, banners: owui.BannerSync, legal: coverage.CoverageOutcome | None,
+) -> str:
     changes: list[str] = []
     if result.created_groups:
         changes.append(f"created groups: {', '.join(result.created_groups)}")
@@ -907,7 +914,17 @@ def _manifest_detail(result: owui.BootstrapReport, banners: owui.BannerSync) -> 
         changes.append(f"replaced banners: {', '.join(banners.replaced)}")
     if result.minted:
         changes.append(f"minted secrets: {', '.join(result.minted)}")
-    return "; ".join(changes) or "frontend state matches the manifest"
+    if not changes:
+        changes.append("frontend state matches the manifest")
+    if legal is not None:
+        if legal.label is not None:
+            changes.append(f"Legal coverage is from {legal.label}")
+        else:
+            changes.append(
+                "Legal's description is its fixed text because no installed lockfile "
+                f"is on line {legal.line!r}"
+            )
+    return "; ".join(changes)
 
 
 def _load_frontend_manifest(
@@ -924,7 +941,7 @@ def _load_frontend_manifest(
 
 
 def _apply_manifest_stage(
-    io: Host,
+    io: ApplyHost,
     rendered_dir: PathLike,
     context: _ApplyContext,
     sleep: Callable[[float], None],
@@ -949,15 +966,45 @@ def _apply_manifest_stage(
     manifest = _load_frontend_manifest(io, rendered_dir)
     if isinstance(manifest, report.Problem):
         return StageResult("apply-manifest", False, manifest.problem, manifest.fix)
+    model_lock = backuplock.MODEL_RECORDS_LOCK
+    instant = now if now is not None else datetime.now(UTC)
     try:
+        outcome = backuplock.take_with_wait(
+            io, command=report.command_name("apply"), now=instant, lock=model_lock, sleep=sleep,
+        )
+    except OSError as exc:
+        return StageResult(
+            "apply-manifest", False, f"the {model_lock.noun} lock could not be taken: {exc}",
+            f"Repair access to the {model_lock.noun} lock, then run {report.command('apply')} again.",
+        )
+    if outcome.problem is not None:
+        return StageResult(
+            "apply-manifest", False, outcome.problem.problem,
+            f"Wait for the lock holder to finish, then run {report.command('apply')} again.",
+        )
+
+    legal: coverage.CoverageOutcome | None = None
+    try:
+        if owui.has_legal_record(manifest):
+            source = coverage.read_coverage(
+                io, rendered_dir, Path(context.inputs.checkout), context.inputs.profile.corpus_line,
+                command_path="apply",
+            )
+            if isinstance(source, report.Problem):
+                return StageResult("apply-manifest", False, source.problem, source.fix)
+            legal = source
         result = owui.bootstrap(
             io,
             client_factory,
             manifest,
             rendered_dir=rendered_dir,
+            legal_coverage=legal.sentence if legal is not None else None,
         )
     except owui.OwuiError as exc:
         return StageResult("apply-manifest", False, exc.problem, exc.fix)
+    finally:
+        if outcome.state is backuplock.State.HELD:
+            backuplock.release(io, lock=model_lock)
     if not result.ok:
         return StageResult(
             "apply-manifest",
@@ -972,7 +1019,7 @@ def _apply_manifest_stage(
     )
     if isinstance(synced, report.Problem):
         return StageResult("apply-manifest", False, synced.problem, synced.fix)
-    return StageResult("apply-manifest", True, _manifest_detail(result, synced.changes), "")
+    return StageResult("apply-manifest", True, _manifest_detail(result, synced.changes, legal), "")
 
 
 def _verify_stage(
@@ -1344,7 +1391,7 @@ def _prune_stage(io: Host, context: _ApplyContext) -> StageResult:
 
 
 def converge(
-    io: Host,
+    io: ApplyHost,
     *,
     rendered_dir: PathLike,
     site_path: PathLike,
@@ -1468,7 +1515,7 @@ def converge(
 def run_apply(
     args: object,
     *,
-    host: LockingHost | None = None,
+    host: ApplyHost | None = None,
     rendered_dir: PathLike = _RENDERED_DIR,
     site_path: PathLike = _SITE_PATH,
     lock_path: PathLike | None = None,

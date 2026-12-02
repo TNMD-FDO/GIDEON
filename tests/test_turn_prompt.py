@@ -14,7 +14,8 @@ from test_turn_hold import citation_inputs
 from gideon.extraction.contract import OBJECT_TYPES
 from gideon.turn import freeform, research
 from gideon.turn.citation import CanonicalSpan, TagReader, TextPiece
-from gideon.turn.history import HistoryEntry, prior_turn_messages
+from gideon.turn.details import FigureType
+from gideon.turn.history import USER_ROLE, HistoryEntry, prior_turn_messages
 from gideon.turn.hold import (
     CHECKS,
     CheckedSentence,
@@ -23,7 +24,7 @@ from gideon.turn.hold import (
     Position,
     Sentence,
 )
-from gideon.turn.kinds import DetailType, read_user_details
+from gideon.turn.kinds import DetailType
 from gideon.turn.prompt import (
     OBJECT_LABELS,
     SECTION_LABELS,
@@ -36,6 +37,7 @@ from gideon.turn.prompt import (
     legal_messages,
     legal_system,
     repair_messages,
+    stated_scope_line,
 )
 from gideon.turn.tier import AUTHORITY_TIERS, AuthorityTier
 from gideon.worker.sections import SECTION_TYPES
@@ -49,6 +51,7 @@ class LegalPrompt(unittest.TestCase):
         self.question: str = fixture["question"]
         self.name_only: str = fixture["name_only"]
         self.recorded: list[dict[str, str]] = fixture["messages"]
+        self.stated_scope = fixture["stated_scope"]
         provenance = fixture["provenance"]
         self.provenance = PromptProvenance(
             lockfiles=tuple(provenance["lockfiles"]),
@@ -100,13 +103,33 @@ class LegalPrompt(unittest.TestCase):
         built = legal_messages(self.question, self.hits, self.provenance, support_level="ok", prior_messages=earlier)
         self.assertEqual(built, [self.recorded[0], self.recorded[1], self.recorded[-2], self.recorded[-1]])
 
+    def test_stated_scope_adds_only_the_recorded_filter_line(self) -> None:
+        scope = self.stated_scope
+        named = scope["named_courts"]
+        filter_line = stated_scope_line(named, scope["searched_courts"])
+        earlier = prior_turn_messages(self.history, {1: fixture_findings(self.history[1].text)})
+        for lines, expected in (
+            ((), self.recorded),
+            ((filter_line,), [*self.recorded[:-1], scope["last_message"]]),
+        ):
+            with self.subTest(scoped=bool(lines)):
+                built = legal_messages(
+                    self.question, self.hits, replace(self.provenance, filter_lines=lines),
+                    support_level="ok", prior_messages=earlier,
+                )
+                self.assertEqual(built, expected)
+        self.assertEqual(
+            stated_scope_line(named, ()),
+            f"The courts named in the question were {', '.join(named)}. No named court is in GIDEON's corpus.",
+        )
+
     def test_recorded_repair_messages_keep_name_only_history_and_raw_tags(self) -> None:
         fixture = json.loads(FIXTURE.with_name("repair-prompt.json").read_text(encoding="utf-8"))
         earlier = prior_turn_messages(self.history, {1: fixture_findings(self.history[1].text)})
         attempt = legal_messages(
             self.question, self.hits, self.provenance, support_level="ok", prior_messages=earlier,
         )
-        for name, case in (("tags and user facts", fixture), ("quotations", fixture["quotations"])):
+        for name, case in (("tags and user facts", fixture), ("quotations", fixture["quotations"]), ("details", fixture["details"])):
             with self.subTest(case=name):
                 spans: dict[str, str] = case.get("spans", {})
                 hits = []
@@ -117,7 +140,10 @@ class LegalPrompt(unittest.TestCase):
                     hits.append(replace(fictitious_hit(), number=evidence.number, chunk_id=chunk_id, doc_id=doc_id, span=span))
                 answer: str = case["answer"]
                 reader = TagReader(hits)
-                hold = ParagraphHold[object](hits, **citation_inputs(read_user_details(self.question, self.history)))
+                hold = ParagraphHold[object](hits, **citation_inputs(
+                    messages=(self.question, *(entry.text for entry in self.history if entry.role == USER_ROLE)),
+                    hits=tuple((hit, ()) for hit in hits),
+                ))
                 hold.feed(reader.feed(answer) + reader.finish())
                 hold.finish()
 
@@ -127,9 +153,18 @@ class LegalPrompt(unittest.TestCase):
                         [failure.reason for held in hold.held_sentences for failure in held.failures.get("user_fact", ())],
                         get_args(DetailType),
                     )
+                    self.assertEqual(
+                        [(held.sentence.text, failure.reason) for held in hold.held_sentences
+                         for failure in held.failures.get("details", ())],
+                        [(answer.splitlines()[-1], "number")],
+                    )
+                elif name == "details":
+                    self.assertCountEqual(case["reasons"], get_args(FigureType))
+                    self.assertEqual([failure.reason for held in hold.held_sentences for failure in held.failures["details"]],
+                                     case["reasons"])
         self.assertEqual(attempt, self.recorded)
 
-    def test_recorded_citation_repair_messages_cover_the_reason_vocabularies(self) -> None:
+    def test_recorded_repair_messages_cover_the_reason_vocabularies(self) -> None:
         fixture = json.loads(FIXTURE.with_name("repair-prompt.json").read_text(encoding="utf-8"))
         for name, check, vocabulary in (
             ("free_citations", "free_citation", freeform.FreeCitationReason),

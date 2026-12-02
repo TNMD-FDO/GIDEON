@@ -29,25 +29,22 @@ relation, and sheet, which names the recorded qualifier beside the drafted one.
 import argparse
 import hashlib
 import json
-import re
-import subprocess
 import sys
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, fields, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, TextIO, cast
 
-from gideon.evaluation import evalset, judge, record, sampling, synthetic
+from gideon.evaluation import evalset, judge, sampling, synthetic
 from gideon.host import (
     backuplock,
     cas,
     courts,
     report,
-    stack,
     staging,
     weights,
 )
@@ -61,7 +58,6 @@ from gideon.host.render.worker import (
     NO_STATE_REASONS,
     PATTERN_SET_ID,
     PIPELINE_VERSION,
-    PRECEDENTIAL_VALUES,
     QUALIFIERS,
     SECTION_TYPES,
     TREATMENT_SIGNALS,
@@ -71,7 +67,7 @@ from gideon.host.sysio import PathLike, RealHost
 from gideon.host.worker import bind
 from gideon.worker import treatment
 from gideon.worker.citations import NewCitation
-from tools import kits
+from tools import kits, recordread
 from tools.kits import (
     DraftError,
     DraftHost,
@@ -85,29 +81,9 @@ from tools.synthetic import manifest
 DEFAULT_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 RENDERED_DIR: Final[Path] = Path("/etc/gideon/rendered")
 SITE_PATH: Final[Path] = Path("/etc/gideon/site.yaml")
-_SOURCE_ID: Final[re.Pattern[str]] = re.compile(r"([A-Za-z0-9._/-]+):opinion:([1-9][0-9]*)")
-_COURT: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
 # The near-miss categories whose question asks a court the record holds no opinion of.
 _ASKED_COURT_CATEGORIES: Final[tuple[str, ...]] = ("unanswerable",)
 _SET_FIX: Final[str] = "Restore the evaluation set, then retry."
-DOCUMENTS_SQL: Final[str] = """SELECT COALESCE(jsonb_agg(jsonb_build_object(
-    'opinion_id', o.opinion_id,
-    'doc_id', d.doc_id,
-    'source', d.source,
-    'status', d.status,
-    'canonical_sha256', d.canonical_text_sha256,
-    'court', o.court,
-    'decided_date', o.decided_date,
-    'reporter_cites', o.reporter_cites,
-    'precedential', o.precedential,
-    'case_name', o.case_name
-)), '[]'::jsonb)::text
-FROM opinions o
-JOIN documents d ON d.doc_id = o.doc_id
-WHERE o.opinion_id IN (
-    SELECT value::bigint FROM jsonb_array_elements_text(:'opinion_ids'::jsonb) AS value
-);
-"""
 EDGES_SQL: Final[str] = """SELECT COALESCE(jsonb_agg(to_jsonb(treatment_edges)), '[]'::jsonb)::text
 FROM (
     SELECT o.opinion_id, s.doc_id, o.court, o.decided_date, o.reporter_cites, o.case_name,
@@ -236,22 +212,6 @@ WHERE EXISTS (
 
 
 @dataclass(frozen=True, slots=True)
-class OpinionFacts:
-    """Production's opinion identity, readiness, and sampling metadata."""
-
-    opinion_id: int
-    source: str
-    doc_id: str
-    status: str
-    sha256: str | None
-    court: str
-    decided: date
-    cites: tuple[str, ...] = field(repr=False)
-    precedential: str
-    case_name: str | None = field(repr=False)
-
-
-@dataclass(frozen=True, slots=True)
 class CitedOpinion:
     """The earliest ready opinion naming an edge's cited cluster."""
 
@@ -360,27 +320,6 @@ def _sample_fix() -> str:
     return f"Run {report.command('index build caselaw --sample')}, then retry."
 
 
-def _record_fix(rendered_dir: PathLike) -> str:
-    return f"Run {report.command('apply')}, then {stack.logs_fix(rendered_dir, record.POSTGRES_SERVICE)} and retry."
-
-
-def _record_rows(io: DraftHost, rendered_dir: PathLike, stage: str, sql: str) -> list[object]:
-    fix = _record_fix(rendered_dir)
-    try:
-        result = io.run(record.reader_argv(rendered_dir), input=sql)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise DraftError(stage, "record read could not run", fix) from error
-    if result.returncode != 0:
-        raise DraftError(stage, f"record read exited {result.returncode}", fix)
-    try:
-        value = json.loads(result.stdout)
-    except ValueError as error:
-        raise DraftError(stage, "record reply is not JSON", fix) from error
-    if not isinstance(value, list):
-        raise DraftError(stage, "record reply is not a list", fix)
-    return value
-
-
 def _positive(value: object) -> bool:
     return type(value) is int and value > 0
 
@@ -434,50 +373,6 @@ def _production_generation(io: DraftHost, rendered_dir: PathLike, name: str | No
         raise DraftError("generation", "production generation creation time is invalid", fix) from error
 
 
-def _facts(io: DraftHost, rendered_dir: PathLike, rows: Sequence[tuple[str, str, str]]) -> Mapping[int, OpinionFacts]:
-    requested: dict[int, str] = {}
-    for identifier, _, _ in rows:
-        found = _SOURCE_ID.fullmatch(identifier)
-        if found is None or int(found[2]) in requested:
-            raise DraftError("facts", "generation source id is not an opinion identity",
-                             f"For treatment and trap, name a production caselaw generation; for other categories, {_sample_fix()}")
-        requested[int(found[2])] = identifier
-    sql = f"\\set opinion_ids '{json.dumps(sorted(requested))}'\n{DOCUMENTS_SQL}"
-    fix = _record_fix(rendered_dir)
-    value = _record_rows(io, rendered_dir, "facts", sql)
-    facts: dict[int, OpinionFacts] = {}
-    for row in value:
-        if not isinstance(row, dict) or set(row) != {
-            "opinion_id", "doc_id", "source", "status", "canonical_sha256", "court", "decided_date", "reporter_cites",
-            "precedential", "case_name",
-        }:
-            raise DraftError("facts", "record reply has invalid document fields", fix)
-        opinion_id, doc_id, source, status, sha256, court, decided, cites = (
-            row["opinion_id"], row["doc_id"], row["source"], row["status"], row["canonical_sha256"],
-            row["court"], row["decided_date"], row["reporter_cites"] if row["reporter_cites"] is not None else [],
-        )
-        precedential, case_name = row["precedential"], row["case_name"]
-        if (
-            type(opinion_id) is not int or opinion_id not in requested or opinion_id in facts
-            or not isinstance(source, str) or indexsample.source_id(source, opinion_id) != requested[opinion_id]
-            or not isinstance(doc_id, str) or evalset.SHA256_PATTERN.fullmatch(doc_id) is None
-            or status not in ("processing", "ready", "failed", "withdrawn")
-            or (sha256 is not None and (not isinstance(sha256, str) or evalset.SHA256_PATTERN.fullmatch(sha256) is None))
-            or (status == "ready" and sha256 is None)
-            or not isinstance(court, str) or _COURT.fullmatch(court) is None
-            or not evalset.valid_iso_date(decided)
-            or not isinstance(cites, list) or not all(isinstance(cite, str) for cite in cites)
-            or precedential not in PRECEDENTIAL_VALUES
-            or (case_name is not None and not isinstance(case_name, str))
-        ):
-            raise DraftError("facts", "record reply has invalid document facts", fix)
-        facts[opinion_id] = OpinionFacts(
-            opinion_id, source, doc_id, status, sha256, court, date.fromisoformat(decided),
-            tuple(cites), precedential, case_name,
-        )
-    return facts
-
-
 def _edge_rows(io: DraftHost, rendered_dir: PathLike, generation: str) -> tuple[Mapping[str, object], ...]:
     """Read treatment's generation universe and validate its document identities."""
 
@@ -485,18 +380,18 @@ def _edge_rows(io: DraftHost, rendered_dir: PathLike, generation: str) -> tuple[
         bind("generation", generation),
         bind("pattern_set", PATTERN_SET_ID), bind("pipeline", PIPELINE_VERSION), EDGES_SQL,
     ))
-    fix = _record_fix(rendered_dir)
+    fix = recordread.record_fix(rendered_dir)
     keys = {item.name for item in fields(Edge)} | {
         "doc_id", "source", "court", "decided_date", "reporter_cites", "case_name",
     }
     result = []
-    for row in _record_rows(io, rendered_dir, "treatment", sql):
+    for row in recordread.read_rows(io, rendered_dir, "treatment", sql):
         if not isinstance(row, dict) or set(row) != keys:
             raise DraftError("treatment", "record reply has invalid edge fields", fix)
         if (
             not _positive(row["opinion_id"]) or not isinstance(row["source"], str)
             or row["source_id"] != indexsample.source_id(row["source"], row["opinion_id"])
-            or not isinstance(row["source_id"], str) or _SOURCE_ID.fullmatch(row["source_id"]) is None
+            or not isinstance(row["source_id"], str) or recordread.SOURCE_ID.fullmatch(row["source_id"]) is None
             or not kits.is_hex(row["generation_sha256"]) or not kits.is_hex(row["doc_id"])
         ):
             raise DraftError("treatment", "record reply has invalid citing identity", fix)
@@ -513,14 +408,14 @@ def _pair_rows(io: DraftHost, rendered_dir: PathLike, generation: str, snapshot:
         bind("treatment_snapshot_date", snapshot[-10:]),
         bind("pipeline", PIPELINE_VERSION), PAIRS_SQL,
     ))
-    fix = _record_fix(rendered_dir)
+    fix = recordread.record_fix(rendered_dir)
     keys = {"row_id", "qualifier", "overruling_name", "overruling_year", "source_id",
             "generation_sha256", "doc_id", "opinion_id", "source", "overruling",
             "overruled_name", "overruled_cluster"}
     overruling_keys = {item.name for item in fields(Overruling)} | {"source"}
     seen: set[str] = set()
     result: list[Pair] = []
-    for row in _record_rows(io, rendered_dir, "pairs", sql):
+    for row in recordread.read_rows(io, rendered_dir, "pairs", sql):
         if not isinstance(row, dict) or set(row) != keys:
             raise DraftError("pairs", "record reply has invalid pair fields", fix)
         if (
@@ -532,7 +427,7 @@ def _pair_rows(io: DraftHost, rendered_dir: PathLike, generation: str, snapshot:
             or not _positive(row["overruled_cluster"])
             or not _positive(row["opinion_id"]) or not isinstance(row["source"], str)
             or row["source_id"] != indexsample.source_id(row["source"], row["opinion_id"])
-            or not isinstance(row["source_id"], str) or _SOURCE_ID.fullmatch(row["source_id"]) is None
+            or not isinstance(row["source_id"], str) or recordread.SOURCE_ID.fullmatch(row["source_id"]) is None
             or not kits.is_hex(row["generation_sha256"]) or not kits.is_hex(row["doc_id"])
         ):
             raise DraftError("pairs", "record reply has invalid pair facts", fix)
@@ -543,7 +438,7 @@ def _pair_rows(io: DraftHost, rendered_dir: PathLike, generation: str, snapshot:
             if (
                 not _positive(overruling["opinion_id"]) or not isinstance(overruling["source"], str)
                 or overruling["source_id"] != indexsample.source_id(overruling["source"], overruling["opinion_id"])
-                or not isinstance(overruling["source_id"], str) or _SOURCE_ID.fullmatch(overruling["source_id"]) is None
+                or not isinstance(overruling["source_id"], str) or recordread.SOURCE_ID.fullmatch(overruling["source_id"]) is None
                 or not kits.is_hex(overruling["generation_sha256"]) or not kits.is_hex(overruling["doc_id"])
                 or not isinstance(overruling["case_name"], str) or not overruling["case_name"].strip()
                 or not isinstance(overruling["cites"], list)
@@ -572,11 +467,11 @@ def _pair_rows(io: DraftHost, rendered_dir: PathLike, generation: str, snapshot:
 
 
 def _edges(
-    rendered_dir: PathLike, rows: Sequence[object], facts: Mapping[int, OpinionFacts],
+    rendered_dir: PathLike, rows: Sequence[object], facts: Mapping[int, recordread.OpinionFacts],
 ) -> tuple[Edge, ...]:
     """Parse the recorded edges against the subsequent opinion facts read."""
 
-    fix = _record_fix(rendered_dir)
+    fix = recordread.record_fix(rendered_dir)
     keys = {item.name for item in fields(Edge)}
     seen: set[str] = set()
     result = []
@@ -614,7 +509,7 @@ def _edges(
                 not isinstance(cited, dict)
                 or set(cited) != {"opinion_id", "court", "reporter_cites", "case_name"}
                 or not _positive(cited["opinion_id"]) or row["cluster"] is None
-                or not isinstance(cited["court"], str) or _COURT.fullmatch(cited["court"]) is None
+                or not isinstance(cited["court"], str) or recordread.COURT.fullmatch(cited["court"]) is None
                 or not isinstance(cited["reporter_cites"], list)
                 or not all(isinstance(cite, str) for cite in cited["reporter_cites"])
                 or (cited["case_name"] is not None and not isinstance(cited["case_name"], str))
@@ -635,8 +530,8 @@ def _section_summaries(
     sql = "\n".join((bind("opinion_ids", json.dumps(sorted(allowed))),
                      bind("pipeline", PIPELINE_VERSION), SECTION_SUMMARY_SQL))
     summaries: dict[int, SectionSummary] = {}
-    fix = _record_fix(rendered_dir)
-    for row in _record_rows(io, rendered_dir, "sections", sql):
+    fix = recordread.record_fix(rendered_dir)
+    for row in recordread.read_rows(io, rendered_dir, "sections", sql):
         if (
             not isinstance(row, dict) or set(row) != {"opinion_id", "sections"}
             or not _positive(row["opinion_id"]) or row["opinion_id"] not in allowed
@@ -657,12 +552,12 @@ def _section_summaries(
 
 
 def _recorded_courts(io: DraftHost, rendered_dir: PathLike) -> tuple[str, ...]:
-    rows = _record_rows(io, rendered_dir, "courts", COURTS_SQL)
+    rows = recordread.read_rows(io, rendered_dir, "courts", COURTS_SQL)
     if (
-        any(not isinstance(row, str) or _COURT.fullmatch(row) is None for row in rows)
+        any(not isinstance(row, str) or recordread.COURT.fullmatch(row) is None for row in rows)
         or len(set(rows)) != len(rows)
     ):
-        raise DraftError("courts", "record reply has invalid court ids", _record_fix(rendered_dir))
+        raise DraftError("courts", "record reply has invalid court ids", recordread.record_fix(rendered_dir))
     return tuple(cast(list[str], rows))
 
 
@@ -672,13 +567,13 @@ def _premises_in_record(
     pairs = frozenset(synthetic.caption_surnames(caption) for caption in captions)
     sql = bind("premises", json.dumps(sorted(pairs))) + "\n" + PREMISES_SQL
     found: set[tuple[str, str]] = set()
-    for row in _record_rows(io, rendered_dir, "premises", sql):
+    for row in recordread.read_rows(io, rendered_dir, "premises", sql):
         if (
             not isinstance(row, list) or len(row) != 2
             or not all(isinstance(value, str) for value in row)
             or tuple(row) not in pairs or tuple(row) in found
         ):
-            raise DraftError("premises", "record reply has invalid surname pairs", _record_fix(rendered_dir))
+            raise DraftError("premises", "record reply has invalid surname pairs", recordread.record_fix(rendered_dir))
         found.add((row[0], row[1]))
     return frozenset(found)
 
@@ -687,10 +582,10 @@ def _sections(
     io: DraftHost, rendered_dir: PathLike, document: synthetic.DrawDocument | Overruling, text: str,
 ) -> tuple[SectionRow, ...]:
     prefix = bind("doc_id", document.doc_id) + "\n" + bind("pipeline", PIPELINE_VERSION) + "\n"
-    fix = _record_fix(rendered_dir)
+    fix = recordread.record_fix(rendered_dir)
     sections: list[SectionRow] = []
     section_ids: set[str] = set()
-    for row in _record_rows(io, rendered_dir, "sections", prefix + SECTIONS_SQL):
+    for row in recordread.read_rows(io, rendered_dir, "sections", prefix + SECTIONS_SQL):
         if (
             not isinstance(row, dict) or set(row) != {item.name for item in fields(SectionRow)}
             or not kits.is_hex(row["section_id"]) or row["section_id"] in section_ids
@@ -708,11 +603,11 @@ def _document_rows(
 ) -> tuple[tuple[SectionRow, ...], tuple[NewCitation, ...]]:
     sections = _sections(io, rendered_dir, document, text)
     prefix = bind("doc_id", document.doc_id) + "\n" + bind("pipeline", PIPELINE_VERSION) + "\n"
-    fix = _record_fix(rendered_dir)
+    fix = recordread.record_fix(rendered_dir)
     citations: list[NewCitation] = []
     citation_ids: set[str] = set()
     ordinals: set[int] = set()
-    for row in _record_rows(io, rendered_dir, "citations", prefix + CITATIONS_SQL):
+    for row in recordread.read_rows(io, rendered_dir, "citations", prefix + CITATIONS_SQL):
         if (
             not isinstance(row, dict) or set(row) != {item.name for item in fields(NewCitation)}
             or not kits.is_hex(row["citation_id"]) or row["citation_id"] in citation_ids
@@ -763,7 +658,7 @@ def _propose(
 
 def _candidate(
     io: DraftHost, rendered_dir: PathLike, served_model_name: str,
-    template: judge.JudgePrompt, facts: OpinionFacts, text: str, figures: Figures,
+    template: judge.JudgePrompt, facts: recordread.OpinionFacts, text: str, figures: Figures,
     *, held: sampling.HeldSet, kind: str = "", target: SectionRow | None = None,
     near: str = "", court_names: Mapping[str, str] | None = None,
     pair: Pair | None = None, overruling_window: str = "",
@@ -850,7 +745,7 @@ def _treatment_bounds(
         or section.section_type != citation.section_type
         or not section.char_start <= citation.char_start < citation.char_end <= section.char_end
     ):
-        raise DraftError("treatment", "edge citation or section disagrees with the record", _record_fix(rendered_dir))
+        raise DraftError("treatment", "edge citation or section disagrees with the record", recordread.record_fix(rendered_dir))
     return section, citation, treatment.sentence(
         text, citation.char_start, citation.char_end, section, citations, treatment.RULES,
     )
@@ -951,7 +846,7 @@ def _treatment_sentence_pass(
 
 def _treatment_candidate(
     io: DraftHost, rendered_dir: PathLike, served_model_name: str,
-    template: judge.JudgePrompt, facts: OpinionFacts, document: synthetic.DrawDocument,
+    template: judge.JudgePrompt, facts: recordread.OpinionFacts, document: synthetic.DrawDocument,
     edge: Edge, actor: tuple[int, str] | None, text: str, figures: Figures,
     qualifier: str | None = None, *, held: sampling.HeldSet,
 ) -> tuple[synthetic.Proposal, synthetic.Retraced, synthetic.ClosedBook] | str:
@@ -988,7 +883,7 @@ def _treatment_candidate(
 
 def _document(
     io: DraftHost, rendered_dir: PathLike, served_model_name: str,
-    template: judge.JudgePrompt, document: synthetic.DrawDocument, facts: OpinionFacts,
+    template: judge.JudgePrompt, document: synthetic.DrawDocument, facts: recordread.OpinionFacts,
     held: sampling.HeldSet,
     edge: Edge | None = None,
     court_names: Mapping[str, str] | None = None,
@@ -1022,7 +917,7 @@ def _document(
             key=lambda section: (-(section.char_end - section.char_start), section.char_start), default=None,
         )
         if target is None:
-            raise DraftError("sections", "target section is absent from the record", _record_fix(rendered_dir))
+            raise DraftError("sections", "target section is absent from the record", recordread.record_fix(rendered_dir))
     if edge is not None:
         result = _treatment_candidate(
             io, rendered_dir, served_model_name, template, facts, document, edge, actor, text, figures, qualifier,
@@ -1041,7 +936,7 @@ def _json_line(value: Mapping[str, object]) -> bytes:
     return (json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
-def _sheet(ordinal: int, document: synthetic.DrawDocument, facts: OpinionFacts,
+def _sheet(ordinal: int, document: synthetic.DrawDocument, facts: recordread.OpinionFacts,
            proposal: synthetic.Proposal, retraced: synthetic.Retraced, reading: synthetic.ClosedBook,
            *, required: bool, edge: Edge | None = None, target: SectionRow | None = None,
            sections: Sequence[SectionRow] = (), category: str = "",
@@ -1186,7 +1081,10 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
                 rows = tuple(dict.fromkeys(pair.overruled[:3] for pair in pair_rows))
         else:
             selected, rows = _generation(io, generation)
-        facts = _facts(io, rendered_dir, rows)
+        facts = recordread.opinion_facts(
+            io, rendered_dir, rows,
+            source_id_fix=f"For treatment and trap, name a production caselaw generation; for other categories, {_sample_fix()}",
+        )
         cased = {
             entry["source_id"] for case_id in loaded.active_ids
             for case in (loaded.cases_by_id[case_id],)
@@ -1203,7 +1101,7 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
 
         documents: list[synthetic.DrawDocument] = []
         for identifier, sha256, doc_id in rows:
-            found = _SOURCE_ID.fullmatch(identifier)
+            found = recordread.SOURCE_ID.fullmatch(identifier)
             assert found is not None
             opinion_id = int(found[2])
             fact = facts.get(opinion_id)
@@ -1276,7 +1174,7 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
                     and (row.char_start, row.char_end) == (overruling.char_start, overruling.char_end)
                     for row in citation_rows
                 ):
-                    raise DraftError("pairs", "overruling citation disagrees with the record", _record_fix(rendered_dir))
+                    raise DraftError("pairs", "overruling citation disagrees with the record", recordread.record_fix(rendered_dir))
                 anchor = synthetic.repudiation_anchor(
                     text, sections, citation_rows, synthetic.name_words(pair.overruled_name), pair.overruled_cluster,
                 )

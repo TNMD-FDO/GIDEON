@@ -7,6 +7,7 @@ from typing import Final, get_args
 
 from gideon.turn import research
 from gideon.turn.citation import RiskState
+from gideon.turn.details import FigureType
 from gideon.turn.history import ASSISTANT_ROLE, USER_ROLE
 from gideon.turn.hold import CheckedSentence
 from gideon.turn.kinds import DetailType
@@ -100,6 +101,14 @@ _REPAIR_REASON_LINES: Final[Mapping[tuple[str, str], str]] = MappingProxyType({
     ("free_citation", "rendered_line"): "Remove the pincite notice and keep any source tag that supports the sentence.",
     ("free_citation", "unread"): "Rewrite the sentence more briefly and keep any source tag that supports it.",
     ("nested_citation", "nested_case"): "Name the case only in the passage's quoted words and keep the passage's source tag.",
+    **{
+        ("details", detail): (
+            f"The sentence states {'an' if detail == 'amount' else 'a'} {detail} absent from the passage "
+            "its tag names and from that source's heading. State it as the passage does, without converting "
+            "or computing it, and keep the tag, or return empty text for the sentence."
+        )
+        for detail in get_args(FigureType)
+    },
 })
 
 
@@ -166,6 +175,9 @@ _OBJECT_STATUS: Final[Mapping[str, str]] = MappingProxyType({
 })
 _CITING_PASSAGE_LINE: Final = " At least one passage in the evidence cites it."
 _OUT_OF_CORPUS_COURT_LINE: Final = "The court you named, {name}, is outside GIDEON's corpus."
+_STATED_SCOPE_LINE: Final = "The courts named in the question were {named}. {search}"
+_SEARCHED_COURTS_LINE: Final = "The courts searched within that scope were {searched}."
+_NO_NAMED_COURTS_LINE: Final = "No named court is in GIDEON's corpus."
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +222,16 @@ class PromptProvenance:
     filter_lines: Sequence[str] = field(default=(), repr=False)
     out_of_corpus_objects: Sequence[OutOfCorpusObject] = ()
     out_of_corpus_courts: Sequence[OutOfCorpusCourt] = ()
+
+
+def stated_scope_line(named_courts: Sequence[str], searched_courts: Sequence[str]) -> str:
+    """Describe the named and searched courts in the prompt's retrieval provenance."""
+
+    search = (
+        _SEARCHED_COURTS_LINE.format(searched=", ".join(searched_courts))
+        if searched_courts else _NO_NAMED_COURTS_LINE
+    )
+    return _STATED_SCOPE_LINE.format(named=", ".join(named_courts), search=search)
 
 
 def _evidence_block(hits: Sequence[EvidenceHit]) -> str:

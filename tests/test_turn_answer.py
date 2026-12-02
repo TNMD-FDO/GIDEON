@@ -3,6 +3,7 @@
 import json
 import unittest
 from collections.abc import Iterable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -14,7 +15,7 @@ from test_turn_hold import citation_inputs
 from gideon import guardrail
 from gideon.api.progress import REASONING_KEYS
 from gideon.api.sse import DONE_EVENT, EventReassembler, SSEEventTooLargeError
-from gideon.turn import notice
+from gideon.turn import events, notice
 from gideon.turn.answer import (
     LEGAL_BRANCH,
     AnswerMechanics,
@@ -24,8 +25,8 @@ from gideon.turn.answer import (
     stream_state,
 )
 from gideon.turn.citation import CitationHit, TagReader, render_citation
-from gideon.turn.events import SentenceKind, SentenceShown
-from gideon.turn.hold import ParagraphHold
+from gideon.turn.events import EndWord, SentenceKind, SentenceShown
+from gideon.turn.hold import ParagraphHold, SentenceSpan
 from gideon.turn.prompt import EvidenceHit, PromptProvenance, legal_messages
 
 FIXTURES = Path(__file__).with_name("fixtures") / "turn"
@@ -127,6 +128,42 @@ class TurnAnswer(unittest.TestCase):
         final = prefix.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE) + refusal
         self.assert_answer(step, released, final, "tripped", family=family)
         return prefix
+
+    def test_checked_text_requires_a_shown_terminal_sentence(self) -> None:
+        shown = SentenceSpan(0, 10, "analysis", "sentence")
+        removed = SentenceSpan(11, 21, "source_claim", "removed")
+        placeholder = replace(removed, shown="placeholder")
+        cases: tuple[tuple[EndWord | None, tuple[SentenceSpan, ...], bool], ...] = (
+            ("complete", (shown, removed), True),
+            ("complete", (removed,), False),
+            ("truncated", (shown,), True),
+            ("truncated", (removed,), False),
+            ("tripped", (shown,), True),
+            ("tripped", (), False),
+            ("tripped", (removed, placeholder), False),
+            ("unverified", (shown,), False),
+            ("abstained", (), False),
+            (None, (shown,), False),
+        )
+        for end, spans, expected in cases:
+            with self.subTest(end=end, spans=spans):
+                self.assertIs(AnswerStep(end=end, _sentences=spans).has_checked_text, expected)
+
+    def test_answer_event_appends_closing_text_without_changing_sentence_offsets(self) -> None:
+        text = "The fictitious harbor stayed open."
+        span = SentenceSpan(0, len(text), "analysis", "sentence", ((4, 14),))
+        step = AnswerStep(end="truncated", _text=text, _sentences=(span,))
+        timings = {"total": 125.0}
+        original = events.answer(
+            text, "truncated", timings,
+            sentences=[{"start": 0, "end": len(text), "kind": "analysis", "shown": "sentence", "details": ((4, 14),)}],
+        )
+        self.assertEqual(step.answer_event(timings), original)
+        self.assertEqual(step.answer_event(timings, closing_text=""), original)
+        closing = "Fictitious closing paragraph."
+        extended = step.answer_event(timings, closing_text=closing)
+        assert extended is not None
+        self.assertEqual(event_data(extended, "answer"), {**event_data(original, "answer"), "text": f"{text}\n\n{closing}"})
 
     def test_recorded_streams_reassemble_at_every_byte_split(self) -> None:
         for name in ("generator-stream.sse", "generator-truncated.sse", "generator-thinking-off.sse"):

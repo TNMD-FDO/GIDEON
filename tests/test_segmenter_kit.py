@@ -26,7 +26,7 @@ from gideon.host import backuplock, cas, engine, nogpu, site
 from gideon.host.report import Problem
 from gideon.host.sysio import PathLike
 from gideon.worker import opiniontext, staging
-from tools import kits
+from tools import kits, recordread
 from tools.segmenter import draft, draw, intake, manifest
 
 DRAFT_ZONE = "Etc/UTC"
@@ -1487,27 +1487,35 @@ class Imports(unittest.TestCase):
                             self.assertTrue(
                                 name.split(".")[0] in sys.stdlib_module_names
                                 or name.startswith(("gideon.", "tools.segmenter"))
-                                or name == "tools.kits"
+                                or name in {"tools.kits", "tools.recordread"}
                             )
                             self.assertFalse(name.startswith("gideon.worker"))
 
     def test_shared_kit_imports_at_every_depth(self) -> None:
-        assert kits.__file__ is not None
-        tree = ast.parse(Path(kits.__file__).read_text(encoding="utf-8"))
+        self._assert_shared_imports(kits.__file__)
+
+    def test_record_reader_imports_at_every_depth(self) -> None:
+        self._assert_shared_imports(recordread.__file__, allowed_tool="tools.kits")
+
+    def _assert_shared_imports(self, source: str | None, *, allowed_tool: str | None = None) -> None:
+        assert source is not None
+        tree = ast.parse(Path(source).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [entry.name for entry in node.names]
             elif isinstance(node, ast.ImportFrom):
                 self.assertEqual(node.level, 0)
-                if node.module == "gideon":
-                    names = [f"gideon.{entry.name}" for entry in node.names]
+                if node.module in {"gideon", "tools"}:
+                    names = [f"{node.module}.{entry.name}" for entry in node.names]
                 else:
                     names = [node.module or ""]
             else:
                 continue
             for name in names:
                 self.assertTrue(
-                    name.split(".")[0] in sys.stdlib_module_names or name.startswith("gideon."),
+                    name.split(".")[0] in sys.stdlib_module_names
+                    or name.startswith("gideon.")
+                    or name == allowed_tool,
                     name,
                 )
                 self.assertFalse(name == "gideon.worker" or name.startswith("gideon.worker."), name)

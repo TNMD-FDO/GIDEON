@@ -6,10 +6,11 @@ from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Final, Protocol
 
-COURT_FILE_FORMAT: Final = 1
+COURT_FILE_FORMAT: Final = 2
 # The court-map vocabulary and the API's court-id shape, across the import boundary.
 _LEVELS: Final = ("scotus", "circuit", "district", "state_supreme", "state_appellate", "other")
 _COURT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,31}")
@@ -106,7 +107,7 @@ class CourtFileError(ValueError):
 
 
 class LockfileOutsideRelease(ValueError):
-    """A scoped turn's pinned generation uses a lockfile absent from the court file."""
+    """A pinned generation uses a lockfile absent from the court file."""
 
 
 class _ExactSpan(Protocol):
@@ -139,6 +140,14 @@ class StatedScope:
 
 
 @dataclass(frozen=True, slots=True)
+class SearchedCorpus:
+    """The court names in display order and the earliest pinned case-law date."""
+
+    court_names: tuple[str, ...] = field(repr=False)
+    case_law_date: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class _Court:
     level: str
     circuit: str | None
@@ -146,15 +155,21 @@ class _Court:
     name: str = field(repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class _Lockfile:
+    courts: tuple[str, ...]
+    case_law_date: str
+
+
 type _Form = tuple[re.Pattern[str], str | None]
 
 
 @dataclass(frozen=True, slots=True)
 class CourtFile:
-    """The court names, citation forms, geography, and lockfile membership for one release."""
+    """The court names, citation forms, geography, and lockfile snapshots for one release."""
 
     _courts: dict[str, _Court] = field(repr=False)
-    _lockfiles: dict[str, tuple[str, ...]] = field(repr=False)
+    _lockfiles: dict[str, _Lockfile] = field(repr=False)
     _forms: dict[str, tuple[_Form, ...]] = field(repr=False)
     _citation_forms: dict[str, str] = field(repr=False)
 
@@ -173,6 +188,31 @@ class CourtFile:
         """Return the known court's citation form, empty for the Supreme Court."""
 
         return self._citation_forms.get(court_id)
+
+    def _pinned_courts(self, lockfiles: Iterable[str]) -> set[str]:
+        installed: set[str] = set()
+        for label in lockfiles:
+            lockfile = self._lockfiles.get(label)
+            if lockfile is None:
+                raise LockfileOutsideRelease("pinned lockfile is absent from the court file")
+            installed.update(lockfile.courts)
+        return installed
+
+    def searched_corpus(self, lockfiles: Iterable[str], scope: StatedScope | None) -> SearchedCorpus:
+        """Read the searched courts and the earliest date across the pinned labels."""
+
+        labels = tuple(lockfiles)
+        installed = self._pinned_courts(labels)
+        if scope is not None:
+            installed.intersection_update(scope.courts)
+        courts = sorted(
+            (self._courts[court_id] for court_id in installed),
+            key=lambda court: (_LEVELS.index(court.level), court.name),
+        )
+        return SearchedCorpus(
+            tuple(court.name for court in courts),
+            min(self._lockfiles[label].case_law_date for label in labels),
+        )
 
     def match(self, message: str, objects: Sequence[_ExactSpan]) -> tuple[NamedCourt, ...]:
         """Read named courts in message order using the exact objects in extraction order."""
@@ -209,11 +249,7 @@ class CourtFile:
 
         if not named:
             return None
-        installed: set[str] = set()
-        for label in lockfiles:
-            if label not in self._lockfiles:
-                raise LockfileOutsideRelease("pinned lockfile is absent from the court file")
-            installed.update(self._lockfiles[label])
+        installed = self._pinned_courts(lockfiles)
 
         named_ids = {match.court for match in named}
         circuits = {court_id for court_id in named_ids if self._courts[court_id].level == "circuit"}
@@ -256,6 +292,29 @@ def _read_court(value: object) -> _Court:
     return _Court(level, circuit, state, name)
 
 
+def _read_lockfile(value: object, courts: dict[str, _Court]) -> _Lockfile:
+    if not isinstance(value, dict) or set(value) != {"courts", "case_law_date"}:
+        raise CourtFileError("invalid lockfile keys")
+    ids = value["courts"]
+    if not isinstance(ids, list):
+        raise CourtFileError("invalid lockfile court list")
+    if any(not isinstance(court_id, str) or not _COURT_ID.fullmatch(court_id) for court_id in ids):
+        raise CourtFileError("invalid lockfile court id")
+    if ids != sorted(ids):
+        raise CourtFileError("unsorted lockfile court list")
+    if any(court_id not in courts for court_id in ids):
+        raise CourtFileError("unknown lockfile court id")
+
+    case_law_date = value["case_law_date"]
+    if isinstance(case_law_date, str):
+        try:
+            if date.fromisoformat(case_law_date).isoformat() == case_law_date:
+                return _Lockfile(tuple(ids), case_law_date)
+        except ValueError:
+            pass
+    raise CourtFileError("invalid lockfile case law date")
+
+
 def read_court_file(path: Path) -> CourtFile:
     """Read the exact court-file schema, with content-free diagnostics."""
 
@@ -287,17 +346,11 @@ def read_court_file(path: Path) -> CourtFile:
             raise CourtFileError("invalid court id")
         courts[court_id] = _read_court(value)
 
-    lockfiles: dict[str, tuple[str, ...]] = {}
-    for label, ids in document["lockfiles"].items():
+    lockfiles: dict[str, _Lockfile] = {}
+    for label, value in document["lockfiles"].items():
         if not _LOCKFILE_LABEL.fullmatch(label):
             raise CourtFileError("invalid lockfile label")
-        if not isinstance(ids, list):
-            raise CourtFileError("invalid lockfile court list")
-        if any(not isinstance(court_id, str) or not _COURT_ID.fullmatch(court_id) for court_id in ids):
-            raise CourtFileError("invalid lockfile court id")
-        if ids != sorted(ids):
-            raise CourtFileError("unsorted lockfile court list")
-        lockfiles[label] = tuple(ids)
+        lockfiles[label] = _read_lockfile(value, courts)
     return CourtFile(courts, lockfiles, _build_forms(courts), {
         court_id: _citation_form(court) for court_id, court in courts.items()
     })

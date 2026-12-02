@@ -1,4 +1,4 @@
-"""Check that fixed turn text and rendered answers carry no green state."""
+"""Check that fixed and rendered Legal text carries no green state."""
 
 import ast
 import re
@@ -6,26 +6,32 @@ import unittest
 from collections.abc import Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal
 
 import test_turn_citation
 import test_turn_prompt
+from test_corpus_coverage import coverage_fixtures
 from test_host_import_boundary import REPO_ROOT
 from test_render_owui import inputs
 from test_turn_answer import event_data
+from test_turn_chip import recorded_names
 from test_turn_history import fixture_findings
 from test_turn_hold import citation_inputs
-from test_turn_legs import turn_fixture
+from test_turn_legs import FIXTURES, turn_fixture
 from test_turn_notice import assert_no_green_state
 
 from gideon import guardrail
 from gideon.guardrail.families import FAMILIES
+from gideon.host.corpus.coverage import build_coverage
 from gideon.host.render.owui import legal_preset_record
-from gideon.turn import citation, notice, prompt, statusline
+from gideon.turn import chip, citation, notice, prompt, statusline
 from gideon.turn.answer import AnswerMechanics, stream_state
 from gideon.turn.history import prior_turn_messages
+from gideon.turn.scope import SearchedCorpus, read_court_file
 from gideon.turn.states import State, TurnFailure
 
-ROOTS = [Path("gideon/turn"), Path("compose/open-webui/functions")]
+COVERAGE_SOURCE = Path("gideon/host/corpus/coverage.py")
+ROOTS = [Path("gideon/turn"), Path("compose/open-webui/functions"), COVERAGE_SOURCE]
 PLAN_SOURCE = Path("gideon/turn/plan.py")
 PLAN_EXCLUSION_VERSION = "query-plan@2"
 PLAN_EXCLUSIONS = ("PLAN_SYSTEM", "_CURRENT_MESSAGE_LABEL")
@@ -66,7 +72,9 @@ def _excluded_plan_constants(case: unittest.TestCase, tree: ast.Module) -> set[a
 
 def _assert_fixed_text(case: unittest.TestCase, root: Path) -> None:
     for source_root in ROOTS:
-        for path in sorted((root / source_root).rglob("*.py")):
+        source = root / source_root
+        paths = [source] if source.is_file() else sorted(source.rglob("*.py"))
+        for path in paths:
             relative = path.relative_to(root)
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(relative))
             nodes = list(ast.walk(tree))
@@ -115,6 +123,15 @@ class FixedTurnText(unittest.TestCase):
                     with self.assertRaisesRegex(AssertionError, re.escape(f"{relative}:{constant_line}:")):
                         _assert_fixed_text(self, root)
 
+    def test_a_file_root_is_scanned(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / COVERAGE_SOURCE
+            path.parent.mkdir(parents=True)
+            path.write_text("TEXT = 'Fictitious coverage with good law.'\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, re.escape(f"{COVERAGE_SOURCE}:1:")):
+                _assert_fixed_text(self, root)
+
     def test_plan_exclusions_expire_with_the_version_or_the_words(self) -> None:
         wording = "Fictitious current message"
         with TemporaryDirectory() as directory:
@@ -156,6 +173,15 @@ class RenderedTurnText(unittest.TestCase):
             assert isinstance(text, str)
             assert_no_green_state(self, text)
 
+    def test_legal_coverage_texts(self) -> None:
+        sources, court_map = coverage_fixtures()
+        for source in sources:
+            with self.subTest(label=source.label):
+                text = build_coverage(source, court_map)
+                assert_no_green_state(self, text)
+                self.assertNotIn(source.label, text)
+                self.assertNotIn("tranche", text.casefold())
+
     def test_each_recorded_citation(self) -> None:
         fixture = test_turn_citation.RenderedCitation()
         fixture.setUp()
@@ -165,6 +191,11 @@ class RenderedTurnText(unittest.TestCase):
                     fixture.hit(form), short=example.get("short", False), pincite=fixture.mention(form),
                 )
                 assert_no_green_state(self, text)
+
+    def test_each_recorded_source_name(self) -> None:
+        for form, hit, _ in recorded_names():
+            with self.subTest(form=form):
+                assert_no_green_state(self, chip.render_name(hit))
 
     def test_rendered_citations_with_flagged_hits(self) -> None:
         fixture = test_turn_citation.RenderedCitation()
@@ -178,14 +209,27 @@ class RenderedTurnText(unittest.TestCase):
             self.assertIn(fixture.fixture["examples"][form]["expected"], rendered)
         assert_no_green_state(self, rendered)
 
-    def test_abstention_and_empty_result_forms(self) -> None:
-        labels = ("corpus-2099-02-01", "corpus-2099-01-01")
-        courts = ("Western Court of Example", "Eastern Court of Example")
+    def test_closing_and_notice_forms_over_the_pinned_corpus(self) -> None:
+        path = FIXTURES / "courts.json"
+        court_file = read_court_file(path)
+        labels = tuple(turn_fixture(path.name)["lockfiles"])
+        corpus = court_file.searched_corpus(labels, None)
+        choices: tuple[Literal["scope", "every_instance"] | None, ...] = (None, "scope", "every_instance")
+        for checked in (False, True):
+            for support in ("ok", "thin"):
+                for choice in choices:
+                    with self.subTest(checked=checked, support=support, choice=choice):
+                        text = notice.closing_block(
+                            corpus, labels, checked_text=checked, support_level=support, closing_sentence=choice,
+                        )
+                        assert_no_green_state(self, text)
+
+        outside = ("Western Court of Example", "Eastern Court of Example")
         for render in (notice.abstention_notice, notice.empty_result):
-            for lockfiles in (labels[:1], labels):
-                for named_courts in ((), courts[:1], courts):
-                    with self.subTest(render=render.__name__, lockfiles=lockfiles, courts=named_courts):
-                        assert_no_green_state(self, render(lockfiles, named_courts))
+            for searched in (corpus, SearchedCorpus((), corpus.case_law_date)):
+                for named_courts in ((), outside):
+                    with self.subTest(render=render.__name__, searched=bool(searched.court_names), named_courts=named_courts):
+                        assert_no_green_state(self, render(searched, named_courts))
 
     def test_each_recorded_status_line(self) -> None:
         fixture = turn_fixture("status-line.json")

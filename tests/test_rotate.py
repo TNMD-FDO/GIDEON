@@ -16,7 +16,7 @@ from unittest.mock import patch
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import opensearch_authinfo_result
 from test_announcements import window_query_argv
-from test_apply import lock_stat, lock_table
+from test_apply import PSQL_CORPUS_QUERY, lock_stat, lock_table
 from test_render import artifact_source_files, declared_source_files, inputs
 from test_secrets import (
     PAIR_CERT_TEXT,
@@ -546,6 +546,9 @@ class ApplyHost:
             raise FileNotFoundError(key)
         return self.files[key]
 
+    def read_bytes(self, path: PathLike) -> bytes:
+        return self.read_text(path).encode("utf-8")
+
     def write_text(
         self,
         path: PathLike,
@@ -635,6 +638,7 @@ def base_files(site: Path = EXAMPLE) -> dict[str, str]:
         str(ROOT / "models.lock"): (ROOT / "models.lock").read_text(),
         str(ROOT / "config/egress.yaml"): (ROOT / "config/egress.yaml").read_text(),
         str(ROOT / "courts.yaml"): (ROOT / "courts.yaml").read_text(),
+        str(ROOT / "corpus/lockfiles/README.md"): (ROOT / "corpus/lockfiles/README.md").read_text(),
         **{
             str(ROOT / "compose" / path): (ROOT / "compose" / path).read_text()
             for path in TEMPLATE_PATHS
@@ -680,6 +684,7 @@ def healthy_commands(
         PSQL_GIDEON_STATEMENT: done(PSQL_GIDEON_STATEMENT),
         PSQL_MIGRATION: done(PSQL_MIGRATION),
         PSQL_WINDOW_QUERY: done(PSQL_WINDOW_QUERY),
+        PSQL_CORPUS_QUERY: done(PSQL_CORPUS_QUERY),
         SYSTEMCTL_RELOAD: done(SYSTEMCTL_RELOAD),
         SYSTEMCTL_LINK_SERVICE: done(SYSTEMCTL_LINK_SERVICE),
         SYSTEMCTL_ENABLE: done(SYSTEMCTL_ENABLE),
@@ -999,7 +1004,12 @@ class EngineRotation(RealStack):
             self.assertNotIn(new_value, input_text or "")
         self.assertEqual(
             host.lock_log,
-            [("take", backuplock.ENGINE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path)],
+            [
+                ("take", backuplock.ENGINE_LOCK.path),
+                ("take", backuplock.MODEL_RECORDS_LOCK.path),
+                ("release", backuplock.MODEL_RECORDS_LOCK.path),
+                ("release", backuplock.ENGINE_LOCK.path),
+            ],
         )
         assert_no_secret_text(self, out + err, (new_value,))
 
@@ -1040,7 +1050,11 @@ class EngineRotation(RealStack):
 
         self.assertEqual((code, err), (0, ""), out)
         self.assertIn("engine lock held by this process", out)
-        self.assertEqual(host.lock_log, [("take", backuplock.ENGINE_LOCK.path)])
+        self.assertEqual(host.lock_log, [
+            ("take", backuplock.ENGINE_LOCK.path),
+            ("take", backuplock.MODEL_RECORDS_LOCK.path),
+            ("release", backuplock.MODEL_RECORDS_LOCK.path),
+        ])
         self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
 
 

@@ -19,11 +19,17 @@ import datetime
 import enum
 import json
 import os
+import time
+from collections.abc import Callable
 
 from gideon.host import report, sysio
 
 LOCK_DIR = "/run/gideon"
 LOCK_TABLE = "/proc/locks"
+# exempt: an operational upper bound for a short frontend write, not a product figure.
+MODEL_RECORDS_WAIT_SECONDS = 60
+# exempt: an operational spacing between attempts, not a measured figure.
+MODEL_RECORDS_POLL_SECONDS = 1
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -49,6 +55,11 @@ CORPUS_LOCK = Lock(
     f"{LOCK_DIR}/corpus.lock",
     "corpus",
     "Wait for the running corpus cut or install to finish, then retry.",
+)
+MODEL_RECORDS_LOCK = Lock(
+    f"{LOCK_DIR}/model-records.lock",
+    "model records",
+    "Wait for the running frontend model write to finish (normally seconds), then retry.",
 )
 ARCHIVE_LOCK = Lock(
     f"{LOCK_DIR}/archive.lock",
@@ -223,6 +234,25 @@ def take(
         ),
         holder,
     )
+
+
+def take_with_wait(
+    io: sysio.LockingHost,
+    *,
+    command: str,
+    now: datetime.datetime,
+    lock: Lock = MODEL_RECORDS_LOCK,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Outcome:
+    """Take the lock at once or poll until it is available or the wait is spent."""
+
+    outcome = take(io, command=command, now=now, lock=lock)
+    for _ in range(MODEL_RECORDS_WAIT_SECONDS // MODEL_RECORDS_POLL_SECONDS):
+        if outcome.state is not State.REFUSED:
+            break
+        sleep(MODEL_RECORDS_POLL_SECONDS)
+        outcome = take(io, command=command, now=now, lock=lock)
+    return outcome
 
 
 def claim(

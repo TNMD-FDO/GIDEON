@@ -233,7 +233,7 @@ class Request(unittest.TestCase):
         self.assertEqual(json.loads(content)["history"], [{"role": "user", "text": earlier["content"]}])
         self.assertEqual(admission.parse(content).message, question)
 
-    def test_hit_fields_do_not_enable_html_or_override_the_chips_citation(self) -> None:
+    def test_hit_fields_do_not_enable_html_or_override_the_chip_name(self) -> None:
         hit = FinalHit(1, "fictitious-chunk", 1, 1, None, "fictitious-tier", "score", None, "fictitious-doc", 4)
         self.assertTrue({"html", "name"}.isdisjoint(hit.to_wire()))
 
@@ -321,6 +321,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             return result
 
     async def test_mapping_sends_two_sources_three_phases_text_and_the_full_answer(self) -> None:
+        name_a, name_b = "Fictitious Party A [1]", "Fictitious Party B [2]"
         cite_a, cite_b = "Fictitious Opinion A [1]", "Fictitious Opinion B [2]"
         doc_a, doc_b = "Fictitious passage A.\n ", "Fictitious passage B."
         meta_a, meta_b = {"section_type": "fictitious-section"}, {"tokens": 5}
@@ -334,8 +335,8 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         final_span: events.SentencePayload = {**span, "start": second_start, "end": second_start + span["end"]}
         marked_second = f"{notice.ANALYSIS_LABEL} {second}"
         result = await self.invoke(
-            events.passage(1, "fictitious-a", 2, citation=cite_a, document=doc_a, payload=meta_a),
-            events.passage(2, "fictitious-b", 1, citation=cite_b, document=doc_b, payload=meta_b),
+            events.passage(1, "fictitious-a", 2, name=name_a, citation=cite_a, document=doc_a, payload=meta_a),
+            events.passage(2, "fictitious-b", 1, name=name_b, citation=cite_b, document=doc_b, payload=meta_b),
             events.phase("retrieve", {}, line=RETRIEVE_LINE),
             events.phase("generate", 1, line="Writing a fictitious answer"),
             events.text(first),
@@ -346,10 +347,12 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.emitted, [
             {"type": "source", "data": {
-                "source": {"name": cite_a}, "document": [doc_a], "metadata": [meta_a | {"source": "fictitious-a"}],
+                "source": {"name": name_a}, "document": [f"{cite_a}\n\n{doc_a}"],
+                "metadata": [meta_a | {"source": "fictitious-a"}],
             }},
             {"type": "source", "data": {
-                "source": {"name": cite_b}, "document": [doc_b], "metadata": [meta_b | {"source": "fictitious-b"}],
+                "source": {"name": name_b}, "document": [f"{cite_b}\n\n{doc_b}"],
+                "metadata": [meta_b | {"source": "fictitious-b"}],
             }},
             status(RETRIEVE_LINE), status("Writing a fictitious answer"),
             {"type": "message", "data": {"content": first}},
@@ -557,6 +560,10 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             b"event: fictitious-kind\ndata: {}\n\n", b"event: text\ndata: {\n\n", b"event: text\ndata: []\n\n",
             b"data: {}\n\n", b"event: text\n\n", b"event: text\ndata: {}\ndata: {}\n\n",
             events.encode("text", {"text": 42}), events.encode("answer", {}), events.encode("failure", {}),
+            events.encode("passage", {
+                "number": 1, "chunk_id": "fictitious-a", "pool_rank": 1,
+                "citation": "Fictitious Opinion A [1]", "document": "Fictitious passage A.", "payload": {},
+            }),
         ):
             with self.subTest(bad=bad):
                 self.assertEqual(await self.invoke(bad, events.answer("Fictitious later answer.", "complete", {})),

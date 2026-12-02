@@ -32,6 +32,7 @@ from gideon.host.render.owui import (
 )
 from gideon.host.report import Problem
 from gideon.turn import events, notice
+from gideon.turn.scope import SearchedCorpus
 from gideon.turn.states import State, TurnFailure
 
 _CHECKPOINT_SECONDS = 5.0
@@ -45,12 +46,12 @@ _ANALYSIS = "That may explain the delay."
 _DETAIL = "blue hat"
 _FACT = f"The log mentioned a {_DETAIL}."
 _PASSAGES = (
-    ("fictitious-chunk-a", "Fictitious Opinion A [1]", "A blue hat appeared in the log."),
-    ("fictitious-chunk-b", "Fictitious Opinion B [2]", "The filing was delayed."),
+    ("fictitious-chunk-a", "Fictitious Source [1]", "Fictitious Opinion A [1]", "A blue hat appeared in the log."),
+    ("fictitious-chunk-b", "Fictitious Source [2]", "Fictitious Opinion B [2]", "The filing was delayed."),
 )
 _PASSAGE_PAYLOAD = {"section_type": "opinion"}
 _PREVIEW = f"{_ANALYSIS} {notice.VERIFYING_PLACEHOLDER}\n\n"
-_SUPPORTED = f"The log is quoted in {_PASSAGES[0][1]}."
+_SUPPORTED = f"The log is quoted in {_PASSAGES[0][2]}."
 _FINAL = f"{_ANALYSIS} {_SUPPORTED}\n\n{_FACT}"
 _MARKED_HISTORY = f"{notice.ANALYSIS_LABEL} {_ANALYSIS} {_SUPPORTED}\n\n{notice.ANALYSIS_LABEL} {_FACT}"
 _MARKED_FINAL = _MARKED_HISTORY.replace(_DETAIL, f"<u>{_DETAIL}</u>")
@@ -208,8 +209,10 @@ class LegalPipeContract(manifest_contract.FrontendContract):
 
     def _research_turn(self) -> _Turn:
         passages = b"".join(
-            events.passage(number, chunk, number, citation=citation, document=document, payload=_PASSAGE_PAYLOAD)
-            for number, (chunk, citation, document) in enumerate(_PASSAGES, 1)
+            events.passage(
+                number, chunk, number, name=name, citation=citation, document=document, payload=_PASSAGE_PAYLOAD,
+            )
+            for number, (chunk, name, citation, document) in enumerate(_PASSAGES, 1)
         )
         analysis: events.SentencePayload = {
             "start": 0, "end": len(_ANALYSIS), "kind": "analysis", "shown": "sentence", "details": (),
@@ -259,8 +262,11 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self.assertEqual(chips.get("content"), "")
         self.assertFalse(chips.get("output"))
         self.assertEqual(chips.get("sources"), [
-            {"source": {"name": citation}, "document": [document], "metadata": [{**_PASSAGE_PAYLOAD, "source": chunk}]}
-            for chunk, citation, document in _PASSAGES
+            {
+                "source": {"name": name}, "document": [f"{citation}\n\n{document}"],
+                "metadata": [{**_PASSAGE_PAYLOAD, "source": chunk}],
+            }
+            for chunk, name, citation, document in _PASSAGES
         ])
 
     def test_status_history_leaves_retrieval_last_and_done(self) -> None:
@@ -356,7 +362,8 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self._assert_answer(second, answer)
 
     def test_abstention_stores_the_notice_without_sources(self) -> None:
-        text = notice.abstention_notice(("fictitious-collection",), ())
+        corpus = SearchedCorpus(("Western Court of Example", "Eastern Court of Example"), "2099-09-07")
+        text = notice.abstention_notice(corpus, ())
         line = "Searched the fictitious collection · 0 passages"
         turn = self._play(_Group(events.phase("retrieve", {}, line=line) + events.answer(text, "abstained", {})))
         self._assert_answer(turn, text)

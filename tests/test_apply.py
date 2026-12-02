@@ -17,6 +17,7 @@ from unittest.mock import patch
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
+import test_corpus_coverage
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import opensearch_authinfo_result
 from test_announcements import window_query_argv
@@ -39,6 +40,7 @@ from gideon.host import (
     secrets,
     stack,
     weights,
+    worker,
 )
 from gideon.host import apply as apply_module
 from gideon.host.apply import (
@@ -51,6 +53,7 @@ from gideon.host.apply import (
     run_apply,
     wait_for_store_tier,
 )
+from gideon.host.corpus import coverage, lockfile, record
 from gideon.host.cotenants import network_ps_argv
 from gideon.host.egress import EgressAllowlist, load_egress_allowlist
 from gideon.host.images import BuiltImagePin, load_image_lock, parse_registry
@@ -142,6 +145,7 @@ PSQL_GIDEON_QUERY = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon"
 PSQL_GIDEON_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "-f", "-"))
 PSQL_MIGRATION = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-"))
 PSQL_WINDOW_QUERY = window_query_argv(RENDERED)
+PSQL_CORPUS_QUERY = tuple(worker.psql_argv(RENDERED))
 PG_UID = tuple(exec_argv(RENDERED, "postgres", "id", "-u", "postgres"))
 PG_GID = tuple(exec_argv(RENDERED, "postgres", "id", "-g", "postgres"))
 PG_STANZA_CREATE = tuple(pgbackrest.exec_argv(RENDERED, "stanza-create"))
@@ -500,6 +504,9 @@ class ApplyHost:
             raise FileNotFoundError(key)
         return self.files[key]
 
+    def read_bytes(self, path: PathLike) -> bytes:
+        return self.read_text(path).encode("utf-8")
+
     def write_text(self, path: PathLike, text: str, *, encoding: str = "utf-8", mode: int = 0o644) -> None:
         key = os.fspath(path)
         self.files[key] = text
@@ -569,6 +576,7 @@ def base_files(site: Path = EXAMPLE) -> dict[str, str]:
         str(ROOT / "models.lock"): (ROOT / "models.lock").read_text(),
         str(ROOT / "config/egress.yaml"): (ROOT / "config/egress.yaml").read_text(),
         str(ROOT / "courts.yaml"): (ROOT / "courts.yaml").read_text(),
+        str(ROOT / "corpus/lockfiles/README.md"): (ROOT / "corpus/lockfiles/README.md").read_text(),
         **{
             str(ROOT / "compose" / path): (ROOT / "compose" / path).read_text()
             for path in TEMPLATE_PATHS
@@ -616,6 +624,7 @@ def healthy_commands(
         PSQL_GIDEON_STATEMENT: done(PSQL_GIDEON_STATEMENT),
         PSQL_MIGRATION: done(PSQL_MIGRATION),
         PSQL_WINDOW_QUERY: done(PSQL_WINDOW_QUERY),
+        PSQL_CORPUS_QUERY: done(PSQL_CORPUS_QUERY),
         SYSTEMCTL_RELOAD: done(SYSTEMCTL_RELOAD),
         SYSTEMCTL_LINK_SERVICE: done(SYSTEMCTL_LINK_SERVICE),
         SYSTEMCTL_ENABLE: done(SYSTEMCTL_ENABLE),
@@ -810,6 +819,8 @@ class HappyPath(unittest.TestCase):
             [
                 ("take", backuplock.ENGINE_LOCK.path),
                 ("take", backuplock.UNAVAILABLE_LOCK.path),
+                ("take", backuplock.MODEL_RECORDS_LOCK.path),
+                ("release", backuplock.MODEL_RECORDS_LOCK.path),
                 ("release", backuplock.UNAVAILABLE_LOCK.path),
                 ("release", backuplock.ENGINE_LOCK.path),
             ],
@@ -849,6 +860,8 @@ class HappyPath(unittest.TestCase):
         self.assertEqual(host.lock_log, [
             ("take", backuplock.ENGINE_LOCK.path),
             ("take", backuplock.UNAVAILABLE_LOCK.path),
+            ("take", backuplock.MODEL_RECORDS_LOCK.path),
+            ("release", backuplock.MODEL_RECORDS_LOCK.path),
             ("release", backuplock.UNAVAILABLE_LOCK.path),
         ])
         self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
@@ -1338,7 +1351,10 @@ class CommandAnnouncements(unittest.TestCase):
                     )
                     self.assertNotIn("clear", stages(out))
                     self.assertEqual(host.lock_log, [
-                        ("take", backuplock.ENGINE_LOCK.path), ("release", backuplock.ENGINE_LOCK.path),
+                        ("take", backuplock.ENGINE_LOCK.path),
+                        ("take", backuplock.MODEL_RECORDS_LOCK.path),
+                        ("release", backuplock.MODEL_RECORDS_LOCK.path),
+                        ("release", backuplock.ENGINE_LOCK.path),
                     ])
                 self.assertEqual(host.frontend.banners, [])
 
@@ -1383,6 +1399,8 @@ class CommandAnnouncements(unittest.TestCase):
             ("take", backuplock.ENGINE_LOCK.path),
             ("take", backuplock.UNAVAILABLE_LOCK.path),
             ("take", backuplock.UNAVAILABLE_NESTED_LOCK.path),
+            ("take", backuplock.MODEL_RECORDS_LOCK.path),
+            ("release", backuplock.MODEL_RECORDS_LOCK.path),
             ("release", backuplock.UNAVAILABLE_NESTED_LOCK.path),
             ("release", backuplock.ENGINE_LOCK.path),
         ])
@@ -2219,6 +2237,13 @@ class NoGpuModeSwitch(unittest.TestCase):
         self.assertIn(f"(disrupted services: {disrupted})", out)
         self.assertNotIn("model servers healthy", out)
         self.assertLessEqual(len(sleeps), _VERIFY_ATTEMPTS - 1)
+        self.assertNotIn(PSQL_CORPUS_QUERY, argv_calls(host))
+        model_lock = backuplock.MODEL_RECORDS_LOCK.path
+        self.assertEqual(
+            [event for event in host.lock_log if event[1] == model_lock],
+            [("take", model_lock), ("release", model_lock)],
+        )
+        self.assertNotIn("Legal's description", out)
 
     def test_switching_mode_removes_and_restores_gpu_rendered_files(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
@@ -2361,6 +2386,9 @@ class NewStages(unittest.TestCase):
         self.assertNotIn(HANDSHAKE, argv_calls(host))
         self.assertNotIn(f"{RENDERED}/applied.yaml", host.files)
         self.assertNotIn("sk-", out)
+        model_lock = backuplock.MODEL_RECORDS_LOCK.path
+        self.assertIn(("release", model_lock), host.lock_log)
+        self.assertNotIn(model_lock, host.locks)
 
     def test_manifest_stage_reports_removals_and_minting(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
@@ -2401,7 +2429,130 @@ class NewStages(unittest.TestCase):
         self.assertEqual(host.frontend.banners, [])
         code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
-        self.assertIn("apply-manifest: ok — frontend state matches the manifest", out)
+        line = _EXAMPLE_INPUTS.profile.corpus_line or lockfile.DEFAULT_LINE_WORD
+        self.assertIn(
+            "apply-manifest: ok — frontend state matches the manifest; Legal's description is its "
+            f"fixed text because no installed lockfile is on line {line!r}\n", out,
+        )
+
+    def test_manifest_stage_holds_lock_through_coverage_read_and_push(self) -> None:
+        (small, _), _ = test_corpus_coverage.coverage_fixtures()
+        court_map = _EXAMPLE_INPUTS.courts
+        assert court_map is not None
+        sentence = coverage.build_coverage(small, court_map)
+        host = ApplyHost(healthy_commands(), base_files())
+        fixture_dir = test_corpus_coverage.FIXTURES / "corpus/lockfiles"
+        for fixture in ((fixture_dir / f"{small.label}.yaml"), *(fixture_dir / small.label).iterdir()):
+            path = ROOT / "corpus/lockfiles" / fixture.relative_to(fixture_dir)
+            host.files[str(path)] = fixture.read_text(encoding="utf-8")
+        self.assertEqual(apply(host)[0], 0)
+        host.commands[PSQL_CORPUS_QUERY] = done(
+            PSQL_CORPUS_QUERY, stdout=json.dumps(test_corpus_coverage.record_row(small)) + "\n",
+        )
+        manifest_path = Path(RENDERED) / "open-webui/manifest.yaml"
+        model_lock = backuplock.MODEL_RECORDS_LOCK.path
+        take = backuplock.take_with_wait
+        read = coverage.read_coverage
+        bootstrap = owui.bootstrap
+        sync = announcesync.sync
+
+        def take_after_manifest(*args: Any, **kwargs: Any) -> backuplock.Outcome:
+            loaded.assert_called_once_with(host, manifest_path)
+            return take(*args, **kwargs)
+
+        def read_under_lock(*args: Any, **kwargs: Any) -> coverage.CoverageOutcome | report.Problem:
+            self.assertIn(model_lock, host.locks)
+            return read(*args, **kwargs)
+
+        def push_under_lock(*args: Any, **kwargs: Any) -> owui.BootstrapReport:
+            selected.assert_called_once_with(
+                host, RENDERED, ROOT, _EXAMPLE_INPUTS.profile.corpus_line, command_path="apply",
+            )
+            self.assertIn(model_lock, host.locks)
+            self.assertEqual(kwargs["legal_coverage"], sentence)
+            return bootstrap(*args, **kwargs)
+
+        def sync_after_release(*args: Any, **kwargs: Any) -> announcesync.SyncResult | report.Problem:
+            pushed.assert_called_once()
+            self.assertNotIn(model_lock, host.locks)
+            return sync(*args, **kwargs)
+
+        with (
+            patch.object(owui, "load_manifest", wraps=owui.load_manifest) as loaded,
+            patch.object(backuplock, "take_with_wait", side_effect=take_after_manifest) as waited,
+            patch.object(coverage, "read_coverage", side_effect=read_under_lock) as selected,
+            patch.object(owui, "bootstrap", side_effect=push_under_lock) as pushed,
+            patch.object(announcesync, "sync", side_effect=sync_after_release) as synced,
+        ):
+            code, out, err = apply(host)
+
+        self.assertEqual((code, err), (0, ""), out)
+        waited.assert_called_once()
+        synced.assert_called_once()
+        manifest = yaml.safe_load(host.files[str(manifest_path)])
+        fixed = next(model["meta"] for model in manifest["models"] if model["id"] == LEGAL_PIPE_ID)
+        legal = next(model for model in host.frontend.models if model["id"] == LEGAL_PIPE_ID)
+        self.assertEqual(legal["meta"], {**fixed, "description": f"{fixed['description']} {sentence}"})
+        self.assertNotIn(sentence, out)
+        row = next(line for line in out.splitlines() if line.startswith("apply-manifest:"))
+        self.assertEqual(row, f"apply-manifest: ok — frontend state matches the manifest; Legal coverage is from {small.label}")
+        code, out, err = apply(host)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(next(line for line in out.splitlines() if line.startswith("apply-manifest:")), row)
+
+    def test_expired_model_records_wait_refuses_before_the_corpus_read(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        model_lock = backuplock.MODEL_RECORDS_LOCK.path
+        holder = backuplock.Record("fictitious corpus install", os.getpid() + 1, START)
+        host.locks[model_lock] = holder.to_json()
+        sleeps: list[float] = []
+
+        with patch.object(owui, "bootstrap", wraps=owui.bootstrap) as bootstrap:
+            code, out, err = apply(host, now=START, sleep_calls=sleeps)
+
+        self.assertEqual((code, err), (1, ""), out)
+        row = next(line for line in out.splitlines() if line.startswith("apply-manifest:"))
+        self.assertIn("apply-manifest: refuse — the model records lock is held by", row)
+        self.assertIn(holder.command, row)
+        self.assertIn(f"pid {holder.pid}", row)
+        self.assertTrue(row.endswith(f"run {report.command('apply')} again."), row)
+        self.assertEqual(sum(sleeps), backuplock.MODEL_RECORDS_WAIT_SECONDS)
+        self.assertEqual(host.locks[model_lock], holder.to_json())
+        self.assertNotIn(PSQL_CORPUS_QUERY, argv_calls(host))
+        bootstrap.assert_not_called()
+        self.assertNotIn("verify:", out)
+
+    def test_manifest_stage_leaves_nested_model_records_lock_held(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        model_lock = backuplock.MODEL_RECORDS_LOCK.path
+        held = backuplock.Record("fictitious outer command", os.getpid(), START).to_json()
+        host.locks[model_lock] = held
+
+        code, out, err = apply(host, now=START)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual([event for event in host.lock_log if event[1] == model_lock], [("take", model_lock)])
+        self.assertEqual(host.locks[model_lock], held)
+
+    def test_unreadable_corpus_record_refuses_before_bootstrap_and_releases_the_lock(self) -> None:
+        commands = healthy_commands()
+        commands[PSQL_CORPUS_QUERY] = done(PSQL_CORPUS_QUERY, 1, stdout="fictitious corpus record reply")
+        host = ApplyHost(commands, base_files())
+
+        with patch.object(owui, "bootstrap", wraps=owui.bootstrap) as bootstrap:
+            code, out, err = apply(host)
+
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn(
+            "apply-manifest: refuse — corpus record read failed (exit 1) "
+            f"Fix: {record.database_fix(RENDERED, 'apply')}", out,
+        )
+        self.assertNotIn("fictitious corpus record reply", out)
+        model_lock = backuplock.MODEL_RECORDS_LOCK.path
+        self.assertIn(("release", model_lock), host.lock_log)
+        self.assertNotIn(model_lock, host.locks)
+        bootstrap.assert_not_called()
+        self.assertNotIn("verify:", out)
 
     def test_manifest_stage_applies_the_standing_window_in_the_site_timezone(self) -> None:
         commands = healthy_commands()

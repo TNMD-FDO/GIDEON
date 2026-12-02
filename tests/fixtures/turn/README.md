@@ -3,7 +3,9 @@
 - `canonical-documents.json` supplies two fictitious canonical documents, keyed by document ID, whose chunk slices the endpoint's temporary content-addressed store serves as the hits' canonical spans.
 - `cluster-treatment.json` records fictitious generation rows for pattern and list signals, a caution, a cluster with no row, and the citing opinions.
 - `courts.json` supplies the route's court names and geography and the installed courts for the fictitious pinned lockfile.
+- `detail-rule.json` records `DETAIL_RULE` and fictitious user messages, hits with their passage text, citation spans, and record facts, and tagged lines with each sentence's expected figures, verdicts, failures, and tally.
 - `embedding-batch.json` supplies a five-input embeddings reply with fictitious vectors at the release width.
+- `equivalence-list.json` records `EQUIVALENCE_LIST` and fictitious figure and source pairs, each with its type word and whether the source holds it.
 - `freeform-rule.json` records `FREEFORM_RULE`, fictitious user messages and answer lines, the folded finder's typed findings, and the expected free-form reading of each sentence.
 - `kind-rule.json` records `KIND_RULE` and fictitious sentences with their expected kinds, matched spans, unmatched types, and quotation states.
 - `legal-prompt.json` records a fictitious Legal turn with its citation-bearing history, expected name-only answer, evidence with court-file names and treatment signals, retrieval provenance, question, and assembled messages.
@@ -13,7 +15,7 @@
 - `plan-completion.json` supplies a non-streamed engine completion for the fictitious follow-up, with the plan encoded in the assistant message.
 - `query-plan.json` records the version, earlier user messages, and current message for a fictitious follow-up, along with the whole planner request.
 - `quote-rule.json` records the quotation rule version, bracket bound, and expected verdicts and document ranges for fictitious tagged sentences.
-- `rendered-citation.json` records the citation format version, caselaw hit facts and expected text, and the reserved authority and matter forms.
+- `rendered-citation.json` records the citation format version, caselaw hit facts and their expected citations and source names, and the reserved authority and matter forms.
 - `repair-prompt.json` records the model's answer and the two repair messages appended to the fictitious attempt in `legal-prompt.json`.
 - `rerank-under-floor.json` scores the endpoint fixture's four candidates below the release abstention floor.
 - `sentence-rule.json` records the sentence rule version and fictitious tagged text with its expected sentences grouped by paragraph.

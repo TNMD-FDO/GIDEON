@@ -5,7 +5,7 @@ import json
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import patch
 
 from gideon.casecite.found import CITE_FORMS, CiteForm, CiteKind, FoundCitation
@@ -20,6 +20,7 @@ from gideon.turn.history import (
     prior_turn_messages,
 )
 from gideon.turn.research import RESEARCH_CONFIG
+from gideon.turn.scope import SearchedCorpus
 
 FIXTURE = Path(__file__).with_name("fixtures") / "turn" / "legal-prompt.json"
 RENDERED_CITATIONS = FIXTURE.with_name("rendered-citation.json")
@@ -78,6 +79,45 @@ class TurnHistory(unittest.TestCase):
         self.assertEqual(result.text, "The fictitious harbor stayed open.\n(next) [analysis note]")
         self.assertEqual(result.citations_removed, 0)
         self.assertEqual(name_only(notice.NOTHING_SURVIVES_NOTICE, ()), notice.NOTHING_SURVIVES_NOTICE)
+
+    def test_each_generated_closing_form_is_stripped_without_changing_the_citation_count(self) -> None:
+        answer = "The fictitious notice rule follows Kestrel, 999 F.3d 246 (2098) [1]."
+        finding = finding_at(answer, "999 F.3d 246", "full")
+        corpus = SearchedCorpus(("Western Court of Example, N.D.", "Eastern Court of Example"), "2099-09-07")
+        labels = ("corpus-2099-09-20", "corpus-2099-09-30")
+        choices: tuple[Literal["scope", "every_instance"] | None, ...] = (None, "scope", "every_instance")
+        expected = counted_name_only(answer, (finding,))
+        self.assertEqual(expected.citations_removed, 1)
+        for choice in choices:
+            for support in ("ok", "thin"):
+                for checked in (False, True):
+                    with self.subTest(choice=choice, support=support, checked=checked):
+                        block = notice.closing_block(
+                            corpus, labels, checked_text=checked, support_level=support, closing_sentence=choice,
+                        )
+                        self.assertEqual(counted_name_only(f"{answer}\n\n{block}", (finding,)), expected)
+
+    def test_stored_notice_loses_its_retired_label_sentence(self) -> None:
+        opening = "Legal found nothing in GIDEON's corpus that supports an answer to this question."
+        ending = "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here."
+        for labels in ("corpus-2099-09-30", "corpus-2099-09-30, corpus-2099-09-20"):
+            with self.subTest(labels=labels):
+                prior = f"{opening}\n\nSearched: case law as of {labels}.\n\n{ending}"
+                result = counted_name_only(prior, ())
+                self.assertEqual(result.text, f"{opening}\n\n{ending}")
+                self.assertEqual(result.citations_removed, 0)
+
+    def test_empty_result_loses_the_searched_sentence_and_keeps_its_scope_sentence(self) -> None:
+        corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
+        outside = ("Eastern Court of Example",)
+        result = counted_name_only(notice.empty_result(corpus, outside), ())
+        self.assertEqual(result.text, notice.empty_result(SearchedCorpus((), corpus.case_law_date), outside))
+        self.assertTrue(result.text.endswith(notice.EXISTENCE_SCOPE))
+        self.assertEqual(result.citations_removed, 0)
+
+    def test_closing_patterns_keep_nonmatching_prose(self) -> None:
+        text = "The fictitious answer used these words.\n\nSearched: case law as of the example date."
+        self.assertEqual(name_only(text, ()), text)
 
     def test_name_only_keeps_the_court_and_risk_parentheticals(self) -> None:
         name = "Fictitious Lantern v. Beacon"

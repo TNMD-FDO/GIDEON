@@ -1,0 +1,124 @@
+# Fictitious courts for the coverage sentence tests.
+source:
+  file: courts-2099-01-01.csv.bz2
+  date: '2099-01-01'
+  sha256: 771c83fce93cde3bf0d6bb184e04e54dcdb43c58697cffaa349f5f33dd1cddce
+  rows: 22
+  levels:
+    scotus: 1
+    circuit: 13
+    district: 3
+    state_supreme: 2
+    state_appellate: 1
+    other: 2
+courts:
+  ca1:
+    circuit: ca1
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CA1
+  ca10:
+    circuit: ca10
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CA10
+  ca11:
+    circuit: ca11
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CA11
+  ca2:
+    circuit: ca2
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CA2
+  ca3:
+    circuit: ca3
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CA3
+  ca4:
+    circuit: ca4
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CA4
+  ca5:
+    circuit: ca5
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CA5
+  ca6:
+    circuit: ca6
+    state: null
+    level: circuit
+    name: Court of Appeals for the Sixth Circuit
+  ca7:
+    circuit: ca7
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CA7
+  ca8:
+    circuit: ca8
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CA8
+  ca9:
+    circuit: ca9
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CA9
+  cadc:
+    circuit: cadc
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CADC
+  cafc:
+    circuit: cafc
+    state: null
+    level: circuit
+    name: Fictitious Court of Appeals CAFC
+  example-appeals:
+    circuit: null
+    state: KY
+    level: state_appellate
+    name: Fictitious State Court of Appeals
+  example-claims:
+    circuit: null
+    state: null
+    level: other
+    name: Fictitious Court of Claims
+  example-commons:
+    circuit: null
+    state: KY
+    level: state_supreme
+    name: Fictitious Commons Supreme Court
+  example-eastern:
+    circuit: ca6
+    state: TN
+    level: district
+    name: Fictitious Eastern District Court
+  example-kings:
+    circuit: null
+    state: TN
+    level: state_supreme
+    name: Fictitious Kings Supreme Court
+  example-middle:
+    circuit: ca6
+    state: TN
+    level: district
+    name: Fictitious Middle District Court
+  example-tax:
+    circuit: null
+    state: null
+    level: other
+    name: Fictitious Tax Court
+  example-western:
+    circuit: ca6
+    state: TN
+    level: district
+    name: Fictitious Western District Court
+  scotus:
+    circuit: null
+    state: null
+    level: scotus
+    name: Supreme Court of the United States

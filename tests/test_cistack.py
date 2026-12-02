@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import opensearch_authinfo_result
-from regenerate_render_fixtures import fixture_lockfile_courts
+from regenerate_render_fixtures import fixture_lockfile_inputs
 from test_owui import Frontend, factory_for
 from test_render import artifact_source_files, trial_inputs
 from test_render_ci import inputs
@@ -435,7 +435,8 @@ class Preconditions(unittest.TestCase):
 
     def test_render_writes_store_files_and_creates_data_roots(self) -> None:
         host = FakeHost()
-        render_inputs = inputs(lockfile_courts=fixture_lockfile_courts())
+        lockfiles, case_law_dates = fixture_lockfile_inputs()
+        render_inputs = inputs(lockfile_courts=lockfiles, lockfile_case_law_dates=case_law_dates)
         court_artifact, = (artifact for artifact in ARTIFACTS if artifact.relative_path == API_COURTS_PATH)
         opensearch_artifacts = tuple(
             artifact

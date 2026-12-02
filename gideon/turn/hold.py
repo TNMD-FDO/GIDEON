@@ -4,11 +4,12 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, get_args
 
 from gideon.extraction.grammar import extract
-from gideon.turn import freeform
+from gideon.turn import details, freeform
 from gideon.turn.citation import (
     CitationHit,
     CitationRenderer,
@@ -28,8 +29,11 @@ from gideon.turn.kinds import (
     KIND_RULE,
     Classification,
     DetailType,
+    FigureDetail,
     SentenceKind,
     classify_sentence,
+    quotation_spans,
+    read_sentence_details,
 )
 from gideon.turn.notice import (
     NOTHING_SURVIVES_NOTICE,
@@ -40,10 +44,14 @@ from gideon.turn.pincite import read_pincites
 from gideon.turn.quotes import (
     QuotationEntry,
     QuoteFailureReason,
+    TagRun,
     folded_prose,
     folded_quotation_pieces,
+    opaque_sentence_text,
     quotation_ranges,
+    quotation_run_index,
     read_quotations,
+    tag_runs,
 )
 from gideon.turn.research import RESEARCH_CONFIG
 
@@ -84,12 +92,35 @@ class Position:
 
 
 @dataclass(frozen=True, slots=True)
+class FigureReading:
+    """A figure's type, typed offsets, following tag run, and support verdict."""
+
+    figure_type: details.FigureType
+    span: details.Span
+    tag_run: TagRun = field(repr=False)
+    verdict: Literal["passage_or_record", "user", "unmatched"] | None
+
+
+@dataclass(frozen=True, slots=True)
+class DetailReading:
+    """A sentence's judged figures and counts for the two measures."""
+
+    figures: tuple[FigureReading, ...] = ()
+    names_read: int = 0
+    names_unmatched: int = 0
+    number_words_read: int = 0
+    number_words_passages_lack: int = 0
+    number_words_all_sources_lack: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class Sentence:
-    """One sentence in the model's own text, with opaque tags and quotation readings."""
+    """One sentence in the model's own text with its tags, quotations, and detail reading."""
 
     position: Position
     pieces: tuple[Piece, ...]
     quotations: tuple[QuotationEntry, ...] = ()
+    details: DetailReading = DetailReading()
 
     @property
     def text(self) -> str:
@@ -336,6 +367,99 @@ def _nested_tally(sentence: Sentence, evidence: Evidence, reading: freeform.Sent
     return {"names": reading.lone_names, "name_sentences": int(reading.lone_names > 0)}
 
 
+def _read_details(
+    sentence: Sentence, reading: freeform.SentenceReading, citations: freeform.CitationEvidence,
+    case_names: Sequence[str], quote_open: bool,
+) -> DetailReading:
+    runs = tuple(tag_runs(sentence.pieces))
+    if not runs:
+        return DetailReading()
+    starts = [run.start for run in runs]
+    run_hits = tuple(tuple(tag.hit.number for tag in run.tags if isinstance(tag, ResolvedTag)) for run in runs)
+    text = opaque_sentence_text(sentence.pieces)
+    evidence = citations.detail_evidence
+    excluded = (*reading.shielded_spans, *(
+        (quote.start, quote.end) for quote in sentence.quotations if quote.verdict in ("passed", "failed")
+    ))
+    candidates, _, _ = read_sentence_details(
+        text, False, case_names, shielded_spans=excluded, claim_quotations=False,
+    )
+    figures = []
+    for figure in candidates:
+        if not isinstance(figure, FigureDetail):
+            continue
+        index = quotation_run_index(starts, figure.end)
+        hits = run_hits[index]
+        verdict: Literal["passage_or_record", "user", "unmatched"] | None = None
+        if hits:
+            if any(
+                details.holds_figure(figure.values, evidence.passages.get(number, frozenset()))
+                or ((record := evidence.records.get(number)) is not None and details.holds_figure(figure.values, record.values))
+                for number in hits
+            ):
+                verdict = "passage_or_record"
+            elif details.holds_figure(figure.values, evidence.user_values):
+                verdict = "user"
+            else:
+                verdict = "unmatched"
+        figures.append(FigureReading(figure.figure_type, (figure.start, figure.end), runs[index], verdict))
+
+    # Names skip quoted words even when the quotation started in an earlier sentence.
+    quote_spans = quotation_spans(text, quote_open) if quote_open else (
+        (start, end) for start, end, _ in quotation_ranges(text)
+    )
+    claimed = (
+        *reading.nested_captions,
+        *((candidate.start, candidate.end) for candidate in candidates if not isinstance(candidate, FigureDetail)),
+    )
+    names_read = names_unmatched = 0
+    for start, end in details.read_names(text, (*reading.shielded_spans, *claimed, *quote_spans)):
+        names_read += 1
+        hits = run_hits[quotation_run_index(starts, end)]
+        if hits and not details.holds_name(text[start:end], chain(
+            (passage.text for number in hits if (passage := citations.passages.get(number)) is not None),
+            (name for number in hits if (record := evidence.records.get(number)) is not None for name in record.names),
+            citations.user_details.messages,
+        )):
+            names_unmatched += 1
+
+    words_read = passages_lack = all_sources_lack = 0
+    for (_, end), value in details.read_number_words(text, (*excluded, *claimed, *(figure.span for figure in figures))):
+        words_read += 1
+        hits = run_hits[quotation_run_index(starts, end)]
+        if hits and not any(details.holds_figure((value,), evidence.passages.get(number, frozenset())) for number in hits):
+            passages_lack += 1
+            if not details.holds_figure((value,), evidence.user_values) and not any(
+                details.holds_figure((value,), record.values)
+                for number in hits if (record := evidence.records.get(number)) is not None
+            ):
+                all_sources_lack += 1
+    return DetailReading(tuple(figures), names_read, names_unmatched, words_read, passages_lack, all_sources_lack)
+
+
+def _details_check(
+    sentence: Sentence, evidence: Evidence, classification: Classification, reading: freeform.SentenceReading,
+) -> tuple[CheckFailure, ...]:
+    reasons = dict.fromkeys(figure.figure_type for figure in sentence.details.figures if figure.verdict == "unmatched")
+    return tuple(CheckFailure(reason, ()) for reason in reasons)
+
+
+def _detail_tally(sentence: Sentence, evidence: Evidence, reading: freeform.SentenceReading) -> Mapping[str, int]:
+    detail = sentence.details
+    verdicts = Counter(figure.verdict for figure in detail.figures)
+    unmatched = Counter(figure.figure_type for figure in detail.figures if figure.verdict == "unmatched")
+    return {
+        "read": len(detail.figures), "matched": verdicts["passage_or_record"] + verdicts["user"],
+        "user_held": verdicts["user"],
+        **{f"unmatched_{kind}": count for kind, count in unmatched.items()},
+        **{f"sentences_{kind}": 1 for kind in unmatched},
+        "names_read": detail.names_read, "names_unmatched": detail.names_unmatched,
+        "sentences_unmatched_name": int(detail.names_unmatched > 0),
+        "number_words_read": detail.number_words_read, "number_words_passages_lack": detail.number_words_passages_lack,
+        "number_words_all_sources_lack": detail.number_words_all_sources_lack,
+    }
+
+
 CHECKS: Final = (
     Check("tag_resolution", _tag_resolution, "repair", get_args(TagFailureReason)),
     Check("user_fact", _user_fact, "repair", get_args(DetailType)),
@@ -349,6 +473,13 @@ CHECKS: Final = (
     Check(
         "nested_citation", _nested_citation, "repair", get_args(freeform.NestedCitationReason),
         tally=_nested_tally, tally_words=("names", "name_sentences"),
+    ),
+    Check(
+        "details", _details_check, "repair", get_args(details.FigureType), tally=_detail_tally,
+        tally_words=("read", "matched", "user_held", *(f"unmatched_{kind}" for kind in get_args(details.FigureType)),
+                     *(f"sentences_{kind}" for kind in get_args(details.FigureType)),
+                     "names_read", "names_unmatched", "sentences_unmatched_name",
+                     "number_words_read", "number_words_passages_lack", "number_words_all_sources_lack"),
     ),
 )
 
@@ -392,6 +523,10 @@ def _classify_line(
         classification = classify_sentence(
             sentence.pieces, quote_open, evidence.citation_evidence.user_details, case_names, reading=reading,
         )
+        if classification.kind == "source_claim":
+            sentence = replace(
+                sentence, details=_read_details(sentence, reading, evidence.citation_evidence, case_names, quote_open),
+            )
         yield _check_sentence(sentence, evidence, quote_open, classification, reading)
         quote_open = classification.quote_open
 
@@ -474,6 +609,8 @@ class HoldReport:
     sentence_rule: int
     kind_rule: int
     freeform_rule: int
+    detail_rule: int = field(default=details.DETAIL_RULE, kw_only=True)
+    equivalence_list: int = field(default=details.EQUIVALENCE_LIST, kw_only=True)
     release_unit: Literal["paragraph"]
     paragraphs_released: int
     sentences_checked: int
@@ -886,7 +1023,7 @@ class ParagraphHold[RefusalToken]:
             if accepted is None:
                 raise ValueError("resolution contains a rewrite that did not pass the gate")
             replacements[position] = accepted
-        replacements = self._without_rejoined_citations(replacements)
+        replacements = self._without_rejoined_failures(replacements)
         survives = self._latch or not any(
             checked.kind == "source_claim" for paragraph in self._paragraphs for checked in paragraph.sentences
         ) or any(
@@ -918,8 +1055,8 @@ class ParagraphHold[RefusalToken]:
             "complete" if survives else "unverified", progress.snapshot(), tuple(releases), final.sentences,
         )
 
-    def _without_rejoined_citations(self, replacements: Mapping[Position, _Rewrite]) -> dict[Position, _Rewrite]:
-        """Drop each rewrite whose line, once its rewrites are spliced in, reads a failing citation.
+    def _without_rejoined_failures(self, replacements: Mapping[Position, _Rewrite]) -> dict[Position, _Rewrite]:
+        """Drop rewrites whose spliced lines expose failing citations or figures.
 
         A rewrite is checked alone, so a citation it first completes beside a neighbouring sentence is
         read only over the spliced line. A removed sentence separates the text around it. Dropping a
@@ -942,14 +1079,14 @@ class ParagraphHold[RefusalToken]:
             for checked in (*paragraph.sentences, None):
                 if checked is None or removed(checked) or (segment and checked.line != segment[-1].line):
                     rewritten = [entry.sentence.position for entry in segment if entry.sentence.position in kept]
-                    if rewritten and self._segment_holds_a_citation(segment, kept):
+                    if rewritten and self._segment_fails_after_splicing(segment, kept):
                         rejected.update(rewritten)
                     segment = []
                 if checked is not None and not removed(checked):
                     segment.append(checked)
         return rejected
 
-    def _segment_holds_a_citation(self, segment: Sequence[CheckedSentence], kept: Mapping[Position, _Rewrite]) -> bool:
+    def _segment_fails_after_splicing(self, segment: Sequence[CheckedSentence], kept: Mapping[Position, _Rewrite]) -> bool:
         pieces = tuple(
             piece for entry in segment
             for piece in (
@@ -959,7 +1096,7 @@ class ParagraphHold[RefusalToken]:
         )
         # In an untagged sentence the kind rule reads an exact object or caption, under its citation and case reasons.
         return any(
-            check in ("free_citation", "nested_citation") or failure.reason in ("citation", "case")
+            check in ("free_citation", "nested_citation", "details") or failure.reason in ("citation", "case")
             for checked in _classify_rewrite(pieces, self._evidence, segment[0].quote_start)
             for check, failures in checked.failures.items()
             for failure in failures

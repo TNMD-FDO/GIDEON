@@ -388,6 +388,70 @@
       "expected": "Beacon, 999 F.3d 42 [6]"
     }
   },
+  "names": {
+    "government first party": {
+      "hit": {"number": 3, "case_name": "United States v. Burris", "decided_date": "2019-01-10"},
+      "expected": "Burris (6th Cir. 2019) [3]"
+    },
+    "whole private first party": {
+      "hit": {"case_name": "  Fictitious Beacon and Lantern Works v. State"},
+      "expected": "Fictitious Beacon and Lantern Works (6th Cir. 2020) [1]"
+    },
+    "named state first party": {
+      "hit": {"case_name": "Ohio v. Beacon Works"},
+      "expected": "Beacon Works (6th Cir. 2020) [1]"
+    },
+    "name without a versus": {
+      "hit": {"case_name": "In re Beacon Works"},
+      "expected": "In re Beacon Works (6th Cir. 2020) [1]"
+    },
+    "Supreme Court year alone": {
+      "hit": {
+        "number": 12, "case_name": "Doe v. Roe", "court_form": "", "decided_date": "1991-02-19",
+        "authority_tier": "scotus"
+      },
+      "expected": "Doe (1991) [12]"
+    },
+    "docket form with a year": {
+      "hit": {"reporter_cites": [], "docket": "20-42"},
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
+    "court without a year": {
+      "hit": {"decided_date": null},
+      "expected": "Beacon (6th Cir.) [1]"
+    },
+    "neither court nor year": {
+      "hit": {"court_form": null, "decided_date": null},
+      "expected": "Beacon [1]"
+    },
+    "whole court name": {
+      "hit": {"court_form": "Example Court of Appeals"},
+      "expected": "Beacon (Example Court of Appeals 2020) [1]"
+    },
+    "flagged en banc dissent with badges": {
+      "hit": {
+        "en_banc": true, "section_type": "dissent", "section_author": "Lee",
+        "authority_tier": "persuasive", "precedential": "unpublished",
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "reversed", "qualifier": "on_other_grounds",
+          "name": "Fictitious Harbor v. Beacon", "court_form": "6th Cir.", "year": 2026
+        }
+      },
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
+    "footnote without its label": {
+      "hit": {"section_type": "footnote", "footnote_label": "12"},
+      "expected": "Beacon (6th Cir. 2020) [1]"
+    },
+    "absent case name falls back to the citation": {
+      "hit": {"case_name": null},
+      "expected": "999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "blank case name falls back to the citation": {
+      "hit": {"case_name": "   "},
+      "expected": "   , 999 F.3d 42 (6th Cir. 2020) [1]"
+    }
+  },
   "reserved": {
     "authority": {
       "release": "Slice 5",

@@ -24,13 +24,14 @@ FIXED_SECRETS = {
 }
 FIXED_SOURCES_DIGEST = "sha256:" + "0" * 64
 
+
 def _loaded[T](value: T | None, errors: object) -> T:
     if value is None:
         raise RuntimeError(f"fixture inputs could not be loaded: {errors}")
     return value
 
 
-def fixture_lockfile_courts() -> dict[str, tuple[str, ...]]:
+def fixture_lockfile_inputs() -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
     """Use the complete corpus samples alongside the deliberately broken ones."""
 
     from test_corpus_lockfile import CAPTURED, DERIVED, KNOWN, LINED, VALID
@@ -38,11 +39,13 @@ def fixture_lockfile_courts() -> dict[str, tuple[str, ...]]:
     from gideon.host.corpus.lockfile import load_lockfile, render_errors
 
     courts = {}
+    case_law_dates = {}
     for path in (CAPTURED, DERIVED, LINED, VALID):
         result = load_lockfile(path, known_sources=KNOWN)
         item = _loaded(result.lockfile, render_errors(result.errors))
         courts[item.label] = item.courts
-    return courts
+        case_law_dates[item.label] = item.sources["example"].snapshot_date
+    return courts, case_law_dates
 
 
 def main() -> None:
@@ -81,7 +84,7 @@ def main() -> None:
     egress = _loaded(egress_result.allowlist, egress_result.errors)
     courts_result = load_court_map(ROOT / "courts.yaml", host=host)
     courts = _loaded(courts_result.court_map, courts_result.errors)
-    lockfile_courts = fixture_lockfile_courts()
+    lockfile_courts, lockfile_case_law_dates = fixture_lockfile_inputs()
 
     sites = (
         ("example", ROOT / "config/site.example.yaml", False, True),
@@ -116,6 +119,7 @@ def main() -> None:
             egress=egress,
             courts=courts,
             lockfile_courts=lockfile_courts,
+            lockfile_case_law_dates=lockfile_case_law_dates,
             no_gpu=no_gpu,
             build_box=build_box,
         )

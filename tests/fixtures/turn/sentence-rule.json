@@ -4,6 +4,7 @@
     {
       "name": "an abbreviated month keeps its day",
       "text": "The hearing was Jan. 3. The fictitious harbor closed on Sept. 14, 2025 [SRC:1].",
+      "spans": {"1": "The fictitious harbor closed on September 14, 2025."},
       "paragraphs": [
         ["The hearing was Jan. 3.", "The fictitious harbor closed on Sept. 14, 2025 [SRC:1]."]
       ]
@@ -39,6 +40,7 @@
     {
       "name": "abbreviations and initials",
       "text": "Dr. Ada Q. Beacon reviewed No. 7, e.g. Exhibit A. [SRC:1] The fictitious harbor closed.",
+      "spans": {"1": "Dr. Ada Q. Beacon reviewed exhibit No. 7."},
       "paragraphs": [
         ["Dr. Ada Q. Beacon reviewed No. 7, e.g. Exhibit A. [SRC:1] The fictitious harbor closed."]
       ]
@@ -46,6 +48,7 @@
     {
       "name": "case name and reporter abbreviations",
       "text": "Fictitious Harbor v. Beacon, 999 U.S. 42, explains the rule [SRC:1]. Another example follows.",
+      "case_cite": "999 U.S. 42",
       "paragraphs": [
         ["Fictitious Harbor v. Beacon, 999 U.S. 42, explains the rule [SRC:1].", "Another example follows."]
       ]

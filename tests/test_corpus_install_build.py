@@ -3,25 +3,56 @@
 import ast
 import contextlib
 import copy
+import os
+import shutil
 import subprocess
 import unittest
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from threading import Event
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_corpus_install
-from test_corpus_install import NOW, FakeHost
+import test_owui
+import yaml  # type: ignore[import-untyped]
+from test_corpus_coverage import FIXTURES, coverage_fixtures, record_row
+from test_corpus_install import (
+    NO_LEGAL_ROW,
+    NOW,
+    RENDERED,
+    SITE_PATH,
+    FakeHost,
+)
+from test_render import EXAMPLE, inputs
 
-from gideon.host import models, report, stack
-from gideon.host.corpus import install
-from gideon.host.corpus.lockfile import Lockfile, load_lockfile, render_lockfile
+from gideon.host import (
+    announcesync,
+    apply,
+    backuplock,
+    models,
+    owui,
+    report,
+    secrets,
+    site,
+    stack,
+    tls,
+)
+from gideon.host.corpus import coverage, install
+from gideon.host.corpus.lockfile import (
+    DEFAULT_LINE_WORD,
+    Lockfile,
+    load_lockfile,
+    render_lockfile,
+)
 from gideon.host.corpus.sources import SourceDefinition
 from gideon.host.index import generations
 from gideon.host.index.record import GenerationRow
 from gideon.host.render import worker
+from gideon.host.render.owui import LEGAL_PIPE_ID
 from gideon.host.sysio import Command, PathLike
 
 
@@ -722,7 +753,402 @@ class InstallBuild(unittest.TestCase):
                 expected = [f"Next: run {report.command(f'index promote {row.gen_id}')} to serve it."]
                 self.assertEqual(next_lines, expected if state == "built" else [])
                 if next_lines:
-                    self.assertLess(out.index("retain: ok"), out.index("Next:"))
+                    self.assertLess(out.index("retain: ok"), out.index(NO_LEGAL_ROW))
+                    self.assertLess(out.index(NO_LEGAL_ROW), out.index("Next:"))
+
+    def _coverage_frontend(self) -> tuple[test_owui.Frontend, Callable[..., owui.Client], dict[str, object]]:
+        frontend = test_owui.Frontend()
+        factory = test_owui.factory_for(frontend)
+        manifest = dict(test_owui.manifest())
+        secret_files = {
+            str(secrets.secret_path(Path(path).name)): text for path, text in test_owui.secrets().items()
+        }
+        bootstrap_host = test_owui.FakeHost(secret_files)
+        result = owui.bootstrap(bootstrap_host, factory, manifest, rendered_dir=RENDERED)
+        self.assertTrue(result.ok, result.problem)
+        self.host.secret_files.update(bootstrap_host.files)
+        self.host.manifest_text = yaml.safe_dump(manifest)
+        frontend.calls.clear()
+        return frontend, factory, manifest
+
+    def _coverage_outcome(self, label: str) -> coverage.CoverageOutcome:
+        source = self._lockfile(self.fixture, label)
+        pin = source.sources[self.fixture.source.name]
+        _, court_map = coverage_fixtures()
+        sentence = coverage.build_coverage(replace(source, sources={"caselaw": pin}), court_map)
+        return coverage.CoverageOutcome(source.line or DEFAULT_LINE_WORD, sentence, label, len(source.courts), pin.snapshot_date)
+
+    def _hold_model_records(self) -> backuplock.Record:
+        holder = backuplock.Record("fictitious apply", os.getpid() + 1, NOW)
+        self.host.model_records_holder = holder.to_json()
+        return holder
+
+    def _release_model_records_after(self, action: Callable[[], None]) -> Callable[[float], None]:
+        self._hold_model_records()
+
+        def sleep(seconds: float) -> None:
+            self.assertEqual(seconds, backuplock.MODEL_RECORDS_POLL_SECONDS)
+            action()
+            self.host.release_lock(backuplock.MODEL_RECORDS_LOCK.path)
+
+        return sleep
+
+    def test_first_and_repeat_install_write_the_newer_installed_labels_coverage(self) -> None:
+        older, newer = self.fixture.labels
+        self.fixture._hold_record("installed", newer)
+        row = self._seed_generation(self.fixture, "built")
+        frontend, factory, manifest = self._coverage_frontend()
+        source = self._coverage_outcome(newer)
+        sync = owui.sync_legal_coverage
+        order: list[str] = []
+
+        def read(*_args: Any, **_kwargs: Any) -> coverage.CoverageOutcome:
+            self.assertIsNotNone(self.host.model_records_holder)
+            self.assertEqual(self.host.record_rows[older]["state"], "installed")
+            order.append("read")
+            return source
+
+        def push(*args: Any, **kwargs: Any) -> owui.CoverageSync:
+            self.assertIsNotNone(self.host.model_records_holder)
+            order.append("push")
+            return sync(*args, **kwargs)
+
+        for repeat in (False, True):
+            with self.subTest(repeat=repeat):
+                stray = "fictitious-retired-model"
+                frontend.models.append({"id": stray})
+                with (
+                    patch.object(coverage, "read_coverage", side_effect=read),
+                    patch.object(owui, "sync_legal_coverage", side_effect=push),
+                ):
+                    code, out, err = self.fixture.run_install(client_factory=factory)
+
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertEqual(out.splitlines()[-3:], [
+                    f"retain: ok — 2 kept ({older}, {newer}), 0 removed, 0 unpinned",
+                    f"coverage: ok — Legal coverage is from {newer}: {source.court_count} courts, "
+                    f"snapshot date {source.snapshot_date}; removed models: {stray}",
+                    f"Next: run {report.command(f'index promote {row.gen_id}')} to serve it.",
+                ])
+                models = manifest["models"]
+                assert isinstance(models, list)
+                fixed = next(model["meta"]["description"] for model in models if model["id"] == LEGAL_PIPE_ID)
+                legal = next(model for model in frontend.models if model["id"] == LEGAL_PIPE_ID)
+                self.assertEqual(legal["meta"]["description"], f"{fixed} {source.sentence}")
+                self.assertIsNone(self.host.model_records_holder)
+                self.assertIsNone(self.host.lock_holder)
+        self.assertEqual(order, ["read", "push", "read", "push"])
+        self.assertEqual(self.host.model_records_releases, 2)
+
+    def test_expired_coverage_wait_names_the_holder_and_keeps_promotion_directions(self) -> None:
+        self.fixture._hold_record("installed")
+        self._seed_generation(self.fixture, "built")
+        _, factory, _ = self._coverage_frontend()
+        holder = self._hold_model_records()
+        sleeps: list[float] = []
+        with patch.object(coverage, "read_coverage", side_effect=AssertionError) as read:
+            code, out, err = self.fixture.run_install(sleep=sleeps.append, client_factory=factory)
+
+        self.assertEqual((code, err), (1, ""), out)
+        row = next(line for line in out.splitlines() if line.startswith("coverage: refuse"))
+        self.assertIn("description was not written", row)
+        self.assertIn(holder.command, row)
+        self.assertIn(f"pid {holder.pid}", row)
+        self.assertIn(report.command("apply"), row)
+        self.assertEqual(sum(sleeps), backuplock.MODEL_RECORDS_WAIT_SECONDS)
+        self.assertEqual(self.host.model_records_holder, holder.to_json())
+        self.assertEqual(self.host.model_records_releases, 0)
+        self.assertLess(out.index("retain: ok"), out.index(row))
+        self.assertLess(out.index(row), out.index("Next:"))
+        read.assert_not_called()
+        self._assert_released(self.host)
+
+    def test_manifest_that_loses_legal_while_waiting_stops_before_the_site_or_record_read(self) -> None:
+        self.fixture._hold_record("installed")
+        self._seed_generation(self.fixture, "built")
+        frontend, factory, _ = self._coverage_frontend()
+        sleep = self._release_model_records_after(lambda: setattr(self.host, "manifest_text", "models: []\n"))
+        load = site.load_site
+
+        def load_before_lock(*args: Any, **kwargs: Any) -> site.SiteLoadResult:
+            holder = backuplock.parse(self.host.model_records_holder or "")
+            self.assertFalse(holder is not None and holder.pid == os.getpid())
+            return load(*args, **kwargs)
+
+        with (
+            patch.object(site, "load_site", side_effect=load_before_lock),
+            patch.object(coverage, "read_coverage", side_effect=AssertionError),
+        ):
+            code, out, err = self.fixture.run_install(sleep=sleep, client_factory=factory)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(NO_LEGAL_ROW, out)
+        self.assertEqual(frontend.calls, [])
+        self.assertNotIn(str(secrets.secret_path("gideon_admin_api_key")), self.host.secret_reads)
+        self.assertIsNone(self.host.model_records_holder)
+        self.assertEqual(self.host.model_records_releases, 2)
+
+    def test_coverage_uses_the_reloaded_manifest_and_the_switched_sites_profile(self) -> None:
+        self.fixture._hold_record("installed")
+        self._seed_generation(self.fixture, "built")
+        frontend, factory, manifest = self._coverage_frontend()
+        models_path = self.fixture.checkout / "models.lock"
+        model_config = yaml.safe_load(models_path.read_text())
+        reference = model_config["reference"]
+        alternate, line = "1x2v-1d", "fictitious-lighter-line"
+        model_config["profiles"][alternate] = {**model_config["profiles"][reference], "corpus_line": line}
+        models_path.write_text(yaml.safe_dump(model_config))
+        site_config = yaml.safe_load(self.host.site_text or "")
+        site_config.update(hostname="alternate.example", hardware_profile=alternate)
+        models_in_manifest = manifest["models"]
+        assert isinstance(models_in_manifest, list)
+        fixed = "Fictitious reloaded Legal description."
+        next(model for model in models_in_manifest if model["id"] == LEGAL_PIPE_ID)["meta"]["description"] = fixed
+
+        def switch_site_and_manifest() -> None:
+            self.host.site_text = yaml.safe_dump(site_config)
+            self.host.manifest_text = yaml.safe_dump(manifest)
+
+        load = site.load_site
+        reads_under_lock: list[Path] = []
+
+        def track_site_read(path: Path, **kwargs: Any) -> site.SiteLoadResult:
+            holder = backuplock.parse(self.host.model_records_holder or "")
+            if holder is not None and holder.pid == os.getpid():
+                reads_under_lock.append(path)
+            return load(path, **kwargs)
+
+        with (
+            patch.object(site, "load_site", side_effect=track_site_read),
+            patch.object(coverage, "read_coverage", return_value=coverage.CoverageOutcome(line)) as read,
+            patch.object(owui, "ingress_client_factory", return_value=factory) as ingress,
+        ):
+            code, out, err = self.fixture.run_install(sleep=self._release_model_records_after(switch_site_and_manifest))
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"Legal's description is its fixed text because no installed lockfile is on line {line!r}", out)
+        self.assertEqual(reads_under_lock, [Path(SITE_PATH)])
+        self.assertEqual(read.call_args.args, (self.host, RENDERED, self.fixture.checkout, line))
+        ingress.assert_called_once_with(site_config["hostname"], ca_path=tls.CA_PATH)
+        legal = next(model for model in frontend.models if model["id"] == LEGAL_PIPE_ID)
+        self.assertEqual(legal["meta"]["description"], fixed)
+        self.assertIsNone(self.host.model_records_holder)
+
+    def test_coverage_site_or_profile_failure_preserves_the_loader_fix(self) -> None:
+        self.fixture._hold_record("installed")
+        self._seed_generation(self.fixture, "built")
+        _, factory, _ = self._coverage_frontend()
+        original = self.host.site_text
+        for path, detail, fix in (
+            (None, "site file is missing", "Create /etc/gideon/site.yaml"),
+            ("9x9v-9d", "is not in models.lock", "Set hardware_profile"),
+        ):
+            def change_site(profile: str | None = path) -> None:
+                if profile is None:
+                    self.host.site_text = None
+                else:
+                    document = yaml.safe_load(original or "")
+                    document["hardware_profile"] = profile
+                    self.host.site_text = yaml.safe_dump(document)
+
+            with (
+                self.subTest(profile=path),
+                patch.object(coverage, "read_coverage", side_effect=AssertionError),
+            ):
+                code, out, err = self.fixture.run_install(
+                    sleep=self._release_model_records_after(change_site), client_factory=factory,
+                )
+                self.host.site_text = original
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertIn("description was not written", out)
+                self.assertIn(detail, out)
+                self.assertIn(fix, out)
+                self.assertIn(report.command("apply"), out)
+                self.assertIsNone(self.host.model_records_holder)
+
+    def test_coverage_failure_rows_leave_install_cleanup_done_and_promotions_printed(self) -> None:
+        row = self._seed_generation(self.fixture, "built")
+        label = self.fixture.labels[0]
+        _, factory, _ = self._coverage_frontend()
+        source = self._coverage_outcome(label)
+        for state, detail, removed in (
+            (owui.ModelWriteState.NOT_WRITTEN, f"{label} is installed and Legal's description was not written", ()),
+            (owui.ModelWriteState.UNCONFIRMED, f"{label} is installed and the stage could not confirm whether the coverage line was written", ()),
+            (owui.ModelWriteState.WRITTEN, "The coverage line was written and the live listing was not refreshed", ("fictitious-retired-model",)),
+        ):
+            cleanup = self.fixture.work / label
+            cleanup.mkdir(exist_ok=True)
+            logs = stack.logs_fix(RENDERED, "open-webui")
+            pushed = owui.CoverageSync(True, state, removed, "Fictitious frontend refusal.", logs)
+            with (
+                self.subTest(state=state),
+                patch.object(coverage, "read_coverage", return_value=source),
+                patch.object(owui, "sync_legal_coverage", return_value=pushed),
+            ):
+                code, out, err = self.fixture.run_install(client_factory=factory)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertIn(f"coverage: refuse — {detail}", out)
+                if removed:
+                    self.assertIn(f"removed models: {', '.join(removed)}", out)
+                self.assertIn(f"Fix: Run {logs}. Run {report.command('apply')}", out)
+                self.assertIn(report.command(f"corpus install {label}"), out)
+                self.assertIn("after re-reading every pinned file", out)
+                self.assertFalse(cleanup.exists())
+                self.assertEqual(self.host.record_rows[label]["state"], "installed")
+                self.assertLess(out.index("retain: ok"), out.index("coverage: refuse"))
+                self.assertTrue(out.endswith(f"Next: run {report.command(f'index promote {row.gen_id}')} to serve it.\n"))
+                self.assertIsNone(self.host.model_records_holder)
+                self.assertIsNone(self.host.lock_holder)
+        self.assertEqual(self.host.model_records_releases, 3)
+
+    def test_interrupt_during_coverage_prints_recovery_and_releases_both_locks(self) -> None:
+        label = self.fixture.labels[0]
+        self._seed_generation(self.fixture, "built")
+        _, factory, _ = self._coverage_frontend()
+
+        def interrupt(*_args: Any, **_kwargs: Any) -> None:
+            self.assertIsNotNone(self.host.model_records_holder)
+            self.assertIsNotNone(self.host.lock_holder)
+            raise KeyboardInterrupt
+
+        with (
+            patch.object(coverage, "read_coverage", return_value=self._coverage_outcome(label)),
+            patch.object(owui, "sync_legal_coverage", side_effect=interrupt),
+        ):
+            code, out, err = self.fixture.run_install(client_factory=factory)
+
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn(f"coverage: refuse — interrupted; {label} is installed", out)
+        self.assertIn(report.command("apply"), out)
+        self.assertIn(report.command(f"corpus install {label}"), out)
+        self.assertLess(out.index("coverage: refuse"), out.index("Next:"))
+        self.assertIsNone(self.host.model_records_holder)
+        self.assertEqual(self.host.model_records_releases, 1)
+        self._assert_released(self.host)
+
+    def test_apply_and_install_serialize_the_coverage_reads_and_writes_in_both_orders(self) -> None:
+        for install_first in (False, True):
+            with self.subTest(install_first=install_first):
+                self.fixture = self._new_fixture()
+                self.host = self.fixture.host
+                self._assert_coverage_writers(install_first)
+
+    def _assert_coverage_writers(self, install_first: bool) -> None:
+        (small, large), court_map = coverage_fixtures()
+        checkout = self.fixture.checkout
+        lockfile_dir = checkout / "corpus/lockfiles"
+        shutil.rmtree(lockfile_dir)
+        shutil.copytree(FIXTURES / "corpus/lockfiles", lockfile_dir)
+        shutil.copy2(FIXTURES / "courts.yaml", checkout / "courts.yaml")
+        self.host.record_rows[small.label] = record_row(small)
+        frontend, factory, manifest = self._coverage_frontend()
+        replacement = copy.deepcopy(manifest)
+        models_in_manifest = replacement["models"]
+        assert isinstance(models_in_manifest, list)
+        for model in models_in_manifest:
+            model["meta"]["description"] = f"Fictitious second description for {model['id']}."
+        replacement_text = yaml.safe_dump(replacement)
+
+        apply_inputs = inputs(EXAMPLE, checkout=str(checkout))
+        context = Mock(spec=apply._ApplyContext, inputs=apply_inputs)
+        apply_command = report.command_name("apply")
+        install_command = report.command_name(f"corpus install {small.label}")
+        writers: dict[str, Callable[[Callable[[float], None]], report.StageResult]] = {
+            apply_command: lambda sleep: apply._apply_manifest_stage(
+                self.host, RENDERED, context, sleep, factory, now=NOW,
+            ),
+            install_command: lambda sleep: install._coverage_stage(
+                self.host, RENDERED, checkout, SITE_PATH, small.label, lambda: NOW, sleep, factory,
+            ),
+        }
+        first, second = (install_command, apply_command) if install_first else (apply_command, install_command)
+        model_lock = backuplock.MODEL_RECORDS_LOCK.path
+        first_at_post, waiter_blocked, allow_post, first_released = Event(), Event(), Event(), Event()
+        trace: list[tuple[str, str]] = []
+        posted_models: list[list[dict[str, Any]]] = []
+        take, release = self.host.take_lock, self.host.release_lock
+        handle, read = frontend.handle, coverage.read_coverage
+
+        def lock_holder() -> backuplock.Record:
+            holder = backuplock.parse(self.host.model_records_holder or "")
+            assert holder is not None
+            return holder
+
+        def take_as_distinct_process(path: PathLike, record: str) -> str | None:
+            occupant = take(path, record)
+            if str(path) == model_lock and occupant is not None:
+                holder = lock_holder()
+                return replace(holder, pid=holder.pid + 1).to_json()
+            return occupant
+
+        def release_after_write(path: PathLike) -> None:
+            writer = lock_holder().command
+            trace.append(("release", writer))
+            release(path)
+            if writer == first:
+                first_released.set()
+
+        def read_under_lock(*args: Any, **kwargs: Any) -> coverage.CoverageOutcome | report.Problem:
+            trace.append(("read", lock_holder().command))
+            return read(*args, **kwargs)
+
+        def record_model_push(method: str, path: str, body: object | None, key: str | None) -> owui.Response:
+            if (method, path) == ("POST", "/api/v1/models/sync"):
+                writer = lock_holder().command
+                trace.append(("push", writer))
+                assert isinstance(body, dict)
+                posted_models.append(copy.deepcopy(body["models"]))
+                if writer == first:
+                    first_at_post.set()
+                    self.assertTrue(allow_post.wait(10), "first writer timed out waiting to post")
+            return handle(method, path, body, key)
+
+        def wait_for_first(seconds: float) -> None:
+            self.assertEqual(seconds, backuplock.MODEL_RECORDS_POLL_SECONDS)
+            trace.append(("wait", second))
+            waiter_blocked.set()
+            self.assertTrue(first_released.wait(10), "second writer timed out waiting for release")
+
+        banner_result = announcesync.SyncResult((), backuplock.Holding(False, None), owui.BannerSync())
+        with (
+            patch.object(self.host, "take_lock", side_effect=take_as_distinct_process),
+            patch.object(self.host, "release_lock", side_effect=release_after_write),
+            patch.object(coverage, "read_coverage", side_effect=read_under_lock),
+            patch.object(frontend, "handle", side_effect=record_model_push),
+            patch.object(announcesync, "sync", return_value=banner_result),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            first_run = pool.submit(writers[first], lambda _seconds: None)
+            try:
+                self.assertTrue(first_at_post.wait(10), "first writer did not reach the model push")
+                if install_first:
+                    self.host.manifest_text = replacement_text
+                second_run = pool.submit(writers[second], wait_for_first)
+                self.assertTrue(waiter_blocked.wait(10), "second writer did not wait for the lock")
+                self.assertEqual(trace, [("read", first), ("push", first), ("wait", second)])
+                self.host.record_rows[large.label] = record_row(large)
+                self.host.manifest_text = replacement_text
+            finally:
+                allow_post.set()
+            first_result = first_run.result(timeout=10)
+            second_result = second_run.result(timeout=10)
+
+        self.assertTrue(first_result.ok, first_result)
+        self.assertTrue(second_result.ok, second_result)
+        self.assertIn(small.label, first_result.detail)
+        self.assertIn(large.label, second_result.detail)
+        self.assertEqual(trace, [
+            ("read", first), ("push", first), ("wait", second), ("release", first),
+            ("read", second), ("push", second), ("release", second),
+        ])
+        self.assertEqual(frontend.models, posted_models[1])
+        for posted, source in zip(posted_models, (small, large), strict=True):
+            legal = next(model for model in posted if model["id"] == LEGAL_PIPE_ID)
+            self.assertTrue(legal["meta"]["description"].endswith(coverage.build_coverage(source, court_map)))
+        stored = next(model for model in frontend.models if model["id"] == LEGAL_PIPE_ID)
+        fixed = next(model for model in models_in_manifest if model["id"] == LEGAL_PIPE_ID)["meta"]["description"]
+        self.assertEqual(stored["meta"]["description"], f"{fixed} {coverage.build_coverage(large, court_map)}")
+        self.assertIsNone(self.host.model_records_holder)
 
     def test_each_new_interrupt_reports_recovery_and_releases_the_lock(self) -> None:
         details = {

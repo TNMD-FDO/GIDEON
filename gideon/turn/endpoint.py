@@ -44,6 +44,7 @@ from gideon.turn import (
     passages,
     plan,
     prompt,
+    reach,
     repair,
     rerank,
     risk,
@@ -377,16 +378,22 @@ class TurnEndpoint:
                         if len(completed) > len(extracted):
                             stated_scope = self._resolve_stated_scope(turn.message, completed, generation)
                         extracted = completed
+                    searched_corpus = (
+                        self._searched_corpus(generation, stated_scope) if turn.stop_after != "retrieve" else None
+                    )
+                    every_instance = reach.asks_for_every_instance(turn.message)
                     retrieval = await self._retrieve(
                         clients, generation, turn.message, extracted, config, started, record_seconds,
                         extraction_seconds, turn_log, rerank_gate=request.app.state.rerank_gate,
                         stated_scope=stated_scope, plan_outcome=plan_outcome, route=route, plan_seconds=plan_seconds,
                         history_counts=history_counts, history_seconds=history_seconds,
+                        every_instance=every_instance,
                     )
                     through_rerank_ms = retrieval.through_rerank_ms
                     if turn.stop_after == "retrieve":
                         response = JSONResponse(retrieval.body)
                     else:
+                        assert searched_corpus is not None
                         facts = status_line_facts(
                             lockfiles=generation.lockfiles, plan_outcome=plan_outcome, objects=extracted,
                             object_leg=retrieval.object_leg, stated_scope=stated_scope, final_set=retrieval.final_set,
@@ -404,7 +411,7 @@ class TurnEndpoint:
                             exempt = retrieval.exemption == "existence"
                             end: events.EndWord = "complete" if exempt else "abstained"
                             build = notice.empty_result if exempt else notice.abstention_notice
-                            text = build(facts.lockfiles, facts.out_of_corpus_courts)
+                            text = build(searched_corpus, facts.out_of_corpus_courts)
                             turn_log.outcome = end
                             stream = self._fixed_answer(
                                 text, retrieval.body, started, send_message, turn_log, end=end,
@@ -414,6 +421,8 @@ class TurnEndpoint:
                             stream = await self._prepare_answer(
                                 request, generation, turn.message, retrieval, started, send_message, turn_log,
                                 extracted=extracted, stated_scope=stated_scope, plan_outcome=plan_outcome,
+                                searched_corpus=searched_corpus,
+                                route=route, every_instance=every_instance,
                                 prior_messages=prior_messages, history=history_entries,
                                 research_config=settled.research_config, thinking_arm=settled.thinking_arm,
                                 mark_generator_reached=mark_generator_reached, retrieve_line=retrieve_line,
@@ -477,6 +486,14 @@ class TurnEndpoint:
         except LockfileOutsideRelease:
             raise TurnFailure(State.LOCKFILE_OUTSIDE_RELEASE) from None
 
+    def _searched_corpus(
+        self, generation: PinnedGeneration, stated_scope: scope.StatedScope | None,
+    ) -> scope.SearchedCorpus:
+        try:
+            return self._court_file.searched_corpus(generation.lockfiles, stated_scope)
+        except LockfileOutsideRelease:
+            raise TurnFailure(State.LOCKFILE_OUTSIDE_RELEASE) from None
+
     async def _plan(
         self, request: Request, generation: PinnedGeneration, history: Sequence[str], message: str,
     ) -> tuple[plan.PlanOutcome, float]:
@@ -523,7 +540,7 @@ class TurnEndpoint:
         extracted: tuple[objects.TurnObject, ...], config: RetrievalConfig, started: float, record_seconds: float,
         extraction_seconds: float, turn_log: TurnLog, *, rerank_gate: rerank.Gate,
         stated_scope: scope.StatedScope | None, plan_outcome: plan.PlanOutcome | None, route: plan.PlanIntent | None,
-        plan_seconds: float, history_counts: HistoryCounts, history_seconds: float,
+        plan_seconds: float, history_counts: HistoryCounts, history_seconds: float, every_instance: bool,
     ) -> _Retrieval:
         settings = self._settings
         limit = config["leg_limit"]
@@ -702,7 +719,7 @@ class TurnEndpoint:
         finished = self._clock()
         body = reply_body(
             generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route, exemption=exemption,
-            history_counts=history_counts,
+            history_counts=history_counts, every_instance=every_instance,
             sub_queries=[{"source": "message"}] if planned is None else [
                 {"source": "plan", "index": index} for index in query_indices
             ],
@@ -757,7 +774,9 @@ class TurnEndpoint:
         self, request: Request, generation: PinnedGeneration, question: str,
         retrieval: _Retrieval, started: float, send: Send, turn_log: TurnLog,
         *, extracted: tuple[objects.TurnObject, ...], stated_scope: scope.StatedScope | None,
+        searched_corpus: scope.SearchedCorpus,
         plan_outcome: plan.PlanOutcome | None, prior_messages: Sequence[dict[str, str]], history: Sequence[HistoryEntry],
+        route: plan.PlanIntent | None, every_instance: bool,
         research_config: Mapping[str, object], thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
         retrieve_line: str, generate_line: str,
     ) -> Callable[[], Awaitable[None]]:
@@ -836,7 +855,7 @@ class TurnEndpoint:
         provenance = prompt_provenance(
             lockfiles=generation.lockfiles, plan_outcome=plan_outcome, objects=extracted,
             object_leg=retrieval.object_leg, stated_scope=stated_scope, final_set=retrieval.final_set,
-            court_file=self._court_file,
+            court_file=self._court_file, searched_corpus=searched_corpus,
         )
         messages = prompt.legal_messages(
             question, hits, provenance, support_level=retrieval.final_set.support_level, prior_messages=prior_messages,
@@ -862,6 +881,8 @@ class TurnEndpoint:
                 engine, generation, make_attempt, retrieval.final_set.hits, chips, retrieval.body, turn_log, started, send,
                 thinking_arm=thinking_arm, mark_generator_reached=mark_generator_reached,
                 repair_attempt=repair_attempt, research_config=research_config,
+                searched_corpus=searched_corpus, support_level=retrieval.final_set.support_level,
+                route=route, every_instance=every_instance,
                 retrieve_line=retrieve_line, generate_line=generate_line,
             )
 
@@ -875,6 +896,8 @@ class TurnEndpoint:
         send: Send, *, thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
         repair_attempt: Callable[[ParagraphHold[guardrail.Trip]], Awaitable[repair.RepairOutcome]],
         research_config: Mapping[str, object], retrieve_line: str, generate_line: str,
+        searched_corpus: scope.SearchedCorpus, support_level: finalset.SupportLevel,
+        route: plan.PlanIntent | None, every_instance: bool,
     ) -> None:
         async def send_event(event: bytes) -> None:
             await send({"type": "http.response.body", "body": event, "more_body": True})
@@ -904,7 +927,7 @@ class TurnEndpoint:
         try:
             for hit, source in zip(hits, chips, strict=True):
                 await send_event(events.passage(
-                    hit.number, hit.chunk_id, hit.pool_rank,
+                    hit.number, hit.chunk_id, hit.pool_rank, name=source.name,
                     citation=source.citation, document=source.document, payload=source.payload,
                 ))
                 turn_log.sent_count = hit.number
@@ -977,7 +1000,12 @@ class TurnEndpoint:
                         **turn_log.timings_ms, "first_text": turn_log.timings_ms.get("first_text"),
                         "total": (finished - started) * 1000,
                     }
-                    terminal = step.answer_event(terminal_timings)
+                    closing_text = notice.closing_block(
+                        searched_corpus, generation.lockfiles, checked_text=step.has_checked_text,
+                        support_level=support_level,
+                        closing_sentence="scope" if route == "existence" else "every_instance" if every_instance else None,
+                    )
+                    terminal = step.answer_event(terminal_timings, closing_text=closing_text)
                     assert terminal is not None and step.end is not None
                     break
                 if failure_state is not None:

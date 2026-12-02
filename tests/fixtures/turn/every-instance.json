@@ -1,0 +1,32 @@
+{
+  "rule": "every-instance@1",
+  "cases": [
+    {"message": "Find every fictitious harbor case.", "matches": true},
+    {"message": "List all the published opinions about the fictitious pier.", "matches": true},
+    {"message": "Describe each holding about the notice rule.", "matches": true},
+    {"message": "Provide ANY\tAND\nALL relevant authorities in the fictitious dispute.", "matches": true},
+    {"message": "Give a complete list of the decisions involving the pier.", "matches": true},
+    {"message": "Prepare an exhaustive list of the courts that heard this dispute.", "matches": true},
+    {"message": "I need a comprehensive list of instances involving night closures.", "matches": true},
+    {"message": "How many published decisions addressed the notice rule?", "matches": true},
+    {"message": "all the elements of the test in each case", "matches": true},
+    {"message": "List every U.S. Supreme Court decision on this point.", "matches": true},
+    {"message": "How many 6th Cir. opinions address this issue?", "matches": true},
+    {"message": "Find all F.3d opinions on the fictitious pier.", "matches": true},
+    {"message": "Find a fictitious harbor case about the notice rule.", "matches": false},
+    {"message": "What did the court decide about the pier?", "matches": false},
+    {"message": "Read all the exhibits. Then describe the holding.", "matches": false},
+    {"message": "Review every plea. Summarize the court's reasoning.", "matches": false},
+    {"message": "Review every filing from 2025. Summarize the court's reasoning.", "matches": false},
+    {"message": "List all S. Ct. decisions on the fictitious pier.", "matches": true},
+    {"message": "Check each exhibit; summarize the opinion.", "matches": false},
+    {"message": "Review every exhibit, but focus on the decision.", "matches": false},
+    {"message": "Read all the exhibits and then summarize the opinion.", "matches": false},
+    {"message": "Review all the exhibits if the court asks.", "matches": false},
+    {"message": "Can you find any authorities about the fictitious pier?", "matches": false},
+    {"message": "Open every showcase.", "matches": false},
+    {"message": "Check whether the cases were covered overall.", "matches": false},
+    {"message": "The judge exhausted the remedies in that case.", "matches": false},
+    {"message": "", "matches": false}
+  ]
+}

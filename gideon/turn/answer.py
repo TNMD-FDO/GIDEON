@@ -91,13 +91,20 @@ class AnswerStep:
         result = hold.trip(guardrail.refusal_for(trip.family), separator=guardrail.REFUSAL_SEPARATOR)
         return cls.from_hold(result, finish_reason=finish_reason, earlier_events=earlier_events, family=trip.family)
 
-    def answer_event(self, timings_ms: Mapping[str, float | None]) -> bytes | None:
+    @property
+    def has_checked_text(self) -> bool:
+        """Whether the terminal answer shows any checked sentence."""
+
+        return self.end not in (None, "unverified") and any(span.shown == "sentence" for span in self._sentences)
+
+    def answer_event(self, timings_ms: Mapping[str, float | None], *, closing_text: str = "") -> bytes | None:
         """Encode the terminal answer after the sender measures the released text."""
 
         if self.end is None:
             return None
+        text = f"{self._text}\n\n{closing_text}" if closing_text else self._text
         return events.answer(
-            self._text, self.end, timings_ms, family=self.family, sentences=_sentence_payloads(self._sentences),
+            text, self.end, timings_ms, family=self.family, sentences=_sentence_payloads(self._sentences),
         )
 
 

@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, ClassVar, Final, Literal
 
 from gideon.extraction.contract import ExactObject
 from gideon.extraction.grammar import extract
+from gideon.turn import details
 from gideon.turn.citation import Piece, TextPiece
 from gideon.turn.history import USER_ROLE, HistoryEntry
 
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
     from gideon.turn.freeform import SentenceReading
 
 # exempt: a version.
-KIND_RULE: Final = 2
+KIND_RULE: Final = 3
 
 # exempt: the kind rule's closed vocabulary.
 SentenceKind = Literal["source_claim", "user_fact", "analysis"]
@@ -25,78 +26,7 @@ DetailType = Literal["figure", "quotation", "citation", "case"]
 type _Span = tuple[int, int]
 type _Canonical = str | tuple[str, ...]
 
-# exempt: digit grouping in figures, without stripping decimal or list punctuation.
-_DIGIT_GROUP: Final = r"[,\u0020\u00a0\u2009\u202f]"
-_GROUPED_INTEGER: Final = rf"\d{{1,3}}(?:{_DIGIT_GROUP}\d{{3}})+(?!\d)"
-_UNGROUP_DIGITS: Final = re.compile(rf"(?<=\d){_DIGIT_GROUP}(?=\d{{3}}(?:\D|$))")
-
-# exempt: written number forms in figures.
-_ONES: Final = r"(?:one|two|three|four|five|six|seven|eight|nine)"
-_TENS: Final = r"(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
-_SMALL_NUMBER: Final = (
-    rf"(?:{_TENS}(?:(?:\s+|-){_ONES})?|{_ONES}|ten|eleven|twelve|thirteen|fourteen|"
-    r"fifteen|sixteen|seventeen|eighteen|nineteen)"
-)
-_NUMBER_GROUP: Final = rf"(?:{_ONES}\s+hundred(?:\s+(?:and\s+)?{_SMALL_NUMBER})?|{_SMALL_NUMBER})"
-_LARGE_SCALE: Final = r"(?:trillion|billion|million|thousand)"
-_NUMBER_WORDS: Final = (
-    rf"(?:(?:{_NUMBER_GROUP}\s+{_LARGE_SCALE}\s+(?:and\s+)?){{0,4}}"
-    rf"{_NUMBER_GROUP}(?:\s+{_LARGE_SCALE})?|zero)"
-)
-
-# exempt: date and time forms for the figure reader.
-# May and March start with a capital letter, so a modal "may" or the verb "march" before a number
-# is no date; every other month is read in any case.
-_MONTH: Final = (
-    r"(?:Jan(?:uary)?\.?|Feb(?:ruary)?\.?|(?-i:M)ar(?:ch)?\.?|Apr(?:il)?\.?|(?-i:M)ay|Jun(?:e)?\.?|"
-    r"Jul(?:y)?\.?|Aug(?:ust)?\.?|Sep(?:t(?:ember)?)?\.?|Oct(?:ober)?\.?|Nov(?:ember)?\.?|Dec(?:ember)?\.?)"
-)
-_DAY: Final = (
-    r"(?:\d{1,2}(?:st|nd|rd|th)?|(?:twenty|thirty)(?:\s+|-)"
-    r"(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)|"
-    r"first|second|third|fourth|fifth|sixth|"
-    r"seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|"
-    rf"seventeenth|eighteenth|nineteenth|twentieth|thirtieth|{_SMALL_NUMBER})"
-)
-_DATE: Final = (
-    rf"(?:\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}/\d{{1,2}}(?:/\d{{2,4}})?|"
-    rf"{_MONTH}\s+\d{{4}}|{_MONTH}\s+{_DAY}(?:,?\s+\d{{4}})?|"
-    rf"{_DAY}\s+(?:of\s+)?{_MONTH}(?:,?\s+\d{{4}})?)"
-)
-_MERIDIEM: Final = r"(?:am|pm|a\.m\.?|p\.m\.?)"
-_TIME: Final = rf"(?:\d{{1,2}}:\d{{2}}(?::\d{{2}})?(?:[ \t]*{_MERIDIEM})?|\d{{1,2}}[ \t]*{_MERIDIEM})"
-
-# exempt: the figure reader's currency codes and unit forms.
-_CURRENCY_CODE: Final = r"(?:usd|gbp|eur|cad)"
-_UNIT: Final = {
-    form: singular
-    for singular, forms in (
-        ("second", ("seconds",)), ("minute", ("minutes",)), ("hour", ("hours",)),
-        ("day", ("days",)), ("week", ("weeks",)), ("month", ("months",)), ("year", ("years",)),
-        ("business day", ("business days",)), ("calendar day", ("calendar days",)),
-        ("cent", ("cents",)), ("dollar", ("dollars",)), ("euro", ("euros",)), ("pound", ("pounds",)),
-        ("mile", ("miles",)), ("foot", ("feet",)), ("inch", ("inches",)), ("yard", ("yards",)),
-        ("kilometer", ("kilometers",)), ("meter", ("meters",)), ("centimeter", ("centimeters",)),
-        ("gram", ("grams",)), ("kilogram", ("kilograms",)), ("ounce", ("ounces",)),
-        ("percent", ()),
-    )
-    for form in (singular, *forms)
-}
-_UNIT_FORM: Final = rf"(?:{'|'.join(_UNIT).replace(' ', r'\s+')}|{_CURRENCY_CODE})\b|%"
-
-# exempt: figure syntax and the list marker and ASCII bracket exclusions.
-_FIGURE: Final = re.compile(
-    rf"(?<!\w)(?:"
-    rf"(?:{_DATE}|{_TIME})(?!\w)"
-    rf"|[-+−]?(?:[$€£¥]\s*|{_CURRENCY_CODE}\s+)?"
-    rf"(?:(?:{_GROUPED_INTEGER}|\d+)(?:\.\d+)?(?:st|nd|rd|th)?|\.\d+)"
-    rf"(?:\s+(?:{_LARGE_SCALE}|hundred)\b)?"
-    # A short letter suffix (50k, 10x, 5mg) stays with its numeral, never dropping the figure.
-    rf"(?:[\s-]*(?P<unit>{_UNIT_FORM})|[a-z]{{0,3}}(?!\w))"
-    rf"|{_NUMBER_WORDS}[\s-]+(?P<word_unit>{_UNIT_FORM})"
-    rf")",
-    re.IGNORECASE,
-)
+# exempt: the list marker and ASCII bracket exclusions.
 _NON_FIGURE: Final = re.compile(r"(?:\A|(?<=[\r\n]))[^\S\r\n]*[0-9]+\.(?=\s)|\[[0-9]+\]")
 
 # exempt: quotation marks and the blank-line rule for ending a user-message paragraph.
@@ -105,9 +35,8 @@ _LINE_END: Final = r"(?:\r\n|\r(?!\n)|\n)"
 _PARAGRAPH_BREAK: Final = re.compile(rf"{_LINE_END}[^\S\r\n]*{_LINE_END}")
 
 # exempt: caption forms and the tokens that join party names.
-_NAME_WORD: Final = r"[A-ZÀ-ÖØ-Þ][\w'’&-]*(?:\.[A-ZÀ-ÖØ-Þ][\w'’&-]*)*"
 _NAME_PARTY: Final = (
-    rf"{_NAME_WORD}(?:[ \t]+(?:(?i:of|the|and|de|del|la|du|van|von|&)[ \t]+){{0,3}}{_NAME_WORD}){{0,11}}"
+    rf"{details.NAME_WORD}(?:[ \t]+(?:(?i:of|the|and|de|del|la|du|van|von|&)[ \t]+){{0,3}}{details.NAME_WORD}){{0,11}}"
 )
 # A caption starts after the sentence's own introductory word, never on it, so the party it
 # reads is the one the prose names.
@@ -122,7 +51,7 @@ _CAPTION: Final = re.compile(
     rf"(?<![\w.'’-])(?:(?i:in[ \t]+re|ex[ \t]+parte|matter[ \t]+of)[ \t]+{_NAME_PARTY}"
     rf"|(?!(?i:{_CAPTION_LEADS})\b){_NAME_PARTY}\.?[ \t]+(?i:vs?\.)[ \t]+{_NAME_PARTY})(?!\w)"
     # A caption never ends inside an abbreviation, and its right party never runs into the next caption's.
-    rf"(?!\.\w)(?!(?:[ \t]+{_NAME_WORD})*\.?[ \t]+(?i:vs?\.))"
+    rf"(?!\.\w)(?!(?:[ \t]+{details.NAME_WORD})*\.?[ \t]+(?i:vs?\.))"
     rf"(?!(?<=[ \t](?i:in))[ \t]+(?i:re)\b)(?!(?<=[ \t](?i:ex))[ \t]+(?i:parte)\b)"
 )
 
@@ -138,11 +67,23 @@ class Detail:
 
 
 @dataclass(frozen=True, slots=True)
+class FigureDetail:
+    """A figure's type word, code-point span, and private typed readings."""
+
+    type: ClassVar[Literal["figure"]] = "figure"
+    start: int = field(repr=False)
+    end: int = field(repr=False)
+    figure_type: details.FigureType
+    values: tuple[details.DetailValue, ...] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class UserDetails:
-    """The canonical details and folded texts of the user's messages."""
+    """The user's canonical forms, folded messages, and preloaded figure values."""
 
     forms: frozenset[tuple[DetailType, _Canonical]] = field(repr=False)
     messages: tuple[str, ...] = field(repr=False)
+    values: frozenset[details.DetailValue] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,7 +100,7 @@ class Classification:
 def fold_detail(text: str) -> str:
     """Fold case, whitespace, and digit grouping for detail matching."""
 
-    return _UNGROUP_DIGITS.sub("", " ".join(text.casefold().split()))
+    return details.ungroup_digits(" ".join(text.casefold().split()))
 
 
 def _overlaps(span: _Span, other: _Span) -> bool:
@@ -207,6 +148,13 @@ def citation_form(obj: ExactObject) -> tuple[str, ...]:
     return obj.type, obj.key.casefold(), *(part.casefold() for part in obj.subsections)
 
 
+def quotation_spans(text: str, quote_open: bool) -> Iterator[_Span]:
+    """Read quotation spans from an incoming kind-rule quotation state."""
+
+    for detail in _quotations(text, quote_open)[0]:
+        yield detail.start, detail.end
+
+
 def _cases(text: str, case_names: Iterable[str]) -> Iterator[Detail]:
     recorded: set[_Span] = set()
     for name in case_names:
@@ -232,52 +180,85 @@ def _cases(text: str, case_names: Iterable[str]) -> Iterator[Detail]:
         yield Detail("case", start, end, fold_detail(text[start:end]))
 
 
-def _figures(text: str, claimed: Iterable[_Span]) -> Iterator[Detail]:
+def _figures(text: str, claimed: Iterable[_Span]) -> Iterator[FigureDetail]:
     excluded = (*claimed, *(match.span() for match in _NON_FIGURE.finditer(text)))
-    for match in _FIGURE.finditer(text):
-        if any(_overlaps(match.span(), span) for span in excluded):
+    for match, values in details.read_values(text, excluded):
+        value = values[0] if values else None
+        # A bare number word counts as a figure only when it shares a range's unit.
+        if match["words"] is not None and match["word_unit"] is None and (
+            value is None or isinstance(value, details.NumberValue) and value.unit is None
+        ):
             continue
-        group = "unit" if match["unit"] is not None else "word_unit"
-        form = match[0]
-        if (unit := match[group]) is not None:
-            singular = _UNIT.get(fold_detail(unit), unit)
-            form = f"{text[match.start():match.start(group)].rstrip(' -\t')} {singular}"
-        yield Detail("figure", *match.span(), fold_detail(form))
+        # The first reading types the figure, so 3/4 gram is a number though its form is a date's.
+        figure_type: details.FigureType
+        if isinstance(value, details.DateValue) or value is None and match["date"] is not None:
+            figure_type = "date"
+        elif isinstance(value, details.TimeValue) or value is None and match["time"] is not None:
+            figure_type = "time"
+        elif isinstance(value, details.AmountValue) or value is None and (match["currency"] or match["fraction_currency"]):
+            figure_type = "amount"
+        else:
+            figure_type = "number"
+        yield FigureDetail(*match.span(), figure_type, values)
 
 
-def _details(
+def _non_figures(
     text: str, quote_open: bool, case_names: Iterable[str] = (),
-    *, shielded_spans: Iterable[_Span] = (),
+    *, shielded: tuple[_Span, ...] = (), claim_quotations: bool = True,
 ) -> tuple[list[Detail], bool, str | None]:
-    shielded = tuple(shielded_spans)
-    details, quote_open, mark = _quotations(text, quote_open)
+    details, quote_open, mark = _quotations(text, quote_open) if claim_quotations else ([], quote_open, None)
     # A grammar object inside a shielded citation is that citation's number, never its own detail.
     details.extend(
         Detail("citation", obj.start, obj.end, citation_form(obj)) for obj in extract(text)
         if not any(start <= obj.start and obj.end <= end for start, end in shielded)
     )
     details.extend(_cases(text, case_names))
-    claimed = (*shielded, *((detail.start, detail.end) for detail in details))
-    details.extend(_figures(text, claimed))
-    details.sort(key=lambda detail: (detail.start, detail.end))
     return details, quote_open, mark
 
 
+def read_sentence_details(
+    text: str, quote_open: bool, case_names: Iterable[str] = (),
+    *, shielded_spans: Iterable[_Span] = (), claim_quotations: bool = True,
+) -> tuple[list[Detail | FigureDetail], bool, str | None]:
+    """Read figures and the non-figure details that claim their spans."""
+
+    shielded = tuple(shielded_spans)
+    non_figures, quote_open, mark = _non_figures(text, quote_open, case_names, shielded=shielded, claim_quotations=claim_quotations)
+    claimed = (*shielded, *((detail.start, detail.end) for detail in non_figures))
+    readings: list[Detail | FigureDetail] = [*non_figures, *_figures(text, claimed)]
+    readings.sort(key=lambda detail: (detail.start, detail.end))
+    return readings, quote_open, mark
+
+
+def read_figures(
+    text: str, quote_open: bool, case_names: Iterable[str] = (),
+    *, shielded_spans: Iterable[_Span] = (), claim_quotations: bool = True,
+) -> tuple[FigureDetail, ...]:
+    """Read the figures of a sentence with any tag positions already made opaque."""
+
+    readings, _, _ = read_sentence_details(
+        text, quote_open, case_names, shielded_spans=shielded_spans, claim_quotations=claim_quotations,
+    )
+    return tuple(detail for detail in readings if isinstance(detail, FigureDetail))
+
+
 def read_user_details(question: str, history: Iterable[HistoryEntry] = ()) -> UserDetails:
-    """Read the question and prior user messages once for use throughout the turn."""
+    """Read non-figure details and folded text from the question and prior user messages."""
 
     messages = (question, *(entry.text for entry in history if entry.role == USER_ROLE))
     forms = frozenset(
         (detail.type, detail.canonical)
         for message in messages
         for paragraph in _PARAGRAPH_BREAK.split(message)
-        for detail in _details(paragraph, False)[0]
+        for detail in _non_figures(paragraph, False)[0]
     )
     return UserDetails(forms, tuple(map(fold_detail, messages)))
 
 
-def _match(detail: Detail, text: str, user_details: UserDetails) -> _Span | None:
-    if detail.type in ("quotation", "case"):
+def _match(detail: Detail | FigureDetail, user_details: UserDetails) -> _Span | None:
+    if isinstance(detail, FigureDetail):
+        found = user_details.values is not None and details.holds_figure(detail.values, user_details.values)
+    elif detail.type in ("quotation", "case"):
         assert isinstance(detail.canonical, str)
         found = any(detail.canonical in message for message in user_details.messages)
     else:
@@ -302,11 +283,11 @@ def classify_sentence(
         return Classification("source_claim", (), (), quote_open, mark if quote_open != quote_start else None)
 
     shielded_spans = frozenset(reading.shielded_spans if reading is not None else ())
-    details, quote_open, mark = _details(text, quote_open, case_names, shielded_spans=shielded_spans)
+    readings, quote_open, mark = read_sentence_details(text, quote_open, case_names, shielded_spans=shielded_spans)
     matched: list[_Span] = []
     unmatched: dict[DetailType, None] = {}
-    for detail in details:
-        if (span := _match(detail, text, user_details)) is not None:
+    for detail in readings:
+        if (span := _match(detail, user_details)) is not None:
             matched.append(span)
         else:
             unmatched[detail.type] = None

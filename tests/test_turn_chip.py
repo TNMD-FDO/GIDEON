@@ -2,8 +2,11 @@
 
 import json
 import unittest
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import date
+from typing import Any
+from unittest.mock import patch
 
 from test_turn_citation import FIXTURE
 
@@ -12,8 +15,24 @@ from gideon.turn.finalset import FinalHit
 from gideon.turn.passages import Passage
 
 
+def _citation_hit(facts: dict[str, Any]) -> citation.CitationHit:
+    decided = facts["decided_date"]
+    risk = facts.get("risk")
+    return citation.CitationHit(**(facts | {
+        "decided_date": date.fromisoformat(decided) if decided is not None else None,
+        "reporter_cites": tuple(facts["reporter_cites"]),
+        "risk": citation.RiskSignal(**risk) if risk is not None else None,
+    }))
+
+
+def recorded_names() -> Iterator[tuple[str, citation.CitationHit, str]]:
+    fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    for form, example in fixture["names"].items():
+        yield form, _citation_hit(fixture["defaults"] | example["hit"]), example["expected"]
+
+
 class SourceChips(unittest.TestCase):
-    """Each selected passage has a full citation, its chunk text, and its metadata."""
+    """Each selected passage has a name, full citation, chunk text, and metadata."""
 
     def setUp(self) -> None:
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
@@ -22,16 +41,8 @@ class SourceChips(unittest.TestCase):
         self.hits: list[FinalHit] = []
         for number, example in enumerate(fixture["examples"].values(), 1):
             facts = fixture["defaults"] | example["hit"]
-            decided = facts["decided_date"]
-            risk = facts.get("risk")
             chunk_id = f"{facts['chunk_id']}-{number}"
-            citation_hit = citation.CitationHit(**(facts | {
-                "number": number,
-                "chunk_id": chunk_id,
-                "decided_date": date.fromisoformat(decided) if decided is not None else None,
-                "reporter_cites": tuple(facts["reporter_cites"]),
-                "risk": citation.RiskSignal(**risk) if risk is not None else None,
-            }))
+            citation_hit = _citation_hit(facts | {"number": number, "chunk_id": chunk_id})
             passage = Passage(
                 chunk_id=chunk_id, pool_rank=number + 1, section_type=citation_hit.section_type,
                 text=f"Fictitious passage {number}.\n Second line of the same chunk. ",
@@ -45,17 +56,24 @@ class SourceChips(unittest.TestCase):
                 object=None, doc_id=passage.doc_id, tokens=passage.token_count,
             ))
 
-    def test_chips_carry_full_citations_passage_text_and_wire_payloads(self) -> None:
+    def test_recorded_names(self) -> None:
+        for form, hit, expected in recorded_names():
+            with self.subTest(form=form):
+                self.assertEqual(chip.render_name(hit), expected)
+
+    def test_chips_carry_names_full_citations_passage_text_and_wire_payloads(self) -> None:
         chips = chip.build_chips(self.hits, self.passages, self.citation_hits, research.RESEARCH_CONFIG)
         for source, hit, passage, citation_hit in zip(
             chips, self.hits, self.passages, self.citation_hits, strict=True,
         ):
             with self.subTest(number=hit.number):
+                self.assertEqual(source.name, chip.render_name(citation_hit))
                 self.assertEqual(source.citation, citation.render_citation(citation_hit))
                 if citation_hit.risk is not None:
                     self.assertIn(citation.render_risk(citation_hit.risk), source.citation)
                 self.assertEqual(source.document, passage.text)
                 self.assertEqual(source.payload, hit.to_wire() | {"section_type": passage.section_type})
+                self.assertNotIn(source.name, repr(source))
                 self.assertNotIn(source.citation, repr(source))
                 self.assertNotIn(repr(source.document)[1:-1], repr(source))
 
@@ -78,13 +96,25 @@ class SourceChips(unittest.TestCase):
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, f"chip input {reason} do not match"):
                 chip.build_chips(hits, passages, citation_hits, research.RESEARCH_CONFIG)
 
-    def test_equal_citations_raise(self) -> None:
+    def test_unrenderable_citation_refuses_before_building_the_name(self) -> None:
+        reserved = json.loads(FIXTURE.read_text(encoding="utf-8"))["reserved"]
+        for tier in reserved:
+            with self.subTest(tier=tier), patch.object(chip, "render_name") as render_name:
+                citation_hit = replace(self.citation_hits[0], authority_tier=tier)
+                with self.assertRaisesRegex(ValueError, "reserved citation authority tier"):
+                    chip.build_chips((self.hits[0],), (self.passages[0],), (citation_hit,), research.RESEARCH_CONFIG)
+                render_name.assert_not_called()
+
+    def test_equal_names_with_distinct_citations_raise(self) -> None:
         hit, passage, citation_hit = self.hits[0], self.passages[0], self.citation_hits[0]
         other_chunk = "fictitious-other-chunk"
-        with self.assertRaisesRegex(ValueError, "^duplicate chip citation$"):
+        other_citation_hit = replace(citation_hit, chunk_id=other_chunk, reporter_cites=("999 F.3d 404",))
+        self.assertNotEqual(citation.render_citation(citation_hit), citation.render_citation(other_citation_hit))
+        self.assertEqual(chip.render_name(citation_hit), chip.render_name(other_citation_hit))
+        with self.assertRaisesRegex(ValueError, "^duplicate chip name$"):
             chip.build_chips(
                 (hit, replace(hit, chunk_id=other_chunk)),
                 (passage, replace(passage, chunk_id=other_chunk)),
-                (citation_hit, replace(citation_hit, chunk_id=other_chunk)),
+                (citation_hit, other_citation_hit),
                 research.RESEARCH_CONFIG,
             )

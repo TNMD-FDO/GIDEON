@@ -231,9 +231,12 @@ def _source(payload: dict[str, Any]) -> dict[str, Any]:
     metadata = payload.get("payload")
     if not isinstance(metadata, dict):
         raise _PipeError(_STREAM_ERROR)
+    name = _text_field(payload, "name")
+    citation = _text_field(payload, "citation")
+    document = _text_field(payload, "document")
     return {
-        "source": {"name": _text_field(payload, "citation")},
-        "document": [_text_field(payload, "document")],
+        "source": {"name": name},
+        "document": [f"{citation}\n\n{document}"],
         "metadata": [{**metadata, "source": _text_field(payload, "chunk_id")}],
     }
 

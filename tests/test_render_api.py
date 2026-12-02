@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
-from regenerate_render_fixtures import fixture_lockfile_courts
+from regenerate_render_fixtures import fixture_lockfile_inputs
 from test_courtmap import _generate
 from test_render import (
     RENDERED,
@@ -319,15 +319,29 @@ class ApiRender(unittest.TestCase):
     def test_court_file_is_byte_stable_and_readable_with_fixture_lockfiles(self) -> None:
         court_map = inputs().courts
         assert court_map is not None
-        lockfiles = fixture_lockfile_courts()
+        lockfiles, case_law_dates = fixture_lockfile_inputs()
         self.assertTrue(lockfiles)
         fixture = ROOT / "tests/fixtures/render/example" / API_COURTS_PATH
-        text = api_courts_text(court_map, lockfiles)
+        text = api_courts_text(court_map, lockfiles, case_law_dates)
         self.assertEqual(text.encode("utf-8"), fixture.read_bytes())
         reordered = replace(court_map, courts=dict(reversed(tuple(court_map.courts.items()))))
-        self.assertEqual(text, api_courts_text(reordered, dict(reversed(tuple(lockfiles.items())))))
-        self.assertEqual(json.loads(text)["lockfiles"], {label: list(ids) for label, ids in lockfiles.items()})
+        reordered_lockfiles = {label: tuple(reversed(ids)) for label, ids in reversed(lockfiles.items())}
+        self.assertEqual(text, api_courts_text(reordered, reordered_lockfiles, case_law_dates))
+        document = json.loads(text)
+        self.assertEqual(document["format"], 2)
+        self.assertEqual(document["lockfiles"], {
+            label: {"courts": list(ids), "case_law_date": case_law_dates[label]}
+            for label, ids in lockfiles.items()
+        })
         read_court_file(fixture)
+
+    def test_court_file_refuses_a_lockfile_without_its_case_law_date(self) -> None:
+        lockfiles, case_law_dates = fixture_lockfile_inputs()
+        missing = next(iter(lockfiles))
+        dates = {label: value for label, value in case_law_dates.items() if label != missing}
+        render_inputs = inputs(lockfile_courts=lockfiles, lockfile_case_law_dates=dates)
+        with self.assertRaisesRegex(ValueError, rf"missing for {missing}.*release checkout"):
+            ApiCourtsArtifact().emit(render_inputs)
 
     def test_rendered_court_groups_resolve_to_the_controlling_set(self) -> None:
         court_map = _generate()
@@ -441,8 +455,8 @@ class ApiRender(unittest.TestCase):
         self.assertEqual(judgment.top_level, ())
 
     def test_moving_a_lockfile_recreates_only_api_for_the_changed_court_file(self) -> None:
-        lockfiles = fixture_lockfile_courts()
-        original = inputs(lockfile_courts=lockfiles)
+        lockfiles, case_law_dates = fixture_lockfile_inputs()
+        original = inputs(lockfile_courts=lockfiles, lockfile_case_law_dates=case_law_dates)
         label = next(iter(lockfiles))
         moved = replace(original, lockfile_courts={key: ids for key, ids in lockfiles.items() if key != label})
         before = applied_record(original)

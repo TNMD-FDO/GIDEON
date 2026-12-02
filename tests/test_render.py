@@ -19,7 +19,7 @@ from unittest import mock
 from urllib.parse import urlsplit
 
 import yaml  # type: ignore[import-untyped]
-from regenerate_render_fixtures import fixture_lockfile_courts
+from regenerate_render_fixtures import fixture_lockfile_inputs
 
 from gideon.host import gpus, nogpu, report, secrets, weights
 from gideon.host.corpus.lockfile import read_lockfile_directory
@@ -2005,7 +2005,10 @@ class RenderCommand(unittest.TestCase):
         loaded = read_lockfile_directory(directory)
         self.assertFalse(loaded.errors)
         self.assertTrue(loaded.lockfiles)
-        expected = {item.label: list(item.courts) for item in loaded.lockfiles}
+        expected = {
+            item.label: {"courts": list(item.courts), "case_law_date": item.sources["caselaw"].snapshot_date}
+            for item in loaded.lockfiles
+        }
         files = checkout_files()
         artifact_path = f"{RENDERED}/{API_COURTS_PATH}"
         host = DirHost(files)
@@ -2017,7 +2020,9 @@ class RenderCommand(unittest.TestCase):
         host = DirHost({**files, **committed})
         code, _, error = render(host)
         self.assertEqual(code, 0, error)
-        self.assertEqual(json.loads(host.files[artifact_path])["lockfiles"], expected)
+        document = json.loads(host.files[artifact_path])
+        self.assertEqual(document["format"], 2)
+        self.assertEqual(document["lockfiles"], expected)
 
         missing = next(path for path in committed if path.endswith(".sha256"))
         del committed[missing]
@@ -2938,9 +2943,12 @@ class ByteStableFixtures(unittest.TestCase):
 
     def test_every_fixture_matches_committed_bytes(self) -> None:
         lock_text = (ROOT / "host.lock").read_text()
-        lockfile_courts = fixture_lockfile_courts()
+        lockfile_courts, lockfile_case_law_dates = fixture_lockfile_inputs()
         for name, site_path, no_gpu, build_box in FIXTURE_CASES:
-            rendered_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box, lockfile_courts=lockfile_courts)
+            rendered_inputs = inputs(
+                site_path, no_gpu=no_gpu, build_box=build_box,
+                lockfile_courts=lockfile_courts, lockfile_case_law_dates=lockfile_case_law_dates,
+            )
             rendered = render_all(rendered_inputs)
             expected_dir = FIXTURES / name
             with self.subTest(fixture=name):

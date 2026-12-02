@@ -10,10 +10,17 @@ from typing import TypedDict
 from unittest.mock import Mock, patch
 
 from test_turn_citation import NO_ANCHOR, fictitious_hit
+from test_turn_details import (
+    DETAIL_RULE_FIXTURE,
+    detail_case_evidence,
+    recorded_detail_readings,
+)
+from test_turn_history import finding_at
 from test_turn_legs import turn_fixture
 
 from gideon.casecite.found import FoundCitation
-from gideon.turn import citation, freeform, hold, kinds, notice
+from gideon.turn import citation, details, freeform, hold, kinds, notice
+from gideon.turn.history import USER_ROLE, HistoryEntry
 from gideon.turn.objects import CitationReading
 from gideon.turn.prompt import repair_messages
 from gideon.turn.research import RESEARCH_CONFIG
@@ -34,11 +41,12 @@ class _CitationInputs(TypedDict):
 
 
 def citation_inputs(
-    user_details: kinds.UserDetails | None = None, *, finder: freeform.Finder = empty_citation_finder,
+    *, finder: freeform.Finder = empty_citation_finder,
     messages: Sequence[str] = (), hits: Sequence[tuple[citation.CitationHit, Sequence[freeform.CitedCase]]] = (),
 ) -> _CitationInputs:
-    details = kinds.read_user_details("") if user_details is None else user_details
-    evidence = freeform.build_citation_evidence(((message, finder(message)) for message in messages), details, hits=hits)
+    question, *prior = messages or ("",)
+    user_details = kinds.read_user_details(question, (HistoryEntry(USER_ROLE, text) for text in prior))
+    evidence = freeform.build_citation_evidence(((message, finder(message)) for message in messages), user_details, hits=hits)
     return {"citation_evidence": evidence, "finder": finder}
 
 
@@ -49,6 +57,9 @@ class SentenceRule(unittest.TestCase):
         first_hit = fictitious_hit()
         base_hits = (first_hit, replace(first_hit, number=2, chunk_id="fictitious-beacon"))
         checked: list[tuple[hold.Position, str]] = []
+
+        def finder(text: str) -> tuple[FoundCitation, ...]:
+            return (finding_at(text, case_cite, "full"),) if case_cite and case_cite in text else ()
 
         def record(
             sentence: hold.Sentence, evidence: hold.Evidence, classification: kinds.Classification,
@@ -61,16 +72,20 @@ class SentenceRule(unittest.TestCase):
         def check_parts(parts: Iterable[str]) -> None:
             checked.clear()
             reader = citation.TagReader(hits)
-            paragraph_hold = hold.ParagraphHold[object](hits, **citation_inputs())
+            paragraph_hold = hold.ParagraphHold[object](
+                hits, **citation_inputs(finder=finder, hits=tuple((hit, ()) for hit in hits)),
+            )
             for part in parts:
                 paragraph_hold.feed(reader.feed(part))
             paragraph_hold.feed(reader.finish())
             paragraph_hold.finish()
             self.assertEqual(checked, expected)
+            self.assertEqual(paragraph_hold.report.checks["details"].held, 0)
 
         with patch.object(hold, "CHECKS", (*hold.CHECKS, hold.Check("fictitious_capture", record, "repair"))):
             for case in fixture["cases"]:
                 text = case["text"]
+                case_cite: str | None = case.get("case_cite")
                 spans: dict[str, str] = case.get("spans", {})
                 hits = tuple(
                     replace(hit, span=citation.CanonicalSpan(hit.chunk_id, hit.doc_id, 0, len(span), span))
@@ -87,6 +102,155 @@ class SentenceRule(unittest.TestCase):
                         check_parts((text[:split], text[split:]))
                 with self.subTest(case=case["name"], split="every character"):
                     check_parts(text)
+
+
+class DetailHold(unittest.TestCase):
+    def test_recorded_detail_readings_and_report_at_every_stream_split(self) -> None:
+        fixture = json.loads(DETAIL_RULE_FIXTURE.read_text(encoding="utf-8"))
+        detail_check = next(check for check in hold.CHECKS if check.id == "details")
+        check_sentence = hold._check_sentence
+        checked: list[hold.CheckedSentence] = []
+
+        def capture(
+            sentence: hold.Sentence, evidence: hold.Evidence, quote_start: bool, classification: kinds.Classification,
+            reading: freeform.SentenceReading,
+        ) -> hold.CheckedSentence:
+            item = check_sentence(sentence, evidence, quote_start, classification, reading)
+            checked.append(item)
+            return item
+
+        for case in fixture["cases"]:
+            text = case["line"]
+            evidence = detail_case_evidence(case)
+            expected_tally = dict.fromkeys(detail_check.tally_words, 0) | case["tally"]
+            for split in (*range(len(text) + 1), "every character"):
+                with self.subTest(case=case["name"], split=split):
+                    parts = (text[:split], text[split:]) if isinstance(split, int) else text
+                    checked.clear()
+                    reader = citation.TagReader(evidence.hits.values())
+                    paragraph_hold = hold.ParagraphHold[object](
+                        evidence.hits.values(), citation_evidence=evidence.citation_evidence, finder=evidence.finder,
+                    )
+                    with patch.object(hold, "_check_sentence", side_effect=capture):
+                        for part in parts:
+                            paragraph_hold.feed(reader.feed(part))
+                        paragraph_hold.feed(reader.finish())
+                        paragraph_hold.finish()
+                    self.assertEqual(recorded_detail_readings(checked), case["sentences"])
+                    final = paragraph_hold.resolve()
+                    assert final is not None
+                    self.assertEqual(final.report.detail_rule, fixture["version"])
+                    self.assertEqual(final.report.equivalence_list, details.EQUIVALENCE_LIST)
+                    self.assertEqual(final.report.tallies[detail_check.id], expected_tally)
+                    failed = sum("details" in sentence["failures"] for sentence in case["sentences"])
+                    self.assertEqual(final.report.checks[detail_check.id], hold.CheckCounts(failed, 0, failed))
+
+    def finish_draft(self, draft: str, *passages: str) -> hold.ParagraphHold[object]:
+        base = fictitious_hit()
+        hits = tuple(
+            replace(base, number=number, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(text), text))
+            for number, text in enumerate(passages, 1)
+        )
+        paragraph_hold = hold.ParagraphHold[object](hits, **citation_inputs(hits=tuple((hit, ()) for hit in hits)))
+        reader = citation.TagReader(hits)
+        paragraph_hold.feed(reader.feed(draft) + reader.finish())
+        paragraph_hold.finish()
+        return paragraph_hold
+
+    def test_rewrites_can_drop_or_correct_the_figure(self) -> None:
+        draft = "The fictitious sentence was 87 days [SRC:1][SRC:2]. The lantern stayed lit [SRC:1]."
+        passages = ("The fictitious sentence was two years.", "The fictitious book recorded the sentence.")
+        for rewrite, accepted in (
+            ("The fictitious book recorded the sentence [SRC:2].", True),
+            ("The fictitious sentence was 2 years [SRC:1].", True),
+            ("The fictitious sentence was 87 days [SRC:1].", False),
+            ("The fictitious sentence was 24 months [SRC:1].", False),
+        ):
+            with self.subTest(rewrite=rewrite):
+                paragraph_hold = self.finish_draft(draft, *passages)
+                pending, = paragraph_hold.held_sentences
+                pieces, passes = paragraph_hold.check_rewrite(rewrite, held=pending)
+                self.assertEqual(passes, accepted)
+                final = paragraph_hold.resolve({pending.sentence.position: pieces} if accepted else None)
+                assert final is not None
+                self.assertNotIn("87 days", final.text)
+                self.assertEqual(final.report.checks["details"], hold.CheckCounts(1, int(accepted), int(not accepted)))
+                entry, = final.report.entries
+                self.assertEqual((entry.check, entry.reason, entry.tag_numbers), ("details", "number", (1, 2)))
+
+    def test_date_time_and_amount_rewrites_are_checked_against_the_passage(self) -> None:
+        for reason, subject, source, equivalent, unsupported, converted in (
+            ("date", "The fictitious filing was on", "April 23, 2083", "2083-04-23", "April 25, 2083", "April 30, 2083"),
+            ("time", "The fictitious beacon went dark at", "9:05 p.m.", "21:05", "03:47", "09:05"),
+            ("amount", "The fictitious lighthouse cost", "$1.5 million", "$1,500,000", "$87349.61", "$2 million"),
+        ):
+            for rewrite, accepted in (
+                ("The fictitious register describes the event", True),
+                (f"{subject} {equivalent}", True),
+                (f"{subject} {unsupported}", False),
+                (f"{subject} {converted}", False),
+            ):
+                with self.subTest(reason=reason, rewrite=rewrite):
+                    paragraph_hold = self.finish_draft(
+                        f"The register describes the event [SRC:1]. {subject} {unsupported} [SRC:1].",
+                        f"{subject} {source}.",
+                    )
+                    pending, = paragraph_hold.held_sentences
+                    self.assertEqual(pending.sentence.text.strip(), f"{subject} {unsupported} [SRC:1].")
+                    pieces, passes = paragraph_hold.check_rewrite(f"{rewrite} [SRC:1].", held=pending)
+                    self.assertEqual(passes, accepted)
+                    final = paragraph_hold.resolve({pending.sentence.position: pieces} if accepted else None)
+                    assert final is not None
+                    self.assertNotIn(unsupported, final.text)
+                    self.assertEqual(rewrite in final.text, accepted)
+                    self.assertEqual(final.report.checks["details"], hold.CheckCounts(1, int(accepted), int(not accepted)))
+                    entry, = final.report.entries
+                    self.assertEqual((entry.check, entry.reason, entry.tag_numbers), ("details", reason, (1,)))
+
+    def test_a_rewrite_is_removed_when_its_figure_changes_tag_run_on_the_spliced_line(self) -> None:
+        paragraph_hold = self.finish_draft(
+            "The fictitious wait lasted 87 days [SRC:1]. The lantern stayed lit [SRC:2].",
+            "The fictitious wait lasted fourteen days.", "The fictitious lantern stayed lit.",
+        )
+        pending, = paragraph_hold.held_sentences
+        pieces, passes = paragraph_hold.check_rewrite("The register [SRC:1] says the wait lasted 14 days", held=pending)
+        self.assertTrue(passes)
+        final = paragraph_hold.resolve({pending.sentence.position: pieces})
+        assert final is not None
+        self.assertEqual(final.report.checks["details"], hold.CheckCounts(1, 0, 1))
+        self.assertNotIn("14 days", final.text)
+
+    def test_report_counts_figures_past_the_entry_limit(self) -> None:
+        with patch.object(hold, "HOLD_ENTRY_LIMIT", 1):
+            paragraph_hold = self.finish_draft(
+                "The fictitious wait lasted 49 days [SRC:1]. The lamp flashed 76 times [SRC:1].",
+                "The fictitious register described the lantern.",
+            )
+            final = paragraph_hold.resolve()
+        assert final is not None
+        self.assertTrue(final.report.entries_truncated)
+        self.assertEqual(len(final.report.entries), 1)
+        self.assertEqual(final.report.tallies["details"]["unmatched_number"], 2)
+        self.assertEqual(final.report.tallies["details"]["sentences_number"], 2)
+
+    def test_unmatched_names_and_number_words_are_counted_without_holding_the_sentence(self) -> None:
+        first, second = "Rowan Finch", "Sorrel Quay"
+        draft = f"The fictitious clerk saw {first} and {second} with three lanterns"
+        paragraph_hold = self.finish_draft(
+            f"{draft} [SRC:1].", "The fictitious register describes the lanterns.",
+        )
+        self.assertEqual(paragraph_hold.held_sentences, ())
+        final = paragraph_hold.resolve()
+        assert final is not None
+        self.assertEqual(final.end, "complete")
+        self.assertIn(draft, final.text)
+        self.assertEqual(final.report.checks["details"], hold.CheckCounts(0, 0, 0))
+        self.assertEqual({word: count for word, count in final.report.tallies["details"].items() if count}, {
+            "names_read": 2, "names_unmatched": 2, "sentences_unmatched_name": 1,
+            "number_words_read": 1, "number_words_passages_lack": 1, "number_words_all_sources_lack": 1,
+        })
+        for name in (first, second):
+            self.assertNotIn(name, repr(final))
 
 
 class FreeCitationHold(unittest.TestCase):
@@ -108,7 +272,7 @@ class FreeCitationHold(unittest.TestCase):
     ) -> tuple[hold.ParagraphHold[object], tuple[hold.Release, ...]]:
         finder = self.find_citations if finder is None else finder
         paragraph_hold = hold.ParagraphHold[object](
-            hits, **citation_inputs(kinds.read_user_details(question), finder=finder, messages=(question,) if question else ()),
+            hits, **citation_inputs(finder=finder, messages=(question,) if question else ()),
         )
         reader = citation.TagReader(hits)
         releases = [release for part in drafts for release in paragraph_hold.feed(reader.feed(part))]
@@ -240,9 +404,12 @@ class FreeCitationHold(unittest.TestCase):
 
     def test_a_rewrite_that_completes_a_citation_beside_its_neighbour_is_removed(self) -> None:
         passage = "The fictitious court granted leave."
+        question = "I filed 12 documents for the fictitious matter."
         base = fictitious_hit()
         hit = replace(base, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
-        paragraph_hold = hold.ParagraphHold[object]((hit,), **citation_inputs(hits=((hit, ()),)))
+        paragraph_hold = hold.ParagraphHold[object](
+            (hit,), **citation_inputs(messages=(question,), hits=((hit, ()),)),
+        )
         reader = citation.TagReader((hit,))
         paragraph_hold.feed(reader.feed("The court applied Fed. R. Civ. P. [12] [SRC:1].") + reader.finish())
         paragraph_hold.finish()
@@ -719,7 +886,7 @@ class ParagraphHold(unittest.TestCase):
 
     def test_the_users_abbreviated_date_passes_whole_as_one_sentence(self) -> None:
         answer = "The hearing was Jan. 3."
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(kinds.read_user_details(answer)))
+        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(answer,)))
         self.assertEqual(self.feed(answer), ())
         (release,) = self.finish()
         self.assertEqual(release.text, answer)
@@ -731,7 +898,7 @@ class ParagraphHold(unittest.TestCase):
         figure = "14 days"
         fact = f"I waited {figure} and paid $750."
         repeated = f"The delay was {figure}.\n\n"
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(kinds.read_user_details(f"I waited {figure}.")))
+        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(f"I waited {figure}.",)))
         self.assertEqual(self.feed(fact + "\n\n" + repeated), ())
         (pending,) = self.hold.held_sentences
         start = fact.index(figure)
@@ -779,7 +946,7 @@ class ParagraphHold(unittest.TestCase):
         for label, text, expected in cases:
             with self.subTest(case=label):
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, **citation_inputs(kinds.read_user_details(question)))
+                self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(question,)))
                 self.assertEqual(self.feed(original), ())
                 self.assertEqual(self.finish(), ())
                 (pending,) = self.hold.held_sentences
@@ -802,7 +969,7 @@ class ParagraphHold(unittest.TestCase):
 
     def test_an_untagged_user_fact_rewrite_cannot_save_an_answer_with_only_failed_source_claims(self) -> None:
         question = "I waited 14 days."
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(kinds.read_user_details(question)))
+        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(question,)))
         self.assertEqual(self.feed("The ledger was missing [SRC:9].\n\nI waited 14 days and paid $719."), ())
         self.assertEqual(self.finish(), ())
         claim, fact = self.hold.held_sentences
@@ -820,7 +987,7 @@ class ParagraphHold(unittest.TestCase):
         ))
 
     def test_a_trip_keeps_released_removals_and_drops_the_unreleased_paragraph(self) -> None:
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(kinds.read_user_details("I waited 14 days.")))
+        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=("I waited 14 days.",)))
         (first,) = self.feed("Supported [SRC:1].\n\n")
         (second,) = self.feed("The log had 19 entries. I waited 14 days and paid $750.\n\n")
         self.assertEqual(second.text, f"{notice.REMOVAL_NOTICE} {notice.VERIFYING_PLACEHOLDER}\n\n")
@@ -866,7 +1033,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(source=source):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs(kinds.read_user_details(question)))
+                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs(messages=(question,)))
                 (first,) = self.feed(opening)
                 self.assertEqual(self.feed(source), ())
                 (release,) = self.finish()
@@ -887,8 +1054,8 @@ class ParagraphHold(unittest.TestCase):
 
     def test_tagged_rewrite_must_preserve_the_held_sentences_quotation_boundary(self) -> None:
         finder = Mock(wraps=empty_citation_finder)
-        details = kinds.read_user_details("I waited 14 days. The watch ended.")
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(details, finder=finder))
+        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=("I waited 14 days. The watch ended.",), finder=finder))
+        finder.reset_mock()
         self.feed('After 14 days the note said “The lantern broke.\nThe watch ended.”')
         self.finish()
         (held,) = self.hold.held_sentences
@@ -904,7 +1071,7 @@ class ParagraphHold(unittest.TestCase):
 
     def test_a_rewrite_inside_an_open_quotation_reads_the_untagged_part_as_quoted(self) -> None:
         stated = "The watch ended."
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(kinds.read_user_details(stated)))
+        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(stated,)))
         self.feed('The note said “The watch ended.\nThe next line [SRC:9].\nThe watch ended.”')
         self.finish()
         (held,) = self.hold.held_sentences
@@ -917,7 +1084,7 @@ class ParagraphHold(unittest.TestCase):
                 self.assertEqual(self.hold.check_rewrite(text, held=held)[1], passes)
 
     def test_untagged_user_fact_rewrite_keeps_the_closing_quote(self) -> None:
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(kinds.read_user_details("The watch ended.")))
+        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=("The watch ended.",)))
         self.feed('The note began “The watch ended.\nThe watch ended” and I paid $719. That might help.')
         self.finish()
         (held,) = self.hold.held_sentences
@@ -941,7 +1108,7 @@ class ParagraphHold(unittest.TestCase):
         figure = "14 days"
         fact = f"The sign 🪧 confirms {figure}."
         question = f"The log says {figure}."
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(kinds.read_user_details(question)))
+        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(question,)))
         source = f"The passage agrees {self.full}."
         rewritten_source = f"The next passage agrees {self.short}."
         placeholder, removed = notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE

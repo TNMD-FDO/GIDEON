@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from regenerate_render_fixtures import fixture_lockfile_courts
+from regenerate_render_fixtures import fixture_lockfile_inputs
 from test_turn_legs import FIXTURES, turn_fixture
 
 from gideon.extraction import extract
@@ -33,7 +33,7 @@ _FIRST_LOCKFILE = "corpus-2099-01-01"
 _SECOND_LOCKFILE = "corpus-2099-01-02"
 _MISSING_LOCKFILE = "corpus-2099-01-03"
 _COURTS = """{
-  "format": 1,
+  "format": 2,
   "courts": {
     "top": {"level": "scotus", "circuit": null, "state": null,
       "name": "Supreme Court of the United States"},
@@ -67,8 +67,8 @@ _COURTS = """{
       "name": "  Ninth   CIR  "}
   },
   "lockfiles": {
-    "corpus-2099-01-01": ["ca6", "ord", "top"],
-    "corpus-2099-01-02": ["ca9", "tnmd"]
+    "corpus-2099-01-01": {"courts": ["ca6", "ord", "top"], "case_law_date": "2098-12-31"},
+    "corpus-2099-01-02": {"courts": ["ca9", "tnmd"], "case_law_date": "2099-01-01"}
   }
 }"""
 
@@ -107,14 +107,13 @@ class TurnScopeTests(unittest.TestCase):
 
     def test_strict_reader_refusals_name_faults_without_quoting_values(self) -> None:
         for old, new, fault in (
-            ('"format": 1', '"format": true', "format"),
-            ('"format": 1', '"format": 1.0', "format"),
-            ('"format": 1', '"format": 2', "format"),
-            ('"format": 1', '"sentinel": 1', "file keys"),
-            ('"format": 1', '"format": 1, "sentinel": null', "file keys"),
-            ('"format": 1', '"sentinel": 1, "sentinel": 1', "duplicate JSON key"),
-            ('"format": 1', '"format": NaN', "JSON constant"),
-            ('"format": 1', '"format": "sentinel', "JSON"),
+            ('"format": 2', '"format": true', "format"),
+            ('"format": 2', '"format": 2.0', "format"),
+            ('"format": 2', '"sentinel": 2', "file keys"),
+            ('"format": 2', '"format": 2, "sentinel": null', "file keys"),
+            ('"format": 2', '"sentinel": 2, "sentinel": 2', "duplicate JSON key"),
+            ('"format": 2', '"format": NaN', "JSON constant"),
+            ('"format": 2', '"format": "sentinel', "JSON"),
             ('"name": "District Court, D. Oregon"', '"sentinel": "example"', "court keys"),
             ('"level": "district"', '"level": "sentinel"', "court level"),
             ('"name": "District Court, D. Oregon"', '"name": " "', "court name"),
@@ -125,11 +124,39 @@ class TurnScopeTests(unittest.TestCase):
             ('["ca6", "ord", "top"]', '"sentinel"', "lockfile court list"),
             ('["ca6", "ord", "top"]', '["sentinel court id"]', "lockfile court id"),
             ('["ca6", "ord", "top"]', '["ord", "ca6"]', "unsorted lockfile court list"),
+            ('["ca6", "ord", "top"]', '["sentinel"]', "unknown lockfile court id"),
         ):
             with self.subTest(fault=fault, new=new):
                 with self.assertRaisesRegex(CourtFileError, fault) as caught:
                     self.read(_COURTS.replace(old, new, 1))
                 self.assertNotIn("sentinel", str(caught.exception))
+
+    def test_reader_refuses_format_one(self) -> None:
+        document = json.loads(_COURTS)
+        document["format"] = 1
+        document["lockfiles"] = {label: entry["courts"] for label, entry in document["lockfiles"].items()}
+        with self.assertRaisesRegex(CourtFileError, "^invalid court file format$"):
+            self.read(json.dumps(document))
+
+    def test_reader_refuses_malformed_case_law_dates(self) -> None:
+        document = json.loads(_COURTS)
+        for value in (None, "sentinel", "2099-02-29", "20991231", "2099-W52-1", "2099-12-31T00:00:00"):
+            with self.subTest(value=value):
+                document["lockfiles"][_FIRST_LOCKFILE]["case_law_date"] = value
+                with self.assertRaisesRegex(CourtFileError, "^invalid lockfile case law date$"):
+                    self.read(json.dumps(document))
+
+    def test_reader_requires_exact_lockfile_entry_keys(self) -> None:
+        document = json.loads(_COURTS)
+        entry = document["lockfiles"][_FIRST_LOCKFILE]
+        for invalid in (
+            entry["courts"], {"courts": entry["courts"]}, {"case_law_date": entry["case_law_date"]},
+            {**entry, "sentinel": None},
+        ):
+            with self.subTest(entry=invalid):
+                document["lockfiles"][_FIRST_LOCKFILE] = invalid
+                with self.assertRaisesRegex(CourtFileError, "^invalid lockfile keys$"):
+                    self.read(json.dumps(document))
 
     def test_reader_refuses_wrong_containers_and_unreadable_files(self) -> None:
         for key in ("courts", "lockfiles"):
@@ -286,6 +313,48 @@ class TurnScopeTests(unittest.TestCase):
             self.file.resolve(named, (_FIRST_LOCKFILE, _MISSING_LOCKFILE))
         self.assertNotIn(_MISSING_LOCKFILE, str(caught.exception))
 
+    def test_searched_corpus_uses_the_pinned_union_in_display_order(self) -> None:
+        fixture = turn_fixture("courts.json")
+        court_file = read_court_file(FIXTURES / "courts.json")
+        first, second = fixture["lockfiles"]
+        expected_names = tuple(
+            fixture["courts"][court_id]["name"]
+            for court_id in ("scotus", "ca8", "ca11", "alnd", "fx-sup-al")
+        )
+        expected_date = fixture["lockfiles"][second]["case_law_date"]
+        self.assertLess(expected_date, fixture["lockfiles"][first]["case_law_date"])
+        for labels in ((first, second), (second, first)):
+            with self.subTest(labels=labels):
+                corpus = court_file.searched_corpus(iter(labels), None)
+                self.assertEqual(corpus.court_names, expected_names)
+                self.assertEqual(corpus.case_law_date, expected_date)
+                for name in expected_names:
+                    self.assertNotIn(name, repr(corpus))
+                self.assertNotIn(expected_date, repr(corpus))
+
+    def test_searched_corpus_intersects_the_stated_scope_and_keeps_the_earliest_date(self) -> None:
+        fixture = turn_fixture("courts.json")
+        court_file = read_court_file(FIXTURES / "courts.json")
+        first, second = fixture["lockfiles"]
+        labels = (first, second)
+        stated_scope = court_file.resolve(court_file.match("First Circuit", ()), labels)
+        assert stated_scope is not None
+        corpus = court_file.searched_corpus(labels, stated_scope)
+        self.assertEqual(corpus.court_names, (fixture["courts"]["scotus"]["name"],))
+        self.assertEqual(corpus.case_law_date, fixture["lockfiles"][second]["case_law_date"])
+
+    def test_searched_corpus_allows_an_empty_scope_intersection(self) -> None:
+        labels = (_SECOND_LOCKFILE,)
+        stated_scope = self.file.resolve((NamedCourt("tenn", 0, 1),), labels)
+        assert stated_scope is not None
+        corpus = self.file.searched_corpus(labels, stated_scope)
+        self.assertEqual(corpus.court_names, ())
+        self.assertEqual(corpus.case_law_date, json.loads(_COURTS)["lockfiles"][_SECOND_LOCKFILE]["case_law_date"])
+
+    def test_searched_corpus_refuses_a_missing_label_without_a_scope(self) -> None:
+        with self.assertRaisesRegex(LockfileOutsideRelease, "^pinned lockfile is absent from the court file$"):
+            self.file.searched_corpus((_FIRST_LOCKFILE, _MISSING_LOCKFILE), None)
+
 
 class CommittedCourtForms(unittest.TestCase):
     court_map: CourtMap
@@ -298,10 +367,10 @@ class CommittedCourtForms(unittest.TestCase):
         loaded = load_court_map(path)
         assert loaded.ok and loaded.court_map is not None, render_errors(loaded.errors)
         cls.court_map = loaded.court_map
-        cls.lockfile_courts = fixture_lockfile_courts()
+        cls.lockfile_courts, case_law_dates = fixture_lockfile_inputs()
         directory = cls.enterClassContext(tempfile.TemporaryDirectory())
         rendered = Path(directory) / "courts.json"
-        rendered.write_text(api_courts_text(cls.court_map, cls.lockfile_courts), encoding="utf-8")
+        rendered.write_text(api_courts_text(cls.court_map, cls.lockfile_courts, case_law_dates), encoding="utf-8")
         cls.file = read_court_file(rendered)
 
     def test_all_committed_circuits_have_abbreviated_citation_forms(self) -> None:

@@ -119,7 +119,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "4e7ab22f21132879c389ba4cca7cd641efc989bf67eeb59fb875bf9f82d6cc59"
+    sha256: "dc89fea8d6f6f3691a7412d19c8d3028d3b63fd6520beefeff38861a018c255b"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":
@@ -128,7 +128,7 @@ files:
     owners:
       - "gideon-api"
   "gideon-api/courts.json":
-    sha256: "679640a372c8b02fdba444905475d067c1c5d658a8158e1316ee7956d2922202"
+    sha256: "c68df3d563d8779456110fd08fdd4a276da5ae2071b9d903dc8ac0d958593fdc"
     mode: "0644"
     owners:
       - "gideon-api"

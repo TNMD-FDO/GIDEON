@@ -4,10 +4,12 @@ import ast
 import sys
 import unittest
 from pathlib import Path
+from typing import Literal
 
 from test_host_import_boundary import absolute_targets
 
 from gideon.turn import notice
+from gideon.turn.scope import SearchedCorpus
 
 
 def assert_no_green_state(case: unittest.TestCase, text: str) -> None:
@@ -23,82 +25,84 @@ class TurnNotice(unittest.TestCase):
         self.assertNotRegex(text, r"(?<!\d)(?:\+?1[ .-]?)?(?:\(\d{3}\)[ .-]?|\d{3}[ .-]?)?\d{3}[ .-]?\d{4}(?!\d)")
         assert_no_green_state(self, text)
 
-    def test_notice_paragraphs_follow_the_supplied_labels_and_courts(self) -> None:
-        for lockfiles, courts, expected in (
-            (
-                ("corpus-2099-01-01",), (),
-                "Legal found nothing in GIDEON's corpus that supports an answer to this question.\n\n"
-                "Searched: case law as of corpus-2099-01-01.\n\n"
-                "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here.",
-            ),
-            (
-                ("corpus-2099-01-02", "corpus-2099-01-01"), (),
-                "Legal found nothing in GIDEON's corpus that supports an answer to this question.\n\n"
-                "Searched: case law as of corpus-2099-01-02, corpus-2099-01-01.\n\n"
-                "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here.",
-            ),
-            (
-                ("corpus-2099-01-01",), ("Western Court of Example",),
-                "Legal found nothing in GIDEON's corpus that supports an answer to this question.\n\n"
-                "Searched: case law as of corpus-2099-01-01.\n\n"
-                "The court you named, Western Court of Example, is outside GIDEON's corpus.\n\n"
-                "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here.",
-            ),
-            (
-                ("corpus-2099-01-01",), ("Western Court of Example", "Eastern Court of Example"),
-                "Legal found nothing in GIDEON's corpus that supports an answer to this question.\n\n"
-                "Searched: case law as of corpus-2099-01-01.\n\n"
-                "The court you named, Western Court of Example, is outside GIDEON's corpus.\n\n"
-                "The court you named, Eastern Court of Example, is outside GIDEON's corpus.\n\n"
-                "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here.",
-            ),
-        ):
-            with self.subTest(lockfiles=lockfiles, courts=courts):
-                text = notice.abstention_notice(lockfiles, courts)
-                self.assertEqual(text, expected)
+    def test_searched_sentence_lists_one_two_and_three_courts(self) -> None:
+        names = ("Western Court of Example", "Eastern Court of Example", "Southern Court of Example")
+        for count, courts in enumerate((
+            "Western Court of Example",
+            "Western Court of Example and Eastern Court of Example",
+            "Western Court of Example, Eastern Court of Example, and Southern Court of Example",
+        ), 1):
+            with self.subTest(count=count):
+                text = notice.searched_sentence(names[:count], "2099-09-07")
+                self.assertEqual(text, f"Searched: {courts}, case law as of September 7, 2099.")
                 self._assert_notice_constraints(text)
 
-    def test_empty_result_paragraphs_follow_the_supplied_labels_and_courts(self) -> None:
-        for lockfiles, courts, expected in (
+    def test_case_law_date_spells_out_all_twelve_months(self) -> None:
+        for month, expected in enumerate((
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December",
+        ), 1):
+            with self.subTest(month=month):
+                self.assertEqual(notice.render_case_law_date(f"2099-{month:02d}-07"), f"{expected} 7, 2099")
+
+    def test_searched_sentence_refuses_an_empty_court_list(self) -> None:
+        with self.assertRaisesRegex(ValueError, "^at least one searched court is required$"):
+            notice.searched_sentence((), "2099-09-07")
+
+    def test_closing_block_paragraphs_for_every_displayed_form(self) -> None:
+        corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
+        searched = "Searched: Western Court of Example, case law as of September 7, 2099."
+        bounded = searched + " This answer is built from the top-ranked passages and is not a complete list."
+        labels = ("corpus-2099-09-30", "corpus-2099-09-20")
+        footer = (
+            "Quotes and pincites verified against GIDEON's corpus text (corpus-2099-09-30, corpus-2099-09-20). "
+            "Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — "
+            "not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. "
+            "GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
+        )
+        thin = "Support for this answer is thin: Legal found few passages that met its bar. Treat it as a starting point."
+        choices: tuple[tuple[Literal["scope", "every_instance"] | None, str], ...] = (
+            (None, ""),
+            ("scope", " Not finding a holding here is not evidence that none exists."),
+            ("every_instance", " A case missing from this answer is not evidence that no such case exists."),
+        )
+        for checked in (False, True):
+            for support_level in ("ok", "thin"):
+                for choice, sentence in choices:
+                    with self.subTest(checked=checked, support_level=support_level, choice=choice):
+                        paragraphs: tuple[str, ...]
+                        if checked:
+                            reach_and_footer = (bounded + sentence, footer)
+                            paragraphs = (thin, *reach_and_footer) if support_level == "thin" else reach_and_footer
+                        else:
+                            paragraphs = (searched,)
+                        text = notice.closing_block(
+                            corpus, labels, checked_text=checked, support_level=support_level, closing_sentence=choice,
+                        )
+                        self.assertEqual(text, "\n\n".join(paragraphs))
+                        self._assert_notice_constraints(text)
+
+    def test_abstention_and_empty_result_paragraphs_with_and_without_searched_courts(self) -> None:
+        names = ("Northern Court of Example", "Southern Court of Example")
+        searched = "Searched: Northern Court of Example and Southern Court of Example, case law as of September 7, 2099."
+        outside = ("Western Court of Example", "Eastern Court of Example")
+        outside_paragraphs = tuple(f"The court you named, {name}, is outside GIDEON's corpus." for name in outside)
+        for render, opening, closing in (
             (
-                ("corpus-2099-01-01",), (),
-                "Legal found no holding on this in GIDEON's corpus.\n\n"
-                "Searched: case law as of corpus-2099-01-01.\n\n"
-                "Not finding a holding here is not evidence that none exists.",
+                notice.abstention_notice, "Legal found nothing in GIDEON's corpus that supports an answer to this question.",
+                "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here.",
             ),
             (
-                ("corpus-2099-01-02", "corpus-2099-01-01"), (),
-                "Legal found no holding on this in GIDEON's corpus.\n\n"
-                "Searched: case law as of corpus-2099-01-02, corpus-2099-01-01.\n\n"
-                "Not finding a holding here is not evidence that none exists.",
-            ),
-            (
-                ("corpus-2099-01-01",), ("Western Court of Example",),
-                "Legal found no holding on this in GIDEON's corpus.\n\n"
-                "Searched: case law as of corpus-2099-01-01.\n\n"
-                "The court you named, Western Court of Example, is outside GIDEON's corpus.\n\n"
-                "Not finding a holding here is not evidence that none exists.",
-            ),
-            (
-                ("corpus-2099-01-01",), ("Western Court of Example", "Eastern Court of Example"),
-                "Legal found no holding on this in GIDEON's corpus.\n\n"
-                "Searched: case law as of corpus-2099-01-01.\n\n"
-                "The court you named, Western Court of Example, is outside GIDEON's corpus.\n\n"
-                "The court you named, Eastern Court of Example, is outside GIDEON's corpus.\n\n"
+                notice.empty_result, "Legal found no holding on this in GIDEON's corpus.",
                 "Not finding a holding here is not evidence that none exists.",
             ),
         ):
-            with self.subTest(lockfiles=lockfiles, courts=courts):
-                text = notice.empty_result(lockfiles, courts)
-                self.assertEqual(text, expected)
-                self._assert_notice_constraints(text)
-
-    def test_notice_requires_a_lockfile_label(self) -> None:
-        for builder in (notice.abstention_notice, notice.empty_result):
-            with self.subTest(builder=builder.__name__), self.assertRaisesRegex(
-                ValueError, "at least one lockfile is required",
-            ):
-                builder((), ())
+            for courts, search_paragraphs in ((names, (searched,)), ((), ())):
+                for named, warnings in (((), ()), (outside, outside_paragraphs)):
+                    with self.subTest(render=render.__name__, courts=courts, named=named):
+                        text = render(SearchedCorpus(courts, "2099-09-07"), named)
+                        self.assertEqual(text, "\n\n".join((opening, *search_paragraphs, *warnings, closing)))
+                        self._assert_notice_constraints(text)
 
     def test_fixed_hold_texts(self) -> None:
         for text, expected in (

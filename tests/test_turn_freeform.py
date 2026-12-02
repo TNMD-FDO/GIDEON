@@ -9,6 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date
+from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from threading import Barrier
@@ -17,6 +18,7 @@ from unittest.mock import Mock
 
 from gideon.casecite.found import CiteForm, CiteKind
 from gideon.turn import citation, freeform, history, hold, quotes
+from gideon.turn.details import DateValue, DetailValue, NumberValue
 from gideon.turn.kinds import read_user_details
 from gideon.turn.objects import (
     CitationReading,
@@ -168,7 +170,7 @@ class FreeformRule(unittest.TestCase):
 
     def test_freeform_imports_only_the_standard_library_and_shared_turn_readers(self) -> None:
         source = Path(freeform.__file__).read_text(encoding="utf-8")
-        shared = {"citation", "history", "kinds", "notice", "plan", "quotes"}
+        shared = {"citation", "details", "history", "kinds", "notice", "plan", "quotes"}
         allowed = {f"gideon.turn.{module}" for module in shared} | {
             "gideon.extraction.contract", "gideon.extraction.grammar",
         }
@@ -183,6 +185,121 @@ class FreeformRule(unittest.TestCase):
             for module in modules:
                 with self.subTest(module=module):
                     self.assertTrue(module in allowed or module.partition(".")[0] in sys.stdlib_module_names)
+
+
+class SourceCitationSpans(unittest.TestCase):
+    def assert_source_values(
+        self, text: str, findings: tuple[CitationReading, ...], values: tuple[DetailValue, ...],
+    ) -> None:
+        hit, = _hits({"1": text}).values()
+        evidence = freeform.build_citation_evidence(
+            ((text, findings),), read_user_details(text), hits=((hit, ()),), passage_findings={hit.number: findings},
+        ).detail_evidence
+        self.assertEqual(evidence.passages[hit.number], frozenset(values))
+        self.assertEqual(evidence.user_values, frozenset(values))
+
+    def test_case_forms_widen_over_pages_and_stop_before_parentheticals_or_units(self) -> None:
+        reporter = "999 F.3d 246"
+        short = "Osprey, 999 F.3d at 290"
+        identity = "Id. at 310"
+        supra = "Osprey, supra, at 320"
+        reference = "Osprey at 330"
+        days = (NumberValue(Decimal(14), "day"),)
+        years = (NumberValue(Decimal(10), "year"), NumberValue(Decimal(15), "year"))
+        cases: tuple[tuple[CiteForm, str, str, str, str | None, tuple[DetailValue, ...]], ...] = (
+            ("full", reporter, f"{reporter}, 398–400 (D. Del. 2097) and continued", f"{reporter}, 398–400", None,
+             (NumberValue(Decimal(2097)), DateValue(year="2097"))),
+            ("full", reporter, f"{reporter}, 398–400 for the fictitious rule", f"{reporter}, 398–400", None, ()),
+            ("full", reporter, f"{reporter}, 14 days remained", reporter, None, days),
+            ("full", reporter, f"{reporter}, 14 days remained", reporter, "14", days),
+            ("full", reporter, f"{reporter}, 14days remained", reporter, "14", days),
+            ("full", reporter, f"{reporter}, 14-day delay followed", reporter, "14", days),
+            ("full", reporter, f"{reporter}, 398, 14 days remained", f"{reporter}, 398", None, days),
+            ("full", reporter, f"{reporter}, 10–15 years remained", reporter, None, years),
+            ("short", short, f"{short}–92", f"{short}–92", None, ()),
+            ("id", identity, f"{identity}, 312", f"{identity}, 312", None, ()),
+            ("supra", supra, f"{supra}–22", f"{supra}–22", None, ()),
+            ("reference", reference, f"{reference}, 332", f"{reference}, 332", None, ()),
+        )
+        for form, typed, tail, excluded, reported_pin, values in cases:
+            text = f"See {tail}."
+            with self.subTest(text=text, reported_pin=reported_pin):
+                start = text.index(typed)
+                finding = CitationReading(start, start + len(typed), form, "case", None, reported_pin)
+                self.assertEqual(freeform.citation_spans(text, (finding,)), ((start, start + len(excluded)),))
+                self.assert_source_values(text, (finding,), values)
+
+    def test_reads_name_and_pin_references_without_finder_findings(self) -> None:
+        cite = "*Osprey* at 250–52"
+        text = f"See {cite}; Monday at 5 and the fictitious lantern at 7 km."
+        start = text.index(cite)
+        self.assertEqual(freeform.citation_spans(text, ()), ((start, start + len(cite)),))
+        self.assert_source_values(text, (), (NumberValue(Decimal(5)), NumberValue(Decimal(7), "kilometer")))
+
+    def test_evidence_values_come_from_outside_citations_in_each_source(self) -> None:
+        reporter, journal = "999 F.3d 246", "123 Fictional L. Rev. 456"
+        passage = (
+            f"See {reporter}, 398–400 (D. Del. 2097); Id. at 250; *Osprey* at 252; "
+            "the fictitious permit under Rule 987 lasted fourteen days."
+        )
+        question = (
+            f"See {reporter}, 31 months remained under Rule 876. "
+            f"See also {journal} and *Osprey* at 253."
+        )
+        user_details = read_user_details(question)
+        hit, other = _hits({"1": passage, "2": "The fictitious light flashed three times."}).values()
+        case_forms: tuple[tuple[str, CiteForm], ...] = ((reporter, "full"), ("Id. at 250", "id"))
+        user_cites: tuple[tuple[str, CiteKind, str | None], ...] = ((reporter, "case", "31"), (journal, "journal", None))
+        passage_findings = tuple(
+            CitationReading(passage.index(fragment), passage.index(fragment) + len(fragment), form, "case", None, None)
+            for fragment, form in case_forms
+        )
+        user_findings = tuple(
+            CitationReading(question.index(fragment), question.index(fragment) + len(fragment), "full", kind, None, pin)
+            for fragment, kind, pin in user_cites
+        )
+
+        evidence = freeform.build_citation_evidence(
+            ((question, user_findings),), user_details, hits=((hit, ()), (other, ())),
+            passage_findings={hit.number: passage_findings},
+        )
+
+        self.assertEqual(evidence.detail_evidence.passages, {
+            hit.number: frozenset({NumberValue(Decimal(2097)), DateValue(year="2097"), NumberValue(Decimal(14), "day")}),
+            other.number: frozenset({NumberValue(Decimal(3))}),
+        })
+        self.assertEqual(evidence.detail_evidence.user_values, frozenset({NumberValue(Decimal(31), "month")}))
+        self.assertEqual(evidence.user_details, replace(user_details, values=evidence.detail_evidence.user_values))
+        self.assertIs(evidence.user_details.values, evidence.detail_evidence.user_values)
+
+    def test_only_shown_record_fields_supply_values_and_folded_names(self) -> None:
+        first = replace(
+            fictitious_hit(), case_name="Fictitious  Beacon 417 v. Quay", court_form="11th Cir.",
+            section_type="footnote", footnote_label="268", section_author="Unshown Judge 493",
+            docket="No. 98-9187", reporter_cites=("999 F.3d 8237",), decided_date=date(2097, 4, 23),
+            risk=citation.RiskSignal("negative", "pattern", "overruled", "none", "Unshown Fictitious 712", None, 2099),
+        )
+        second = replace(
+            first, number=2, case_name=None, court_form=None, decided_date=None, risk=None,
+            section_type="dissent", footnote_label="313", section_author="Judge Rowan 727",
+        )
+        third = replace(
+            second, number=3, section_type="footnote", footnote_label="291 " + "x" * citation.FOOTNOTE_LABEL_LIMIT,
+        )
+        evidence = freeform.build_citation_evidence((), read_user_details(""), hits=((first, ()), (second, ()), (third, ())))
+
+        self.assertEqual(evidence.detail_evidence.passages, {})
+        records = evidence.detail_evidence.records
+        self.assertEqual(records[1].values, {
+            DateValue("2097", 4, 23), DateValue(year="2099"),
+            *(NumberValue(Decimal(value)) for value in (417, 11, 268)),
+        })
+        self.assertEqual(records[1].names, {"fictitious beacon 417 v. quay", "11th cir."})
+        self.assertEqual(records[2].values, {NumberValue(Decimal(727))})
+        self.assertEqual(records[2].names, {"judge rowan 727"})
+        self.assertEqual(records[3].values, frozenset())
+        self.assertEqual(records[3].names, frozenset())
+
 
 try:
     importlib.import_module("eyecite")
@@ -274,5 +391,5 @@ class EyeciteFreeformFixture(unittest.TestCase):
         ))
 
         self.assertEqual(evidence.user_forms, frozenset({(cite.casefold(), page_run)}))
-        self.assertIs(evidence.user_details, details)
+        self.assertEqual(evidence.user_details, replace(details, values=evidence.detail_evidence.user_values))
         self.assertEqual(evidence.nested_cases, (freeform.NestedCase("quay v. osprey", "quay"),))

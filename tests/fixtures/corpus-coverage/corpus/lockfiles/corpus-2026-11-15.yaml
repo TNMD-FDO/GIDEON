@@ -1,0 +1,34 @@
+# Written by the corpus cut command; edit mirror_url alone.
+schema: 1
+label: corpus-2026-11-15
+pipeline: 0.0.0
+cut_at: '2026-11-15T01:02:03Z'
+reason: quarterly
+sources:
+  caselaw:
+    snapshot_date: '2026-10-21'
+    base_url: https://coverage.example.invalid/caselaw/
+    mirror_url: null
+    sidecar_sha256: 078c7be785cace0ebc98a5dfd0710c0aae6e73bbc9b05749886e88efef9ab4f9
+    files: 1
+    bytes: 42
+    index:
+    - name: listing.xml
+      url: https://coverage.example.invalid/caselaw/listing.xml
+      sha256: 6c3af126d57ee341b3d9f92ea300b36f32c3a0aa360a089568d4f89339422e21
+      size: 49
+    courts:
+    - ca6
+    - scotus
+  treatment:
+    snapshot_date: '2026-10-20'
+    base_url: https://coverage.example.invalid/treatment/example.html
+    mirror_url: null
+    sidecar_sha256: 65984e9854e5f9535fdab9a42860ff339ded45c51eedc555054bc208560706a7
+    files: 1
+    bytes: 37
+    index:
+    - name: example.html
+      url: https://coverage.example.invalid/treatment/example.html
+      sha256: f609bbeb19777c9694dbfc10b15b09156495abe0b394660aa9a6f9020178cb98
+      size: 37

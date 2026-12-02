@@ -253,12 +253,21 @@ async def read_citation_evidence(
             _check_deadline(deadline, "citations")
             found.append((text, _extraction_step("citations", finder, text)))
         passages = []
+        passage_findings = {}
         for hit in hits:
             _check_deadline(deadline, "citations")
-            cases = _extraction_step("citations", _cited_cases, hit.span.text, extractor) if hit.span is not None else ()
+            cases: tuple[freeform.CitedCase, ...] = ()
+            if hit.span is not None:
+                text = hit.span.text
+                cases = _extraction_step("citations", _cited_cases, text, extractor)
+                _check_deadline(deadline, "citations")
+                passage_findings[hit.number] = _extraction_step("citations", finder, text)
             passages.append((hit, cases))
         _check_deadline(deadline, "citations")
-        evidence = _extraction_step("citations", freeform.build_citation_evidence, found, user_details, hits=passages)
+        evidence = _extraction_step(
+            "citations", freeform.build_citation_evidence, found, user_details, hits=passages,
+            passage_findings=passage_findings,
+        )
         _check_deadline(deadline, "citations")
         return evidence
 
