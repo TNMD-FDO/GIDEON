@@ -24,6 +24,9 @@ from gideon.turn.citation import (
     TagReader,
     TagTally,
     TextPiece,
+    TextRun,
+    read_text_runs,
+    remove_bare_markers,
 )
 from gideon.turn.events import SentenceShown
 from gideon.turn.kinds import (
@@ -658,10 +661,10 @@ class HoldReport:
 
 
 class _Progress:
-    def __init__(self, release_unit: Literal["paragraph"]) -> None:
+    def __init__(self, release_unit: Literal["paragraph"], hits: Mapping[int, CitationHit]) -> None:
         self.release_unit = release_unit
         self.renderer = CitationRenderer()
-        self.tags = TagTally()
+        self.tags = TagTally({number: hit.chunk_id for number, hit in hits.items()})
         self.paragraphs = 0
         self.sentences = 0
         self.claims = 0
@@ -874,17 +877,31 @@ def _spliced_pieces(sentence: Sentence, rewrite: Sequence[Piece]) -> tuple[Piece
     return (TextPiece(leading), *pieces, TextPiece(trailing))
 
 
-def _spliced_text(
-    paragraphs: Iterable[_Paragraph], replacement: Callable[[CheckedSentence], str | None],
-) -> str:
+def _screened_text(pieces: Iterable[Piece]) -> str:
+    """Strip markers from the text runs and keep the tags as typed."""
+
     return "".join(
-        "".join(
-            checked.sentence.text if (splice := replacement(checked)) is None
-            else _replace_sentence(checked.sentence, splice)
-            for checked in paragraph.sentences
-        ) + paragraph.tail
-        for paragraph in paragraphs
+        remove_bare_markers(piece).text if isinstance(piece, TextRun) else piece.text
+        for piece in read_text_runs(pieces)
     )
+
+
+def _spliced_text(
+    paragraphs: Iterable[_Paragraph], replacement: Callable[[CheckedSentence], str | None], *, screened: bool,
+) -> str:
+    parts: list[str] = []
+    for paragraph in paragraphs:
+        for checked in paragraph.sentences:
+            sentence = checked.sentence
+            splice = replacement(checked)
+            if splice is not None:
+                parts.append(_replace_sentence(sentence, splice))
+            elif screened and checked.failure_end is None:
+                parts.append(_screened_text(sentence.pieces))
+            else:
+                parts.append(sentence.text)
+        parts.append(paragraph.tail)
+    return "".join(parts)
 
 
 def _render_sentence(
@@ -909,7 +926,8 @@ def _render_rewrite(
     for checked in rewrite.sentences:
         rendered, quotations = _render_sentence(checked.sentence, evidence, renderer)
         citations.extend(rendered.citations)
-        parts.append(_sentence_display(rendered, checked.kind, "sentence", checked.matched_spans, quotations))
+        matched = () if rendered.bare_markers_removed else checked.matched_spans
+        parts.append(_sentence_display(rendered, checked.kind, "sentence", matched, quotations))
     replacement = _joined(parts)
     spans = replacement.sentences
     if not spans:
@@ -942,7 +960,7 @@ class ParagraphHold[RefusalToken]:
         self._evidence = Evidence(
             MappingProxyType({hit.number: hit for hit in hits}), citation_evidence, finder,
         )
-        self._delivery = _Progress("paragraph")
+        self._delivery = _Progress("paragraph", self._evidence.hits)
         self._lines = _LineReader()
         self._leading = ""
         self._quote_open = False
@@ -1012,16 +1030,24 @@ class ParagraphHold[RefusalToken]:
             releases.extend(self._publish(whole=True))
         return tuple(releases)
 
-    def model_text(self, rewrites: Mapping[Position, str] | None = None) -> str:
-        """Read the finished model text, with proposed rewrites at their original positions."""
+    def model_text(self, rewrites: Mapping[Position, str] | None = None, *, screened: bool = False) -> str:
+        """Read the finished model text in its typed form or as prepared for the screen."""
 
         if self._state != "finished":
             raise ValueError("finish the hold before reading its model text")
         splices = {} if rewrites is None else rewrites
-        return _spliced_text(
-            self._paragraphs,
-            lambda checked: rewrite.strip() if (rewrite := splices.get(checked.sentence.position)) is not None else None,
-        )
+
+        def splice(checked: CheckedSentence) -> str | None:
+            rewrite = splices.get(checked.sentence.position)
+            if rewrite is None:
+                return None
+            if not screened:
+                return rewrite.strip()
+            # The rewrite is not yet checked, so its tags are read only to keep them out of the text runs.
+            reader = TagReader(())
+            return _screened_text(reader.feed(rewrite) + reader.finish()).strip()
+
+        return _spliced_text(self._paragraphs, splice, screened=screened)
 
     def check_rewrite(self, text: str, *, held: CheckedSentence) -> tuple[tuple[Piece, ...], bool]:
         """Read a held sentence's rewrite over the original evidence and report whether it passes the gate."""
@@ -1113,15 +1139,15 @@ class ParagraphHold[RefusalToken]:
             def splice(checked: CheckedSentence) -> str | None:
                 rewrite = replacements.get(checked.sentence.position)
                 if rewrite is not None:
-                    return "".join(piece.text for piece in rewrite.pieces).strip()
+                    return _screened_text(rewrite.pieces).strip()
                 return _notice_for(checked, REMOVAL_NOTICE)
 
-            displayed = _spliced_text(self._paragraphs, splice) if survives else NOTHING_SURVIVES_NOTICE
+            displayed = _spliced_text(self._paragraphs, splice, screened=True) if survives else NOTHING_SURVIVES_NOTICE
             self._refusal = self._screen(displayed)
             if self.refusal is not None:
                 return None
 
-        progress = _Progress(self._delivery.release_unit)
+        progress = _Progress(self._delivery.release_unit, self._evidence.hits)
         paragraphs: list[_Rendered] = []
         releases: list[Release] = []
         for paragraph in self._paragraphs:
@@ -1193,7 +1219,7 @@ class ParagraphHold[RefusalToken]:
         self._quote_open = False
         self._held.clear()
         self._checked_rewrites.clear()
-        progress = _Progress(self._delivery.release_unit)
+        progress = _Progress(self._delivery.release_unit, self._evidence.hits)
         prefix = _joined(self._render(paragraph, progress, ends={}) for paragraph in self._paragraphs)
         displayed_refusal = separator + refusal if has_shown_content(prefix) else refusal
         return HoldResult(
@@ -1247,8 +1273,12 @@ class ParagraphHold[RefusalToken]:
         if self._screen is not None:
             # A trip later shows the released paragraphs with removal notices in place,
             # so both forms of the released text must pass before either is shown.
-            placeholders = self._displayed + _spliced_text(pending, lambda checked: _notice_for(checked, VERIFYING_PLACEHOLDER))
-            removals = self._displayed_removed + _spliced_text(pending, lambda checked: _notice_for(checked, REMOVAL_NOTICE))
+            placeholders = self._displayed + _spliced_text(
+                pending, lambda checked: _notice_for(checked, VERIFYING_PLACEHOLDER), screened=True,
+            )
+            removals = self._displayed_removed + _spliced_text(
+                pending, lambda checked: _notice_for(checked, REMOVAL_NOTICE), screened=True,
+            )
             for form in dict.fromkeys((placeholders, removals)):
                 self._refusal = self._screen(form)
                 if self.refusal is not None:
@@ -1303,8 +1333,9 @@ class ParagraphHold[RefusalToken]:
                     if ends is None:
                         self._shown[sentence.position] = (rendered, quotations)
                 citations = rendered.citations
-                # User facts contain only TextPieces, which the renderer copies verbatim.
-                part = _sentence_display(rendered, checked.kind, shown, checked.matched_spans, quotations, reason=reason)
+                # User facts contain only TextPieces, copied verbatim unless a marker was cut.
+                matched = () if rendered.bare_markers_removed else checked.matched_spans
+                part = _sentence_display(rendered, checked.kind, shown, matched, quotations, reason=reason)
             progress.add(checked, shown=citations, end=end, kinds=(span.kind for span in part.sentences) if visible else ())
             parts.append(part)
         if not visible:

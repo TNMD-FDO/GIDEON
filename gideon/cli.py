@@ -589,15 +589,21 @@ def build_parser() -> argparse.ArgumentParser:
         "pair",
         help=(
             "pair two recorded judgments runs and report paired verdicts, "
-            "unjudged top-ten passages, and lost gold without writing"
+            "unjudged top-ten passages, and lost gold without writing, "
+            "with an optional verdict combining model and attorney grades"
         ),
         description=(
             "Pair two recorded judgments runs and report each metric's paired verdict beside each arm's "
-            "unjudged top-ten passages and lost gold. This command writes nothing."
+            "unjudged top-ten passages and lost gold. This command writes nothing. "
+            "Use --assessed to include a second verdict that combines model grades with the attorneys' grades."
         ),
     )
     eval_pair.add_argument("--run", required=True, metavar="<run id>", help="tested judgments run id")
     eval_pair.add_argument("--against", required=True, metavar="<run id>", help="comparand judgments run id")
+    eval_pair.add_argument(
+        "--assessed", metavar="<file>",
+        help="model assessor's grades file, used with the attorneys' grades for a second verdict",
+    )
     eval_pair.set_defaults(handler=_run_pair, command_path="eval pair")
     eval_candidates = eval_sub.add_parser(
         "candidates",

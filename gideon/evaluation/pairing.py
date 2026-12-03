@@ -2,8 +2,9 @@
 
 Each verdict pairs the rows with a defined value for its metric and uses the
 set's cluster ids. Each arm's mean uses all its own defined values. Reading
-code-computed metrics keeps assessor grades out of the comparison. The
-verdicts and the figures for check (2) never gate a run.
+code-computed metrics keeps assessor grades out of the comparison.
+``gideon/evaluation/pooled.py`` provides the reading that pools assessor grades.
+The verdicts and the figures for check (2) never gate a run.
 
 A row is scored for the hole counts when it defines Hole@10. A hole is a
 recorded top-ten coordinate that meets no primary judged passage for that
@@ -54,7 +55,7 @@ if TYPE_CHECKING:
     from gideon.evaluation.record import ComparandRun
 
 _RERUN_FIX: Final = "Run both judgments arms again from this checkout, then retry."
-_JUDGMENTS_FILE_FIX: Final = "Read from a checkout whose judgments file is the one the runs scored."
+JUDGMENTS_FILE_FIX: Final = "Read from a checkout whose judgments file is the one the runs scored."
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +115,7 @@ class ArmFigures:
 
 @dataclass(frozen=True, slots=True)
 class Reading:
-    """The set identity, both arms and their figures, and the decisions in metric order."""
+    """The paired figures and decisions, clusters by case, and holes by run and query."""
 
     eval_set_version: str
     set_digest: str
@@ -123,10 +124,12 @@ class Reading:
     verdicts: tuple[decision.PairedDecision, ...]
     tested_figures: ArmFigures
     comparand_figures: ArmFigures
+    clusters: Mapping[str, str]
+    holes_by_query: Mapping[str, Mapping[str, tuple[Coordinates, ...]]]
 
 
 @dataclass(frozen=True, slots=True)
-class _CheckedHoles:
+class CheckedHoles:
     """An arm's verified Hole@10 summary and holes for every scored query."""
 
     metric: MetricSummary
@@ -305,12 +308,21 @@ def _decode_arm(run: ComparandRun, facts: Mapping[str, object]) -> Arm | Problem
         first = next(iter(malformed.values()))
         return Problem(
             f"run {run.run_id} has malformed result rows (case id count {len(malformed)}). First finding is {first}.",
-            _JUDGMENTS_FILE_FIX,
+            JUDGMENTS_FILE_FIX,
         )
     return Arm(
         run.run_id, run.generation_id, run.stack, str(facts.get("definition")),
         ranked_sha256, config_hash, baseline, _override_keys(baseline, facts.get("turn_overrides")), rows,
     )
+
+
+def read_arm(run: ComparandRun) -> Arm | Problem:
+    """Check one recorded judgments run and decode its door facts and rows."""
+
+    problem = _check_run(run)
+    if problem is not None:
+        return problem
+    return _decode_arm(run, _door_facts(run))
 
 
 def _case_values(arm: Arm, metric: decision.DecisionMetric) -> dict[str, tuple[float, ...]]:
@@ -323,7 +335,19 @@ def _summarize(values: tuple[float, ...]) -> MetricSummary:
     return MetricSummary(mean_figure(values), len(values))
 
 
-def _checked_holes(arm: Arm, primary: Mapping[str, list[Coordinates]]) -> _CheckedHoles | Problem:
+def primary_passages(loaded: LoadedSet) -> dict[str, list[Coordinates]]:
+    """Collect the primary judged passage coordinates by query id."""
+
+    primary: dict[str, list[Coordinates]] = {}
+    for judgment in loaded.judgments:
+        if judgment.assessment == "primary":
+            primary.setdefault(judgment.query_id, []).append(coordinates(judgment))
+    return primary
+
+
+def checked_holes(arm: Arm, primary: Mapping[str, list[Coordinates]]) -> CheckedHoles | Problem:
+    """Recompute holes by query and hold each Hole@10 share to the record."""
+
     holes: dict[str, tuple[Coordinates, ...]] = {}
     shares: list[float] = []
     mismatches = 0
@@ -347,17 +371,17 @@ def _checked_holes(arm: Arm, primary: Mapping[str, list[Coordinates]]) -> _Check
         return Problem(
             f"run {arm.run_id} has a recomputed Hole@10 mismatch with recorded hole_at_10 "
             f"(case id count {mismatches})",
-            _JUDGMENTS_FILE_FIX,
+            JUDGMENTS_FILE_FIX,
         )
-    return _CheckedHoles(_summarize(tuple(shares)), holes)
+    return CheckedHoles(_summarize(tuple(shares)), holes)
 
 
 def _arm_figures(
     arm: Arm,
     other: Arm,
     values_by_metric: Mapping[str, Mapping[str, tuple[float, ...]]],
-    holes: _CheckedHoles,
-    other_holes: _CheckedHoles,
+    holes: CheckedHoles,
+    other_holes: CheckedHoles,
 ) -> ArmFigures:
     shared = holes.by_query.keys() & other_holes.by_query.keys()
     absent = 0
@@ -388,12 +412,17 @@ def _arm_figures(
     )
 
 
-def pair(loaded: LoadedSet, tested: ComparandRun, comparand: ComparandRun) -> Reading | Problem:
-    """Check the records in refusal order and compute both arms' figures and verdicts."""
+def pair(loaded: LoadedSet, tested: ComparandRun, comparand: ComparandRun, *, assessed: bool = False) -> Reading | Problem:
+    """Check the records in refusal order and compute both arms' figures and verdicts.
+
+    ``assessed`` carries the flag's placeholder into the checkout retry command.
+    """
 
     equal = same_run_problem(tested.run_id, comparand.run_id)
     if equal is not None:
         return equal
+    # Check both runs before comparing their set and definition. The arm reader
+    # also checks these facts for callers reading a run on its own.
     for run in (tested, comparand):
         problem = _check_run(run)
         if problem is not None:
@@ -406,7 +435,10 @@ def pair(loaded: LoadedSet, tested: ComparandRun, comparand: ComparandRun) -> Re
             "Pair two judgments runs over one eval-set version, running the older arm again.",
         )
     if tested_set != (loaded.version, loaded.digest):
-        retry = report.command(f"eval pair --run {quote(tested.run_id)} --against {quote(comparand.run_id)}")
+        path = f"eval pair --run {quote(tested.run_id)} --against {quote(comparand.run_id)}"
+        if assessed:
+            path += " --assessed <file>"
+        retry = report.command(path)
         return Problem(
             "the checkout's eval-set version or digest differs from the runs'",
             f"Run {retry} from a checkout at the runs' eval-set version with the same digest.",
@@ -418,10 +450,10 @@ def pair(loaded: LoadedSet, tested: ComparandRun, comparand: ComparandRun) -> Re
     if tested_definition != DEFINITION_ID:
         return Problem("the recorded judgments definition differs from this checkout's", _RERUN_FIX)
 
-    tested_arm = _decode_arm(tested, tested_facts)
+    tested_arm = read_arm(tested)
     if isinstance(tested_arm, Problem):
         return tested_arm
-    comparand_arm = _decode_arm(comparand, comparand_facts)
+    comparand_arm = read_arm(comparand)
     if isinstance(comparand_arm, Problem):
         return comparand_arm
 
@@ -437,7 +469,7 @@ def pair(loaded: LoadedSet, tested: ComparandRun, comparand: ComparandRun) -> Re
     if unknown:
         return Problem(
             f"scored case ids are missing from the loaded eval set (case id count {len(unknown)})",
-            _JUDGMENTS_FILE_FIX,
+            JUDGMENTS_FILE_FIX,
         )
     clusters: dict[str, str] = {}
     for case_id in scored_ids:
@@ -447,17 +479,14 @@ def pair(loaded: LoadedSet, tested: ComparandRun, comparand: ComparandRun) -> Re
     if len(clusters) != len(scored_ids):
         return Problem(
             f"scored cases have no cluster in the loaded eval set (case id count {len(scored_ids) - len(clusters)})",
-            _JUDGMENTS_FILE_FIX,
+            JUDGMENTS_FILE_FIX,
         )
 
-    primary: dict[str, list[Coordinates]] = {}
-    for judgment in loaded.judgments:
-        if judgment.assessment == "primary":
-            primary.setdefault(judgment.query_id, []).append(coordinates(judgment))
-    tested_holes = _checked_holes(tested_arm, primary)
+    primary = primary_passages(loaded)
+    tested_holes = checked_holes(tested_arm, primary)
     if isinstance(tested_holes, Problem):
         return tested_holes
-    comparand_holes = _checked_holes(comparand_arm, primary)
+    comparand_holes = checked_holes(comparand_arm, primary)
     if isinstance(comparand_holes, Problem):
         return comparand_holes
 
@@ -477,6 +506,8 @@ def pair(loaded: LoadedSet, tested: ComparandRun, comparand: ComparandRun) -> Re
         verdicts=verdicts,
         tested_figures=_arm_figures(tested_arm, comparand_arm, tested_values, tested_holes, comparand_holes),
         comparand_figures=_arm_figures(comparand_arm, tested_arm, comparand_values, comparand_holes, tested_holes),
+        clusters=clusters,
+        holes_by_query={tested_arm.run_id: tested_holes.by_query, comparand_arm.run_id: comparand_holes.by_query},
     )
 
 

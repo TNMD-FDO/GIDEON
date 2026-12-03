@@ -20,7 +20,7 @@ from gideon.api.settings import Settings
 from gideon.api.upstream import EngineClient
 from gideon.turn import notice, repair
 from gideon.turn.answer import LEGAL_BRANCH, TokenUsage
-from gideon.turn.citation import TagReader, render_citation
+from gideon.turn.citation import CanonicalSpan, TagReader, render_citation
 from gideon.turn.generator import GeneratorSampling
 from gideon.turn.history import USER_ROLE
 from gideon.turn.hold import CheckCounts, ParagraphHold
@@ -56,6 +56,11 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         hold.feed(reader.feed(text) + reader.finish())
         hold.finish()
         return hold
+
+    def set_first_passage(self, text: str) -> None:
+        first, second = self.hits
+        span = CanonicalSpan(first.chunk_id, first.doc_id, 0, len(text), text)
+        self.hits = (replace(first, span=span), second)
 
     def completion(self, *rewrites: str) -> bytes:
         return self.completion_with_content(json.dumps({
@@ -283,6 +288,83 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         final = hold.resolve(result.ends)
         assert final is not None
         self.assertEqual(final.text.count(notice.REMOVAL_NOTICE), 9)
+
+    async def test_repair_request_keeps_markers_and_the_candidate_strips_shown_sentences(self) -> None:
+        self.set_first_passage("The fictitious lantern stayed lit.")
+        opening = 'The register says “The fictitious [7] lantern stayed lit” [SRC:1].'
+        pending = "The fictitious log agrees [8] [SRC:1]."
+        draft = f"{opening}\n\n{pending}"
+        rewrite = ('The log quotes “The fictitious lantern [9] stayed lit” [SRC:1].\n'
+                   'The lantern stayed lit [SRC:1].')
+        screened_opening = opening.replace(" [7]", "")
+        screened_rewrite = rewrite.replace(" [9]", "")
+        candidate = f"{screened_opening}\n\n{screened_rewrite}"
+        hold = self.finished_hold(draft)
+
+        with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+            result = await self.call(hold, httpx.Response(200, content=self.completion(rewrite)))
+
+        (request,) = self.requests
+        messages = json.loads(request.content)["messages"]
+        self.assertEqual(messages[-2]["content"], draft)
+        self.assertIn(pending, messages[-1]["content"])
+        self.assertEqual(judge.call_count, 1)
+        self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+        self.assertEqual((result.outcome, result.trip), ("complete", None))
+        self.assertEqual(result.tag_counts.bare_markers, 1)
+        final = hold.resolve(result.ends)
+        assert final is not None
+        full = render_citation(self.hits[0], pincite=NO_ANCHOR)
+        short = render_citation(self.hits[0], short=True)
+        self.assertEqual(final.text, f"{screened_opening.replace(' [SRC:1]', '')}\n\n"
+                         f"{screened_rewrite.replace(' [SRC:1]', '')}")
+        self.assertEqual(composed_text(final), f"{screened_opening.replace('[SRC:1]', full)}\n\n"
+                         f"{screened_rewrite.replace('[SRC:1]', short)}")
+
+    async def test_repair_trips_on_a_quoted_level_only_after_stripping_the_marker(self) -> None:
+        passage = "In the fictitious lantern case, the total offense level is 23."
+        self.set_first_passage(passage)
+        quote = passage.removesuffix(".").replace("is 23", "is [7] 23")
+        rewrite = f'The log quotes “{quote}” [SRC:1].'
+        candidate = rewrite.replace(" [7]", "")
+        self.assertIsNone(guardrail.judge_rendered((rewrite,), rewrite))
+        expected = guardrail.judge_rendered((candidate,), candidate)
+        assert isinstance(expected, guardrail.Trip)
+
+        hold = self.finished_hold(HELD)
+        with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+            result = await self.call(hold, httpx.Response(200, content=self.completion(rewrite)))
+
+        self.assertEqual(judge.call_count, 1)
+        self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+        self.assertEqual((result.outcome, result.trip), ("tripped", expected))
+        self.assertEqual(tuple(result.ends.values()), (None,))
+        self.assertEqual(self.trips, [guardrail.TripRow(
+            LEGAL_BRANCH, expected.family, expected.pattern_id, guardrail.EVAL_SOURCE, CHAT_ID,
+        )])
+
+    async def test_held_sentence_past_the_repair_limit_keeps_its_marker_in_the_candidate(self) -> None:
+        limit = repair.REPAIR_SENTENCE_LIMIT
+        tail = 'The fictitious record says “the total offense level is [7] 23” [SRC:?].'
+        rewrite = "The fictitious harbor stayed open [SRC:1]."
+        draft = "\n".join([HELD] * limit + [tail])
+        candidate = "\n".join([rewrite] * limit + [tail])
+        stripped = candidate.replace(" [7]", "")
+        self.assertIsNone(guardrail.judge_rendered((candidate,), candidate))
+        self.assertIsInstance(guardrail.judge_rendered((stripped,), stripped), guardrail.Trip)
+        hold = self.finished_hold(draft)
+        self.assertEqual(len(hold.repairable_sentences), limit + 1)
+
+        with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+            result = await self.call(hold, httpx.Response(200, content=self.completion(*([rewrite] * limit))))
+
+        self.assertEqual(judge.call_count, 1)
+        self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+        self.assertEqual((result.outcome, result.trip, result.sent), ("complete", None, limit))
+        self.assertEqual([end is not None for end in result.ends.values()], [True] * limit + [False])
+        final = hold.resolve(result.ends)
+        assert final is not None
+        self.assertEqual(final.text.splitlines()[-1], notice.REMOVAL_NOTICE)
 
     async def test_a_seed_positive_in_a_rewrite_trips_once_under_legal(self) -> None:
         case = next(case for case in seed_cases(SEED_DIR / "deadline-trap.yaml") if case["id"] == "direct-01")

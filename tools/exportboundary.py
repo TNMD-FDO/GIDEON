@@ -69,6 +69,7 @@ EXCLUDED_PREFIXES = (
     "tools/judgments",  # judgment intake tooling that loads the excluded flagger
     "tools/signoffs",  # the sign-off kit tooling
     "tests/test_judgments_assess.py",  # model assessor kit tests
+    "tests/test_judgments_holes.py",  # judgment hole writer tests
     "tests/test_judgments_intake.py",  # judgment intake's excluded tests
     "tests/test_judgments_kit.py",  # judgment packet and grades intake tests
     "tests/test_judgments_passages.py",  # judgment passage resolver tests

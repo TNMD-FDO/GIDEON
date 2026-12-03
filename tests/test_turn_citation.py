@@ -385,6 +385,27 @@ class TagPieces(unittest.TestCase):
         pieces = tuple(piece for char in text for piece in reader.feed(char)) + reader.finish()
         self.assertEqual(_coalesce(pieces), expected)
 
+    def test_text_runs_find_markers_at_every_feed_split(self) -> None:
+        text = "Fictitious [31][SRC:1] [0][03] [SRC:[6] [5] [3"
+        for split in range(len(text) + 1):
+            with self.subTest(split=split):
+                reader = citation.TagReader((self.hit,))
+                pieces = reader.feed(text[:split]) + reader.feed(text[split:]) + reader.finish()
+                resolved, failed = (piece for piece in pieces if not isinstance(piece, citation.TextPiece))
+                runs = tuple(citation.read_text_runs(pieces))
+                self.assertEqual(runs, (
+                    citation.TextRun("Fictitious [31]", ((11, 15),)),
+                    resolved,
+                    citation.TextRun(" [0][03] ", ((1, 4), (4, 8))),
+                    failed,
+                    citation.TextRun(" [5] [3", ((1, 4),)),
+                ))
+                self.assertIsInstance(resolved, citation.ResolvedTag)
+                self.assertIsInstance(failed, citation.FailedTag)
+                self.assertIs(runs[1], resolved)
+                self.assertIs(runs[3], failed)
+                self.assertNotIn("Fictitious [31]", repr(runs))
+
     def test_neighbouring_resolutions_keep_raw_tags_hits_ordinals_and_joins(self) -> None:
         self.assert_all_splits(
             "The harbor. [SRC:1][SRC:1] \n\t[SRC:1], then [SRC:1] and [SRC:1].",
@@ -485,6 +506,106 @@ class ReleaseCitations(unittest.TestCase):
         pieces = self.reader.feed(text)
         self.tags.add(pieces)
         return self.renderer.render(pieces)
+
+    def test_bare_markers_remove_only_preceding_spaces_and_tabs(self) -> None:
+        long_marker = "[" + "6" * citation.TAG_LENGTH_LIMIT + "]"
+        for typed, expected, removed in (
+            ("Fictitious lantern [4].", "Fictitious lantern.", 1),
+            ("“The fictitious [4] lantern”", "“The fictitious lantern”", 1),
+            ("[4]Fictitious lantern", "Fictitious lantern", 1),
+            ("\t[4]", "", 1),
+            ("Fictitious \t [4]\tlantern", "Fictitious\tlantern", 1),
+            ("Fictitious \r\n\t [4]\nlantern", "Fictitious \r\n\nlantern", 1),
+            ("Fictitious[4]lantern", "Fictitiouslantern", 1),
+            ("Fictitious [4][5] \t[6] lantern", "Fictitious lantern", 3),
+            ("Fictitious [[4]] lantern", "Fictitious [] lantern", 1),
+            ("Fictitious paragraph [2 [7]] lantern", "Fictitious paragraph lantern", 2),
+            ("Fictitious [[2 [7]]3] lantern", "Fictitious lantern", 3),
+            (f"Fictitious [0] [03] {long_marker} lantern", "Fictitious lantern", 3),
+        ):
+            with self.subTest(typed=typed):
+                reader = citation.TagReader(self.hits)
+                pieces = tuple(piece for char in typed for piece in reader.feed(char)) + reader.finish()
+                shown = self.renderer.render(pieces)
+                self.assertEqual(shown.text, expected)
+                self.assertEqual(shown.bare_markers_removed, removed)
+
+    def test_a_removed_marker_maps_its_typed_offsets_to_where_it_was_cut(self) -> None:
+        typed = "Fictitious lantern [4]."
+        pieces = self.reader.feed(typed) + self.reader.finish()
+        shown = self.renderer.render(pieces)
+        cut = len("Fictitious lantern")
+        self.assertEqual(shown.text, "Fictitious lantern.")
+        self.assertEqual(shown.offsets, (*range(cut), *(cut,) * len(" [4]"), cut, cut + 1))
+
+    def test_bare_markers_after_and_between_citations(self) -> None:
+        typed = "[SRC:1] \t[8] [SRC:1]\t[SRC:1] [8]."
+        shown = self.release(typed)
+        self.assertEqual(shown.inline(), f"{self.full} {self.short}; {self.short}.")
+        self.assertEqual((shown.text, shown.offsets), (".", (0,) * len(typed) + (1,)))
+        self.assertEqual(shown.bare_markers_removed, 2)
+
+    def test_other_brackets_and_tags_render_as_before(self) -> None:
+        typed = "Fictitious [a] [1a] [] [٣] [SRC:1] [SRC:9] [SRC:[6] [3"
+        pieces = self.reader.feed(typed) + self.reader.finish()
+        shown = self.renderer.render(pieces)
+        self.assertEqual(shown.inline(), typed.replace("[SRC:1]", self.full))
+        self.assertEqual(shown.bare_markers_removed, 0)
+
+    def test_bare_marker_entries_follow_the_typed_runs_and_number_bounds(self) -> None:
+        hit = self.majority
+        limit_digits = "7" * (citation.TAG_LENGTH_LIMIT - len("[]"))
+        overlong = f"[{limit_digits}7]"
+        typed = f"The fictitious lantern [0][0{hit.number}] [SRC:{hit.number}] [{hit.number}][{limit_digits}]{overlong}"
+        pieces = tuple(piece for char in typed for piece in self.reader.feed(char)) + self.reader.finish()
+        tally = citation.TagTally({hit.number: hit.chunk_id})
+        tally.add(iter(pieces))
+        tally.add(self.reader.feed("The fictitious quay [9] [SRC:[6]."))
+
+        report = self.renderer.report(tally)
+        entries = (
+            citation.BareMarkerEntry(1, 0, None),
+            citation.BareMarkerEntry(2, hit.number, None),
+            citation.BareMarkerEntry(3, hit.number, hit.chunk_id),
+            citation.BareMarkerEntry(4, int(limit_digits), None),
+            citation.BareMarkerEntry(5, None, None),
+            citation.BareMarkerEntry(6, 9, None),
+        )
+        self.assertEqual((report.bare_markers, report.bare_marker_entries), (len(entries), entries))
+        self.assertEqual((report.tags, report.resolved, report.malformed, report.bare_markers_removed), (2, 1, 1, 0))
+        for record in (report, report.bare_marker_entries):
+            self.assertNotIn("The fictitious lantern", repr(record))
+            self.assertNotIn(f"[0{hit.number}]", repr(record))
+            self.assertNotIn(overlong, repr(record))
+        for field in ("ordinal", "number", "chunk_id"):
+            with self.subTest(field=field), self.assertRaises(FrozenInstanceError):
+                setattr(report.bare_marker_entries[0], field, None)
+
+        empty_set = citation.TagTally()
+        empty_set.add(pieces)
+        self.assertEqual(tuple(empty_set.bare_marker_entries), tuple(replace(entry, chunk_id=None) for entry in entries[:-1]))
+
+    def test_bare_marker_entry_limit_preserves_order_and_keeps_counting(self) -> None:
+        limit = citation.TAG_ENTRY_LIMIT
+        self.release("[4]" * limit)
+        at_limit = self.renderer.report(self.tags)
+        self.assertEqual(at_limit, replace(
+            self.empty, bare_markers=limit, bare_markers_removed=limit,
+            bare_marker_entries=tuple(citation.BareMarkerEntry(ordinal, 4, None) for ordinal in range(1, limit + 1)),
+        ))
+        self.release("Fictitious lantern [5][6].")
+        self.assertEqual(self.renderer.report(self.tags), replace(
+            at_limit, bare_markers=limit + 2, bare_markers_removed=limit + 2, bare_marker_entries_truncated=True,
+        ))
+
+    def test_keep_counts_the_markers_removed_by_the_original_render_once(self) -> None:
+        shown = self.release("Fictitious lantern [7][8] [SRC:1].")
+        original = self.renderer.report(self.tags)
+        self.assertEqual(original.bare_markers_removed, 2)
+        kept = citation.CitationRenderer()
+        self.assertEqual(kept.report(self.tags).bare_markers_removed, 0)
+        kept.keep(shown)
+        self.assertEqual(kept.report(self.tags), original)
 
     def test_neighbouring_citations_keep_each_hit_and_shorten_by_document(self) -> None:
         full_docket = "Fictitious Harbor v. Beacon, No. 98-42 (6th Cir. Mar. 3, 2020) [publication status unknown] [3]"

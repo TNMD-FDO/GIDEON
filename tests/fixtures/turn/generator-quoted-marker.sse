@@ -1,0 +1,10 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"The keeper wrote “An invented ["},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"7] passage standing in for the serving copy's text” [SRC:1]."},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

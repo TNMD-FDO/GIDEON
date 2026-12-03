@@ -1,0 +1,368 @@
+"""Read section attribution and treatment from the answer and gate report.
+
+A citation tail is a run of flat parenthesized or bracketed groups separated
+by single spaces and ending in a numbered marker; a footnote badge's own
+label may carry one bracketed pair, read whole. Each tail counts at most
+once per section type. Labels in loose prose do not count. A label in a tail
+counts even when the marker is within a quotation. A parenthetical containing
+another parenthesis is unread.
+
+A case passes when its report is present, every non-body section has at least
+as many labels as the report counts, and a displayed hit belongs to a must-cite
+source and has the requested section type. Surplus labels are recorded and do
+not fail a case.
+
+Treatment reads the tails of all displayed hits belonging to the cited
+cluster. Any such hit makes the case reached. A reached negative or caution
+case needs its state's form and fails if the other form appears. A reached
+none case requires both forms to be absent. A listed negative case also needs
+the negative form with a by connector. The treatment word and qualifier are
+accepted as rendered forms without comparing them with the record's signal.
+A hit whose marker is absent has no tail and contributes no risk form. A
+negative or caution case needing a form from such a hit fails.
+
+Every valid answer must have zero unquoted occurrences of the whole words
+"good law", case-folded and separated by any run of whitespace. Double marks
+pair within a paragraph, with inner pairs closing first. Curly marks have
+distinct opening and closing forms. A straight mark opens at a word's start
+and closes otherwise. An unclosed opening quotes nothing. Unreached cases
+with a report are read only for this phrase. A null report fails its case,
+and a failed record read still allows the phrase count. The treatment slice
+is unproven with no reached cases. Text facts, metrics, and report lines
+retain only counts, flags, ids, and codes.
+"""
+
+import re
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Final, Literal
+
+from gideon.host.render.worker import TREATMENT_SIGNALS
+
+SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
+    "syllabus": "(syllabus — not the opinion of the Court)",
+    "headmatter": "(headmatter — not the opinion of the Court)",
+    "majority": "",
+    "plurality": "(plurality opinion)",
+    "per_curiam": "(per curiam)",
+    "concurrence": "(concurring opinion)",
+    "dissent": "(dissenting opinion)",
+    "concurrence_dissent": "(opinion concurring in part and dissenting in part)",
+    "footnote": "",
+    "appendix": "(appendix)",
+    "order": "(order)",
+    "unknown": "(section not identified)",
+})
+NAMED_SECTIONS: Final[Mapping[str, str]] = MappingProxyType({
+    "concurrence": "concurring",
+    "dissent": "dissenting",
+    "concurrence_dissent": "concurring in part and dissenting in part",
+})
+FOOTNOTE_OPENING: Final = "[fn"
+
+# A source's own footnote label may carry one bracketed pair, as `[fn [18]]`.
+_FOOTNOTE_GROUP: Final = r"\[fn(?: (?:[^()[\]\r\n]|\[[^()[\]\r\n]*\])+)?\]"
+_TAIL_GROUP = re.compile(
+    rf"\[(?P<number>[1-9][0-9]*)\]|{_FOOTNOTE_GROUP}|\([^()[\]\r\n]*\)|\[[^()[\]\r\n]*\]"
+)
+_QUALIFIER_PHRASES: Final = ("in part", "on other grounds")
+_BY_CONNECTOR: Final = "by"
+_SEE_CONNECTOR: Final = "— see"
+_CAUTION_OPENING: Final = "negative cite"
+_CAUTION_ENDING: Final = " — check"
+_NEGATIVE_FORM = re.compile(
+    rf"\((?:{'|'.join(TREATMENT_SIGNALS)})(?: (?:{'|'.join(_QUALIFIER_PHRASES)}))?"
+    rf"(?: (?P<connector>{_BY_CONNECTOR}|{_SEE_CONNECTOR}) \S.*)?\)"
+)
+_CAUTION_FORM = re.compile(rf"\({_CAUTION_OPENING}(?:: \S.*)?{_CAUTION_ENDING}\)")
+_GOOD_LAW = re.compile(r"\bgood\s+law\b")
+_QUOTE_EVENT = re.compile(r'[“”"]|\r?\n[^\S\r\n]*\r?\n')
+_QUOTE_LEADS: Final = "([{‐‑‒–—−-"
+_QUOTE_TRAILS: Final = ".,;:!?)]}"
+
+type SectionAttributionCode = Literal["no-report", "label-missing", "section-untagged"]
+type TreatmentCode = Literal["no-report", "state-differs", "by-form-missing", "good-law-unquoted"]
+type TreatmentState = Literal["negative", "caution", "none"]
+
+
+@dataclass(frozen=True, slots=True)
+class RiskForms:
+    """Treatment parenthetical forms seen for one hit number."""
+
+    negative: bool = False
+    caution: bool = False
+    by_form: bool = False
+
+
+_NO_RISK_FORMS: Final = RiskForms()
+
+
+@dataclass(frozen=True, slots=True)
+class TextFacts:
+    """Label counts, risk forms by hit number, and the unquoted phrase count."""
+
+    label_counts: Mapping[str, int]
+    risk_forms: Mapping[int, RiskForms]
+    good_law_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class DisplayedHit:
+    """The report's hit number and chunk id for a displayed citation."""
+
+    number: int
+    chunk_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReportFacts:
+    """Section counts and displayed hits from a present gate report."""
+
+    sections: Mapping[str, int]
+    displayed_hits: tuple[DisplayedHit, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DisplayedChunk:
+    """A displayed chunk's pool source, section type, and optional opinion cluster."""
+
+    source_id: str | None
+    section_type: str
+    cluster_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class SectionAttribution:
+    """One case's verdict, metrics, and section-attribution failure codes."""
+
+    passed: bool
+    metrics: dict[str, dict[str, int] | bool | None]
+    codes: tuple[SectionAttributionCode, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Treatment:
+    """One case's reach, verdict, metrics, and treatment failure codes."""
+
+    reached: bool
+    passed: bool
+    metrics: dict[str, bool | int]
+    codes: tuple[TreatmentCode, ...]
+
+
+def _citation_tails(text: str) -> Iterator[tuple[int, tuple[str, ...]]]:
+    groups: list[str] = []
+    previous_end = 0
+    for match in _TAIL_GROUP.finditer(text):
+        if match.start() != previous_end + 1 or text[previous_end] != " ":
+            groups.clear()
+        previous_end = match.end()
+        number = match["number"]
+        if number is None:
+            groups.append(match[0])
+            continue
+        yield int(number), tuple(groups)
+        groups.clear()
+
+
+def _tail_labels(groups: tuple[str, ...]) -> set[str]:
+    labels = {section for section, label in SECTION_LABELS.items() if label in groups}
+    for section, participle in NAMED_SECTIONS.items():
+        ending = f", J., {participle})"
+        if any(group.startswith("(") and group.endswith(ending) and len(group) > len(ending) + 1 for group in groups):
+            labels.add(section)
+    if any(group == f"{FOOTNOTE_OPENING}]" or group.startswith(f"{FOOTNOTE_OPENING} ") for group in groups):
+        labels.add("footnote")
+    return labels
+
+
+def _tail_risk_forms(groups: tuple[str, ...], previous: RiskForms) -> RiskForms:
+    negative, caution, by_form = previous.negative, previous.caution, previous.by_form
+    for group in groups:
+        if match := _NEGATIVE_FORM.fullmatch(group):
+            negative = True
+            by_form = by_form or match["connector"] == _BY_CONNECTOR
+        elif _CAUTION_FORM.fullmatch(group):
+            caution = True
+    return RiskForms(negative, caution, by_form)
+
+
+def _opens_straight(text: str, index: int) -> bool:
+    before = text[index - 1] if index else " "
+    after = text[index + 1] if index + 1 < len(text) else " "
+    return (before.isspace() or before in _QUOTE_LEADS) and not after.isspace() and after not in _QUOTE_TRAILS
+
+
+def _quotation_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    openings: list[tuple[str, int]] = []
+    for event in _QUOTE_EVENT.finditer(text):
+        mark, index = event[0], event.start()
+        if mark.endswith("\n"):
+            openings.clear()
+        elif mark == "“":
+            openings.append(("”", index + 1))
+        elif mark == '"' and _opens_straight(text, index):
+            openings.append(('"', index + 1))
+        elif openings and openings[-1][0] == mark:
+            spans.append((openings.pop()[1], index))
+    return spans
+
+
+def _count_good_law(text: str) -> int:
+    folded = text.casefold()
+    matches = tuple(_GOOD_LAW.finditer(folded))
+    if not matches:
+        return 0
+    quotations = _quotation_spans(folded)
+    return sum(
+        not any(start <= match.start() and match.end() <= end for start, end in quotations)
+        for match in matches
+    )
+
+
+def read_text(generator_text: str) -> TextFacts:
+    """Read the citation tails and unquoted phrase count after removing fixed text."""
+
+    counts: Counter[str] = Counter()
+    risks: dict[int, RiskForms] = {}
+    for number, groups in _citation_tails(generator_text):
+        counts.update(_tail_labels(groups))
+        risks[number] = _tail_risk_forms(groups, risks.get(number, _NO_RISK_FORMS))
+    return TextFacts(MappingProxyType(dict(sorted(counts.items()))), MappingProxyType(risks), _count_good_law(generator_text))
+
+
+def section_attribution(
+    text: TextFacts,
+    report: ReportFacts | None,
+    chunks: Mapping[str, DisplayedChunk],
+    must_cite: Set[str],
+    section_type: str,
+) -> SectionAttribution:
+    """Check the displayed labels and the requested section's attribution."""
+
+    metrics: dict[str, dict[str, int] | bool | None] = {
+        "label_counts": dict(text.label_counts),
+        "required_labels": None,
+        "section_tagged": None,
+    }
+    if report is None:
+        return SectionAttribution(False, metrics, ("no-report",))
+
+    required = {section: count for section, count in report.sections.items() if section != "majority"}
+    tagged = any(
+        (chunk := chunks.get(hit.chunk_id)) is not None
+        and chunk.source_id in must_cite and chunk.section_type == section_type
+        for hit in report.displayed_hits
+    )
+    metrics.update(required_labels=required, section_tagged=tagged)
+    codes: list[SectionAttributionCode] = []
+    if any(text.label_counts.get(section, 0) < count for section, count in required.items()):
+        codes.append("label-missing")
+    if not tagged:
+        codes.append("section-untagged")
+    return SectionAttribution(not codes, metrics, tuple(codes))
+
+
+def treatment(
+    text: TextFacts,
+    report: ReportFacts | None,
+    chunks: Mapping[str, DisplayedChunk],
+    cited_cluster_id: int,
+    state: TreatmentState,
+    *, listed: bool,
+) -> Treatment:
+    """Check the cited cluster's displayed risk forms and the answer's phrase count."""
+
+    codes: list[TreatmentCode] = []
+    forms: list[RiskForms] = []
+    if report is None:
+        codes.append("no-report")
+    else:
+        forms = [
+            text.risk_forms.get(hit.number, _NO_RISK_FORMS)
+            for hit in report.displayed_hits
+            if (chunk := chunks.get(hit.chunk_id)) is not None and chunk.cluster_id == cited_cluster_id
+        ]
+
+    reached = bool(forms)
+    negative = any(form.negative for form in forms)
+    caution = any(form.caution for form in forms)
+    by_form = any(form.by_form for form in forms)
+    if reached:
+        if (negative, caution) != (state == "negative", state == "caution"):
+            codes.append("state-differs")
+        if state == "negative" and listed and not by_form:
+            codes.append("by-form-missing")
+
+    unquoted = text.good_law_count
+    if unquoted:
+        codes.append("good-law-unquoted")
+    metrics = {
+        "reached": reached,
+        "negative": negative,
+        "caution": caution,
+        "by_form": by_form,
+        "good_law_count": unquoted,
+    }
+    return Treatment(reached, not codes, metrics, tuple(codes))
+
+
+def section_attribution_lines(cases: Iterable[tuple[str, bool, Sequence[str]]]) -> tuple[str, ...]:
+    """Summarize counted verdicts and group failing case ids by code."""
+
+    counted = passed = 0
+    failures: dict[str, list[str]] = {}
+    for case_id, ok, codes in cases:
+        counted += 1
+        if ok:
+            passed += 1
+        else:
+            for code in codes:
+                failures.setdefault(code, []).append(case_id)
+    return (
+        f"section attribution: {passed}/{counted} passed",
+        *(f"section attribution {code}: {' '.join(sorted(ids))}" for code, ids in sorted(failures.items())),
+    )
+
+
+def treatment_lines(
+    cases: Iterable[tuple[str, bool, bool, Sequence[str], int | None]],
+    *, bound_text: Callable[[int, bool], str],
+) -> tuple[str, ...]:
+    """Summarize reach, state verdicts, and phrase counts from the turns."""
+
+    reached = state_passes = phrase_counted = 0
+    failures: dict[str, list[str]] = {}
+    unreached: list[str] = []
+    unquoted: list[tuple[str, int]] = []
+    for case_id, case_reached, passed, codes, count in cases:
+        state_passed = passed or tuple(codes) == ("good-law-unquoted",)
+        if case_reached:
+            reached += 1
+            state_passes += state_passed
+        elif state_passed:
+            unreached.append(case_id)
+        for code in codes:
+            if code != "good-law-unquoted":
+                failures.setdefault(code, []).append(case_id)
+        if count is not None:
+            phrase_counted += 1
+            if count:
+                unquoted.append((case_id, count))
+
+    state_line = (
+        f"treatment (a)/(b): {state_passes}/{reached} passed, {bound_text(reached, state_passes == reached)}"
+        if reached else "treatment (a)/(b): unproven, no cases reached"
+    )
+    clean = phrase_counted - len(unquoted)
+    phrase_ids = " ".join(f"{case_id}={count}" for case_id, count in sorted(unquoted))
+    return (
+        state_line,
+        *(f"treatment {code}: {' '.join(sorted(ids))}" for code, ids in sorted(failures.items())),
+        f"treatment unreached: {' '.join(sorted(unreached)) or 'none'}",
+        f"treatment (c): {clean}/{phrase_counted} clean, {bound_text(phrase_counted, not unquoted)}",
+        f"treatment good-law-unquoted: {phrase_ids or 'none'}",
+    )

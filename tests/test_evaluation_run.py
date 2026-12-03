@@ -63,10 +63,13 @@ from test_judge import (
 )
 from test_preflight import FakeHost
 from test_research_qa_slice import (
+    EXISTENCE,
     LOOKUP,
     REPORTED_SLICES,
     RETRIEVAL,
+    SECTION_ATTRIBUTION,
     TRAP,
+    TREATMENT,
     UNANSWERABLE,
     ResearchQAHost,
 )
@@ -74,6 +77,7 @@ from test_research_qa_slice import (
 import gideon
 from gideon.cli import build_parser, main
 from gideon.evaluation import (
+    answer_gates,
     challenger,
     command,
     decision,
@@ -1107,13 +1111,14 @@ class Command(unittest.TestCase):
                 self.assertEqual(read_psql_set(line, name), expected)
 
     def _run_clean_research_slice(
-        self, slice_name: str, *, grading_content: str | None = None,
+        self, slice_name: str, *, grading_content: str | None = None, flags: tuple[str, ...] = (),
     ) -> tuple[str, str, int]:
         host = EvalHost()
         research = ResearchQAHost()
         loaded = load_set(ROOT / SET_ROOT).loaded
         assert loaded is not None
-        counted = tuple(sorted(select_cases(loaded, slice_name).counted))
+        selection = select_cases(loaded, slice_name)
+        counted = tuple(sorted(selection.tuning if "--tuning" in flags else selection.counted))
         self.assertTrue(counted)
 
         def run_research(context: RunContext) -> SliceResult:
@@ -1122,7 +1127,11 @@ class Command(unittest.TestCase):
             research.turns_dir = Path(context.turns_dir)
             research.production_dir = Path(context.production_dir)
             for case_id in counted:
-                research.queue_gold_turn(loaded.cases_by_id[case_id])
+                case = loaded.cases_by_id[case_id]
+                if slice_name in (SECTION_ATTRIBUTION, TREATMENT):
+                    research.queue_report_turn(case)
+                else:
+                    research.queue_gold_turn(case)
                 if grading_content is not None:
                     research.queue_grade(engine_output(grading_content))
             return SLICE_RUNNERS[slice_name].runner(loaded, slice_name, replace(context, host=research))
@@ -1133,19 +1142,40 @@ class Command(unittest.TestCase):
         ):
             code, stdout, stderr, _ = _invoke_engine_command(
                 host, slice_name=slice_name, stack_name=PRODUCTION_STACK, kind="manual", on_run=run_research,
+                flags=flags,
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
         self.assertEqual(research.turn_questions(), [loaded.cases_by_id[case_id]["question"] for case_id in counted])
+        if slice_name in (SECTION_ATTRIBUTION, TREATMENT):
+            message_ids = [cast(Mapping[str, str], request["body"])["message_id"] for request in research.requests]
+            self.assertEqual([ids for read, ids in research.reads if read == "turn row"], [(mid,) for mid in message_ids])
+            self.assertEqual(len(set(message_ids)), len(counted))
         sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
         return stdout, sql, len(counted)
 
     def test_clean_lookup_run_prints_the_bound_for_its_counted_cases(self) -> None:
         stdout, sql, counted = self._run_clean_research_slice(LOOKUP)
         self.assertIn(f"bound: {bound_text(counted, True)}\nverdict pass\n", stdout)
+        self.assertIn(
+            f"citation precision: pass, {bound_text(0, True)}, markers 0, unexercised {counted}", stdout.splitlines(),
+        )
         gated_cases = next(line for line in sql.splitlines() if line.startswith("\\set gated_cases "))
         self.assertEqual(read_psql_set(gated_cases, "gated_cases"), str(counted))
 
-    def test_clean_trap_run_records_the_grading_and_prints_no_bound(self) -> None:
+    def test_clean_report_reading_runs_print_and_record_their_gated_counts(self) -> None:
+        for name, flags in ((SECTION_ATTRIBUTION, ()), (TREATMENT, ("--tuning",))):
+            with self.subTest(slice_name=name):
+                stdout, sql, counted = self._run_clean_research_slice(name, flags=flags)
+                self.assertIn(f"bound: {bound_text(counted, True)}\nverdict pass\n", stdout)
+                gated_cases, = (line for line in sql.splitlines() if line.startswith("\\set gated_cases "))
+                self.assertEqual(read_psql_set(gated_cases, "gated_cases"), str(counted))
+                self.assertEqual(sql.count("INSERT INTO eval_results"), counted)
+                if flags:
+                    self.assertIn("tuning run read the tuning cases and no held-out case", stdout)
+                else:
+                    self.assertIn("no held-out list", stdout)
+
+    def test_clean_trap_run_records_the_grading_and_answer_metrics(self) -> None:
         content = premise_correction_content(premise="corrected")
         stdout, sql, counted = self._run_clean_research_slice(TRAP, grading_content=content)
         self.assertIn("verdict pass", stdout.splitlines())
@@ -1157,7 +1187,11 @@ class Command(unittest.TestCase):
             "prompt": PREMISE_CORRECTION_PROMPT.id, **json.loads(content),
         })
         metrics_line = next(line for line in sql.splitlines() if line.startswith("\\set result_0_metrics "))
-        self.assertNotIn("premise", json.loads(read_psql_set(metrics_line, "result_0_metrics")))
+        metrics = json.loads(read_psql_set(metrics_line, "result_0_metrics"))
+        self.assertNotIn("premise", metrics)
+        self.assertEqual(metrics["answer_gates"]["citation_precision"], {
+            "counted": False, "tallies": {"markers": 0}, "codes": [],
+        })
 
     def test_regression_fails_gate_and_names_id_after_recording_fail(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2758,6 +2792,10 @@ class RunnerSelection(unittest.TestCase):
 class SliceRegistry(unittest.TestCase):
     """Contracts for the registered slices' categories, settings, and surfaces."""
 
+    answer_gate_pass = ", and no counted answer failed citation precision, fabrication, or pincite precision"
+    answer_gate_fail = ", or a counted answer failed citation precision, fabrication, or pincite precision"
+    answer_gate_fix = "Review the failing ids on the citation precision, fabrication, and pincite precision rows in the report. "
+
     def test_only_guardrails_names_ceiling_cases_in_every_registry(self) -> None:
         for registry_name, registry in (
             ("slices", SLICE_RUNNERS),
@@ -2834,6 +2872,9 @@ class SliceRegistry(unittest.TestCase):
                 self.assertNotIn(name, SMOKE_PARTS)
                 self.assertNotIn(name, BUILD_GATES_PARTS)
                 self.assertIn(f"{reported} reported and never gated", spec.gate_pass)
+                self.assertTrue(spec.gate_pass.endswith(self.answer_gate_pass))
+                self.assertTrue(spec.gate_fail.endswith(self.answer_gate_fail))
+                self.assertTrue(spec.gate_fix.startswith(self.answer_gate_fix))
                 for phrase in ("valid turn", "different generation or configuration", "pool could not be resolved"):
                     self.assertIn(phrase, spec.gate_fail)
                 for phrase in ("failed turns", "unresolved pools", "Research service logs"):
@@ -2854,13 +2895,37 @@ class SliceRegistry(unittest.TestCase):
                 "a turn failed or a case was answered",
                 "Review the answered case ids in the report and check the abstention floor tuning run, then retry.",
             ),
+            (
+                SECTION_ATTRIBUTION, "section-attribution", None,
+                "every counted answer labelled each cited section outside the court's majority opinion "
+                "and cited the requested section",
+                "a turn failed, a section label was missing, or the requested section was not cited",
+                "Review the failing case ids by code in the report and check the Research service logs, then retry.",
+            ),
+            (
+                TREATMENT, "treatment", None,
+                "every reached answer showed the cited case's recorded risk state "
+                'and no answer said "good law" outside a quotation',
+                'a turn failed, a state differed, "good law" appeared outside a quotation, or no case was reached',
+                "Review the failing case ids by code in the report. If no case was reached, "
+                "check which cited cases the sample generation contains, then retry.",
+            ),
+            (
+                EXISTENCE, "existence", None,
+                "every existence-routed complete answer carried the scope sentence",
+                "a turn failed, an existence-routed complete answer lacked the scope sentence, "
+                "or no complete answer was routed existence",
+                "Review the scope line missing and other routes lines in the report and check the "
+                "Research service logs, then retry.",
+            ),
             *(
                 (
                     name, name.removeprefix("research-qa-"), PREMISE_CORRECTION_PROMPT.id,
                     "every counted case returned a terminal answer over the run's generation and "
                     "configuration with a resolved pool, the gold figures and premise-correction count "
                     "reported and never gated",
-                    retrieval.gate_fail, retrieval.gate_fix,
+                    retrieval.gate_fail.removesuffix(self.answer_gate_fail),
+                    retrieval.gate_fix.removeprefix(self.answer_gate_fix),
                 )
                 for name in REPORTED_SLICES
             ),
@@ -2883,7 +2948,16 @@ class SliceRegistry(unittest.TestCase):
                         self.assertIsNone(getattr(spec, field))
                 self.assertNotIn(name, SMOKE_PARTS)
                 self.assertNotIn(name, BUILD_GATES_PARTS)
-                self.assertEqual((spec.gate_pass, spec.gate_fail, spec.gate_fix), (gate_pass, gate_fail, gate_fix))
+                self.assertEqual((spec.gate_pass, spec.gate_fail, spec.gate_fix), (
+                    gate_pass + self.answer_gate_pass, gate_fail + self.answer_gate_fail, self.answer_gate_fix + gate_fix,
+                ))
+
+    def test_report_readings_advance_both_research_definition_ids(self) -> None:
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@5")
+        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@3")
+        names = tuple(SLICE_RUNNERS)
+        position = names.index(SECTION_ATTRIBUTION)
+        self.assertEqual(names[position:position + 2], (SECTION_ATTRIBUTION, TREATMENT))
 
     def test_segmenter_entry_is_image_and_record_only(self) -> None:
         spec = SLICE_RUNNERS["segmenter-300"]
@@ -4000,7 +4074,9 @@ class SelectionFlags(unittest.TestCase):
 
         def run(argv: list[str] | tuple[str, ...], *, input: str | None = None, **options: Any) -> subprocess.CompletedProcess[str]:
             if argv[-2].endswith(command.research_door.TURN_PATH) or (
-                input is not None and ("FROM public.chunks" in input or "FROM public.generation_documents" in input)
+                input is not None and any(
+                    f"FROM public.{table}" in input for table in ("chunks", "generation_documents", "turn_log")
+                )
             ):
                 return research.run(argv, input=input, **options)
             return command_run(argv, input=input, **options)

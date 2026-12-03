@@ -6,8 +6,10 @@ A model-driven key added to the turn's whitelist adds its off value to the off
 baseline. ``read_override_value`` reads JSON or keeps the original text.
 ``merge_overrides`` combines a named baseline with explicit retrieval settings
 and checks the turn's whitelist with the reranker present. The turn applies the
-result over its shipped configuration. ``override_flag`` reprints one value as
-a flag that reads back to it, and ``arm_flags`` rebuilds a recorded arm's flags
+result over its shipped configuration. ``merge_required_overrides`` adds a
+slice's required settings to an arm and refuses conflicting values.
+``override_flag`` reprints one value as a flag that reads back to it, and
+``arm_flags`` rebuilds a recorded arm's flags
 when the merge reproduces its set. ``expected_config_hash`` checks the set
 for the selected profile and includes the run's ``thinking_budget`` in the
 research config. ``query_plan_on`` reads the effective plan with the reranker
@@ -18,7 +20,7 @@ names the baseline and any override keys in the run's stage detail and reports.
 import json
 import math
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -96,6 +98,24 @@ def merge_overrides(
     if isinstance(effective, OverrideRefusal):
         return _whitelist_problem(effective)
     return overrides
+
+
+def merge_required_overrides[Value](
+    slice_name: str, arm: Mapping[str, Value] | None, required: Mapping[str, Value],
+    *, retry_without: Callable[[str], str] | None = None,
+) -> Mapping[str, Value] | None | Problem:
+    """Add a slice's requirements to a validated arm, or name the conflicting key."""
+
+    if not required:
+        return arm
+    supplied = arm or {}
+    for key, value in required.items():
+        if key in supplied and supplied[key] != value:
+            fix = f"Remove the flag that sets {key!r}, then retry." if retry_without is None else retry_without(key)
+            return Problem(f"slice {slice_name!r} requires {key}={value!r}, but the arm sets {supplied[key]!r}", fix)
+    overrides = {**supplied, **required}
+    effective = effective_config(overrides, reranker=True)
+    return _whitelist_problem(effective) if isinstance(effective, OverrideRefusal) else overrides
 
 
 def override_flag(key: str, value: object) -> str:

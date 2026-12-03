@@ -2,10 +2,10 @@
 
 import re
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
-from itertools import repeat
+from itertools import groupby, repeat
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -107,6 +107,8 @@ TAG_LENGTH_LIMIT: Final = 32
 TAG_ENTRY_LIMIT: Final = 128
 
 _TAG_OPENING: Final = "[SRC:"
+# Check 4 in freeform.py reads the same bare marker pattern as the renderer.
+BARE_MARKER: Final = re.compile(r"\[[0-9]+\]")
 _TAG_NUMBER: Final = re.compile(r"[1-9][0-9]*")
 
 RiskState = Literal["negative", "caution"]
@@ -582,6 +584,15 @@ class TagEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class BareMarkerEntry:
+    """One typed bare marker's position, bounded number, and final-set chunk id."""
+
+    ordinal: int
+    number: int | None
+    chunk_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class PinciteHitCounts:
     """One displayed hit's identity and counts by state or cause."""
 
@@ -592,7 +603,7 @@ class PinciteHitCounts:
 
 @dataclass(frozen=True, slots=True)
 class GateReport:
-    """A content-free snapshot of tag resolution and citation counts."""
+    """A content-free snapshot of tag resolution, bare markers, and citation counts."""
 
     citation_format: int
     tags: int
@@ -612,6 +623,10 @@ class GateReport:
     pincite_basis: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
     unpinciteable_lines: int = 0
     pincite_hits: tuple[PinciteHitCounts, ...] = ()
+    bare_markers: int = 0
+    bare_marker_entries: tuple[BareMarkerEntry, ...] = ()
+    bare_marker_entries_truncated: bool = False
+    bare_markers_removed: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -640,6 +655,76 @@ class FailedTag:
 
 
 type Piece = TextPiece | ResolvedTag | FailedTag
+
+
+@dataclass(frozen=True, slots=True)
+class TextRun:
+    """Adjacent text pieces with bare marker spans relative to the joined text."""
+
+    text: str = field(repr=False)
+    markers: tuple[tuple[int, int], ...]
+
+
+def read_text_runs(pieces: Iterable[Piece]) -> Iterator[TextRun | ResolvedTag | FailedTag]:
+    """Read the sentence's text runs and pass its tags through in place."""
+
+    for plain, run in groupby(pieces, lambda piece: isinstance(piece, TextPiece)):
+        if plain:
+            text = "".join(piece.text for piece in run)
+            yield TextRun(text, tuple(match.span() for match in BARE_MARKER.finditer(text)))
+        else:
+            yield from (piece for piece in run if not isinstance(piece, TextPiece))
+
+
+@dataclass(frozen=True, slots=True)
+class MarkerCut:
+    """A text run with its bare markers cut, and its kept text and cut lengths in typed order."""
+
+    text: str = field(repr=False)
+    removed: int
+    segments: tuple[str | int, ...] = field(repr=False)
+
+
+def remove_bare_markers(run: TextRun) -> MarkerCut:
+    """Cut each marker and its preceding spaces and tabs from the run.
+
+    A cut can join a bracket and digits into a new marker, as in ``[2 [7]]``, so the text is read
+    again until it holds none; each pass shortens it, so the loop ends.
+    """
+
+    if not run.markers:
+        return MarkerCut(run.text, 0, (run.text,) if run.text else ())
+    text, markers, removed = run.text, run.markers, 0
+    # The run's index of each code point still in the text.
+    origin = list(range(len(text)))
+    while markers:
+        kept: list[str] = []
+        kept_origin: list[int] = []
+        cursor = 0
+        for start, end in markers:
+            while start > cursor and text[start - 1] in " \t":
+                start -= 1
+            kept.append(text[cursor:start])
+            kept_origin.extend(origin[cursor:start])
+            cursor = end
+        kept.append(text[cursor:])
+        kept_origin.extend(origin[cursor:])
+        text, origin, removed = "".join(kept), kept_origin, removed + len(markers)
+        markers = tuple(match.span() for match in BARE_MARKER.finditer(text))
+    segments: list[str | int] = []
+    start = expected = 0
+    for index, source in enumerate(origin):
+        if source != expected:
+            if index > start:
+                segments.append(text[start:index])
+            segments.append(source - expected)
+            start = index
+        expected = source + 1
+    if len(text) > start:
+        segments.append(text[start:])
+    if len(run.text) > expected:
+        segments.append(len(run.text) - expected)
+    return MarkerCut(text, removed, tuple(segments))
 
 
 class TagReader:
@@ -725,21 +810,25 @@ class CitationUse:
 
 
 class TagTally:
-    """Count the model's original tags, one bounded entry each, with the risk its mention displayed."""
+    """Count original tags and bare markers and keep their bounded entries."""
 
-    def __init__(self) -> None:
+    def __init__(self, chunk_ids: Mapping[int, str] | None = None) -> None:
+        self._chunk_ids = {} if chunk_ids is None else dict(chunk_ids)
         self.tags = 0
         self.resolved = 0
         self.outside_final_set = 0
         self.malformed = 0
         self.entries: list[TagEntry] = []
+        self.bare_markers = 0
+        self.bare_marker_entries: list[BareMarkerEntry] = []
 
     def add(self, pieces: Iterable[Piece], *, shown: Iterable[CitationUse] = ()) -> None:
         """Count a sentence's pieces, pairing its resolved tags in order with the uses it displayed."""
 
         uses = iter(shown)
-        for piece in pieces:
-            if isinstance(piece, TextPiece):
+        for piece in read_text_runs(pieces):
+            if isinstance(piece, TextRun):
+                self._add_bare_markers(piece)
                 continue
             self.tags += 1
             entry = piece.entry
@@ -753,6 +842,21 @@ class TagTally:
                 self.malformed += 1
             if len(self.entries) < TAG_ENTRY_LIMIT:
                 self.entries.append(entry)
+
+    def _add_bare_markers(self, run: TextRun) -> None:
+        first_ordinal = self.bare_markers + 1
+        self.bare_markers += len(run.markers)
+        for ordinal, (start, end) in enumerate(run.markers, first_ordinal):
+            if len(self.bare_marker_entries) >= TAG_ENTRY_LIMIT:
+                break
+            number = None
+            chunk_id = None
+            if end - start <= TAG_LENGTH_LIMIT:
+                digits = run.text[start + 1:end - 1]
+                number = int(digits)
+                if _TAG_NUMBER.fullmatch(digits):
+                    chunk_id = self._chunk_ids.get(number)
+            self.bare_marker_entries.append(BareMarkerEntry(ordinal, number, chunk_id))
 
 
 @dataclass(frozen=True, slots=True)
@@ -770,17 +874,77 @@ class PlacedCitation:
 
 @dataclass(frozen=True, slots=True)
 class RenderedSentence:
-    """A sentence's clean text, citations, and mapping from the typed offsets."""
+    """A sentence's clean text, citations, mapping from the typed offsets, and markers removed."""
 
     text: str = field(repr=False)
     citations: tuple[CitationUse, ...] = ()
     placed: tuple[PlacedCitation, ...] = ()
     offsets: tuple[int, ...] = field(default=(), repr=False)
+    bare_markers_removed: int = 0
 
     def inline(self) -> str:
         """Return the sentence with its citations inserted in display order."""
 
         return insert_at_offsets(self.text, ((item.offset, item.before + item.text) for item in self.placed))
+
+
+class _CleanText:
+    """Lay typed text into a sentence's clean text, mapping each typed code point to a clean offset.
+
+    Trailing whitespace and cut code points wait for what follows: text commits the whitespace
+    before itself, a citation takes it as its leading space, and the sentence's end keeps it. A cut
+    code point maps to the clean offset where it was cut.
+    """
+
+    def __init__(self) -> None:
+        self._parts: list[str] = []
+        self._offsets: list[int] = []
+        self.offset = 0
+        self._pending: list[str | int] = []
+
+    def text(self, text: str) -> bool:
+        """Lay out typed text and return whether it held more than whitespace."""
+
+        body = text.rstrip()
+        if body:
+            self._flush()
+            self._parts.append(body)
+            self._offsets.extend(range(self.offset, self.offset + len(body)))
+            self.offset += len(body)
+        if len(body) < len(text):
+            self._pending.append(text[len(body):])
+        return bool(body)
+
+    def cut(self, length: int) -> None:
+        """Map typed code points that the clean text omits."""
+
+        self._pending.append(length)
+
+    def citation(self, length: int) -> str:
+        """Map the pending code points and a tag's own onto the current offset; return the whitespace."""
+
+        whitespace = "".join(item for item in self._pending if isinstance(item, str))
+        held = sum(len(item) if isinstance(item, str) else item for item in self._pending)
+        self._pending.clear()
+        self._offsets.extend(repeat(self.offset, held + length))
+        return whitespace
+
+    def finish(self) -> tuple[str, tuple[int, ...]]:
+        """Return the clean text and the offsets, one past the last typed code point included."""
+
+        self._flush()
+        self._offsets.append(self.offset)
+        return "".join(self._parts), tuple(self._offsets)
+
+    def _flush(self) -> None:
+        for item in self._pending:
+            if isinstance(item, int):
+                self._offsets.extend(repeat(self.offset, item))
+                continue
+            self._parts.append(item)
+            self._offsets.extend(range(self.offset, self.offset + len(item)))
+            self.offset += len(item)
+        self._pending.clear()
 
 
 class CitationRenderer:
@@ -799,60 +963,54 @@ class CitationRenderer:
         self._pincite_basis: Counter[str] = Counter()
         self._unpinciteable_lines = 0
         self._pincite_hits: dict[int, tuple[str, Counter[str]]] = {}
+        self._bare_markers_removed = 0
 
     def render(
         self, pieces: Iterable[Piece], *, pincites: Sequence[MentionPincite] | None = None,
     ) -> RenderedSentence:
-        """Place citations and map each typed offset onto the clean sentence."""
+        """Place citations, remove bare markers, and map each typed offset onto the clean sentence."""
 
         if pincites is not None:
             pieces = tuple(pieces)
             if len(pincites) != sum(isinstance(piece, ResolvedTag) for piece in pieces):
                 raise ValueError("sentence pincites must match the resolved tags")
-        clean: list[str] = []
+        layout = _CleanText()
         citations: list[CitationUse] = []
         placed: list[PlacedCitation] = []
-        offsets: list[int] = []
-        offset = 0
-        # A trailing run goes with the next citation or returns to the clean text.
-        whitespace: list[str] = []
         after_citation = False
-        for piece in pieces:
+        bare_markers_removed = 0
+        for piece in read_text_runs(pieces):
             if isinstance(piece, ResolvedTag):
-                pending = "".join(whitespace)
-                whitespace.clear()
+                pending = layout.citation(len(piece.text))
                 before = "; " if after_citation and piece.joins_previous else pending
-                offsets.extend(repeat(offset, len(pending) + len(piece.text)))
                 pincite = pincites[len(citations)] if pincites is not None else None
                 use = CitationUse(piece.hit, piece.hit.doc_id in self._mentioned, pincite)
                 parts = build_citation_parts(use.hit, short=use.short, pincite=use.pincite)
                 placed.append(PlacedCitation(
-                    offset, before, parts.whole, piece.hit.number,
+                    layout.offset, before, parts.whole, piece.hit.number,
                     form="short" if use.short else "full", bare_text=parts.bare, unpinciteable_line=parts.line,
                 ))
                 citations.append(use)
                 self._record(use)
                 after_citation = True
-            else:
-                body = piece.text.rstrip()
-                if body:
-                    committed = "".join(whitespace) + body
-                    clean.append(committed)
-                    whitespace.clear()
-                    end = offset + len(committed)
-                    offsets.extend(range(offset, end))
-                    offset = end
-                    after_citation = False
-                if len(body) < len(piece.text):
-                    whitespace.append(piece.text[len(body):])
-        tail = "".join(whitespace)
-        clean.append(tail)
-        offsets.extend(range(offset, offset + len(tail) + 1))
-        return RenderedSentence("".join(clean), tuple(citations), tuple(placed), tuple(offsets))
+            elif isinstance(piece, TextRun):
+                cut = remove_bare_markers(piece)
+                bare_markers_removed += cut.removed
+                for segment in cut.segments:
+                    if isinstance(segment, int):
+                        layout.cut(segment)
+                    elif layout.text(segment):
+                        after_citation = False
+            elif layout.text(piece.text):
+                after_citation = False
+        text, offsets = layout.finish()
+        self._bare_markers_removed += bare_markers_removed
+        return RenderedSentence(text, tuple(citations), tuple(placed), offsets, bare_markers_removed)
 
     def keep(self, rendered: RenderedSentence) -> None:
-        """Record a sentence's displayed citation uses with their original pincites."""
+        """Record a kept sentence's displayed citation uses and removed markers."""
 
+        self._bare_markers_removed += rendered.bare_markers_removed
         for use in rendered.citations:
             self._record(use)
 
@@ -887,7 +1045,7 @@ class CitationRenderer:
         counts[word] += 1
 
     def report(self, tags: TagTally) -> GateReport:
-        """Freeze the original tag counts and the citations displayed so far."""
+        """Freeze the typed tag and marker counts and the counts from shown text."""
 
         return GateReport(
             citation_format=CITATION_FORMAT,
@@ -911,4 +1069,8 @@ class CitationRenderer:
                 PinciteHitCounts(number, chunk_id, MappingProxyType(dict(counts)))
                 for number, (chunk_id, counts) in sorted(self._pincite_hits.items())
             ),
+            bare_markers=tags.bare_markers,
+            bare_marker_entries=tuple(tags.bare_marker_entries),
+            bare_marker_entries_truncated=tags.bare_markers > len(tags.bare_marker_entries),
+            bare_markers_removed=self._bare_markers_removed,
         )

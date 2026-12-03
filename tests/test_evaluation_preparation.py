@@ -18,6 +18,7 @@ from itertools import combinations
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
@@ -31,6 +32,8 @@ from test_evaluation_run import (
     _copy_sibling_artifacts,
     _generation_row,
     _invoke,
+    _invoke_engine_command,
+    _nightly_start,
     _run_kwargs,
     _sibling_row,
     fixture_judge_retry,
@@ -47,6 +50,7 @@ from test_judgments_slice import (
     _write_sql,
 )
 from test_research_qa_slice import (
+    EXISTENCE,
     LOOKUP,
     REPORTED_SLICES,
     RETRIEVAL,
@@ -54,6 +58,7 @@ from test_research_qa_slice import (
     UNANSWERABLE,
 )
 
+from gideon.cli import build_parser
 from gideon.evaluation import (
     baselines,
     command,
@@ -139,6 +144,15 @@ class SliceSurfaces(unittest.TestCase):
             replace(spec, door_facts_key="fictitious-door")
         with self.assertRaisesRegex(ValueError, "must name the Research surface"):
             replace(spec, door_definition_id="fictitious-definition@1")
+
+    def test_required_overrides_without_research_are_refused_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "requiring retrieval overrides must name the Research surface"):
+            replace(SLICE_RUNNERS["extraction"], required_overrides={"query_plan": "off"})
+
+    def test_required_query_plan_without_engine_is_refused_at_construction(self) -> None:
+        spec = SLICE_RUNNERS[EXISTENCE]
+        with self.assertRaisesRegex(ValueError, "requiring query_plan=on must name the engine surface"):
+            replace(spec, surfaces=spec.surfaces - {CallSurface.ENGINE})
 
     def test_query_plan_adds_the_engine_only_to_judgments_using_research(self) -> None:
         judgments = SLICE_RUNNERS["judgments"]
@@ -1315,9 +1329,12 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(context.generation.name, generation["gen_id"])
                 self.assertIsNone(context.turn_generation)
                 self.assertEqual(context.expected_config_hash, expected_hash)
-                overrides = json.loads(_binding(_write_sql(host), "overrides"))
+                write_sql = _write_sql(host)
+                self.assertEqual(context.started, NOW)
+                self.assertEqual(context.started, datetime.fromisoformat(_binding(write_sql, "run_started_at")))
+                overrides = json.loads(_binding(write_sql, "overrides"))
                 self.assertEqual(overrides["research"], {"door": "turn", "config_hash": expected_hash})
-                self.assertEqual(overrides[research_qa_slice.RUN_KEY], {"definition": research_qa_slice.DEFINITION_ID})
+                self.assertEqual(overrides[research_qa_slice.RUN_KEY], {"definition": "research-qa@5"})
                 self.assertEqual(context.served_model_name, target.served_model_name)
                 self.assertEqual(context.judge_prompt_id, prompt_id)
                 if prompt_id is not None:
@@ -1328,6 +1345,90 @@ class ResearchPreparation(unittest.TestCase):
                     hold.assert_not_called()
                     self.assertIsNone(context.judge_retry)
                 self.assertEqual(host.locks, {})
+
+    def test_existence_sets_the_required_plan_in_the_context_and_record(self) -> None:
+        overrides = {"query_plan": "on"}
+        retrieval = turn_config.effective_config(overrides, reranker=self.production_reranker)
+        assert not isinstance(retrieval, turn_config.OverrideRefusal)
+        expected_hash = turn_hash(retrieval)
+        for baseline, keys, label in (
+            (None, ("query_plan",), "overrides query_plan"),
+            ("plan-on", (), "baseline plan-on"),
+        ):
+            with self.subTest(baseline=baseline):
+                host = EvalHost()
+                flags = () if baseline is None else ("--baseline", baseline)
+                with patch.object(command.research_door, "probe", return_value=None):
+                    code, stdout, stderr, observed = _invoke_engine_command(
+                        host, slice_name=EXISTENCE, stack_name=PRODUCTION_STACK, kind="manual", flags=flags,
+                    )
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                context, = observed["contexts"]
+                self.assertEqual(context.expected_config_hash, expected_hash)
+                self.assertEqual(context.turn_overrides, overrides)
+                self.assertEqual((context.baseline, context.override_keys), (baseline, keys))
+                self.assertTrue(_summary_line(stdout, "preconditions: ok").endswith(
+                    f"door {command.research_door.TURN_PATH} probed, {label}"
+                ), stdout)
+                facts = json.loads(_binding(_write_sql(host), "overrides"))
+                self.assertEqual(facts["research"], {
+                    "door": "turn", "config_hash": expected_hash,
+                    "turn_overrides": overrides, "required_overrides": ["query_plan"],
+                    **({} if baseline is None else {"baseline": baseline}),
+                })
+
+    def test_required_plan_keeps_the_landed_retrieval_facts_and_label(self) -> None:
+        host = EvalHost()
+        with patch.object(command.research_door, "probe", return_value=None):
+            code, stdout, stderr, observed = _invoke_engine_command(
+                host, slice_name=EXISTENCE, second_slice_name=RETRIEVAL,
+                stack_name=PRODUCTION_STACK, kind=command.NIGHTLY_KIND, clock=_nightly_start,
+                flags=("--override", "collapse=off"), run_id_factory=lambda: str(uuid4()),
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        existence, retrieval = observed["contexts"]
+        self.assertEqual(existence.turn_overrides, {"query_plan": "on", "collapse": "off"})
+        self.assertEqual(retrieval.turn_overrides, {"collapse": "off"})
+        self.assertEqual((retrieval.baseline, retrieval.override_keys), (None, ("collapse",)))
+        expected = turn_config.effective_config({"collapse": "off"}, reranker=self.production_reranker)
+        assert not isinstance(expected, turn_config.OverrideRefusal)
+        first, second = (line for line in stdout.splitlines() if line.startswith("preconditions: ok"))
+        self.assertTrue(first.endswith("overrides collapse, query_plan"), first)
+        self.assertTrue(second.endswith(f"door {command.research_door.TURN_PATH} probed, overrides collapse"), second)
+        writes = [sql for _, sql in host.calls if sql is not None and "INSERT INTO eval_runs" in sql]
+        write, = (sql for sql in writes if _binding(sql, "slice") == RETRIEVAL)
+        self.assertEqual(json.loads(_binding(write, "overrides"))["research"], {
+            "door": "turn", "config_hash": turn_hash(expected), "turn_overrides": {"collapse": "off"},
+        })
+
+    def test_existence_conflicts_refuse_before_any_stage_and_the_retry_passes_flags(self) -> None:
+        for flags in (("--baseline", "off"), ("--override", "query_plan=off")):
+            with self.subTest(flags=flags):
+                host = EvalHost(effective_uid=1000)
+                with patch.object(command.stacks.secrets, "select_directory") as select_directory:
+                    code, stdout, stderr = _invoke([
+                        "eval", "run", "--slice", EXISTENCE, "--stack", CI_STACK, "--tuning",
+                        *flags, "--override", "collapse=off",
+                    ], **_run_kwargs(host))
+                self.assertEqual((code, stdout, host.calls, host.lock_records), (1, "", [], []), stderr)
+                select_directory.assert_not_called()
+                line, = stderr.splitlines()
+                problem, separator, fix = line.partition(" Fix: Run ")
+                self.assertTrue(separator and fix.endswith(", then retry."), line)
+                self.assertTrue(problem.startswith("gideon eval run: "), line)
+                for detail in (EXISTENCE, "query_plan", "'on'", "'off'"):
+                    self.assertIn(detail, problem)
+                words = shlex.split(fix.removesuffix(", then retry."))
+                argv = words[words.index("eval"):]
+                retry = build_parser().parse_args(argv)
+                self.assertEqual((retry.slice, retry.baseline, retry.override), ([EXISTENCE], None, [("collapse", "off")]))
+                self.assertEqual((retry.stack, retry.tuning), (CI_STACK, True))
+                with patch.object(command.stacks.secrets, "select_directory"):
+                    code, stdout, stderr = _invoke(argv, **_run_kwargs(host))
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                load, preconditions = stdout.splitlines()
+                self.assertTrue(load.startswith("load: ok — "), stdout)
+                self.assertTrue(preconditions.startswith("preconditions: refuse — root privileges are required"), stdout)
 
     def test_ci_with_a_reranker_prepares_the_shipped_hash(self) -> None:
         self.assertTrue(self.production_reranker)

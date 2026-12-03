@@ -33,6 +33,7 @@ from test_api_completions import ASGISession, FixtureStream, GatedStream
 from test_lock_coupling import MODELS_LOCK_PATH
 from test_turn_answer import (
     ENGINE_ERROR,
+    QUOTED_MARKER_STREAM,
     event_data,
     payload,
     recorded_answer,
@@ -5362,8 +5363,10 @@ class TurnEndpoint(TurnEndpointFixture):
             "nested": {"names": 0, "name_sentences": 0},
             "details": dict.fromkeys(detail_check.tally_words, 0) | (detail_tally or {}),
             "tag_resolution": {"tags": count, "resolved": count, "unresolved": 0, "malformed": 0},
+            "bare_markers": {"count": 0, "entries": [], "entries_truncated": False},
             "citations": {
                 "full": 1, "short": short, "sections": {self.passage_doc["_source"]["section_type"]: count},
+                "bare_markers_removed": 0,
                 "badges": badges or {}, "risk": {}, "footnotes_unnumbered": footnotes_unnumbered, "docket_form": docket_form,
                 "pincites": {pincite_cause: count}, "pincite_basis": {"passage": count},
                 "unpinciteable_lines": unpinciteable_lines,
@@ -5428,6 +5431,27 @@ class TurnEndpoint(TurnEndpointFixture):
         stream = FixtureStream(sse(payload({"content": draft}, finish_reason="stop")))
         self.completions = [completion(stream), repair_response(rewrite)]
         return self.read_events(self.request(payload=FULL_TURN, private_values=private_values))
+
+    def test_a_passed_quotation_loses_its_bare_marker_on_the_wire(self) -> None:
+        marker_number = 7
+        self.completions = [completion(FixtureStream(QUOTED_MARKER_STREAM.read_bytes()))]
+        response = self.request(payload=FULL_TURN)
+        emitted = self.read_events(response)
+        self.assertNotIn(f"[{marker_number}]".encode(), response.content)
+
+        passage = self.passage_doc["_source"]["text"].removesuffix(".")
+        shown = f"The keeper wrote “{passage}” {self.opinion_name} {self.full_date_parenthetical()} [1]."
+        self.assertEqual([composed_event_text(body) for kind, body in emitted if kind == "text"], [shown])
+        kind, terminal = emitted[-1]
+        self.assertEqual((kind, terminal["end"]), ("answer", "complete"))
+        self.assert_answer_close(terminal, shown)
+        report = json.loads(self.assert_answer_row(emitted, "complete")["gate_report"])
+        self.assertEqual(report["bare_markers"], {
+            "count": 1,
+            "entries": [{"ordinal": 1, "number": marker_number, "chunk_id": None}],
+            "entries_truncated": False,
+        })
+        self.assertEqual(report["citations"]["bare_markers_removed"], 1)
 
     def test_failed_quotation_is_held_and_then_repaired_or_removed_without_leaking(self) -> None:
         sentinel = "The fictitious copper albatross swallowed the register"
@@ -5644,6 +5668,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(report["repair"], {
             "thinking_arm": budget, "sent": 1, "outcome": "complete",
             "tag_resolution": {"tags": 1, "resolved": 1, "unresolved": 0, "malformed": 0},
+            "bare_markers": 0,
         })
         self.assertEqual((report["citations"]["full"], report["citations"]["short"]), (1, 1))
         answer_attempt, repair_attempt = json.loads(row["engine_counters"])
@@ -5969,6 +5994,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual(report["repair"], {
                     "thinking_arm": RESEARCH_CONFIG[REPAIR_THINKING], "sent": 1, "outcome": "complete",
                     "tag_resolution": {"tags": malformed, "resolved": 0, "unresolved": 0, "malformed": malformed},
+                    "bare_markers": 0,
                 })
                 miss, = json.loads(row["misses"])
                 self.assertEqual((miss["kind"], miss["reason"]), ("sentence_removed", "malformed"))
@@ -6082,6 +6108,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual(report["repair"], {
                     "thinking_arm": RESEARCH_CONFIG[REPAIR_THINKING], "sent": 2, "outcome": outcome,
                     "tag_resolution": {"tags": 0, "resolved": 0, "unresolved": 0, "malformed": 0},
+                    "bare_markers": 0,
                 })
                 self.assertEqual([entry["end"] for entry in report["hold"]["entries"]], ["removed", "removed"])
                 self.assertEqual([miss["kind"] for miss in json.loads(row["misses"])], ["sentence_removed"] * 2)
@@ -6334,6 +6361,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(report["tag_resolution"], {"tags": 3, "resolved": 1, "unresolved": 1, "malformed": 1})
         self.assertEqual(report["citations"], {
             "full": 0, "short": 0, "sections": {}, "badges": {}, "risk": {}, "footnotes_unnumbered": 0, "docket_form": 0,
+            "bare_markers_removed": 0,
             "pincites": {}, "pincite_basis": {}, "unpinciteable_lines": 0, "pincite_hits": [],
         })
         self.assertEqual(report["hold"], {

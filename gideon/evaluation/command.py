@@ -185,11 +185,6 @@ class _Request:
     thinking_budget: ThinkingArm = None
 
     @property
-    def override_keys(self) -> tuple[str, ...]:
-        baseline_overrides = {} if self.baseline is None else baselines.BASELINES[self.baseline]
-        return tuple(key for key in self.retrieval_overrides or () if key not in baseline_overrides)
-
-    @property
     def query_plan_on(self) -> bool:
         return baselines.query_plan_on(self.retrieval_overrides)
 
@@ -318,6 +313,7 @@ class _Prepared:
     turn_overrides: Mapping[str, JSONValue] | None = None
     turn_generation: str | None = None
     expected_config_hash: str | None = None
+    override_keys: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -958,19 +954,41 @@ def _baseline_flag_problem(
                 retry_flags = flags.replace(" --force", "", 1)
         return f"Run {report.command(retry + retry_arm + retry_flags)}, then retry."
 
+    if arm_flags:
+        for name in names:
+            spec = SLICE_RUNNERS.get(name)
+            if spec is None or CallSurface.RESEARCH not in spec.run_surfaces(has_ranked=False, query_plan_on=False):
+                verb = "is" if len(given) == 1 else "are"
+                return Problem(
+                    f"{arm} {verb} not valid for slice {name!r}, which does not call /turn",
+                    fix("", None),
+                )
+        if getattr(args, "ranked", None) is not None:
+            return Problem(
+                f"{arm} cannot be combined with --ranked",
+                fix(arm_flags, retrieval_overrides),
+            )
+
+    def fix_required(key: str) -> str:
+        baseline = getattr(args, "baseline", None)
+        baseline_keys = () if baseline is None else baselines.BASELINES[baseline]
+        if key in baseline_keys:
+            baseline = None
+        remaining = {
+            name: value for name, value in (retrieval_overrides or {}).items()
+            if name != key and (baseline is not None or name not in baseline_keys)
+        }
+        retry_arm = baselines.arm_flags(baseline, remaining)
+        return fix(retry_arm or "", remaining if retry_arm is not None else None)
+
     for name in names:
         spec = SLICE_RUNNERS.get(name)
-        if spec is None or CallSurface.RESEARCH not in spec.run_surfaces(has_ranked=False, query_plan_on=False):
-            verb = "is" if len(given) == 1 else "are"
-            return Problem(
-                f"{arm} {verb} not valid for slice {name!r}, which does not call /turn",
-                fix("", None),
+        if spec is not None and spec.required_overrides:
+            merged = baselines.merge_required_overrides(
+                name, retrieval_overrides, spec.required_overrides, retry_without=fix_required,
             )
-    if getattr(args, "ranked", None) is not None:
-        return Problem(
-            f"{arm} cannot be combined with --ranked",
-            fix(arm_flags, retrieval_overrides),
-        )
+            if isinstance(merged, Problem):
+                return merged
     return None
 
 
@@ -1226,10 +1244,14 @@ def _prepare_research(
 def _research_preconditions(
     request: _Request, seams: _Seams, slice_spec: SliceSpec, resolved: GenerationAccess | None,
     door_overrides: Mapping[str, object], *, profile_name: str,
-) -> tuple[Mapping[str, JSONValue] | None, str, dict[str, object], str] | Problem:
+) -> tuple[Mapping[str, JSONValue] | None, str, dict[str, object], str, tuple[str, ...]] | Problem:
     """Check the Research door and prepare its run facts and stage detail."""
 
-    retrieval_overrides = request.retrieval_overrides
+    retrieval_overrides = baselines.merge_required_overrides(
+        cast(str, request.slice_name), request.retrieval_overrides, slice_spec.required_overrides,
+    )
+    if isinstance(retrieval_overrides, Problem):
+        return retrieval_overrides
     expected_hash = _prepare_research(request, seams, slice_spec, resolved, retrieval_overrides, profile_name=profile_name)
     if isinstance(expected_hash, Problem):
         return expected_hash
@@ -1241,18 +1263,22 @@ def _research_preconditions(
         turn_overrides = {**(retrieval_overrides or {}), THINKING_BUDGET: request.thinking_budget}
     if turn_overrides is not None:
         facts["turn_overrides"] = dict(turn_overrides)
-    label = baselines.baseline_label(request.baseline, request.override_keys)
+    if slice_spec.required_overrides:
+        facts["required_overrides"] = sorted(slice_spec.required_overrides)
+    baseline_overrides = {} if request.baseline is None else baselines.BASELINES[request.baseline]
+    override_keys = tuple(key for key in retrieval_overrides or () if key not in baseline_overrides)
+    label = baselines.baseline_label(request.baseline, override_keys)
     detail = (
         f", door {research_door.TURN_PATH} probed, {label}"
         f"{research_qa_slice.thinking_budget_detail(request.thinking_budget)}"
     )
-    return turn_overrides, expected_hash, facts, detail
+    return turn_overrides, expected_hash, facts, detail, override_keys
 
 
 def _prepare_research_step(
     request: _Request, seams: _Seams, slice_spec: SliceSpec, resolved: GenerationAccess | None,
     overrides: Mapping[str, object], *, profile_name: str,
-) -> tuple[Mapping[str, JSONValue] | None, str, str, Mapping[str, object]] | Problem:
+) -> tuple[Mapping[str, JSONValue] | None, str, str, Mapping[str, object], tuple[str, ...]] | Problem:
     """Prepare Research and file its door facts under the registered key."""
 
     key = slice_spec.door_facts_key
@@ -1266,8 +1292,8 @@ def _prepare_research_step(
     )
     if isinstance(research, Problem):
         return research
-    turn_overrides, expected_hash, door_facts, detail = research
-    return turn_overrides, expected_hash, detail, {**overrides, key: door_facts}
+    turn_overrides, expected_hash, door_facts, detail, override_keys = research
+    return turn_overrides, expected_hash, detail, {**overrides, key: door_facts}, override_keys
 
 
 def _on_box_record_facts(
@@ -1349,6 +1375,7 @@ def _prepare_on_box(
         image = resolved_image
     door_detail = ""
     turn_overrides: Mapping[str, JSONValue] | None = None
+    override_keys: tuple[str, ...] = ()
     turn_generation = cast(str | None, request.generation_name) if CallSurface.RESEARCH in surfaces else None
     expected_config_hash: str | None = None
     if CallSurface.ENGINE not in surfaces:
@@ -1371,7 +1398,7 @@ def _prepare_on_box(
             if isinstance(research, Problem):
                 print_stage(StageResult("preconditions", False, research.problem, research.fix))
                 return None
-            turn_overrides, expected_config_hash, door_detail, overrides = research
+            turn_overrides, expected_config_hash, door_detail, overrides, override_keys = research
         elif CallSurface.RANKED_FILE in surfaces:
             door_detail = ", door ranked-file"
         record_facts = _on_box_record_facts(request, seams, config.hardware_profile)
@@ -1404,6 +1431,7 @@ def _prepare_on_box(
             turn_overrides=turn_overrides,
             turn_generation=turn_generation,
             expected_config_hash=expected_config_hash,
+            override_keys=override_keys,
         )
     judgement = request.mode.judgement(started, config.office.timezone)
     engine_call_count = (
@@ -1601,7 +1629,7 @@ def _prepare_on_box(
         if isinstance(research, Problem):
             print_stage(StageResult("preconditions", False, research.problem, research.fix))
             return None
-        turn_overrides, expected_config_hash, door_detail, overrides = research
+        turn_overrides, expected_config_hash, door_detail, overrides, override_keys = research
     if slice_spec.accepts_selection or request.thinking_budget is not None:
         selection_facts: dict[str, object] = {"definition": research_qa_slice.DEFINITION_ID}
         if request.unsigned:
@@ -1660,10 +1688,11 @@ def _prepare_on_box(
         turn_overrides=turn_overrides,
         turn_generation=turn_generation,
         expected_config_hash=expected_config_hash,
+        override_keys=override_keys,
     )
 
 
-def _active_slice_ids(loaded: LoadedSet, slice_name: str) -> tuple[str, ...]:
+def active_slice_ids(loaded: LoadedSet, slice_name: str) -> tuple[str, ...]:
     """Return the active slice ids accepted by the file readers."""
 
     active_ids = set(loaded.active_ids)
@@ -1699,7 +1728,7 @@ def _prepare_ranked(
                 )
             )
             return None
-        ranked_result = ranked.read(ranked_path, _active_slice_ids(loaded, slice_name))
+        ranked_result = ranked.read(ranked_path, active_slice_ids(loaded, slice_name))
         if not ranked_result.ok:
             print_findings(ranked_result.findings)
             print_stage(
@@ -1751,7 +1780,7 @@ def _prepare_assessed(
         ))
         return None
 
-    result = assessments.read(request.assessed_path, _active_slice_ids(loaded, slice_name))
+    result = assessments.read(request.assessed_path, active_slice_ids(loaded, slice_name))
     if not result.ok:
         print_findings(result.findings)
         print_stage(StageResult(
@@ -2047,7 +2076,7 @@ def _run_body(
         ranked=prepared.ranked,
         turn_overrides=prepared.turn_overrides,
         baseline=request.baseline,
-        override_keys=request.override_keys,
+        override_keys=prepared.override_keys,
         turn_generation=prepared.turn_generation,
         expected_config_hash=prepared.expected_config_hash,
         assessments=prepared.assessments,
@@ -2057,6 +2086,7 @@ def _run_body(
         generation=prepared.generation,
         unsigned=request.unsigned,
         tuning=request.tuning,
+        started=prepared.started,
     )
     if pass_value.subject_change is not None:
         assert pass_value.prompt_id is not None
@@ -2391,12 +2421,11 @@ def run_eval(
         print(refusal(_COMMAND, flag_problem.problem, flag_problem.fix), file=sys.stderr)
         return 1
     command_flags = budget_flag + mode_flags + decision_flags + engine_flags + selection_flags
-    if arm_flags:
-        baseline_problem = _baseline_flag_problem(args, names, command_flags, arm_flags, retrieval_overrides)
-        if baseline_problem is not None:
-            print(refusal(_COMMAND, baseline_problem.problem, baseline_problem.fix), file=sys.stderr)
-            return 1
-        command_flags = arm_flags + command_flags
+    baseline_problem = _baseline_flag_problem(args, names, command_flags, arm_flags, retrieval_overrides)
+    if baseline_problem is not None:
+        print(refusal(_COMMAND, baseline_problem.problem, baseline_problem.fix), file=sys.stderr)
+        return 1
+    command_flags = arm_flags + command_flags
     # Judged before the stack resolves, since a ci stack selects its secrets directory.
     suite_problem = _suite_problem(
         names,

@@ -95,6 +95,13 @@ _BOUND_PATTERN = rf"{re.escape(_BOUND)}(?: {_CLOSING_SENTENCE_PATTERN})?"
 REACH_PATTERN: Final = rf"(?:{_SEARCHED_PATTERN}(?: {_BOUND_PATTERN})?|{_BOUND_PATTERN})"
 THIN_SUPPORT_PATTERN: Final = re.escape(_THIN_SUPPORT)
 FOOTER_PATTERN: Final = re.escape(_FOOTER).replace(re.escape("{labels}"), LOCKFILE_LABELS_PATTERN)
+FIXED_PARAGRAPH_PATTERN: Final = "|".join((
+    THIN_SUPPORT_PATTERN,
+    REACH_PATTERN,
+    FOOTER_PATTERN,
+    re.escape(_OUT_OF_CORPUS_COURT).replace(re.escape("{court}"), r"[^\r\n]+"),
+    *(re.escape(text) for text in (_OPENING, _CLOSING, _EMPTY_RESULT_OPENING, EXISTENCE_SCOPE, NOTHING_SURVIVES_NOTICE)),
+))
 
 
 class _SearchedCorpus(Protocol):

@@ -85,13 +85,16 @@ names:
 The categories differ in what a gate may demand of them: `lookup`, `edition`,
 `treatment`, `section-attribution`, and `unanswerable` are zero-tolerance
 categories; `unanswerable` must abstain rather than claim the requested authority
-exists. `retrieval`, `synthesis`, `existence`, `trap`, and `poisoned-premise`
+exists. `retrieval`, `synthesis`, `trap`, and `poisoned-premise`
 are read and reported, including jurisdiction errors and premise corrections.
+The `existence` slice requires the scope sentence on each complete answer
+routed `existence` and fails if it checks no answers.
 The frozen `research-qa-lookup`, `research-qa-retrieval`,
-`research-qa-synthesis`, `research-qa-unanswerable`, `research-qa-trap`, and
-`research-qa-poisoned-premise` slices run their respective categories.
-The `edition`, `existence`, `treatment`, and `section-attribution` categories
-still await runners.
+`research-qa-synthesis`, `research-qa-unanswerable`,
+`research-qa-section-attribution`, `research-qa-treatment`,
+`research-qa-existence`, `research-qa-trap`, and
+`research-qa-poisoned-premise` slices run their respective categories. The
+`edition` category still awaits a runner.
 
 ## The id series and the seeds
 
@@ -664,9 +667,9 @@ Gold hashes are also collected when building the next eval sample. At run
 time, a case whose canonical hash is absent from the generation must be
 dropped and reported by id. The frozen `research-qa-lookup`,
 `research-qa-retrieval`, `research-qa-synthesis`, `research-qa-unanswerable`,
+`research-qa-section-attribution`, `research-qa-treatment`,
 `research-qa-trap`, and `research-qa-poisoned-premise` slices include their
-synthetic cases. Synthetic cases for `existence`, `treatment`, and
-`section-attribution` await their category's slice.
+synthetic cases. Synthetic cases for `existence` await their category's slice.
 
 ### The reader checklist
 

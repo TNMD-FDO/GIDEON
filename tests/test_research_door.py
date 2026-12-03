@@ -29,7 +29,7 @@ from gideon.host.render.api import (
     api_base_url,
 )
 from gideon.host.render.owui import EVAL_IDENTITY
-from gideon.turn import events, plan
+from gideon.turn import events, notice, plan
 from gideon.turn.config import (
     RETRIEVAL_CONFIG,
     OverrideRefusal,
@@ -42,6 +42,7 @@ from gideon.turn.states import State, TurnFailure
 FIXTURES = Path(__file__).with_name("fixtures") / "eval" / "turn-pool"
 RENDERED = Path("/fictitious/research-rendered")
 MESSAGE = "Fictitious confidential message for a retrieval turn"
+PASSAGE_DOC_ID = "f" * 64
 
 
 def turn_pool_fixture(name: str) -> dict[str, Any]:
@@ -72,6 +73,7 @@ def turn_pool_reply(overrides: Mapping[str, object] | None = None, *, reranker: 
         ],
         "provenance": {
             **recorded["provenance"],
+            "route": None,
             "rerank": {"depth": config["stage2_depth"]},
             "support": {"floor": config["abstention.floor"], "dropped": 0},
         },
@@ -174,11 +176,44 @@ class ResearchDoor(unittest.TestCase):
             scope_out_of_corpus=(),
             leg_chunk_ids=expected_leg_chunk_ids(fixture),
             controlling_chunk_ids=(),
+            route=fixture["provenance"]["route"],
         )
         reply = self.send({**fixture, "pool": ranked[1:] + ranked[:1]})
         self.assertEqual(reply, expected)
         assert isinstance(reply, research_door.Reply)
         self.assertIsInstance(reply.leg_chunk_ids, MappingProxyType)
+
+    def test_retrieval_reads_every_plan_intent_and_explicit_null(self) -> None:
+        fixture = turn_pool_reply()
+        for route in (*plan.PLAN_INTENTS, None):
+            with self.subTest(route=route):
+                fixture["provenance"]["route"] = route
+                reply = self.send(fixture)
+                assert isinstance(reply, research_door.Reply)
+                self.assertEqual(reply.route, route)
+
+    def test_retrieval_refuses_a_missing_or_invalid_route(self) -> None:
+        fixture = turn_pool_reply()
+        del fixture["provenance"]["route"]
+        self.assert_invalid_reply(fixture)
+        invalid_routes: tuple[object, ...] = (MESSAGE, 1, False, [], {})
+        for route in invalid_routes:
+            with self.subTest(route=route):
+                fixture["provenance"]["route"] = route
+                self.assert_invalid_reply(fixture)
+
+    def test_existence_exemption_requires_the_existence_route(self) -> None:
+        fixture = {**turn_pool_reply(), "support_level": "none", "final_set": []}
+        fixture["provenance"]["support"]["exemption"] = "existence"
+        fixture["provenance"]["route"] = "existence"
+        reply = self.send(fixture)
+        assert isinstance(reply, research_door.Reply)
+        self.assertEqual((reply.route, reply.exemption), ("existence", "existence"))
+        for route in (*plan.PLAN_INTENTS, None):
+            if route != "existence":
+                with self.subTest(route=route):
+                    fixture["provenance"]["route"] = route
+                    self.assert_invalid_reply(fixture)
 
     def test_reply_keeps_stated_rank_gaps_and_legs_with_no_survivors(self) -> None:
         fixture = turn_pool_reply()
@@ -531,7 +566,8 @@ class ResearchDoor(unittest.TestCase):
             "gideon.evaluation.turns", "gideon.evaluation.turns.door", "gideon.host",
             "gideon.host.render.api", "gideon.host.render.engine", "gideon.host.render.worker",
             "gideon.host.report", "gideon.host.stack", "gideon.host.staging", "gideon.host.sysio",
-            "gideon.turn", "gideon.turn.events", "gideon.turn.finalset", "gideon.turn.plan", "gideon.turn.states",
+            "gideon.turn", "gideon.turn.events", "gideon.turn.finalset", "gideon.turn.notice", "gideon.turn.plan",
+            "gideon.turn.states",
         })
 
 
@@ -552,13 +588,16 @@ def stream_envelope(frames: Sequence[bytes], elapsed: float) -> subprocess.Compl
     return subprocess.CompletedProcess(("fixture",), 0, "\n".join(map(json.dumps, records)), "")
 
 
-def passage_frame(number: int, chunk_id: str, pool_rank: int, document: str) -> bytes:
+def passage_frame(number: int, chunk_id: str, pool_rank: int, document: str, *, doc_id: str = PASSAGE_DOC_ID) -> bytes:
     """Encode a passage fixture with fictitious chip content."""
 
     return events.passage(
         number, chunk_id, pool_rank, name=f"Fictitious party [{number}]",
         citation=f"Fictitious case [{number}]", document=document,
-        payload={"number": number, "chunk_id": chunk_id, "pool_rank": pool_rank, "section_type": "majority"},
+        payload={
+            "number": number, "chunk_id": chunk_id, "pool_rank": pool_rank,
+            "doc_id": doc_id, "section_type": "majority",
+        },
     )
 
 
@@ -605,7 +644,11 @@ class FullResearchTurn(unittest.TestCase):
         provenance = self.retrieval["provenance"]
         return {
             **self.retrieval,
-            "provenance": {**provenance, "support": {**provenance["support"], "exemption": exemption}},
+            "provenance": {
+                **provenance,
+                "route": "existence" if exemption == "existence" else provenance["route"],
+                "support": {**provenance["support"], "exemption": exemption},
+            },
         }
 
     def test_full_send_includes_only_supplied_options(self) -> None:
@@ -683,6 +726,7 @@ class FullResearchTurn(unittest.TestCase):
                         scope_out_of_corpus=(),
                         leg_chunk_ids=expected_leg_chunk_ids(self.retrieval),
                         controlling_chunk_ids=(),
+                        route=self.retrieval["provenance"]["route"],
                     ))
                     self.assertEqual(reply.evidence, tuple(entry["chunk_id"] for entry in self.selected))
                     self.assertEqual(reply.answer, self.answer)
@@ -719,6 +763,29 @@ class FullResearchTurn(unittest.TestCase):
         assert isinstance(reply, research_door.FullReply)
         self.assertEqual(reply.answer, f"{clause} {rendered}.\n\n{closing}")
         self.assertEqual(reply.text_events, 1)
+
+    def test_scope_sentence_counts_only_in_the_terminal_reach_part_of_a_generated_answer(self) -> None:
+        scope = notice.EXISTENCE_SCOPE
+        scoped = f"{self.answer} {scope}"
+        cases: tuple[tuple[str, str, tuple[events.ClosingPartPayload, ...], bool], ...] = (
+            (self.answer, self.delta, ({"kind": "reach", "text": scoped},), True),
+            (self.answer, self.delta, ({"kind": "reach", "text": self.answer},), False),
+            (self.answer, scope, (), False),
+            (scoped, self.delta, (), False),
+            (self.answer, self.delta, ({"kind": "footer", "text": scoped},), False),
+        )
+        retrieval = {**self.retrieval, "provenance": {**self.retrieval["provenance"], "route": "existence"}}
+        retrieve = events.phase("retrieve", retrieval, line=self.retrieve_line)
+        for text, delta, parts, expected in cases:
+            with self.subTest(text=text, delta=delta, parts=parts):
+                terminal = events.answer(text, "complete", self.timings, parts=parts)
+                frames = (*self.passages, retrieve, self.generate, events.text(delta), terminal)
+                reply = self.send(stream_envelope(frames, self.elapsed))
+                assert isinstance(reply, research_door.FullReply)
+                self.assertEqual(reply.retrieval.route, "existence")
+                self.assertIs(reply.scope_line, expected)
+                self.assertNotIn(self.answer, repr(reply))
+                self.assertNotIn(scope, repr(reply))
 
     def test_terminal_text_without_sentences_passes_through(self) -> None:
         terminal = events.encode("answer", {"text": self.answer, "end": "complete", "timings_ms": self.timings})
@@ -778,20 +845,15 @@ class FullResearchTurn(unittest.TestCase):
                 reply = self.send(stream_envelope((*self.prefix, terminal), self.elapsed))
                 self.assert_failure(reply, research_door.Failure("turn-reply-invalid"))
 
-    def test_source_chip_fields_leave_the_reply_unchanged_and_keep_document_text_private(self) -> None:
-        document = "Fictitious wax-sealed source document sentinel."
-        previous = tuple(
-            events.encode("passage", {
-                "number": number, "chunk_id": entry["chunk_id"], "pool_rank": entry["pool_rank"],
-            })
+    def test_passages_are_kept_in_number_order_with_text_out_of_reprs(self) -> None:
+        expected = tuple(
+            research_door.Passage(number, entry["chunk_id"], PASSAGE_DOC_ID, f"Fictitious source passage {number}.")
             for number, entry in enumerate(self.selected, start=1)
         )
-        with_chips = tuple(
-            passage_frame(number, entry["chunk_id"], entry["pool_rank"], document)
-            for number, entry in enumerate(self.selected, start=1)
+        frames = tuple(
+            passage_frame(passage.number, passage.chunk_id, entry["pool_rank"], passage.text)
+            for passage, entry in zip(expected, self.selected, strict=True)
         )
-        for frame in with_chips:
-            self.assertIn(document.encode(), frame)
 
         for terminal, reply_type in (
             (events.answer(self.answer, "complete", self.timings), research_door.FullReply),
@@ -799,27 +861,63 @@ class FullResearchTurn(unittest.TestCase):
         ):
             with self.subTest(reply_type=reply_type.__name__):
                 tail = (self.retrieve, self.generate, events.text(self.delta), terminal)
-                before = self.send(stream_envelope((*previous, *tail), self.elapsed))
-                reply = self.send(stream_envelope((*with_chips, *tail), self.elapsed))
+                reply = self.send(stream_envelope((*frames, *tail), self.elapsed))
                 self.assertIsInstance(reply, reply_type)
-                self.assertEqual(reply, before)
-                self.assertNotIn(document, repr(reply))
-                for field in fields(reply):
-                    self.assertNotIn(document, repr(getattr(reply, field.name)))
+                if isinstance(reply, research_door.FullReply):
+                    self.assertEqual(reply.passages, expected)
+                    self.assertNotIn("passages=", repr(reply))
+                for passage in expected:
+                    self.assertNotIn(passage.text, repr(reply))
+                    for field in fields(reply):
+                        self.assertNotIn(passage.text, repr(getattr(reply, field.name)))
+
+    def test_passage_ignores_renderer_fields_and_unknown_keys(self) -> None:
+        first, *remaining = self.passages
+        body = json.loads(first.splitlines()[1].removeprefix(b"data: "))
+        tail = (*remaining, self.retrieve, self.generate, events.answer(self.answer, "complete", self.timings))
+        original = self.send(stream_envelope((first, *tail), self.elapsed))
+        self.assertIsInstance(original, research_door.FullReply)
+        body.update(name=None, citation=True, unknown=self.delta)
+        body["payload"]["unknown"] = self.delta
+        changed = self.send(stream_envelope((events.encode("passage", body), *tail), self.elapsed))
+        self.assertEqual(changed, original)
+
+    def test_missing_and_malformed_passage_text_or_document_id_are_refused(self) -> None:
+        first, *remaining = self.passages
+        body = json.loads(first.splitlines()[1].removeprefix(b"data: "))
+        tail = (*remaining, self.retrieve, self.generate, events.answer(self.answer, "complete", self.timings))
+        invalid = {
+            "missing document": {key: value for key, value in body.items() if key != "document"},
+            "missing payload": {key: value for key, value in body.items() if key != "payload"},
+            "missing doc_id": {**body, "payload": {}},
+            "malformed payload": {**body, "payload": self.delta},
+        }
+        malformed: tuple[object, ...] = (None, "", True, {})
+        for value in malformed:
+            invalid[f"document {value!r}"] = {**body, "document": value}
+            invalid[f"doc_id {value!r}"] = {**body, "payload": {**body["payload"], "doc_id": value}}
+        for label, payload in invalid.items():
+            with self.subTest(label=label):
+                result = self.send(stream_envelope((events.encode("passage", payload), *tail), self.elapsed))
+                self.assert_failure(result, research_door.Failure("turn-reply-invalid"))
+                self.assertNotIn(body["document"], repr(result))
 
     def test_fixed_answer_streams_keep_the_pool_with_zero_evidence_and_attempts(self) -> None:
         timings = {"total": self.timings["total"]}
-        cases: tuple[tuple[dict[str, Any], events.EndWord, str | None], ...] = (
-            (self.retrieval, "abstained", None),
-            (self.retrieval_with_exemption(None), "abstained", None),
-            (self.retrieval_with_exemption("existence"), "complete", "existence"),
+        exempt = self.retrieval_with_exemption("existence")
+        scoped = f"{self.answer}\n\n{notice.EXISTENCE_SCOPE}"
+        cases: tuple[tuple[dict[str, Any], events.EndWord, str | None, str, bool], ...] = (
+            (self.retrieval, "abstained", None, self.answer, False),
+            (self.retrieval_with_exemption(None), "abstained", None, scoped, False),
+            (exempt, "complete", "existence", scoped, True),
+            (exempt, "complete", "existence", self.answer, False),
         )
-        for retrieval, end, exemption in cases:
-            with self.subTest(support=retrieval["provenance"]["support"], end=end):
+        for retrieval, end, exemption, text, scope_line in cases:
+            with self.subTest(support=retrieval["provenance"]["support"], end=end, scope_line=scope_line):
                 retrieve = events.phase(
                     "retrieve", {**retrieval, "support_level": "none", "final_set": []}, line=self.retrieve_line,
                 )
-                answer = events.answer(self.answer, end, timings)
+                answer = events.answer(text, end, timings)
 
                 reply = self.send(stream_envelope((retrieve, answer), self.elapsed))
 
@@ -827,10 +925,13 @@ class FullResearchTurn(unittest.TestCase):
                 self.assertEqual((reply.retrieval.support_level, reply.retrieval.exemption), ("none", exemption))
                 self.assertEqual(reply.retrieval.chunk_ids, tuple(entry["chunk_id"] for entry in self.ranked_pool))
                 self.assertEqual(reply.evidence, ())
+                self.assertEqual(reply.passages, ())
                 self.assertEqual((reply.attempts, reply.text_events), (0, 0))
-                self.assertEqual((reply.end, reply.answer, reply.family), (end, self.answer, None))
+                self.assertEqual((reply.end, reply.answer, reply.family), (end, text, None))
+                self.assertIs(reply.scope_line, scope_line)
                 self.assertEqual((reply.timings_ms, reply.latency_ms, reply.elapsed), (timings, timings["total"], self.elapsed))
                 self.assertNotIn(self.answer, repr(reply))
+                self.assertNotIn(notice.EXISTENCE_SCOPE, repr(reply))
 
     def test_malformed_abstention_streams_return_the_invalid_reply_code(self) -> None:
         unsupported = {**self.retrieval, "support_level": "none", "final_set": []}

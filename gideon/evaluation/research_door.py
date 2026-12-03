@@ -5,7 +5,7 @@
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from sys import float_info
@@ -20,7 +20,7 @@ from gideon.host.render.worker import COURT_PATTERN, GENERATION_PATTERN
 from gideon.host.report import Problem, Timeout
 from gideon.host.staging import DIGEST_PATTERN, LABEL_PATTERN
 from gideon.host.sysio import Host, PathLike
-from gideon.turn import events, plan
+from gideon.turn import events, notice, plan
 from gideon.turn.finalset import (
     SUPPORT_EXEMPTIONS,
     SUPPORT_LEVELS,
@@ -67,6 +67,17 @@ class Reply:
     scope_out_of_corpus: tuple[str, ...]
     leg_chunk_ids: Mapping[str, tuple[tuple[int, str], ...]]
     controlling_chunk_ids: tuple[tuple[int, str], ...]
+    route: plan.PlanIntent | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Passage:
+    """A numbered passage sent in a Research turn."""
+
+    number: int
+    chunk_id: str
+    doc_id: str
+    text: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +86,7 @@ class FullReply:
 
     retrieval: Reply
     evidence: tuple[str, ...]
+    passages: tuple[Passage, ...] = field(repr=False)
     answer: str = field(repr=False)
     end: events.EndWord
     family: str | None = field(repr=False)
@@ -83,6 +95,7 @@ class FullReply:
     timings_ms: Mapping[str, float | None] = field(repr=False)
     latency_ms: float
     elapsed: float | None
+    scope_line: bool
     repair_seen: bool = False
 
 
@@ -286,6 +299,13 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
     exemption = support.get("exemption")
     if exemption is not None and (exemption not in SUPPORT_EXEMPTIONS or support_level != "none"):
         return Failure("turn-reply-invalid")
+    route = provenance.get("route")
+    if (
+        "route" not in provenance
+        or (route is not None and (not isinstance(route, str) or route not in plan.PLAN_INTENTS))
+        or (exemption == "existence" and route != "existence")
+    ):
+        return Failure("turn-reply-invalid")
     scope = _scope(provenance)
     if scope is None:
         return Failure("turn-reply-invalid")
@@ -319,11 +339,12 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
         scope_out_of_corpus=scope_out_of_corpus,
         leg_chunk_ids=leg_chunk_ids,
         controlling_chunk_ids=controlling_chunk_ids,
+        route=cast(plan.PlanIntent | None, route),
     )
 
 
 def _parse_answer(
-    data: dict[str, object], retrieval: Reply, evidence: tuple[str, ...], attempts: int,
+    data: dict[str, object], retrieval: Reply, passages: tuple[Passage, ...], attempts: int,
     text_events: int, elapsed: float | None, *, repair_seen: bool,
 ) -> FullReply | Failure:
     answer, end = data.get("text"), data.get("end")
@@ -332,7 +353,7 @@ def _parse_answer(
         return Failure("turn-reply-invalid")
     if retrieval.support_level == "none":
         expected_end = "abstained" if retrieval.exemption is None else "complete"
-        if end != expected_end or evidence or attempts:
+        if end != expected_end or passages or attempts:
             return Failure("turn-reply-invalid")
     elif end == "abstained" or not attempts:
         return Failure("turn-reply-invalid")
@@ -353,18 +374,27 @@ def _parse_answer(
         if value is not None and type(value) is not int and type(value) is not float:
             return Failure("turn-reply-invalid")
 
+    parts = data.get("parts", [])
     try:
-        answer = events.compose_reply(answer, data.get("sentences", []), data.get("parts", []))
+        composed = events.compose_reply(answer, data.get("sentences", []), parts)
     except ValueError:
         return Failure("turn-reply-invalid")
+    if retrieval.exemption == "existence":
+        scope_line = notice.EXISTENCE_SCOPE in answer
+    else:
+        scope_line = any(
+            part["kind"] == "reach" and notice.EXISTENCE_SCOPE in part["text"]
+            for part in cast(Sequence[events.ClosingPartPayload], parts)
+        )
     return FullReply(
-        retrieval, evidence, answer, cast(events.EndWord, end), family,
-        attempts, text_events, MappingProxyType(raw_timings), float(total), elapsed, repair_seen=repair_seen,
+        retrieval, tuple(passage.chunk_id for passage in passages), passages, composed, cast(events.EndWord, end),
+        family, attempts, text_events, MappingProxyType(raw_timings), float(total), elapsed,
+        scope_line=scope_line, repair_seen=repair_seen,
     )
 
 
 def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
-    passages: list[tuple[int, str]] = []
+    passages: list[tuple[int, Passage]] = []
     retrieval: Reply | None = None
     attempts = 0
     text_events = 0
@@ -377,12 +407,16 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
         match record.name:
             case "passage" if retrieval is None:
                 number, rank, chunk_id = data.get("number"), data.get("pool_rank"), data.get("chunk_id")
+                document, payload = data.get("document"), data.get("payload")
+                doc_id = payload.get("doc_id") if isinstance(payload, dict) else None
                 if (
                     type(number) is not int or number != len(passages) + 1
                     or type(rank) is not int or rank < 1 or not isinstance(chunk_id, str)
+                    or not isinstance(document, str) or not document
+                    or not isinstance(doc_id, str) or not doc_id
                 ):
                     return Failure("turn-reply-invalid")
-                passages.append((rank, chunk_id))
+                passages.append((rank, Passage(number, chunk_id, doc_id, document)))
             case "phase" if stage == "retrieve" and retrieval is None:
                 body = data.get("retrieval")
                 if not isinstance(body, dict):
@@ -392,8 +426,8 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
                     return parsed
                 retrieval = parsed
                 if any(
-                    rank > len(retrieval.fused_chunk_ids) or retrieval.fused_chunk_ids[rank - 1] != chunk_id
-                    for rank, chunk_id in passages
+                    rank > len(retrieval.fused_chunk_ids) or retrieval.fused_chunk_ids[rank - 1] != passage.chunk_id
+                    for rank, passage in passages
                 ):
                     return Failure("turn-reply-invalid")
             case "phase" if stage == "generate" and retrieval is not None and not repair_seen:
@@ -412,8 +446,10 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
             case "failure" if position == len(reply.named_events) and isinstance(data.get("error"), dict):
                 return Failure("turn-failed", _state(record.payload))
             case "answer" if retrieval is not None and position == len(reply.named_events):
-                evidence = tuple(chunk_id for _, chunk_id in passages)
-                return _parse_answer(data, retrieval, evidence, attempts, text_events, reply.elapsed, repair_seen=repair_seen)
+                return _parse_answer(
+                    data, retrieval, tuple(passage for _, passage in passages),
+                    attempts, text_events, reply.elapsed, repair_seen=repair_seen,
+                )
             case _:
                 return Failure("turn-reply-invalid")
     return Failure("turn-reply-invalid")

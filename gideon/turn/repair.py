@@ -40,12 +40,13 @@ class RepairReply:
 
 @dataclass(frozen=True, slots=True)
 class RewriteTagCounts:
-    """Counts of the original tags in the checked rewrites."""
+    """Counts of the typed tags and bare markers in the checked rewrites."""
 
     tags: int
     resolved: int
     outside_final_set: int
     malformed: int
+    bare_markers: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,7 +225,7 @@ async def repair_answer(
     outcome = reply.outcome
     if outcome == "complete":
         rewrites = {entry.sentence.position: text for entry, text in zip(sent, reply.rewrites, strict=True)}
-        candidate = hold.model_text(rewrites)
+        candidate = hold.model_text(rewrites, screened=True)
         state = stream_state(question, source, chat_id)
         verdict = guardrail.judge_rendered((candidate,), candidate, state.supplied, state.confirmation)
         if isinstance(verdict, guardrail.Trip):
@@ -238,7 +239,7 @@ async def repair_answer(
                 tally.add(pieces)
                 if passes:
                     ends[position] = pieces
-    return RepairOutcome(
-        arm, len(sent), outcome, RewriteTagCounts(tally.tags, tally.resolved, tally.outside_final_set, tally.malformed),
-        MappingProxyType(ends), reply.finish_reason, reply.usage, trip,
+    counts = RewriteTagCounts(
+        tally.tags, tally.resolved, tally.outside_final_set, tally.malformed, bare_markers=tally.bare_markers,
     )
+    return RepairOutcome(arm, len(sent), outcome, counts, MappingProxyType(ends), reply.finish_reason, reply.usage, trip)

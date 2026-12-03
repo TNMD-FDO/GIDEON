@@ -2,8 +2,7 @@
 
 import json
 import re
-import subprocess
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Final, TypeGuard
@@ -11,7 +10,6 @@ from typing import Final, TypeGuard
 from gideon.evaluation import record
 from gideon.evaluation.rankmetrics import Coordinates
 from gideon.evaluation.results import RunContext
-from gideon.host import stack
 from gideon.host.index.sample import SOURCE_ID_MAX_LENGTH, SOURCE_ID_PATTERN
 from gideon.host.render.worker import COURT_PATTERN, GENERATION_PATTERN
 from gideon.host.report import Problem
@@ -51,6 +49,20 @@ _PASSAGE_OPINIONS_SQL: Final = """SELECT row_to_json(opinion) FROM (
     WHERE doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
     ORDER BY doc_id
 ) AS opinion;"""
+_MANIFEST_BY_SOURCE_SQL: Final = """SELECT row_to_json(manifest) FROM (
+    SELECT source_id, doc_id, canonical_text_sha256 FROM public.generation_documents
+    WHERE gen_id = :'v_name' AND source_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY source_id
+) AS manifest;"""
+_CHUNKS_BY_SPAN_SQL: Final = """SELECT row_to_json(chunk) FROM (
+    SELECT chunks.chunk_id, chunks.doc_id, chunks.char_start, chunks.char_end FROM public.chunks AS chunks
+    JOIN (
+        SELECT split_part(span, ':', 1) AS doc_id, split_part(span, ':', 2)::integer AS char_start,
+            split_part(span, ':', 3)::integer AS char_end
+        FROM jsonb_array_elements_text(:'v_ids'::jsonb) AS span
+    ) AS wanted USING (doc_id, char_start, char_end)
+    ORDER BY chunks.chunk_id
+) AS chunk;"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +135,14 @@ def _document_id_row(row: dict[str, object]) -> tuple[str, str] | None:
     return source_id, doc_id
 
 
+def _source_manifest_row(row: dict[str, object]) -> tuple[str, tuple[str, str]] | None:
+    parsed = _manifest_row(row)
+    if parsed is None:
+        return None
+    doc_id, (source_id, digest) = parsed
+    return source_id, (doc_id, digest)
+
+
 def _court_row(row: dict[str, object]) -> tuple[str, str] | None:
     doc_id, court = row.get("doc_id"), row.get("court")
     if (
@@ -157,45 +177,6 @@ def _passage_opinion_row(
     return doc_id, (case_name, tuple(reporter_cites), docket, court, decided)
 
 
-def _read_rows[T](
-    host: Host, rendered_dir: PathLike, ids: set[str], *,
-    label: str, statement: str, parse: Callable[[dict[str, object]], tuple[str, T] | None],
-    header: str = "",
-) -> dict[str, T] | Problem:
-    """Read bounded batches in one psql invocation and validate rows across them."""
-
-    if not ids:
-        return {}
-    ordered = sorted(ids)
-    lines = [header] if header else []
-    for start in range(0, len(ordered), BATCH_SIZE):
-        lines.append(bind("v_ids", json.dumps(ordered[start:start + BATCH_SIZE], separators=(",", ":"))))
-        lines.append(statement)
-
-    fix = f"Run {stack.logs_fix(rendered_dir, record.POSTGRES_SERVICE)}, then retry."
-    try:
-        result = host.run(record.reader_argv(rendered_dir), input="\n".join(lines) + "\n")
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        return Problem(f"{label} read could not run", fix)
-    if result.returncode != 0:
-        return Problem(f"{label} read failed (exit {result.returncode})", fix)
-
-    rows: dict[str, T] = {}
-    for line in result.stdout.splitlines():
-        try:
-            value = json.loads(line)
-        except (ValueError, RecursionError):
-            return Problem(f"{label} row is invalid", fix)
-        parsed = parse(value) if isinstance(value, dict) else None
-        if parsed is None:
-            return Problem(f"{label} row is invalid", fix)
-        identifier, fields = parsed
-        if identifier not in ids or identifier in rows:
-            return Problem(f"{label} row is invalid", fix)
-        rows[identifier] = fields
-    return rows
-
-
 def read_coordinates(
     name: str, pools: Mapping[str, Sequence[str]], context: RunContext,
 ) -> dict[str, tuple[Coordinates | None, ...]] | Problem:
@@ -204,15 +185,16 @@ def read_coordinates(
     if re.fullmatch(GENERATION_PATTERN, name) is None:
         return Problem("generation name is invalid", "Select a recorded generation, then retry.")
 
-    chunks = _read_rows(
+    chunks = record.read_keyed_rows(
         context.host, context.production_dir, {chunk_id for pool in pools.values() for chunk_id in pool},
-        label="pool chunk", statement=_CHUNKS_SQL, parse=_chunk_row,
+        label="pool chunk", statement=_CHUNKS_SQL, parse=_chunk_row, batch_size=BATCH_SIZE,
     )
     if isinstance(chunks, Problem):
         return chunks
-    manifest = _read_rows(
+    manifest = record.read_keyed_rows(
         context.host, context.turns_dir, {doc_id for doc_id, _, _ in chunks.values()},
-        label="generation manifest", statement=_MANIFEST_SQL, parse=_manifest_row, header=bind("v_name", name),
+        label="generation manifest", statement=_MANIFEST_SQL, parse=_manifest_row,
+        header=bind("v_name", name), batch_size=BATCH_SIZE,
     )
     if isinstance(manifest, Problem):
         return manifest
@@ -234,21 +216,22 @@ def read_passage_facts(
     if re.fullmatch(GENERATION_PATTERN, name) is None:
         return Problem("generation name is invalid", "Select a recorded generation, then retry.")
 
-    chunks = _read_rows(
-        host, production_dir, chunk_ids, label="pool chunk", statement=_PASSAGE_CHUNKS_SQL, parse=_passage_chunk_row,
+    chunks = record.read_keyed_rows(
+        host, production_dir, chunk_ids, label="pool chunk", statement=_PASSAGE_CHUNKS_SQL,
+        parse=_passage_chunk_row, batch_size=BATCH_SIZE,
     )
     if isinstance(chunks, Problem):
         return chunks
     document_ids = {doc_id for doc_id, _, _, _ in chunks.values()}
-    manifest = _read_rows(
+    manifest = record.read_keyed_rows(
         host, turns_dir, document_ids, label="generation manifest",
-        statement=_MANIFEST_SQL, parse=_manifest_row, header=bind("v_name", name),
+        statement=_MANIFEST_SQL, parse=_manifest_row, header=bind("v_name", name), batch_size=BATCH_SIZE,
     )
     if isinstance(manifest, Problem):
         return manifest
-    opinions = _read_rows(
+    opinions = record.read_keyed_rows(
         host, production_dir, document_ids, label="opinion caption",
-        statement=_PASSAGE_OPINIONS_SQL, parse=_passage_opinion_row,
+        statement=_PASSAGE_OPINIONS_SQL, parse=_passage_opinion_row, batch_size=BATCH_SIZE,
     )
     if isinstance(opinions, Problem):
         return opinions
@@ -261,21 +244,97 @@ def read_passage_facts(
     return resolved
 
 
+def _span_key(span: tuple[str, int, int]) -> str:
+    doc_id, start, end = span
+    return f"{doc_id}:{start}:{end}"
+
+
+def read_chunk_ids(
+    name: str, coordinates: set[Coordinates], host: Host, *, production_dir: PathLike, turns_dir: PathLike,
+) -> dict[Coordinates, str | None] | Problem:
+    """Resolve exact spans on the generation's canonical text to production chunk ids.
+
+    Equal spans of one canonical text are equal text, so when multiple
+    pipelines hold the span, take the lowest chunk id.
+    """
+
+    if re.fullmatch(GENERATION_PATTERN, name) is None:
+        return Problem("generation name is invalid", "Select a recorded generation, then retry.")
+
+    manifest = record.read_keyed_rows(
+        host, turns_dir, {source_id for source_id, _, _, _ in coordinates},
+        label="generation manifest", statement=_MANIFEST_BY_SOURCE_SQL, parse=_source_manifest_row,
+        header=bind("v_name", name), batch_size=BATCH_SIZE,
+    )
+    if isinstance(manifest, Problem):
+        return manifest
+
+    spans: dict[Coordinates, tuple[str, int, int]] = {}
+    for coordinate in coordinates:
+        source_id, digest, start, end = coordinate
+        document = manifest.get(source_id)
+        if document is None:
+            continue
+        doc_id, canonical_digest = document
+        if canonical_digest == digest:
+            spans[coordinate] = (doc_id, start, end)
+    # A span binds as one "doc_id:start:end" string: a document id is hex, so the
+    # separator never occurs inside it.
+    chunks = _read_span_chunks(host, production_dir, {_span_key(span) for span in spans.values()})
+    if isinstance(chunks, Problem):
+        return chunks
+
+    lowest: dict[tuple[str, int, int], str] = {}
+    for chunk_id, span in chunks.items():
+        if span not in lowest or chunk_id < lowest[span]:
+            lowest[span] = chunk_id
+    resolved: dict[Coordinates, str | None] = dict.fromkeys(sorted(coordinates))
+    resolved.update((coordinate, lowest.get(span)) for coordinate, span in spans.items())
+    return resolved
+
+
+def _read_span_chunks(
+    host: Host, production_dir: PathLike, keys: set[str],
+) -> dict[str, tuple[str, int, int]] | Problem:
+    """Read chunks by bound span keys, each row's span held to one requested key."""
+
+    if not keys:
+        return {}
+    ordered = sorted(keys)
+    lines = []
+    for start in range(0, len(ordered), BATCH_SIZE):
+        lines.append(bind("v_ids", json.dumps(ordered[start:start + BATCH_SIZE], separators=(",", ":"))))
+        lines.append(_CHUNKS_BY_SPAN_SQL)
+    decoded = record.read_json_rows(
+        host, production_dir, "\n".join(lines) + "\n", label="pool chunk", parse=_chunk_row,
+    )
+    if isinstance(decoded, Problem):
+        return decoded
+
+    rows: dict[str, tuple[str, int, int]] = {}
+    for chunk_id, span in decoded:
+        if _span_key(span) not in keys or chunk_id in rows:
+            return Problem("pool chunk row is invalid", record.reader_logs_fix(production_dir))
+        rows[chunk_id] = span
+    return rows
+
+
 def read_courts(name: str, source_ids: set[str], context: RunContext) -> dict[str, str] | Problem:
     """Map held source ids to courts via the selected manifest and production's opinions."""
 
     if re.fullmatch(GENERATION_PATTERN, name) is None:
         return Problem("generation name is invalid", "Select a recorded generation, then retry.")
 
-    documents = _read_rows(
+    documents = record.read_keyed_rows(
         context.host, context.turns_dir, source_ids,
-        label="generation manifest", statement=_DOCUMENT_IDS_SQL, parse=_document_id_row, header=bind("v_name", name),
+        label="generation manifest", statement=_DOCUMENT_IDS_SQL, parse=_document_id_row,
+        header=bind("v_name", name), batch_size=BATCH_SIZE,
     )
     if isinstance(documents, Problem):
         return documents
-    courts = _read_rows(
+    courts = record.read_keyed_rows(
         context.host, context.production_dir, set(documents.values()),
-        label="opinion court", statement=_COURTS_SQL, parse=_court_row,
+        label="opinion court", statement=_COURTS_SQL, parse=_court_row, batch_size=BATCH_SIZE,
     )
     if isinstance(courts, Problem):
         return courts

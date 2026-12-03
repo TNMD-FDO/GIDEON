@@ -124,6 +124,39 @@ class Baselines(unittest.TestCase):
         self.assertEqual(baselines.merge_overrides(None, pairs), _LABEL_OVERRIDES)
         self.assertEqual(baselines.merge_overrides(word, pairs), {**baseline, **_LABEL_OVERRIDES})
 
+    def test_empty_requirements_return_the_original_arm(self) -> None:
+        for arm in (None, _LABEL_OVERRIDES):
+            with self.subTest(arm=arm):
+                self.assertIs(baselines.merge_required_overrides("fictitious-slice", arm, {}), arm)
+
+    def test_required_settings_merge_with_a_silent_or_agreeing_arm(self) -> None:
+        required = baselines.BASELINES["plan-on"]
+        for arm, expected in (
+            (None, required),
+            (_LABEL_OVERRIDES, {**_LABEL_OVERRIDES, **required}),
+            ({**_LABEL_OVERRIDES, **required}, {**_LABEL_OVERRIDES, **required}),
+        ):
+            with self.subTest(arm=arm):
+                self.assertEqual(baselines.merge_required_overrides("fictitious-slice", arm, required), expected)
+
+    def test_required_settings_refuse_a_conflicting_arm(self) -> None:
+        name = "fictitious-slice"
+        arm = baselines.BASELINES["plan-off"]
+        required = baselines.BASELINES["plan-on"]
+        problem = baselines.merge_required_overrides(name, arm, required)
+        assert isinstance(problem, Problem)
+        key, = required
+        for detail in (name, key, repr(required[key]), repr(arm[key])):
+            self.assertIn(detail, problem.problem)
+        self.assertEqual(problem.fix, f"Remove the flag that sets {key!r}, then retry.")
+
+    def test_required_settings_check_the_combined_arm_against_the_whitelist(self) -> None:
+        arm = {"rerank.stage2": "off"}
+        required = {"abstention.floor": 0.25}
+        expected = baselines.merge_overrides(None, tuple({**arm, **required}.items()))
+        self.assertIsInstance(expected, Problem)
+        self.assertEqual(baselines.merge_required_overrides("fictitious-slice", arm, required), expected)
+
     def test_merge_refusals_follow_rule_order_without_echoing_the_pairs(self) -> None:
         for baseline, pairs, expected in OVERRIDE_REFUSALS:
             with self.subTest(rule=expected.problem):

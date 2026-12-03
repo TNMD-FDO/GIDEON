@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -111,6 +112,7 @@ class RunContext:
 
     ``turns_dir`` is the rendered directory of the stack whose turns run.
     ``production_dir`` is the rendered directory of the project whose engine the judge calls.
+    ``started`` bounds record reads to rows written since the run began.
     ``judge_retry`` holds the sampling settings and seed for a slice that names a judge prompt.
     ``checkout`` is the tree the run takes its cases, reference, and provenance
     from; a runner reads release content such as seeds beneath it, never beside
@@ -161,4 +163,5 @@ class RunContext:
     expected_config_hash: str | None = field(default=None, kw_only=True)
     unsigned: bool = field(default=False, kw_only=True)
     tuning: bool = field(default=False, kw_only=True)
+    started: datetime | None = field(default=None, kw_only=True)
     message_id_factory: Callable[[], str] = field(default=lambda: str(uuid4()), kw_only=True)

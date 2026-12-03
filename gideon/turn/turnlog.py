@@ -341,6 +341,7 @@ def _repair_report(outcome: RepairOutcome | None) -> dict[str, object] | None:
         "sent": _nonnegative_int(outcome.sent),
         "outcome": _word(outcome.outcome, _REPAIR_WORDS),
         "tag_resolution": _tag_resolution(outcome.tag_counts),
+        "bare_markers": _nonnegative_int(outcome.tag_counts.bare_markers),
     }
 
 
@@ -369,9 +370,24 @@ def _gate_report(
         "nested": _vocabulary_counts(tallies.get(_NESTED_CHECK.id), _NESTED_CHECK.tally_words),
         "details": _vocabulary_counts(tallies.get(_DETAIL_CHECK.id), _DETAIL_CHECK.tally_words),
         "tag_resolution": _tag_resolution(citations),
+        "bare_markers": {
+            "count": _nonnegative_int(citations.bare_markers),
+            "entries": [
+                {
+                    "ordinal": _positive_int(entry.ordinal),
+                    "number": _nonnegative_int(entry.number),
+                    "chunk_id": guardrail.bounded_id(entry.chunk_id),
+                }
+                for entry in citations.bare_marker_entries[:TAG_ENTRY_LIMIT]
+            ],
+            "entries_truncated": _entries_truncated(
+                citations.bare_marker_entries_truncated, len(citations.bare_marker_entries), TAG_ENTRY_LIMIT,
+            ),
+        },
         "citations": {
             "full": _nonnegative_int(citations.full),
             "short": _nonnegative_int(citations.short),
+            "bare_markers_removed": _nonnegative_int(citations.bare_markers_removed),
             "sections": _vocabulary_counts(citations.sections, SECTION_LABELS),
             "badges": _vocabulary_counts(citations.badges, BADGE_KEYS),
             "risk": _vocabulary_counts(citations.risk, _RISK_STATES),

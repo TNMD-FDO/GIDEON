@@ -369,7 +369,9 @@ class SyntheticSetContract(TestCase):
             assert result.loaded is not None
             lookup_harvest = SET_ROOT / "slices" / "research-qa-lookup" / "harvest.ids"
             self.assertTrue(absent_from_export(lookup_harvest, export_root))
-            for category in ("lookup", "unanswerable", "trap", "poisoned-premise"):
+            for category in (
+                "lookup", "unanswerable", "existence", "trap", "poisoned-premise", "section-attribution", "treatment",
+            ):
                 with self.subTest(category=category):
                     self.assertEqual(result.loaded.slice_lists[f"research-qa-{category}"], {
                         "synthetic": tuple(case["id"] for case in self.cases[category]),
@@ -391,8 +393,10 @@ class SyntheticSetContract(TestCase):
         for category, cases in self.cases.items():
             case_ids = {cast(str, case["id"]) for case in cases}
             allowed = slices / f"research-qa-{category}" / "synthetic.ids"
-            if category in {"lookup", "unanswerable", "trap", "poisoned-premise"}:
+            if category in {"lookup", "unanswerable", "existence", "trap", "poisoned-premise"}:
                 self.assertEqual(set(allowed.read_text(encoding="utf-8").splitlines()), case_ids)
+            elif category in {"section-attribution", "treatment"}:
+                self.assertEqual(allowed.read_bytes(), "".join(f"{case['id']}\n" for case in cases).encode("utf-8"))
             for path in paths:
                 if path == allowed:
                     continue

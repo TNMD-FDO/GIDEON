@@ -1,0 +1,1533 @@
+{
+  "shape_rule": "citation-shapes@1",
+  "cases": {
+    "clean-full-short": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. Supp. 3d 51, 54–55, 57 (Imag. Cir. 2097) (negative cite: In re Light (en banc) — check) [persuasive] [unpublished] [1]. See Beacon, 812 Fict. Supp. 3d at 54 [fn 7] [1]. The opinion says “Fictitious source”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": [
+            {"label": "54", "char_start": 0, "char_end": 18, "scheme": "fictitious"},
+            {"label": "55", "char_start": 18, "char_end": 30, "scheme": "fictitious"},
+            {"label": "57", "char_start": 30, "char_end": 41, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 1, "pincites": {"pinned": 1, "ranged": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1, "ranged": 1}, "codes": []}
+      }
+    },
+    "marker-outside": {
+      "question": "Fictitious question about an unheld opinion.",
+      "answer": "Fictitious Beacon, 812 Fict. Supp. 3d 51 [2].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["marker-outside-evidence"]}
+      }
+    },
+    "bracketed-footnote-label": {
+      "question": "Fictitious question about a footnoted lantern rule.",
+      "answer": "The footnote is from Fictitious Beacon v. Lantern, 812 Fict. Supp. 3d 51 (Imag. Cir. 2097) (pincite unavailable — no page data for this text) [fn [18]] [1]. It cites a treatise Beacon, 812 Fict. Supp. 3d 51 [fn [18]] [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 2, "short": 0, "pincites": {}, "unpinciteable_lines": 1},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {}, "codes": []},
+        "pincite_precision": {"counted": false, "tallies": {"unpinciteable_lines": 1}, "codes": []}
+      }
+    },
+    "footnote-label-before-display-badges": {
+      "question": "Fictitious question about a footnoted lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. Supp. 3d 51 [fn [18]] [persuasive] [unpublished] [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []}
+      }
+    },
+    "footnote-label-in-prose": {
+      "question": "Fictitious question about a footnoted lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. Supp. 3d 51 [1]. See [fn [18]] for the exception.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": ["marker-outside-evidence"]},
+        "fabrication": {"counted": true, "tallies": {}, "codes": ["marker-not-rendered"]}
+      }
+    },
+    "chunk-no-record": {
+      "question": "Fictitious question about forgotten lanterns.",
+      "answer": "Fictitious Beacon, 812 Fict. Supp. 3d 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-d", "doc_id": "fictitious-missing-chunk", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {},
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["no-record"]}
+      }
+    },
+    "opinion-no-record": {
+      "question": "Fictitious question about forgotten candles.",
+      "answer": "Fictitious Beacon [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-e", "doc_id": "fictitious-missing-opinion", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-e": {
+          "doc_id": "fictitious-missing-opinion",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": null,
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["no-record"]}
+      }
+    },
+    "wrong-reporter-cite": {
+      "question": "Fictitious question about the first page.",
+      "answer": "Fictitious Beacon, 812 Fict. Supp. 3d 49, 54 (Imag. Cir. 2097) [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": [
+            {"label": "54", "char_start": 0, "char_end": 41, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["cite-not-of-record"]},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1}, "codes": []}
+      }
+    },
+    "reference-missing": {
+      "question": "Fictitious question about the beacon.",
+      "answer": "Fictitious Beacon (Imag. Cir. 2097) [publication status unknown] [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["reference-missing"]}
+      }
+    },
+    "no-reference-of-record": {
+      "question": "Fictitious question about a bare opinion.",
+      "answer": "Fictitious Beacon (Imag. Cir. Apr. 3, 2097) [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-b", "doc_id": "fictitious-bare", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-b": {
+          "doc_id": "fictitious-bare",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": [], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []}
+      }
+    },
+    "docket-only": {
+      "question": "Fictitious question about the lantern docket.",
+      "answer": "Fictitious Beacon, No. 31-42 (Imag. Cir. Apr. 3, 2097) [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-c", "doc_id": "fictitious-docket", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-c": {
+          "doc_id": "fictitious-docket",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["2097 U.S. App. LEXIS 311"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []}
+      }
+    },
+    "vendor-is-not-an-own-cite": {
+      "question": "What does the fictitious 2097 U.S. App. LEXIS 311 say about the lantern?",
+      "answer": "Fictitious Beacon, 2097 U.S. App. LEXIS 311 (Imag. Cir. 2097) [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-c", "doc_id": "fictitious-docket", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-c": {
+          "doc_id": "fictitious-docket",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["2097 U.S. App. LEXIS 311"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["reference-missing"]}
+      }
+    },
+    "previous-marker-ends-window": {
+      "question": "Fictitious question about two lantern references.",
+      "answer": "Fictitious Beacon, 59 Imag. 711 [1] [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 1, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": ["reference-missing"]}
+      }
+    },
+    "paragraph-ends-window": {
+      "question": "What does the fictitious 59 Imag. 711 say about the lantern?",
+      "answer": "Fictitious Beacon, 59 Imag. 711\n\n[1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["reference-missing"]}
+      }
+    },
+    "closing-marker-ignored": {
+      "question": "Fictitious question about an installed court.",
+      "answer": "Searched: Fictitious Lantern Court [9], case law as of April 3, 2097.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": false, "tallies": {}, "codes": []}
+      }
+    },
+    "report-only-counted": {
+      "question": "Fictitious question about a missing marker.",
+      "answer": "Fictitious Beacon discusses the lantern rule.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 0, "short": 1, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 0}, "codes": ["citation-unseen"]}
+      }
+    },
+    "marker-not-rendered": {
+      "question": "Fictitious question about an unreported lantern citation.",
+      "answer": "Fictitious Beacon, 59 Imag. 711 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {}, "codes": ["marker-not-rendered"]}
+      }
+    },
+    "null-report-with-marker": {
+      "question": "Fictitious question about the lantern precedent.",
+      "answer": "Fictitious Beacon, 59 Imag. 711 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": null,
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["no-report"]},
+        "fabrication": {"counted": true, "tallies": {}, "codes": ["no-report"]}
+      }
+    },
+    "null-report-with-prose": {
+      "question": "Fictitious question about the beacons.",
+      "answer": "Fictitious Beacon discusses the lantern rule.",
+      "passages": [],
+      "chunks": {},
+      "report": null,
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {}, "codes": ["no-report"]}
+      }
+    },
+    "null-report-with-fixed-text": {
+      "question": "Fictitious question about an installed court.",
+      "answer": "Searched: Fictitious Lantern Court [9], case law as of April 3, 2097.",
+      "passages": [],
+      "chunks": {},
+      "report": null,
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": false, "tallies": {}, "codes": []}
+      }
+    },
+    "planted-free-case-cite": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The lantern was lit. See 815 Fict. 55.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"]}
+      }
+    },
+    "short-case-cite": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "See Beacon, 812 Fict. at 54.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-short-form.own": 1}, "codes": ["free-short-form"]}
+      }
+    },
+    "vendor-cite-with-different-star-page": {
+      "question": "What does the fictitious 2097 WL 311, at *7 say about the lantern?",
+      "answer": "See Beacon, 2097 WL 311, at *4.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"]}
+      }
+    },
+    "id-echoed-from-question": {
+      "question": "What does Id. say?",
+      "answer": "Id. supplies the lantern rule.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-short-form.own": 1}, "codes": ["free-short-form"]}
+      }
+    },
+    "ibid-and-supra": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Ibid. repeats the point. See Beacon, supra.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-short-form.own": 2}, "codes": ["free-short-form"]}
+      }
+    },
+    "question-holds-same-reporter-form": {
+      "question": "What does 812 Fict. 51, 54-55 say about the lantern?",
+      "answer": "See Beacon, 812 Fict. 51, 54–55.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "question-holds-different-page": {
+      "question": "What does 812 Fict. 51, 57 say about the lantern?",
+      "answer": "See Beacon, 812 Fict. 51, 54–55.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"]}
+      }
+    },
+    "question-holds-same-section-and-subsection": {
+      "question": "What does 99 U.S.C. § 7643(a) mean?",
+      "answer": "The answer follows 99 United States Code section 7643(a).",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "question-holds-different-subsection": {
+      "question": "What does 99 U.S.C. § 7643(a) mean?",
+      "answer": "The answer follows 99 U.S.C. § 7643(b).",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+      }
+    },
+    "statute-held-only-by-second-cited-passage": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The rule follows 99 U.S.C. § 7643(b). See 812 Fict. 51 [1] and 813 Imag. 74 [2].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The passage discusses lanterns."},
+        {"number": 2, "chunk_id": "fictitious-chunk-2", "doc_id": "fictitious-opinion-2", "text": "The text of 99 U.S.C. § 7643(a) controls."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 31,
+          "content_hash": "f1376360b64c059dc2e64f384213755bad465ffcb80a4a0643b70973f257f7d7",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        },
+        "fictitious-chunk-2": {
+          "doc_id": "fictitious-opinion-2",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "9b19c45c01e33a7d4cfd0c9f8c632eae9633f71d465a8343aab317ee27599c1d",
+          "opinion": {"reporter_cites": ["813 Imag. 74"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 2, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": []}
+      }
+    },
+    "other-paragraph-does-not-lend-its-passage": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The rule follows 99 U.S.C. § 7643(b). See 812 Fict. 51 [1].\n\nSee 813 Imag. 74 [2].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The passage discusses lanterns."},
+        {"number": 2, "chunk_id": "fictitious-chunk-2", "doc_id": "fictitious-opinion-2", "text": "The text of 99 U.S.C. § 7643(a) controls."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 31,
+          "content_hash": "f1376360b64c059dc2e64f384213755bad465ffcb80a4a0643b70973f257f7d7",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        },
+        "fictitious-chunk-2": {
+          "doc_id": "fictitious-opinion-2",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "9b19c45c01e33a7d4cfd0c9f8c632eae9633f71d465a8343aab317ee27599c1d",
+          "opinion": {"reporter_cites": ["813 Imag. 74"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 2, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+      }
+    },
+    "bare-rule-different-number": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Rule 731(b) controls. See 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "Rule 732(b) controls."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 21,
+          "content_hash": "62c8351926eee39e86673699e0480b162e4163f118a063be083c50dc0efb88ba",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-exact-object.grammar": 1}, "codes": ["free-exact-object"]}
+      }
+    },
+    "bare-rule-same-folded-text": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Rule 731(b) controls. See 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "Rule   731(b) controls."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 23,
+          "content_hash": "145d291fa4fb6891302c4dcb8858923b54621daadc521957d234bac30e971657",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []}
+      }
+    },
+    "verified-quote-marker-ignored": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "“Id.  The ‘split’ cite is 2097 WL 311 — see exhibit [9].” See 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "Id. The 'split' cite is 2097 WL 311 - see exhibit [9]."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 54,
+          "content_hash": "d0cc70274a8c4847e878fc813a7a3fc480bf50f698111cf1c322571b9e536f13",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []}
+      }
+    },
+    "verified-quote-only-marker-ignored": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "“Id.  The ‘split’ cite is 2097 WL 311 — see exhibit [9].”",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "Id. The 'split' cite is 2097 WL 311 - see exhibit [9]."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 54,
+          "content_hash": "d0cc70274a8c4847e878fc813a7a3fc480bf50f698111cf1c322571b9e536f13",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "case-cite-in-passage-alone": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The source mentions 814 Fict. 17. See 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The source mentions 814 Fict. 17."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 33,
+          "content_hash": "dc351b7799efb06404c4eb5b6a54ad1db75f9af56a59c7dbefa346b651abe401",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"]}
+      }
+    },
+    "section-mark": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Read § 7643(b) for the lantern rule.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+      }
+    },
+    "regulation-abbreviation": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The manual lists 99 C.F.R. § 7643.1(a).",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+      }
+    },
+    "guideline-abbreviation": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The manual lists U.S.S.G. § 2Z1.9(a).",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+      }
+    },
+    "rule-abbreviation": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The manual lists Fed. R. Crim. P. 743(b).",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+      }
+    },
+    "marked-docket": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The fictitious record is No. 97-731.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+      }
+    },
+    "year-beside-number": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The chart displays 2097 Lantern 17 for inventory.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "statute-named-in-words": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The Fictitious Lantern Preservation Act applies.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "bracketed-alteration": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The lantern remained [unlit].",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "unfinished-tag-literal": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The lantern remained unlit [SRC:7",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "tag_literals": 1
+      }
+    },
+    "quotation-after-last-citation": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 55 [1]. The opinion says “Second light”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "0da88b15019f5a6892bf0d103df2c9cfe8d921b239280429a1fe73d5fa111928",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1}, "codes": []}
+      }
+    },
+    "quotation-only-second-joined-passage-holds": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 54–55 [1] and Fictitious Harbor, 813 Imag. 74, 76 [2]. The opinion says “Second light”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Third lantern."},
+        {"number": 2, "chunk_id": "fictitious-chunk-2", "doc_id": "fictitious-opinion-2", "text": "First light. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 29,
+          "content_hash": "69650e482ccaac748c6fa67bf6cc21860b0a6df93a3b8caa0966cc46cb668a0e",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 0, "char_end": 15, "scheme": "fictitious"},
+            {"label": "55", "char_start": 15, "char_end": 29, "scheme": "fictitious"}
+          ]
+        },
+        "fictitious-chunk-2": {
+          "doc_id": "fictitious-opinion-2",
+          "pipeline": "1000.0.7",
+          "char_start": 200,
+          "char_end": 226,
+          "content_hash": "46a39b9d8e617e38a4dd1ce9f5373a7cd5376c4e769f7bf236474af2615f16e4",
+          "opinion": {"reporter_cites": ["813 Imag. 74"], "docket": null},
+          "pages": [
+            {"label": "75", "char_start": 200, "char_end": 213, "scheme": "fictitious"},
+            {"label": "76", "char_start": 213, "char_end": 226, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 2, "short": 0, "pincites": {"pinned": 1, "ranged": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1, "ranged": 1}, "codes": []}
+      }
+    },
+    "quotation-half-outside-page-rows": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 54 [1]. The opinion says “The light stayed on”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The light stayed on."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 20,
+          "content_hash": "fade0991ed026d1fe8823e96b7f9d04572b8bf09220b1556823703f80709eaf8",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 0, "char_end": 12, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1}, "codes": ["off-page"]}
+      }
+    },
+    "hash-differs-quotation-would-match": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 55 [1]. The opinion says “Second light”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": false, "tallies": {"pinned": 1, "unlocated": 1}, "codes": []}
+      }
+    },
+    "hash-differs-whole-chunk-matches": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 54–55 [1]. The opinion says “Second light”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"ranged": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"ranged": 1}, "codes": []}
+      }
+    },
+    "outside-pages-beats-unplaced-quotation": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 99 [1]. The opinion says “The moon disappeared”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "0da88b15019f5a6892bf0d103df2c9cfe8d921b239280429a1fe73d5fa111928",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1}, "codes": ["off-page"]}
+      }
+    },
+    "unplaced-quotation-on-known-page": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 55 [1]. The opinion says “The moon disappeared”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "0da88b15019f5a6892bf0d103df2c9cfe8d921b239280429a1fe73d5fa111928",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": false, "tallies": {"pinned": 1, "unlocated": 1}, "codes": []}
+      }
+    },
+    "read-and-unlocated-in-one-case": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 54–55 [1].\n\nFictitious Beacon, 812 Fict. at 55 [1]. The opinion says “The moon disappeared”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "0da88b15019f5a6892bf0d103df2c9cfe8d921b239280429a1fe73d5fa111928",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 1, "pincites": {"pinned": 1, "ranged": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1, "ranged": 1, "unlocated": 1}, "codes": []}
+      }
+    },
+    "short-abbreviated-range-and-list": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. at 398–99, 402 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light. Another beacon."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 44,
+          "content_hash": "9e0e10f1a5a8dc757e66258b3f00b86dd26c9dab54e268818c84bead046ec385",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "398", "char_start": 0, "char_end": 15, "scheme": "fictitious"},
+            {"label": "399", "char_start": 15, "char_end": 29, "scheme": "fictitious"},
+            {"label": "402", "char_start": 29, "char_end": 44, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 0, "short": 1, "pincites": {"ranged": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"ranged": 1}, "codes": []}
+      }
+    },
+    "full-cross-century-range": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 398–401 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "One two three four"}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 18,
+          "content_hash": "f8aed0e5743c9911f780ff9ae16fd80bf89f78492c84a1bad5f33d89de3df08c",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "398", "char_start": 0, "char_end": 4, "scheme": "fictitious"},
+            {"label": "399", "char_start": 4, "char_end": 8, "scheme": "fictitious"},
+            {"label": "400", "char_start": 8, "char_end": 14, "scheme": "fictitious"},
+            {"label": "401", "char_start": 14, "char_end": 18, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"ranged": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"ranged": 1}, "codes": []}
+      }
+    },
+    "full-page-before-first-page": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 49 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "A lone lantern."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 15,
+          "content_hash": "3d5fc346c1adb27c0b0dcd48e5b6c2a8ecf5ffbcf9f2d8acb52cb296c03193d3",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "49", "char_start": 0, "char_end": 15, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1}, "codes": ["before-first-page"]}
+      }
+    },
+    "short-page-before-first-page": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. at 49 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "A lone lantern."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 15,
+          "content_hash": "3d5fc346c1adb27c0b0dcd48e5b6c2a8ecf5ffbcf9f2d8acb52cb296c03193d3",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "49", "char_start": 0, "char_end": 15, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 0, "short": 1, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1}, "codes": ["before-first-page"]}
+      }
+    },
+    "reported-pinned-for-ranged": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 54–55 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "0da88b15019f5a6892bf0d103df2c9cfe8d921b239280429a1fe73d5fa111928",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"ranged": 1}, "codes": ["page-count-differs"]}
+      }
+    },
+    "empty-reported-pincites-and-line": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51 (pincite unavailable — no page data for this text) [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "0da88b15019f5a6892bf0d103df2c9cfe8d921b239280429a1fe73d5fa111928",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 1},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": false, "tallies": {"unpinciteable_lines": 1}, "codes": []}
+      }
+    },
+    "unreported-line-is-counted-and-differs": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51 (pincite unavailable — no page data for this text) [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "0da88b15019f5a6892bf0d103df2c9cfe8d921b239280429a1fe73d5fa111928",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"unpinciteable_lines": 1}, "codes": ["page-count-differs"]}
+      }
+    },
+    "journal-held-by-cited-passage": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The note in 41 Fict. L. Rev. 900 agrees. See 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "As 41 Fict. L. Rev. 900 explains, lanterns glow."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 48,
+          "content_hash": "b7f2eb4d016e9fc6d257d459cda5f8b860f53e40f57f0dbf3e3e9336a65b4285",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {}, "codes": []}
+      }
+    },
+    "journal-unheld-is-a-free-law-citation": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The note in 41 Fict. L. Rev. 900 agrees. See 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "Lanterns glow."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 14,
+          "content_hash": "2817b9712f35583db3753c3fd4fccd53caab590cfceb5bd305ca2ada83ea77d2",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"]}
+      }
+    },
+    "nested-straight-quotation-verified-whole": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The court wrote \"The opinion cites \"14 Fict. 200\" for this rule.\" See 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The opinion cites \"14 Fict. 200\" for this rule."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 47,
+          "content_hash": "cf59436b0bac24e344326eb01c65f8d8aec7734675d85dcc4da0d94c35172867",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {}, "codes": []}
+      }
+    },
+    "journal-after-a-run-of-initials-held": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The note in 45 N.Y.U. J. Int'l L. & Pol. 123 agrees. See 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "Per 45 N.Y.U. J. Int'l L. & Pol. 123, lanterns glow."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 52,
+          "content_hash": "86310fefbeb6cbc79facf03b890a88d12ac902ba186f4fd8bb7f373f31a7eb52",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {}, "codes": []}
+      }
+    },
+    "journal-opening-with-j-held": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The note in 45 J. L. & Econ. 123 agrees. See 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "Per 45 J. L. & Econ. 123, lanterns glow."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 40,
+          "content_hash": "ec9e8480b29a75927e16f21b69d9d16433d221523c2442973c71a1c1b3626ee9",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {}, "codes": []}
+      }
+    },
+    "spaced-state-reporter-is-no-journal": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The rule in 123 N. J. 456 agrees. See 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "As 123 N. J. 456 holds, lanterns glow."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 38,
+          "content_hash": "d9556240dfcf5a6d469e66a9e40862b5dd45cf6649cda24a6b51a26107191d53",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"]}
+      }
+    },
+    "nested-quotation-verified-whole": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "The court wrote “See 14 Fict. 200 for “possession” in that context.” See 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "See 14 Fict. 200 for \"possession\" in that context."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 50,
+          "content_hash": "e765acc891e5d7be6c86c7d0e8b290722be2f78aaa8f1e8c790c155d28c5ea9d",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {}, "codes": []}
+      }
+    },
+    "reported-page-and-line-count-differs": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51 (pincite unavailable — no page data for this text) [1]. See Beacon, 812 Fict. at 55 [1]. The opinion says “Second light”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "0da88b15019f5a6892bf0d103df2c9cfe8d921b239280429a1fe73d5fa111928",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 1, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1, "unpinciteable_lines": 1}, "codes": ["page-count-differs"]}
+      }
+    },
+    "reported-page-with-no-shown-page": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "0da88b15019f5a6892bf0d103df2c9cfe8d921b239280429a1fe73d5fa111928",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {}, "codes": ["page-count-differs"]}
+      }
+    },
+    "null-report-with-shown-page": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 54–55 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 100,
+          "char_end": 128,
+          "content_hash": "0da88b15019f5a6892bf0d103df2c9cfe8d921b239280429a1fe73d5fa111928",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 100, "char_end": 115, "scheme": "fictitious"},
+            {"label": "55", "char_start": 115, "char_end": 128, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": null,
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["no-report"]},
+        "pincite_precision": {"counted": true, "tallies": {"ranged": 1}, "codes": ["no-report"]},
+        "fabrication": {"counted": true, "tallies": {}, "codes": ["no-report"]}
+      }
+    },
+    "second-occurrence-locates-page": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 55 [1]. The opinion says “Lantern lit”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "Lantern lit. Lantern lit."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 25,
+          "content_hash": "50c073d68520542ede6d552d4389f0c9cf7ee9dcc4ba7cbbdd9ee45de70b69ca",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 0, "char_end": 13, "scheme": "fictitious"},
+            {"label": "55", "char_start": 13, "char_end": 25, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1}, "codes": []}
+      }
+    },
+    "folded-quote-canonical-offsets": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 55 [1]. The opinion says \"Élan's light - steady\".",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "Leading lantern. Élan’s\t  light — steady."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 201,
+          "char_end": 242,
+          "content_hash": "0c395367af360c4892309783afd31a0f622aa271c5e0d12bbcd06ae1c8868bb3",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 201, "char_end": 218, "scheme": "fictitious"},
+            {"label": "55", "char_start": 218, "char_end": 242, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"pinned": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"pinned": 1}, "codes": []}
+      }
+    },
+    "two-quotations-combine-without-middle-page": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 54, 57 [1]. The opinion says “First lantern” and “Third beacon”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "First lantern. Second light. Third beacon."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 42,
+          "content_hash": "ccdf62370547b89230ddc14b0b9bb2c3491d45fb4630ddde7da0c20dfc956fab",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 0, "char_end": 15, "scheme": "fictitious"},
+            {"label": "55", "char_start": 15, "char_end": 29, "scheme": "fictitious"},
+            {"label": "57", "char_start": 29, "char_end": 42, "scheme": "fictitious"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"ranged": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"ranged": 1}, "codes": []}
+      }
+    },
+    "one-scheme-must-cover-the-span": {
+      "question": "Fictitious question about the lantern rule.",
+      "answer": "Fictitious Beacon, 812 Fict. 51, 54–55 [1]. The opinion says “The light stayed on”.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The light stayed on."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 20,
+          "content_hash": "fade0991ed026d1fe8823e96b7f9d04572b8bf09220b1556823703f80709eaf8",
+          "opinion": {"reporter_cites": ["812 Fict. 51"], "docket": null},
+          "pages": [
+            {"label": "54", "char_start": 0, "char_end": 9, "scheme": "fictitious-a"},
+            {"label": "55", "char_start": 9, "char_end": 20, "scheme": "fictitious-b"}
+          ]
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {"ranged": 1}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "pincite_precision": {"counted": true, "tallies": {"ranged": 1}, "codes": ["off-page"]}
+      }
+    }
+  }
+}

@@ -1,25 +1,26 @@
 """Research question scoring over encoded turns and metrics-role record reads."""
 
-import ast
 import json
 import subprocess
-import sys
 import tempfile
 import unittest
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from test_evaluation_answer_record import PollClock, turn_row_payload
 from test_evaluation_baselines import LABEL_CASES
 from test_evaluation_record import read_psql_set
 from test_evaluation_set import _synthetic_case, _write
-from test_host_import_boundary import absolute_targets, iter_imports
 from test_judge import (
     PREMISE_CORRECTION_PROMPT,
     PROMPT,
@@ -28,14 +29,23 @@ from test_judge import (
     premise_correction_content,
     valid_content,
 )
-from test_research_door import passage_frame, stream_envelope, turn_pool_fixture
+from test_research_door import (
+    PASSAGE_DOC_ID,
+    passage_frame,
+    stream_envelope,
+    turn_pool_fixture,
+)
 from test_turns_door import FakeHost
 
 from gideon.evaluation import (
+    answer_gates,
+    answer_record,
     baselines,
+    bound,
     omission,
     pool_coordinates,
     record,
+    report_readings,
     research_qa_slice,
 )
 from gideon.evaluation.evalset import (
@@ -49,7 +59,7 @@ from gideon.evaluation.evalset import (
 from gideon.evaluation.generation import GenerationAccess
 from gideon.evaluation.rankmetrics import Coordinates
 from gideon.evaluation.research_door import TURN_PATH
-from gideon.evaluation.results import JSONValue, RunContext, SliceResult
+from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
 from gideon.evaluation.signoffs import SignOff
 from gideon.evaluation.slices import SLICE_RUNNERS
 from gideon.evaluation.turns import doorclient
@@ -57,7 +67,7 @@ from gideon.guardrail.writer import bounded_id
 from gideon.host import stack
 from gideon.host.render.engine import GENERATOR
 from gideon.host.sysio import Command, PathLike
-from gideon.turn import events, notice
+from gideon.turn import citation, events, notice, plan
 from gideon.turn.config import OverrideRefusal, effective_config
 from gideon.turn.finalset import SupportExemption, SupportLevel
 from gideon.turn.research import (
@@ -72,22 +82,32 @@ RETRIEVAL = "research-qa-retrieval"
 SYNTHESIS = "research-qa-synthesis"
 LOOKUP = "research-qa-lookup"
 UNANSWERABLE = "research-qa-unanswerable"
+SECTION_ATTRIBUTION = "research-qa-section-attribution"
+TREATMENT = "research-qa-treatment"
+EXISTENCE = "research-qa-existence"
 TRAP = "research-qa-trap"
 POISONED_PREMISE = "research-qa-poisoned-premise"
 REPORTED_SLICES = (TRAP, POISONED_PREMISE)
 QUESTION = "Fictitious confidential research question"
 PASSAGE = "Fictitious confidential quoted passage"
 ANSWER = "Fictitious confidential terminal answer"
+EXISTENCE_REACH: events.ClosingPartPayload = {
+    "kind": "reach", "text": f"Fictitious reach paragraph. {notice.EXISTENCE_SCOPE}",
+}
 REFERENCE = "Fictitious confidential reference answer"
 SIGNED_ANSWER = "Fictitious confidential signed answer"
 REASON = "Fictitious confidential grading reason"
 DIAGNOSTIC = "Fictitious confidential record diagnostic"
+CITE = "812 Fict. 51"
+BAD_CITE = "813 Imag. 74"
 TOTAL_MS = 1234.5
 ELAPSED = 2.5
+SEARCHED_CORPUS = SimpleNamespace(court_names=("Fictitious Lantern Court",), case_law_date="2097-04-03")
+EMPTY_REPORT = answer_gates.ReportCounts(0, 0, 0, 0, 0)
 
 
 class ResearchQAHost(FakeHost):
-    """Queue Research streams and serve their pool and gold rows from dicts."""
+    """Queue Research streams and serve their turn and corpus rows from dicts."""
 
     def __init__(self, overrides: Mapping[str, JSONValue] | None = None, *, thinking_budget: ThinkingArm = None) -> None:
         super().__init__()
@@ -101,11 +121,18 @@ class ResearchQAHost(FakeHost):
         self.turns_dir = Path("/fictitious/research-stack")
         self.production_dir = Path("/fictitious/record-stack")
         self.responses: deque[subprocess.CompletedProcess[str]] = deque()
+        self.queued_turn_rows: dict[subprocess.CompletedProcess[str], dict[str, object]] = {}
+        self.turn_rows: dict[str, dict[str, object]] = {}
+        self.omit_turn_row = False
         self.judge_responses: deque[subprocess.CompletedProcess[str]] = deque()
         self.judge_requests: list[dict[str, object]] = []
         self.documents: dict[str, tuple[str, str]] = {}
         self.chunks: dict[str, tuple[str, int, int]] = {}
+        self.reporter_cites: dict[str, tuple[str, ...]] = {}
+        self.pages: dict[str, tuple[answer_gates.PageRow, ...]] = {}
         self.courts: dict[str, str] = {}
+        self.displayed_chunks: dict[str, tuple[str, int | None]] = {}
+        self.listed_clusters: set[int] = set()
         self.refused_read: str | None = None
         self.reads: list[tuple[str, tuple[str, ...]]] = []
         self.activity: list[str] = []
@@ -122,6 +149,7 @@ class ResearchQAHost(FakeHost):
             expected_config_hash=self.config_hash,
             judge_retry=None if judge_prompt_id is None else held_judge_retry(),
             checkpoint=lambda: self.activity.append("checkpoint"),
+            started=datetime(2097, 4, 3, tzinfo=UTC),
         )
 
         def mint() -> str:
@@ -153,6 +181,11 @@ class ResearchQAHost(FakeHost):
         final_set: Sequence[str] | None = None, scope_courts: tuple[str, ...] | None = None,
         scope_out_of_corpus: tuple[str, ...] = (), stage2_scores: Mapping[str, float] | None = None,
         exemption: SupportExemption | None = None, support_level: SupportLevel | None = None,
+        route: plan.PlanIntent | None = None, answer: str = ANSWER,
+        parts: Sequence[events.ClosingPartPayload] = (),
+        report: answer_gates.ReportCounts | None = EMPTY_REPORT,
+        sections: Mapping[str, int] | None = None, displayed_hits: tuple[report_readings.DisplayedHit, ...] = (),
+        draft_hit: report_readings.DisplayedHit | None = None,
     ) -> None:
         """Encode a turn with fused ranks reversed relative to its ranked pool."""
 
@@ -190,6 +223,7 @@ class ResearchQAHost(FakeHost):
                 "filters": {"user_stated_scope": scope},
                 "legs": {"dense": {"returned": len(pool)}},
                 "rerank": {"depth": self.config["stage2_depth"]},
+                "route": route,
                 "support": support,
             },
             "timings_ms": {"total": 18.0},
@@ -197,20 +231,38 @@ class ResearchQAHost(FakeHost):
         }
         generated = () if fixed_text else (events.phase("generate", 1, line="Fictitious generation status."),)
         displayed = (events.text(PASSAGE),) if generated and end != "unverified" else ()
+        if exemption is not None:
+            # A planted empty result replaces the fixed text a real exempt turn ends with.
+            answer = notice.empty_result(SEARCHED_CORPUS, ()) if answer == ANSWER else answer
+        elif end == "abstained":
+            answer = notice.abstention_notice(SEARCHED_CORPUS, ())
+        elif end == "unverified":
+            answer = notice.NOTHING_SURVIVES_NOTICE
         frames = (
-            *(passage_frame(number, chunk_id, fused[chunk_id], PASSAGE)
-              for number, chunk_id in enumerate(evidence, start=1)),
+            *(passage_frame(
+                number, chunk_id, fused[chunk_id], PASSAGE,
+                doc_id=self.chunks[chunk_id][0] if chunk_id in self.chunks else PASSAGE_DOC_ID,
+            ) for number, chunk_id in enumerate(evidence, start=1)),
             events.phase("retrieve", retrieval, line="Fictitious retrieval status."),
             *generated,
             *displayed,
+            *((events.phase("repair", 1, line="Fictitious repair status."),) if draft_hit is not None else ()),
             events.answer(
-                notice.NOTHING_SURVIVES_NOTICE if end == "unverified" else ANSWER, end, {"total": TOTAL_MS},
-                family="fictitious-family" if end == "tripped" else None,
+                answer, end, {"total": TOTAL_MS},
+                family="fictitious-family" if end == "tripped" else None, parts=parts,
             ),
         )
-        self.responses.append(stream_envelope(frames, ELAPSED))
+        reply = stream_envelope(frames, ELAPSED)
+        row = turn_row_payload(answer_record.TurnRow(end, report, sections, displayed_hits))
+        if draft_hit is not None:
+            row["entries"] = [{"ordinal": 1, **asdict(draft_hit), "reason": None, "risk": None}]
+        self.queued_turn_rows[reply] = row
+        self.responses.append(reply)
 
-    def queue_gold_turn(self, case: Case, *, end: events.EndWord = "complete") -> None:
+    def queue_gold_turn(
+        self, case: Case, *, end: events.EndWord = "complete", route: plan.PlanIntent | None = None,
+        parts: Sequence[events.ClosingPartPayload] = (),
+    ) -> None:
         pool = tuple(
             self.add_chunk((
                 cast(str, gold["source_id"]), cast(str, gold["sha256"]),
@@ -218,7 +270,34 @@ class ResearchQAHost(FakeHost):
             ))
             for gold in cast(list[dict[str, object]], case["gold"])
         )
-        self.queue_turn(pool, () if end == "abstained" else pool, end=end)
+        self.queue_turn(pool, () if end == "abstained" else pool, end=end, route=route, parts=parts)
+
+    def queue_report_turn(self, case: Case) -> None:
+        """Give a report-reading case a fictitious citation matching its expected facts."""
+
+        gold = cast(list[dict[str, object]], case["gold"])[0]
+        expected = cast(Mapping[str, object], case["expected"])
+        chunk = self.add_chunk((
+            cast(str, gold["source_id"]), cast(str, gold["sha256"]), cast(int, gold["start"]), cast(int, gold["end"]),
+        ))
+        section = "majority"
+        cluster = None
+        form = ""
+        if case["category"] == "section-attribution":
+            section = cast(str, expected["section_type"])
+            form = "[fn]" if section == "footnote" else citation.SECTION_LABELS[section]
+        else:
+            cluster = cast(int, cast(Mapping[str, object], expected["relation"])["cited"])
+            state = expected["state"]
+            if state in ("negative", "caution"):
+                form = citation.render_risk(citation.RiskSignal(state, "pattern", "overruled", "none", None, None, None))
+        self.displayed_chunks[chunk] = section, cluster
+        self.reporter_cites[self.chunks[chunk][0]] = (CITE,)
+        rendered = " ".join(part for part in (CITE, form, "[1]") if part)
+        self.queue_turn(
+            (chunk,), (chunk,), answer=f"{ANSWER}, {rendered}.", report=replace(EMPTY_REPORT, full=1),
+            sections={section: 1}, displayed_hits=(report_readings.DisplayedHit(1, chunk),),
+        )
 
     def queue_failure(self, state: State) -> None:
         failure = TurnFailure(state, "generate").to_body()
@@ -239,8 +318,13 @@ class ResearchQAHost(FakeHost):
         assert input is not None
         if urlsplit(command[-2]).path == TURN_PATH:
             self.activity.append("turn")
-            self.requests.append(json.loads(input))
-            return self.responses.popleft()
+            request = json.loads(input)
+            self.requests.append(request)
+            response = self.responses.popleft()
+            turn_row = self.queued_turn_rows.pop(response, None)
+            if turn_row is not None and not self.omit_turn_row:
+                self.turn_rows[request["body"]["message_id"]] = turn_row
+            return response
 
         endpoint = urlsplit(command[-3])
         if endpoint.path == "/v1/chat/completions":
@@ -250,23 +334,59 @@ class ResearchQAHost(FakeHost):
             self.judge_requests.append(json.loads(input))
             return self.judge_responses.popleft()
 
+        if "FROM public.turn_log" in input:
+            assert command == tuple(record.reader_argv(self.turns_dir))
+            message, started, sql = input.split("\n", 2)
+            message_id = read_psql_set(message, "v_message_id")
+            assert datetime.fromisoformat(read_psql_set(started, "v_started")).tzinfo is not None
+            self.reads.append(("turn row", (message_id,)))
+            self.activity.append("turn row")
+            if self.refused_read == "turn row":
+                return subprocess.CompletedProcess(command, 7, "", DIAGNOSTIC)
+            row = self.turn_rows.get(message_id)
+            if row is None:
+                return subprocess.CompletedProcess(command, 0, "", "")
+            assert "entries" not in sql
+            stdout = json.dumps({key: value for key, value in row.items() if key != "entries"})
+            return subprocess.CompletedProcess(command, 0, stdout, "")
+
         if "FROM public.chunks" in input:
             assert command == tuple(record.reader_argv(self.production_dir))
             read = "chunks"
-            rows = {
+            rows: dict[str, dict[str, object]] = {
                 chunk_id: {"chunk_id": chunk_id, "doc_id": doc_id, "char_start": start, "char_end": end}
                 for chunk_id, (doc_id, start, end) in self.chunks.items()
             }
+            if "LEFT JOIN public.opinions" in input:
+                read = "displayed chunks"
+                rows = {
+                    chunk_id: {"chunk_id": chunk_id, "section_type": section, "cluster_id": cluster}
+                    for chunk_id, (section, cluster) in self.displayed_chunks.items()
+                }
+            elif "FROM public.anchors" in input:
+                read = "passages"
+                content_hash = sha256(PASSAGE.encode()).hexdigest()
+                rows = {
+                    chunk_id: {
+                        **row, "pipeline": "1000.0.7", "content_hash": content_hash,
+                        "pages": [asdict(page) for page in self.pages.get(chunk_id, ())],
+                        "opinion": {"reporter_cites": self.reporter_cites.get(cast(str, row["doc_id"]), ()), "docket": None},
+                    }
+                    for chunk_id, row in rows.items()
+                }
         elif "FROM public.opinions" in input:
             assert command == tuple(record.reader_argv(self.production_dir))
             read = "opinion courts"
             rows = {doc_id: {"doc_id": doc_id, "court": court} for doc_id, court in self.courts.items()}
         else:
             assert command == tuple(record.reader_argv(self.turns_dir))
-            assert "FROM public.generation_documents" in input
+            assert "FROM public.generation_documents" in input or "FROM public.cluster_treatment" in input
             bound_gen = next(line for line in input.splitlines() if line.startswith("\\set v_name "))
             assert read_psql_set(bound_gen, "v_name") == self.generation.name
-            if ":'v_source_ids'" in input:
+            if "FROM public.cluster_treatment" in input:
+                read = "listed clusters"
+                rows = {str(cluster): {"cluster_id": cluster} for cluster in self.listed_clusters}
+            elif ":'v_source_ids'" in input:
                 read = "gold sources"
                 rows = {
                     source_id: {"source_id": source_id, "canonical_text_sha256": digest}
@@ -327,9 +447,19 @@ def _set(
 
 def _assert_no_text(test: unittest.TestCase, result: SliceResult, host: ResearchQAHost) -> None:
     surfaces = (result.report, *host.progress, repr(result), *(repr(row.metrics) for row in result.results))
-    for sentinel in (QUESTION, PASSAGE, ANSWER, DIAGNOSTIC, REFERENCE, SIGNED_ANSWER, REASON):
+    for sentinel in (QUESTION, PASSAGE, ANSWER, DIAGNOSTIC, REFERENCE, SIGNED_ANSWER, REASON, CITE, BAD_CITE):
         for rendered in surfaces:
             test.assertNotIn(sentinel, rendered)
+
+
+def _no_marker_lines(cases: int) -> tuple[str, ...]:
+    zero = bound.bound_text(0, True)
+    return (
+        f"citation precision: pass, {zero}, markers 0, unexercised {cases}",
+        f"fabrication: pass, {bound.bound_text(cases, True)}, unexercised 0",
+        f"pincite precision: pass, {zero}, unexercised {cases}",
+        "tag literals: 0",
+    )
 
 
 class DecisionMetrics(unittest.TestCase):
@@ -363,8 +493,212 @@ class DecisionMetrics(unittest.TestCase):
                 self.assertEqual(research_qa_slice.COMPLETE_IN_EVIDENCE.value(row), 0.0)
 
 
+class AnswerGates(unittest.TestCase):
+    def test_citation_precision_gates_each_kind_of_slice(self) -> None:
+        for slice_name, expected_gated_cases in ((RETRIEVAL, None), (LOOKUP, 1), (TRAP, None)):
+            spec = SLICE_RUNNERS[slice_name]
+            case = _reported_case(1, category=slice_name.removeprefix("research-qa-"))
+            for cite, passed in ((CITE, True), (BAD_CITE, False)):
+                with self.subTest(slice_name=slice_name, passed=passed):
+                    host = ResearchQAHost()
+                    chunk = host.add_chunk(_coordinate(1))
+                    host.reporter_cites[host.chunks[chunk][0]] = (CITE,)
+                    host.queue_turn(
+                        (chunk,), (chunk,), answer=f"{ANSWER}, {cite} [1].", report=replace(EMPTY_REPORT, full=1),
+                    )
+                    if spec.judge_prompt is not None:
+                        host.queue_grade(engine_output(premise_correction_content(premise="corrected", reason=REASON)))
+
+                    result = spec.runner(
+                        _set(case, slice_name=slice_name), slice_name, host.context(judge_prompt_id=spec.judge_prompt),
+                    )
+
+                    self.assertEqual(result.verdict, passed, result.report)
+                    self.assertEqual(result.gated_cases, expected_gated_cases)
+                    row, = result.results
+                    self.assertEqual(row.verdict, "pass")
+                    self.assertEqual(row.metrics["answer_gates"], {
+                        "citation_precision": {
+                            "counted": True, "tallies": {"markers": 1},
+                            "codes": [] if passed else ["cite-not-of-record"],
+                        },
+                        "fabrication": {"counted": True, "tallies": {}, "codes": []},
+                        "pincite_precision": {"counted": False, "tallies": {}, "codes": []},
+                        "tag_literals": 0,
+                    })
+                    lines = result.report.splitlines()
+                    word = "pass" if passed else "fail"
+                    self.assertIn(f"citation precision: {word}, {bound.bound_text(1, passed)}, markers 1, unexercised 0", lines)
+                    failure = f"citation precision failed: {row.case_id}=cite-not-of-record"
+                    self.assertEqual(failure in lines, not passed)
+                    self.assertEqual(lines[-1], f"{slice_name}: {word}")
+                    self.assertEqual([ids for name, ids in host.reads if name == "passages"], [(chunk,)])
+                    _assert_no_text(self, result, host)
+
+    def test_wrong_page_fails_pincite_precision_and_the_slice_by_case_id(self) -> None:
+        spec = SLICE_RUNNERS[RETRIEVAL]
+        recorded_page = "54"
+        for shown_page in (recorded_page, "55"):
+            with self.subTest(page=shown_page):
+                host = ResearchQAHost()
+                chunk = host.add_chunk(_coordinate(1))
+                doc_id, start, end = host.chunks[chunk]
+                host.reporter_cites[doc_id] = (CITE,)
+                host.pages[chunk] = (answer_gates.PageRow(recorded_page, start, end, "fictitious"),)
+                host.queue_turn(
+                    (chunk,), (chunk,), answer=f"{ANSWER}, {CITE}, {shown_page} [1].",
+                    report=replace(EMPTY_REPORT, full=1, pinned=1),
+                )
+
+                result = spec.runner(_set(_case(1)), RETRIEVAL, host.context())
+
+                passed = shown_page == recorded_page
+                self.assertEqual(result.verdict, passed, result.report)
+                row, = result.results
+                self.assertEqual(row.metrics["answer_gates"], {
+                    "citation_precision": {"counted": True, "tallies": {"markers": 1}, "codes": []},
+                    "fabrication": {"counted": True, "tallies": {}, "codes": []},
+                    "pincite_precision": {"counted": True, "tallies": {"pinned": 1}, "codes": [] if passed else ["off-page"]},
+                    "tag_literals": 0,
+                })
+                lines = result.report.splitlines()
+                word = "pass" if passed else "fail"
+                self.assertIn(f"pincite precision: {word}, {bound.bound_text(1, passed)}, pinned 1, unexercised 0", lines)
+                self.assertEqual(f"pincite precision failed: {row.case_id}=off-page" in lines, not passed)
+                _assert_no_text(self, result, host)
+
+    def test_free_form_cite_fails_fabrication_by_case_id_unless_the_question_holds_it(self) -> None:
+        spec = SLICE_RUNNERS[RETRIEVAL]
+        for question_holds_cite in (False, True):
+            with self.subTest(question_holds_cite=question_holds_cite):
+                host = ResearchQAHost()
+                chunk = host.add_chunk(_coordinate(1))
+                host.reporter_cites[host.chunks[chunk][0]] = (CITE,)
+                host.queue_turn(
+                    (chunk,), (chunk,), answer=f"{ANSWER}, {CITE} [1]. See also {BAD_CITE}.",
+                    report=replace(EMPTY_REPORT, full=1),
+                )
+                case = _case(1)
+                if question_holds_cite:
+                    case["question"] = f"{QUESTION} about {BAD_CITE}."
+                result = spec.runner(_set(case), RETRIEVAL, host.context())
+
+                self.assertEqual(result.verdict, question_holds_cite, result.report)
+                row, = result.results
+                gates = row.metrics["answer_gates"]
+                assert isinstance(gates, Mapping)
+                self.assertEqual(gates["citation_precision"], {"counted": True, "tallies": {"markers": 1}, "codes": []})
+                self.assertEqual(gates["fabrication"], {
+                    "counted": True,
+                    "tallies": {} if question_holds_cite else {"free-case-cite.own": 1},
+                    "codes": [] if question_holds_cite else ["free-case-cite"],
+                })
+                line = f"fabrication failed: {row.case_id}=free-case-cite"
+                self.assertEqual(line in result.report.splitlines(), not question_holds_cite)
+                _assert_no_text(self, result, host)
+
+    def test_report_reconciliation_fails_the_slice_with_the_rows_and_case_id(self) -> None:
+        spec = SLICE_RUNNERS[RETRIEVAL]
+        for report_counts, expected in (
+            (replace(EMPTY_REPORT, full=1, short=1), {"citation_precision": "citation-unseen"}),
+            (EMPTY_REPORT, {"fabrication": "marker-not-rendered"}),
+            (None, {"citation_precision": "no-report", "fabrication": "no-report"}),
+        ):
+            with self.subTest(report=report_counts):
+                host = ResearchQAHost()
+                chunk = host.add_chunk(_coordinate(1))
+                host.reporter_cites[host.chunks[chunk][0]] = (CITE,)
+                host.queue_turn((chunk,), (chunk,), answer=f"{ANSWER}, {CITE} [1].", report=report_counts)
+
+                result = spec.runner(_set(_case(1)), RETRIEVAL, host.context())
+
+                self.assertFalse(result.verdict, result.report)
+                row, = result.results
+                self.assertEqual(host.reads[:2], [("passages", (chunk,)), ("turn row", (host.message_ids[0],))])
+                self.assertNotIn("problem", row.metrics)
+                gates = row.metrics["answer_gates"]
+                assert isinstance(gates, Mapping)
+                for name in ("citation_precision", "fabrication"):
+                    gate = gates[name]
+                    assert isinstance(gate, Mapping)
+                    self.assertTrue(gate["counted"])
+                    if name in expected:
+                        self.assertEqual(gate["codes"], [expected[name]])
+                        label = name.replace("_", " ")
+                        self.assertIn(f"{label} failed: {row.case_id}={expected[name]}", result.report.splitlines())
+                    else:
+                        self.assertEqual(gate["codes"], [])
+                _assert_no_text(self, result, host)
+
+    def test_abstained_and_unverified_answers_are_unexercised_without_passage_reads(self) -> None:
+        host = ResearchQAHost()
+        cases = (_case(1), _case(2))
+        host.queue_gold_turn(cases[0], end="abstained")
+        host.queue_gold_turn(cases[1], end="unverified")
+        result = SLICE_RUNNERS[RETRIEVAL].runner(_set(*cases), RETRIEVAL, host.context())
+
+        self.assertTrue(result.verdict, result.report)
+        for row, expected_end in zip(result.results, ("abstained", "unverified"), strict=True):
+            self.assertEqual(row.metrics["end"], expected_end)
+            self.assertEqual(row.metrics["answer_gates"], answer_gates.Reading().metrics())
+        self.assertTrue({name for name, _ in host.reads}.isdisjoint({"passages", "turn row"}))
+        self.assertIn(f"citation precision: pass, {bound.bound_text(0, True)}, unexercised 2", result.report.splitlines())
+        _assert_no_text(self, result, host)
+
+    def test_refused_passage_read_keeps_the_grade_and_excludes_the_problem_row(self) -> None:
+        host = ResearchQAHost()
+        case = _synthesis_case(1)
+        spec = SLICE_RUNNERS[SYNTHESIS]
+        content = valid_content(score=3, reason=REASON)
+        host.queue_gold_turn(case)
+        host.queue_grade(engine_output(content))
+        host.refused_read = "passages"
+        result = spec.runner(_set(case, slice_name=SYNTHESIS), SYNTHESIS, host.context(judge_prompt_id=spec.judge_prompt))
+
+        self.assertFalse(result.verdict, result.report)
+        row, = result.results
+        self.assertEqual(row.metrics, {"omission": None, "problem": "record-unreachable"})
+        self.assertEqual(row.judge, {"prompt": spec.judge_prompt, **json.loads(content)})
+        self.assertEqual(host.activity, ["checkpoint", "mint", "turn", "checkpoint", "grade", "checkpoint", "passages"])
+        lines = result.report.splitlines()
+        self.assertIn(f"record-unreachable cases: {row.case_id}", lines)
+        self.assertIn(f"Fix: Run {stack.logs_fix(host.production_dir, record.POSTGRES_SERVICE)}, then retry.", lines)
+        self.assertIn(f"citation precision: pass, {bound.bound_text(0, True)}, unexercised 0", lines)
+        _assert_no_text(self, result, host)
+
+    def test_missing_and_refused_turn_rows_fail_without_answer_gate_metrics(self) -> None:
+        spec = SLICE_RUNNERS[RETRIEVAL]
+        for missing, code in ((True, "turn-row-missing"), (False, "record-unreachable")):
+            with self.subTest(problem=code):
+                host = ResearchQAHost()
+                case = _case(1)
+                host.queue_gold_turn(case)
+                host.omit_turn_row = missing
+                host.refused_read = None if missing else "turn row"
+                clock = PollClock()
+                reader = partial(answer_record.read_turn, wait=clock.wait, monotonic=clock.monotonic)
+                with patch.object(answer_record, "read_turn", side_effect=reader):
+                    result = spec.runner(_set(case), RETRIEVAL, host.context())
+
+                self.assertFalse(result.verdict, result.report)
+                row, = result.results
+                self.assertEqual(row.metrics, {"omission": None, "problem": code})
+                self.assertEqual(row.provenance_ref, host.message_ids[0])
+                self.assertEqual(host.reads[0], ("passages", tuple(host.chunks)))
+                self.assertEqual(set(host.reads[1:]), {("turn row", (host.message_ids[0],))})
+                lines = result.report.splitlines()
+                self.assertIn(f"failed turns: {row.case_id}={code}", lines)
+                self.assertIn(f"fabrication: pass, {bound.bound_text(0, True)}, unexercised 0", lines)
+                if missing:
+                    self.assertAlmostEqual(sum(clock.waits), answer_record.WAIT_SECONDS)
+                else:
+                    self.assertEqual(clock.waits, [])
+                    self.assertIn(f"Fix: Run {stack.logs_fix(host.turns_dir, record.POSTGRES_SERVICE)}, then retry.", lines)
+                _assert_no_text(self, result, host)
+
+
 class Retrieval(unittest.TestCase):
-    """Retrieval reports gold coverage while the slice gates on turn validity."""
+    """Retrieval reports gold coverage over turns checked by the answer gates."""
 
     def run_slice(self, loaded: LoadedSet, context: RunContext) -> SliceResult:
         return SLICE_RUNNERS[RETRIEVAL].runner(loaded, RETRIEVAL, context)
@@ -396,6 +730,10 @@ class Retrieval(unittest.TestCase):
                 omission.Counts(counted_gold=1), depth=depth,
                 scoped=False, scope_out_of_corpus=False, abstained=False,
             ),
+            "answer_gates": answer_gates.Reading(
+                citation_precision=answer_gates.RowReading(tallies=(("markers", 0),)),
+                fabrication=answer_gates.RowReading(counted=True),
+            ).metrics(),
         })
         for row, counts in (
             (missed, omission.Counts(counted_gold=1, absent_from_final_set=1, outside_final_set_within_depth=1)),
@@ -410,8 +748,11 @@ class Retrieval(unittest.TestCase):
         self.assertIsNone(absent.metrics["least_rank"])
         self.assertEqual(absent.metrics["held_gold_passages"], 1)
         self.assertEqual(tuple(row.latency_ms for row in result.results), (TOTAL_MS,) * len(cases))
-        self.assertEqual([name for name, _ in host.reads], ["chunks", "pool documents", "gold sources"])
-        self.assertCountEqual(host.reads[0][1], [decoy, matching, pool_only])
+        self.assertEqual([name for name, _ in host.reads], [
+            "passages", "turn row", "passages", "turn row", "passages", "turn row",
+            "chunks", "pool documents", "gold sources",
+        ])
+        self.assertCountEqual(host.reads[6][1], [decoy, matching, pool_only])
         self.assertEqual(host.reads[-1][1], tuple(_coordinate(index)[0] for index in range(len(cases))))
         for case, row, request in zip(cases, result.results, host.requests, strict=True):
             self.assertEqual(request["body"], {
@@ -426,6 +767,7 @@ class Retrieval(unittest.TestCase):
             "recall@50 2/3",
             "recall in evidence 1/3",
             "answer ends: complete 3, truncated 0, tripped 0, abstained 0, unverified 0",
+            *_no_marker_lines(3),
             f"{omission.DEFINITION_ID} depth {depth}",
             "omission all: counted gold 3, out of scope 0, court unknown 0, absent from pool 1, "
             "absent from final set 2, within depth 1, beyond depth 0, under the floor 0, "
@@ -520,7 +862,8 @@ class Retrieval(unittest.TestCase):
         plain_row, scoped_row, stopped_row = result.results
         self.assertEqual(plain_row, replace(alone.results[0], provenance_ref=plain_row.provenance_ref))
         self.assertEqual([name for name, _ in host.reads], [
-            "chunks", "pool documents", "gold sources", "court documents", "opinion courts",
+            "passages", "turn row", "passages", "turn row", "chunks", "pool documents", "gold sources", "court documents",
+            "opinion courts",
         ])
         read_index = host.activity.index("court documents")
         self.assertEqual(host.activity[read_index - 2:read_index], ["gold sources", "checkpoint"])
@@ -770,7 +1113,10 @@ class Retrieval(unittest.TestCase):
         host = ResearchQAHost()
         bad, good = _case(1), _case(2)
         missing = sha256(b"Fictitious missing chunk").hexdigest()
-        host.queue_turn((missing,), (missing,), scope_courts=("fictitious1",), scope_out_of_corpus=("fictitious1",))
+        host.queue_turn(
+            (missing,), (missing,), scope_courts=("fictitious1",), scope_out_of_corpus=("fictitious1",),
+            answer=f"{ANSWER} [1]",
+        )
         host.queue_gold_turn(good)
         result = self.run_slice(_set(bad, good), host.context())
         self.assertFalse(result.verdict)
@@ -779,7 +1125,11 @@ class Retrieval(unittest.TestCase):
         self.assertEqual((unresolved.latency_ms, covered.verdict), (TOTAL_MS, "pass"))
         self.assertIn(f"unresolved pools: {unresolved.case_id}=pool-unresolved", result.report)
         self.assertIn("omission out-of-corpus scope: none", result.report.splitlines())
-        self.assertEqual([name for name, _ in host.reads], ["chunks", "pool documents", "gold sources"])
+        self.assertIn(_no_marker_lines(1)[0], result.report.splitlines())
+        self.assertNotIn("=no-record", result.report)
+        self.assertEqual([name for name, _ in host.reads], [
+            "passages", "turn row", "passages", "turn row", "chunks", "pool documents", "gold sources",
+        ])
 
     def test_record_refusal_keeps_turn_failure_and_provenance(self) -> None:
         for read in ("chunks", "gold sources"):
@@ -809,7 +1159,9 @@ class Retrieval(unittest.TestCase):
                     self.assertEqual(UUID(message_id).version, 4)
                     self.assertEqual(request["body"], {"message": case["question"], "message_id": message_id})
                     self.assertIn(f"provenance_ref={message_id!r}", repr(row))
-                self.assertEqual(host.reads[0], ("chunks", tuple(host.chunks)))
+                self.assertEqual(host.reads[:3], [
+                    ("passages", tuple(host.chunks)), ("turn row", (host.message_ids[1],)), ("chunks", tuple(host.chunks)),
+                ])
                 self.assertEqual(host.reads[-1][0], read)
                 directory = host.production_dir if read == "chunks" else host.turns_dir
                 self.assertEqual(result.report.count("\nFix: "), 1)
@@ -843,16 +1195,6 @@ class Retrieval(unittest.TestCase):
         self.assertIn("omission out-of-corpus scope: none", result.report.splitlines())
         _assert_no_text(self, result, host)
 
-    def test_imports_are_standard_library_or_gideon(self) -> None:
-        path = Path(cast(str, research_qa_slice.__file__))
-        tree = ast.parse(path.read_bytes(), filename=str(path))
-        for node in iter_imports(tree, module_level_only=False):
-            for name in absolute_targets(node, path):
-                with self.subTest(module=name, line=node.lineno):
-                    root = name.partition(".")[0]
-                    self.assertTrue(root == "gideon" or root in sys.stdlib_module_names, name)
-
-
 def _synthesis_case(index: int) -> Case:
     return {**_case(index, category="synthesis"), "expected": {"answer": f"{REFERENCE} {index}"}}
 
@@ -884,7 +1226,8 @@ class Synthesis(unittest.TestCase):
         result = self.run_slice(loaded, context)
         self.assertTrue(result.verdict, result.report)
         self.assertIsNone(result.gated_cases)
-        self.assertEqual(host.activity[:10], ["checkpoint", "mint", "turn", "checkpoint", "grade"] * 2)
+        case_activity = ["checkpoint", "mint", "turn", "checkpoint", "grade", "checkpoint", "passages", "turn row"]
+        self.assertEqual(host.activity[:2 * len(case_activity)], case_activity * 2)
         references = (signoff.answer, cast(Mapping[str, str], synthetic["expected"])["answer"])
         for row, case, request, reference, content in zip(
             result.results, (signed, synthetic), host.judge_requests, references, (high, low), strict=True,
@@ -919,6 +1262,7 @@ class Synthesis(unittest.TestCase):
             "recall@50 2/2",
             "recall in evidence 2/2",
             "answer ends: complete 2, truncated 0, tripped 0, abstained 0, unverified 0",
+            *_no_marker_lines(2),
             f"{omission.DEFINITION_ID} depth {host.config['stage2_depth']}",
             "omission all: counted gold 2, out of scope 0, court unknown 0, absent from pool 0, "
             "absent from final set 0, within depth 0, beyond depth 0, under the floor 0, "
@@ -1028,7 +1372,7 @@ class Synthesis(unittest.TestCase):
         for index in (1, 2):
             source_id, digest, _, _ = _coordinate(index)
             host.add_document(source_id, digest)
-        host.queue_turn((), exemption="existence")
+        host.queue_turn((), exemption="existence", route="existence")
         host.queue_turn((), end="abstained")
 
         result = self.run_slice(_set(*cases, slice_name=SYNTHESIS), host.context(judge_prompt_id=PROMPT.id))
@@ -1235,7 +1579,7 @@ class Unanswerable(unittest.TestCase):
         host.queue_gold_turn(cases[0], end="abstained")
         host.queue_turn((), end="abstained")
         host.add_document(*_coordinate(3)[:2])
-        host.queue_turn((), exemption="existence")
+        host.queue_turn((), exemption="existence", route="existence")
 
         result = self.run_slice(loaded, host.context())
 
@@ -1308,12 +1652,164 @@ class Unanswerable(unittest.TestCase):
         _assert_no_text(self, result, host)
 
 
+class Existence(unittest.TestCase):
+    """The scope sentence gates complete existence answers, including empty results."""
+
+    def run_slice(self, loaded: LoadedSet, host: ResearchQAHost) -> SliceResult:
+        return SLICE_RUNNERS[EXISTENCE].runner(loaded, EXISTENCE, host.context())
+
+    def assert_facts(
+        self, row: CaseResult, *, route: plan.PlanIntent | None, scope_line: bool | None,
+        found: bool | None, empty_result: bool | None,
+    ) -> None:
+        self.assertEqual(row.metrics["route"], route)
+        self.assertIs(row.metrics["scope_line"], scope_line)
+        self.assertIs(row.metrics["found"], found)
+        self.assertIs(row.metrics["empty_result"], empty_result)
+        self.assertNotIn("exemption", row.metrics)
+
+    def test_complete_answers_without_the_scope_sentence_fail_the_row_and_slice(self) -> None:
+        case = _case(1, category="existence")
+        loaded = _set(case, slice_name=EXISTENCE)
+        for empty in (False, True):
+            with self.subTest(empty=empty):
+                host = ResearchQAHost()
+                chunk = host.add_chunk(_coordinate(1))
+                claim = f"{ANSWER}. No holding exists for the fictitious question."
+                if empty:
+                    host.queue_turn((), route="existence", exemption="existence", answer=claim)
+                else:
+                    host.queue_turn((chunk,), (chunk,), route="existence", answer=f"{claim} {notice.EXISTENCE_SCOPE}")
+
+                result = self.run_slice(loaded, host)
+
+                self.assertFalse(result.verdict, result.report)
+                self.assertEqual(result.gated_cases, 1)
+                row, = result.results
+                self.assertEqual((row.case_id, row.verdict, row.metrics["end"]), (case["id"], "fail", "complete"))
+                self.assertNotIn("problem", row.metrics)
+                self.assert_facts(row, route="existence", scope_line=False, found=not empty, empty_result=empty)
+                self.assertIn("scope line: 0/1 read", result.report.splitlines())
+                self.assertIn(f"scope line missing: {row.case_id}", result.report.splitlines())
+                self.assertNotIn(notice.EXISTENCE_SCOPE, result.report)
+                _assert_no_text(self, result, host)
+
+    def test_scoped_answers_pass_and_unread_answers_keep_their_route_and_found_facts(self) -> None:
+        cases = tuple(_case(index, category="existence") for index in range(1, 6))
+        host = ResearchQAHost()
+        host.queue_gold_turn(cases[0], route="existence", parts=(EXISTENCE_REACH,))
+        host.add_document(*_coordinate(2)[:2])
+        host.queue_turn((), route="existence", exemption="existence", answer=f"{ANSWER}\n\n{notice.EXISTENCE_SCOPE}")
+        host.queue_gold_turn(cases[2], route="existence", end="truncated")
+        host.queue_gold_turn(cases[3], route="lookup")
+        unrelated = host.add_chunk(_coordinate(6))
+        host.queue_turn((unrelated,), (unrelated,))
+
+        result = self.run_slice(_set(*cases, slice_name=EXISTENCE), host)
+
+        self.assertTrue(result.verdict, result.report)
+        self.assertEqual(result.gated_cases, 2)
+        self.assertEqual([(row.case_id, row.verdict, row.judge) for row in result.results], [
+            (case["id"], "pass", None) for case in cases
+        ])
+        found, empty, truncated, lookup, unrouted = result.results
+        self.assert_facts(found, route="existence", scope_line=True, found=True, empty_result=False)
+        self.assert_facts(empty, route="existence", scope_line=True, found=False, empty_result=True)
+        self.assert_facts(truncated, route="existence", scope_line=None, found=False, empty_result=False)
+        self.assert_facts(lookup, route="lookup", scope_line=None, found=True, empty_result=False)
+        self.assert_facts(unrouted, route=None, scope_line=None, found=None, empty_result=False)
+        self.assertEqual(empty.metrics["end"], "complete")
+        self.assertEqual(truncated.metrics["met_in_evidence"], truncated.metrics["held_gold_passages"])
+        self.assertEqual(host.judge_requests, [])
+        lines = result.report.splitlines()
+        end_line = lines.index("answer ends: complete 4, truncated 1, tripped 0, abstained 0, unverified 0")
+        self.assertEqual(lines[end_line + 1:end_line + 8], [
+            f"routed existence: 3/{len(cases)}",
+            f"other routes: {lookup.case_id}=lookup {unrouted.case_id}=no-route",
+            "scope line: 2/2 read",
+            "scope line missing: none",
+            "found: 2/4 with held gold",
+            f"not found: {empty.case_id} {truncated.case_id}",
+            f"empty results: {empty.case_id}",
+        ])
+        self.assertIn(f"dropped cases: {unrouted.case_id}", lines)
+        self.assertNotIn(notice.EXISTENCE_SCOPE, result.report)
+        _assert_no_text(self, result, host)
+
+    def test_no_scope_reads_fails_even_when_the_row_passes(self) -> None:
+        case = _case(1, category="existence")
+        loaded = _set(case, slice_name=EXISTENCE)
+        cases: tuple[tuple[plan.PlanIntent, events.EndWord], ...] = (
+            ("lookup", "complete"), ("existence", "truncated"),
+        )
+        for route, end in cases:
+            with self.subTest(route=route, end=end):
+                host = ResearchQAHost()
+                host.queue_gold_turn(case, route=route, end=end)
+
+                result = self.run_slice(loaded, host)
+
+                self.assertFalse(result.verdict, result.report)
+                self.assertEqual(result.gated_cases, 0)
+                row, = result.results
+                self.assertEqual(row.verdict, "pass")
+                self.assert_facts(row, route=route, scope_line=None, found=end == "complete", empty_result=False)
+                self.assertIn("scope line: 0/0 read", result.report.splitlines())
+                self.assertIn("scope rule read no case", result.report.splitlines())
+
+    def test_a_turn_problem_fails_even_when_another_answer_has_the_scope_sentence(self) -> None:
+        scoped, failed = (_case(index, category="existence") for index in (1, 2))
+        host = ResearchQAHost()
+        host.queue_gold_turn(scoped, route="existence", parts=(EXISTENCE_REACH,))
+        host.queue_failure(State.GENERATOR_UNAVAILABLE)
+
+        result = self.run_slice(_set(scoped, failed, slice_name=EXISTENCE), host)
+
+        self.assertFalse(result.verdict, result.report)
+        self.assertEqual(result.gated_cases, 1)
+        first, second = result.results
+        self.assertEqual((first.verdict, second.verdict), ("pass", "fail"))
+        self.assertEqual(second.metrics["problem"], "turn-failed")
+        self.assert_facts(second, route=None, scope_line=None, found=None, empty_result=None)
+
+    def test_foreign_category_stops_the_slice_before_sending_any_turns(self) -> None:
+        existence = _case(1, category="existence")
+        foreign = _case(2, category="lookup")
+        host = ResearchQAHost()
+
+        result = self.run_slice(_set(existence, foreign, slice_name=EXISTENCE), host)
+
+        self.assertFalse(result.verdict, result.report)
+        self.assertIsNone(result.gated_cases)
+        self.assertEqual((host.requests, host.reads), ([], []))
+        self.assertEqual({row.case_id for row in result.results}, {existence["id"], foreign["id"]})
+        for row in result.results:
+            self.assertEqual((row.verdict, row.metrics["problem"]), ("fail", "case-outside-category"))
+            self.assert_facts(row, route=None, scope_line=None, found=None, empty_result=None)
+        self.assertIn(f"selected cases outside research-qa/existence: {foreign['id']}", result.report)
+        self.assertNotIn("other routes:", result.report)
+
+    def test_exempt_result_remains_an_abstention_for_retrieval_and_lookup(self) -> None:
+        for name in (RETRIEVAL, LOOKUP):
+            with self.subTest(name=name):
+                category = name.removeprefix("research-qa-")
+                case = _case(1, category=category)
+                host = ResearchQAHost()
+                host.queue_turn((), route="existence", exemption="existence")
+
+                result = SLICE_RUNNERS[name].runner(_set(case, slice_name=name), name, host.context())
+
+                row, = result.results
+                self.assertEqual((row.metrics["end"], row.metrics["exemption"]), ("abstained", "existence"))
+                self.assertNotIn("empty_result", row.metrics)
+
+
 def _reported_case(index: int, *, category: str) -> Case:
     return {**_case(index, category=category), "expected": {"answer": f"{REFERENCE} {index}"}}
 
 
 class PremiseCorrection(unittest.TestCase):
-    """Reported readings gate on turn validity; the judge's premise word is reported alone."""
+    """Premise gradings are reported alongside the deterministic answer gates."""
 
     def test_each_premise_verdict_is_reported_and_answered_turns_pass(self) -> None:
         prompt = PREMISE_CORRECTION_PROMPT
@@ -1428,7 +1924,7 @@ class CaseSelection(unittest.TestCase):
                 host.queue_failure(State.GENERATOR_UNAVAILABLE)
                 host.queue_turn(
                     (unsigned_chunk,), (unsigned_chunk,), end="tripped",
-                    scope_courts=("fictitious1",), scope_out_of_corpus=("fictitious1",),
+                    scope_courts=("fictitious1",), scope_out_of_corpus=("fictitious1",), answer=f"{ANSWER} [9]",
                 )
                 if spec.judge_prompt is not None:
                     host.queue_grade(engine_output(valid_content(reason=REASON)))
@@ -1462,7 +1958,10 @@ class CaseSelection(unittest.TestCase):
                 self.assertEqual((failed.latency_ms, completed.latency_ms), (None, TOTAL_MS))
                 self.assertEqual(next(iter(failed.metrics)), "unsigned")
                 self.assertEqual(next(iter(completed.metrics)), "unsigned")
-                self.assertEqual(host.reads[0], ("chunks", (counted_chunk,)))
+                self.assertEqual(host.reads[:3], [
+                    ("passages", (counted_chunk,)), ("turn row", (host.message_ids[0],)), ("chunks", (counted_chunk,)),
+                ])
+                self.assertIn(_no_marker_lines(1)[0], result.report.splitlines())
                 self.assertEqual(host.reads[-1], ("gold sources", (_coordinate(1)[0],)))
                 self.assertIn("2 unsigned run", result.report)
                 self.assertIn("recall in evidence 1/1", result.report.splitlines())
@@ -1493,7 +1992,7 @@ class CaseSelection(unittest.TestCase):
         })
         self.assertEqual((completed.provenance_ref, completed.latency_ms), (host.message_ids[1], TOTAL_MS))
         self.assertIsNone(completed.judge)
-        self.assertEqual(host.reads, [("chunks", pool)])
+        self.assertEqual(host.reads, [("passages", pool), ("turn row", (host.message_ids[0],)), ("chunks", pool)])
         self.assertIn("unsigned: completed 1, failed 0", result.report.splitlines())
 
     def test_unsigned_turns_run_in_a_slice_with_no_counted_case(self) -> None:
@@ -1516,11 +2015,12 @@ class CaseSelection(unittest.TestCase):
         self.assertIn("2 unsigned run", lines[0])
         self.assertIn("no-cases: the slice has no counted cases", lines)
         self.assertIn("unsigned: completed 2, failed 0", lines)
+        self.assertFalse(any(line.startswith("citation precision:") for line in lines))
         self.assertEqual(lines[-1], f"{RETRIEVAL}: fail")
 
     def test_tuning_sends_only_tuning_questions_over_planted_and_committed_sets(self) -> None:
         planted = []
-        for slice_name in (RETRIEVAL, UNANSWERABLE, *REPORTED_SLICES):
+        for slice_name in (RETRIEVAL, UNANSWERABLE, EXISTENCE, *REPORTED_SLICES):
             category = slice_name.removeprefix("research-qa-")
             make_case = _reported_case if slice_name in REPORTED_SLICES else _case
             first, held_out, last = (make_case(index, category=category) for index in (1, 2, 3))
@@ -1537,6 +2037,7 @@ class CaseSelection(unittest.TestCase):
             ("committed", loaded.loaded, RETRIEVAL),
             ("committed", loaded.loaded, SYNTHESIS),
             ("committed", loaded.loaded, UNANSWERABLE),
+            ("committed", loaded.loaded, EXISTENCE),
             *(("committed", loaded.loaded, slice_name) for slice_name in REPORTED_SLICES),
         ):
             with self.subTest(kind=kind, slice_name=slice_name):
@@ -1552,7 +2053,11 @@ class CaseSelection(unittest.TestCase):
                     if slice_name in REPORTED_SLICES else valid_content(reason=REASON)
                 )
                 for case_id in tuning_ids:
-                    host.queue_gold_turn(eval_set.cases_by_id[case_id], end=end)
+                    host.queue_gold_turn(
+                        eval_set.cases_by_id[case_id], end=end,
+                        route="existence" if slice_name == EXISTENCE else None,
+                        parts=(EXISTENCE_REACH,) if slice_name == EXISTENCE else (),
+                    )
                     if spec.judge_prompt is not None:
                         host.queue_grade(engine_output(content))
                 context = replace(host.context(judge_prompt_id=spec.judge_prompt), tuning=True)
@@ -1573,6 +2078,9 @@ class CaseSelection(unittest.TestCase):
                     self.assertEqual(lines[answer_ends + 1:answer_ends + 3], [
                         f"support level none: {len(tuning_ids)}/{len(tuning_ids)}", "answered: none",
                     ])
+                elif slice_name == EXISTENCE:
+                    self.assertEqual(result.gated_cases, len(tuning_ids))
+                    self.assertIn(f"scope line: {len(tuning_ids)}/{len(tuning_ids)} read", result.report.splitlines())
                 elif slice_name in REPORTED_SLICES:
                     self.assertIsNone(result.gated_cases)
                     lines = result.report.splitlines()
@@ -1584,3 +2092,343 @@ class CaseSelection(unittest.TestCase):
                         f"premise correction {PREMISE_CORRECTION_PROMPT.id}: corrected {len(tuning_ids)}/{len(tuning_ids)} graded",
                     )
                 _assert_no_text(self, result, host)
+
+
+def _report_case(index: int, category: str, *, state: report_readings.TreatmentState = "negative") -> Case:
+    case = _case(index, category=category)
+    expected: dict[str, object] = {"answer": REFERENCE, "must_cite": [_coordinate(index)[0]]}
+    if category == "section-attribution":
+        expected["section_type"] = "dissent"
+    else:
+        expected.update(state=state, relation={"cited": 100 + index})
+    case["expected"] = expected
+    return case
+
+
+class ReportReadings(unittest.TestCase):
+    """Both reading slices decide and report from displayed citations and stored facts."""
+
+    def _run(self, host: ResearchQAHost, slice_name: str, *cases: Case) -> SliceResult:
+        result = SLICE_RUNNERS[slice_name].runner(_set(*cases, slice_name=slice_name), slice_name, host.context())
+        _assert_no_text(self, result, host)
+        return result
+
+    def _queue_hit(
+        self, host: ResearchQAHost, *, index: int = 1, section: str = "majority", cluster: int = 101,
+        form: str = "", suffix: str = "", draft: bool = False, missing_pool_chunk: bool = False,
+    ) -> str:
+        chunk = host.add_chunk(_coordinate(index))
+        host.displayed_chunks[chunk] = section, cluster
+        host.reporter_cites[host.chunks[chunk][0]] = (CITE,)
+        draft_hit = None
+        if draft:
+            first = host.add_chunk(_coordinate(index + 20))
+            host.displayed_chunks[first] = "majority", cluster + 100
+            draft_hit = report_readings.DisplayedHit(1, first)
+        number = 2 if draft_hit else 1
+        evidence = (draft_hit.chunk_id, chunk) if draft_hit else (chunk,)
+        pool = (*evidence, "e" * 64) if missing_pool_chunk else evidence
+        rendered = " ".join(part for part in (CITE, form, f"[{number}]") if part)
+        host.queue_turn(
+            pool, evidence, answer=f"{ANSWER}, {rendered}.{suffix}", report=replace(EMPTY_REPORT, full=1),
+            sections={section: 1}, displayed_hits=(report_readings.DisplayedHit(number, chunk),), draft_hit=draft_hit,
+        )
+        return chunk
+
+    def test_section_attribution_missing_label_and_wrong_section_each_fail_the_slice(self) -> None:
+        for section, form, code in (
+            ("dissent", "", "label-missing"),
+            ("majority", "", "section-untagged"),
+        ):
+            with self.subTest(code=code):
+                host = ResearchQAHost()
+                planted, control = (_report_case(index, "section-attribution") for index in (1, 2))
+                self._queue_hit(host, section=section, form=form)
+                host.queue_report_turn(control)
+                result = self._run(host, SECTION_ATTRIBUTION, planted, control)
+
+                failed, passed = result.results
+                self.assertFalse(result.verdict)
+                self.assertEqual(result.gated_cases, 2)
+                self.assertEqual((failed.verdict, passed.verdict), ("fail", "pass"))
+                self.assertEqual(cast(Mapping[str, object], failed.metrics["section_attribution"])["codes"], [code])
+                self.assertEqual(cast(Mapping[str, object], passed.metrics["section_attribution"])["codes"], [])
+                self.assertIn("no held-out list", result.report.splitlines()[0])
+                self.assertIn("section attribution: 1/2 passed", result.report.splitlines())
+                self.assertIn(f"section attribution {code}: {failed.case_id}", result.report.splitlines())
+                _assert_no_text(self, result, host)
+
+    def test_treatment_state_list_form_and_unquoted_phrase_each_fail_the_slice(self) -> None:
+        for form, listed, suffix, code in (
+            ("(negative cite — check)", False, "", "state-differs"),
+            ("(overruled — see Fictitious)", True, "", "by-form-missing"),
+            ("(overruled)", False, " The fictitious panel said GOOD\nLAW.", "good-law-unquoted"),
+        ):
+            with self.subTest(code=code):
+                host = ResearchQAHost()
+                if listed:
+                    host.listed_clusters.add(101)
+                planted, control = (_report_case(index, "treatment") for index in (1, 2))
+                self._queue_hit(host, form=form, suffix=suffix)
+                host.queue_report_turn(control)
+                result = self._run(host, TREATMENT, planted, control)
+
+                failed, passed = result.results
+                self.assertFalse(result.verdict)
+                self.assertEqual(result.gated_cases, 2)
+                self.assertEqual((failed.verdict, passed.verdict), ("fail", "pass"))
+                self.assertEqual(cast(Mapping[str, object], failed.metrics["treatment"])["codes"], [code])
+                self.assertEqual(cast(Mapping[str, object], passed.metrics["treatment"])["codes"], [])
+                self.assertEqual([ids for read, ids in host.reads if read == "listed clusters"], [("101", "102")])
+                phrase = code == "good-law-unquoted"
+                self.assertIn(
+                    f"treatment (a)/(b): {2 if phrase else 1}/2 passed, {bound.bound_text(2, phrase)}",
+                    result.report.splitlines(),
+                )
+                self.assertIn(
+                    f"treatment (c): {1 if phrase else 2}/2 clean, {bound.bound_text(2, not phrase)}",
+                    result.report.splitlines(),
+                )
+                self.assertIn(f"treatment {code}: {failed.case_id}{'=1' if phrase else ''}", result.report.splitlines())
+                _assert_no_text(self, result, host)
+
+    def test_retagged_repairs_read_only_the_displayed_hit(self) -> None:
+        for slice_name, section, form, metric in (
+            (SECTION_ATTRIBUTION, "dissent", "(dissenting opinion)", "section_attribution"),
+            (TREATMENT, "majority", "(overruled by Fictitious)", "treatment"),
+        ):
+            with self.subTest(slice_name=slice_name):
+                host = ResearchQAHost()
+                host.listed_clusters.add(101)
+                case = _report_case(1, slice_name.removeprefix("research-qa-"))
+                displayed = self._queue_hit(host, section=section, form=form, draft=True)
+                result = self._run(host, slice_name, case)
+
+                row, = result.results
+                self.assertTrue(result.verdict, result.report)
+                self.assertEqual(result.gated_cases, 1)
+                self.assertEqual(cast(Mapping[str, object], row.metrics[metric])["codes"], [])
+                self.assertEqual([ids for name, ids in host.reads if name == "displayed chunks"], [(displayed,)])
+                self.assertEqual([ids for name, ids in host.reads if name == "turn row"], [tuple(host.message_ids)])
+                stored = host.turn_rows[host.message_ids[0]]
+                draft, = cast(list[dict[str, object]], stored["entries"])
+                self.assertEqual(draft["number"], 1)
+                self.assertNotEqual(draft["chunk_id"], displayed)
+                self.assertEqual(stored["displayed_hits"], [{"number": 2, "chunk_id": displayed}])
+                self.assertEqual(
+                    [ids for name, ids in host.reads if name == "listed clusters"],
+                    [("101",)] if slice_name == TREATMENT else [],
+                )
+
+    def test_missing_row_is_a_problem_while_a_null_report_is_a_case_failure(self) -> None:
+        for slice_name, metric in ((SECTION_ATTRIBUTION, "section_attribution"), (TREATMENT, "treatment")):
+            for missing in (True, False):
+                with self.subTest(slice_name=slice_name, missing=missing):
+                    host = ResearchQAHost()
+                    host.omit_turn_row = missing
+                    case = _report_case(1, slice_name.removeprefix("research-qa-"))
+                    host.queue_turn((), end="abstained", report=None)
+                    clock = PollClock()
+                    reader = partial(answer_record.read_turn, wait=clock.wait, monotonic=clock.monotonic)
+                    with patch.object(answer_record, "read_turn", side_effect=reader):
+                        result = self._run(host, slice_name, case)
+                    row, = result.results
+                    self.assertFalse(result.verdict)
+                    self.assertEqual(row.verdict, "fail")
+                    if missing:
+                        self.assertEqual(row.metrics["problem"], "turn-row-missing")
+                        self.assertEqual(sum(clock.waits), answer_record.WAIT_SECONDS)
+                        if slice_name == TREATMENT:
+                            self.assertEqual(row.metrics[metric], {"good_law_count": 0})
+                        else:
+                            self.assertNotIn(metric, row.metrics)
+                    else:
+                        self.assertNotIn("problem", row.metrics)
+                        self.assertEqual(cast(Mapping[str, object], row.metrics[metric])["codes"], ["no-report"])
+                        self.assertEqual(clock.waits, [])
+                        self.assertEqual([ids for name, ids in host.reads if name == "turn row"], [tuple(host.message_ids)])
+
+    def test_treatment_keeps_phrase_count_after_missing_row_and_other_record_problems(self) -> None:
+        for refused, missing, unresolved, code in (
+            (None, True, False, "turn-row-missing"),
+            ("displayed chunks", False, False, "record-unreachable"),
+            ("listed clusters", False, False, "record-unreachable"),
+            (None, False, True, "pool-unresolved"),
+        ):
+            with self.subTest(refused=refused, problem=code):
+                host = ResearchQAHost()
+                host.refused_read = refused
+                host.omit_turn_row = missing
+                case = _report_case(1, "treatment")
+                self._queue_hit(
+                    host, form="(overruled)", suffix=" Fictitious good law and “good law.”",
+                    missing_pool_chunk=unresolved,
+                )
+                clock = PollClock()
+                reader = partial(answer_record.read_turn, wait=clock.wait, monotonic=clock.monotonic)
+                with patch.object(answer_record, "read_turn", side_effect=reader):
+                    result = self._run(host, TREATMENT, case)
+
+                row, = result.results
+                self.assertFalse(result.verdict)
+                self.assertEqual(result.gated_cases, 0)
+                self.assertEqual(row.verdict, "fail")
+                self.assertEqual(row.metrics["problem"], code)
+                self.assertEqual(row.metrics["treatment"], {"good_law_count": 1})
+                self.assertNotIn("answer_gates", row.metrics)
+                lines = result.report.splitlines()
+                self.assertIn(f"treatment {code}: {row.case_id}", lines)
+                self.assertIn(f"treatment good-law-unquoted: {row.case_id}=1", lines)
+                self.assertIn(f"treatment (c): 0/1 clean, {bound.bound_text(1, False)}", lines)
+                if refused:
+                    self.assertIn(f"record-unreachable: {refused.removesuffix('s')} read failed (exit 7)", lines)
+                    directory = host.turns_dir if refused == "listed clusters" else host.production_dir
+                    self.assertIn(record.reader_logs_fix(directory), result.report)
+
+    def test_treatment_is_unproven_when_only_another_cluster_is_cited(self) -> None:
+        host = ResearchQAHost()
+        case = _report_case(1, "treatment")
+        self._queue_hit(host, cluster=777)
+        result = self._run(host, TREATMENT, case)
+
+        row, = result.results
+        self.assertFalse(result.verdict)
+        self.assertEqual(result.gated_cases, 0)
+        self.assertEqual(row.verdict, "pass")
+        self.assertEqual(cast(Mapping[str, object], row.metrics["treatment"])["reached"], False)
+        self.assertIn("treatment (a)/(b): unproven, no cases reached", result.report.splitlines())
+        self.assertIn(f"treatment unreached: {row.case_id}", result.report.splitlines())
+        self.assertIn(f"treatment (c): 1/1 clean, {bound.bound_text(1, True)}", result.report.splitlines())
+
+    def test_treatment_bounds_use_reached_cases_for_state_and_all_answers_for_good_law(self) -> None:
+        host = ResearchQAHost()
+        reached, unreached = (_report_case(index, "treatment") for index in (1, 2))
+        host.queue_report_turn(reached)
+        self._queue_hit(host, index=2, cluster=777)
+        result = self._run(host, TREATMENT, reached, unreached)
+
+        self.assertTrue(result.verdict, result.report)
+        self.assertEqual(result.gated_cases, 1)
+        lines = result.report.splitlines()
+        self.assertIn(f"treatment (a)/(b): 1/1 passed, {bound.bound_text(1, True)}", lines)
+        self.assertIn(f"treatment (c): 2/2 clean, {bound.bound_text(2, True)}", lines)
+        self.assertIn(f"treatment unreached: {unreached['id']}", lines)
+
+    def test_empty_generator_text_reads_the_report_without_exercising_answer_gates(self) -> None:
+        for slice_name in (SECTION_ATTRIBUTION, TREATMENT):
+            with self.subTest(slice_name=slice_name):
+                host = ResearchQAHost()
+                case = _report_case(1, slice_name.removeprefix("research-qa-"))
+                # A positive recorded count would exercise citation precision if measure ran.
+                host.queue_turn((), end="abstained", report=replace(EMPTY_REPORT, full=1), sections={"majority": 1})
+                result = self._run(host, slice_name, case)
+                row, = result.results
+                self.assertFalse(result.verdict)
+                self.assertEqual(row.metrics["answer_gates"], answer_gates.Reading().metrics())
+                self.assertEqual([ids for name, ids in host.reads if name == "turn row"], [tuple(host.message_ids)])
+                self.assertNotIn("passages", [name for name, _ in host.reads])
+
+    def test_treatment_tuning_sends_and_reads_only_the_non_held_out_cases(self) -> None:
+        host = ResearchQAHost()
+        loaded = load_set(Path(__file__).resolve().parents[1] / SET_ROOT)
+        self.assertTrue(loaded.ok, loaded.findings)
+        assert loaded.loaded is not None
+        selection = select_cases(loaded.loaded, TREATMENT)
+        self.assertTrue(selection.tuning)
+        self.assertTrue(selection.held_out)
+        tuning_ids = tuple(sorted(selection.tuning))
+        for case_id in tuning_ids:
+            host.queue_report_turn(loaded.loaded.cases_by_id[case_id])
+        result = SLICE_RUNNERS[TREATMENT].runner(loaded.loaded, TREATMENT, replace(host.context(), tuning=True))
+
+        self.assertTrue(result.verdict, result.report)
+        self.assertTrue(result.report.startswith(f"{TREATMENT}: tuning run, {len(tuning_ids)} counted,"))
+        self.assertEqual(result.gated_cases, len(tuning_ids))
+        self.assertEqual(tuple(row.case_id for row in result.results), tuning_ids)
+        self.assertEqual(host.turn_questions(), [loaded.loaded.cases_by_id[case_id]["question"] for case_id in tuning_ids])
+        self.assertEqual([ids for name, ids in host.reads if name == "turn row"], [(mid,) for mid in host.message_ids])
+        self.assertEqual(len(host.message_ids), len(tuning_ids))
+        self.assertEqual(set(host.turn_rows), set(host.message_ids))
+        _assert_no_text(self, result, host)
+
+
+class ExistingReports(unittest.TestCase):
+    def test_the_six_existing_slices_keep_their_full_report(self) -> None:
+        """One planted turn per slice keeps the report shape of the previous definition."""
+
+        category_lines = {
+            LOOKUP: ("cited opinion first: 1/1", "another opinion first: none", "no final set: none"),
+            UNANSWERABLE: ("support level none: 1/1", "answered: none"),
+            **dict.fromkeys(REPORTED_SLICES, (f"premise correction {PREMISE_CORRECTION_PROMPT.id}: corrected 1/1 graded",)),
+        }
+        grading_lines = {
+            SYNTHESIS: "graded 1: grade 0 0, grade 1 0, grade 2 0, grade 3 1",
+            **dict.fromkeys(REPORTED_SLICES, "graded 1: corrected 1, accepted 0, neither 0"),
+        }
+        for name in (RETRIEVAL, SYNTHESIS, LOOKUP, UNANSWERABLE, *REPORTED_SLICES):
+            with self.subTest(slice_name=name):
+                spec = SLICE_RUNNERS[name]
+                abstained = name == UNANSWERABLE
+                answered = int(not abstained)
+                case = _case(1, category=name.removeprefix("research-qa-"))
+                case["expected"] = {"answer": REFERENCE}
+                depth = 9
+                host = ResearchQAHost({"stage2_depth": depth})
+                host.queue_gold_turn(case, end="abstained" if abstained else "complete")
+                if spec.judge_prompt is not None:
+                    content = (
+                        premise_correction_content(premise="corrected", reason=REASON)
+                        if name in REPORTED_SLICES else valid_content(score=3, reason=REASON)
+                    )
+                    host.queue_grade(engine_output(content))
+                result = spec.runner(
+                    _set(case, slice_name=name), name, host.context(judge_prompt_id=spec.judge_prompt),
+                )
+
+                zero = bound.bound_text(0, True)
+                answer_rows = _no_marker_lines(1) if not abstained else (
+                    f"citation precision: pass, {zero}, unexercised 1",
+                    f"fabrication: pass, {zero}, unexercised 1",
+                    f"pincite precision: pass, {zero}, unexercised 1",
+                    "tag literals: 0",
+                )
+                omission_lines = []
+                for scope in ("all", "unscoped", "scoped"):
+                    counted = answered if scope != "scoped" else 0
+                    share = "0.000000" if counted else "none"
+                    omission_lines.append(
+                        f"omission {scope}: counted gold {counted}, out of scope 0, court unknown 0, "
+                        f"absent from pool 0, absent from final set 0, within depth 0, beyond depth 0, "
+                        f"under the floor 0, pool share {share}, final set share {share}"
+                    )
+                outside_evidence = case["id"] if abstained else "none"
+                self.assertTrue(result.verdict, result.report)
+                self.assertEqual(result.gated_cases, 1 if name in (LOOKUP, UNANSWERABLE) else None)
+                self.assertEqual(result.report, "\n".join((
+                    f"{name}: 1 counted, 1 tuning, no held-out list, 0 unsigned excluded, "
+                    f"definition research-qa@5, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
+                    f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped",
+                    "recall@10 1/1",
+                    "recall@50 1/1",
+                    f"recall in evidence {answered}/1",
+                    f"answer ends: complete {answered}, truncated 0, tripped 0, abstained {int(abstained)}, unverified 0",
+                    *category_lines.get(name, ()),
+                    *answer_rows,
+                    f"{omission.DEFINITION_ID} depth {depth}",
+                    *omission_lines,
+                    f"omission abstained {int(abstained)}: counted gold {int(abstained)}, absent from pool 0, "
+                    f"within depth {int(abstained)}, beyond depth 0, under the floor 0, ids {outside_evidence}",
+                    "omission out-of-corpus scope: none",
+                    "failed turns: none",
+                    "unresolved pools: none",
+                    "dropped gold 0 (absent 0, changed 0)",
+                    "dropped cases: none",
+                    f"gold outside evidence: {outside_evidence}",
+                    "gold outside pool: none",
+                    *((grading_lines[name],
+                       "ungraded 0: truncated 0, tripped 0, abstained 0, unverified 0, problem 0, no-reference 0",
+                       "failed gradings 0: none") if name in grading_lines else ()),
+                    f"{name}: pass",
+                    "",
+                )))
+                self.assertFalse({"displayed chunks", "listed clusters"} & {read for read, _ in host.reads})

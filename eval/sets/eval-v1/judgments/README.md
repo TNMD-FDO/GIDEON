@@ -427,15 +427,57 @@ grade's journal line ends with its `retry_seed`, and `summary.json` counts the
 retried grades. A grade still unfinished after its retry fails, and the
 printed fix names `--seed <another integer>` for the next run.
 
-The human core is graded once, from the pool files the attorneys' packets were
-built from, into a directory of its own. Every later arm starts from that core
-and never from another arm's directory, so each arm's disagreement is over the
-same attorney grades. An arm is then its pool file over the core, grading its
-holes alone, and its ranked list scored with the assessments file that run
-wrote:
+The human core is graded once from the pool files used for the attorneys'
+packets, into a directory of its own. An arm run with `--holes-only` names that
+core directory or the newest `--holes-only` directory descended from it as
+`--prior`. It carries every grade from the prior journal and grades only holes
+it has yet to assess, so the newest `assessments.jsonl` holds all grades in the
+chain so far.
+
+The assessor writes `core.json` when a core run finishes with no failed
+gradings and before a `--holes-only` run starts grading. It checks the record
+against the count and digest of core grades in the prior journal. A finished
+core run or a `--holes-only` run started from one can serve as a prior under
+the same prompt and model. A directory written before `core.json` can serve
+as a prior if its `summary.json` names the same prompt and model and matches
+the journal's assessments count and digest. The journal must also cover every
+primary passage, and the summary of an older core run must show no failed
+gradings. The `prior:` row reports the core count and digest and whether they
+were read from a record or computed from a summary. If the journal holds no
+core grades or a check fails, the assessor refuses at `prior` before creating
+any output files or starting to grade.
+
+The hole writer takes one or more recorded judgments runs from the same
+generation and stack. For rows that report Hole@10, it pools passages from the
+top ten that match no primary judgment for the query. Each passage appears
+once per query with its caption, text, and rank in each run that found it.
+Choose a new file in an existing directory outside the checkout. The pool
+file has mode `0600`. The writer reports IDs, counts, and the file's SHA-256
+on stdout.
+
+With `--assessed`, `eval pair` reads two runs on the same recorded generation
+and stack. It prints the attorney-only verdicts first, followed by a block
+that combines attorney grades with model grades for the pair's top-ten holes.
+The second block reports each arm's pooled nDCG@10 and Hole@10, a paired
+verdict for pooled nDCG@10, and counts of assessed and unassessed holes, with
+assessed holes counted by grade and relevance. It reports the number of exact
+attorney and model grade pairs and Cohen's κ on the four-grade and
+relevant-or-irrelevant scales. Recall@50 is not pooled because each row records
+only ten ranks. The pooled figures rest on a judge model's grades and set no
+pass or fail.
 
 ```text
-sudo python3 -B -m tools.judgments.assess <arm pool file> --out <arm dir> --prior <core dir> --holes-only
+sudo python3 -B -m tools.judgments.holes \
+    <tested run id> <comparand run id> --out <hole pool file>
+sudo python3 -B -m tools.judgments.assess <hole pool file> --holes-only \
+    --prior <prior dir> --out <arm dir>
+gideon eval pair --run <tested run id> --against <comparand run id> \
+    --assessed <arm dir>/assessments.jsonl
+```
+
+The same assessments file can accompany a ranked-list run.
+
+```text
 sudo python3 -B -m gideon eval run --slice judgments --ranked <arm ranked file> --assessed <arm dir>/assessments.jsonl --generation <arm generation>
 ```
 

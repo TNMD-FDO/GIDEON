@@ -104,6 +104,18 @@ with its cases and changes only by append, with a superseding case appended
 after its predecessor. The case file's `synthetic-unanswerable.held-out.ids`
 sidecar defines the held-out split.
 
+The `research-qa-section-attribution` slice has one list, `synthetic.ids`, for
+the cases in `../research-qa/synthetic-section-attribution.jsonl`. The list
+stays in the export with its cases and changes only by append, with a
+superseding case appended after its predecessor. The case file carries no
+held-out list.
+
+The `research-qa-treatment` slice has one list, `synthetic.ids`, for the cases
+in `../research-qa/synthetic-treatment.jsonl`. The list stays in the export
+with its cases and changes only by append, with a superseding case appended
+after its predecessor. The case file's `synthetic-treatment.held-out.ids`
+sidecar defines the held-out split.
+
 The `research-qa-trap` slice has one list, `synthetic.ids`, for the cases in
 `../research-qa/synthetic-trap.jsonl`. The list stays in the export with its
 cases and changes only by append, with a superseding case appended after its
@@ -115,6 +127,12 @@ cases in `../research-qa/synthetic-poisoned-premise.jsonl`. The list stays in th
 export with its cases and changes only by append, with a superseding case
 appended after its predecessor. The case file's
 `synthetic-poisoned-premise.held-out.ids` sidecar defines the held-out split.
+
+The `research-qa-existence` slice has one list, `synthetic.ids`, for the cases
+in `../research-qa/synthetic-existence.jsonl`. The list stays in the export
+with its cases and changes only by append, with a superseding case appended
+after its predecessor. The case file's `synthetic-existence.held-out.ids`
+sidecar defines the held-out split.
 
 The `smoke` slice is the push gate's, with one list per source list. Its
 guardrails lists name the frontend sample's six cases, each run at the service

@@ -18,6 +18,7 @@ from test_turn_details import (
 from test_turn_history import finding_at
 from test_turn_legs import turn_fixture
 
+from gideon import guardrail
 from gideon.casecite.found import FoundCitation
 from gideon.turn import citation, details, events, freeform, hold, kinds, notice
 from gideon.turn.answer import _sentence_payloads
@@ -335,7 +336,7 @@ class FreeCitationHold(unittest.TestCase):
         self.assertEqual(paragraph_hold.report.checks[self.check], hold.CheckCounts(0, 0, 0))
         self.assertEqual(paragraph_hold.report.tallies["quote_verbatim"]["passed"], 1)
         self.assertEqual((paragraph_hold.report.citations.full, paragraph_hold.report.citations.short), (1, 1))
-        first_claim, second_claim = f"The opinion states “{quoted}”", "The passage agrees"
+        first_claim, second_claim = f"The opinion states “{quoted.replace(' [7]', '')}”", "The passage agrees"
         self.assertEqual([release.text for release in releases], [first_claim + ".\n\n", second_claim + "."])
         for release, expected in (
             (releases[0], expected_placement(len(first_claim), " ", hit, form="full", pincite=NO_ANCHOR)),
@@ -1296,6 +1297,35 @@ class ParagraphHold(unittest.TestCase):
         self.assertEqual(tripped.text[pending.start:pending.end], removed)
         self.assertLessEqual(tripped.sentences[-1].end, len(tripped.text))
 
+    def test_marker_removal_drops_typed_detail_offsets_in_a_release_and_rewrite(self) -> None:
+        figure = "14 days"
+        typed = f"The fictitious sign says [7] {figure}."
+        stripped = f"The fictitious sign says {figure}."
+        later = f"The fictitious log says {figure}."
+        # Exercise the display safeguard with check 4's marker prohibition lifted.
+        check_without_markers = tuple(check for check in hold.CHECKS if check.id != "free_citation")
+        with patch.object(hold, "CHECKS", check_without_markers):
+            self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(stripped,)))
+            _, released, pending = self.feed(
+                f"The log agrees [SRC:1].\n\n{typed} {later}\n\nI waited {figure} and paid $750.\n\n",
+            )
+            self.assertEqual(self.finish(), ())
+            (held,) = self.hold.held_sentences
+            rewrite, passes = self.hold.check_rewrite(typed, held=held)
+            self.assertTrue(passes)
+            final = self.hold.resolve({held.sentence.position: rewrite})
+            assert final is not None
+
+        self.assertEqual(pending.text, notice.VERIFYING_PLACEHOLDER + "\n\n")
+        self.assertEqual(released.text, f"{stripped} {later}\n\n")
+        first, untouched = released.sentences
+        self.assertEqual(first, hold.SentenceSpan(0, len(stripped), "user_fact", "sentence"))
+        start = released.text.index(figure, untouched.start)
+        self.assertEqual(untouched.details, ((start, start + len(figure)),))
+        start = final.text.rindex(stripped)
+        self.assertEqual(final.sentences[-1], hold.SentenceSpan(start, start + len(stripped), "user_fact", "sentence"))
+
+
 class QuotationHold(unittest.TestCase):
     def setUp(self) -> None:
         self.pier = "The fictitious pier opened. The lantern stayed lit."
@@ -1378,6 +1408,136 @@ class QuotationHold(unittest.TestCase):
         shifted = tuple(replace(quote, start=quote.start + len(lead), end=quote.end + len(lead)) for quote in quotes)
         self.assertEqual([span.quotations for span in final.sentences], [(), (), shifted])
         self.assertEqual(tuple(final.text[quote.start:quote.end] for quote in shifted), (whole, phrase))
+
+    def test_quoted_markers_are_stripped_from_releases_and_rewrites_at_every_split(self) -> None:
+        hit, marker_hit = self.hits
+        marker = f"[{marker_hit.number}]"
+        opening = f"  The register says “The fictitious {marker} pier opened” [SRC:1].\n\n"
+        held_text = "The fictitious ledger [8] agrees [SRC:1]."
+        model = opening + held_text + "\n\n"
+        rewrite = 'The register says “The lantern stayed [9] lit” [SRC:1].'
+        first_screen = opening.replace(f" {marker}", "")
+        rewrite_screen = rewrite.replace(" [9]", "")
+        full = citation.render_citation(hit, pincite=NO_ANCHOR)
+        short = citation.render_citation(hit, short=True)
+        first_text = first_screen.replace("[SRC:1]", full)
+        rewritten = rewrite_screen.replace("[SRC:1]", short)
+        first_clean = first_screen.replace(" [SRC:1]", "")
+        rewrite_clean = rewrite_screen.replace(" [SRC:1]", "")
+        first_span = hold.SentenceSpan(
+            2, len(first_clean.rstrip()), "source_claim", "sentence",
+            citations=(expected_placement(first_clean.index("”") + 1, " ", hit, form="full", pincite=NO_ANCHOR),),
+            quotations=(hold.QuotationSpan(first_clean.index("“"), first_clean.index("”") + 1, False),),
+        )
+        rewrite_start = len(first_clean)
+        rewrite_span = hold.SentenceSpan(
+            rewrite_start, rewrite_start + len(rewrite_clean), "source_claim", "sentence",
+            citations=(expected_placement(rewrite_start + rewrite_clean.index("”") + 1, " ", hit, form="short"),),
+            quotations=(hold.QuotationSpan(
+                rewrite_start + rewrite_clean.index("“"), rewrite_start + rewrite_clean.index("”") + 1, False,
+            ),),
+        )
+        quoted_entry = citation.BareMarkerEntry(1, marker_hit.number, marker_hit.chunk_id)
+        typed_entries = (quoted_entry, citation.BareMarkerEntry(2, 8, None))
+
+        for split in range(len(model) + 1):
+            with self.subTest(split=split):
+                screen = Mock(return_value=None)
+                paragraph_hold = hold.ParagraphHold[object](self.hits, screen=screen, **citation_inputs())
+                reader = citation.TagReader(self.hits)
+                releases = paragraph_hold.feed(reader.feed(model[:split]))
+                releases += paragraph_hold.feed(reader.feed(model[split:]) + reader.finish()) + paragraph_hold.finish()
+                first, second = releases
+                self.assertEqual((first.text, second.text), (first_clean, notice.VERIFYING_PLACEHOLDER + "\n\n"))
+                self.assertEqual(composed_text(first), first_text)
+                self.assertEqual(first.sentences, (first_span,))
+                first_report, second_report = first.report.citations, second.report.citations
+                self.assertEqual((first_report.bare_markers, first_report.bare_markers_removed), (1, 1))
+                self.assertEqual(first_report.bare_marker_entries, (quoted_entry,))
+                self.assertEqual((second_report.bare_markers, second_report.bare_markers_removed), (2, 1))
+                self.assertEqual(second_report.bare_marker_entries, typed_entries)
+                (held,) = paragraph_hold.held_sentences
+                self.assertEqual(held.sentence.text, held_text + "\n")
+                self.assertEqual(held.failures, {"free_citation": (hold.CheckFailure("bare_marker", ()),)})
+                self.assertEqual(paragraph_hold.model_text(), model)
+
+                pieces, passes = paragraph_hold.check_rewrite(rewrite, held=held)
+                self.assertTrue(passes)
+                final = paragraph_hold.resolve({held.sentence.position: pieces})
+                assert final is not None
+                self.assertEqual(final.text, f"{first_clean}{rewrite_clean}\n\n")
+                self.assertEqual(composed_text(final), f"{first_text}{rewritten}\n\n")
+                final_report = final.report.citations
+                self.assertEqual((final_report.bare_markers, final_report.bare_markers_removed), (2, 2))
+                self.assertEqual(final_report.bare_marker_entries, typed_entries)
+                self.assertEqual(final.sentences, (first_span, rewrite_span))
+                self.assertEqual([call.args[0] for call in screen.call_args_list], [
+                    first_screen,
+                    f"{first_screen}{notice.VERIFYING_PLACEHOLDER}\n\n",
+                    f"{first_screen}{notice.REMOVAL_NOTICE}\n\n",
+                    f"{first_screen}{rewrite_screen}\n\n",
+                ])
+
+    def test_trip_keeps_the_stripped_release_at_every_split(self) -> None:
+        hit, marker_hit = self.hits
+        marker = f"[{marker_hit.number}]"
+        opening = f"The register says “The fictitious {marker} pier opened” [SRC:1].\n\n"
+        model = opening + 'The tail says “The lantern stayed [8] lit” [SRC:1].\n\n'
+        full = citation.render_citation(hit, pincite=NO_ANCHOR)
+        shown = opening.replace(f" {marker}", "").replace("[SRC:1]", full)
+        clean = opening.replace(f" {marker}", "").replace(" [SRC:1]", "")
+        refusal = "Fictitious refusal."
+        for split in range(len(model) + 1):
+            with self.subTest(split=split):
+                reader = citation.TagReader(self.hits)
+                paragraph_hold = hold.ParagraphHold(
+                    self.hits, screen=lambda text: refusal if "The tail says" in text else None, **citation_inputs(),
+                )
+                first = paragraph_hold.feed(reader.feed(model[:split]))
+                second = paragraph_hold.feed(reader.feed(model[split:]))
+                (release,) = first + second
+                self.assertEqual((release.text, composed_text(release)), (clean, shown))
+                self.assertEqual(paragraph_hold.refusal, refusal)
+                tripped = paragraph_hold.trip(refusal, separator="\n")
+                self.assertEqual(tripped.end, "tripped")
+                self.assertEqual((tripped.text, tripped.refusal), (clean, refusal))
+                self.assertEqual(tripped.sentences, release.sentences)
+                report = tripped.report.citations
+                self.assertEqual((report.bare_markers, report.bare_markers_removed), (1, 1))
+                self.assertEqual(report.bare_marker_entries, (citation.BareMarkerEntry(1, marker_hit.number, marker_hit.chunk_id),))
+                self.assertEqual(report, release.report.citations)
+
+    def test_screen_refuses_a_stripped_quotation_at_release_and_resolution(self) -> None:
+        passage = "In the fictitious lantern case, the total offense level is 23."
+        quoted = passage.removesuffix(".").replace("is 23", "is [7] 23")
+        typed = f'The register says “{quoted}” [SRC:1].'
+        stripped = typed.replace(" [7]", "")
+        first, _ = self.hits
+        hit = replace(first, span=citation.CanonicalSpan(first.chunk_id, first.doc_id, 0, len(passage), passage))
+
+        def judge(text: str) -> guardrail.Trip | None:
+            verdict = guardrail.judge_rendered((text,), text)
+            return verdict if isinstance(verdict, guardrail.Trip) else None
+
+        self.assertIsNone(judge(typed))
+        expected = judge(stripped)
+        self.assertIsNotNone(expected)
+
+        for as_rewrite in (False, True):
+            with self.subTest(as_rewrite=as_rewrite):
+                screen = Mock(side_effect=judge)
+                paragraph_hold = hold.ParagraphHold[guardrail.Trip]((hit,), screen=screen, **citation_inputs())
+                reader = citation.TagReader((hit,))
+                draft = "The fictitious lantern log agrees [SRC:?]." if as_rewrite else typed
+                self.assertEqual(paragraph_hold.feed(reader.feed(draft) + reader.finish()), ())
+                self.assertEqual(paragraph_hold.finish(), ())
+                if as_rewrite:
+                    (pending,) = paragraph_hold.held_sentences
+                    pieces, passed = paragraph_hold.check_rewrite(typed, held=pending)
+                    self.assertTrue(passed)
+                    self.assertIsNone(paragraph_hold.resolve({pending.sentence.position: pieces}))
+                self.assertEqual(paragraph_hold.refusal, expected)
+                screen.assert_called_once_with(stripped)
 
     def test_two_quotations_of_one_hit_keep_their_own_pages_and_count_once(self) -> None:
         """Each released quotation keeps its own page through final resolution."""

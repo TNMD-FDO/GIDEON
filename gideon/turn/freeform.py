@@ -10,6 +10,7 @@ from typing import Final, Literal, Protocol
 from gideon.extraction.contract import ExactObject, ObjectType
 from gideon.extraction.grammar import extract
 from gideon.turn.citation import (
+    BARE_MARKER,
     CitationHit,
     Piece,
     ResolvedTag,
@@ -45,7 +46,6 @@ type _UserForm = str | tuple[str, str]
 type _PassageObject = tuple[ObjectType, str]
 
 _OPAQUE_TAG = "\0"
-_BARE_MARKER = re.compile(r"\[[0-9]+\]")
 _RENDERED_LINE = re.compile(re.escape(UNPINCITEABLE_LINE))
 _PIN_RANGE = r"\s*[-–—]\s*[0-9]+"
 _AMBIGUOUS_SUFFIX = re.compile(
@@ -497,7 +497,7 @@ def read_line(
     spans = _ordered_findings(text, found)
     candidates = [*_case_candidates(text, spans)]
     candidates.extend(_authority_candidates(text, spans, [(case.start, case.end) for case in candidates]))
-    candidates.extend(_Candidate("bare_marker", *match.span()) for match in _BARE_MARKER.finditer(text))
+    candidates.extend(_Candidate("bare_marker", *match.span()) for match in BARE_MARKER.finditer(text))
     candidates.extend(_Candidate("rendered_line", *match.span()) for match in _RENDERED_LINE.finditer(text))
     passages = tuple(tuple(
         passage for piece in pieces

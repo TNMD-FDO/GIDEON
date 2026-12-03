@@ -195,6 +195,32 @@ def refusal_cases(tested: ComparandRun, comparand: ComparandRun) -> tuple[Refusa
 
 
 class Figures(unittest.TestCase):
+    def test_reading_exposes_clusters_and_each_runs_holes_by_query(self) -> None:
+        loaded = _loaded()
+        cases = dict(loaded.cases_by_id)
+        cases[FIRST] = {**cases[FIRST], "cluster_id": "fictitious-shared-cluster"}
+        cases[SECOND] = {**cases[SECOND], "cluster_id": cases[FIRST]["cluster_id"]}
+        loaded = replace(loaded, cases_by_id=cases)
+        tested, comparand = _arms(loaded, changed_chunking=True)
+        reading = pairing.pair(loaded, tested, comparand)
+        assert isinstance(reading, pairing.Reading), reading
+        self.assertEqual(reading.clusters, {
+            case_id: cases[case_id]["cluster_id"] for case_id in (FIRST, SECOND, TESTED_ONLY, COMPARAND_ONLY)
+        })
+        self.assertEqual(reading.holes_by_query, {
+            tested.run_id: {FIRST: (SHARED, TESTED_HOLE), SECOND: (COMPARAND_HOLES[0],), TESTED_ONLY: (TESTED_HOLE,)},
+            comparand.run_id: {FIRST: (SHIFTED, *COMPARAND_HOLES), SECOND: (),
+                               COMPARAND_ONLY: (SHIFTED, COMPARAND_HOLES[0])},
+        })
+        primary = pairing.primary_passages(loaded)
+        self.assertEqual(primary[FIRST], [GOLD])
+        for run, arm in ((tested, reading.tested), (comparand, reading.comparand)):
+            with self.subTest(run=run.run_id):
+                self.assertEqual(pairing.read_arm(run), arm)
+                holes = pairing.checked_holes(arm, primary)
+                assert isinstance(holes, pairing.CheckedHoles), holes
+                self.assertEqual(holes.by_query, reading.holes_by_query[run.run_id])
+
     def test_holes_both_ways_with_equal_and_overlapping_chunks(self) -> None:
         loaded = _loaded()
         for changed_chunking in (False, True):
@@ -326,6 +352,23 @@ class Checks(unittest.TestCase):
         self.loaded = _loaded()
         self.tested, self.comparand = _arms(self.loaded)
 
+    def test_single_run_reader_returns_the_same_refusal_as_pair(self) -> None:
+        tested = self.tested
+        for run in (
+            replace(tested, slice="fictitious-slice"),
+            replace(tested, partial=True),
+            replace(tested, results=((FIRST, 1, {}),)),
+            replace(tested, overrides={"judgments": {"definition": DEFINITION_ID}}),
+            replace(tested, results=(row(FIRST, top_ten="fictitious bad list"),)),
+            replace(tested, results=(row(FIRST, omission={"abstained": False}),)),
+            replace(tested, results=(row(FIRST), (FIRST, 2, {"top_ten": None}))),
+        ):
+            failure = pairing.read_arm(run)
+            assert isinstance(failure, Problem), failure
+            with self.subTest(problem=failure.problem):
+                self.assertEqual(failure, pairing.pair(self.loaded, run, self.comparand))
+                self.assertEqual(failure, pairing.pair(self.loaded, self.comparand, run))
+
     def test_check_refusals_give_a_fix(self) -> None:
         for case in refusal_cases(self.tested, self.comparand):
             with self.subTest(problem=case.problem):
@@ -367,8 +410,11 @@ class Checks(unittest.TestCase):
             (tested, replace(wrong_slice, run_id=COMPARAND_ID), "outside the judgments slice"),
             (tested, replace(partial, run_id=COMPARAND_ID), "is partial"),
             (tested, replace(older, run_id=COMPARAND_ID), f"run {COMPARAND_ID} has rows with missing top_ten"),
+            (malformed, replace(partial, run_id=COMPARAND_ID), "is partial"),
             (stale, comparand, "runs have different eval-set versions or digests"),
+            (replace(malformed, set_digest=OLDER_DIGEST), comparand, "runs have different eval-set versions or digests"),
             (stale, replace(wrong_definition, run_id=COMPARAND_ID, set_digest=OLDER_DIGEST), "checkout's eval-set"),
+            (malformed, replace(wrong_definition, run_id=COMPARAND_ID), "different judgments definitions"),
             (wrong_definition, replace(malformed, run_id=COMPARAND_ID), "different judgments definitions"),
             (wrong_definition, replace(malformed, run_id=COMPARAND_ID, overrides=wrong_definition.overrides),
              "recorded judgments definition differs"),

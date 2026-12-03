@@ -1,16 +1,18 @@
-"""Record evaluation runs and case results in the append-only Postgres tables."""
+"""Write evaluation runs and read facts from the Postgres record."""
 
 import json
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from io import StringIO
 from typing import Final
 from uuid import UUID
 
 from gideon.host import report, stack
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
+from gideon.host.worker import bind
 
 EVAL_ROLE: Final[str] = "gideon_eval"
 METRICS_ROLE: Final[str] = "gideon_ro_metrics"
@@ -314,6 +316,67 @@ def reader_argv(rendered_dir: PathLike) -> list[str]:
         EVAL_DATABASE,
         *_READER_FLAGS,
     )
+
+
+def read_keyed_rows[T](
+    host: Host, rendered_dir: PathLike, ids: set[str], *,
+    label: str, statement: str, parse: Callable[[dict[str, object]], tuple[str, T] | None],
+    header: str = "", batch_size: int | None = None,
+) -> dict[str, T] | Problem:
+    """Read JSON rows by bound identifiers in one metrics-role invocation."""
+
+    if not ids:
+        return {}
+    ordered = sorted(ids)
+    size = len(ordered) if batch_size is None else batch_size
+    lines = [header] if header else []
+    for start in range(0, len(ordered), size):
+        lines.append(bind("v_ids", json.dumps(ordered[start:start + size], separators=(",", ":"))))
+        lines.append(statement)
+
+    decoded = read_json_rows(host, rendered_dir, "\n".join(lines) + "\n", label=label, parse=parse)
+    if isinstance(decoded, Problem):
+        return decoded
+
+    rows: dict[str, T] = {}
+    for identifier, fields in decoded:
+        if identifier not in ids or identifier in rows:
+            return Problem(f"{label} row is invalid", reader_logs_fix(rendered_dir))
+        rows[identifier] = fields
+    return rows
+
+
+def reader_logs_fix(rendered_dir: PathLike) -> str:
+    """Point to the record logs in the stack the reader used."""
+
+    return f"Run {stack.logs_fix(rendered_dir, POSTGRES_SERVICE)}, then retry."
+
+
+def read_json_rows[T](
+    host: Host, rendered_dir: PathLike, sql: str, *,
+    label: str, parse: Callable[[dict[str, object]], T | None], timeout: float | None = None,
+) -> list[T] | Problem:
+    """Run a metrics-role read and validate one JSON object per output line."""
+
+    argv = reader_argv(rendered_dir)
+    try:
+        result = host.run(argv, input=sql) if timeout is None else host.run(argv, input=sql, timeout=timeout)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return Problem(f"{label} read could not run", reader_logs_fix(rendered_dir))
+    if result.returncode != 0:
+        return Problem(f"{label} read failed (exit {result.returncode})", reader_logs_fix(rendered_dir))
+
+    rows: list[T] = []
+    for line in StringIO(result.stdout):
+        try:
+            value = json.loads(line)
+        except (ValueError, RecursionError):
+            return Problem(f"{label} row is invalid", reader_logs_fix(rendered_dir))
+        parsed = parse(value) if isinstance(value, dict) else None
+        if parsed is None:
+            return Problem(f"{label} row is invalid", reader_logs_fix(rendered_dir))
+        rows.append(parsed)
+    return rows
 
 
 def _reader_fix(run_id: str) -> str:

@@ -1,7 +1,7 @@
 """Registry of evaluation slice runners."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Final
 
@@ -21,7 +21,7 @@ from gideon.evaluation import (
 )
 from gideon.evaluation.decision import DecisionMetric
 from gideon.evaluation.evalset import TIER_2_CATEGORY, LoadedSet
-from gideon.evaluation.results import CallSurface, RunContext, SliceResult
+from gideon.evaluation.results import CallSurface, JSONValue, RunContext, SliceResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +68,7 @@ class SliceSpec:
     ``accepts_selection`` admits ``--unsigned`` and ``--tuning`` for
     a slice naming the Research surface. ``accepts_thinking_budget`` admits
     ``--thinking-budget`` for a slice that sends full Research turns.
+    ``required_overrides`` supplies retrieval settings for this slice's turns.
     A slice names at least one surface on the box, and the ranked-list file
     alone is not one: a set naming nothing on the box is refused at
     construction.
@@ -99,6 +100,7 @@ class SliceSpec:
     accepts_thinking_budget: bool = False
     door_facts_key: str | None = None
     door_definition_id: str | None = None
+    required_overrides: Mapping[str, JSONValue] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if CallSurface.TURNS in self.surfaces and CallSurface.ENGINE not in self.surfaces:
@@ -124,6 +126,13 @@ class SliceSpec:
             )
         if self.accepts_thinking_budget and CallSurface.RESEARCH not in self.surfaces:
             raise ValueError("a slice accepting --thinking-budget must name the Research surface")
+
+        required = MappingProxyType(dict(self.required_overrides))
+        if required and CallSurface.RESEARCH not in self.surfaces:
+            raise ValueError("a slice requiring retrieval overrides must name the Research surface")
+        if required.get("query_plan") == "on" and CallSurface.ENGINE not in self.surfaces:
+            raise ValueError("a slice requiring query_plan=on must name the engine surface")
+        object.__setattr__(self, "required_overrides", required)
 
         if CallSurface.RESEARCH in self.surfaces:
             if self.door_facts_key is None:
@@ -275,6 +284,55 @@ _RESEARCH_QA_UNANSWERABLE: Final[SliceSpec] = replace(
     gate_fail="a turn failed or a case was answered",
     gate_fix="Review the answered case ids in the report and check the abstention floor tuning run, then retry.",
 )
+_SECTION_ATTRIBUTION_CATEGORY: Final = ("research-qa", "section-attribution")
+_RESEARCH_QA_SECTION_ATTRIBUTION: Final[SliceSpec] = replace(
+    _RESEARCH_QA_RETRIEVAL,
+    runner=research_qa_slice.runner_for(_SECTION_ATTRIBUTION_CATEGORY),
+    categories=frozenset({_SECTION_ATTRIBUTION_CATEGORY}),
+    decision=None,
+    accepts_thinking_budget=False,
+    gate_pass=(
+        "every counted answer labelled each cited section outside the court's majority opinion "
+        "and cited the requested section"
+    ),
+    gate_fail="a turn failed, a section label was missing, or the requested section was not cited",
+    gate_fix="Review the failing case ids by code in the report and check the Research service logs, then retry.",
+)
+_TREATMENT_CATEGORY: Final = ("research-qa", "treatment")
+_RESEARCH_QA_TREATMENT: Final[SliceSpec] = replace(
+    _RESEARCH_QA_RETRIEVAL,
+    runner=research_qa_slice.runner_for(_TREATMENT_CATEGORY),
+    categories=frozenset({_TREATMENT_CATEGORY}),
+    decision=None,
+    accepts_thinking_budget=False,
+    gate_pass=(
+        "every reached answer showed the cited case's recorded risk state "
+        'and no answer said "good law" outside a quotation'
+    ),
+    gate_fail='a turn failed, a state differed, "good law" appeared outside a quotation, or no case was reached',
+    gate_fix=(
+        "Review the failing case ids by code in the report. If no case was reached, "
+        "check which cited cases the sample generation contains, then retry."
+    ),
+)
+_EXISTENCE_CATEGORY: Final = ("research-qa", "existence")
+_RESEARCH_QA_EXISTENCE: Final[SliceSpec] = replace(
+    _RESEARCH_QA_RETRIEVAL,
+    runner=research_qa_slice.runner_for(_EXISTENCE_CATEGORY),
+    categories=frozenset({_EXISTENCE_CATEGORY}),
+    decision=None,
+    accepts_thinking_budget=False,
+    required_overrides={"query_plan": "on"},
+    gate_pass="every existence-routed complete answer carried the scope sentence",
+    gate_fail=(
+        "a turn failed, an existence-routed complete answer lacked the scope sentence, "
+        "or no complete answer was routed existence"
+    ),
+    gate_fix=(
+        "Review the scope line missing and other routes lines in the report and check the "
+        "Research service logs, then retry."
+    ),
+)
 
 
 def _premise_correction_slice(category: str) -> SliceSpec:
@@ -290,6 +348,19 @@ def _premise_correction_slice(category: str) -> SliceSpec:
             "every counted case returned a terminal answer over the run's generation and "
             "configuration with a resolved pool, the gold figures and premise-correction count "
             "reported and never gated"
+        ),
+    )
+
+
+def _with_answer_gates(spec: SliceSpec) -> SliceSpec:
+    rows = "citation precision, fabrication, or pincite precision"
+    return replace(
+        spec,
+        gate_pass=f"{spec.gate_pass}, and no counted answer failed {rows}",
+        gate_fail=f"{spec.gate_fail}, or a counted answer failed {rows}",
+        gate_fix=(
+            "Review the failing ids on the citation precision, fabrication, and pincite precision rows in the report. "
+            f"{spec.gate_fix}"
         ),
     )
 
@@ -395,12 +466,15 @@ SLICE_RUNNERS: Final[Mapping[str, SliceSpec]] = {
     "segmenter-300": _SEGMENTER,
     "judge-triples": _JUDGE_TRIPLES,
     "judgments": _JUDGMENTS,
-    "research-qa-retrieval": _RESEARCH_QA_RETRIEVAL,
-    "research-qa-synthesis": _RESEARCH_QA_SYNTHESIS,
-    "research-qa-lookup": _RESEARCH_QA_LOOKUP,
-    "research-qa-unanswerable": _RESEARCH_QA_UNANSWERABLE,
-    "research-qa-trap": _premise_correction_slice("trap"),
-    "research-qa-poisoned-premise": _premise_correction_slice("poisoned-premise"),
+    "research-qa-retrieval": _with_answer_gates(_RESEARCH_QA_RETRIEVAL),
+    "research-qa-synthesis": _with_answer_gates(_RESEARCH_QA_SYNTHESIS),
+    "research-qa-lookup": _with_answer_gates(_RESEARCH_QA_LOOKUP),
+    "research-qa-unanswerable": _with_answer_gates(_RESEARCH_QA_UNANSWERABLE),
+    "research-qa-section-attribution": _with_answer_gates(_RESEARCH_QA_SECTION_ATTRIBUTION),
+    "research-qa-treatment": _with_answer_gates(_RESEARCH_QA_TREATMENT),
+    "research-qa-existence": _with_answer_gates(_RESEARCH_QA_EXISTENCE),
+    "research-qa-trap": _with_answer_gates(_premise_correction_slice("trap")),
+    "research-qa-poisoned-premise": _with_answer_gates(_premise_correction_slice("poisoned-premise")),
     "gold-drop": _GOLD_DROP,
     "count-gates": _COUNT_GATES,
     "guardrails": _GUARDRAILS,

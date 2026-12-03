@@ -23,10 +23,14 @@ from test_judge import (
 )
 from test_judgments_slice import FIGURE_KEYS, _coordinate, _fixture, _judgments_host
 from test_research_qa_slice import (
+    EXISTENCE,
+    EXISTENCE_REACH,
     LOOKUP,
     REPORTED_SLICES,
     RETRIEVAL,
+    SECTION_ATTRIBUTION,
     SYNTHESIS,
+    TREATMENT,
     UNANSWERABLE,
     ResearchQAHost,
 )
@@ -179,7 +183,8 @@ def _run_registered(
 ) -> tuple[LoadedSet, Mapping[str, SliceResult]]:
     loaded = _loaded()
     results: dict[str, SliceResult] = {}
-    research_slices = {RETRIEVAL, SYNTHESIS, LOOKUP, UNANSWERABLE, *REPORTED_SLICES}
+    report_slices = {SECTION_ATTRIBUTION, TREATMENT}
+    research_slices = {RETRIEVAL, SYNTHESIS, LOOKUP, UNANSWERABLE, EXISTENCE, *REPORTED_SLICES, *report_slices}
     for slice_name, spec in SLICE_RUNNERS.items():
         if slice_name not in loaded.slices:
             # A registered slice the set lacks is the export boundary's doing
@@ -257,12 +262,19 @@ def _run_registered(
                 }
                 context = replace(context, ranked=ranked)
         elif slice_name in research_slices:
-            research_host = ResearchQAHost()
+            is_existence = slice_name == EXISTENCE
+            research_host = ResearchQAHost({"query_plan": "on"} if is_existence else None)
             content, prompt_tokens, completion_tokens, elapsed = default_reading
             for case_id in select_cases(loaded, slice_name).counted:
-                research_host.queue_gold_turn(
-                    loaded.cases_by_id[case_id], end="abstained" if slice_name == UNANSWERABLE else "complete",
-                )
+                case = loaded.cases_by_id[case_id]
+                if slice_name in report_slices:
+                    research_host.queue_report_turn(case)
+                else:
+                    research_host.queue_gold_turn(
+                        case, end="abstained" if slice_name == UNANSWERABLE else "complete",
+                        route="existence" if is_existence else None,
+                        parts=(EXISTENCE_REACH,) if is_existence else (),
+                    )
                 if prompt is not None:
                     research_host.queue_grade(engine_output(
                         content, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
@@ -275,6 +287,7 @@ def _run_registered(
         result = spec.runner(loaded, slice_name, context)
         if slice_name in research_slices:
             assert result.verdict, result.report
+            assert all("answer_gates" in row.metrics for row in result.results), result.report
         if CallSurface.TURNS in spec.surfaces and spec.judge_prompt is not None:
             assert all(
                 row.metrics.get("problem") != "seed-unavailable" for row in result.results

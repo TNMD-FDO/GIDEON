@@ -356,7 +356,8 @@ class Help(unittest.TestCase):
         self.assertEqual(
             entries["pair"],
             "pair two recorded judgments runs and report paired verdicts, "
-            "unjudged top-ten passages, and lost gold without writing",
+            "unjudged top-ten passages, and lost gold without writing, "
+            "with an optional verdict combining model and attorney grades",
         )
         self.assertEqual(list(entries).index("pair"), list(entries).index("reference") + 1)
 
@@ -366,7 +367,7 @@ class Help(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         help_text = collapsed(out.getvalue())
         for phrase in (
-            "--run <run id>", "--against <run id>", "paired verdict",
+            "--run <run id>", "--against <run id>", "--assessed <file>", "paired verdict",
             "unjudged top-ten passages and lost gold", "writes nothing",
         ):
             self.assertIn(phrase, help_text)

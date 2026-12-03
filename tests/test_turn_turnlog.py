@@ -149,6 +149,14 @@ class TurnLog(unittest.TestCase):
                 ),
             ), entries_truncated=False,
             risk={"negative": 1, "caution": 2, SENTINEL: 1},
+            bare_markers=True,
+            bare_marker_entries=(
+                citation.BareMarkerEntry(1, hit.number, hit.chunk_id),
+                citation.BareMarkerEntry(2, 0, None),
+                citation.BareMarkerEntry(0, -1, SENTINEL),
+            ),
+            bare_marker_entries_truncated=cast(bool, SENTINEL),
+            bare_markers_removed=-1,
         )
         check = hold.CHECKS[0].id
         quote_check = next(check.id for check in hold.CHECKS if check.id == "quote_verbatim")
@@ -192,7 +200,7 @@ class TurnLog(unittest.TestCase):
         self.turn.repair = repair.RepairOutcome(
             thinking_arm=cast(Literal["off"], SENTINEL),
             sent=True, outcome=cast(repair.RepairWord, SENTINEL),
-            tag_counts=repair.RewriteTagCounts(3, -1, 2, True),
+            tag_counts=repair.RewriteTagCounts(3, -1, 2, True, bare_markers=True),
             ends={position: (citation.TextPiece(SENTINEL),)}, finish_reason="stop", usage=None, trip=None,
         )
 
@@ -238,8 +246,18 @@ class TurnLog(unittest.TestCase):
                 "number_words_read": 12, "number_words_passages_lack": 6, "number_words_all_sources_lack": 3,
             },
             "tag_resolution": {"tags": None, "resolved": None, "unresolved": 2, "malformed": 1},
+            "bare_markers": {
+                "count": None,
+                "entries": [
+                    {"ordinal": 1, "number": hit.number, "chunk_id": hit.chunk_id},
+                    {"ordinal": 2, "number": 0, "chunk_id": None},
+                    {"ordinal": None, "number": None, "chunk_id": None},
+                ],
+                "entries_truncated": None,
+            },
             "citations": {
                 "full": 1, "short": 0, "sections": {"majority": 1}, "badges": {"persuasive": 1},
+                "bare_markers_removed": None,
                 "risk": {"negative": 1, "caution": 2},
                 "footnotes_unnumbered": 0, "docket_form": 0,
                 "pincites": {}, "pincite_basis": {}, "unpinciteable_lines": 0, "pincite_hits": [],
@@ -294,6 +312,7 @@ class TurnLog(unittest.TestCase):
             "repair": {
                 "thinking_arm": None, "sent": None, "outcome": None,
                 "tag_resolution": {"tags": 3, "resolved": None, "unresolved": 2, "malformed": None},
+                "bare_markers": None,
             },
         })
         self.assertIsNone(row["support_level"])
@@ -383,6 +402,31 @@ class TurnLog(unittest.TestCase):
         }
         self.assertEqual({key: citations[key] for key in expected}, expected)
         self.assertNotIn(SENTINEL, repr(projected))
+
+    def test_row_caps_bare_marker_entries_and_keeps_the_counts(self) -> None:
+        limit = citation.TAG_ENTRY_LIMIT
+        entries = tuple(citation.BareMarkerEntry(ordinal, 0, None) for ordinal in range(1, limit + 2))
+        report = hold.ParagraphHold((), **citation_inputs()).report
+        self.turn.repair = repair.RepairOutcome(
+            thinking_arm="off", sent=1, outcome="complete",
+            tag_counts=repair.RewriteTagCounts(0, 0, 0, 0, bare_markers=2),
+            ends={}, finish_reason="stop", usage=None, trip=None,
+        )
+        for kept_entries, cut in ((entries, False), (entries[:limit], True)):
+            with self.subTest(cut=cut):
+                self.turn.gate_report = replace(report, citations=replace(
+                    report.citations, bare_markers=len(entries), bare_marker_entries=kept_entries,
+                    bare_marker_entries_truncated=cut, bare_markers_removed=1,
+                ))
+                values = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+                projected = cast(dict[str, dict[str, object]], values["gate_report"])
+                self.assertEqual(projected["bare_markers"], {
+                    "count": len(entries),
+                    "entries": [{"ordinal": ordinal, "number": 0, "chunk_id": None} for ordinal in range(1, limit + 1)],
+                    "entries_truncated": True,
+                })
+                self.assertEqual(projected["citations"]["bare_markers_removed"], 1)
+                self.assertEqual(projected["repair"]["bare_markers"], 2)
 
     def test_gate_report_is_kept_only_for_turns_that_can_send_generator_text(self) -> None:
         paragraph_hold = hold.ParagraphHold[object]((), **citation_inputs())

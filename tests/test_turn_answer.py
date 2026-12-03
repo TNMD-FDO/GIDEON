@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 from test_api_judged import seed_cases, seed_chunks, seed_documents
 from test_turn_hold import citation_inputs
+from test_turn_legs import turn_fixture
 
 from gideon import guardrail
 from gideon.api.progress import REASONING_KEYS
@@ -24,12 +25,13 @@ from gideon.turn.answer import (
     TokenUsage,
     stream_state,
 )
-from gideon.turn.citation import CitationHit, TagReader, render_citation
+from gideon.turn.citation import CanonicalSpan, CitationHit, TagReader, render_citation
 from gideon.turn.events import EndWord, SentenceKind, SentenceShown
 from gideon.turn.hold import ParagraphHold, SentenceSpan
 from gideon.turn.prompt import EvidenceHit, PromptProvenance, legal_messages
 
 FIXTURES = Path(__file__).with_name("fixtures") / "turn"
+QUOTED_MARKER_STREAM = FIXTURES / "generator-quoted-marker.sse"
 QUESTION = "What did the fictitious harbor board decide?"
 ENGINE_ERROR = '{"error":{"message":"Fictitious generator diagnostics"}}'
 CITATION_HIT = CitationHit(
@@ -290,6 +292,34 @@ class TurnAnswer(unittest.TestCase):
         self.assertEqual(answer, expected[-2].answer_event(timings))
         self.assertEqual(baseline.reasoning_end_marks, 0)
         self.assertEqual(mechanics.reasoning_end_marks, 1)
+
+    def test_recorded_quoted_marker_is_absent_from_every_release_and_answer_at_every_byte_split(self) -> None:
+        raw = QUOTED_MARKER_STREAM.read_bytes()
+        draft, finish_reason = recorded_answer(EventReassembler().feed(raw))
+        self.assertIn("[7]", draft)
+        passage: str = turn_fixture("passages-mget.json")["docs"][0]["_source"]["text"]
+        hit = replace(CITATION_HIT, span=CanonicalSpan(CITATION_HIT.chunk_id, CITATION_HIT.doc_id, 0, len(passage), passage))
+        rendered = render_citation(hit)
+        clean = f"The keeper wrote “{passage.removesuffix('.')}”."
+        placed: events.CitationPayload = {
+            "offset": len(clean) - 1, "passage": hit.number, "before": " ", "text": rendered,
+            "form": "full", "bare_text": hit.case_name or "", "unpinciteable_line": None,
+        }
+        quotation: events.QuotationPayload = {"start": clean.index("“"), "end": len(clean) - 1, "whole": False}
+        span = {**sentence_payload(clean, "source_claim", citations=(placed,)), "quotations": [quotation]}
+        self.assertEqual(events.compose_inline(clean, [span]), f"{clean.removesuffix('.')} {rendered}.")
+
+        for split in range(len(raw) + 1):
+            with self.subTest(split=split):
+                reassembler = EventReassembler()
+                items = reassembler.feed(raw[:split]) + reassembler.feed(raw[split:])
+                self.assertFalse(reassembler.has_pending_bytes())
+                state = stream_state(QUESTION, guardrail.EVAL_SOURCE)
+                terminal, released = self.consume(AnswerMechanics(state, (hit,), **citation_inputs()), items)
+                self.assertEqual((terminal.outcome, terminal.finish_reason), ("finished", finish_reason))
+                for event in released:
+                    self.assertNotIn(b"[7]", event.event)
+                self.assert_answer(terminal, released, clean, "complete", sentences=[span])
 
     def test_each_reasoning_name_is_withheld_and_empty_choices_are_dropped(self) -> None:
         for key in REASONING_KEYS:

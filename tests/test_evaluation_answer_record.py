@@ -1,0 +1,444 @@
+"""Passage facts and refusals through the metrics-role record reader."""
+
+import json
+import subprocess
+import unittest
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from math import ceil
+from pathlib import Path
+from unittest.mock import patch
+
+from test_evaluation_record import read_psql_set
+from test_turns_door import FakeHost
+
+from gideon.evaluation import (
+    answer_gates,
+    answer_record,
+    pool_coordinates,
+    record,
+    report_readings,
+)
+from gideon.evaluation.results import RunContext
+from gideon.host import stack
+from gideon.host.report import Problem
+
+PRODUCTION = Path("/fictitious/production-rendered")
+SIBLING = Path("/fictitious/sibling-rendered")
+SENTINEL = "Fictitious confidential record diagnostic"
+
+
+def completed(*rows: object, returncode: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(("fixture",), returncode, "\n".join(map(json.dumps, rows)), SENTINEL)
+
+
+def turn_row_payload(row: answer_record.TurnRow) -> dict[str, object]:
+    counts = asdict(row.report or answer_gates.ReportCounts(0, 0, 0, 0, 0))
+    present = row.report is not None
+    return {
+        "outcome": row.outcome, "report_is_null": not present,
+        **(counts if present else dict.fromkeys(counts)),
+        "sections": dict(row.sections or {}) if present else None,
+        "displayed_hits": [asdict(hit) for hit in row.displayed_hits] if present else None,
+    }
+
+
+class PollClock:
+    """Advance a monotonic clock only when the reader waits."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.waits: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def wait(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        self.now += seconds
+
+
+class PassageRead(unittest.TestCase):
+    def setUp(self) -> None:
+        self.host = FakeHost()
+        self.context = RunContext(
+            self.host, SIBLING, PRODUCTION, served_model_name=None,
+            judge_prompt_id=None, repeats=1, progress=lambda _: None,
+        )
+        self.chunk_id = "a" * 64
+        self.second_id = "b" * 64
+        opinion = answer_gates.OpinionFacts(("812 Fict. 51", "59 Example 711"), "No. Fiction-31")
+        first_page = answer_gates.PageRow("51", 0, 80, "fictitious")
+        next_page = answer_gates.PageRow("52", 80, 140, "fictitious")
+        self.facts = answer_gates.ChunkFacts("c" * 64, "1000.0.7", 25, 90, "d" * 64, opinion, (first_page, next_page))
+        self.chunk = {"chunk_id": self.chunk_id, **asdict(self.facts)}
+        self.opinion = asdict(opinion)
+        self.page = asdict(first_page)
+        self.next_page = asdict(next_page)
+
+    def test_one_production_read_binds_distinct_chunk_ids_and_projects_only_citation_facts(self) -> None:
+        second = replace(self.facts, char_start=90, char_end=110, pages=self.facts.pages[1:])
+        ids = (self.second_id, self.chunk_id, self.second_id)
+        output = completed(self.chunk, {"chunk_id": self.second_id, **asdict(second)})
+        with patch.object(self.host, "run", return_value=output) as run:
+            result = answer_record.read_passages(ids, self.context)
+
+        run.assert_called_once()
+        argv = run.call_args.args[0]
+        self.assertEqual(argv, record.reader_argv(PRODUCTION))
+        self.assertEqual(argv[argv.index("-U") + 1], record.METRICS_ROLE)
+        binding, sql = run.call_args.kwargs["input"].split("\n", 1)
+        self.assertEqual(json.loads(read_psql_set(binding, "v_ids")), sorted(set(ids)))
+        for chunk_id in ids:
+            self.assertNotIn(chunk_id, repr(argv))
+            self.assertNotIn(chunk_id, sql)
+        self.assertEqual(sql.count("SELECT row_to_json("), 1)
+        query = " ".join(sql.split())
+        for fragment in (
+            "SELECT c.chunk_id, c.doc_id, c.pipeline, c.char_start, c.char_end, c.content_hash,",
+            "json_build_object('reporter_cites', o.reporter_cites, 'docket', o.docket)",
+            "FROM public.opinions AS o WHERE o.doc_id = c.doc_id",
+            "json_build_object('label', a.label, 'char_start', a.char_start, "
+            "'char_end', a.char_end, 'scheme', a.attrs ->> 'scheme')",
+            "FROM public.anchors AS a WHERE a.doc_id = c.doc_id AND a.pipeline = c.pipeline",
+            "a.kind = 'reporter_page' AND a.char_start < c.char_end AND c.char_start < a.char_end",
+            "FROM public.chunks AS c WHERE c.chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))",
+        ):
+            self.assertIn(fragment, query)
+        for field in ("*", "case_name", "canonical_text", "turn_log"):
+            self.assertNotIn(field, sql)
+
+        self.assertEqual(result, {self.chunk_id: self.facts, self.second_id: second})
+
+    def test_missing_opinion_remains_distinct_from_an_opinion_without_references(self) -> None:
+        missing = {**self.chunk, "opinion": None, "pages": []}
+        present = {**missing, "chunk_id": self.second_id, "opinion": {"reporter_cites": [], "docket": None}}
+        absent_id = "e" * 64
+        with patch.object(self.host, "run", return_value=completed(missing, present)):
+            result = answer_record.read_passages((self.chunk_id, self.second_id, absent_id), self.context)
+        assert isinstance(result, dict)
+        self.assertIsNone(result[self.chunk_id].opinion)
+        self.assertEqual(result[self.chunk_id].pages, ())
+        self.assertEqual(result[self.second_id].opinion, answer_gates.OpinionFacts((), None))
+        self.assertNotIn(absent_id, result)
+
+    def test_empty_passages_skip_the_record(self) -> None:
+        with patch.object(self.host, "run") as run:
+            self.assertEqual(answer_record.read_passages((), self.context), {})
+        run.assert_not_called()
+
+    def assert_problem(self, result: object, detail: str) -> None:
+        assert isinstance(result, Problem)
+        self.assertEqual(result.problem, detail)
+        self.assertIn(stack.logs_fix(PRODUCTION, record.POSTGRES_SERVICE), result.fix)
+        self.assertNotIn(SENTINEL, repr(result))
+
+    def test_malformed_unrequested_and_duplicate_rows_are_refused(self) -> None:
+        row = self.chunk
+        cases = {
+            "invalid json": subprocess.CompletedProcess(("fixture",), 0, SENTINEL, ""),
+            "array row": completed([row]),
+            "missing field": completed({key: value for key, value in row.items() if key != "opinion"}),
+            "extra field": completed({**row, "extra": SENTINEL}),
+            "unrequested": completed({**row, "chunk_id": self.second_id}),
+            "duplicate": completed(row, row),
+            "chunk id": completed({**row, "chunk_id": True}),
+            "document id": completed({**row, "doc_id": SENTINEL}),
+            "pipeline": completed({**row, "pipeline": SENTINEL}),
+            "hash": completed({**row, "content_hash": SENTINEL}),
+            "boolean offset": completed({**row, "char_start": True}),
+            "negative offset": completed({**row, "char_start": -1}),
+            "chunk span": completed({**row, "char_end": row["char_start"]}),
+            "opinion shape": completed({**row, "opinion": []}),
+            "missing docket": completed({**row, "opinion": {"reporter_cites": []}}),
+            "docket type": completed({**row, "opinion": {**self.opinion, "docket": True}}),
+            "cites type": completed({**row, "opinion": {**self.opinion, "reporter_cites": SENTINEL}}),
+            "cite type": completed({**row, "opinion": {**self.opinion, "reporter_cites": [None]}}),
+            "empty cite": completed({**row, "opinion": {**self.opinion, "reporter_cites": [""]}}),
+            "pages type": completed({**row, "pages": None}),
+            "missing scheme": completed({**row, "pages": [{key: value for key, value in self.page.items() if key != "scheme"}]}),
+            "scheme type": completed({**row, "pages": [{**self.page, "scheme": True}]}),
+            "label type": completed({**row, "pages": [{**self.page, "label": 51}]}),
+            "page span": completed({**row, "pages": [{**self.page, "char_end": self.page["char_start"]}]}),
+            "touching left": completed({**row, "pages": [{**self.page, "char_end": row["char_start"]}]}),
+            "touching right": completed({**row, "pages": [{**self.next_page, "char_start": row["char_end"]}]}),
+            "repeat page": completed({**row, "pages": [self.page, self.page]}),
+        }
+        for label, output in cases.items():
+            with self.subTest(label=label), patch.object(self.host, "run", return_value=output) as run:
+                self.assert_problem(answer_record.read_passages((self.chunk_id,), self.context), "answer passage row is invalid")
+                run.assert_called_once()
+
+    def test_failed_or_unavailable_command_returns_one_content_free_problem(self) -> None:
+        exit_code = 23
+        with patch.object(self.host, "run", return_value=completed(self.chunk, returncode=exit_code)) as run:
+            result = answer_record.read_passages((self.chunk_id,), self.context)
+        run.assert_called_once()
+        self.assert_problem(result, f"answer passage read failed (exit {exit_code})")
+
+        with patch.object(self.host, "run", side_effect=FileNotFoundError(SENTINEL)) as run:
+            result = answer_record.read_passages((self.chunk_id,), self.context)
+        run.assert_called_once()
+        self.assert_problem(result, "answer passage read could not run")
+
+class TurnRead(unittest.TestCase):
+    def setUp(self) -> None:
+        self.host = FakeHost()
+        self.clock = PollClock()
+        self.started = datetime(2097, 4, 3, 2, 1, tzinfo=UTC)
+        self.context = RunContext(
+            self.host, SIBLING, PRODUCTION, served_model_name=None,
+            judge_prompt_id=None, repeats=1, progress=lambda _: None, started=self.started,
+        )
+        self.message_id = "fictitious-turn-id"
+        self.counts = answer_gates.ReportCounts(3, 1, 2, 0, 1)
+        self.hit = report_readings.DisplayedHit(2, "fictitious-chunk")
+        self.expected = answer_record.TurnRow("complete", self.counts, {"dissent": 1, "majority": 3}, (self.hit,))
+        self.row = turn_row_payload(self.expected)
+
+    def read(self) -> answer_record.TurnRow | Problem | None:
+        return answer_record.read_turn(self.message_id, self.context, wait=self.clock.wait, monotonic=self.clock.monotonic)
+
+    def test_turn_read_uses_sibling_role_bound_id_and_start_and_projects_counts(self) -> None:
+        with patch.object(self.host, "run", return_value=completed(self.row)) as run:
+            self.assertEqual(self.read(), self.expected)
+        run.assert_called_once()
+        argv = run.call_args.args[0]
+        self.assertEqual(argv, record.reader_argv(SIBLING))
+        self.assertEqual(argv[argv.index("-U") + 1], record.METRICS_ROLE)
+        message, started, sql = run.call_args.kwargs["input"].split("\n", 2)
+        self.assertEqual(read_psql_set(message, "v_message_id"), self.message_id)
+        self.assertEqual(read_psql_set(started, "v_started"), self.started.isoformat())
+        self.assertNotIn(self.message_id, repr(argv))
+        self.assertNotIn(self.message_id, sql)
+        self.assertNotIn(self.started.isoformat(), sql)
+        query = " ".join(sql.split())
+        self.assertIn("FROM public.turn_log WHERE message_id = :'v_message_id' AND source = 'eval'", query)
+        self.assertIn("AND at >= :'v_started'::timestamptz", query)
+        self.assertIn("gate_report IS NULL AS report_is_null", query)
+        self.assertIn("jsonb_typeof(gate_report -> 'citations') = 'object'", query)
+        self.assertIn("citations -> 'full' AS full_count", query)
+        self.assertIn("citations -> 'short' AS short_count", query)
+        self.assertIn("citations -> 'unpinciteable_lines' AS unpinciteable_count", query)
+        self.assertIn("citations -> 'sections' AS sections", query)
+        self.assertIn("citations -> 'pincite_hits' AS pincite_hits", query)
+        self.assertIn("jsonb_typeof(sections) = 'object'", query)
+        self.assertIn("jsonb_typeof(pincite_hits) = 'array'", query)
+        self.assertIn("jsonb_build_object('number', hit -> 'number', 'chunk_id', hit -> 'chunk_id')", query)
+        self.assertIn("jsonb_array_elements(pincite_hits)", query)
+        for state in ("pinned", "ranged"):
+            self.assertIn(
+                "CASE WHEN jsonb_typeof(citations -> 'pincites') = 'object' "
+                f"THEN COALESCE(citations #> '{{pincites,{state}}}', '0'::jsonb) END AS {state}_count", query,
+            )
+        self.assertEqual(query.count("SELECT row_to_json("), 1)
+        for field in ("*", "chat_id", "provenance", "timings_ms", "AS gate_report", "entries", "hit -> 'pincites'"):
+            self.assertNotIn(field, sql)
+
+    def test_later_row_is_read_with_each_read_keeping_the_whole_bound(self) -> None:
+        with patch.object(self.host, "run", side_effect=[completed(), completed(self.row)]) as run:
+            self.assertEqual(self.read(), self.expected)
+        self.assertEqual(self.clock.waits, [answer_record.POLL_SECONDS])
+        first, second = run.call_args_list
+        self.assertEqual(first.kwargs["input"], second.kwargs["input"])
+        self.assertAlmostEqual(first.kwargs["timeout"], answer_record.WAIT_SECONDS)
+        self.assertAlmostEqual(second.kwargs["timeout"], answer_record.WAIT_SECONDS)
+
+    def test_missing_row_stops_at_the_wait_bound(self) -> None:
+        with patch.object(self.host, "run", return_value=completed()) as run:
+            self.assertIsNone(self.read())
+        self.assertAlmostEqual(sum(self.clock.waits), answer_record.WAIT_SECONDS)
+        self.assertEqual(run.call_count, ceil(answer_record.WAIT_SECONDS / answer_record.POLL_SECONDS))
+
+    def test_null_report_and_empty_pincites_are_distinct(self) -> None:
+        absent = answer_record.TurnRow("tripped", None)
+        no_report = turn_row_payload(absent)
+        no_pincites = {**self.row, "pinned": 0, "ranged": 0}
+        for row, expected in (
+            (no_report, absent),
+            (no_pincites, replace(self.expected, report=replace(self.counts, pinned=0))),
+        ):
+            with self.subTest(row=row), patch.object(self.host, "run", return_value=completed(row)) as run:
+                self.assertEqual(self.read(), expected)
+                run.assert_called_once()
+        self.assertEqual(self.clock.waits, [])
+
+    def test_turn_rows_refuse_malformed_sections_and_displayed_hits(self) -> None:
+        hit = asdict(self.hit)
+        bad_sections: tuple[object, ...] = (
+            None, [], SENTINEL, {"dissent": -1}, {"dissent": True}, {"dissent": 1.5},
+            {"dissent": "1"}, {"dissent": None}, {SENTINEL: 1},
+        )
+        bad_hits: tuple[object, ...] = (
+            None, {}, SENTINEL, [None], [{}], [{**hit, "pincites": {}}], [hit, {**hit, "chunk_id": "other-hit"}],
+            *([{**hit, "number": number}] for number in (0, -1, True, 1.5, "2", None)),
+            *([{**hit, "chunk_id": chunk_id}] for chunk_id in ("", SENTINEL, "a" * 129, 3, None)),
+        )
+        bad_fields = [
+            *({"sections": value} for value in bad_sections),
+            *({"displayed_hits": value} for value in bad_hits),
+        ]
+        for fields in bad_fields:
+            with self.subTest(fields=fields), patch.object(self.host, "run", return_value=completed({**self.row, **fields})) as run:
+                self.assert_problem(self.read(), "answer turn row is invalid")
+                run.assert_called_once()
+        for field, value in (("sections", {}), ("displayed_hits", [])):
+            row = {**turn_row_payload(answer_record.TurnRow("tripped", None)), field: value}
+            with self.subTest(field=field), patch.object(self.host, "run", return_value=completed(row)) as run:
+                self.assert_problem(self.read(), "answer turn row is invalid")
+                run.assert_called_once()
+        self.assertEqual(self.clock.waits, [])
+
+    def assert_problem(self, result: object, detail: str) -> None:
+        assert isinstance(result, Problem)
+        self.assertEqual(result.problem, detail)
+        self.assertIn(stack.logs_fix(SIBLING, record.POSTGRES_SERVICE), result.fix)
+        self.assertNotIn(SENTINEL, repr(result))
+
+    def test_turn_rows_refuse_malformed_counts_and_multiple_matches_without_waiting(self) -> None:
+        row = self.row
+        cases = (
+            completed({**row, "full": None}),
+            completed({**row, "pinned": None, "ranged": None}),
+            completed({**row, "ranged": True}),
+            completed({**row, "pinned": 1.0}),
+            completed({**row, "short": -1}),
+            completed({**row, "unpinciteable_lines": SENTINEL}),
+            completed({**row, "outcome": SENTINEL}),
+            completed({**row, "report_is_null": True}),
+            completed({**row, "report_is_null": "false"}),
+            completed({**row, "extra": SENTINEL}),
+            completed(row, row),
+        )
+        for index, output in enumerate(cases):
+            with self.subTest(index=index), patch.object(self.host, "run", return_value=output) as run:
+                self.assert_problem(self.read(), "answer turn row is invalid")
+                run.assert_called_once()
+        self.assertEqual(self.clock.waits, [])
+
+    def test_turn_read_needs_a_timestamped_start(self) -> None:
+        with patch.object(self.host, "run") as run:
+            result = answer_record.read_turn(self.message_id, replace(self.context, started=None))
+        run.assert_not_called()
+        self.assert_problem(result, "answer turn read requires a run start with a time zone")
+
+    def test_failed_or_unavailable_turn_reads_are_content_free_refusals(self) -> None:
+        exit_code = 23
+        with patch.object(self.host, "run", return_value=completed(self.row, returncode=exit_code)) as run:
+            self.assert_problem(self.read(), f"answer turn read failed (exit {exit_code})")
+        run.assert_called_once()
+        with patch.object(self.host, "run", side_effect=FileNotFoundError(SENTINEL)) as run:
+            self.assert_problem(self.read(), "answer turn read could not run")
+        run.assert_called_once()
+        self.assertEqual(self.clock.waits, [])
+
+
+class BatchedReportReads(unittest.TestCase):
+    """Displayed chunks and listed clusters cross the metrics reader seam in batches."""
+
+    def setUp(self) -> None:
+        self.host = FakeHost()
+        self.context = RunContext(
+            self.host, SIBLING, PRODUCTION, served_model_name=None,
+            judge_prompt_id=None, repeats=1, progress=lambda _: None,
+        )
+        self.name = "caselaw__corpus-2097-04-03__fictitious-space__sample"
+        self.chunk = {"chunk_id": "a" * 64, "section_type": "dissent", "cluster_id": 91}
+        self.cluster = {"cluster_id": 91}
+
+    def assert_batches(self, sql: str, ids: list[str]) -> None:
+        size = pool_coordinates.BATCH_SIZE
+        batches = [
+            json.loads(read_psql_set(line, "v_ids"))
+            for line in sql.splitlines() if line.startswith("\\set v_ids ")
+        ]
+        self.assertEqual(batches, [ids[offset:offset + size] for offset in range(0, len(ids), size)])
+        self.assertEqual(sql.count("SELECT row_to_json("), len(batches))
+
+    def test_displayed_chunks_bind_distinct_ids_and_keep_chunks_without_opinions(self) -> None:
+        ids = [f"{value:064x}" for value in range(pool_coordinates.BATCH_SIZE + 2)]
+        no_opinion = {"chunk_id": ids[-1], "section_type": "majority", "cluster_id": None}
+        with patch.object(self.host, "run", return_value=completed({**self.chunk, "chunk_id": ids[0]}, no_opinion)) as run:
+            result = answer_record.read_displayed_chunks((*reversed(ids), ids[0]), self.context)
+        self.assertEqual(result, {
+            ids[0]: answer_record.DisplayedChunkRow("dissent", 91),
+            ids[-1]: answer_record.DisplayedChunkRow("majority", None),
+        })
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], record.reader_argv(PRODUCTION))
+        self.assertEqual(run.call_args.args[0][run.call_args.args[0].index("-U") + 1], record.METRICS_ROLE)
+        sql = run.call_args.kwargs["input"]
+        self.assert_batches(sql, ids)
+        self.assertIn("SELECT c.chunk_id, c.section_type, o.cluster_id", sql)
+        self.assertIn("LEFT JOIN public.opinions AS o ON o.doc_id = c.doc_id", sql)
+        self.assertNotIn(ids[-1], repr(run.call_args.args[0]))
+
+    def test_listed_clusters_scope_the_query_to_the_generation_and_list_source(self) -> None:
+        ids = set(range(1, pool_coordinates.BATCH_SIZE + 3))
+        with patch.object(self.host, "run", return_value=completed(self.cluster)) as run:
+            result = answer_record.read_listed_clusters(self.name, ids, self.context)
+        self.assertEqual(result, frozenset({self.cluster["cluster_id"]}))
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], record.reader_argv(SIBLING))
+        self.assertEqual(run.call_args.args[0][run.call_args.args[0].index("-U") + 1], record.METRICS_ROLE)
+        header, sql = run.call_args.kwargs["input"].split("\n", 1)
+        self.assertEqual(read_psql_set(header, "v_name"), self.name)
+        self.assert_batches(sql, sorted(map(str, ids)))
+        self.assertIn("SELECT t.cluster_id\n", sql)
+        self.assertIn("FROM public.cluster_treatment AS t", sql)
+        self.assertIn("t.gen_id = :'v_name'", sql)
+        self.assertIn("jsonb_array_elements(t.signals)", sql)
+        self.assertIn("signal ->> 'source' = 'list'", sql)
+        self.assertNotIn(self.name, sql)
+        self.assertNotIn(self.name, repr(run.call_args.args[0]))
+
+    def assert_problem(self, result: object, detail: str, directory: Path) -> None:
+        assert isinstance(result, Problem)
+        self.assertEqual(result.problem, detail)
+        self.assertEqual(result.fix, record.reader_logs_fix(directory))
+        self.assertNotIn(SENTINEL, repr(result))
+
+    def test_empty_reads_skip_the_record_and_invalid_bindings_refuse_before_psql(self) -> None:
+        with patch.object(self.host, "run") as run:
+            self.assertEqual(answer_record.read_displayed_chunks((), self.context), {})
+            self.assertEqual(answer_record.read_listed_clusters(self.name, set(), self.context), frozenset())
+            self.assert_problem(
+                answer_record.read_listed_clusters(SENTINEL, {91}, self.context),
+                "listed cluster read has an invalid generation name", SIBLING,
+            )
+            for cluster in (0, -1, True, 2**63):
+                with self.subTest(cluster=cluster):
+                    self.assert_problem(
+                        answer_record.read_listed_clusters(self.name, {cluster}, self.context),
+                        "listed cluster read has an invalid cluster id", SIBLING,
+                    )
+        run.assert_not_called()
+
+    def test_malformed_duplicate_unrequested_and_failed_reads_are_content_free(self) -> None:
+        for read, label, directory, row, invalid in (
+            (
+                lambda: answer_record.read_displayed_chunks(("a" * 64,), self.context),
+                "displayed chunk", PRODUCTION, self.chunk,
+                (
+                    {**self.chunk, "chunk_id": SENTINEL}, {**self.chunk, "chunk_id": "b" * 64},
+                    {**self.chunk, "section_type": SENTINEL}, {**self.chunk, "cluster_id": True},
+                    {**self.chunk, "cluster_id": 0}, {**self.chunk, "cluster_id": "91"},
+                ),
+            ),
+            (
+                lambda: answer_record.read_listed_clusters(self.name, {91}, self.context),
+                "listed cluster", SIBLING, self.cluster,
+                ({"cluster_id": value} for value in (92, 0, -1, 2**63, True, 91.0, "91", None)),
+            ),
+        ):
+            outputs = [*(completed(bad) for bad in invalid), completed(row, row), completed({**row, "extra": SENTINEL})]
+            for output in outputs:
+                with self.subTest(label=label, output=output.stdout), patch.object(self.host, "run", return_value=output) as run:
+                    self.assert_problem(read(), f"{label} row is invalid", directory)
+                    run.assert_called_once()
+            with patch.object(self.host, "run", return_value=completed(row, returncode=23)) as run:
+                self.assert_problem(read(), f"{label} read failed (exit 23)", directory)
+                run.assert_called_once()
+            with patch.object(self.host, "run", side_effect=FileNotFoundError(SENTINEL)) as run:
+                self.assert_problem(read(), f"{label} read could not run", directory)
+                run.assert_called_once()

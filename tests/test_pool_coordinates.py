@@ -18,6 +18,7 @@ from test_turns_door import FakeHost
 from test_worker_lexical import opinion_for
 
 from gideon.evaluation import pool_coordinates, record
+from gideon.evaluation.rankmetrics import Coordinates
 from gideon.evaluation.results import RunContext
 from gideon.host import stack
 from gideon.host.report import Problem
@@ -162,6 +163,33 @@ SELECT row_to_json(manifest) FROM (
     WHERE gen_id = :'v_name' AND doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
     ORDER BY doc_id, source_id
 ) AS manifest;
+""")
+
+    def test_read_courts_keeps_both_scripts_byte_stable(self) -> None:
+        document = next(iter(self.manifest.values()))
+        source_id, doc_id = document["source_id"], document["doc_id"]
+        with patch.object(self.host, "run", side_effect=(
+            completed({"source_id": source_id, "doc_id": doc_id}),
+            completed({"doc_id": doc_id, "court": "fictitious1"}),
+        )) as run:
+            result = pool_coordinates.read_courts(self.name, {source_id}, self.context)
+
+        self.assertEqual(result, {source_id: "fictitious1"})
+        manifest_call, court_call = run.call_args_list
+        self.assertEqual(manifest_call.kwargs["input"], f"""\\set v_name '{self.name}'
+\\set v_ids '["{source_id}"]'
+SELECT row_to_json(manifest) FROM (
+    SELECT source_id, doc_id FROM public.generation_documents
+    WHERE gen_id = :'v_name' AND source_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY source_id
+) AS manifest;
+""")
+        self.assertEqual(court_call.kwargs["input"], f"""\\set v_ids '["{doc_id}"]'
+SELECT row_to_json(opinion) FROM (
+    SELECT doc_id, court FROM public.opinions
+    WHERE doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY doc_id
+) AS opinion;
 """)
 
     def assert_problem(self, result: object, directory: Path, detail: str) -> None:
@@ -444,6 +472,32 @@ class PassageFactReads(unittest.TestCase):
         self.assertIsInstance(result[held["chunk_id"]], pool_coordinates.PassageFacts)
         self.assertTrue(all(result[row["chunk_id"]] is None for row in (absent_chunk, absent_document, absent_opinion)))
 
+    def test_read_passage_facts_keeps_the_chunk_and_opinion_scripts_byte_stable(self) -> None:
+        chunk_id, chunk = next(iter(self.chunks.items()))
+        doc_id = chunk["doc_id"]
+        with patch.object(self.host, "run", side_effect=(
+            completed(chunk), completed(self.manifest[doc_id]), completed(self.opinions[doc_id]),
+        )) as run:
+            result = self.read({chunk_id})
+
+        assert isinstance(result, dict)
+        self.assertIsInstance(result[chunk_id], pool_coordinates.PassageFacts)
+        chunk_call, _, opinion_call = run.call_args_list
+        self.assertEqual(chunk_call.kwargs["input"], f"""\\set v_ids '["{chunk_id}"]'
+SELECT row_to_json(chunk) FROM (
+    SELECT chunk_id, doc_id, char_start, char_end, content_hash FROM public.chunks
+    WHERE chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY chunk_id
+) AS chunk;
+""")
+        self.assertEqual(opinion_call.kwargs["input"], f"""\\set v_ids '["{doc_id}"]'
+SELECT row_to_json(opinion) FROM (
+    SELECT doc_id, case_name, reporter_cites, docket, court, decided_date FROM public.opinions
+    WHERE doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY doc_id
+) AS opinion;
+""")
+
     def test_invalid_generation_and_empty_ids_skip_reads(self) -> None:
         with patch.object(self.host, "run", return_value=completed()) as run:
             self.assertEqual(self.read(set()), {})
@@ -510,6 +564,172 @@ class PassageFactReads(unittest.TestCase):
                     f"{label} read {detail}", f"Run {stack.logs_fix(directory, record.POSTGRES_SERVICE)}, then retry.",
                 ))
                 self.assertEqual(run.call_count, index + 1)
+
+
+class ChunkIdReads(unittest.TestCase):
+    def setUp(self) -> None:
+        self.host = FakeHost()
+        self.name = turn_pool_reply()["generation"]["gen_id"]
+        fixture = turn_pool_fixture("coordinates.json")
+        self.chunk = fixture["chunks"][0]
+        self.document = next(row for row in fixture["manifest"] if row["doc_id"] == self.chunk["doc_id"])
+        self.coordinate: Coordinates = (
+            self.document["source_id"], self.document["canonical_text_sha256"],
+            self.chunk["char_start"], self.chunk["char_end"],
+        )
+
+    def read(self, coordinates: set[Coordinates]) -> dict[Coordinates, str | None] | Problem:
+        return pool_coordinates.read_chunk_ids(
+            self.name, coordinates, self.host, production_dir=PRODUCTION, turns_dir=SIBLING,
+        )
+
+    def test_matches_the_manifest_hash_and_exact_span_and_takes_the_lowest_chunk_id(self) -> None:
+        source_id, digest, start, end = self.coordinate
+        stale_source, missing_source = "fictitious:stale-source", "fictitious:missing-source"
+        other_digest = hashlib.sha256(b"Fictitious other canonical text").hexdigest()
+        stale_document = {
+            "source_id": stale_source, "doc_id": "e" * 64, "canonical_text_sha256": other_digest,
+        }
+        stale = (stale_source, digest, start, end)
+        missing = (missing_source, digest, start, end)
+        wrong_span = (source_id, digest, start, end + 1)
+        low, high = "a" * 64, "b" * 64
+        with patch.object(self.host, "run", side_effect=(
+            completed(self.document, stale_document),
+            completed({**self.chunk, "chunk_id": high}, {**self.chunk, "chunk_id": low}),
+        )) as run:
+            result = self.read({self.coordinate, stale, missing, wrong_span})
+
+        self.assertEqual(result, {self.coordinate: low, stale: None, missing: None, wrong_span: None})
+        manifest_call, chunk_call = run.call_args_list
+        self.assertEqual(manifest_call.args[0], record.reader_argv(SIBLING))
+        self.assertEqual(chunk_call.args[0], record.reader_argv(PRODUCTION))
+        sources = json.dumps(sorted((source_id, stale_source, missing_source)), separators=(",", ":"))
+        self.assertEqual(manifest_call.kwargs["input"], f"""\\set v_name '{self.name}'
+\\set v_ids '{sources}'
+SELECT row_to_json(manifest) FROM (
+    SELECT source_id, doc_id, canonical_text_sha256 FROM public.generation_documents
+    WHERE gen_id = :'v_name' AND source_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY source_id
+) AS manifest;
+""")
+        doc_id = self.document["doc_id"]
+        spans = json.dumps(sorted((f"{doc_id}:{start}:{end}", f"{doc_id}:{start}:{end + 1}")), separators=(",", ":"))
+        self.assertEqual(chunk_call.kwargs["input"], f"""\\set v_ids '{spans}'
+SELECT row_to_json(chunk) FROM (
+    SELECT chunks.chunk_id, chunks.doc_id, chunks.char_start, chunks.char_end FROM public.chunks AS chunks
+    JOIN (
+        SELECT split_part(span, ':', 1) AS doc_id, split_part(span, ':', 2)::integer AS char_start,
+            split_part(span, ':', 3)::integer AS char_end
+        FROM jsonb_array_elements_text(:'v_ids'::jsonb) AS span
+    ) AS wanted USING (doc_id, char_start, char_end)
+    ORDER BY chunks.chunk_id
+) AS chunk;
+""")
+
+    def test_source_and_span_binds_are_bounded(self) -> None:
+        batch_size = pool_coordinates.BATCH_SIZE
+        digest = self.coordinate[1]
+        manifest = [
+            {"source_id": f"fictitious:source-{index}", "doc_id": f"{index:064x}", "canonical_text_sha256": digest}
+            for index in range(batch_size + 1)
+        ]
+        chunks = [
+            {"chunk_id": hashlib.sha256(row["doc_id"].encode()).hexdigest(),
+             "doc_id": row["doc_id"], "char_start": 0, "char_end": 1}
+            for row in manifest
+        ]
+        expected: dict[Coordinates, str] = {
+            (document["source_id"], digest, 0, 1): str(chunk["chunk_id"])
+            for document, chunk in zip(manifest, chunks, strict=True)
+        }
+        with patch.object(self.host, "run", side_effect=(completed(*manifest), completed(*chunks))) as run:
+            result = self.read(set(expected))
+
+        self.assertEqual(result, expected)
+        requested = (
+            sorted(row["source_id"] for row in manifest),
+            sorted(f"{row['doc_id']}:0:1" for row in manifest),
+        )
+        for call, directory, ids in zip(run.call_args_list, (SIBLING, PRODUCTION), requested, strict=True):
+            self.assertEqual(call.args[0], record.reader_argv(directory))
+            sql = call.kwargs["input"]
+            bindings = [
+                json.loads(read_psql_set(line, "v_ids"))
+                for line in sql.splitlines() if line.startswith("\\set v_ids ")
+            ]
+            self.assertEqual(bindings, [ids[:batch_size], ids[batch_size:]])
+            self.assertEqual(sql.count("jsonb_array_elements_text(:'v_ids'::jsonb)"), len(bindings))
+            self.assertFalse(set(ids).intersection(call.args[0]))
+            self.assertNotIn(self.name, call.args[0])
+
+    def test_empty_requests_and_unheld_sources_skip_unneeded_reads(self) -> None:
+        source_id, _, start, end = self.coordinate
+        changed = (source_id, hashlib.sha256(b"Fictitious changed text").hexdigest(), start, end)
+        with patch.object(self.host, "run", return_value=completed(self.document)) as run:
+            self.assertEqual(self.read(set()), {})
+            run.assert_not_called()
+            self.assertEqual(self.read({changed}), {changed: None})
+            run.assert_called_once()
+
+    def test_invalid_generation_refuses_before_reading(self) -> None:
+        self.name = SENTINEL
+        with patch.object(self.host, "run") as run:
+            self.assertEqual(self.read({self.coordinate}), Problem("generation name is invalid", "Select a recorded generation, then retry."))
+        run.assert_not_called()
+
+    def test_malformed_duplicate_and_unrequested_rows_are_refused(self) -> None:
+        invalid_json = subprocess.CompletedProcess(("fixture",), 0, SENTINEL, "")
+        manifest, chunk = self.document, self.chunk
+        cases = (
+            ((), SIBLING, "generation manifest", (
+                invalid_json, completed([manifest]), completed({**manifest, "extra": SENTINEL}),
+                completed({**manifest, "doc_id": SENTINEL}), completed({**manifest, "source_id": SENTINEL}),
+                completed({**manifest, "canonical_text_sha256": SENTINEL}),
+                completed({**manifest, "source_id": "fictitious:unrequested"}),
+                completed(manifest, {**manifest, "doc_id": "e" * 64}),
+            )),
+            ((completed(manifest),), PRODUCTION, "pool chunk", (
+                invalid_json, completed([chunk]), completed({**chunk, "extra": SENTINEL}),
+                completed({**chunk, "chunk_id": SENTINEL}), completed({**chunk, "doc_id": SENTINEL}),
+                completed({**chunk, "char_start": True}), completed({**chunk, "char_start": -1}),
+                completed({**chunk, "char_end": chunk["char_start"]}),
+                completed({**chunk, "doc_id": "f" * 64}), completed({**chunk, "char_end": chunk["char_end"] + 1}),
+                completed(chunk, chunk),
+            )),
+        )
+        for preceding, directory, label, outputs in cases:
+            for index, output in enumerate(outputs):
+                with (
+                    self.subTest(label=label, index=index),
+                    patch.object(self.host, "run", side_effect=(*preceding, output)) as run,
+                ):
+                    result = self.read({self.coordinate})
+                    self.assertEqual(result, Problem(
+                        f"{label} row is invalid", f"Run {stack.logs_fix(directory, record.POSTGRES_SERVICE)}, then retry.",
+                    ))
+                    self.assertNotIn(SENTINEL, repr(result))
+                    self.assertEqual(run.call_count, len(preceding) + 1)
+
+    def test_failed_reads_refuse_with_the_fix_for_the_queried_stack(self) -> None:
+        exit_code = 23
+        for preceding, directory, label, row in (
+            ((), SIBLING, "generation manifest", self.document),
+            ((completed(self.document),), PRODUCTION, "pool chunk", self.chunk),
+        ):
+            for output, detail in (
+                (OSError(SENTINEL), "could not run"),
+                (completed(row, returncode=exit_code), f"failed (exit {exit_code})"),
+            ):
+                with (
+                    self.subTest(label=label, detail=detail),
+                    patch.object(self.host, "run", side_effect=(*preceding, output)) as run,
+                ):
+                    result = self.read({self.coordinate})
+                    self.assertEqual(result, Problem(
+                        f"{label} read {detail}", f"Run {stack.logs_fix(directory, record.POSTGRES_SERVICE)}, then retry.",
+                    ))
+                    self.assertEqual(run.call_count, len(preceding) + 1)
 
 
 class PassageCaptions(unittest.TestCase):
