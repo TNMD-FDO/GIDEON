@@ -2,7 +2,8 @@
 # Windows would otherwise turn them into CRLF, which Git Bash cannot run).
 *.sh text eol=lf
 
-# The export boundary is listed in tools/exportboundary.py and held equal by tests/test_export_boundary.py.
+# These prefixes and release-note patterns mirror tools/exportboundary.py.
+# The mirror is checked by tests/test_export_boundary.py.
 .scratch/ export-ignore
 docs/handoffs/ export-ignore
 docs/teach/ export-ignore
@@ -14,10 +15,11 @@ docs/6-memo/ export-ignore
 CLAUDE.md export-ignore
 CONTEXT.md export-ignore
 docs/agents/ export-ignore
-skills-lock.json export-ignore
 .out-of-scope/ export-ignore
 docs/4-unit-tests/ export-ignore
 docs/release-notes/TEMPLATE.md export-ignore
+docs/release-notes/v0.[123].*.md export-ignore
+docs/release-notes/v0.[23].0.md -export-ignore
 docs/box-ledger.md export-ignore
 tools/tracker.py export-ignore
 tools/cycles.py export-ignore
@@ -30,7 +32,7 @@ tests/test_cycles.py export-ignore
 tests/test_proofs.py export-ignore
 tests/test_archi.py export-ignore
 tests/test_settings.py export-ignore
-tests/test_skills_vendored.py export-ignore
+tests/test_skills_tree.py export-ignore
 tests/test_evidence_hygiene.py export-ignore
 tests/test_release_git.py export-ignore
 tests/test_release_lock.py export-ignore

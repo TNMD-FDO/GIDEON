@@ -62,7 +62,6 @@ SELECTED = (
     "test_segmenter_kit",
     "test_servedpins",
     "test_settings",
-    "test_skills_vendored",
     "test_toolchain_pins",
     "test_turn_frontend_sockets",
     "test_turn_generator",

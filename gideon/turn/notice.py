@@ -1,12 +1,15 @@
 """Build Legal's fixed notices and the text that closes a searched answer.
 
 The service composes this product text from fixed sentences, the pinned
-generation's lockfile labels, and the court file's names, never from the
-message or a model's output.
+generation's lockfile labels, the court file's names, and the gate's removal
+reasons and counts, never from the message or a model's output. The closing
+paragraphs are labelled parts, so a reader can show each apart from the answer.
 """
 
 import re
+from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Final, Literal, Protocol
 
@@ -16,6 +19,9 @@ _BOUND: Final = "This answer is built from the top-ranked passages and is not a 
 _EVERY_INSTANCE: Final = "A case missing from this answer is not evidence that no such case exists."
 _THIN_SUPPORT: Final = (
     "Support for this answer is thin: Legal found few passages that met its bar. Treat it as a starting point."
+)
+_CUT_SHORT: Final = (
+    "This answer reached Legal's length limit and was cut short. A narrower question may get a complete answer."
 )
 _FOOTER: Final = (
     "Quotes and pincites verified against GIDEON's corpus text ({labels}). "
@@ -38,6 +44,38 @@ NOTHING_SURVIVES_NOTICE: Final = (
 )
 # exempt: fixed frontend label text.
 ANALYSIS_LABEL: Final = "[analysis]"
+
+RemovalReason = Literal[
+    "cited_without_passage", "case_without_passage", "figure_without_passage", "quote_without_passage",
+    "source_not_found", "quote_not_in_passage", "detail_not_in_question", "citation_written_out",
+    "case_only_mentioned", "figure_not_in_passage",
+]
+
+_REMOVAL_PHRASES: Final[dict[RemovalReason, str]] = {
+    "cited_without_passage": "cited a case without pointing to a passage it found",
+    "case_without_passage": "named a case without pointing to a passage it found",
+    "figure_without_passage": "gave a date or number without pointing to a passage it found",
+    "quote_without_passage": "quoted words without pointing to the passage they came from",
+    "source_not_found": "pointed to a source Legal did not find",
+    "quote_not_in_passage": "quoted words that are not in the passage it cited",
+    "detail_not_in_question": "stated a detail that is not in your question",
+    "citation_written_out": "wrote out a citation itself instead of pointing to a passage",
+    "case_only_mentioned": "named a case that the cited opinion only mentions",
+    "figure_not_in_passage": "gave a date or number that is not in the passage it cited",
+}
+
+_REMOVAL_REASONS: Final[dict[tuple[str, str | None], RemovalReason]] = {
+    ("analysis_rule", "citation"): "cited_without_passage",
+    ("analysis_rule", "case"): "case_without_passage",
+    ("analysis_rule", "figure"): "figure_without_passage",
+    ("analysis_rule", "quotation"): "quote_without_passage",
+    ("tag_resolution", None): "source_not_found",
+    ("quote_verbatim", None): "quote_not_in_passage",
+    ("user_fact", None): "detail_not_in_question",
+    ("free_citation", None): "citation_written_out",
+    ("nested_citation", None): "case_only_mentioned",
+    ("details", None): "figure_not_in_passage",
+}
 
 _MONTHS: Final = (
     "January", "February", "March", "April", "May", "June",
@@ -65,6 +103,41 @@ class _SearchedCorpus(Protocol):
 
     @property
     def case_law_date(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ClosingPart:
+    """One labelled paragraph of an answer's close."""
+
+    kind: Literal["refusal", "thin_support", "cut_short", "removals", "reach", "footer"]
+    text: str = field(repr=False)
+    counts: tuple[tuple[RemovalReason, int], ...] = ()
+
+
+def removal_reason(check: str, reason: str) -> RemovalReason:
+    """Map a gate failure to its reader-facing reason word."""
+
+    word = _REMOVAL_REASONS.get((check, reason)) or _REMOVAL_REASONS.get((check, None))
+    if word is None:
+        raise ValueError("unknown removal reason")
+    return word
+
+
+def _removals_part(reasons: Sequence[RemovalReason]) -> ClosingPart:
+    counts = Counter(reasons)
+    ordered = tuple((word, counts[word]) for word in _REMOVAL_PHRASES if word in counts)
+    total = len(reasons)
+    if len(ordered) == 1:
+        (word, _), = ordered
+        phrase = _REMOVAL_PHRASES[word]
+        if total == 1:
+            text = f"Legal removed one of its own sentences because it {phrase}."
+        else:
+            text = f"Legal removed {total} of its own sentences because each {phrase}."
+    else:
+        summary = "; ".join(f"{count} {_REMOVAL_PHRASES[word]}" for word, count in ordered)
+        text = f"Legal removed {total} of its own sentences: {summary}."
+    return ClosingPart("removals", text, ordered)
 
 
 def render_case_law_date(iso_date: str) -> str:
@@ -95,9 +168,30 @@ def closing_block(
 ) -> str:
     """Build the closing paragraphs for the search and any displayed checked text."""
 
+    return "\n\n".join(part.text for part in closing_parts(
+        corpus, lockfiles, checked_text=checked_text, support_level=support_level, closing_sentence=closing_sentence,
+    ))
+
+
+def closing_parts(
+    corpus: _SearchedCorpus, lockfiles: Sequence[str], *, checked_text: bool, support_level: str,
+    closing_sentence: Literal["scope", "every_instance"] | None = None, refusal: str | None = None,
+    truncated: bool = False, removal_reasons: Sequence[RemovalReason] = (),
+) -> tuple[ClosingPart, ...]:
+    """Label the closing paragraphs in display order."""
+
+    parts = [ClosingPart("refusal", refusal)] if refusal is not None else []
+    if checked_text and support_level == "thin":
+        parts.append(ClosingPart("thin_support", _THIN_SUPPORT))
+    if truncated:
+        parts.append(ClosingPart("cut_short", _CUT_SHORT))
+    if removal_reasons:
+        parts.append(_removals_part(removal_reasons))
     searched = searched_sentence(corpus.court_names, corpus.case_law_date) if corpus.court_names else ""
     if not checked_text:
-        return searched
+        if searched:
+            parts.append(ClosingPart("reach", searched))
+        return tuple(parts)
 
     reach = [searched, _BOUND] if searched else [_BOUND]
     if closing_sentence == "scope":
@@ -105,9 +199,11 @@ def closing_block(
     elif closing_sentence == "every_instance":
         reach.append(_EVERY_INSTANCE)
 
-    paragraphs = [_THIN_SUPPORT] if support_level == "thin" else []
-    paragraphs.extend((" ".join(reach), _FOOTER.format(labels=", ".join(lockfiles))))
-    return "\n\n".join(paragraphs)
+    parts.extend((
+        ClosingPart("reach", " ".join(reach)),
+        ClosingPart("footer", _FOOTER.format(labels=", ".join(lockfiles))),
+    ))
+    return tuple(parts)
 
 
 def _search_paragraphs(corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str]) -> tuple[str, ...]:

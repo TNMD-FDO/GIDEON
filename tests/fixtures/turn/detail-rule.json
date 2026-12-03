@@ -588,9 +588,9 @@
       "users": [],
       "hits": [
         {"number": 1, "passage": "The fictitious register describes the filing.",
-         "record": {"section_type": "dissent", "section_author": "rowan finch"}}
+         "record": {"section_type": "dissent", "section_author": "Finch"}}
       ],
-      "line": "The dissent by Judge Rowan Finch described the filing [SRC:1].",
+      "line": "The dissent by Judge Finch described the filing [SRC:1].",
       "answer_findings": [],
       "sentences": [{"figures": [], "failures": {}}],
       "tally": {"names_read": 1}

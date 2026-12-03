@@ -14,7 +14,6 @@ WATCHED = (
     "host.lock",
     "images.lock",
     "models.lock",
-    "skills-lock.json",
     "requirements-dev.txt",
     "fixtures/render",
     "regenerate_render_fixtures",
@@ -28,7 +27,6 @@ NEVER_EXCLUDED = {
     "test_models_lock": "the embedding space revision held to the embed pin",
     "test_render": "the committed render fixtures held to their regeneration",
     "test_lock_coupling": "no test embeds a value the watch can move",
-    "test_skills_vendored": "the vendored skills held to their lock",
 }
 
 
@@ -205,7 +203,7 @@ class PinSelectionTests(unittest.TestCase):
                     )
 
     def test_selected_paths_keep_order_and_missing_kept_modules(self) -> None:
-        stems = ("test_kept_existing", "test_skills_vendored", "test_kept_missing")
+        stems = ("test_kept_existing", "test_skills_tree", "test_kept_missing")
         tests = self.root / "tests"
         tests.mkdir()
         existing = tests / f"{stems[0]}.py"

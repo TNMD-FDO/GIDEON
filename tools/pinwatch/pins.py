@@ -1,7 +1,7 @@
 """The ordered set of upstream pins maintained by the pin watch."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
 
@@ -33,12 +33,10 @@ from tools.pinwatch.oci import (
     resolve_digest,
     tag_shape,
 )
-from tools.pinwatch.paths import PROVENANCE_PATH, LockName
-from tools.pinwatch.skills import MATT_SOURCE, Provenance
+from tools.pinwatch.paths import LockName
 from tools.pinwatch.sources import (
     apt_package_versions,
     debian_version_key,
-    github_branch_head,
     github_latest_release,
     newest,
     nvidia_branches,
@@ -430,65 +428,6 @@ class GithubReleasePin(Pin):
 
 
 @dataclass(frozen=True, slots=True)
-class SkillPin(Pin):
-    """A skill-source record: a proposal a person completes on its branch."""
-
-    def upstream_url(self, value: str) -> str:
-        """The upstream page for one recorded value (a tag or a commit)."""
-
-        raise NotImplementedError
-
-    def branch_bump(self, bump: Bump, values: tuple[str, ...]) -> Bump:
-        """The bump a human-owned branch holds: *values* as the new values, and
-        the upstream page of the first, so a retitled body names what the branch
-        holds rather than what upstream published since."""
-
-        return replace(
-            bump,
-            changes=tuple(
-                replace(change, new=value)
-                for change, value in zip(bump.changes, values, strict=True)
-            ),
-            upstream_url=self.upstream_url(values[0]),
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class SkillBranchPin(SkillPin):
-    """The upstream ``main`` commit and date in the provenance record."""
-
-    commit: str
-    date: str
-    repository: str = MATT_SOURCE
-
-    @property
-    def key_paths(self) -> tuple[str, ...]:
-        return ("matt-pocock.commit", "matt-pocock.date")
-
-    def current(self) -> str:
-        return f"main@{self.commit} ({self.date})"
-
-    def upstream_url(self, value: str) -> str:
-        # GitHub resolves an abbreviated sha here, so the branch's short form works too.
-        return f"https://github.com/{self.repository}/commit/{value}"
-
-    def resolve(self, fetcher: Fetcher) -> Bump | None:
-        head = github_branch_head(fetcher, self.repository, "main")
-        if head.sha.startswith(self.commit):
-            return None
-        return Bump(
-            self.id,
-            self.lock,
-            (
-                Change("matt-pocock.commit", self.commit, head.sha[:7]),
-                Change("matt-pocock.date", self.date, head.date[:10]),
-            ),
-            self.upstream_url(head.sha),
-            True,
-        )
-
-
-@dataclass(frozen=True, slots=True)
 class MajorFloorPin(Pin):
     """A Docker or Compose major-version floor, watched as a proposal."""
 
@@ -664,13 +603,12 @@ def pin_registry(
     image_lock: ImageLock,
     host_lock: HostLock,
     models_lock: models.ModelsLock,
-    provenance: Provenance,
 ) -> tuple[Pin, ...]:
-    """Build the ordered pin registry from the four loaded records.
+    """Build the ordered pin registry from the three loaded records.
 
     The order is the plan's pins table: images in lock order, with each built
-    image followed by its watched apt and PyPI arguments, then the host pins,
-    the models, and the Matt Pocock skills' record.
+    image followed by its watched apt and PyPI arguments, then the host pins
+    and the models.
     """
 
     pins: list[Pin] = []
@@ -750,12 +688,6 @@ def pin_registry(
                 )
                 for profile in models_lock.profiles
                 for model in profile.models
-            ),
-            SkillBranchPin(
-                "skills.matt-pocock",
-                PROVENANCE_PATH,
-                commit=provenance.matt_commit,
-                date=provenance.matt_date,
             ),
         )
     )

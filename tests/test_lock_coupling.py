@@ -4,11 +4,10 @@ The pin watch moves ``images.lock``, ``host.lock``, and ``models.lock`` values
 on a bump branch, and that branch is the only place a test's copy of the value
 and the lock disagree — the release gate runs on ``main``, where they are
 equal by construction (PR #1, hotfix v0.0.14; PR #2 the same day). This
-tripwire loads three locks through the product loaders, plus the Matt Pocock
-skills' record the watch moves, and fails when any value the watch can move,
-or a person moves after an on-box converge or with an embedding space's id
-(the block's revision), appears whole-token in a test module: not immediately
-preceded or followed by a letter or digit, so
+tripwire loads the three locks through the product loaders and fails when any
+value the watch can move, or a person moves after an on-box converge or with an
+embedding space's id (the block's revision), appears whole-token in a test
+module. The token has no adjacent letter or digit, so
 ``nvidia-driver-pinning-<branch>`` and ``<tested>-1ubuntu1`` count while a
 digit glued to either side and a branch inside a hex digest do not. Comments
 count. A test derives such a value from the loaded lock, or uses a visibly
@@ -29,14 +28,11 @@ from gideon.host.images import (
 )
 from gideon.host.lock import HostLock, load_host_lock
 from gideon.host.models import ModelsLock, load_models_lock, load_models_lock_text
-from tools.exportboundary import absent_from_export
-from tools.pinwatch.skills import Provenance, parse_provenance
 
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE_LOCK_PATH = ROOT / "images.lock"
 HOST_LOCK_PATH = ROOT / "host.lock"
 MODELS_LOCK_PATH = ROOT / "models.lock"
-TOOLING_PATH = ROOT / "docs" / "agents" / "tooling.md"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # Today's module count: a rename or a glob mistake cannot silently empty the scan.
 MINIMUM_SCANNED_MODULES = 29
@@ -55,7 +51,7 @@ class Finding:
     pin: PinnedValue
 
 
-def _committed_locks() -> tuple[ImageLock, HostLock, ModelsLock, Provenance | None]:
+def _committed_locks() -> tuple[ImageLock, HostLock, ModelsLock]:
     image_result = load_image_lock(IMAGE_LOCK_PATH)
     host_result = load_host_lock(HOST_LOCK_PATH)
     models_result = load_models_lock(MODELS_LOCK_PATH)
@@ -65,10 +61,7 @@ def _committed_locks() -> tuple[ImageLock, HostLock, ModelsLock, Provenance | No
         raise AssertionError(host_result.errors)
     if not models_result.ok or models_result.lock is None:
         raise AssertionError(models_result.errors)
-    provenance = None
-    if not absent_from_export(TOOLING_PATH.relative_to(ROOT), ROOT):
-        provenance = parse_provenance(TOOLING_PATH.read_text(encoding="utf-8"))
-    return image_result.lock, host_result.lock, models_result.lock, provenance
+    return image_result.lock, host_result.lock, models_result.lock
 
 
 def _bare_digest(digest: str) -> str:
@@ -82,7 +75,6 @@ def pinned_values(
     image_lock: ImageLock,
     host_lock: HostLock,
     models_lock: ModelsLock,
-    provenance: Provenance | None,
 ) -> tuple[PinnedValue, ...]:
     """Return every textual pin whose change can invalidate a test fake."""
 
@@ -189,13 +181,6 @@ def pinned_values(
             )
             for file in candidate.files
         )
-    if provenance is not None:
-        values.extend(
-            (
-                PinnedValue("skills.matt-pocock.commit", provenance.matt_commit),
-                PinnedValue("skills.matt-pocock.date", provenance.matt_date),
-            )
-        )
     return tuple(values)
 
 
@@ -250,8 +235,8 @@ def _all_findings(values: tuple[PinnedValue, ...]) -> list[Finding]:
 
 class LockCouplingContracts(unittest.TestCase):
     def test_value_set_is_complete(self) -> None:
-        image_lock, host_lock, models_lock, provenance = _committed_locks()
-        values = pinned_values(image_lock, host_lock, models_lock, provenance)
+        image_lock, host_lock, models_lock = _committed_locks()
+        values = pinned_values(image_lock, host_lock, models_lock)
         expected: list[str] = []
         for image in image_lock.images:
             if isinstance(image, MirroredImagePin):
@@ -310,11 +295,6 @@ class LockCouplingContracts(unittest.TestCase):
                     for file in candidate.files
                 ),
             ]
-        if provenance is not None:
-            expected += [
-                "skills.matt-pocock.commit",
-                "skills.matt-pocock.date",
-            ]
         self.assertEqual([pin.key_path for pin in values], expected)
         self.assertTrue(all(pin.value for pin in values))
         for pin in values:
@@ -322,7 +302,7 @@ class LockCouplingContracts(unittest.TestCase):
                 self.assertIsNotNone(HEX64.fullmatch(pin.value))
 
     def test_fictitious_candidate_values_are_included(self) -> None:
-        image_lock, host_lock, _, provenance = _committed_locks()
+        image_lock, host_lock, _ = _committed_locks()
         text = MODELS_LOCK_PATH.read_text(encoding="utf-8") + """
 candidates:
   alternate-embed:
@@ -341,7 +321,7 @@ candidates:
         result = load_models_lock_text(text)
         self.assertTrue(result.ok, result.errors)
         assert result.lock is not None
-        values = pinned_values(image_lock, host_lock, result.lock, provenance)
+        values = pinned_values(image_lock, host_lock, result.lock)
         paths = {pin.key_path for pin in values}
         self.assertTrue({
             "candidates.alternate-embed.repo",
@@ -350,8 +330,8 @@ candidates:
         } <= paths)
 
     def test_no_test_module_embeds_a_committed_pin(self) -> None:
-        image_lock, host_lock, models_lock, provenance = _committed_locks()
-        values = pinned_values(image_lock, host_lock, models_lock, provenance)
+        image_lock, host_lock, models_lock = _committed_locks()
+        values = pinned_values(image_lock, host_lock, models_lock)
         modules = scanned_modules()
         self.assertGreaterEqual(len(modules), MINIMUM_SCANNED_MODULES)
 
@@ -369,8 +349,8 @@ candidates:
             self.fail(rendered)
 
     def test_synthetic_module_embedding_a_digest_is_caught(self) -> None:
-        image_lock, host_lock, models_lock, provenance = _committed_locks()
-        values = pinned_values(image_lock, host_lock, models_lock, provenance)
+        image_lock, host_lock, models_lock = _committed_locks()
+        values = pinned_values(image_lock, host_lock, models_lock)
         digest_pin = next(pin for pin in values if pin.key_path.endswith(".digest"))
         prefixed = f"sha256:{digest_pin.value}"
         # A fake host's answer, a bare constant, and the sha256sum line shape.
@@ -389,8 +369,8 @@ candidates:
         )
 
     def test_boundary_rule(self) -> None:
-        image_lock, host_lock, models_lock, provenance = _committed_locks()
-        values = pinned_values(image_lock, host_lock, models_lock, provenance)
+        image_lock, host_lock, models_lock = _committed_locks()
+        values = pinned_values(image_lock, host_lock, models_lock)
         digest = next(pin.value for pin in values if pin.key_path.endswith(".digest"))
         branch = host_lock.driver.branch
         version = host_lock.gh_runner.version

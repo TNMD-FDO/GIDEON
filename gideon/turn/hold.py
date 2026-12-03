@@ -40,6 +40,8 @@ from gideon.turn.notice import (
     NOTHING_SURVIVES_NOTICE,
     REMOVAL_NOTICE,
     VERIFYING_PLACEHOLDER,
+    RemovalReason,
+    removal_reason,
 )
 from gideon.turn.pincite import read_pincites
 from gideon.turn.quotes import (
@@ -755,6 +757,7 @@ class SentenceSpan:
     details: tuple[tuple[int, int], ...] = ()
     citations: tuple[PlacedCitation, ...] = ()
     quotations: tuple[QuotationSpan, ...] = ()
+    reason: RemovalReason | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -768,13 +771,14 @@ class Release:
 
 @dataclass(frozen=True, slots=True)
 class HoldResult:
-    """The final text, its end word, its report, and any new releases."""
+    """The final text, its end word, its report, any new releases, and any refusal."""
 
     text: str = field(repr=False)
     end: Literal["complete", "unverified", "tripped"]
     report: HoldReport
     releases: tuple[Release, ...] = ()
     sentences: tuple[SentenceSpan, ...] = ()
+    refusal: str | None = field(default=None, repr=False)
 
 
 type _Ends = Mapping[Position, tuple[Piece, ...] | None]
@@ -827,7 +831,7 @@ def _joined(parts: Iterable[_Rendered]) -> _Rendered:
 
 def _sentence_display(
     rendered: RenderedSentence, kind: SentenceKind, shown: SentenceShown, matched: tuple[tuple[int, int], ...],
-    quotations: tuple[QuotationSpan, ...],
+    quotations: tuple[QuotationSpan, ...], *, reason: RemovalReason | None = None,
 ) -> _Rendered:
     text = rendered.text
     start, end = _leading_space(text), len(text.rstrip())
@@ -836,7 +840,7 @@ def _sentence_display(
         end = max(end, rendered.placed[-1].offset)
     details = tuple(sorted(matched)) if kind == "user_fact" and shown == "sentence" else ()
     spans = (
-        (SentenceSpan(start, end, kind, shown, details, citations=rendered.placed, quotations=quotations),)
+        (SentenceSpan(start, end, kind, shown, details, citations=rendered.placed, quotations=quotations, reason=reason),)
         if start < end or rendered.placed else ()
     )
     return _Rendered(text, spans)
@@ -1179,7 +1183,7 @@ class ParagraphHold[RefusalToken]:
         )
 
     def trip(self, refusal: str, *, separator: str) -> HoldResult:
-        """Discard unreleased paragraphs and append the refusal after the released text."""
+        """Keep the released prefix and stream the refusal after it."""
 
         self._state = "tripped"
         del self._paragraphs[self._released:]
@@ -1193,8 +1197,8 @@ class ParagraphHold[RefusalToken]:
         prefix = _joined(self._render(paragraph, progress, ends={}) for paragraph in self._paragraphs)
         displayed_refusal = separator + refusal if has_shown_content(prefix) else refusal
         return HoldResult(
-            prefix.text + displayed_refusal, "tripped", progress.snapshot(),
-            (Release(displayed_refusal, self.report),), prefix.sentences,
+            prefix.text, "tripped", progress.snapshot(),
+            (Release(displayed_refusal, self.report),), prefix.sentences, refusal=refusal,
         )
 
     def _read_lines(self, lines: Iterable[list[_Atom]]) -> Iterator[Release]:
@@ -1279,9 +1283,12 @@ class ParagraphHold[RefusalToken]:
             else:
                 shown: SentenceShown = "sentence"
                 quotations: tuple[QuotationSpan, ...] = ()
+                reason = None
                 if checked.failure_end is not None:
                     if checked.failure_end == "remove" or ends is not None:
                         end = "removed"
+                        check, failures = next(iter(checked.failures.items()))
+                        reason = removal_reason(check, failures[0].reason)
                     shown = "removed" if end == "removed" else "placeholder"
                     notice = _notice_for(checked, REMOVAL_NOTICE if end == "removed" else VERIFYING_PLACEHOLDER)
                     assert notice is not None
@@ -1297,7 +1304,7 @@ class ParagraphHold[RefusalToken]:
                         self._shown[sentence.position] = (rendered, quotations)
                 citations = rendered.citations
                 # User facts contain only TextPieces, which the renderer copies verbatim.
-                part = _sentence_display(rendered, checked.kind, shown, checked.matched_spans, quotations)
+                part = _sentence_display(rendered, checked.kind, shown, checked.matched_spans, quotations, reason=reason)
             progress.add(checked, shown=citations, end=end, kinds=(span.kind for span in part.sentences) if visible else ())
             parts.append(part)
         if not visible:

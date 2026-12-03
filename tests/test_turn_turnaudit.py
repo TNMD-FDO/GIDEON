@@ -181,8 +181,8 @@ class GateCounts(TurnEndpointFixture):
         corpus = read_court_file(FIXTURES / "courts.json").searched_corpus((self.lockfile,), None)
         searched = notice.searched_sentence(corpus.court_names, corpus.case_law_date)
         self.assertEqual(
-            (kind, answer["text"], answer["end"]),
-            ("answer", f"{notice.NOTHING_SURVIVES_NOTICE}\n\n{searched}", "unverified"),
+            (kind, answer["text"], answer["end"], answer["parts"]),
+            ("answer", notice.NOTHING_SURVIVES_NOTICE, "unverified", [{"kind": "reach", "text": searched}]),
         )
         self.assertIsNone(answer["timings_ms"]["first_text"])
         row = self.turn_row()

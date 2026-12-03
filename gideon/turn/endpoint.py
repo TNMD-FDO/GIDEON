@@ -84,7 +84,7 @@ from gideon.turn.generator import GeneratorSampling, request_body, sampling_for
 from gideon.turn.history import ASSISTANT_ROLE, USER_ROLE, HistoryCounts, HistoryEntry
 from gideon.turn.hold import ParagraphHold
 from gideon.turn.kinds import read_user_details
-from gideon.turn.opinions import read_opinions
+from gideon.turn.opinions import SECTION_READ_TYPES, read_opinions
 from gideon.turn.provenance import (
     ControllingLegRun,
     LegRun,
@@ -839,7 +839,7 @@ class TurnEndpoint:
         try:
             evidence_record = await self._read_opinions(
                 settings.corpus_record, (hit.doc_id for hit in retrieval.final_set.hits),
-                (passage.section_id for passage in retrieval.selected if passage.section_type == "footnote"),
+                (passage.section_id for passage in retrieval.selected if passage.section_type in SECTION_READ_TYPES),
             )
         finally:
             turn_log.timings_ms["opinions"] = (self._clock() - opinions_started) * 1000
@@ -886,6 +886,7 @@ class TurnEndpoint:
                 reporter_cites=header.reporter_cites, docket=header.docket,
                 court_form=self._court_file.find_citation_form(header.court_id), decided_date=header.decided_date,
                 section_type=passage.section_type, footnote_label=evidence_record.footnote_labels.get(passage.section_id),
+                section_author=evidence_record.section_author(hit.doc_id, passage.section_id, passage.section_type),
                 authority_tier=tier, precedential=header.precedential, risk=citation_risk,
                 span=canonical.spans[hit.chunk_id], page_facts=canonical.page_facts[hit.chunk_id],
             ))
@@ -1043,6 +1044,8 @@ class TurnEndpoint:
                 await send_event(events.passage(
                     hit.number, hit.chunk_id, hit.pool_rank, name=source.name,
                     citation=source.citation, document=source.document, payload=source.payload,
+                    risk_state=source.risk_state, risk_parenthetical=source.risk_parenthetical,
+                    badges=source.badge_keys, bare_citation=source.bare_citation,
                 ))
                 turn_log.sent_count = hit.number
             await send_event(events.phase("retrieve", retrieval_detail, line=retrieve_line))
@@ -1114,12 +1117,13 @@ class TurnEndpoint:
                         **turn_log.timings_ms, "first_text": turn_log.timings_ms.get("first_text"),
                         "total": (finished - started) * 1000,
                     }
-                    closing_text = notice.closing_block(
+                    parts = notice.closing_parts(
                         searched_corpus, lockfiles, checked_text=step.has_checked_text,
-                        support_level=support_level,
+                        support_level=support_level, refusal=step.refusal,
                         closing_sentence="scope" if route == "existence" else "every_instance" if every_instance else None,
+                        truncated=step.end == "truncated", removal_reasons=step.removal_reasons,
                     )
-                    terminal = step.answer_event(terminal_timings, closing_text=closing_text)
+                    terminal = step.answer_event(terminal_timings, parts=parts)
                     assert terminal is not None and step.end is not None
                     break
                 if failure_state is not None:

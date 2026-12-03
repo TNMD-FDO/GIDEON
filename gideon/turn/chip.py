@@ -7,22 +7,26 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from gideon.turn.citation import render_citation, source_party
+from gideon.turn.citation import build_citation_parts, render_citation, source_party
 
 if TYPE_CHECKING:
-    from gideon.turn.citation import CitationHit
+    from gideon.turn.citation import CitationHit, RiskState
     from gideon.turn.finalset import FinalHit
     from gideon.turn.passages import Passage
 
 
 @dataclass(frozen=True, slots=True)
 class Chip:
-    """The name, citation, passage text, and metadata for one source."""
+    """The name, citation, passage text, risk fields, and metadata for one source."""
 
     name: str = field(repr=False)
     citation: str = field(repr=False)
     document: str = field(repr=False)
     payload: Mapping[str, object]
+    risk_state: RiskState | None
+    risk_parenthetical: str | None = field(repr=False)
+    badge_keys: tuple[str, ...] = field(repr=False)
+    bare_citation: str = field(repr=False)
 
 
 def render_name(hit: CitationHit) -> str:
@@ -57,11 +61,19 @@ def build_chips(
         if hit.chunk_id != passage.chunk_id or hit.chunk_id != citation_hit.chunk_id:
             raise ValueError("chip input chunk ids do not match")
 
-        citation = render_citation(citation_hit)
+        parts = build_citation_parts(citation_hit)
+        citation = parts.whole
         name = render_name(citation_hit)
         if name in seen_names:
             raise ValueError("duplicate chip name")
         seen_names.add(name)
         payload = MappingProxyType(hit.to_wire() | {"section_type": passage.section_type})
-        chips.append(Chip(name, citation, passage.text, payload))
+        risk = citation_hit.risk
+        chips.append(Chip(
+            name, citation, passage.text, payload,
+            risk_state=risk.state if risk is not None else None,
+            risk_parenthetical=parts.risk,
+            badge_keys=parts.badge_keys,
+            bare_citation=parts.bare,
+        ))
     return tuple(chips)

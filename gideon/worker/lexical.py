@@ -293,7 +293,7 @@ CHUNKS_SQL: Final = (
 )
 OPINION_SQL: Final = (
     "SELECT opinion_id, doc_id, court, cluster_id, docket, decided_date, decided_date_is_approximate, "
-    "precedential, precedential_raw, reporter_cites, opinion_type, case_name, per_curiam "
+    "precedential, precedential_raw, reporter_cites, opinion_type, case_name, per_curiam, author "
     "FROM opinions WHERE doc_id = %s"
 )
 KEYS_SQL: Final = (
@@ -389,7 +389,16 @@ class PsycopgGenerations:
         rows = self._run(OPINION_SQL, (doc_id,), read=True, corpus=True)
         if len(rows) != 1:
             raise LexicalFailure("database")
-        return caselaw.NewOpinion(*(*rows[0][:9], tuple(rows[0][9]), rows[0][10], rows[0][11], rows[0][12]))
+        (
+            opinion_id, doc_id, court, cluster_id, docket, decided_date,
+            decided_date_is_approximate, precedential, precedential_raw,
+            reporter_cites, opinion_type, case_name, per_curiam, author,
+        ) = rows[0]
+        return caselaw.NewOpinion(
+            opinion_id, doc_id, court, cluster_id, docket, decided_date,
+            decided_date_is_approximate, precedential, precedential_raw,
+            tuple(reporter_cites), opinion_type, case_name, per_curiam, author=author,
+        )
 
     def keys_for(self, name: str, hashes: Sequence[str]) -> dict[str, TextKeys]:
         rows = self._run(KEYS_SQL, (list(hashes), name, name), read=True)

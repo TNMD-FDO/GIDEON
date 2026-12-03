@@ -288,9 +288,13 @@ class RenderedTurnText(unittest.TestCase):
                 step = AnswerMechanics(state, (), **citation_inputs()).fail_closed()
                 refusal, = step.events
                 text = event_data(refusal, "text")["text"]
-                final = step.answer_event({})
+                assert step.refusal is not None
+                final = step.answer_event({}, parts=(notice.ClosingPart("refusal", step.refusal),))
                 assert final is not None
                 answer = event_data(final, "answer")
-                self.assertEqual((text, answer["text"]), (family.refusal, family.refusal))
+                (part,) = answer["parts"]
+                self.assertEqual(answer["text"], "")
+                self.assertEqual(part, {"kind": "refusal", "text": family.refusal})
+                self.assertEqual(text, family.refusal)
                 assert_no_green_state(self, text)
-                assert_no_green_state(self, answer["text"])
+                assert_no_green_state(self, part["text"])

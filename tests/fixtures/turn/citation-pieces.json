@@ -1,0 +1,410 @@
+{
+  "en banc with a pincite": {
+    "form": "full",
+    "bare": "United States v. Burris, 912 F.3d 386, 397 (6th Cir. 2019) (en banc)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short with a pincite": {
+    "form": "short",
+    "bare": "Burris, 912 F.3d at 398",
+    "line": null,
+    "badge_keys": []
+  },
+  "named dissent with a pincite and persuasive badge": {
+    "form": "full",
+    "bare": "Smith v. Jones, 45 F.4th 100, 112 (9th Cir. 2022) (Lee, J., dissenting)",
+    "line": null,
+    "badge_keys": ["persuasive"]
+  },
+  "Supreme Court syllabus with a pincite": {
+    "form": "full",
+    "bare": "Doe v. Roe, 500 U.S. 1, 5 (1991) (syllabus — not the opinion of the Court)",
+    "line": null,
+    "badge_keys": []
+  },
+  "unidentified section": {
+    "form": "full",
+    "bare": "State v. Kim, 300 F.3d 10 (6th Cir. 2002) (section not identified)",
+    "line": null,
+    "badge_keys": []
+  },
+  "unpublished Federal Appendix opinion": {
+    "form": "full",
+    "bare": "Jones v. Doe, 12 F. App'x 300 (6th Cir. 2001)",
+    "line": null,
+    "badge_keys": ["unpublished"]
+  },
+  "full controlling published opinion without a pincite": {
+    "form": "full",
+    "bare": "United States v. Burris, 912 F.3d 386 (6th Cir. 2019)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short controlling published opinion without a pincite": {
+    "form": "short",
+    "bare": "Burris, 912 F.3d 386",
+    "line": null,
+    "badge_keys": []
+  },
+  "full reporter citation with an unavailable pincite": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": "(pincite unavailable — no page data for this text)",
+    "badge_keys": []
+  },
+  "short reporter citation with an unavailable pincite": {
+    "form": "short",
+    "bare": "Beacon, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full reporter citation with a page range": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42, 45–47 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short reporter citation with a page range": {
+    "form": "short",
+    "bare": "Beacon, 999 F.3d at 45–47",
+    "line": null,
+    "badge_keys": []
+  },
+  "per curiam": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (per curiam)",
+    "line": null,
+    "badge_keys": []
+  },
+  "plurality": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (plurality opinion)",
+    "line": null,
+    "badge_keys": []
+  },
+  "concurrence": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (concurring opinion)",
+    "line": null,
+    "badge_keys": []
+  },
+  "dissent": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion)",
+    "line": null,
+    "badge_keys": []
+  },
+  "concurrence and dissent": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (opinion concurring in part and dissenting in part)",
+    "line": null,
+    "badge_keys": []
+  },
+  "named concurrence": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Willow, J., concurring)",
+    "line": null,
+    "badge_keys": []
+  },
+  "named concurrence and dissent": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Willow, J., concurring in part and dissenting in part)",
+    "line": null,
+    "badge_keys": []
+  },
+  "dissent by a hyphenated author": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Finch-Willow, J., dissenting)",
+    "line": null,
+    "badge_keys": []
+  },
+  "dissent by an author with an apostrophe": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (O’Willow, J., dissenting)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short named dissent": {
+    "form": "short",
+    "bare": "Beacon, 999 F.3d at 45 (Willow, J., dissenting)",
+    "line": null,
+    "badge_keys": []
+  },
+  "dissent with a two-word author": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion)",
+    "line": null,
+    "badge_keys": []
+  },
+  "dissent with a bare title": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion)",
+    "line": null,
+    "badge_keys": []
+  },
+  "dissent with an author in capitals": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion)",
+    "line": null,
+    "badge_keys": []
+  },
+  "dissent with a blank author": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion)",
+    "line": null,
+    "badge_keys": []
+  },
+  "majority with an author": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "headmatter": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (headmatter — not the opinion of the Court)",
+    "line": null,
+    "badge_keys": []
+  },
+  "appendix": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (appendix)",
+    "line": null,
+    "badge_keys": []
+  },
+  "order": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (order)",
+    "line": null,
+    "badge_keys": []
+  },
+  "numbered footnote": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn 12]",
+    "line": null,
+    "badge_keys": []
+  },
+  "unnumbered footnote": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn]",
+    "line": null,
+    "badge_keys": []
+  },
+  "overlong footnote label": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn]",
+    "line": null,
+    "badge_keys": []
+  },
+  "persuasive published opinion": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": ["persuasive"]
+  },
+  "unknown publication status": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": ["unknown"]
+  },
+  "persuasive unpublished opinion": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": ["persuasive", "unpublished"]
+  },
+  "short footnote with both applicable badges": {
+    "form": "short",
+    "bare": "Beacon, 999 F.3d 42 [fn *]",
+    "line": null,
+    "badge_keys": ["persuasive", "unknown"]
+  },
+  "vendor cites leave the docket to lead after the name": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, No. 99-100 (6th Cir. Mar. 3, 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "stored singular docket prefix": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, No. 99-100 (6th Cir. Mar. 3, 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "stored plural docket prefix in short form": {
+    "form": "short",
+    "bare": "Beacon, Nos. 99-100 and 99-101",
+    "line": null,
+    "badge_keys": []
+  },
+  "no cite or docket": {
+    "form": "full",
+    "bare": "Beacon v. Lantern (June 4, 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "approximate decision date omitted from reporter form": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir.)",
+    "line": null,
+    "badge_keys": []
+  },
+  "approximate decision date omitted from docket form": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, No. 99-100 (6th Cir.)",
+    "line": null,
+    "badge_keys": []
+  },
+  "missing name and court date": {
+    "form": "full",
+    "bare": "999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "only attribution and marker without name cite or docket": {
+    "form": "full",
+    "bare": "(dissenting opinion)",
+    "line": null,
+    "badge_keys": []
+  },
+  "whole court name with a record-order non-vendor fallback": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 Example Rep. 20 (Example Court of Appeals 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "newest federal reporter series with ties in record order": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.4th 12 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "Supreme Court Reporter before Lawyers' Edition": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 S.Ct. 13 (2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "Federal Supplement before Federal Appendix": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F. Supp. 2d 13 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short name keeps the whole private first party": {
+    "form": "short",
+    "bare": "Beacon Lantern Works, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "short name after a state": {
+    "form": "short",
+    "bare": "Beacon Works, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "short name after a commonwealth": {
+    "form": "short",
+    "bare": "Beacon Works, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "short name after a named state": {
+    "form": "short",
+    "bare": "Beacon Works, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "short name keeps a private party opening with a state name": {
+    "form": "short",
+    "bare": "Ohio Lantern Works, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "short name after the people": {
+    "form": "short",
+    "bare": "Beacon Works, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "short name without a versus": {
+    "form": "short",
+    "bare": "In re Beacon Works, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern in part": {
+    "form": "full",
+    "bare": "United States v. Bricker, 123 F.3d 456, 460 (6th Cir. 1999)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern on other grounds with en banc and attribution": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (en banc) (dissenting opinion)",
+    "line": "(pincite unavailable — no page data for this text)",
+    "badge_keys": ["persuasive", "unpublished"]
+  },
+  "negative pattern without a qualifier with footnote and badges": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (en banc) [fn 12]",
+    "line": null,
+    "badge_keys": ["persuasive", "unpublished"]
+  },
+  "negative list without a qualifier": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative list with a qualifier": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "caution pattern": {
+    "form": "full",
+    "bare": "Bricker, 123 F.3d 456 (6th Cir. 1999)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern from the Supreme Court": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern without a source name": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern with an approximate source date omitted": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern without source facts": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "caution pattern without source facts": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short flagged case": {
+    "form": "short",
+    "bare": "Beacon, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  }
+}

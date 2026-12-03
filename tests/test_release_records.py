@@ -1,10 +1,10 @@
-"""The release-note index, README's tag, and unreleased engineering record.
+"""The public and private release indexes, README's tag, and unreleased record.
 
-The release derives the index and tag from `gideon.__version__` and the release files; this
-module holds the committed tree to them, with each linked line targeting its
-release note, rejects ticket citations at the end of an index phrase, and fires
-each index rule on a seeded tree. The unreleased record carries a plan or note
-reference beside the ticket and review without an index target.
+Each release file belongs to one index, with each linked line targeting its
+release note and the public index following the export boundary. The release
+derives the public index and README tag from `gideon.__version__` and the
+release files. The unreleased record carries a plan or note reference beside
+the ticket and review.
 """
 
 from __future__ import annotations
@@ -17,22 +17,17 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from gideon import __version__
-from tools.exportboundary import absent_from_export
+from tools.exportboundary import absent_from_export, is_excluded
 
 ROOT = Path(__file__).resolve().parent.parent
 INDEX_PATH = Path("CHANGELOG.md")
 README_PATH = Path("README.md")
 CHANGELOG_ROOT = Path("docs/2-changelog")
+PRIVATE_INDEX_PATH = CHANGELOG_ROOT / "index-before-v0.4.0.md"
 RELEASE_NOTES_ROOT = Path("docs/release-notes")
+PRIVATE_NOTE_LINK_PREFIX = f"../{RELEASE_NOTES_ROOT.name}/"
+NOTE_LINK_BOUNDARY = (0, 2, 0)
 _CHANGELOG_NAME = re.compile(r"^w\d+_v(?P<version>\d+\.\d+\.\d+)\.md$")
-_INDEX_LINE = re.compile(
-    r"^- (?:\[v(?P<link_version>\d+\.\d+\.\d+)\]"
-    r"\((?P<target>docs/release-notes/v"
-    r"(?P<file_version>\d+\.\d+\.\d+)\.md)\)"
-    r"|v(?P<text_version>\d+\.\d+\.\d+))"
-    r" — (?P<date>\d{4}-\d{2}-\d{2}) — "
-    r"(?P<phrase>\S(?:.*\S)?)$"
-)
 _TICKET_PHRASE = re.compile(r"(?:^|\s+)\((?:(?:[a-z][a-z0-9-]*|[A-Z]+)\s+)?\d+\)$")
 _TITLE = re.compile(
     r"^# Changelog - Week [^,]+, (?P<date>\d{2}-\d{2}-\d{4}), V\. "
@@ -58,22 +53,15 @@ class Finding:
     fix: str
 
 
-def _index_lines(root: Path) -> list[tuple[int, str]]:
-    path = root / INDEX_PATH
-    text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    return [
-        (number, line)
-        for number, line in enumerate(text.splitlines(), 1)
-        if line.startswith("- ")
-    ]
-
-
-def _entries(root: Path) -> list[tuple[int, re.Match[str]]]:
-    return [
-        (number, match)
-        for number, line in _index_lines(root)
-        if (match := _INDEX_LINE.fullmatch(line)) is not None
-    ]
+def _index_line_pattern(link_prefix: str) -> re.Pattern[str]:
+    return re.compile(
+        r"^- (?:\[v(?P<link_version>\d+\.\d+\.\d+)\]"
+        rf"\((?P<target>{re.escape(link_prefix)}v"
+        r"(?P<file_version>\d+\.\d+\.\d+)\.md)\)"
+        r"|v(?P<text_version>\d+\.\d+\.\d+))"
+        r" — (?P<date>\d{4}-\d{2}-\d{2}) — "
+        r"(?P<phrase>\S(?:.*\S)?)$"
+    )
 
 
 def _release_files(root: Path) -> list[str]:
@@ -99,35 +87,39 @@ def _title_date(root: Path, target: str) -> date | None:
     return datetime.strptime(match.group("date"), "%d-%m-%Y").replace(tzinfo=UTC).date()
 
 
-def index_findings(root: Path) -> list[Finding]:
-    """The index over the release files: complete, well-shaped, ordered, dated."""
+def _index_for_version(version: str, *, linked: bool) -> Path:
+    note = RELEASE_NOTES_ROOT / f"v{version}.md"
+    return PRIVATE_INDEX_PATH if not linked or is_excluded(note.as_posix()) else INDEX_PATH
 
-    index = INDEX_PATH
+
+def _check_index(
+    root: Path,
+    index: Path,
+    link_prefix: str,
+    changelog_by_version: dict[str, str] | None,
+    seen: set[str],
+) -> list[Finding]:
+    path = root / index
+    if index == PRIVATE_INDEX_PATH and not path.is_file():
+        return [Finding(index, 1, "private index is missing", f"Restore {index}")]
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    pattern = _index_line_pattern(link_prefix)
     found: list[Finding] = []
-    entries = _entries(root)
-    changelog_present = not absent_from_export(CHANGELOG_ROOT, root)
-    changelog_by_version: dict[str, str] = {}
-    if changelog_present:
-        for target in _release_files(root):
-            match = _CHANGELOG_NAME.fullmatch(Path(target).name)
-            if match is not None:
-                changelog_by_version[match.group("version")] = target
-        seen: dict[str, list[int]] = {}
-        for number, entry in entries:
-            version = entry.group("file_version") or entry.group("text_version")
-            assert version is not None
-            seen.setdefault(version, []).append(number)
-        for version, target in changelog_by_version.items():
-            numbers = seen.get(version, [])
-            if not numbers:
-                found.append(Finding(index, 1, f"{target} has no index line", f"Add one fixed-shape line for {target}"))
-            for number in numbers[1:]:
-                found.append(Finding(index, number, f"{target} has a duplicate index line", f"Remove the duplicate line for {target}"))
     previous: tuple[int, ...] | None = None
-    for number, line in _index_lines(root):
-        match = _INDEX_LINE.fullmatch(line)
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.startswith("- "):
+            continue
+        match = pattern.fullmatch(line)
         if match is None:
-            found.append(Finding(index, number, "index line does not match the fixed shape", "Write a dash, the tag linked to its release note from v0.2.0 or as text below it, an ISO date, and a non-empty phrase"))
+            found.append(
+                Finding(
+                    index,
+                    number,
+                    "index line does not match the fixed shape",
+                    f"Write a dash, the tag linked as {link_prefix}v<version>.md from v0.2.0 "
+                    "or as text below it, an ISO date, and a non-empty phrase",
+                )
+            )
             continue
         target = match.group("target")
         if _TICKET_PHRASE.search(match.group("phrase")) is not None:
@@ -139,27 +131,44 @@ def index_findings(root: Path) -> list[Finding]:
                     "Drop the parenthetical; the release commit's subject keeps the ticket",
                 )
             )
-        linked_version = match.group("file_version")
-        text_version = match.group("text_version")
-        version = linked_version or text_version
+        linked = target is not None
+        version = match.group("file_version") or match.group("text_version")
         assert version is not None
-        if linked_version is not None and match.group("link_version") != linked_version:
-            found.append(Finding(index, number, "linked tag version differs from its target filename", "Make the link text use the target filename's version"))
+        if version in seen:
+            found.append(
+                Finding(
+                    index,
+                    number,
+                    f"v{version} has a duplicate index line",
+                    f"Keep one line for v{version} across the two indexes",
+                )
+            )
+        seen.add(version)
         current = _version_tuple(version)
+        expected_index = _index_for_version(version, linked=linked)
+        if index != expected_index:
+            found.append(
+                Finding(
+                    index,
+                    number,
+                    f"v{version} belongs in {expected_index}",
+                    f"Move the line to {expected_index} using that index's entry form",
+                )
+            )
+        if linked and match.group("link_version") != version:
+            found.append(Finding(index, number, "linked tag version differs from its target filename", "Make the link text use the target filename's version"))
         if previous is not None and current >= previous:
             found.append(Finding(index, number, "index lines are not newest first by version tuple", "Sort the release lines in descending version order"))
         previous = current
-        if linked_version is not None:
-            target = match.group("target")
-            assert target is not None
-            if not (root / target).is_file():
-                found.append(Finding(index, number, f"index target {target} does not exist", f"Create the release note or remove its index line for {target}"))
-                continue
-            if current < (0, 2, 0):
+        if target is not None:
+            if current < NOTE_LINK_BOUNDARY:
                 found.append(Finding(index, number, "linked index line is below the v0.2.0 release-note boundary", "Use the plain-text tag shape for releases before v0.2.0"))
-        elif current >= (0, 2, 0):
-            found.append(Finding(index, number, "plain-text index line is at or above the v0.2.0 release-note boundary", "Link the tag to docs/release-notes/v<version>.md"))
-        if not changelog_present:
+            if not (path.parent / target).is_file():
+                found.append(Finding(index, number, f"index target {target} does not exist", f"Create the release note or remove its index line for {target}"))
+        elif current >= NOTE_LINK_BOUNDARY:
+            expected_index = _index_for_version(version, linked=True)
+            found.append(Finding(index, number, "plain-text index line is at or above the v0.2.0 release-note boundary", f"Link the tag to its release note in {expected_index}"))
+        if changelog_by_version is None:
             continue
         changelog_target = changelog_by_version.get(version)
         if changelog_target is None:
@@ -167,13 +176,45 @@ def index_findings(root: Path) -> list[Finding]:
             continue
         title_date = _title_date(root, changelog_target)
         if title_date is None:
-            found.append(Finding(Path(changelog_target), 1, "release file has no title in the changelog shape", "Restore the title line with its release date"))
+            found.append(Finding(index, number, f"release file {changelog_target} has no title in the changelog shape", "Restore the release file's title line with its release date"))
         elif title_date != date.fromisoformat(match.group("date")):
             found.append(Finding(index, number, "index date differs from the target title date", "Copy the date derived from the target file's title"))
-    path = root / INDEX_PATH
-    preamble = path.read_text(encoding="utf-8").split("\n- ", 1)[0] if path.is_file() else ""
-    if "## Breaking" not in preamble or "upgrade" not in preamble:
-        found.append(Finding(index, 1, "preamble does not name the Breaking section and upgrade command", "State that ## Breaking is printed by upgrade before a major refusal"))
+    if index == INDEX_PATH:
+        preamble = text.partition("\n- ")[0]
+        if "## Breaking" not in preamble or "upgrade" not in preamble:
+            found.append(Finding(index, 1, "preamble does not name the Breaking section and upgrade command", "State that ## Breaking is printed by upgrade before a major refusal"))
+    return found
+
+
+def index_findings(root: Path) -> list[Finding]:
+    """Check each index and account for each release file across both."""
+
+    changelog_by_version: dict[str, str] | None = None
+    if not absent_from_export(CHANGELOG_ROOT, root):
+        changelog_by_version = {}
+        for target in _release_files(root):
+            match = _CHANGELOG_NAME.fullmatch(Path(target).name)
+            assert match is not None
+            changelog_by_version[match.group("version")] = target
+
+    seen: set[str] = set()
+    found = _check_index(root, INDEX_PATH, f"{RELEASE_NOTES_ROOT.as_posix()}/", changelog_by_version, seen)
+    if changelog_by_version is None:
+        return found
+    found.extend(
+        _check_index(root, PRIVATE_INDEX_PATH, PRIVATE_NOTE_LINK_PREFIX, changelog_by_version, seen)
+    )
+    for version, target in changelog_by_version.items():
+        if version not in seen:
+            index = _index_for_version(version, linked=_version_tuple(version) >= NOTE_LINK_BOUNDARY)
+            found.append(
+                Finding(
+                    index,
+                    1,
+                    f"{target} has no index line",
+                    f"Add one fixed-shape line for {target} to {index}",
+                )
+            )
     return found
 
 
@@ -209,8 +250,12 @@ def _line(version: str, target: str, when: date) -> str:
     return f"- [v{version}]({target}) — {when:%Y-%m-%d} — synthetic release"
 
 
-def _index(root: Path, lines: list[str], preamble: str = _PREAMBLE) -> None:
-    (root / INDEX_PATH).write_text(preamble + "\n".join(lines) + "\n", encoding="utf-8")
+def _index(
+    root: Path, lines: list[str], preamble: str | None = None, *, index: Path = INDEX_PATH
+) -> None:
+    if preamble is None:
+        preamble = _PREAMBLE if index == INDEX_PATH else "# Fictitious private index\n\n"
+    (root / index).write_text(preamble + "\n".join(lines) + "\n", encoding="utf-8")
 
 
 class ReleaseRecords(unittest.TestCase):
@@ -366,16 +411,57 @@ class ReleaseRecords(unittest.TestCase):
                     for line in lines
                 ]
                 _index(root, filled, "The release record.\n" if name == "preamble" else _PREAMBLE)
+                _index(root, [], index=PRIVATE_INDEX_PATH)
                 rendered = render(index_findings(root))
                 self.assertIn(expected, rendered, rendered)
                 self.assertTrue(all(". Fix: " in line for line in rendered.splitlines()), rendered)
+
+        omitted, early = "0.3.701", "0.1.901"
+        omitted_public = _line(omitted, f"{RELEASE_NOTES_ROOT}/v{omitted}.md", today)
+        omitted_private = _line(omitted, f"{PRIVATE_NOTE_LINK_PREFIX}v{omitted}.md", today)
+        newest_public = _line(newest, f"{RELEASE_NOTES_ROOT}/v{newest}.md", today)
+        newest_private = _line(newest, f"{PRIVATE_NOTE_LINK_PREFIX}v{newest}.md", today)
+        early_line = f"- v{early} — {today:%Y-%m-%d} — synthetic release"
+        private_cases: list[tuple[str, str, list[str], list[str] | None, Path, str]] = [
+            ("omitted note named in public", omitted, [omitted_public], [],
+             INDEX_PATH, f"belongs in {PRIVATE_INDEX_PATH}"),
+            ("kept note named in private", newest, [], [newest_private],
+             PRIVATE_INDEX_PATH, f"belongs in {INDEX_PATH}"),
+            ("plain-text line in public", early, [early_line], [],
+             INDEX_PATH, f"belongs in {PRIVATE_INDEX_PATH}"),
+            ("duplicate across indexes", newest, [newest_public], [newest_private],
+             PRIVATE_INDEX_PATH, "has a duplicate index line"),
+            ("missing private target", omitted, [], [omitted_private],
+             PRIVATE_INDEX_PATH, "does not exist"),
+            ("public link form in private", omitted, [], [omitted_public],
+             PRIVATE_INDEX_PATH, "does not match the fixed shape"),
+            ("private link form in public", omitted, [omitted_private], [],
+             INDEX_PATH, "does not match the fixed shape"),
+            ("missing private index", newest, [newest_public], None,
+             PRIVATE_INDEX_PATH, "private index is missing"),
+        ]
+        for name, version, public_lines, private_lines, index, expected in private_cases:
+            with self.subTest(rule=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                _release(root, version, today)
+                if name != "missing private target":
+                    _note(root, version)
+                _index(root, public_lines)
+                if private_lines is not None:
+                    _index(root, private_lines, index=PRIVATE_INDEX_PATH)
+                items = index_findings(root)
+                self.assertTrue(
+                    any(item.path == index and expected in item.problem for item in items),
+                    render(items),
+                )
 
     def test_pre_0_2_0_text_shape_is_accepted(self) -> None:
         today = datetime.now(UTC).date()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             _release(root, "0.1.9", today)
-            _index(root, [f"- v0.1.9 — {today:%Y-%m-%d} — synthetic release"])
+            _index(root, [])
+            _index(root, [f"- v0.1.9 — {today:%Y-%m-%d} — synthetic release"], index=PRIVATE_INDEX_PATH)
             self.assertEqual(index_findings(root), [])
 
     def test_linked_note_and_shape_boundaries_are_enforced(self) -> None:
@@ -407,6 +493,9 @@ class ReleaseRecords(unittest.TestCase):
             _index(root, [_line("0.2.0", note, today)])
             self.assertTrue(absent_from_export(CHANGELOG_ROOT, root))
             self.assertEqual(index_findings(root), [])
+            omitted = "0.3.701"
+            _index(root, [_line(omitted, f"{RELEASE_NOTES_ROOT}/v{omitted}.md", today)])
+            self.assertIn(f"belongs in {PRIVATE_INDEX_PATH}", render(index_findings(root)))
 
 
 if __name__ == "__main__":

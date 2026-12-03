@@ -354,7 +354,7 @@ def _parse_answer(
             return Failure("turn-reply-invalid")
 
     try:
-        answer = events.compose_inline(answer, data.get("sentences", []))
+        answer = events.compose_reply(answer, data.get("sentences", []), data.get("parts", []))
     except ValueError:
         return Failure("turn-reply-invalid")
     return FullReply(

@@ -1,8 +1,9 @@
 # Research turn fixtures
 
 - `canonical-documents.json` supplies two fictitious canonical documents, keyed by document ID, whose chunk slices the endpoint's temporary content-addressed store serves as the hits' canonical spans.
+- `citation-pieces.json` records the expected form, bare citation, un-pinciteable line or null, and badge keys in order for each example in `rendered-citation.json`.
 - `cluster-treatment.json` records fictitious generation rows for pattern and list signals, a caution, a cluster with no row, and the citing opinions.
-- `composed-text.json` records named fictitious turns as v0.4.15 sent them, each citation still placed inside its sentence: the wire `text` and the Legal Pipe's `marked_text` for each `text` and `answer` event in order, which the composed pieces must equal byte for byte.
+- `composed-text.json` records named fictitious turns, the wire `text` composed inline and the Legal Pipe's `marked_text` for each `text` and `answer` event in order, which replay must equal byte for byte. The first seven were recorded on v0.4.15, each citation still placed inside its sentence; the last five on v0.4.17, while the answer's closing paragraphs and any refusal were still part of its text.
 - `courts.json` supplies the route's court names and geography and the installed courts for the fictitious pinned lockfile.
 - `detail-rule.json` records `DETAIL_RULE` and fictitious user messages, hits with their passage text, citation spans, and record facts, and tagged lines with each sentence's expected figures, verdicts, failures, and tally.
 - `embedding-batch.json` supplies a five-input embeddings reply with fictitious vectors at the release width.

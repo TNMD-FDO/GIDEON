@@ -14,20 +14,23 @@ from psycopg import DataError, OperationalError
 from test_turn_generation import record_with_rows
 
 from gideon.api.settings import RecordCoordinates
-from gideon.turn.opinions import OpinionHeader, read_opinions
+from gideon.turn.opinions import TYPED_BY, OpinionHeader, read_opinions
 from gideon.turn.states import State, TurnFailure
+from gideon.worker import sections
 
 _DOCUMENT = "fixture-moonbell-opinion"
 _CASE_NAME = "Moonbell v. Cobalt Harbor"
+_AUTHOR = "Fictitiousauthor"
 _ROW = (
     _DOCUMENT, _CASE_NAME, "fxcourt", date(2099, 3, 4), False, "99-900", "published", ["999 F.4th 900", "999 F.3d 800"], 99001,
+    _AUTHOR,
 )
 _SECTION = "fixture-footnote-section"
 _OPINIONS_QUERY = (
-    "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, reporter_cites, cluster_id "
-    "FROM public.opinions WHERE doc_id = ANY(%s)"
+    "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, "
+    "reporter_cites, cluster_id, author FROM public.opinions WHERE doc_id = ANY(%s)"
 )
-_FOOTNOTES_QUERY = "SELECT section_id, label FROM public.sections WHERE section_id = ANY(%s)"
+_SECTIONS_QUERY = "SELECT section_id, label, typed_by FROM public.sections WHERE section_id = ANY(%s)"
 
 
 class TurnOpinions(unittest.IsolatedAsyncioTestCase):
@@ -39,25 +42,26 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.connect = AsyncMock(return_value=self.connection)
 
     async def test_one_bound_read_returns_headers_for_distinct_documents(self) -> None:
-        doc_id, name, court, decided, approximate, docket, precedential, cites, cluster_id = _ROW
+        doc_id, name, court, decided, approximate, docket, precedential, cites, cluster_id, author = _ROW
         unnamed, blank = "fixture-unnamed-opinion", "fixture-blank-opinion"
         other_cluster = cluster_id + 1
         self.cursor.fetchall.return_value = [
-            (blank, "", court, decided, True, None, "unpublished", [], other_cluster),
+            (blank, "", court, decided, True, None, "unpublished", [], other_cluster, ""),
             _ROW,
-            (unnamed, None, court, decided, approximate, None, "unknown", cites, cluster_id),
+            (unnamed, None, court, decided, approximate, None, "unknown", cites, cluster_id, None),
         ]
 
         record = await read_opinions(self.record, (doc_id, unnamed, doc_id, blank), (), connect=self.connect)
 
         self.assertEqual(record.headers, {
-            doc_id: OpinionHeader(name, court, decided.year, docket, precedential, tuple(cites), decided, cluster_id),
-            unnamed: OpinionHeader(None, court, decided.year, None, "unknown", tuple(cites), decided, cluster_id),
-            blank: OpinionHeader(None, court, None, None, "unpublished", (), None, other_cluster),
+            doc_id: OpinionHeader(name, court, decided.year, docket, precedential, tuple(cites), decided, cluster_id, author=author),
+            unnamed: OpinionHeader(None, court, decided.year, None, "unknown", tuple(cites), decided, cluster_id, author=None),
+            blank: OpinionHeader(None, court, None, None, "unpublished", (), None, other_cluster, author=None),
         })
         self.assertEqual(record.footnote_labels, {})
-        for value in (name, docket, *cites):
+        for value in (name, docket, author, *cites):
             self.assertNotIn(value, repr(record))
+        self.assertNotIn(author, repr(record.headers[doc_id]))
         self.connect.assert_awaited_once_with(
             host=self.record.host, port=self.record.port, dbname=self.record.database_name,
             user=self.record.role, password=self.record.password_file.read_text(encoding="utf-8").strip(), autocommit=True,
@@ -69,25 +73,49 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
     async def test_distinct_footnotes_use_a_second_statement_on_the_same_connection(self) -> None:
         unnumbered = "fixture-unnumbered-section"
         label = "Fictitious private label"
-        self.cursor.fetchall.side_effect = ([_ROW], [(unnumbered, None), (_SECTION, label)])
+        self.cursor.fetchall.side_effect = ([_ROW], [(unnumbered, None, "markup"), (_SECTION, label, "markup")])
 
         record = await read_opinions(self.record, (_DOCUMENT,), (_SECTION, unnumbered, _SECTION), connect=self.connect)
 
         self.assertEqual(set(record.headers), {_DOCUMENT})
         self.assertEqual(record.footnote_labels, {_SECTION: label, unnumbered: None})
+        self.assertEqual(record.typed_by, dict.fromkeys((_SECTION, unnumbered), "markup"))
         self.assertNotIn(label, repr(record))
         self.connect.assert_awaited_once()
         self.assertEqual(self.cursor.execute.await_args_list, [
             call(_OPINIONS_QUERY, ([_DOCUMENT],)),
-            call(_FOOTNOTES_QUERY, ([_SECTION, unnumbered],)),
+            call(_SECTIONS_QUERY, ([_SECTION, unnumbered],)),
         ])
         self.assertEqual(self.cursor.fetchall.await_count, 2)
         self.connection.close.assert_awaited_once()
 
+    async def test_separate_sections_supply_an_author_only_when_typed_by_row(self) -> None:
+        self.assertEqual(TYPED_BY, sections.TYPED_BY)
+        section_sources = {f"fixture-separate-{source}": source for source in sections.TYPED_BY}
+        self.cursor.fetchall.side_effect = ([_ROW], [
+            (section_id, None, source) for section_id, source in section_sources.items()
+        ])
+
+        record = await read_opinions(self.record, (_DOCUMENT,), section_sources, connect=self.connect)
+
+        self.assertEqual(record.typed_by, section_sources)
+        self.assertEqual(self.cursor.execute.await_args_list, [
+            call(_OPINIONS_QUERY, ([_DOCUMENT],)),
+            call(_SECTIONS_QUERY, (list(section_sources),)),
+        ])
+        for section_type, named in (
+            ("concurrence", True), ("dissent", True), ("concurrence_dissent", True),
+            ("majority", False), ("footnote", False),
+        ):
+            for section_id, source in section_sources.items():
+                with self.subTest(section_type=section_type, source=source):
+                    expected = _AUTHOR if named and source == "row" else None
+                    self.assertEqual(record.section_author(_DOCUMENT, section_id, section_type), expected)
+
     def assert_refusal(self, failure: TurnFailure, state: State, status: HTTPStatus) -> None:
         self.assertEqual((failure.state, failure.word, failure.status), (state, "opinions", status))
         self.assertEqual(failure.to_body()["error"]["param"], "opinions")
-        for name in (_CASE_NAME, _DOCUMENT):
+        for name in (_CASE_NAME, _AUTHOR, _DOCUMENT):
             self.assertNotIn(name, str(failure.to_body()))
 
     async def test_missing_duplicate_extra_and_malformed_rows_all_refuse(self) -> None:
@@ -97,6 +125,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             (5, 123), (6, None), (6, "fictitious status"),
             (7, None), (7, tuple(_ROW[7])), (7, [123]), (7, [""]), (7, ["\t "]),
             (8, None), (8, str(_ROW[8])), (8, True),
+            (9, 123),
         )
         bad_rows = [(*_ROW[:index], value, *_ROW[index + 1:]) for index, value in malformed_fields]
         row_sets = (
@@ -112,10 +141,11 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.connection.close.assert_awaited_once()
 
     async def test_missing_duplicate_extra_and_malformed_footnote_rows_all_refuse(self) -> None:
-        footnote = (_SECTION, "1")
+        footnote = (_SECTION, "1", "markup")
         for rows in (
-            [], [footnote, footnote], [footnote, ("fixture-extra-section", "2")],
-            [[_SECTION, "1"]], [(_SECTION,)], [(123, "1")], [(_SECTION, 1)],
+            [], [footnote, footnote], [footnote, ("fixture-extra-section", "2", "markup")],
+            [list(footnote)], [footnote[:-1]], [(123, "1", "markup")], [(_SECTION, 1, "markup")],
+            [(_SECTION, "1", "fictitious source")], [(_SECTION, "1", None)],
         ):
             with self.subTest(rows=rows):
                 self.cursor.fetchall.side_effect = ([_ROW], rows)
@@ -178,7 +208,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 cancelled.append(self.connection.close.await_count == 1)
 
         async def stall_footnotes(query: str, _: object) -> None:
-            if query == _FOOTNOTES_QUERY:
+            if query == _SECTIONS_QUERY:
                 await stall()
 
         self.cursor.fetchall.return_value = [_ROW]

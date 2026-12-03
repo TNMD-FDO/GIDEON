@@ -11,17 +11,15 @@ from gideon.host.images import render_errors as render_image_errors
 from gideon.host.lock import load_host_lock_text
 from gideon.host.lock import render_errors as render_host_errors
 from gideon.host.sysio import Host, RealHost
-from tools.pinwatch import notes, skills
+from tools.pinwatch import notes
 from tools.pinwatch.fetch import Fetcher, FetchError, UrllibFetcher
 from tools.pinwatch.oci import UnreadableTagError
 from tools.pinwatch.patch import PatchError, apply_bump
-from tools.pinwatch.paths import PROVENANCE_PATH
-from tools.pinwatch.pins import Bump, ModelPin, Pin, SkillPin, pin_registry
+from tools.pinwatch.pins import Bump, ModelPin, Pin, pin_registry
 from tools.pinwatch.pr import (
     WITHDRAWN_PREFIX,
     BranchState,
     PrError,
-    PullRequest,
     PullRequests,
     body_for,
     branch_for,
@@ -35,7 +33,6 @@ from tools.pinwatch.pr import (
     title_for,
     withdraw,
 )
-from tools.pinwatch.skills import SkillsRecordError, parse_provenance
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -76,40 +73,6 @@ def _would(dry_run: bool) -> str:
 
 def _closed_comment(pin: Pin) -> str:
     return f"main already carries {pin.current()}; withdrawing this proposal."
-
-
-def _skill_completed_row(
-    pin: SkillPin,
-    bump: Bump,
-    state: BranchState,
-    open_pr: PullRequest,
-    *,
-    host: Host,
-    root: Path,
-    dry_run: bool,
-    bindings: Sequence[notes.NoteBinding],
-) -> str:
-    """Describe a human-owned skill branch from the record it actually holds."""
-
-    branch_values = (
-        skills.record_values(state.branch_record_text, bump)
-        if state.branch_record_text is not None
-        else None
-    )
-    suffix = ""
-    if branch_values is not None and branch_values != tuple(
-        change.old for change in bump.changes
-    ):
-        branch_bump = pin.branch_bump(bump, branch_values)
-        branch_title = title_for(branch_bump)
-        if branch_title != open_pr.title:
-            if not dry_run:
-                edit(host, root, open_pr.number, branch_title, _body(pin, branch_bump, bindings))
-            wording = "would be retitled to" if dry_run else "retitled to"
-            suffix = f" — PR {open_pr.url} {wording} {branch_values[0]}"
-    if not state.carries:
-        suffix += f"; upstream now {bump.changes[0].new}"
-    return f"{pin.id}: completed — {state.head_sha}{suffix}"
 
 
 def _body(pin: Pin, bump: Bump, bindings: Sequence[notes.NoteBinding]) -> str:
@@ -218,23 +181,6 @@ def _process_pin(
     except PrError as error:
         return _error_row(pin, error.problem, error.fix), True
     if state.state == "completed":
-        if isinstance(pin, SkillPin):
-            try:
-                return (
-                    _skill_completed_row(
-                        pin,
-                        bump,
-                        state,
-                        open_pr,
-                        host=host,
-                        root=root,
-                        dry_run=dry_run,
-                        bindings=bindings,
-                    ),
-                    False,
-                )
-            except PrError as error:
-                return _error_row(pin, error.problem, error.fix), True
         if isinstance(pin, ModelPin):
             return _model_completed_row(pin, bump, state), False
         return f"{pin.id}: completed — {state.completion_digest}", False
@@ -284,7 +230,6 @@ def main(
         image_text = lock_text(io, checkout, "images.lock")
         host_text = lock_text(io, checkout, "host.lock")
         models_text = lock_text(io, checkout, "models.lock")
-        tooling_text = lock_text(io, checkout, PROVENANCE_PATH)
     except PrError as error:
         _print_pr_error(error)
         return 1
@@ -304,16 +249,10 @@ def main(
         or models_result.lock is None
     ):
         return 1
-    try:
-        provenance = parse_provenance(tooling_text)
-    except SkillsRecordError as error:
-        print(f"pin watch: {error.problem} Fix: {error.fix}", file=sys.stderr)
-        return 1
     pins = pin_registry(
         image_result.lock,
         host_result.lock,
         models_result.lock,
-        provenance,
     )
     try:
         requirements_text = io.read_text(checkout / "requirements-dev.txt")
@@ -356,7 +295,6 @@ def main(
         "images.lock": image_text,
         "host.lock": host_text,
         "models.lock": models_text,
-        PROVENANCE_PATH: tooling_text,
     }
     failed = False
     for pin in pins:

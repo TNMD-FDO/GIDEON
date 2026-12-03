@@ -8,12 +8,16 @@ holds the two equal; the tests also import ``is_file_prefix``,
 Python file's imports to the modules the list does not omit. A whole test that reads an excluded path skips in an
 exported tree by ``in_export_tree``; a single read uses ``absent_from_export``.
 A kept path's absence is never tolerated.
+Release-note patterns have matching ``export-ignore`` and ``-export-ignore``
+lines in ``.gitattributes``. A kept pattern re-includes notes an omitted
+pattern names.
 A case file's ``.held-out.ids`` sidecar leaves with its excluded file, its
 boundary and attributes lines added by the same commit that writes it, as held
 by ``tests/test_export_boundary.py``.
 """
 
 import re
+from fnmatch import fnmatchcase, translate
 from pathlib import Path
 
 EXCLUDED_PREFIXES = (
@@ -28,7 +32,6 @@ EXCLUDED_PREFIXES = (
     "CLAUDE.md",  # the agents' project instructions
     "CONTEXT.md",  # the development vocabulary
     "docs/agents",  # the agents' workflow documents
-    "skills-lock.json",  # the vendored skills' pins
     ".out-of-scope",  # rejected enhancements
     "docs/4-unit-tests",  # the testing guide and coverage ledger
     "docs/release-notes/TEMPLATE.md",  # the release-note template
@@ -44,7 +47,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_proofs.py",  # the proofs queue's tests
     "tests/test_archi.py",  # the architecture index check's tests
     "tests/test_settings.py",  # the settings board's tests
-    "tests/test_skills_vendored.py",  # the vendored-skills tripwire
+    "tests/test_skills_tree.py",  # the skills tree and its upstream license notice
     "tests/test_evidence_hygiene.py",  # the tracker assets' secret check
     "tests/test_release_git.py",  # bin/release-git's tests
     "tests/test_release_lock.py",  # bin/release-lock's tests
@@ -104,15 +107,44 @@ EXCLUDED_PREFIXES = (
     "tests/test_census.py",  # the matter census test, loading the script from .scratch
 )
 
+OMITTED_NOTE_PATTERNS = (
+    "docs/release-notes/v0.[123].*.md",  # the early minors' patch notes stay private
+)
+KEPT_NOTE_PATTERNS = (
+    "docs/release-notes/v0.[23].0.md",  # the public notes for the two earlier minors
+)
+
 
 def is_excluded(relative_posix_path: str) -> bool:
     """Return whether a repository-relative path is an excluded path."""
 
-    return any(
+    if any(
         relative_posix_path == prefix
         or relative_posix_path.startswith(prefix + "/")
         for prefix in EXCLUDED_PREFIXES
+    ):
+        return True
+    return any(
+        fnmatchcase(relative_posix_path, pattern) for pattern in OMITTED_NOTE_PATTERNS
+    ) and not any(
+        fnmatchcase(relative_posix_path, pattern) for pattern in KEPT_NOTE_PATTERNS
     )
+
+
+def omitted_note_text_pattern() -> re.Pattern[str]:
+    """Match omitted versioned release-note paths embedded in text."""
+
+    def alternatives(patterns: tuple[str, ...]) -> str:
+        # Drop the whole-string anchor and limit the patch wildcard to digits.
+        return "|".join(
+            translate(pattern).rpartition(")")[0].replace(".*", "[0-9]+") + ")"
+            for pattern in patterns
+        )
+
+    end = r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_./-])"
+    omitted = alternatives(OMITTED_NOTE_PATTERNS)
+    kept = alternatives(KEPT_NOTE_PATTERNS)
+    return re.compile(rf"(?<![A-Za-z0-9_.-])(?!(?:{kept}){end})(?:{omitted}){end}")
 
 
 def excluded_modules() -> tuple[str, ...]:

@@ -5,11 +5,12 @@ import sys
 import unittest
 from itertools import product
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
 from test_host_import_boundary import absolute_targets
 
 from gideon.turn import notice
+from gideon.turn.hold import CHECKS
 from gideon.turn.scope import SearchedCorpus
 
 
@@ -83,6 +84,23 @@ class TurnNotice(unittest.TestCase):
                 )
                 self.assertEqual(text, "\n\n".join(paragraphs))
                 self._assert_notice_constraints(text)
+                parts = notice.closing_parts(
+                    SearchedCorpus(courts, "2099-09-07"), labels,
+                    checked_text=checked, support_level=support_level, closing_sentence=choice,
+                )
+                kinds = ("reach", "footer") if checked else ("reach",) if searched else ()
+                if checked and support_level == "thin":
+                    kinds = ("thin_support", *kinds)
+                self.assertEqual(tuple(part.kind for part in parts), kinds)
+                self.assertEqual(tuple(part.text for part in parts), tuple(filter(None, paragraphs)))
+                for part in parts:
+                    self.assertEqual(part.counts, ())
+                    self.assertNotIn(part.text, repr(part))
+                refusal = "Fictitious refusal."
+                self.assertEqual(notice.closing_parts(
+                    SearchedCorpus(courts, "2099-09-07"), labels, checked_text=checked, support_level=support_level,
+                    closing_sentence=choice, refusal=refusal,
+                ), (notice.ClosingPart("refusal", refusal), *parts))
 
     def test_abstention_and_empty_result_paragraphs_with_and_without_searched_courts(self) -> None:
         names = ("Northern Court of Example", "Southern Court of Example")
@@ -105,6 +123,77 @@ class TurnNotice(unittest.TestCase):
                         text = render(SearchedCorpus(courts, "2099-09-07"), named)
                         self.assertEqual(text, "\n\n".join((opening, *search_paragraphs, *warnings, closing)))
                         self._assert_notice_constraints(text)
+
+    def test_every_gate_failure_maps_to_a_removal_reason(self) -> None:
+        expected: dict[str, str | dict[str, str]] = {
+            "analysis_rule": {
+                "citation": "cited_without_passage", "case": "case_without_passage",
+                "figure": "figure_without_passage", "quotation": "quote_without_passage",
+            },
+            "tag_resolution": "source_not_found", "quote_verbatim": "quote_not_in_passage",
+            "user_fact": "detail_not_in_question", "free_citation": "citation_written_out",
+            "nested_citation": "case_only_mentioned", "details": "figure_not_in_passage",
+        }
+        self.assertEqual({check.id for check in CHECKS}, expected.keys())
+        mapped = set()
+        for check in CHECKS:
+            self.assertTrue(check.reasons)
+            for reason in check.reasons:
+                with self.subTest(check=check.id, reason=reason):
+                    words = expected[check.id]
+                    word = notice.removal_reason(check.id, reason)
+                    self.assertEqual(word, words[reason] if isinstance(words, dict) else words)
+                    mapped.add(word)
+        self.assertEqual(mapped, set(get_args(notice.RemovalReason)))
+        for check_id, reason in (("fictitious_check", "figure"), ("analysis_rule", "fictitious_reason")):
+            with self.subTest(check=check_id, reason=reason), self.assertRaisesRegex(ValueError, "^unknown removal reason$"):
+                notice.removal_reason(check_id, reason)
+
+    def test_removal_line_frames_and_reason_order(self) -> None:
+        wordings: tuple[tuple[notice.RemovalReason, str], ...] = (
+            ("cited_without_passage", "cited a case without pointing to a passage it found"),
+            ("case_without_passage", "named a case without pointing to a passage it found"),
+            ("figure_without_passage", "gave a date or number without pointing to a passage it found"),
+            ("quote_without_passage", "quoted words without pointing to the passage they came from"),
+            ("source_not_found", "pointed to a source Legal did not find"),
+            ("quote_not_in_passage", "quoted words that are not in the passage it cited"),
+            ("detail_not_in_question", "stated a detail that is not in your question"),
+            ("citation_written_out", "wrote out a citation itself instead of pointing to a passage"),
+            ("case_only_mentioned", "named a case that the cited opinion only mentions"),
+            ("figure_not_in_passage", "gave a date or number that is not in the passage it cited"),
+        )
+        words = tuple(word for word, _ in wordings)
+        self.assertEqual(get_args(notice.RemovalReason), words)
+        corpus = SearchedCorpus((), "2099-09-07")
+        for word, phrase in wordings:
+            for count, expected in (
+                (1, f"Legal removed one of its own sentences because it {phrase}."),
+                (2, f"Legal removed 2 of its own sentences because each {phrase}."),
+            ):
+                with self.subTest(reason=word, count=count):
+                    (part,) = notice.closing_parts(corpus, (), checked_text=False, support_level="thin", removal_reasons=(word,) * count)
+                    self.assertEqual(part, notice.ClosingPart("removals", expected, ((word, count),)))
+                    self._assert_notice_constraints(part.text)
+        reasons = (words[-1], *reversed(words))
+        (part,) = notice.closing_parts(corpus, (), checked_text=False, support_level="ok", removal_reasons=reasons)
+        counts = tuple((word, 2 if word == words[-1] else 1) for word in words)
+        entries = "; ".join(f"{count} {phrase}" for (_, count), (_, phrase) in zip(counts, wordings, strict=True))
+        self.assertEqual(part, notice.ClosingPart("removals", f"Legal removed {len(reasons)} of its own sentences: {entries}.", counts))
+        self._assert_notice_constraints(part.text)
+
+    def test_cut_short_line_and_all_parts_in_order(self) -> None:
+        corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
+        parts = notice.closing_parts(
+            corpus, ("corpus-2099-09-30",), checked_text=True, support_level="thin",
+            refusal="Fictitious refusal.", truncated=True, removal_reasons=("source_not_found",),
+        )
+        self.assertEqual(tuple(part.kind for part in parts), ("refusal", "thin_support", "cut_short", "removals", "reach", "footer"))
+        text = parts[2].text
+        self.assertEqual(text, "This answer reached Legal's length limit and was cut short. A narrower question may get a complete answer.")
+        self._assert_notice_constraints(text)
+        self.assertEqual(notice.closing_parts(
+            SearchedCorpus((), "2099-09-07"), (), checked_text=False, support_level="thin", truncated=True,
+        ), (parts[2],))
 
     def test_search_unavailable(self) -> None:
         self.assertEqual(notice.SEARCH_UNAVAILABLE, "Legal's search is unavailable right now. Try again later.")

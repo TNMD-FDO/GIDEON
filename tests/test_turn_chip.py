@@ -36,10 +36,11 @@ class SourceChips(unittest.TestCase):
 
     def setUp(self) -> None:
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        self.examples = fixture["examples"]
         self.citation_hits: list[citation.CitationHit] = []
         self.passages: list[Passage] = []
         self.hits: list[FinalHit] = []
-        for number, example in enumerate(fixture["examples"].values(), 1):
+        for number, example in enumerate(self.examples.values(), 1):
             facts = fixture["defaults"] | example["hit"]
             chunk_id = f"{facts['chunk_id']}-{number}"
             citation_hit = _citation_hit(facts | {"number": number, "chunk_id": chunk_id})
@@ -62,19 +63,37 @@ class SourceChips(unittest.TestCase):
                 self.assertEqual(chip.render_name(hit), expected)
 
     def test_chips_carry_names_full_citations_passage_text_and_wire_payloads(self) -> None:
+        expected_parts = json.loads(FIXTURE.with_name("citation-pieces.json").read_text(encoding="utf-8"))
         chips = chip.build_chips(self.hits, self.passages, self.citation_hits, research.RESEARCH_CONFIG)
-        for source, hit, passage, citation_hit in zip(
-            chips, self.hits, self.passages, self.citation_hits, strict=True,
+        self.assertEqual({source.risk_state for source in chips}, {"negative", "caution", None})
+        for name, source, hit, passage, citation_hit in zip(
+            self.examples, chips, self.hits, self.passages, self.citation_hits, strict=True,
         ):
-            with self.subTest(number=hit.number):
+            with self.subTest(name=name):
                 self.assertEqual(source.name, chip.render_name(citation_hit))
                 self.assertEqual(source.citation, citation.render_citation(citation_hit))
-                if citation_hit.risk is not None:
-                    self.assertIn(citation.render_risk(citation_hit.risk), source.citation)
+                parts = citation.build_citation_parts(citation_hit)
+                expected = expected_parts[name]
+                self.assertEqual(source.bare_citation, parts.bare)
+                self.assertEqual(source.badge_keys, parts.badge_keys)
+                self.assertEqual(source.badge_keys, tuple(expected["badge_keys"]))
+                example = self.examples[name]
+                if expected["form"] == "full" and "mention" not in example:
+                    self.assertEqual(source.bare_citation, expected["bare"])
+                risk = citation_hit.risk
+                if risk is None:
+                    self.assertIsNone(source.risk_state)
+                    self.assertIsNone(source.risk_parenthetical)
+                else:
+                    parenthetical = citation.render_risk(risk)
+                    self.assertEqual((source.risk_state, source.risk_parenthetical), (risk.state, parenthetical))
+                    self.assertIn(parenthetical, source.citation)
+                    self.assertNotIn(parenthetical, repr(source))
                 self.assertEqual(source.document, passage.text)
                 self.assertEqual(source.payload, hit.to_wire() | {"section_type": passage.section_type})
                 self.assertNotIn(source.name, repr(source))
                 self.assertNotIn(source.citation, repr(source))
+                self.assertNotIn(source.bare_citation, repr(source))
                 self.assertNotIn(repr(source.document)[1:-1], repr(source))
 
     def test_unsupported_chip_document_raises(self) -> None:

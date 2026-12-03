@@ -1,4 +1,4 @@
-"""Read opinion headers and footnote labels for a turn from the corpus record."""
+"""Read opinion headers and section attribution for a turn from the corpus record."""
 
 import asyncio
 from collections.abc import Iterable, Mapping, Sequence
@@ -11,17 +11,21 @@ import anyio
 from psycopg import AsyncConnection, AsyncCursor, DataError, Error
 
 from gideon.api.settings import RecordCoordinates
+from gideon.turn.citation import NAMED_SECTIONS
 from gideon.turn.generation import Connect
 from gideon.turn.states import State, TurnFailure
 from gideon.turn.tier import PRECEDENTIAL_VALUES
 
 # exempt: a starting bound, corrected by the opinions timing.
 OPINIONS_TIMEOUT_SECONDS: Final = 2.0
+# Keep this vocabulary in step with gideon.worker.sections.TYPED_BY.
+TYPED_BY: Final = ("row", "flag", "element", "line", "markup", "none")
+SECTION_READ_TYPES: Final = frozenset({"footnote", *NAMED_SECTIONS})
 _OPINIONS_SQL: Final = (
-    "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, reporter_cites, cluster_id "
-    "FROM public.opinions WHERE doc_id = ANY(%s)"
+    "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, "
+    "reporter_cites, cluster_id, author FROM public.opinions WHERE doc_id = ANY(%s)"
 )
-_FOOTNOTES_SQL: Final = "SELECT section_id, label FROM public.sections WHERE section_id = ANY(%s)"
+_SECTIONS_SQL: Final = "SELECT section_id, label, typed_by FROM public.sections WHERE section_id = ANY(%s)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,22 +40,31 @@ class OpinionHeader:
     reporter_cites: tuple[str, ...] = field(repr=False)
     decided_date: date | None = field(repr=False)
     cluster_id: int
+    author: str | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
 class EvidenceRecord:
-    """The turn's headers by document id and footnote labels by section id."""
+    """The turn's headers by document id and attribution facts by section id."""
 
     headers: Mapping[str, OpinionHeader]
     footnote_labels: Mapping[str, str | None] = field(repr=False)
+    typed_by: Mapping[str, str]
+
+    def section_author(self, doc_id: str, section_id: str, section_type: str) -> str | None:
+        """Return the opinion author for a separate writing typed by its own row."""
+
+        if section_type in NAMED_SECTIONS and self.typed_by.get(section_id) == "row":
+            return self.headers[doc_id].author
+        return None
 
 
 def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, OpinionHeader]:
     headers: dict[str, OpinionHeader] = {}
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 9:
+        if not isinstance(row, tuple) or len(row) != 10:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-        doc_id, case_name, court_id, decided_date, approximate, docket, precedential, reporter_cites, cluster_id = row
+        doc_id, case_name, court_id, decided_date, approximate, docket, precedential, reporter_cites, cluster_id, author = row
         if not (
             isinstance(doc_id, str) and doc_id in requested and doc_id not in headers
             and (case_name is None or isinstance(case_name, str))
@@ -63,33 +76,40 @@ def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[st
             and isinstance(reporter_cites, list)
             and all(isinstance(cite, str) and cite.strip() for cite in reporter_cites)
             and type(cluster_id) is int
+            and (author is None or isinstance(author, str))
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
         headers[doc_id] = OpinionHeader(
             case_name=case_name or None, court_id=court_id, year=None if approximate else decided_date.year,
             docket=docket, precedential=precedential, reporter_cites=tuple(reporter_cites),
             decided_date=None if approximate else decided_date, cluster_id=cluster_id,
+            author=author if author and author.strip() else None,
         )
     if headers.keys() != requested:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
     return headers
 
 
-def _footnote_labels(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, str | None]:
+def _sections(
+    rows: Sequence[tuple[object, ...]], requested: set[str],
+) -> tuple[dict[str, str | None], dict[str, str]]:
     labels: dict[str, str | None] = {}
+    typed_by: dict[str, str] = {}
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 2:
+        if not isinstance(row, tuple) or len(row) != 3:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-        section_id, label = row
+        section_id, label, source = row
         if not (
             isinstance(section_id, str) and section_id in requested and section_id not in labels
             and (label is None or isinstance(label, str))
+            and isinstance(source, str) and source in TYPED_BY
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
         labels[section_id] = label
+        typed_by[section_id] = source
     if labels.keys() != requested:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-    return labels
+    return labels, typed_by
 
 
 async def _fetch_rows(cursor: AsyncCursor[tuple[object, ...]]) -> list[tuple[object, ...]]:
@@ -100,13 +120,13 @@ async def _fetch_rows(cursor: AsyncCursor[tuple[object, ...]]) -> list[tuple[obj
 
 
 async def read_opinions(
-    record: RecordCoordinates, doc_ids: Iterable[str], footnote_section_ids: Iterable[str],
+    record: RecordCoordinates, doc_ids: Iterable[str], section_ids: Iterable[str],
     *, connect: Connect = AsyncConnection.connect, timeout: float = OPINIONS_TIMEOUT_SECONDS,
 ) -> EvidenceRecord:
-    """Read the distinct documents and footnotes under one deadline for connect and read."""
+    """Read the distinct opinions and sections under one deadline for connect and read."""
 
     ids = list(dict.fromkeys(doc_ids))
-    section_ids = list(dict.fromkeys(footnote_section_ids))
+    distinct_section_ids = list(dict.fromkeys(section_ids))
     connection: AsyncConnection[tuple[object, ...]] | None = None
 
     async def read_rows() -> EvidenceRecord:
@@ -119,13 +139,14 @@ async def read_opinions(
             user=record.role, password=password, autocommit=True,
         )
         labels: dict[str, str | None] = {}
+        typed_by: dict[str, str] = {}
         async with connection.cursor() as cursor:
             await cursor.execute(_OPINIONS_SQL, (ids,))
             headers = _headers(await _fetch_rows(cursor), set(ids))
-            if section_ids:
-                await cursor.execute(_FOOTNOTES_SQL, (section_ids,))
-                labels = _footnote_labels(await _fetch_rows(cursor), set(section_ids))
-        return EvidenceRecord(MappingProxyType(headers), MappingProxyType(labels))
+            if distinct_section_ids:
+                await cursor.execute(_SECTIONS_SQL, (distinct_section_ids,))
+                labels, typed_by = _sections(await _fetch_rows(cursor), set(distinct_section_ids))
+        return EvidenceRecord(MappingProxyType(headers), MappingProxyType(labels), MappingProxyType(typed_by))
 
     task = asyncio.create_task(read_rows())
     try:

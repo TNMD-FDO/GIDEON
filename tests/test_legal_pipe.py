@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import httpx
 from test_turn_endpoint import replay_recorded_turns
+from test_turn_events import MALFORMED_CLOSING_PARTS
 
 from gideon.api.upstream import (
     UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS,
@@ -299,16 +300,8 @@ class Marking(unittest.TestCase):
         self.assertEqual(PIPE._marked_text({"text": "", "sentences": [{
             "start": 0, "end": 0, "kind": "source_claim", "shown": "sentence", "details": [],
             "citations": [{"offset": 0, "passage": 1, "before": "", "text": displayed}],
-            "quotations": [],
+            "quotations": [], "reason": None,
         }]}), displayed)
-
-    def test_recorded_turns_marked_text_matches_the_original_page_text(self) -> None:
-        for record, emitted in replay_recorded_turns():
-            with self.subTest(cases=record["cases"]):
-                self.assertEqual(
-                    [(kind, PIPE._marked_text(data)) for kind, data in emitted if kind in {"text", "answer"}],
-                    [(event["kind"], event["marked_text"]) for event in record["events"]],
-                )
 
 
 class FakeStream(httpx.AsyncByteStream):
@@ -372,7 +365,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         final = first.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE) + second
         span: events.SentencePayload = {
             "start": 0, "end": len(second.rstrip()), "kind": "analysis", "shown": "sentence", "details": (),
-            "citations": [], "quotations": [],
+            "citations": [], "quotations": [], "reason": None,
         }
         second_start = len(final) - len(second)
         final_span: events.SentencePayload = {**span, "start": second_start, "end": second_start + span["end"]}
@@ -418,6 +411,55 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(timeout["read"], PIPE._SILENCE_SECONDS)
         self.assertGreater(timeout["read"], UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS)
 
+    async def test_passage_risk_fields_leave_source_emission_unchanged(self) -> None:
+        parenthetical = "(fictitious treatment)"
+        passage = {
+            "number": 1, "chunk_id": "fictitious-chunk", "pool_rank": 2,
+            "name": "Fictitious Quay [1]", "citation": f"Fictitious Quay {parenthetical} [1]",
+            "document": "Fictitious court text.", "payload": {"section_type": "majority"},
+        }
+        answer = "Fictitious answer."
+        terminal = events.answer(answer, "complete", {})
+        risk_fields: tuple[dict[str, object], ...] = (
+            {},
+            {"risk_state": None, "risk_parenthetical": None},
+            {"risk_state": "negative", "risk_parenthetical": parenthetical},
+            {"risk_state": "caution", "risk_parenthetical": parenthetical},
+        )
+        for fields in risk_fields:
+            with self.subTest(fields=fields):
+                self.emitted.clear()
+                self.assertEqual(await self.invoke(events.encode("passage", passage | fields), terminal), [answer])
+                self.assertEqual(self.emitted, [{"type": "source", "data": {
+                    "source": {"name": passage["name"]},
+                    "document": [f"{passage['citation']}\n\n{passage['document']}"],
+                    "metadata": [{"section_type": "majority", "source": passage["chunk_id"]}],
+                }}])
+
+    async def test_malformed_passage_risk_fields_fail_closed(self) -> None:
+        passage = {
+            "number": 1, "chunk_id": "fictitious-chunk", "pool_rank": 2, "payload": {},
+            "name": "Fictitious Quay [1]", "citation": "Fictitious Quay [1]", "document": "Fictitious court text.",
+        }
+        parenthetical = "(fictitious treatment)"
+        cases = (
+            {"risk_state": "fictitious signal", "risk_parenthetical": parenthetical},
+            {"risk_state": True, "risk_parenthetical": parenthetical},
+            {"risk_state": "negative", "risk_parenthetical": {}},
+            {"risk_state": "caution", "risk_parenthetical": False},
+            {"risk_state": "negative", "risk_parenthetical": None},
+            {"risk_state": None, "risk_parenthetical": parenthetical},
+            {"risk_state": "caution"},
+            {"risk_parenthetical": parenthetical},
+        )
+        for fields in cases:
+            with self.subTest(fields=fields):
+                self.assertEqual(await self.invoke(
+                    events.encode("passage", passage | fields), AssertionError("Malformed risk must stop the read."),
+                ), [error(PIPE._STREAM_ERROR)])
+                self.assertEqual(self.emitted, [])
+                self.assertTrue(self.stream.closed)
+
     async def test_code_point_offsets_mark_two_details_and_keep_the_label_outside(self) -> None:
         source = "Fictitious 🦉 “quotation”."
         citation = "Fictitious Quay [1]"
@@ -431,17 +473,20 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         spans: list[events.SentencePayload] = [
             {
                 "start": 2, "end": 2 + len(source), "kind": "source_claim", "shown": "sentence", "details": (),
-                "citations": [{"offset": 2 + len(source) - 1, "passage": 1, "before": " ", "text": citation}],
-                "quotations": [{"start": 2 + source.index("“"), "end": 2 + source.index("”") + 1, "whole": False}],
+                "citations": [{
+                    "offset": 2 + len(source) - 1, "passage": 1, "before": " ", "text": citation,
+                    "form": "full", "bare_text": "Fictitious Quay", "unpinciteable_line": None,
+                }],
+                "quotations": [{"start": 2 + source.index("“"), "end": 2 + source.index("”") + 1, "whole": False}], "reason": None,
             },
             {
                 "start": analysis_start, "end": analysis_start + len(analysis), "kind": "analysis",
-                "shown": "sentence", "details": (), "citations": [], "quotations": [],
+                "shown": "sentence", "details": (), "citations": [], "quotations": [], "reason": None,
             },
             {
                 "start": fact_start, "end": fact_start + len(fact), "kind": "user_fact", "shown": "sentence",
                 "details": ((fact_start, fact_start + len(first_detail)), (second_start, second_start + len(second_detail))),
-                "citations": [], "quotations": [],
+                "citations": [], "quotations": [], "reason": None,
             },
         ]
         expected = (
@@ -465,7 +510,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         )
         span: events.SentencePayload = {
             "start": 0, "end": len(fact), "kind": "user_fact", "shown": "sentence", "details": details,
-            "citations": [], "quotations": [],
+            "citations": [], "quotations": [], "reason": None,
         }
         expected = f'{notice.ANALYSIS_LABEL} They ask "<u>922(g) conviction" ever,</u> as asked.'
         self.assertEqual(await self.invoke(events.answer(fact, "complete", {}, sentences=[span])), [expected])
@@ -502,6 +547,10 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             "detail after its sentence": [span | {"details": [[2, len(text)]]}],
             "detail past the text": [span | {"details": [[2, len(text) + 1]]}],
             "malformed hidden detail": [span | {"shown": "removed", "details": [[2, False]]}],
+            "reason on a shown sentence": [span | {"reason": "fictitious"}],
+            "reason on a placeholder": [span | {"shown": "placeholder", "reason": "fictitious"}],
+            "null reason on a removed sentence": [span | {"shown": "removed", "reason": None}],
+            "non-string reason on a removed sentence": [span | {"shown": "removed", "reason": 1}],
         }
         citation = {"offset": 2, "passage": 1, "before": " ", "text": "Fictitious Quay [1]"}
         quotation = {"start": 2, "end": 10, "whole": True}
@@ -536,12 +585,77 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(self.emitted, [])
                         self.assertTrue(self.stream.closed)
 
+    async def test_recorded_turns_marked_text_matches_the_original_page_text(self) -> None:
+        turns = await asyncio.to_thread(lambda: list(replay_recorded_turns()))
+        for record, emitted in turns:
+            with self.subTest(cases=record["cases"]):
+                displayed = []
+                for kind, data in emitted:
+                    if kind == "text":
+                        displayed.append((kind, PIPE._marked_text(data)))
+                    elif kind == "answer":
+                        displayed.append((kind, await self.invoke(events.encode("answer", data), streamed=False)))
+                self.assertEqual(displayed, [(event["kind"], event["marked_text"]) for event in record["events"]])
+
+    async def test_answer_composes_parts_and_uses_wire_content_for_the_refusal_separator(self) -> None:
+        refusal = "Fictitious refusal."
+        parts: list[dict[str, object]] = [
+            {"kind": "refusal", "text": refusal},
+            {"kind": "thin_support", "text": "Fictitious support."},
+            {"kind": "cut_short", "text": "Fictitious truncation."},
+            {"kind": "removals", "text": "Fictitious removal.", "reasons": [{"reason": "fictitious", "count": 1}]},
+            {"kind": "reach", "text": "Fictitious reach."},
+            {"kind": "fictitious_new_part", "text": "Fictitious extra."},
+            {"kind": "footer", "text": "Fictitious footer."},
+        ]
+        closing = f"{refusal}\n\nFictitious support.\n\nFictitious reach.\n\nFictitious footer."
+        span = {"start": 0, "end": 0, "kind": "source_claim", "shown": "sentence", "details": []}
+        cited = span | {"citations": [{"offset": 0, "passage": 1, "before": "", "text": "Fictitious Quay [1]"}]}
+        whitespace = span | {"kind": "analysis", "end": 2}
+        for text, sentences, prefix in (
+            ("", [], ""),
+            ("Fictitious answer.", [], "Fictitious answer.\n\n"),
+            (" \t", [whitespace], f"{notice.ANALYSIS_LABEL}  \t"),
+            ("", [cited], "Fictitious Quay [1]\n\n"),
+        ):
+            with self.subTest(text=text, sentences=sentences):
+                frame = events.encode("answer", {"text": text, "sentences": sentences, "parts": parts})
+                self.assertEqual(await self.invoke(frame), [prefix + closing])
+
+    async def test_malformed_closing_parts_fail_closed(self) -> None:
+        removal = {"kind": "removals", "text": "Fictitious removals."}
+        reason = {"reason": "fictitious", "count": 1}
+        malformed_reasons: tuple[object, ...] = (
+            None, {}, [False], [{}], [{"reason": "fictitious"}], [{"count": 1}], [reason | {"reason": False}],
+            *([reason | {"count": count}] for count in (False, 0, -1, 1.0, "1")),
+        )
+        for index, parts in enumerate((
+            *MALFORMED_CLOSING_PARTS, [removal], *([removal | {"reasons": reasons}] for reasons in malformed_reasons),
+        )):
+            frame = events.encode("answer", {"text": "Fictitious answer.", "sentences": [], "parts": parts})
+            for streamed in (True, False):
+                with self.subTest(case=index, streamed=streamed):
+                    expected = error(PIPE._STREAM_ERROR)
+                    self.assertEqual(await self.invoke(frame, streamed=streamed), [expected] if streamed else expected)
+                    self.assertEqual(self.emitted, [])
+                    self.assertTrue(self.stream.closed)
+
+    async def test_removed_span_with_a_reason_keeps_its_text(self) -> None:
+        text = notice.REMOVAL_NOTICE
+        span = {"start": 0, "end": len(text), "kind": "source_claim", "shown": "removed", "details": []}
+        for fields in (span, span | {"reason": "fictitious"}):
+            with self.subTest(reason=fields.get("reason")):
+                self.emitted.clear()
+                body = {"text": text, "sentences": [fields]}
+                self.assertEqual(await self.invoke(events.encode("text", body), events.encode("answer", body)), [text])
+                self.assertEqual(self.emitted, [{"type": "message", "data": {"content": text}}])
+
     async def test_marked_answer_round_trips_as_history_with_label_and_without_underline(self) -> None:
         detail = "Fictitious hat"
         text = f"{detail} was blue."
         span: events.SentencePayload = {
             "start": 0, "end": len(text), "kind": "user_fact", "shown": "sentence", "details": ((0, len(detail)),),
-            "citations": [], "quotations": [],
+            "citations": [], "quotations": [], "reason": None,
         }
         marked, = await self.invoke(events.answer(text, "complete", {}, sentences=[span]))
         self.assertEqual(marked, f"{notice.ANALYSIS_LABEL} <u>{detail}</u> was blue.")

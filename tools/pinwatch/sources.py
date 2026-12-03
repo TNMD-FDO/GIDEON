@@ -20,14 +20,6 @@ class GithubRelease:
 
 
 @dataclass(frozen=True, slots=True)
-class GithubCommit:
-    """The full sha and committer timestamp of a GitHub branch head."""
-
-    sha: str
-    date: str
-
-
-@dataclass(frozen=True, slots=True)
 class CloudImage:
     """A dated Ubuntu cloud image and its published checksum."""
 
@@ -215,43 +207,6 @@ def github_latest_release(
     if not isinstance(release_body, str):
         raise FetchError(url, "release response has a non-text body")
     return GithubRelease(tag, release_body)
-
-
-def github_branch_head(
-    fetcher: Fetcher,
-    repository: str,
-    branch: str,
-    *,
-    token: str | None = None,
-) -> GithubCommit:
-    """Fetch and validate a GitHub branch's full head sha and commit date."""
-
-    url = f"https://api.github.com/repos/{repository}/commits/{branch}"
-    headers = {"Accept": "application/vnd.github+json"}
-    if token is None:
-        token = os.environ.get("GH_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    body = _text(url, fetcher.get(url, headers=headers))
-    try:
-        document = json.loads(body)
-    except json.JSONDecodeError:
-        raise FetchError(url, "response is not valid JSON") from None
-    if not isinstance(document, dict):
-        raise FetchError(url, "commit response is not an object")
-    sha = document.get("sha")
-    commit = document.get("commit")
-    if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
-        raise FetchError(url, "commit response has no valid 40-hex sha")
-    if not isinstance(commit, dict):
-        raise FetchError(url, "commit response has no commit object")
-    committer = commit.get("committer")
-    if not isinstance(committer, dict):
-        raise FetchError(url, "commit response has no committer object")
-    date = committer.get("date")
-    if not isinstance(date, str):
-        raise FetchError(url, "commit response has no text committer date")
-    return GithubCommit(sha, date)
 
 
 def runner_sha256(body: str) -> str | None:

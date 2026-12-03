@@ -281,12 +281,15 @@ class SourceCitationSpans(unittest.TestCase):
         )
         second = replace(
             first, number=2, case_name=None, court_form=None, decided_date=None, risk=None,
-            section_type="dissent", footnote_label="313", section_author="Judge Rowan 727",
+            section_type="dissent", footnote_label="313", section_author="Rowan",
         )
         third = replace(
             second, number=3, section_type="footnote", footnote_label="291 " + "x" * citation.FOOTNOTE_LABEL_LIMIT,
         )
-        evidence = freeform.build_citation_evidence((), read_user_details(""), hits=((first, ()), (second, ()), (third, ())))
+        fourth = replace(second, number=4, section_author="Judge Rowan 727")
+        evidence = freeform.build_citation_evidence(
+            (), read_user_details(""), hits=tuple((hit, ()) for hit in (first, second, third, fourth)),
+        )
 
         self.assertEqual(evidence.detail_evidence.passages, {})
         records = evidence.detail_evidence.records
@@ -295,10 +298,13 @@ class SourceCitationSpans(unittest.TestCase):
             *(NumberValue(Decimal(value)) for value in (417, 11, 268)),
         })
         self.assertEqual(records[1].names, {"fictitious beacon 417 v. quay", "11th cir."})
-        self.assertEqual(records[2].values, {NumberValue(Decimal(727))})
-        self.assertEqual(records[2].names, {"judge rowan 727"})
+        self.assertEqual(records[2].values, frozenset())
+        self.assertEqual(records[2].names, {"rowan"})
         self.assertEqual(records[3].values, frozenset())
         self.assertEqual(records[3].names, frozenset())
+        self.assertEqual(citation.shown_section_attribution(fourth), (None, None))
+        self.assertEqual(records[4].values, frozenset())
+        self.assertEqual(records[4].names, frozenset())
 
 
 try:

@@ -12,7 +12,7 @@ import yaml  # type: ignore[import-untyped]
 import gideon
 from gideon.host import images, lock, models, upgrade
 from gideon.host.sysio import Host, RealHost
-from tools.pinwatch import pins, pr, skills
+from tools.pinwatch import pins, pr
 
 _MINIMUM_VERSION = upgrade.Version.parse("0.2.0")
 _TAG = r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
@@ -108,7 +108,6 @@ def _current_records(
     images.ImageLock,
     lock.HostLock,
     models.ModelsLock,
-    skills.Provenance,
 ]:
     image_result = images.load_image_lock_text(_read(host, root, "images.lock"))
     host_result = lock.load_host_lock_text(_read(host, root, "host.lock"))
@@ -136,16 +135,11 @@ def _current_records(
         "host.lock": cast(Mapping[str, object], host_result.document),
         "models.lock": cast(Mapping[str, object], models_result.document),
     }
-    try:
-        provenance = skills.parse_provenance(_read(host, root, skills.PROVENANCE_PATH))
-    except skills.SkillsRecordError as error:
-        raise BumpedError(error.problem, error.fix) from None
     return (
         documents,
         image_result.lock,
         host_result.lock,
         models_result.lock,
-        provenance,
     )
 
 
@@ -286,13 +280,11 @@ def main(
             image_lock,
             host_lock,
             models_lock,
-            provenance,
         ) = _current_records(io, checkout)
         registry = pins.pin_registry(
             image_lock,
             host_lock,
             models_lock,
-            provenance=provenance,
         )
         old_documents = {
             relative: _old_document(io, checkout, since, relative)

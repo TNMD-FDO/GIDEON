@@ -15,7 +15,7 @@ from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
-CITATION_FORMAT: Final = 3
+CITATION_FORMAT: Final = 4
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -31,11 +31,14 @@ SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "order": "(order)",
     "unknown": "(section not identified)",
 })
-_NAMED_SECTIONS: Final[Mapping[str, str]] = MappingProxyType({
+NAMED_SECTIONS: Final[Mapping[str, str]] = MappingProxyType({
     "concurrence": "concurring",
     "dissent": "dissenting",
     "concurrence_dissent": "concurring in part and dissenting in part",
 })
+# exempt: a closed list of the title words the dump writes where a separate opinion's
+# author should be, read from the installed courts' values; a change moves CITATION_FORMAT.
+_AUTHOR_TITLE_WORDS: Final = frozenset({"justice", "judge", "chief", "court", "the", "mr"})
 STATUS_BADGES: Final[Mapping[str, str]] = MappingProxyType({
     "published": "",
     "unpublished": "[unpublished]",
@@ -107,6 +110,7 @@ _TAG_OPENING: Final = "[SRC:"
 _TAG_NUMBER: Final = re.compile(r"[1-9][0-9]*")
 
 RiskState = Literal["negative", "caution"]
+CitationForm = Literal["full", "short"]
 PinciteState = Literal["pinned", "ranged", "unpinciteable"]
 PinciteCause = Literal["no_reporter", "no_anchor", "unbound", "uncovered"]
 PinciteBasis = Literal["quotation", "passage"]
@@ -434,12 +438,22 @@ def _bounded_footnote_label(label: str | None) -> str | None:
     return label if label and len(label) <= FOOTNOTE_LABEL_LIMIT else None
 
 
+def single_name(value: str | None) -> str | None:
+    """Return a capitalized author name with letters and internal name punctuation."""
+
+    if not value or not value[0].isupper() or value.casefold() in _AUTHOR_TITLE_WORDS:
+        return None
+    if all(part.isalpha() for part in re.split(r"['’-]", value)) and any(char.islower() for char in value):
+        return value
+    return None
+
+
 def shown_section_attribution(hit: CitationHit) -> tuple[str | None, str | None]:
     """Return the footnote label and section author shown in the citation."""
 
     if hit.section_type == "footnote":
         return _bounded_footnote_label(hit.footnote_label), None
-    return None, hit.section_author if hit.section_type in _NAMED_SECTIONS else None
+    return None, single_name(hit.section_author) if hit.section_type in NAMED_SECTIONS else None
 
 
 def _section_label(hit: CitationHit) -> str:
@@ -450,7 +464,7 @@ def _section_label(hit: CitationHit) -> str:
     if hit.section_type == "footnote":
         return f"[fn {footnote}]" if footnote else "[fn]"
     if author:
-        return f"({author}, J., {_NAMED_SECTIONS[hit.section_type]})"
+        return f"({author}, J., {NAMED_SECTIONS[hit.section_type]})"
     return label
 
 
@@ -470,11 +484,41 @@ def _writes_unpinciteable_line(cite: str | None, short: bool, pincite: MentionPi
     return not short and cite is not None and pincite is not None and pincite.state == "unpinciteable"
 
 
-def render_citation(hit: CitationHit, *, short: bool = False, pincite: MentionPincite | None = None) -> str:
-    """Render one hit, with the caller choosing short form for a document already cited.
+@dataclass(frozen=True, slots=True)
+class CitationParts:
+    """A citation's rendered parts in display order."""
 
-    Supply a decision date only when exact. The Supreme Court's citation form is empty.
-    """
+    lead: str = field(repr=False)
+    line: str | None = field(repr=False)
+    risk: str | None = field(repr=False)
+    section: str = field(repr=False)
+    badges: Mapping[str, str] = field(repr=False)
+    marker: str = field(repr=False)
+
+    @property
+    def whole(self) -> str:
+        """Return the full display string with all rendered parts."""
+
+        parts = (self.lead, self.line, self.risk, self.section, *self.badges.values(), self.marker)
+        return " ".join(part for part in parts if part)
+
+    @property
+    def bare(self) -> str:
+        """Return the lead and section label."""
+
+        return " ".join(part for part in (self.lead, self.section) if part)
+
+    @property
+    def badge_keys(self) -> tuple[str, ...]:
+        """Return the badge keys in display order."""
+
+        return tuple(self.badges)
+
+
+def build_citation_parts(
+    hit: CitationHit, *, short: bool = False, pincite: MentionPincite | None = None,
+) -> CitationParts:
+    """Build the rendered parts for one hit and its optional mention pincite."""
 
     if hit.authority_tier in _RESERVED_TIERS:
         raise ValueError("reserved citation authority tier")
@@ -492,25 +536,35 @@ def render_citation(hit: CitationHit, *, short: bool = False, pincite: MentionPi
         reference = hit.docket if hit.docket.startswith(("No.", "Nos.")) else f"No. {hit.docket}"
 
     head = ", ".join(part for part in (name, reference) if part)
-    parts = [head]
+    lead = [head]
     if head and not short:
         decided = ""
         if day := hit.decided_date:
             decided = str(day.year) if cite else f"{_MONTHS[day.month - 1]} {day.day}, {day.year}"
         court_date = " ".join(part for part in (hit.court_form, decided) if part)
         if court_date:
-            parts.append(f"({court_date})")
+            lead.append(f"({court_date})")
         if hit.en_banc:
-            parts.append("(en banc)")
-    if _writes_unpinciteable_line(cite, short, pincite):
-        parts.append(UNPINCITEABLE_LINE)
-    if hit.risk is not None:
-        risk = render_risk(hit.risk)
-        if not short:
-            parts.append(risk)
+            lead.append("(en banc)")
+    line = UNPINCITEABLE_LINE if _writes_unpinciteable_line(cite, short, pincite) else None
+    risk = render_risk(hit.risk) if hit.risk is not None else None
+    return CitationParts(
+        lead=" ".join(lead),
+        line=line,
+        risk=None if short else risk,
+        section=_section_label(hit),
+        badges=MappingProxyType(badges),
+        marker=f"[{hit.number}]",
+    )
 
-    parts.extend((_section_label(hit), *badges.values(), f"[{hit.number}]"))
-    return " ".join(part for part in parts if part)
+
+def render_citation(hit: CitationHit, *, short: bool = False, pincite: MentionPincite | None = None) -> str:
+    """Render one hit, with the caller choosing short form for a document already cited.
+
+    Supply a decision date only when exact. The Supreme Court's citation form is empty.
+    """
+
+    return build_citation_parts(hit, short=short, pincite=pincite).whole
 
 
 TagFailureReason = Literal["outside_final_set", "malformed"]
@@ -709,6 +763,9 @@ class PlacedCitation:
     before: str = field(repr=False)
     text: str = field(repr=False)
     passage: int
+    form: CitationForm
+    bare_text: str = field(repr=False)
+    unpinciteable_line: str | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -768,8 +825,11 @@ class CitationRenderer:
                 offsets.extend(repeat(offset, len(pending) + len(piece.text)))
                 pincite = pincites[len(citations)] if pincites is not None else None
                 use = CitationUse(piece.hit, piece.hit.doc_id in self._mentioned, pincite)
-                rendered = render_citation(use.hit, short=use.short, pincite=use.pincite)
-                placed.append(PlacedCitation(offset, before, rendered, piece.hit.number))
+                parts = build_citation_parts(use.hit, short=use.short, pincite=use.pincite)
+                placed.append(PlacedCitation(
+                    offset, before, parts.whole, piece.hit.number,
+                    form="short" if use.short else "full", bare_text=parts.bare, unpinciteable_line=parts.line,
+                ))
                 citations.append(use)
                 self._record(use)
                 after_citation = True

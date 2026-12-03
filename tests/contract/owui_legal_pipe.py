@@ -45,15 +45,24 @@ _REPAIR = "Verifying 1 sentence against the passages"
 _ANALYSIS = "That may explain the delay."
 _DETAIL = "blue hat"
 _FACT = f"The log mentioned a {_DETAIL}."
+_RISK_PARENTHETICAL = "(overruled by Fictitious Quay, 2099)"
 _PASSAGES = (
-    ("fictitious-chunk-a", "Fictitious Source [1]", "Fictitious Opinion A [1]", "A blue hat appeared in the log."),
+    ("fictitious-chunk-a", "Fictitious Source [1]", f"Fictitious Opinion A {_RISK_PARENTHETICAL} [1]", "A blue hat appeared in the log."),
     ("fictitious-chunk-b", "Fictitious Source [2]", "Fictitious Opinion B [2]", "The filing was delayed."),
 )
 _PASSAGE_PAYLOAD = {"section_type": "opinion"}
 _PREVIEW = f"{_ANALYSIS} {notice.VERIFYING_PLACEHOLDER}\n\n"
 _SUPPORTED = "The log is quoted in"
-_FINAL = f"{_ANALYSIS} {_SUPPORTED}.\n\n{_FACT}"
-_MARKED_HISTORY = f"{notice.ANALYSIS_LABEL} {_ANALYSIS} {_SUPPORTED} {_PASSAGES[0][2]}.\n\n{notice.ANALYSIS_LABEL} {_FACT}"
+_REMOVAL_REASON = "source_not_found"
+_CUT_SHORT = "Fictitious length-limit notice."
+_REMOVALS = "Fictitious removal summary."
+_REACH = "Searched the fictitious court records."
+_FOOTER = "Fictitious citation footer."
+_FINAL = f"{_ANALYSIS} {_SUPPORTED}. {notice.REMOVAL_NOTICE}\n\n{_FACT}"
+_MARKED_HISTORY = (
+    f"{notice.ANALYSIS_LABEL} {_ANALYSIS} {_SUPPORTED} {_PASSAGES[0][2]}. {notice.REMOVAL_NOTICE}\n\n"
+    f"{notice.ANALYSIS_LABEL} {_FACT}\n\n{_REACH}\n\n{_FOOTER}"
+)
 _MARKED_FINAL = _MARKED_HISTORY.replace(_DETAIL, f"<u>{_DETAIL}</u>")
 
 
@@ -211,34 +220,52 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         passages = b"".join(
             events.passage(
                 number, chunk, number, name=name, citation=citation, document=document, payload=_PASSAGE_PAYLOAD,
+                risk_state="negative" if number == 1 else None, risk_parenthetical=_RISK_PARENTHETICAL if number == 1 else None,
             )
             for number, (chunk, name, citation, document) in enumerate(_PASSAGES, 1)
         )
         analysis: events.SentencePayload = {
             "start": 0, "end": len(_ANALYSIS), "kind": "analysis", "shown": "sentence", "details": (),
-            "citations": [], "quotations": [],
+            "citations": [], "quotations": [], "reason": None,
         }
         placeholder: events.SentencePayload = {
             "start": len(_ANALYSIS) + 1, "end": len(_PREVIEW.rstrip("\n")),
-            "kind": "source_claim", "shown": "placeholder", "details": (), "citations": [], "quotations": [],
+            "kind": "source_claim", "shown": "placeholder", "details": (), "citations": [], "quotations": [], "reason": None,
         }
         claim_start = _FINAL.index(_SUPPORTED)
         citation_offset = claim_start + len(_SUPPORTED)
         supported: events.SentencePayload = {
             "start": claim_start, "end": citation_offset + 1,
             "kind": "source_claim", "shown": "sentence", "details": (),
-            "citations": [{"offset": citation_offset, "passage": 1, "before": " ", "text": _PASSAGES[0][2]}],
-            "quotations": [],
+            "citations": [{
+                "offset": citation_offset, "passage": 1, "before": " ", "text": _PASSAGES[0][2],
+                "form": "full", "bare_text": "Fictitious Opinion A", "unpinciteable_line": None,
+            }],
+            "quotations": [], "reason": None,
+        }
+        removal_start = _FINAL.index(notice.REMOVAL_NOTICE)
+        removed: events.SentencePayload = {
+            "start": removal_start, "end": removal_start + len(notice.REMOVAL_NOTICE),
+            "kind": "source_claim", "shown": "removed", "details": (),
+            "citations": [], "quotations": [], "reason": _REMOVAL_REASON,
         }
         detail = _FINAL.index(_DETAIL)
         fact: events.SentencePayload = {
             "start": _FINAL.index(_FACT), "end": len(_FINAL), "kind": "user_fact", "shown": "sentence",
-            "details": ((detail, detail + len(_DETAIL)),), "citations": [], "quotations": [],
+            "details": ((detail, detail + len(_DETAIL)),), "citations": [], "quotations": [], "reason": None,
         }
+        terminal = events.answer(
+            _FINAL, "truncated", {}, sentences=[analysis, supported, removed, fact], parts=(
+                {"kind": "cut_short", "text": _CUT_SHORT},
+                {"kind": "removals", "text": _REMOVALS, "reasons": [{"reason": _REMOVAL_REASON, "count": 1}]},
+                {"kind": "reach", "text": _REACH},
+                {"kind": "footer", "text": _FOOTER},
+            ),
+        )
         return self._play(
             _Group(passages + events.phase("retrieve", {}, line=_RETRIEVE), "statusHistory"),
             _Group(events.phase("generate", 1, line=_GENERATE) + events.text(_PREVIEW, [analysis, placeholder]), "content"),
-            _Group(events.phase("repair", 1, line=_REPAIR) + events.answer(_FINAL, "complete", {}, sentences=[analysis, supported, fact])),
+            _Group(events.phase("repair", 1, line=_REPAIR) + terminal),
         )
 
     def _assert_answer(self, turn: _Turn, text: str) -> None:
@@ -298,6 +325,8 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         content = turn.assistant["content"]
         assert isinstance(content, str)
         self.assertNotIn(notice.VERIFYING_PLACEHOLDER, content)
+        self.assertNotIn(_CUT_SHORT, content)
+        self.assertNotIn(_REMOVALS, content)
 
     def test_caller_headers_and_message_id_match_the_signed_in_admin(self) -> None:
         turn = self._research_turn()

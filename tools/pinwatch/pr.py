@@ -11,23 +11,20 @@ from typing import Literal, cast
 from gideon.host import models
 from gideon.host.images import DIGEST, parse_image_lock
 from gideon.host.sysio import Host
-from tools.pinwatch import skills
 from tools.pinwatch.notes import NoteBinding
 from tools.pinwatch.paths import (
     APP_SETUP_RUNBOOK_PATH,
     CI_RUNNER_RUNBOOK_PATH,
-    PROVENANCE_PATH,
     RESEARCH_NOTES_PATH,
 )
 from tools.pinwatch.pins import Bump
 
 WITHDRAWN_PREFIX = "[withdrawn] "
 PRODUCT_LOCKS = frozenset(("images.lock", "host.lock", "models.lock"))
-SKILL_RECORDS = frozenset((skills.PROVENANCE_PATH,))
 # The byte-stable render fixtures are a function of all three product locks (the compose
 # image references and the manifest's host_lock_sha256 and models_lock_sha256), so a
 # bump branch on one of those carries them regenerated — otherwise every bump PR
-# would fail test_render. A skill record feeds no fixture.
+# would fail test_render.
 REGENERATE_FIXTURES = "tests/regenerate_render_fixtures.py"
 FIXTURES_DIR = "tests/fixtures/render"
 _AUTH_FIX = (
@@ -239,8 +236,6 @@ def version_token(key_path: str, value: str) -> str | None:
         key_path == "gh_runner.version"
         or key_path.startswith("minimums.")
         or key_path == "driver.branch"
-        or (key_path.startswith("skills.") and key_path.endswith(".ref"))
-        or key_path == "matt-pocock.commit"
         or key_path == "acceptance_vm_image.url"
         or ".build_args." in key_path
     ):
@@ -309,16 +304,7 @@ def body_for(
                 "",
             )
         )
-    if bump.pin_id == skills.MATT_PIN_ID:
-        lines.append(
-            "What merging does: complete on this branch per the skills refresh recipe "
-            f"in `{PROVENANCE_PATH}` before merging — read the head, install, prove "
-            "the install against a clone at the upstream URL's commit with `python3 -m tools.pinwatch.skills "
-            "--source mattpocock/skills <clone>`, then commit. No hosted check can tell "
-            "a completed branch from an incomplete one for a branch-tracking source, "
-            "so this pull request is green from the start and the checker is the guard."
-        )
-    elif bump.pin_id.startswith("models."):
+    if bump.pin_id.startswith("models."):
         lines.append(
             "What merging does: nothing moves on a box until its next `apply`, and "
             "only on a box whose site file selects this pin's profile. The models "
@@ -367,7 +353,7 @@ def body_for(
             "so land both inside that window "
             f"(`{CI_RUNNER_RUNBOOK_PATH}`, the upgrade path)."
         )
-    if bump.proposal and bump.lock not in SKILL_RECORDS:
+    if bump.proposal:
         lines.append("")
         built_change = any(
             change.key_path.endswith((".base", ".base_digest"))
@@ -477,14 +463,12 @@ class BranchState:
     set for ``completed`` and for a ``stale`` branch whose completion a newer
     bump superseded, so the run can name what it discards.
 
-    Skill- and model-record completions carry the branch record text and whether
-    it holds the current bump instead of a built-image digest.
+    Model completions record whether the branch holds the current bump.
     """
 
     state: Literal["absent", "identical", "stale", "completed"]
     head_sha: str = ""
     completion_digest: str | None = None
-    branch_record_text: str | None = None
     carries: bool | None = None
 
 
@@ -570,7 +554,7 @@ def branch_state(
         return BranchState("absent")
     head = verified.stdout.strip()
     content = host.run(["git", "show", f"origin/{branch}:{lock}"], cwd=root)
-    if bump is not None and (lock in SKILL_RECORDS or lock == "models.lock"):
+    if bump is not None and lock == "models.lock":
         # Judged before anything can read as stale: a person's commits are
         # protected whether or not the branch's record is readable.
         count_argv = ["git", "rev-list", "--count", f"origin/main..origin/{branch}"]
@@ -582,23 +566,14 @@ def branch_state(
         except ValueError:
             raise PrError(_command_problem(count_argv, count_result), _CHECKOUT_FIX) from None
         if count > 1:
-            record_text = content.stdout if content.returncode == 0 else None
             carries_bump = False
-            if record_text is not None:
-                if lock == "models.lock":
-                    models_result = models.parse_models_lock(record_text)
-                    carries_bump = (
-                        models_result.document is not None
-                        and _carries_bump(models_result.document, bump)
-                    )
-                else:
-                    carries_bump = skills.carries(record_text, bump)
-            return BranchState(
-                "completed",
-                head,
-                branch_record_text=record_text,
-                carries=carries_bump,
-            )
+            if content.returncode == 0:
+                models_result = models.parse_models_lock(content.stdout)
+                carries_bump = (
+                    models_result.document is not None
+                    and _carries_bump(models_result.document, bump)
+                )
+            return BranchState("completed", head, carries=carries_bump)
     if content.returncode != 0:
         return BranchState("stale", head)
     completion_digest: str | None = None

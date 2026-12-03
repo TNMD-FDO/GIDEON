@@ -21,8 +21,7 @@ import yaml  # type: ignore[import-untyped]
 
 from gideon.host import images, lock, models
 from gideon.host.sysio import Host, RealHost
-from tools.pinwatch import skills
-from tools.pinwatch.paths import PROVENANCE_PATH, RESEARCH_NOTES_PATH
+from tools.pinwatch.paths import RESEARCH_NOTES_PATH
 from tools.pinwatch.pins import Pin, pin_registry
 
 NoteNamespace = Literal["watched", "dev"]
@@ -298,7 +297,6 @@ def main(
         image_result = images.load_image_lock_text(_read_file(io, checkout, "images.lock"))
         host_result = lock.load_host_lock_text(_read_file(io, checkout, "host.lock"))
         models_result = models.load_models_lock_text(_read_file(io, checkout, "models.lock"))
-        tooling_text = _read_file(io, checkout, PROVENANCE_PATH)
         requirements_text = _read_file(io, checkout, "requirements-dev.txt")
     except NotesError as error:
         _print_notes_error(error)
@@ -317,17 +315,10 @@ def main(
     ):
         return 1
 
-    try:
-        provenance = skills.parse_provenance(tooling_text)
-    except skills.SkillsRecordError as error:
-        print(f"pin watch: {error.problem} Fix: {error.fix}", file=sys.stderr)
-        return 1
-
     pins = pin_registry(
         image_result.lock,
         host_result.lock,
         models_result.lock,
-        provenance,
     )
     try:
         vocabulary = build_vocabulary(pins, requirements_text)

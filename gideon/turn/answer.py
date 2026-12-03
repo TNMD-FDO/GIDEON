@@ -1,7 +1,7 @@
 """Judge generator deltas and release checked paragraphs of a Legal answer."""
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Literal, Self
 
@@ -10,7 +10,7 @@ from gideon.api.progress import REASONING_KEYS
 from gideon.api.sse import DONE_EVENT
 from gideon.turn import events, freeform
 from gideon.turn.citation import CitationHit, TagReader
-from gideon.turn.events import EndWord, SentencePayload
+from gideon.turn.events import ClosingPartPayload, EndWord, SentencePayload
 from gideon.turn.hold import (
     HoldReport,
     HoldResult,
@@ -19,6 +19,7 @@ from gideon.turn.hold import (
     SentenceSpan,
     has_shown_content,
 )
+from gideon.turn.notice import ClosingPart, RemovalReason
 from gideon.turn.research import RESEARCH_CONFIG
 
 # The branch identifies Legal chats in the shared guardrail record.
@@ -43,10 +44,14 @@ def _sentence_payloads(spans: Iterable[SentenceSpan]) -> list[SentencePayload]:
         {
             "start": span.start, "end": span.end, "kind": span.kind, "shown": span.shown, "details": span.details,
             "citations": [
-                {"offset": cite.offset, "passage": cite.passage, "before": cite.before, "text": cite.text}
+                {
+                    "offset": cite.offset, "passage": cite.passage, "before": cite.before, "text": cite.text,
+                    "form": cite.form, "bare_text": cite.bare_text, "unpinciteable_line": cite.unpinciteable_line,
+                }
                 for cite in span.citations
             ],
             "quotations": [{"start": quote.start, "end": quote.end, "whole": quote.whole} for quote in span.quotations],
+            "reason": span.reason,
         }
         for span in spans
     ]
@@ -72,6 +77,7 @@ class AnswerStep:
     finish_reason: str | None = field(default=None, repr=False)
     end: EndWord | None = None
     family: str | None = None
+    refusal: str | None = field(default=None, repr=False)
     pending_hold: ParagraphHold[guardrail.Trip] | None = field(default=None, repr=False)
     report: HoldReport | None = None
     _text: str = field(default="", repr=False)
@@ -89,7 +95,7 @@ class AnswerStep:
             events=earlier_events + _text_events(result.releases, refusal=tripped),
             outcome="tripped" if tripped else "finished",
             finish_reason=finish_reason, end="truncated" if result.end == "complete" and finish_reason == "length" else result.end,
-            family=family, report=result.report, _text=result.text, _sentences=result.sentences,
+            family=family, refusal=result.refusal, report=result.report, _text=result.text, _sentences=result.sentences,
         )
 
     @classmethod
@@ -108,14 +114,25 @@ class AnswerStep:
 
         return self.end not in (None, "unverified") and any(span.shown == "sentence" for span in self._sentences)
 
-    def answer_event(self, timings_ms: Mapping[str, float | None], *, closing_text: str = "") -> bytes | None:
+    @property
+    def removal_reasons(self) -> tuple[RemovalReason, ...]:
+        """The terminal answer's removal reasons in sentence order."""
+
+        return tuple(span.reason for span in self._sentences if span.reason is not None)
+
+    def answer_event(self, timings_ms: Mapping[str, float | None], *, parts: Sequence[ClosingPart] = ()) -> bytes | None:
         """Encode the terminal answer after the sender measures the released text."""
 
         if self.end is None:
             return None
-        text = f"{self._text}\n\n{closing_text}" if closing_text else self._text
+        payloads: list[ClosingPartPayload] = []
+        for part in parts:
+            payload: ClosingPartPayload = {"kind": part.kind, "text": part.text}
+            if part.kind == "removals":
+                payload["reasons"] = [{"reason": reason, "count": count} for reason, count in part.counts]
+            payloads.append(payload)
         return events.answer(
-            text, self.end, timings_ms, family=self.family, sentences=_sentence_payloads(self._sentences),
+            self._text, self.end, timings_ms, family=self.family, sentences=_sentence_payloads(self._sentences), parts=payloads,
         )
 
 

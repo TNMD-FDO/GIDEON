@@ -10,6 +10,8 @@ from itertools import groupby
 from pathlib import Path
 from typing import cast
 
+from test_turn_notice import assert_no_green_state
+
 from gideon.host.render.worker import QUALIFIERS, TREATMENT_SIGNALS
 from gideon.turn import citation, prompt, tier
 
@@ -46,9 +48,14 @@ class RenderedCitation(unittest.TestCase):
         facts = self.fixture["examples"][form].get("mention")
         return citation.MentionPincite(**facts) if facts is not None else None
 
+    def parts(self, name: str) -> citation.CitationParts:
+        return citation.build_citation_parts(
+            self.hit(name), short=self.fixture["examples"][name].get("short", False), pincite=self.mention(name),
+        )
+
     def assert_inline_citation(
         self, hit: citation.CitationHit, expected: str, *, short: bool, pincite: citation.MentionPincite | None = None,
-    ) -> None:
+    ) -> citation.RenderedSentence:
         reader = citation.TagReader((hit,))
         pieces = reader.feed(f"[SRC:{hit.number}]") + reader.finish()
         renderer = citation.CitationRenderer()
@@ -56,6 +63,7 @@ class RenderedCitation(unittest.TestCase):
             renderer.render(pieces)
         sentence = renderer.render(pieces, pincites=(pincite,) if pincite is not None else None)
         self.assertEqual(sentence.inline(), expected)
+        return sentence
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
@@ -67,6 +75,106 @@ class RenderedCitation(unittest.TestCase):
                 self.assert_inline_citation(hit, example["expected"], short=short, pincite=pincite)
                 if "shown_cite" in example:
                     self.assertEqual(citation.shown_cite(hit), example["shown_cite"])
+
+    def test_recorded_citation_parts(self) -> None:
+        expected_parts = json.loads(FIXTURE.with_name("citation-pieces.json").read_text(encoding="utf-8"))
+        self.assertEqual(expected_parts.keys(), self.fixture["examples"].keys())
+        for name, expected in expected_parts.items():
+            with self.subTest(name=name):
+                example = self.fixture["examples"][name]
+                parts = self.parts(name)
+                self.assertEqual(expected["form"], "short" if example.get("short", False) else "full")
+                self.assertEqual(parts.whole, example["expected"])
+                self.assertEqual(parts.bare, expected["bare"])
+                self.assertEqual(parts.line, expected["line"])
+                self.assertEqual(parts.badge_keys, tuple(expected["badge_keys"]))
+                self.assertEqual(parts.whole, " ".join(filter(None, (
+                    parts.lead, parts.line, parts.risk, parts.section, *parts.badges.values(), parts.marker,
+                ))))
+                self.assertEqual(repr(parts), f"{type(parts).__name__}()")
+                assert_no_green_state(self, parts.bare)
+
+    def test_placed_citation_keeps_the_form_bare_text_and_line_of_its_use(self) -> None:
+        expected_parts = json.loads(FIXTURE.with_name("citation-pieces.json").read_text(encoding="utf-8"))
+        for name in (
+            "en banc with a pincite",
+            "short with a pincite",
+            "full reporter citation with an unavailable pincite",
+        ):
+            with self.subTest(name=name):
+                hit = self.hit(name)
+                example = self.fixture["examples"][name]
+                expected = expected_parts[name]
+                sentence = self.assert_inline_citation(
+                    hit, example["expected"], short=example.get("short", False), pincite=self.mention(name),
+                )
+                self.assertEqual(sentence.placed, (citation.PlacedCitation(
+                    0, "", example["expected"], hit.number,
+                    form=expected["form"], bare_text=expected["bare"], unpinciteable_line=expected["line"],
+                ),))
+                (placed,) = sentence.placed
+                for text in (placed.text, placed.bare_text, placed.unpinciteable_line):
+                    if text:
+                        self.assertNotIn(text, repr(placed))
+
+    def test_named_badge_cases(self) -> None:
+        for name, keys in (
+            ("full controlling published opinion without a pincite", ()),
+            ("persuasive published opinion", ("persuasive",)),
+            ("unpublished Federal Appendix opinion", ("unpublished",)),
+            ("unknown publication status", ("unknown",)),
+            ("persuasive unpublished opinion", ("persuasive", "unpublished")),
+            ("short footnote with both applicable badges", ("persuasive", "unknown")),
+        ):
+            with self.subTest(name=name):
+                parts = self.parts(name)
+                self.assertEqual(parts.badge_keys, keys)
+                self.assertEqual(parts.whole, " ".join((parts.bare, *parts.badges.values(), parts.marker)))
+
+    def test_named_section_and_footnote_labels_are_bare(self) -> None:
+        for name in (
+            "named dissent with a pincite and persuasive badge",
+            "unidentified section",
+            "numbered footnote",
+            "unnumbered footnote",
+        ):
+            with self.subTest(name=name):
+                parts = self.parts(name)
+                self.assertTrue(parts.section)
+                self.assertEqual(parts.bare, f"{parts.lead} {parts.section}")
+
+    def test_named_full_and_short_parts(self) -> None:
+        for name, separator in (("en banc with a pincite", ", "), ("short with a pincite", " at ")):
+            with self.subTest(name=name):
+                mention = self.mention(name)
+                assert mention is not None and mention.pages is not None
+                parts = self.parts(name)
+                self.assertIn(separator + mention.pages, parts.lead)
+                self.assertIsNone(parts.line)
+        self.assertTrue(self.parts("en banc with a pincite").lead.endswith("(en banc)"))
+
+        name = "full reporter citation with an unavailable pincite"
+        parts = self.parts(name)
+        self.assertIn(self.hit(name).reporter_cites[0], parts.lead)
+        self.assertIsNotNone(parts.line)
+
+        name = "stored singular docket prefix"
+        docket = self.hit(name).docket
+        assert docket is not None
+        parts = self.parts(name)
+        self.assertIn(docket, parts.lead)
+        self.assertIsNone(parts.line)
+
+        parts = self.parts("negative pattern on other grounds with en banc and attribution")
+        assert parts.risk is not None
+        self.assertNotIn(parts.risk, parts.bare)
+        self.assertIsNone(self.parts("short flagged case").risk)
+
+    def test_bare_citation_can_be_empty(self) -> None:
+        hit = self.hit("only attribution and marker without name cite or docket")
+        parts = citation.build_citation_parts(replace(hit, section_type=self.fixture["defaults"]["section_type"]))
+        self.assertEqual(parts.bare, "")
+        self.assertEqual(parts.whole, f"[{hit.number}]")
 
     def test_the_caselaw_examples_are_recorded_verbatim(self) -> None:
         expected = {example["expected"] for example in self.fixture["examples"].values()}
@@ -97,6 +205,20 @@ class RenderedCitation(unittest.TestCase):
     def test_section_and_status_tables_match_the_turn_vocabularies(self) -> None:
         self.assertEqual(citation.SECTION_LABELS.keys(), prompt.SECTION_LABELS.keys())
         self.assertEqual(citation.STATUS_BADGES.keys(), set(tier.PRECEDENTIAL_VALUES))
+        self.assertEqual(citation.NAMED_SECTIONS.keys(), {"concurrence", "dissent", "concurrence_dissent"})
+
+    def test_single_name_accepts_letters_and_internal_apostrophes_or_hyphens(self) -> None:
+        for value in ("Willow", "Áster", "Finch-Willow", "O'Willow", "O’Willow"):
+            with self.subTest(value=value):
+                self.assertEqual(citation.single_name(value), value)
+
+    def test_single_name_refuses_titles_and_values_outside_the_name_shape(self) -> None:
+        for value in (
+            None, "", "  ", "Rowan Finch", "Justice", "Judge", "Chief", "Court", "The", "Mr",
+            "WILLOW", "willow", "W", "Willow-", "Willow’", "Willow.", "Willow2", "Finch--Willow", " Willow",
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(citation.single_name(value))
 
     def test_risk_word_tables_match_the_worker_vocabularies(self) -> None:
         self.assertEqual(citation.SIGNAL_WORDS.keys(), set(TREATMENT_SIGNALS))
@@ -343,9 +465,12 @@ class ReleaseCitations(unittest.TestCase):
         self.reader = citation.TagReader(self.hits)
         self.renderer = citation.CitationRenderer()
         self.tags = citation.TagTally()
-        self.full = "Fictitious Harbor v. Beacon, 999 F.3d 42 (6th Cir. 2020) [persuasive] [unpublished] [1]"
-        self.short = "Fictitious Harbor, 999 F.3d 42 [persuasive] [unpublished] [1]"
-        self.short_footnote = "Fictitious Harbor, 999 F.3d 42 [fn] [persuasive] [unpublished] [2]"
+        self.bare_full = "Fictitious Harbor v. Beacon, 999 F.3d 42 (6th Cir. 2020)"
+        self.bare_short = "Fictitious Harbor, 999 F.3d 42"
+        self.bare_short_footnote = f"{self.bare_short} [fn]"
+        self.full = f"{self.bare_full} [persuasive] [unpublished] [1]"
+        self.short = f"{self.bare_short} [persuasive] [unpublished] [1]"
+        self.short_footnote = f"{self.bare_short_footnote} [persuasive] [unpublished] [2]"
         self.empty = citation.GateReport(
             citation_format=citation.CITATION_FORMAT, tags=0, resolved=0, outside_final_set=0, malformed=0,
             full=0, short=0, sections={}, badges={}, footnotes_unnumbered=0, docket_form=0,
@@ -394,7 +519,9 @@ class ReleaseCitations(unittest.TestCase):
         second = self.release("[SRC:1]")
         self.assertEqual(second.inline(), self.short)
         self.assertEqual(second.text, "")
-        self.assertEqual(second.placed, (citation.PlacedCitation(0, "", self.short, self.majority.number),))
+        self.assertEqual(second.placed, (citation.PlacedCitation(
+            0, "", self.short, self.majority.number, form="short", bare_text=self.bare_short, unpinciteable_line=None,
+        ),))
         self.assertEqual(second.offsets, (0,) * (len("[SRC:1]") + 1))
 
     def test_placement_and_offsets_survive_every_split(self) -> None:
@@ -402,9 +529,17 @@ class ReleaseCitations(unittest.TestCase):
         body = " The fictitious 🪧 reads [SRC:?]."
         source = opening + joined + body + closing
         placed = (
-            citation.PlacedCitation(0, " \n", self.full, self.majority.number),
-            citation.PlacedCitation(0, "; ", self.short_footnote, self.footnote.number),
-            citation.PlacedCitation(len(body), "\n\t", self.short, self.majority.number),
+            citation.PlacedCitation(
+                0, " \n", self.full, self.majority.number, form="full", bare_text=self.bare_full, unpinciteable_line=None,
+            ),
+            citation.PlacedCitation(
+                0, "; ", self.short_footnote, self.footnote.number,
+                form="short", bare_text=self.bare_short_footnote, unpinciteable_line=None,
+            ),
+            citation.PlacedCitation(
+                len(body), "\n\t", self.short, self.majority.number,
+                form="short", bare_text=self.bare_short, unpinciteable_line=None,
+            ),
         )
         offsets = (0,) * len(opening + joined) + tuple(range(len(body))) + (len(body),) * (len(closing) + 1)
         for split in range(len(source) + 1):
@@ -422,8 +557,13 @@ class ReleaseCitations(unittest.TestCase):
         self.assertEqual(shown.inline(), f"{self.full} \t{self.short_footnote}")
         self.assertEqual(shown.text, "")
         self.assertEqual(shown.placed, (
-            citation.PlacedCitation(0, "", self.full, self.majority.number),
-            citation.PlacedCitation(0, " \t", self.short_footnote, self.footnote.number),
+            citation.PlacedCitation(
+                0, "", self.full, self.majority.number, form="full", bare_text=self.bare_full, unpinciteable_line=None,
+            ),
+            citation.PlacedCitation(
+                0, " \t", self.short_footnote, self.footnote.number,
+                form="short", bare_text=self.bare_short_footnote, unpinciteable_line=None,
+            ),
         ))
 
     def test_report_snapshots_stay_frozen_and_content_free(self) -> None:

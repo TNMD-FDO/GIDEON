@@ -14,16 +14,18 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 from gideon.host.corpus.sources import SOURCES
 from gideon.host.egress import load_egress_allowlist
 from gideon.host.images import LIBVIRT_BRIDGE_CIDR
 from gideon.host.site import FIELD_REGISTRY
 from tools.exportboundary import absent_from_export
-from tools.pinwatch.skills import load_skills_lock
 
 ROOT = Path(__file__).resolve().parent.parent
-_SKILLS_LOCK = ROOT / "skills-lock.json"
+_SKILLS_NOTICE = Path(".claude/skills/NOTICE-mattpocock-skills.md")
+_SKILL_DIRECTORIES_HEADING = "## Skill directories"
+_SKILL_BULLET = re.compile(r"- `([^/\\`\s]+)`")
 _DEFAULT_EGRESS = ROOT / "config" / "egress.yaml"
 _SKIP_NAMES = frozenset(
     {".git", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
@@ -194,13 +196,21 @@ class _Finding:
 
 
 def _skill_directories(root: Path) -> frozenset[Path]:
-    lock_path = root / _SKILLS_LOCK.name
-    if not lock_path.is_file():
-        if absent_from_export(_SKILLS_LOCK.name, ROOT):
+    notice = root / _SKILLS_NOTICE
+    if not notice.is_file():
+        if absent_from_export(_SKILLS_NOTICE, ROOT):
             return frozenset()
-        lock_path = _SKILLS_LOCK
-    lock = load_skills_lock(lock_path.read_text(encoding="utf-8"))
-    return frozenset(root / ".claude" / "skills" / entry.name for entry in lock.entries)
+        notice = ROOT / _SKILLS_NOTICE
+    lines = notice.read_text(encoding="utf-8").splitlines()
+    if _SKILL_DIRECTORIES_HEADING not in lines:
+        return frozenset()
+    bullets = lines[lines.index(_SKILL_DIRECTORIES_HEADING) + 1 :]
+    return frozenset(
+        root / _SKILLS_NOTICE.parent / match[1]
+        for line in bullets
+        if (match := _SKILL_BULLET.fullmatch(line)) is not None
+        and match[1] not in {".", ".."}
+    )
 
 
 # A built presentation, an iteration folder's HTML, pptx, and PDFs under the memo tree
@@ -238,7 +248,6 @@ def _is_captured_page(relative: Path) -> bool:
 
 
 def _walk(root: Path) -> Iterator[Path]:
-    skill_directories = _skill_directories(root)
     for path in sorted(root.rglob("*")):
         if path.is_symlink() or not path.is_file():
             continue
@@ -246,8 +255,6 @@ def _walk(root: Path) -> Iterator[Path]:
         if any(part in _SKIP_NAMES for part in relative_parts):
             continue
         if _is_built_deck(path.relative_to(root)):
-            continue
-        if any(skill in path.parents for skill in skill_directories):
             continue
         if ".claude" in relative_parts:
             marker = relative_parts.index(".claude")
@@ -406,6 +413,7 @@ def _hostname_finding(
     allowlist: frozenset[str],
     public_suffixes: frozenset[str],
     third_party: bool = False,
+    upstream_text: bool = False,
 ) -> _Finding | None:
     labels = token.rstrip(".").lower().split(".")
     if len(labels) < 2 or all(label.isdigit() for label in labels):
@@ -425,6 +433,9 @@ def _hostname_finding(
     if allowed or third_party:
         return None
     if final in public_suffixes:
+        # Prose taken from an upstream can name public hosts outside the allowlist.
+        if upstream_text:
+            return None
         return _Finding(
             path,
             line_number,
@@ -457,6 +468,7 @@ def _hostname_findings(
     allowlist: frozenset[str],
     public_suffixes: frozenset[str],
     third_party: bool = False,
+    upstream_text: bool = False,
 ) -> list[_Finding]:
     findings: list[_Finding] = []
     for match in _DOTTED_TOKEN.finditer(line):
@@ -477,6 +489,7 @@ def _hostname_findings(
             allowlist=allowlist,
             public_suffixes=public_suffixes,
             third_party=third_party,
+            upstream_text=upstream_text,
         )
         if finding is not None:
             findings.append(finding)
@@ -530,6 +543,7 @@ def _text_findings(
     allowlist: frozenset[str],
     public_suffixes: frozenset[str],
     third_party: bool = False,
+    upstream_text: bool = False,
 ) -> list[_Finding]:
     findings: list[_Finding] = []
     if path.suffix.lower() == ".py":
@@ -551,6 +565,7 @@ def _text_findings(
                             forced=False,
                             allowlist=allowlist,
                             public_suffixes=public_suffixes,
+                            upstream_text=upstream_text,
                         )
                     )
                     findings.extend(_dn_findings(path, line_number, fragment))
@@ -573,6 +588,7 @@ def _text_findings(
                 allowlist=allowlist,
                 public_suffixes=public_suffixes,
                 third_party=third_party,
+                upstream_text=upstream_text,
             )
         )
         findings.extend(_dn_findings(path, line_number, line))
@@ -597,6 +613,7 @@ def findings(root: Path) -> list[str]:
 
     allowlist, _ = _egress_allowlist(root)
     public_suffixes = _public_suffixes(allowlist)
+    skill_directories = _skill_directories(root)
     rendered: list[_Finding] = []
     for path in _walk(root):
         try:
@@ -610,6 +627,7 @@ def findings(root: Path) -> list[str]:
                 allowlist=allowlist,
                 public_suffixes=public_suffixes,
                 third_party=_is_captured_page(path.relative_to(root)),
+                upstream_text=any(parent in skill_directories for parent in path.parents),
             )
         )
     twin = _twin_finding(root)
@@ -630,12 +648,83 @@ def _seed_dn(labels: tuple[str, ...]) -> str:
     return ",".join(f"DC={label}" for label in labels)
 
 
+def _seed_skill_notice(root: Path, name: str) -> Path:
+    notice = root / _SKILLS_NOTICE
+    notice.parent.mkdir(parents=True)
+    notice.write_text(
+        f"# Fictitious skills notice\n\n{_SKILL_DIRECTORIES_HEADING}\n\n- `{name}`\n",
+        encoding="utf-8",
+    )
+    return notice.parent / name
+
+
 class OfficeValueTripwireTests(unittest.TestCase):
     def test_real_tree_is_clean(self) -> None:
         self.assertEqual(findings(ROOT), [])
 
     def test_walk_has_a_file_count_floor(self) -> None:
         self.assertGreaterEqual(len(tuple(_walk(ROOT))), MINIMUM_SCANNED_FILES)
+
+    def test_skill_notice_falls_back_to_the_development_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            development = Path(directory) / "development"
+            root = Path(directory) / "scan"
+            root.mkdir()
+            listed = _seed_skill_notice(development, "example-upstream-skill")
+            with patch(f"{__name__}.ROOT", development):
+                self.assertEqual(
+                    _skill_directories(root),
+                    frozenset({root / listed.relative_to(development)}),
+                )
+
+    def test_skill_notice_is_omitted_from_the_export(self) -> None:
+        for local_settings in (False, True):
+            with self.subTest(local_settings=local_settings), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                if local_settings:
+                    # A contributor's own local settings file in an export tree.
+                    (root / ".claude").mkdir()
+                    (root / ".claude" / "settings.local.json").write_text("{}\n", encoding="utf-8")
+                with patch(f"{__name__}.ROOT", root):
+                    self.assertEqual(_skill_directories(root), frozenset())
+
+    def test_listed_skill_waives_only_unallowlisted_public_domains(self) -> None:
+        public_host = _seed_text("service", "unlisted", "com")
+        private_host = _seed_text("service", "corp")
+        ssh_host = _seed_text("service", "unlisted", "xyz")
+        address = _ipv4((10, 0, 0, 9))
+        dn = _seed_dn(("unlisted", "com"))
+        lines = (
+            f"See https://{public_host}/guide",
+            f"address: {address}",
+            f"host: {private_host}",
+            f"connect with ssh {ssh_host}",
+            f"dn: {dn}",
+        )
+        for filename in ("SKILL.md", "example.py"):
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                listed = _seed_skill_notice(root, "example-upstream-skill")
+                listed.mkdir()
+                upstream_file = listed / filename
+                prefix = "# " if upstream_file.suffix == ".py" else ""
+                upstream_file.write_text(
+                    "".join(f"{prefix}{line}\n" for line in lines), encoding="utf-8"
+                )
+                local_file = listed.with_name("example-local-skill") / "SKILL.md"
+                local_file.parent.mkdir()
+                local_file.write_text(f"{lines[0]}\n", encoding="utf-8")
+
+                self.assertCountEqual(
+                    [item.split(". Fix: ", 1)[0] for item in findings(root)],
+                    [
+                        f"{upstream_file}:2: RFC 1918 address {address}",
+                        f"{upstream_file}:3: hostname {private_host} uses a private-use suffix",
+                        f"{upstream_file}:4: hostname {ssh_host} appears in a hostname position",
+                        f"{upstream_file}:5: distinguished name {dn} is outside a documentation domain",
+                        f"{local_file}:1: hostname {public_host} uses an unallowlisted public domain",
+                    ],
+                )
 
     def test_seeded_rules_and_exemptions(self) -> None:
         private_host = _seed_text("service", "corp")

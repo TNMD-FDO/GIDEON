@@ -59,6 +59,7 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0035_session_reader.sql": (ROOT / "migrations/0035_session_reader.sql").read_text(),
     f"{ROOT}/migrations/0036_turn_reader_sections.sql": (ROOT / "migrations/0036_turn_reader_sections.sql").read_text(),
     f"{ROOT}/migrations/0037_turn_reader_chunks.sql": (ROOT / "migrations/0037_turn_reader_chunks.sql").read_text(),
+    f"{ROOT}/migrations/0038_opinions_author.sql": (ROOT / "migrations/0038_opinions_author.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -217,6 +218,7 @@ class Converge(unittest.TestCase):
                 "0035_session_reader",
                 "0036_turn_reader_sections",
                 "0037_turn_reader_chunks",
+                "0038_opinions_author",
             ),
         )
 
@@ -470,6 +472,7 @@ class Converge(unittest.TestCase):
                 "0035_session_reader",
                 "0036_turn_reader_sections",
                 "0037_turn_reader_chunks",
+                "0038_opinions_author",
             ),
         )
 
@@ -1013,3 +1016,18 @@ class TurnReaderTableGrants(unittest.TestCase):
                 text = MIGRATIONS[f"{ROOT}/migrations/{migration}.sql"]
                 sql = " ".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
                 self.assertEqual(" ".join(sql.split()), f"GRANT SELECT ON TABLE {table} TO gideon_ro_turn;")
+
+
+class Migration0038(unittest.TestCase):
+    def test_author_is_nullable_collapsed_metadata_with_existing_grants(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0038_opinions_author.sql"]
+        self.assertIn("ALTER TABLE opinions", text)
+        self.assertIn("ADD COLUMN author text", text)
+        self.assertIn(
+            "CHECK (author IS NULL OR author = "
+            "btrim(regexp_replace(author, '[[:space:]]+', ' ', 'g')))",
+            " ".join(text.split()),
+        )
+        for forbidden in ("DEFAULT", "NOT NULL", "GRANT", "schema_migrations"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, text)

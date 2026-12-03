@@ -340,7 +340,7 @@ class ClientOverLoopback(unittest.TestCase):
         self.assertEqual(json.loads(records[1]["payload"]), {"stage": "generate", "attempt": 1, "line": line})
         self.assertEqual(
             json.loads(records[2]["payload"]),
-            {"text": answer, "end": "complete", "timings_ms": timings, "sentences": []},
+            {"text": answer, "end": "complete", "timings_ms": timings, "sentences": [], "parts": []},
         )
         self.assertGreaterEqual(records[1]["offset"], 0.0)
         self.assertLessEqual(records[1]["offset"], records[2]["offset"])

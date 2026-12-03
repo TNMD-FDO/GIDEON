@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Literal, Protocol, TypedDict, overload
+from typing import Literal, NotRequired, Protocol, TypedDict, overload
 
 EventKind = Literal["passage", "phase", "text", "answer", "failure"]
 EndWord = Literal["complete", "truncated", "tripped", "abstained", "unverified"]
@@ -11,12 +11,21 @@ EndWord = Literal["complete", "truncated", "tripped", "abstained", "unverified"]
 SentenceKind = Literal["source_claim", "user_fact", "analysis"]
 SentenceShown = Literal["sentence", "placeholder", "removed"]
 
+# exempt: the wire vocabulary for citation forms.
+CitationForm = Literal["full", "short"]
+
+# exempt: the wire vocabulary for closing parts.
+ClosingPartKind = Literal["refusal", "thin_support", "cut_short", "removals", "reach", "footer"]
+
 
 class CitationPayload(TypedDict):
     offset: int
     passage: int
     before: str
     text: str
+    form: CitationForm
+    bare_text: str
+    unpinciteable_line: str | None
 
 
 class QuotationPayload(TypedDict):
@@ -33,6 +42,18 @@ class SentencePayload(TypedDict):
     details: tuple[tuple[int, int], ...]
     citations: list[CitationPayload]
     quotations: list[QuotationPayload]
+    reason: str | None
+
+
+class RemovalReasonPayload(TypedDict):
+    reason: str
+    count: int
+
+
+class ClosingPartPayload(TypedDict):
+    kind: ClosingPartKind
+    text: str
+    reasons: NotRequired[list[RemovalReasonPayload]]
 
 
 class _FailureBody(Protocol):
@@ -73,6 +94,29 @@ def compose_inline(text: object, sentences: object) -> str:
     return insert_at_offsets(text, insertions)
 
 
+def compose_reply(text: object, sentences: object, parts: object = ()) -> str:
+    """Compose inline citations and the displayed closing paragraphs of an answer."""
+
+    inline = compose_inline(text, sentences)
+    # An answer from a service without closing parts composes as its inline text.
+    if not isinstance(parts, list | tuple):
+        raise ValueError(_INLINE_ERROR)
+    assert isinstance(text, str) and isinstance(sentences, list)
+    shown = bool(text.strip()) or any(span.get("citations") for span in sentences)
+    reply = [inline]
+    for part in parts:
+        if not isinstance(part, dict):
+            raise ValueError(_INLINE_ERROR)
+        kind, paragraph = part.get("kind"), part.get("text")
+        if not isinstance(kind, str) or not isinstance(paragraph, str):
+            raise ValueError(_INLINE_ERROR)
+        if kind == "refusal":
+            reply.append("\n\n" + paragraph if shown else paragraph)
+        elif kind in ("thin_support", "reach", "footer"):
+            reply.extend(("\n\n", paragraph))
+    return "".join(reply)
+
+
 def insert_at_offsets(text: str, insertions: Iterable[tuple[int, str]]) -> str:
     """Insert strings at known code-point offsets in the original text."""
 
@@ -96,10 +140,14 @@ def encode(kind: EventKind, payload: Mapping[str, object]) -> bytes:
 def passage(
     number: int, chunk_id: str, pool_rank: int, *,
     name: str, citation: str, document: str, payload: Mapping[str, object],
+    risk_state: Literal["negative", "caution"] | None = None, risk_parenthetical: str | None = None,
+    badges: Sequence[str] = (), bare_citation: str = "",
 ) -> bytes:
     return encode("passage", {
         "number": number, "chunk_id": chunk_id, "pool_rank": pool_rank,
-        "name": name, "citation": citation, "document": document, "payload": dict(payload),
+        "name": name, "citation": citation, "document": document,
+        "risk_state": risk_state, "risk_parenthetical": risk_parenthetical,
+        "badges": list(badges), "bare_citation": bare_citation, "payload": dict(payload),
     })
 
 
@@ -124,7 +172,7 @@ def text(released: str, sentences: Sequence[SentencePayload] = ()) -> bytes:
 
 def answer(
     displayed: str, end: EndWord, timings_ms: Mapping[str, float | None], *,
-    family: str | None = None, sentences: Sequence[SentencePayload] = (),
+    family: str | None = None, sentences: Sequence[SentencePayload] = (), parts: Sequence[ClosingPartPayload] = (),
 ) -> bytes:
     payload: dict[str, object] = {"text": displayed, "end": end}
     if family is not None:
@@ -132,6 +180,7 @@ def answer(
     # Milliseconds, as the retrieval reply carries its own.
     payload["timings_ms"] = dict(timings_ms)
     payload["sentences"] = list(sentences)
+    payload["parts"] = list(parts)
     return encode("answer", payload)
 
 

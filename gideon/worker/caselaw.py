@@ -10,7 +10,7 @@ import re
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -63,7 +63,7 @@ _CLUSTER_COLUMNS: Final = (
     *_NAME_COLUMNS,
 )
 _CITATION_COLUMNS: Final = ("cluster_id", "volume", "reporter", "page")
-_OPINION_COLUMNS: Final = ("id", "cluster_id", "type", "per_curiam", *opiniontext.TEXT_SOURCES)
+_OPINION_COLUMNS: Final = ("id", "cluster_id", "type", "per_curiam", "author_str", *opiniontext.TEXT_SOURCES)
 _POSITIVE_INTEGER: Final = re.compile(r"[0-9]+")
 _ISO_DATE: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -75,7 +75,8 @@ PRESENT_SQL: Final = (
     "d.citations_parsed_at IS NOT NULL AS cited, "
     "d.treatment_pattern_set AS treated_under, d.treated_pipeline, "
     "EXISTS (SELECT 1 FROM chunks WHERE doc_id = d.doc_id AND pipeline = %s) AS chunked, "
-    "o.case_name IS NOT NULL AS named, o.per_curiam IS NOT NULL AS flagged "
+    "o.case_name IS NOT NULL AS named, o.per_curiam IS NOT NULL AS flagged, "
+    "o.author IS NOT NULL AS authored "
     "FROM opinions AS o JOIN documents AS d ON d.doc_id = o.doc_id "
     "WHERE d.source = %s AND d.source_snapshot = %s AND o.court = %s"
 )
@@ -86,11 +87,12 @@ BEGIN_DOCUMENT_SQL: Final = (
 BEGIN_OPINION_SQL: Final = (
     "INSERT INTO opinions (opinion_id, doc_id, court, cluster_id, docket, decided_date, "
     "decided_date_is_approximate, precedential, precedential_raw, reporter_cites, "
-    "opinion_type, case_name, per_curiam) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "opinion_type, case_name, per_curiam, author) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 NAME_SQL: Final = "UPDATE opinions SET case_name = %s WHERE doc_id = %s"
 FLAG_SQL: Final = "UPDATE opinions SET per_curiam = %s WHERE doc_id = %s"
+AUTHOR_SQL: Final = "UPDATE opinions SET author = %s WHERE doc_id = %s"
 RETRY_SQL: Final = "UPDATE documents SET attempts = attempts + 1 WHERE doc_id = %s"
 GIVE_BACK_SQL: Final = (
     "UPDATE documents SET attempts = GREATEST(attempts - 1, 0) WHERE doc_id = %s"
@@ -202,6 +204,7 @@ class PresentRow:
     chunked: bool
     named: bool
     flagged: bool
+    authored: bool
 
     def treated_at(self, pipeline: str) -> bool:
         """Whether the current pattern set completed under this pipeline."""
@@ -239,6 +242,7 @@ class NewOpinion:
     opinion_type: str
     case_name: str | None
     per_curiam: bool | None
+    author: str | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +294,7 @@ class IngestCounts:
     chunked: int
     named: int
     flagged: int
+    authored: int
 
 
 class DocumentRecord(Protocol):
@@ -301,6 +306,7 @@ class DocumentRecord(Protocol):
     def begin(self, document: NewDocument, opinion: NewOpinion) -> None: ...
     def write_name(self, doc_id: str, case_name: str) -> None: ...
     def write_flag(self, doc_id: str, per_curiam: bool) -> None: ...
+    def write_author(self, doc_id: str, author: str) -> None: ...
     def retry(self, doc_id: str) -> None: ...
     def give_back(self, doc_id: str) -> None: ...
     def finish_ready(
@@ -460,11 +466,11 @@ class PsycopgRecord:
                 bool(sectioned), bool(anchored), bool(cited),
                 str(treated_under) if treated_under is not None else None,
                 str(treated_pipeline) if treated_pipeline is not None else None,
-                bool(chunked), bool(named), bool(flagged),
+                bool(chunked), bool(named), bool(flagged), bool(authored),
             )
             for opinion_id, doc_id, status, attempts, text_source, sha256,
             canonical_sha256, sectioned, anchored, cited, treated_under,
-            treated_pipeline, chunked, named, flagged in rows
+            treated_pipeline, chunked, named, flagged, authored in rows
         }
 
     def begin(self, document: NewDocument, opinion: NewOpinion) -> None:
@@ -480,7 +486,7 @@ class PsycopgRecord:
                 opinion.docket, opinion.decided_date, opinion.decided_date_is_approximate,
                 opinion.precedential, opinion.precedential_raw,
                 list(opinion.reporter_cites), opinion.opinion_type, opinion.case_name,
-                opinion.per_curiam,
+                opinion.per_curiam, opinion.author,
             )),
         ))
 
@@ -493,6 +499,11 @@ class PsycopgRecord:
         """Commit the source flag for an already ready opinion."""
 
         self._run(((FLAG_SQL, (per_curiam, doc_id)),))
+
+    def write_author(self, doc_id: str, author: str) -> None:
+        """Commit the author for an already ready opinion."""
+
+        self._run(((AUTHOR_SQL, (author, doc_id)),))
 
     def retry(self, doc_id: str) -> None:
         """Count one more parse attempt for a processing document."""
@@ -644,6 +655,7 @@ class _Progress:
     chunked: int = 0
     named: int = 0
     flagged: int = 0
+    authored: int = 0
     ambiguous: int = 0
     error: str = "-"
 
@@ -652,7 +664,7 @@ class _Progress:
             self.seen, self.present, self.ready, self.failed,
             self.retried, self.interrupted, self.sectioned, self.anchored,
             self.pgmap_checked, self.pgmap_disagreeing, self.cited,
-            self.treated, self.signalled, self.chunked, self.named, self.flagged,
+            self.treated, self.signalled, self.chunked, self.named, self.flagged, self.authored,
         )
 
 
@@ -661,13 +673,13 @@ def _log(progress: _Progress, action: str) -> None:
         "action=caselaw_%s job_id=%d label=%s court=%s seen=%d present=%d "
         "ready=%d failed=%d retried=%d interrupted=%d sectioned=%d anchored=%d "
         "pgmap_checked=%d pgmap_disagreeing=%d cited=%d treated=%d "
-        "signalled=%d chunked=%d named=%d flagged=%d ambiguous=%d seconds=%.3f error=%s",
+        "signalled=%d chunked=%d named=%d flagged=%d authored=%d ambiguous=%d seconds=%.3f error=%s",
         action, progress.job, progress.label, progress.court, progress.seen,
         progress.present, progress.ready, progress.failed, progress.retried,
         progress.interrupted, progress.sectioned, progress.anchored,
         progress.pgmap_checked, progress.pgmap_disagreeing, progress.cited,
         progress.treated, progress.signalled, progress.chunked, progress.named,
-        progress.flagged, progress.ambiguous,
+        progress.flagged, progress.authored, progress.ambiguous,
         max(0.0, progress.monotonic() - progress.started),
         progress.error,
     )
@@ -1218,6 +1230,7 @@ def ingest(
                         if per_curiam_value not in {"t", "f"}:
                             raise CaselawFailure("malformed", table="opinions", error="ValueError")
                         per_curiam = per_curiam_value == "t"
+                        author = " ".join(fields[columns["author_str"]].split())
                         opinion_type = fields[columns["type"]]
                         chosen = opiniontext.choose({
                             name: fields[columns[name]] for name in opiniontext.TEXT_SOURCES
@@ -1232,6 +1245,9 @@ def ingest(
                         if previous is not None and previous.status == "ready" and not previous.flagged:
                             record.write_flag(previous.doc_id, per_curiam)
                             progress.flagged += 1
+                        if previous is not None and previous.status == "ready" and not previous.authored:
+                            record.write_author(previous.doc_id, author)
+                            progress.authored += 1
                         if (previous is not None and previous.status == "ready"
                                 and not (previous.sectioned and previous.anchored
                                          and previous.cited and previous.treated_at(pipeline)
@@ -1278,7 +1294,7 @@ def ingest(
                                         _precedential(cluster.precedential_raw),
                                         cluster.precedential_raw,
                                         tuple(reporter_cites.get(cluster_id, ())),
-                                        opinion_type, cluster.case_name, per_curiam,
+                                        opinion_type, cluster.case_name, per_curiam, author=author,
                                     ),
                                 )
                                 active_doc = doc_id

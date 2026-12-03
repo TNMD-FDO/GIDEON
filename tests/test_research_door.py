@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from test_evaluation_baselines import assert_import_boundary
 from test_turn_endpoint import replay_recorded_turns
+from test_turn_events import MALFORMED_CLOSING_PARTS
 from test_turns_door import FakeHost
 
 from gideon.evaluation import baselines, research_door
@@ -652,7 +653,7 @@ class FullResearchTurn(unittest.TestCase):
                     repair_phase = (events.phase("repair", 2, line=self.repair_line),) if repair_seen else ()
                     delta_span: events.SentencePayload = {
                         "start": 0, "end": len(self.delta), "kind": "analysis", "shown": "sentence", "details": (),
-                        "citations": [], "quotations": [],
+                        "citations": [], "quotations": [], "reason": None,
                     }
                     answer_span: events.SentencePayload = {**delta_span, "end": len(self.answer)}
                     delta = events.text(self.delta, (delta_span,))
@@ -696,20 +697,27 @@ class FullResearchTurn(unittest.TestCase):
                     for sentinel in (MESSAGE, self.answer, self.delta):
                         self.assertNotIn(sentinel, repr(reply))
 
-    def test_terminal_text_composes_citations_and_streamed_text_is_only_counted(self) -> None:
+    def test_terminal_text_composes_citations_and_parts_and_streamed_text_is_only_counted(self) -> None:
         clause = "The fictitious 🪧 stood at the quay"
         clean = clause + "."
-        closing = "\n\nFictitious closing text."
+        closing = "Fictitious closing text."
         rendered = "Fictitious Quay [1]"
         span: events.SentencePayload = {
             "start": 0, "end": len(clean), "kind": "source_claim", "shown": "sentence", "details": (),
-            "citations": [{"offset": len(clause), "passage": 1, "before": " ", "text": rendered}], "quotations": [],
+            "citations": [{
+                "offset": len(clause), "passage": 1, "before": " ", "text": rendered,
+                "form": "full", "bare_text": "Fictitious Quay", "unpinciteable_line": None,
+            }],
+            "quotations": [], "reason": None,
         }
         delta = events.encode("text", {"text": self.delta, "sentences": None})
-        terminal = events.answer(clean + closing, "complete", self.timings, sentences=(span,))
+        terminal = events.answer(clean, "complete", self.timings, sentences=(span,), parts=(
+            {"kind": "reach", "text": closing},
+            {"kind": "cut_short", "text": "Fictitious skipped text."},
+        ))
         reply = self.send(stream_envelope((*self.prefix, delta, terminal), self.elapsed))
         assert isinstance(reply, research_door.FullReply)
-        self.assertEqual(reply.answer, f"{clause} {rendered}.{closing}")
+        self.assertEqual(reply.answer, f"{clause} {rendered}.\n\n{closing}")
         self.assertEqual(reply.text_events, 1)
 
     def test_terminal_text_without_sentences_passes_through(self) -> None:
@@ -760,6 +768,15 @@ class FullResearchTurn(unittest.TestCase):
                 assert isinstance(reply, research_door.FullReply)
                 (terminal,) = (event for event in record["events"] if event["kind"] == "answer")
                 self.assertEqual(reply.answer, terminal["text"])
+
+    def test_terminal_parts_refuse_malformed_composition(self) -> None:
+        for index, parts in enumerate(MALFORMED_CLOSING_PARTS):
+            with self.subTest(case=index):
+                terminal = events.encode("answer", {
+                    "text": self.answer, "end": "complete", "timings_ms": self.timings, "parts": parts,
+                })
+                reply = self.send(stream_envelope((*self.prefix, terminal), self.elapsed))
+                self.assert_failure(reply, research_door.Failure("turn-reply-invalid"))
 
     def test_source_chip_fields_leave_the_reply_unchanged_and_keep_document_text_private(self) -> None:
         document = "Fictitious wax-sealed source document sentinel."

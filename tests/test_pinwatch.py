@@ -29,7 +29,6 @@ from gideon.host.images import (
 from gideon.host.lock import HostLock, load_host_lock
 from gideon.host.models import ModelsLock, load_models_lock, load_models_lock_text
 from gideon.host.sysio import PathLike
-from tools.exportboundary import absent_from_export
 from tools.pinwatch import hub, notes, pypi
 from tools.pinwatch import patch as patch_module
 from tools.pinwatch.cli import main as pinwatch_main
@@ -60,7 +59,6 @@ from tools.pinwatch.pins import (
     ModelPin,
     PypiProjectPin,
     RegistryImagePin,
-    SkillBranchPin,
     VersionFloorPin,
     pin_registry,
 )
@@ -76,27 +74,15 @@ from tools.pinwatch.pr import (
     body_for,
     branch_state,
     proposed_version,
-    push_bump,
     title_for,
     version_token,
     withdraw,
 )
-from tools.pinwatch.skills import (
-    MATT_SOURCE,
-    Provenance,
-    SkillsRecordError,
-    carries,
-    parse_provenance,
-    patch_provenance,
-    record_values,
-)
 from tools.pinwatch.sources import (
     CloudImage,
     DebianVersion,
-    GithubCommit,
     apt_package_versions,
     debian_version_key,
-    github_branch_head,
     github_latest_release,
     nvidia_branches,
     runner_sha256,
@@ -145,13 +131,6 @@ BUILT_TWO_KIND_IMAGE_LOCK_TEXT = BUILT_IMAGE_LOCK_TEXT.replace(
     "        pypi_project: example-project\n",
 )
 APT_INDEX = "https://apt.example/dists/fictitious/Packages"
-# Keep the fixture's repeated-hex commit visibly separate from every committed
-# moving value; the lock-coupling tripwire scans this module for those values.
-FICTITIOUS_PROVENANCE_TEXT = (
-    "Provenance today: Matt Pocock skills at upstream `main` commit `"
-    + "d" * 7
-    + "` (2099-01-02).\n"
-)
 FICTITIOUS_MODEL_REPO = "example/fictitious-model"
 FICTITIOUS_SECOND_MODEL_REPO = "example/second-model"
 FICTITIOUS_MODEL_REVISION = "a" * 40
@@ -356,61 +335,6 @@ class UnreachableFetcher(DictFetcher):
             self.calls.append((url, headers, method))
             raise FetchError(url, "connection refused")
         return super().get(url, headers=headers, method=method)
-
-
-def _committed_tooling_text() -> str:
-    path = Path("docs/agents/tooling.md")
-    if absent_from_export(path, ROOT):
-        raise unittest.SkipTest("docs/agents/tooling.md is excluded from the public export")
-    return (ROOT / path).read_text(encoding="utf-8")
-
-
-def _committed_provenance() -> Provenance:
-    return parse_provenance(_committed_tooling_text())
-
-
-def _add_committed_skill_sources(fetcher: DictFetcher) -> DictFetcher:
-    """Add the current skill-source answer derived from the committed record."""
-
-    provenance = _committed_provenance()
-    full_sha = (provenance.matt_commit * 40)[:40]
-    fetcher.responses.setdefault(
-        f"https://api.github.com/repos/{MATT_SOURCE}/commits/main",
-        response(
-            {
-                "sha": full_sha,
-                "commit": {
-                    "committer": {"date": f"{provenance.matt_date}T00:00:00Z"}
-                },
-            }
-        ),
-    )
-    return fetcher
-
-
-def _fictitious_skill_fetcher(
-    *,
-    matt_sha: str | None = None,
-    matt_date: str | None = None,
-) -> DictFetcher:
-    """Answer the skill-source request from the fictitious record."""
-
-    provenance = parse_provenance(FICTITIOUS_PROVENANCE_TEXT)
-    full_sha = matt_sha or (provenance.matt_commit * 40)[:40]
-    return DictFetcher(
-        {
-            f"https://api.github.com/repos/{MATT_SOURCE}/commits/main": response(
-                {
-                    "sha": full_sha,
-                    "commit": {
-                        "committer": {
-                            "date": f"{matt_date or provenance.matt_date}T00:00:00Z"
-                        }
-                    },
-                }
-            ),
-        }
-    )
 
 
 def _fictitious_model_pin(
@@ -735,52 +659,6 @@ class SourceContracts(unittest.TestCase):
                 "Authorization": f"Bearer {token}",
             },
         )
-
-    def test_github_branch_head_shape_and_token(self) -> None:
-        url = "https://api.github.com/repos/example/skills/commits/main"
-        token = "test-token"
-        sha = "a" * 40
-        date = "2099-01-02T03:04:05Z"
-        fetcher = DictFetcher(
-            {
-                url: response(
-                    {
-                        "sha": sha,
-                        "commit": {"committer": {"date": date}},
-                        "message": "ignored",
-                    }
-                )
-            }
-        )
-        with mock_patch.dict(os.environ, {}, clear=True):
-            head = github_branch_head(
-                fetcher, "example/skills", "main", token=token
-            )
-        self.assertEqual(head, GithubCommit(sha, date))
-        self.assertEqual(
-            fetcher.calls[0][1],
-            {
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {token}",
-            },
-        )
-
-    def test_github_branch_head_rejects_malformed_sha(self) -> None:
-        url = "https://api.github.com/repos/example/skills/commits/main"
-        for sha in ("a" * 39, "a" * 41, "not-a-sha"):
-            with self.subTest(sha=sha):
-                fetcher = DictFetcher(
-                    {
-                        url: response(
-                            {
-                                "sha": sha,
-                                "commit": {"committer": {"date": "2099-01-02"}},
-                            }
-                        )
-                    }
-                )
-                with self.assertRaises(FetchError):
-                    github_branch_head(fetcher, "example/skills", "main")
 
     def test_github_release_with_null_body_is_empty(self) -> None:
         url = "https://api.github.com/repos/example/skills/releases/latest"
@@ -1356,58 +1234,6 @@ class PinContracts(unittest.TestCase):
             "github.com/actions/runner/releases/tag/v1000.1.0", str(caught.exception)
         )
 
-    def _fictitious_matt_pin(self) -> SkillBranchPin:
-        provenance = parse_provenance(FICTITIOUS_PROVENANCE_TEXT)
-        return SkillBranchPin(
-            "skills.matt-pocock",
-            "docs/agents/tooling.md",
-            commit=provenance.matt_commit,
-            date=provenance.matt_date,
-        )
-
-    def test_skill_branch_pin_current_and_newer_head(self) -> None:
-        pin = self._fictitious_matt_pin()
-        url = f"https://api.github.com/repos/{MATT_SOURCE}/commits/main"
-        current_sha = "d" * 40
-        current = DictFetcher(
-            {
-                url: response(
-                    {
-                        "sha": current_sha,
-                        "commit": {"committer": {"date": "2099-01-02T03:04:05Z"}},
-                    }
-                )
-            }
-        )
-        self.assertIsNone(pin.resolve(current))
-
-        newer_sha = "e" * 40
-        newer = DictFetcher(
-            {
-                url: response(
-                    {
-                        "sha": newer_sha,
-                        "commit": {"committer": {"date": "2099-02-03T04:05:06Z"}},
-                    }
-                )
-            }
-        )
-        bump = pin.resolve(newer)
-        self.assertIsNotNone(bump)
-        bump = cast(Bump, bump)
-        self.assertEqual(
-            bump.changes,
-            (
-                Change("matt-pocock.commit", "ddddddd", "eeeeeee"),
-                Change("matt-pocock.date", "2099-01-02", "2099-02-03"),
-            ),
-        )
-        self.assertEqual(
-            bump.upstream_url,
-            f"https://github.com/{MATT_SOURCE}/commit/{newer_sha}",
-        )
-        self.assertTrue(bump.proposal)
-
     def test_major_and_version_floors(self) -> None:
         docker = MajorFloorPin(
             "host.minimums.docker",
@@ -1510,12 +1336,10 @@ class PinContracts(unittest.TestCase):
         models_lock = models_result.lock
         if image_lock is None or host_lock is None or models_lock is None:
             self.fail("committed locks did not load")
-        provenance = _committed_provenance()
         pins = pin_registry(
             cast(ImageLock, image_lock),
             cast(HostLock, host_lock),
             cast(ModelsLock, models_lock),
-            provenance,
         )
         # Images in lock order, a built pin followed by its watched arguments,
         # then the host pins — derived from the loaded lock so the contract
@@ -1543,7 +1367,6 @@ class PinContracts(unittest.TestCase):
                 "models.rerank-2",
                 "models.1x32v-120d.generator",
                 "models.1x32v-120d.embed",
-                "skills.matt-pocock",
             ],
         )
         current = {pin.id: pin.current() for pin in pins}
@@ -1560,10 +1383,6 @@ class PinContracts(unittest.TestCase):
         self.assertIn(host_lock.gh_runner.version, current["host.gh_runner"])
         self.assertEqual(current["host.driver.branch"], host_lock.driver.branch)
         self.assertIn(host_lock.acceptance_vm_image.url, current["host.acceptance_vm_image"])
-        self.assertEqual(
-            current["skills.matt-pocock"],
-            f"main@{provenance.matt_commit} ({provenance.matt_date})",
-        )
 
     def test_built_pin_registry_places_apt_watches_after_the_image(self) -> None:
         image_result = load_image_lock_text(BUILT_IMAGE_LOCK_TEXT)
@@ -1575,12 +1394,10 @@ class PinContracts(unittest.TestCase):
         assert image_result.lock is not None
         assert host_result.lock is not None
         assert models_result.lock is not None
-        provenance = _committed_provenance()
         pins = pin_registry(
             image_result.lock,
             host_result.lock,
             models_result.lock,
-            provenance,
         )
         self.assertEqual(
             [pin.id for pin in pins[:2]],
@@ -1602,7 +1419,6 @@ class PinContracts(unittest.TestCase):
             image_result.lock,
             host_result.lock,
             models_result.lock,
-            _committed_provenance(),
         )
         self.assertEqual(
             [pin.id for pin in pins[:3]],
@@ -1628,12 +1444,10 @@ class PinContracts(unittest.TestCase):
         assert image_result.lock is not None
         assert host_result.lock is not None
         assert models_result.lock is not None
-        provenance = _committed_provenance()
         registry = pin_registry(
             image_result.lock,
             host_result.lock,
             models_result.lock,
-            provenance,
         )
         ids = [pin.id for pin in registry]
         model_ids = [pin_id for pin_id in ids if pin_id.startswith("models.")]
@@ -1642,9 +1456,8 @@ class PinContracts(unittest.TestCase):
             ["models.generator", "models.2x2v-2d.generator"],
         )
         first_model = ids.index(model_ids[0])
-        first_skill = ids.index("skills.matt-pocock")
         self.assertGreater(first_model, ids.index("host.acceptance_vm_image"))
-        self.assertLess(first_model, first_skill)
+        self.assertEqual(ids[first_model:], model_ids)
         model_pins = [pin for pin in registry if isinstance(pin, ModelPin)]
         self.assertIsNotNone(models_result.lock.profiles[0].embedding_space)
         self.assertIs(model_pins[0].space, models_result.lock.profiles[0].embedding_space)
@@ -1685,7 +1498,6 @@ class PinContracts(unittest.TestCase):
             "https://cloud-images.ubuntu.com/fictitious/20990101/fictitious-server-cloudimg-amd64.img",
             "a" * 64,
         )
-        matt = self._fictitious_matt_pin()
         cases = (
             (image, image.resolve(self._registry_responses(image.image.source, ["1.0", "1.1"], "sha256:" + "b" * 64))),
             (built, built.resolve(self._registry_responses(built.image.base, ["1.0", "1.1"], "sha256:" + "d" * 64))),
@@ -1725,7 +1537,6 @@ class PinContracts(unittest.TestCase):
                     "b" * 64 + " *fictitious-server-cloudimg-amd64.img\n"
                 ),
             }))),
-            (matt, matt.resolve(_fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03"))),
             (_fictitious_model_pin(), _fictitious_model_pin().resolve(_fictitious_model_fetcher())),
         )
         for pin, bump in cases:
@@ -1996,83 +1807,9 @@ class PatchContracts(unittest.TestCase):
             apply_bump(self.IMAGE_TEXT, guard_bump)
         self.assertIn("outside the bump", str(caught.exception))
 
-    def test_provenance_patcher_edits_only_its_line_and_requires_one(self) -> None:
-        changes = (
-            Change("matt-pocock.commit", "ddddddd", "eeeeeee"),
-            Change("matt-pocock.date", "2099-01-02", "2099-02-03"),
-        )
-        text = "before\n" + FICTITIOUS_PROVENANCE_TEXT + "after\n"
-        patched = patch_provenance(text, changes)
-        self.assertEqual(
-            parse_provenance(patched).matt_commit,
-            "eeeeeee",
-        )
-        self.assertEqual(parse_provenance(patched).matt_date, "2099-02-03")
-        self.assertEqual(patched.splitlines()[0], "before")
-        self.assertEqual(patched.splitlines()[-1], "after")
-        with self.assertRaises(SkillsRecordError):
-            patch_provenance(
-                text.replace("Provenance today:", "Record:", 1),
-                changes,
-            )
-        with self.assertRaises(SkillsRecordError):
-            patch_provenance(
-                text + FICTITIOUS_PROVENANCE_TEXT,
-                changes,
-            )
-
-    def test_apply_bump_dispatches_the_skill_record_and_surfaces_its_errors(self) -> None:
-        provenance_bump = Bump(
-            "skills.matt-pocock",
-            "docs/agents/tooling.md",
-            (
-                Change("matt-pocock.commit", "ddddddd", "eeeeeee"),
-                Change("matt-pocock.date", "2099-01-02", "2099-02-03"),
-            ),
-            "https://github.com/example/commit/eeeeeee",
-            True,
-        )
-        patched_provenance = apply_bump(FICTITIOUS_PROVENANCE_TEXT, provenance_bump)
-        self.assertEqual(parse_provenance(patched_provenance).matt_date, "2099-02-03")
-        with self.assertRaises(PatchError) as caught:
-            apply_bump(
-                FICTITIOUS_PROVENANCE_TEXT.replace("Provenance today:", "Record:", 1),
-                provenance_bump,
-            )
-        self.assertIn("exactly one provenance line", str(caught.exception))
-
-    def test_record_values_and_carries_read_the_skill_record(self) -> None:
-        provenance_bump = Bump(
-            "skills.matt-pocock",
-            "docs/agents/tooling.md",
-            (
-                Change("matt-pocock.commit", "ddddddd", "eeeeeee"),
-                Change("matt-pocock.date", "2099-01-02", "2099-02-03"),
-            ),
-            "",
-            True,
-        )
-        self.assertEqual(
-            record_values(FICTITIOUS_PROVENANCE_TEXT, provenance_bump),
-            ("ddddddd", "2099-01-02"),
-        )
-        self.assertFalse(carries(FICTITIOUS_PROVENANCE_TEXT, provenance_bump))
-        self.assertTrue(
-            carries(
-                apply_bump(FICTITIOUS_PROVENANCE_TEXT, provenance_bump),
-                provenance_bump,
-            )
-        )
-        self.assertIsNone(record_values("not a record", provenance_bump))
-        self.assertIsNone(
-            record_values(
-                FICTITIOUS_PROVENANCE_TEXT, replace(provenance_bump, lock="images.lock")
-            )
-        )
-
 
 class PinWatchHost:
-    """A recording Host serving origin/main's four pin-watch records."""
+    """A recording Host serving the pin-watch locks from origin/main."""
 
     def __init__(
         self,
@@ -2081,7 +1818,6 @@ class PinWatchHost:
         image_text: str | None = None,
         host_text: str | None = None,
         models_text: str | None = None,
-        tooling_text: str | None = None,
         branch_exists: bool = False,
         branch_text: str = "",
         branch_parent: str = "main",
@@ -2097,11 +1833,6 @@ class PinWatchHost:
             models_text
             if models_text is not None
             else (ROOT / "models.lock").read_text()
-        )
-        self.tooling_text = (
-            tooling_text
-            if tooling_text is not None
-            else _committed_tooling_text()
         )
         self.branch_exists = branch_exists
         self.branch_text = branch_text
@@ -2141,8 +1872,6 @@ class PinWatchHost:
             return subprocess.CompletedProcess(command, 0, self.host_text, "")
         if command[:3] == ("git", "show", "origin/main:models.lock"):
             return subprocess.CompletedProcess(command, 0, self.models_text, "")
-        if command[:3] == ("git", "show", "origin/main:docs/agents/tooling.md"):
-            return subprocess.CompletedProcess(command, 0, self.tooling_text, "")
         if command[:2] == ("gh", "pr") and command[2:4] == ("list", "--base"):
             return subprocess.CompletedProcess(command, 0, self.prs, "")
         if command[:3] == ("git", "rev-list", "--count"):
@@ -2233,7 +1962,6 @@ class PinWatchHost:
 def _cli_output(
     host: PinWatchHost, fetcher: DictFetcher, argv: list[str]
 ) -> tuple[int, str, str]:
-    _add_committed_skill_sources(fetcher)
     stdout, stderr = StringIO(), StringIO()
     with mock_patch("sys.stdout", stdout), mock_patch("sys.stderr", stderr):
         result = pinwatch_main(argv, host=host, fetcher=fetcher, root=Path("/repo"))
@@ -2460,11 +2188,6 @@ class PullRequestContracts(unittest.TestCase):
                 "9000.0.1",
             ),
             (
-                "skill ref",
-                Change("skills.example.ref", "9000.0.0", "9000.0.1"),
-                "9000.0.1",
-            ),
-            (
                 "build argument",
                 Change("images.example.build_args.VERSION", "9000.0.0", "9000.0.1"),
                 "9000.0.1",
@@ -2593,59 +2316,6 @@ class PullRequestContracts(unittest.TestCase):
         )
         self.assertNotIn("automatic updates disabled", body_for(driver, ()))
 
-    def test_skill_proposal_body_names_its_completion_recipe(self) -> None:
-        provenance = parse_provenance(FICTITIOUS_PROVENANCE_TEXT)
-        matt_pin = SkillBranchPin(
-            "skills.matt-pocock",
-            "docs/agents/tooling.md",
-            commit=provenance.matt_commit,
-            date=provenance.matt_date,
-        )
-        matt_bump = matt_pin.resolve(
-            _fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03")
-        )
-        assert matt_bump is not None
-        matt_body = body_for(matt_bump, ())
-        self.assertIn(
-            "per the skills refresh recipe in `docs/agents/tooling.md` before merging",
-            matt_body,
-        )
-        self.assertIn(
-            "python3 -m tools.pinwatch.skills --source mattpocock/skills <clone>",
-            matt_body,
-        )
-        self.assertIn("No hosted check can tell", matt_body)
-        self.assertNotIn("tests/fixtures/render", matt_body)
-        self.assertNotIn("This is a proposal:", matt_body)
-
-    def test_skill_push_adds_only_the_record(self) -> None:
-        provenance = parse_provenance(FICTITIOUS_PROVENANCE_TEXT)
-        record = "docs/agents/tooling.md"
-        resolved = SkillBranchPin(
-            "skills.matt-pocock",
-            "docs/agents/tooling.md",
-            commit=provenance.matt_commit,
-            date=provenance.matt_date,
-        ).resolve(_fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03"))
-        assert resolved is not None
-        patched = apply_bump(FICTITIOUS_PROVENANCE_TEXT, resolved)
-        host = PinWatchHost()
-        push_bump(host, Path("/repo"), "pin-watch/test", record, patched, "title")
-        self.assertEqual(
-            [call[0] for call in host.calls],
-            [
-                ("git", "checkout", "-B", "pin-watch/test", "origin/main"),
-                ("git", "add", record),
-                ("git", "commit", "-m", "title"),
-                ("git", "push", "--force", "origin", "pin-watch/test"),
-                ("git", "checkout", "--detach", "origin/main"),
-            ],
-        )
-        self.assertEqual(
-            set(host.files),
-            {f"/repo/{record}", "/repo/models.lock", "/repo/requirements-dev.txt"},
-        )
-
     def test_pull_request_closed_lookup_and_branch_state(self) -> None:
         prs = PullRequests(
             (
@@ -2762,7 +2432,6 @@ class CliContracts(unittest.TestCase):
             {
                 "/repo/images.lock": IMAGE_LOCK_TEXT,
                 "/repo/host.lock": (ROOT / "host.lock").read_text(),
-                "/repo/docs/agents/tooling.md": _committed_tooling_text(),
                 "/repo/docs/research/example.md": note_text,
             }
         )
@@ -2776,68 +2445,6 @@ class CliContracts(unittest.TestCase):
                 tags: response({"tags": ["1.0", tag]}),
                 head: response(headers={"Docker-Content-Digest": digest}),
             }
-        )
-
-    def _matt_bump(
-        self, sha: str = "e" * 40, date: str = "2099-02-03"
-    ) -> Bump:
-        provenance = parse_provenance(FICTITIOUS_PROVENANCE_TEXT)
-        pin = SkillBranchPin(
-            "skills.matt-pocock",
-            "docs/agents/tooling.md",
-            commit=provenance.matt_commit,
-            date=provenance.matt_date,
-        )
-        bump = pin.resolve(_fictitious_skill_fetcher(matt_sha=sha, matt_date=date))
-        assert bump is not None
-        return bump
-
-    @staticmethod
-    def _completed_at(bump: Bump, commit: str, date: str) -> Bump:
-        """The bump a person's completion holds: *bump*'s values as the old ones."""
-
-        commit_change, date_change = bump.changes
-        return replace(
-            bump,
-            changes=(
-                replace(commit_change, old=commit_change.new, new=commit),
-                replace(date_change, old=date_change.new, new=date),
-            ),
-        )
-
-    def _skill_pr(
-        self,
-        pin_id: str,
-        title: str,
-        *,
-        state: str = "OPEN",
-        number: int = 27,
-    ) -> dict[str, object]:
-        closed = None if state == "OPEN" else "2026-09-01T00:00:00Z"
-        return {
-            "number": number,
-            "url": f"https://github.com/acme/repo/pull/{number}",
-            "title": title,
-            "headRefName": f"pin-watch/{pin_id}",
-            "state": state,
-            "mergedAt": closed if state == "MERGED" else None,
-            "closedAt": closed,
-        }
-
-    def test_skill_proposal_is_a_dry_run_row(self) -> None:
-        host = PinWatchHost(tooling_text=FICTITIOUS_PROVENANCE_TEXT)
-        result, stdout, stderr = _cli_output(
-            host,
-            _fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03"),
-            ["--only", "skills.matt-pocock", "--dry-run"],
-        )
-        self.assertEqual(result, 0, stderr)
-        self.assertIn(
-            "skills.matt-pocock: would be opened — ddddddd → eeeeeee (proposal)", stdout
-        )
-        self.assertEqual(
-            set(host.files),
-            {"/repo/models.lock", "/repo/requirements-dev.txt"},
         )
 
     def test_pypi_project_proposal_is_a_dry_run_row(self) -> None:
@@ -2866,267 +2473,6 @@ class CliContracts(unittest.TestCase):
             stdout,
         )
 
-    def test_skill_watch_commit_only_is_unchanged_or_updated_after_main_moves(self) -> None:
-        bump = self._matt_bump()
-        patched = apply_bump(FICTITIOUS_PROVENANCE_TEXT, bump)
-        title = title_for(bump)
-        for parent, main, expected, pushes in (
-            ("main", "main", "unchanged", False),
-            ("old-main", "new-main", "updated", True),
-        ):
-            with self.subTest(parent=parent):
-                host = PinWatchHost(
-                    prs=[self._skill_pr("skills.matt-pocock", title)],
-                    tooling_text=FICTITIOUS_PROVENANCE_TEXT,
-                    branch_exists=True,
-                    branch_text=patched,
-                    branch_parent=parent,
-                    main_commit=main,
-                    rev_list_count=1,
-                )
-                result, stdout, _stderr = _cli_output(
-                    host,
-                    _fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03"),
-                    ["--only", "skills.matt-pocock"],
-                )
-                self.assertEqual(result, 0, _stderr)
-                self.assertIn(f"skills.matt-pocock: {expected}", stdout)
-                self.assertEqual(
-                    any(call[0][:3] == ("git", "push", "--force") for call in host.calls),
-                    pushes,
-                )
-
-    def test_human_skill_branch_is_completed_without_push_or_edit(self) -> None:
-        bump = self._matt_bump()
-        patched = apply_bump(FICTITIOUS_PROVENANCE_TEXT, bump)
-        title = title_for(bump)
-        host = PinWatchHost(
-            prs=[self._skill_pr("skills.matt-pocock", title)],
-            tooling_text=FICTITIOUS_PROVENANCE_TEXT,
-            branch_exists=True,
-            branch_text=patched,
-            branch_head="human-head",
-            rev_list_count=2,
-        )
-        result, stdout, stderr = _cli_output(
-            host,
-            _fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03"),
-            ["--only", "skills.matt-pocock"],
-        )
-        self.assertEqual(result, 0, stderr)
-        self.assertIn("skills.matt-pocock: completed — human-head", stdout)
-        self.assertFalse(
-            any(call[0][:2] == ("git", "push") or call[0][:3] == ("gh", "pr", "edit") for call in host.calls)
-        )
-
-    def test_human_skill_branch_is_retitled_from_its_record(self) -> None:
-        bump = self._matt_bump()
-        branch_bump = self._completed_at(bump, "fffffff", "2099-03-04")
-        branch_text = apply_bump(
-            apply_bump(FICTITIOUS_PROVENANCE_TEXT, bump), branch_bump
-        )
-        pr = self._skill_pr("skills.matt-pocock", "old title")
-        host = PinWatchHost(
-            prs=[pr],
-            tooling_text=FICTITIOUS_PROVENANCE_TEXT,
-            branch_exists=True,
-            branch_text=branch_text,
-            branch_head="human-head",
-            rev_list_count=2,
-        )
-        result, stdout, stderr = _cli_output(
-            host,
-            _fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03"),
-            ["--only", "skills.matt-pocock"],
-        )
-        self.assertEqual(result, 0, stderr)
-        self.assertIn(
-            "skills.matt-pocock: completed — human-head — PR "
-            "https://github.com/acme/repo/pull/27 retitled to fffffff; upstream now eeeeeee",
-            stdout,
-        )
-        edit_calls = [call for call in host.calls if call[0][:3] == ("gh", "pr", "edit")]
-        self.assertEqual(len(edit_calls), 1)
-        body = edit_calls[0][1] or ""
-        self.assertIn("fffffff", body)
-        self.assertNotIn("tests/fixtures/render", body)
-        # The body describes what the branch holds, its upstream page included.
-        self.assertIn(f"https://github.com/{MATT_SOURCE}/commit/fffffff", body)
-        self.assertNotIn("/commit/eeeeeee", body)
-
-        dry_host = PinWatchHost(
-            prs=[pr],
-            tooling_text=FICTITIOUS_PROVENANCE_TEXT,
-            branch_exists=True,
-            branch_text=branch_text,
-            branch_head="human-head",
-            rev_list_count=2,
-        )
-        result, stdout, stderr = _cli_output(
-            dry_host,
-            _fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03"),
-            ["--only", "skills.matt-pocock", "--dry-run"],
-        )
-        self.assertEqual(result, 0, stderr)
-        self.assertIn("would be retitled to fffffff; upstream now eeeeeee", stdout)
-        self.assertFalse(any(call[0][:3] == ("gh", "pr", "edit") for call in dry_host.calls))
-
-    def test_human_skill_branch_without_a_readable_record_is_left_alone(self) -> None:
-        """The commit count is judged before a missing record can read as stale."""
-
-        bump = self._matt_bump()
-        host = PinWatchHost(
-            prs=[self._skill_pr("skills.matt-pocock", title_for(bump))],
-            tooling_text=FICTITIOUS_PROVENANCE_TEXT,
-            branch_exists=True,
-            branch_head="human-head",
-            rev_list_count=3,
-        )
-        host.fail_once[
-            ("git", "show", "origin/pin-watch/skills.matt-pocock:docs/agents/tooling.md")
-        ] = "fatal: path 'docs/agents/tooling.md' does not exist"
-        result, stdout, stderr = _cli_output(
-            host,
-            _fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03"),
-            ["--only", "skills.matt-pocock"],
-        )
-        self.assertEqual(result, 0, stderr)
-        self.assertIn(
-            "skills.matt-pocock: completed — human-head; upstream now eeeeeee",
-            stdout,
-        )
-        self.assertFalse(
-            any(call[0][:2] in {("git", "push"), ("git", "checkout")} for call in host.calls)
-        )
-        self.assertFalse(any(call[0][:3] == ("gh", "pr", "edit") for call in host.calls))
-
-    def test_human_skill_branch_reports_newer_upstream_and_only_edits_bad_title(self) -> None:
-        initial = self._matt_bump()
-        branch_bump = self._completed_at(initial, "fffffff", "2099-03-04")
-        branch_text = apply_bump(
-            apply_bump(FICTITIOUS_PROVENANCE_TEXT, initial), branch_bump
-        )
-        current = self._matt_bump("9" * 40, "2099-04-05")
-        branch_title = title_for(
-            replace(
-                current,
-                changes=tuple(
-                    replace(change, new=value)
-                    for change, value in zip(
-                        current.changes, ("fffffff", "2099-03-04"), strict=True
-                    )
-                ),
-            )
-        )
-        for title, edits in ((branch_title, False), ("wrong title", True)):
-            with self.subTest(title=title):
-                host = PinWatchHost(
-                    prs=[self._skill_pr("skills.matt-pocock", title)],
-                    tooling_text=FICTITIOUS_PROVENANCE_TEXT,
-                    branch_exists=True,
-                    branch_text=branch_text,
-                    branch_head="human-head",
-                    rev_list_count=2,
-                )
-                result, stdout, _stderr = _cli_output(
-                    host,
-                    _fictitious_skill_fetcher(matt_sha="9" * 40, matt_date="2099-04-05"),
-                    ["--only", "skills.matt-pocock"],
-                )
-                self.assertEqual(result, 0, _stderr)
-                self.assertIn(
-                    "completed — human-head" + (
-                        " — PR https://github.com/acme/repo/pull/27 retitled to fffffff"
-                        if edits
-                        else ""
-                    ) + "; upstream now 9999999",
-                    stdout,
-                )
-                self.assertEqual(
-                    any(call[0][:3] == ("gh", "pr", "edit") for call in host.calls),
-                    edits,
-                )
-
-    def test_completed_skill_with_unparseable_or_main_record_is_left_alone(self) -> None:
-        for label, branch_text in (
-            ("unparseable", "not a skills record\n"),
-            ("main value", FICTITIOUS_PROVENANCE_TEXT),
-        ):
-            with self.subTest(record=label):
-                host = PinWatchHost(
-                    prs=[self._skill_pr("skills.matt-pocock", "old title")],
-                    tooling_text=FICTITIOUS_PROVENANCE_TEXT,
-                    branch_exists=True,
-                    branch_text=branch_text,
-                    branch_head="human-head",
-                    rev_list_count=2,
-                )
-                result, stdout, _stderr = _cli_output(
-                    host,
-                    _fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03"),
-                    ["--only", "skills.matt-pocock"],
-                )
-                self.assertEqual(result, 0, _stderr)
-                self.assertIn("skills.matt-pocock: completed — human-head", stdout)
-                self.assertFalse(any(call[0][:3] == ("gh", "pr", "edit") for call in host.calls))
-
-    def test_skill_branch_count_failures_are_failed_rows_without_mutation(self) -> None:
-        bump = self._matt_bump()
-        patched = apply_bump(FICTITIOUS_PROVENANCE_TEXT, bump)
-        for label, count, failure in (
-            ("command failure", 2, "fatal: bad revision"),
-            ("non-integer", "not an integer", None),
-        ):
-            with self.subTest(result=label):
-                host = PinWatchHost(
-                    prs=[self._skill_pr("skills.matt-pocock", title_for(bump))],
-                    tooling_text=FICTITIOUS_PROVENANCE_TEXT,
-                    branch_exists=True,
-                    branch_text=patched,
-                    rev_list_count=count,
-                )
-                if failure is not None:
-                    host.fail_once[("git", "rev-list", "--count")] = failure
-                result, stdout, _stderr = _cli_output(
-                    host,
-                    _fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03"),
-                    ["--only", "skills.matt-pocock"],
-                )
-                self.assertEqual(result, 1)
-                self.assertIn("skills.matt-pocock: failed — git rev-list --count", stdout)
-                self.assertFalse(any(call[0][:3] == ("git", "push", "--force") for call in host.calls))
-                self.assertFalse(any(call[0][:3] == ("gh", "pr", "edit") for call in host.calls))
-
-    def test_skill_pr_after_merge_or_close_follows_the_state_table(self) -> None:
-        """A merge, or a close of an older proposal, opens fresh; a close of the
-        same proposal is a human's no and reopens nothing (the declined rule is
-        the same for a skill record as for every other pin)."""
-
-        current = self._matt_bump()
-        earlier = self._matt_bump("c" * 40, "2099-01-15")
-        cases = (
-            ("MERGED", title_for(current), "opened", True),
-            ("CLOSED", title_for(earlier), "opened", True),
-            ("CLOSED", title_for(current), "declined", False),
-        )
-        for state, title, row, creates in cases:
-            with self.subTest(state=state, title=title):
-                host = PinWatchHost(
-                    prs=[self._skill_pr("skills.matt-pocock", title, state=state)],
-                    tooling_text=FICTITIOUS_PROVENANCE_TEXT,
-                )
-                result, stdout, stderr = _cli_output(
-                    host,
-                    _fictitious_skill_fetcher(matt_sha="e" * 40, matt_date="2099-02-03"),
-                    ["--only", "skills.matt-pocock"],
-                )
-                self.assertEqual(result, 0, stderr)
-                self.assertIn(f"skills.matt-pocock: {row}", stdout)
-                self.assertEqual(
-                    any(call[0][:3] == ("gh", "pr", "create") for call in host.calls),
-                    creates,
-                )
-
     def test_bump_pushes_then_creates_with_stdin_body(self) -> None:
         digest = "sha256:" + "b" * 64
         host = PinWatchHost()
@@ -3138,7 +2484,7 @@ class CliContracts(unittest.TestCase):
         self.assertIn("→", stdout)
         commands = [call[0] for call in host.calls]
         self.assertEqual(
-            commands[7:14],
+            commands[6:],
             [
                 ("git", "checkout", "-B", "pin-watch/images.caddy", "origin/main"),
                 (sys.executable, "tests/regenerate_render_fixtures.py"),
@@ -3446,13 +2792,15 @@ class CliContracts(unittest.TestCase):
     CADDY_TITLE = "pin watch: images.caddy docker.io/library/example:1.0 → docker.io/library/example:1.1"
     CURRENT_DIGEST = CADDY_DIGEST
 
-    def _pr(self, title: str, state: str, number: int = 8) -> dict[str, object]:
+    def _pr(
+        self, title: str, state: str, number: int = 8, *, pin_id: str = "images.caddy"
+    ) -> dict[str, object]:
         closed = None if state == "OPEN" else "2026-09-01T00:00:00Z"
         return {
             "number": number,
             "url": f"https://github.com/acme/repo/pull/{number}",
             "title": title,
-            "headRefName": "pin-watch/images.caddy",
+            "headRefName": f"pin-watch/{pin_id}",
             "state": state,
             "mergedAt": closed if state == "MERGED" else None,
             "closedAt": closed,
@@ -3475,7 +2823,6 @@ class CliContracts(unittest.TestCase):
                 ("git", "show"),
                 ("git", "show"),
                 ("git", "show"),
-                ("git", "show"),
                 ("gh", "pr"),
             ],
         )
@@ -3492,7 +2839,6 @@ class CliContracts(unittest.TestCase):
                 "origin/main:images.lock",
                 "origin/main:host.lock",
                 "origin/main:models.lock",
-                "origin/main:docs/agents/tooling.md",
             ],
         )
         self.assertEqual(
@@ -3794,6 +3140,7 @@ class CliContracts(unittest.TestCase):
         self.assertEqual(len(current_fetcher.calls), 1)
 
         dry_host = PinWatchHost(models_text=FICTITIOUS_MODELS_LOCK_TEXT)
+        files_before = dry_host.files.copy()
         result, stdout, stderr = _cli_output(
             dry_host,
             _fictitious_model_fetcher(),
@@ -3801,7 +3148,7 @@ class CliContracts(unittest.TestCase):
         )
         self.assertEqual(result, 0, stderr)
         self.assertIn("models.generator: would be opened", stdout)
-        self.assertFalse(any(call[0][:2] == ("git", "push") for call in dry_host.calls))
+        self._assert_branch_left_alone(dry_host, files_before)
 
         open_host = PinWatchHost(models_text=FICTITIOUS_MODELS_LOCK_TEXT)
         result, stdout, stderr = _cli_output(
@@ -3865,7 +3212,7 @@ class CliContracts(unittest.TestCase):
         title = title_for(bump)
         host = PinWatchHost(
             models_text=FICTITIOUS_MODELS_LOCK_TEXT,
-            prs=[self._skill_pr("models.generator", title)],
+            prs=[self._pr(title, "OPEN", pin_id=pin.id)],
             branch_exists=True,
             branch_text=patched,
             branch_head="human-model-head",
@@ -3888,7 +3235,7 @@ class CliContracts(unittest.TestCase):
         older_branch = apply_bump(FICTITIOUS_MODELS_LOCK_TEXT, older_bump)
         older_host = PinWatchHost(
             models_text=FICTITIOUS_MODELS_LOCK_TEXT,
-            prs=[self._skill_pr("models.generator", title)],
+            prs=[self._pr(title, "OPEN", pin_id=pin.id)],
             branch_exists=True,
             branch_text=older_branch,
             branch_head="older-model-head",
@@ -3921,6 +3268,78 @@ class CliContracts(unittest.TestCase):
         )
         self.assertEqual(state.state, "completed")
         self.assertFalse(state.carries)
+
+    def _assert_branch_left_alone(
+        self, host: PinWatchHost, files_before: dict[str, str]
+    ) -> None:
+        mutations = [
+            command
+            for command, _ in host.calls
+            if command[:2] in {
+                ("git", "checkout"),
+                ("git", "add"),
+                ("git", "commit"),
+                ("git", "push"),
+            }
+            or (command[:2] == ("gh", "pr") and command[2] != "list")
+        ]
+        self.assertEqual(mutations, [])
+        self.assertEqual(host.files, files_before)
+
+    def test_model_branch_count_failures_are_failed_rows_without_mutation(self) -> None:
+        pin = _fictitious_model_pin()
+        fetcher = _fictitious_model_fetcher()
+        bump = pin.resolve(fetcher)
+        assert bump is not None and bump.proposal
+        patched = apply_bump(FICTITIOUS_MODELS_LOCK_TEXT, bump)
+        for count, failure in ((2, "fatal: bad revision"), ("not an integer", None)):
+            with self.subTest(count=count, failure=failure):
+                host = PinWatchHost(
+                    models_text=FICTITIOUS_MODELS_LOCK_TEXT,
+                    prs=[self._pr(title_for(bump), "OPEN", pin_id=pin.id)],
+                    branch_exists=True,
+                    branch_text=patched,
+                    rev_list_count=count,
+                )
+                if failure is not None:
+                    host.fail_once[("git", "rev-list", "--count")] = failure
+                files_before = host.files.copy()
+                result, stdout, stderr = _cli_output(host, fetcher, ["--only", pin.id])
+                self.assertEqual(result, 1, stderr)
+                self.assertIn(f"{pin.id}: failed — git rev-list --count", stdout)
+                self.assertIn(". Fix: ", stdout)
+                self._assert_branch_left_alone(host, files_before)
+
+    def test_human_model_branch_without_the_current_record_is_left_alone(self) -> None:
+        pin = _fictitious_model_pin()
+        fetcher = _fictitious_model_fetcher()
+        bump = pin.resolve(fetcher)
+        assert bump is not None and bump.proposal
+        for label, branch_text in (
+            ("missing", ""),
+            ("unparseable", "not a models record\n"),
+            ("main value", FICTITIOUS_MODELS_LOCK_TEXT),
+        ):
+            with self.subTest(record=label):
+                host = PinWatchHost(
+                    models_text=FICTITIOUS_MODELS_LOCK_TEXT,
+                    prs=[self._pr(title_for(bump), "OPEN", pin_id=pin.id)],
+                    branch_exists=True,
+                    branch_text=branch_text,
+                    branch_head="human-model-head",
+                    rev_list_count=3,
+                )
+                if label == "missing":
+                    branch_record = f"origin/pin-watch/{pin.id}:{pin.lock}"
+                    host.fail_once[("git", "show", branch_record)] = "fatal: branch record does not exist"
+                files_before = host.files.copy()
+                result, stdout, stderr = _cli_output(host, fetcher, ["--only", pin.id])
+                self.assertEqual(result, 0, stderr)
+                self.assertIn(
+                    f"{pin.id}: completed — human-model-head; upstream now {bump.changes[0].new}",
+                    stdout,
+                )
+                self._assert_branch_left_alone(host, files_before)
 
 
 class DatedCommitTags(unittest.TestCase):

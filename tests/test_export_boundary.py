@@ -22,16 +22,20 @@ from urllib.parse import unquote, urlsplit
 from gideon.evaluation import evalset
 from tools.exportboundary import (
     EXCLUDED_PREFIXES,
+    KEPT_NOTE_PATTERNS,
+    OMITTED_NOTE_PATTERNS,
     absent_from_export,
     excluded_modules,
     in_export_tree,
     is_excluded,
     is_file_prefix,
+    omitted_note_text_pattern,
     text_pattern,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
 ATTRIBUTES_PATH = Path(".gitattributes")
+RELEASE_NOTES = "docs/release-notes/"
 # The list itself and the pin watch's paths module, which names excluded paths.
 TEXT_RULE_EXEMPT = (
     "tools/exportboundary.py",
@@ -66,13 +70,17 @@ def _finding(root: Path, path: Path, line: int, problem: str, fix: str) -> Findi
     return Finding(path.relative_to(root), line, problem, fix)
 
 
-def _attribute_entries(text: str) -> tuple[tuple[int, str, bool], ...]:
-    entries: list[tuple[int, str, bool]] = []
+def _attribute_entries(text: str) -> tuple[tuple[int, str, str], ...]:
+    entries: list[tuple[int, str, str]] = []
     for line_number, line in enumerate(text.splitlines(), 1):
         fields = line.split()
-        if "export-ignore" in fields and fields.index("export-ignore") > 0:
-            raw_prefix = fields[0]
-            entries.append((line_number, raw_prefix.rstrip("/"), raw_prefix.endswith("/")))
+        if not fields or fields[0].startswith("#"):
+            continue
+        entries.extend(
+            (line_number, fields[0], attribute)
+            for attribute in fields[1:]
+            if attribute in ("export-ignore", "-export-ignore")
+        )
     return tuple(entries)
 
 
@@ -89,30 +97,80 @@ def rule_attributes(root: Path) -> list[Finding]:
                 path,
                 1,
                 ".gitattributes is missing",
-                "Create .gitattributes with one export-ignore line per prefix.",
+                "Create .gitattributes with the export-ignore prefixes and release-note patterns.",
             )
         ]
     entries = _attribute_entries(text)
-    mirrored = {prefix for _line, prefix, _has_trailing_slash in entries}
+    mirrored = {raw.rstrip("/") for _, raw, attr in entries if attr == "export-ignore"}
     allowed = set(EXCLUDED_PREFIXES)
+    note_attributes = {
+        **dict.fromkeys(OMITTED_NOTE_PATTERNS, "export-ignore"),
+        **dict.fromkeys(KEPT_NOTE_PATTERNS, "-export-ignore"),
+    }
     findings: list[Finding] = []
+    next_line = len(text.splitlines()) + 1
     for prefix in EXCLUDED_PREFIXES:
         if prefix in mirrored:
             continue
-        line = len(text.splitlines()) + 1
         rendered = prefix if is_file_prefix(root, prefix) else prefix + "/"
         findings.append(
             _finding(
                 root,
                 path,
-                line,
+                next_line,
                 f"excluded prefix {prefix!r} has no export-ignore line",
                 f"Add {rendered} export-ignore to .gitattributes.",
             )
         )
-    for line, prefix, has_trailing_slash in entries:
-        if prefix not in allowed or not (root / prefix).exists():
+    mirrored_patterns = {(raw, attr) for _, raw, attr in entries}
+    for pattern, attribute in note_attributes.items():
+        if (pattern, attribute) in mirrored_patterns:
             continue
+        findings.append(
+            _finding(
+                root,
+                path,
+                next_line,
+                f"release-note pattern {pattern!r} has no {attribute} line",
+                f"Add {pattern} {attribute} to .gitattributes.",
+            )
+        )
+    last_omitted_line = max(
+        (
+            line
+            for line, raw, attr in entries
+            if raw in OMITTED_NOTE_PATTERNS and attr == "export-ignore"
+        ),
+        default=0,
+    )
+    for line, raw, attribute in entries:
+        if note_attributes.get(raw) == attribute:
+            if attribute == "-export-ignore" and line < last_omitted_line:
+                findings.append(
+                    _finding(
+                        root,
+                        path,
+                        line,
+                        f"kept release-note pattern {raw!r} is out of order",
+                        "Move the -export-ignore line after all omitted release-note patterns.",
+                    )
+                )
+            continue
+        prefix = raw.rstrip("/")
+        if attribute != "export-ignore" or prefix not in allowed:
+            findings.append(
+                _finding(
+                    root,
+                    path,
+                    line,
+                    f"{attribute} line names unknown prefix or pattern {raw!r}",
+                    f"Remove the stray {attribute} line or mirror its rule in tools/exportboundary.py.",
+                )
+            )
+            continue
+        if not (root / prefix).exists():
+            continue
+        has_trailing_slash = raw.endswith("/")
         expected_trailing_slash = not is_file_prefix(root, prefix)
         if has_trailing_slash == expected_trailing_slash:
             continue
@@ -126,39 +184,48 @@ def rule_attributes(root: Path) -> list[Finding]:
                 f"Use {rendered} export-ignore in .gitattributes.",
             )
         )
-    for line, prefix, _has_trailing_slash in entries:
-        if prefix in allowed:
-            continue
-        findings.append(
-            _finding(
-                root,
-                path,
-                line,
-                f"export-ignore line names unknown prefix {prefix!r}",
-                "Remove the stray export-ignore line or add the prefix to tools/exportboundary.py.",
-            )
-        )
     return findings
 
 
 def rule_archive(root: Path) -> list[Finding]:
-    """Find excluded members emitted by Git's worktree-attribute archive."""
+    """Find excluded archive members and kept release notes missing from it."""
 
-    command = ["git", "archive", "--worktree-attributes", "--format=tar", "HEAD"]
-    result = subprocess.run(command, cwd=root, capture_output=True, check=False)
-    if result.returncode != 0:
-        return [
-            _finding(
-                root,
-                root / ".git",
-                0,
-                f"git archive refused with exit code {result.returncode}",
-                "Run git archive --worktree-attributes --format=tar HEAD from the repository root.",
-            )
-        ]
+    outputs: list[bytes] = []
+    for arguments in (
+        ("archive", "--worktree-attributes", "--format=tar", "HEAD"),
+        ("ls-tree", "-r", "--name-only", "-z", "HEAD", "--", RELEASE_NOTES),
+    ):
+        command = ["git", *arguments]
+        rendered = " ".join(command)
+        try:
+            result = subprocess.run(command, cwd=root, capture_output=True, check=False)
+        except OSError as error:
+            return [
+                _finding(
+                    root,
+                    root / ".git",
+                    0,
+                    f"git {arguments[0]} could not run: {error}",
+                    f"Make Git available and run {rendered} from the repository root.",
+                )
+            ]
+        if result.returncode != 0:
+            return [
+                _finding(
+                    root,
+                    root / ".git",
+                    0,
+                    f"git {arguments[0]} refused with exit code {result.returncode}",
+                    f"Run {rendered} from the repository root.",
+                )
+            ]
+        outputs.append(result.stdout)
+    archive_bytes, tree_bytes = outputs
+
     findings: list[Finding] = []
-    with tarfile.open(fileobj=BytesIO(result.stdout), mode="r:") as archive:
-        for member in archive.getmembers():
+    archived_notes: set[str] = set()
+    with tarfile.open(fileobj=BytesIO(archive_bytes), mode="r:") as archive:
+        for member in archive:
             if is_excluded(member.name):
                 findings.append(
                     _finding(
@@ -166,9 +233,22 @@ def rule_archive(root: Path) -> list[Finding]:
                         root / member.name,
                         0,
                         f"excluded path {member.name!r} is present in the Git archive",
-                        "Add the excluded prefix's export-ignore line to .gitattributes.",
+                        "Restore its export-ignore rule in .gitattributes.",
                     )
                 )
+            elif member.name.startswith(RELEASE_NOTES) and not member.isdir():
+                archived_notes.add(member.name)
+    expected_notes = {
+        name for name in os.fsdecode(tree_bytes).split("\0") if name and not is_excluded(name)
+    }
+    for name in sorted(expected_notes ^ archived_notes):
+        if name in expected_notes:
+            problem = f"kept release note {name!r} is missing from the Git archive"
+            fix = "Check the note patterns in .gitattributes and put the kept -export-ignore line after the omitted line."
+        else:
+            problem = f"archived release note {name!r} is absent from the HEAD listing"
+            fix = "Check that the archive and tree listing both describe the same HEAD."
+        findings.append(_finding(root, root / name, 0, problem, fix))
     return findings
 
 
@@ -231,6 +311,7 @@ def rule_text(
 
     findings: list[Finding] = []
     patterns = {prefix: text_pattern(root, prefix) for prefix in EXCLUDED_PREFIXES}
+    note_pattern = omitted_note_text_pattern()
     for path in _text_files(root):
         relative = path.relative_to(root).as_posix()
         if relative in exempt or any(
@@ -253,6 +334,17 @@ def rule_text(
                         line_number,
                         f"text names excluded prefix {prefix!r}",
                         f"Remove or retarget the {prefix!r} reference.",
+                    )
+                )
+            for match in note_pattern.finditer(line):
+                note = match.group()
+                findings.append(
+                    _finding(
+                        root,
+                        path,
+                        line_number,
+                        f"text names omitted release note {note!r}",
+                        f"Remove or retarget the {note!r} reference.",
                     )
                 )
     return findings
@@ -459,6 +551,14 @@ def _git(root: Path, *arguments: str) -> None:
         raise AssertionError(f"git {' '.join(arguments)} failed: {result.stderr}")
 
 
+def _commit_seed(root: Path) -> None:
+    _git(root, "init", "-b", "main")
+    _git(root, "config", "user.name", "Export Boundary Test")
+    _git(root, "config", "user.email", "export-boundary@example.test")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "seed")
+
+
 class CommittedTree(unittest.TestCase):
     def test_release_signers_are_carried(self) -> None:
         path = Path("config/release-signers")
@@ -495,6 +595,13 @@ class CommittedTree(unittest.TestCase):
         items = rule_archive(ROOT)
         if items:
             self.fail(render_findings(items))
+
+    def test_exported_tree_has_no_omitted_notes(self) -> None:
+        if in_export_tree(ROOT):
+            notes = sorted(
+                path.relative_to(ROOT).as_posix() for path in (ROOT / RELEASE_NOTES).glob("*")
+            )
+            self.assertEqual([note for note in notes if is_excluded(note)], [])
 
     def test_committed_held_out_sidecars(self) -> None:
         items = rule_held_out(ROOT)
@@ -567,21 +674,67 @@ class SeededTrees(unittest.TestCase):
         self.assertEqual(shape_findings[0].line, 1)
         self.assertIn("Use CLAUDE.md export-ignore", shape_findings[0].fix)
 
+    def test_attributes_reports_missing_stray_and_misordered_note_patterns(self) -> None:
+        prefixes = "".join(f"{prefix} export-ignore\n" for prefix in EXCLUDED_PREFIXES)
+        omitted = "".join(f"{pattern} export-ignore\n" for pattern in OMITTED_NOTE_PATTERNS)
+        kept = "".join(f"{pattern} -export-ignore\n" for pattern in KEPT_NOTE_PATTERNS)
+        stray = f"{RELEASE_NOTES}v99.*.md -export-ignore\n"
+        cases = (
+            (omitted, "has no -export-ignore line", kept.strip()),
+            (kept, "has no export-ignore line", omitted.strip()),
+            (omitted + kept + stray, "unknown prefix or pattern", "Remove the stray"),
+            (kept + omitted, "out of order", "after all omitted"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for attributes, problem, fix in cases:
+                with self.subTest(problem=problem):
+                    (root / ATTRIBUTES_PATH).write_text(prefixes + attributes, encoding="utf-8")
+                    items = rule_attributes(root)
+                    self.assertEqual(len(items), 1, render_findings(items))
+                    self.assertEqual(items[0].path, ATTRIBUTES_PATH)
+                    self.assertIn(problem, items[0].problem)
+                    self.assertIn(fix, items[0].fix)
+
     def test_archive_reports_excluded_member(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".scratch").mkdir()
             (root / ".scratch" / "secret.md").write_text("secret\n", encoding="utf-8")
             (root / ".gitattributes").write_text("*.sh text eol=lf\n", encoding="utf-8")
-            _git(root, "init", "-b", "main")
-            _git(root, "config", "user.name", "Export Boundary Test")
-            _git(root, "config", "user.email", "export-boundary@example.test")
-            _git(root, "add", ".")
-            _git(root, "commit", "-m", "seed")
+            _commit_seed(root)
             items = rule_archive(root)
         self.assertTrue(items)
         self.assertEqual(items[0].path, Path(".scratch"))
         self.assertEqual(items[0].line, 0)
+
+    def test_archive_reports_omitted_and_missing_kept_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / RELEASE_NOTES).mkdir(parents=True)
+            omitted = Path(RELEASE_NOTES) / "v0.3.701.md"
+            kept = Path(RELEASE_NOTES) / "v0.3.0.md"
+            for note in (omitted, kept):
+                (root / note).write_text("A seeded release note.\n", encoding="utf-8")
+            attributes = root / ATTRIBUTES_PATH
+            attributes.write_text("*.sh text eol=lf\n", encoding="utf-8")
+            _commit_seed(root)
+
+            items = rule_archive(root)
+            self.assertEqual([item.path for item in items], [omitted])
+            self.assertIn("is present", items[0].problem)
+
+            omit_lines = "".join(f"{pattern} export-ignore\n" for pattern in OMITTED_NOTE_PATTERNS)
+            attributes.write_text(omit_lines, encoding="utf-8")
+            items = rule_archive(root)
+            self.assertEqual([item.path for item in items], [kept])
+            self.assertIn("is missing", items[0].problem)
+            self.assertIn("-export-ignore", items[0].fix)
+
+            keep_lines = "".join(f"{pattern} -export-ignore\n" for pattern in KEPT_NOTE_PATTERNS)
+            attributes.write_text(omit_lines + keep_lines, encoding="utf-8")
+            (root / RELEASE_NOTES / "v99.0.0.md").write_text("An uncommitted note.\n", encoding="utf-8")
+            self.assertEqual(rule_archive(root), [])
 
     def test_text_reports_excluded_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -622,6 +775,17 @@ class SeededTrees(unittest.TestCase):
             [Path("gideon/api/sibling-research-note.py")],
         )
 
+    def test_text_reports_omitted_note_path(self) -> None:
+        note = f"{RELEASE_NOTES}v0.3.701.md"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "gideon" / "source.py"
+            path.parent.mkdir()
+            path.write_text(f'NOTE = "{note}"\n', encoding="utf-8")
+            items = rule_text(root)
+        self.assertEqual([(item.path, item.line) for item in items], [(Path("gideon/source.py"), 1)])
+        self.assertIn(note, items[0].problem)
+
     def test_text_reports_excluded_prefix_in_readme(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -650,6 +814,15 @@ class SeededTrees(unittest.TestCase):
         self.assertEqual(items[0].path, Path("docs/kept.md"))
         self.assertEqual(items[0].line, 1)
         self.assertIn("backticked text", items[0].fix)
+
+    def test_links_reports_omitted_note_target(self) -> None:
+        note = f"{RELEASE_NOTES}v0.3.701.md"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "kept.md").write_text(f"[Patch note]({note})\n", encoding="utf-8")
+            items = rule_links(root)
+        self.assertEqual([(item.path, item.line) for item in items], [(Path("kept.md"), 1)])
+        self.assertIn(note, items[0].problem)
 
     def test_imports_report_omitted_modules(self) -> None:
         sources = {
@@ -700,6 +873,30 @@ class SeededTrees(unittest.TestCase):
 
 
 class HelperContracts(unittest.TestCase):
+    def test_release_note_paths_follow_the_export_patterns(self) -> None:
+        cases = (
+            ("v0.2.1", True),
+            ("v0.3.12", True),
+            ("v0.3.202", True),
+            ("v0.2.0", False),
+            ("v0.3.0", False),
+            ("v0.4.0", False),
+            ("v0.4.18", False),
+            ("v0.10.0", False),
+            ("v0.30.1", False),
+        )
+        pattern = omitted_note_text_pattern()
+        for version, omitted in cases:
+            with self.subTest(version=version):
+                note = f"{RELEASE_NOTES}{version}.md"
+                self.assertEqual(is_excluded(note), omitted)
+                self.assertEqual(pattern.findall(f"See {note}."), [note] if omitted else [])
+
+        template = f"{RELEASE_NOTES}TEMPLATE.md"
+        self.assertTrue(is_excluded(template))
+        self.assertIsNotNone(text_pattern(ROOT, template).search(template))
+        self.assertIsNone(pattern.search(template))
+
     def test_excluded_modules_follow_the_list_spelling(self) -> None:
         names = excluded_modules()
         self.assertIn("tools.judgments", names)

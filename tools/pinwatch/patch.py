@@ -14,18 +14,11 @@ from gideon.host.images import render_errors as render_image_errors
 from gideon.host.lock import load_host_lock_text
 from gideon.host.lock import render_errors as render_host_errors
 from tools.pinwatch import hub
-from tools.pinwatch.paths import PROVENANCE_PATH
 from tools.pinwatch.pins import Bump
-from tools.pinwatch.skills import SkillsRecordError, patch_provenance
 
 
 class PatchError(ValueError):
     """A lock edit could not be anchored or validated safely."""
-
-
-# The skill record is patched by its own module; the YAML path below is the
-# product locks'.
-_RECORD_PATCHERS = {PROVENANCE_PATH: patch_provenance}
 
 
 _KEY = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z0-9][A-Za-z0-9_.-]*):(?P<rest>.*)$")
@@ -227,13 +220,6 @@ def _typed_new(old: object, new: str) -> object:
 
 def apply_bump(text: str, bump: Bump) -> str:
     """Apply and validate a bump, refusing any unintended loaded-value change."""
-
-    patcher = _RECORD_PATCHERS.get(bump.lock)
-    if patcher is not None:
-        try:
-            return patcher(text, bump.changes)
-        except SkillsRecordError as error:
-            raise PatchError(str(error)) from error
 
     original = _load(text, bump.lock)
     seen: set[str] = set()

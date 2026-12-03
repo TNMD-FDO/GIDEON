@@ -149,6 +149,17 @@ class TurnHistory(unittest.TestCase):
                 self.assertEqual(result.text, expected)
                 self.assertEqual(result.citations_removed, 1)
 
+    def test_name_only_keeps_the_named_dissent_label(self) -> None:
+        fixture = json.loads(RENDERED_CITATIONS.read_text(encoding="utf-8"))
+        example = fixture["examples"]["named dissent with a pincite and persuasive badge"]
+        hit, rendered = example["hit"], example["expected"]
+        reporter, = hit["reporter_cites"]
+        pages = example["mention"]["pages"]
+        result = counted_name_only(rendered, (finding_at(rendered, reporter, "full", pages),))
+        expected = rendered.removesuffix(f" [{hit['number']}]").replace(f", {reporter}, {pages}", "", 1)
+        self.assertEqual(result.text, expected)
+        self.assertEqual(result.citations_removed, 1)
+
     def test_rendered_docket_examples_keep_their_name_and_attribution(self) -> None:
         fixture = json.loads(RENDERED_CITATIONS.read_text(encoding="utf-8"))
         for label, example in fixture["examples"].items():

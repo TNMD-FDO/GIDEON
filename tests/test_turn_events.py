@@ -1,4 +1,4 @@
-"""The research turn's event payloads, wire bytes, and inline composition."""
+"""The research turn's event payloads, wire bytes, and reply composition."""
 
 import json
 import re
@@ -7,8 +7,14 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
 
-from gideon.turn import events, kinds
+from gideon.turn import citation, events, kinds, notice
 from gideon.turn.states import State, TurnFailure
+
+MALFORMED_CLOSING_PARTS: tuple[object, ...] = (
+    None, {}, "Fictitious raw parts.", [False], [{}],
+    [{"kind": "reach"}], [{"text": "Fictitious reach."}], [{"kind": 1, "text": "Fictitious reach."}],
+    [{"kind": "reach", "text": []}], [{"kind": "fictitious_new_part", "text": None}],
+)
 
 
 class TurnEvents(unittest.TestCase):
@@ -19,16 +25,37 @@ class TurnEvents(unittest.TestCase):
         self.assertEqual(get_args(events.SentenceKind), get_args(kinds.SentenceKind))
         self.assertEqual(set(get_args(events.SentenceShown)), {"sentence", "placeholder", "removed"})
 
+    def test_closing_part_vocabulary(self) -> None:
+        self.assertEqual(
+            get_args(events.ClosingPartKind), ("refusal", "thin_support", "cut_short", "removals", "reach", "footer"),
+        )
+
     def test_passage_carries_its_number_id_rank_and_source_chip(self) -> None:
         self.assertEqual(
             events.passage(
                 2, "fixture-chunk", 7, name="Fictitious party [2]",
-                citation="Fictitious case [2]", document="Fictitious chunk.\nSecond line.",
+                citation="Fictitious case (negative cite — check) [persuasive] [unpublished] [2]",
+                document="Fictitious chunk.\nSecond line.",
+                risk_state="caution", risk_parenthetical="(negative cite — check)",
+                badges=("persuasive", "unpublished"), bare_citation="Fictitious case",
                 payload=MappingProxyType({"doc_id": "fixture-doc", "section_type": "majority"}),
             ),
             b'event: passage\ndata: {"number":2,"chunk_id":"fixture-chunk","pool_rank":7,'
-            b'"name":"Fictitious party [2]","citation":"Fictitious case [2]","document":"Fictitious chunk.\\nSecond line.",'
+            b'"name":"Fictitious party [2]",'
+            b'"citation":"Fictitious case (negative cite \\u2014 check) [persuasive] [unpublished] [2]",'
+            b'"document":"Fictitious chunk.\\nSecond line.","risk_state":"caution",'
+            b'"risk_parenthetical":"(negative cite \\u2014 check)",'
+            b'"badges":["persuasive","unpublished"],"bare_citation":"Fictitious case",'
             b'"payload":{"doc_id":"fixture-doc","section_type":"majority"}}\n\n',
+        )
+
+    def test_passage_encodes_missing_risk_and_citation_parts(self) -> None:
+        self.assertEqual(
+            events.passage(1, "fixture-chunk", 1, name="Fictitious party", citation="Fictitious opinion",
+                           document="Fictitious text.", payload={}),
+            b'event: passage\ndata: {"number":1,"chunk_id":"fixture-chunk","pool_rank":1,'
+            b'"name":"Fictitious party","citation":"Fictitious opinion","document":"Fictitious text.",'
+            b'"risk_state":null,"risk_parenthetical":null,"badges":[],"bare_citation":"","payload":{}}\n\n',
         )
 
     def test_retrieve_phase_carries_the_retrieval_reply_and_line(self) -> None:
@@ -62,26 +89,40 @@ class TurnEvents(unittest.TestCase):
                 self.assertEqual(
                     events.answer("Fictitious answer", end, {"total": 2500.0}),
                     b'event: answer\ndata: {"text":"Fictitious answer","end":"'
-                    + end.encode() + b'","timings_ms":{"total":2500.0},"sentences":[]}\n\n',
+                    + end.encode() + b'","timings_ms":{"total":2500.0},"sentences":[],"parts":[]}\n\n',
                 )
+
+    def test_answer_encodes_closing_parts_after_sentences(self) -> None:
+        self.assertEqual(
+            events.answer("Fictitious answer.", "complete", {}, parts=(
+                {"kind": "thin_support", "text": "Fictitious support."},
+                {"kind": "removals", "text": "Fictitious removals.", "reasons": [{"reason": "fictitious", "count": 2}]},
+                {"kind": "reach", "text": "Fictitious scope."},
+                {"kind": "footer", "text": "Fictitious footer."},
+            )),
+            b'event: answer\ndata: {"text":"Fictitious answer.","end":"complete","timings_ms":{},"sentences":[],'
+            b'"parts":[{"kind":"thin_support","text":"Fictitious support."},'
+            b'{"kind":"removals","text":"Fictitious removals.","reasons":[{"reason":"fictitious","count":2}]},'
+            b'{"kind":"reach","text":"Fictitious scope."},{"kind":"footer","text":"Fictitious footer."}]}\n\n',
+        )
 
     def test_tripped_answer_carries_the_family(self) -> None:
         self.assertEqual(
             events.answer("Fictitious refusal", "tripped", {"total": 2500.0}, family="fixture-family"),
             b'event: answer\ndata: {"text":"Fictitious refusal","end":"tripped",'
-            b'"family":"fixture-family","timings_ms":{"total":2500.0},"sentences":[]}\n\n',
+            b'"family":"fixture-family","timings_ms":{"total":2500.0},"sentences":[],"parts":[]}\n\n',
         )
 
     def test_text_span_encodes_details_as_pairs(self) -> None:
         span: events.SentencePayload = {
             "start": 0, "end": len("14 days."), "kind": "user_fact", "shown": "sentence", "details": ((0, len("14 days")),),
-            "citations": [], "quotations": [],
+            "citations": [], "quotations": [], "reason": None,
         }
         self.assertEqual(
             events.text("14 days.", (span,)),
             b'event: text\ndata: {"text":"14 days.","sentences":['
             b'{"start":0,"end":8,"kind":"user_fact","shown":"sentence","details":[[0,7]],'
-            b'"citations":[],"quotations":[]}]}\n\n',
+            b'"citations":[],"quotations":[],"reason":null}]}\n\n',
         )
 
     def test_text_and_answer_compose_citations_in_order_at_code_point_offsets(self) -> None:
@@ -91,16 +132,28 @@ class TurnEvents(unittest.TestCase):
         span: events.SentencePayload = {
             "start": 0, "end": boundary, "kind": "source_claim", "shown": "sentence", "details": (),
             "citations": [
-                {"offset": quote_end, "passage": 3, "before": " ", "text": "Fictitious Dock [3]"},
-                {"offset": boundary, "passage": 1, "before": " ", "text": "Fictitious Zed [1]"},
-                {"offset": boundary, "passage": 2, "before": "; ", "text": "Fictitious Alder [2]"},
+                {
+                    "offset": quote_end, "passage": 3, "before": " ", "text": "Fictitious Dock [3]",
+                    "form": "full", "bare_text": "Fictitious Dock", "unpinciteable_line": None,
+                },
+                {
+                    "offset": boundary, "passage": 1, "before": " ", "text": "Fictitious Zed [1]",
+                    "form": "short", "bare_text": "Fictitious Zed", "unpinciteable_line": None,
+                },
+                {
+                    "offset": boundary, "passage": 2, "before": "; ", "text": "Fictitious Alder [2]",
+                    "form": "full", "bare_text": "Fictitious Alder", "unpinciteable_line": None,
+                },
             ],
-            "quotations": [{"start": clean.index("“"), "end": quote_end, "whole": False}],
+            "quotations": [{"start": clean.index("“"), "end": quote_end, "whole": False}], "reason": None,
         }
         citation_only: events.SentencePayload = {
             "start": boundary, "end": boundary, "kind": "source_claim", "shown": "sentence", "details": (),
-            "citations": [{"offset": boundary, "passage": 4, "before": "\t", "text": "Fictitious Beacon [4]"}],
-            "quotations": [],
+            "citations": [{
+                "offset": boundary, "passage": 4, "before": "\t", "text": "Fictitious Beacon [4]",
+                "form": "full", "bare_text": "Fictitious Beacon", "unpinciteable_line": None,
+            }],
+            "quotations": [], "reason": None,
         }
         spans = (span, citation_only)
         expected = (
@@ -143,6 +196,43 @@ class TurnEvents(unittest.TestCase):
             with self.subTest(case=index), self.assertRaisesRegex(ValueError, "^invalid inline composition$"):
                 events.compose_inline(raw_text, raw_sentences)
 
+    def test_reply_composes_only_displayed_parts_in_wire_order(self) -> None:
+        text = "Fictitious answer."
+        parts = [
+            {"kind": "thin_support", "text": "Fictitious support."},
+            {"kind": "cut_short", "text": "Fictitious truncation."},
+            {"kind": "removals", "text": "Fictitious removal.", "reasons": [{"reason": "fictitious", "count": 1}]},
+            {"kind": "reach", "text": "Fictitious reach."},
+            {"kind": "fictitious_new_part", "text": "Fictitious extra."},
+            {"kind": "footer", "text": "Fictitious footer."},
+        ]
+        self.assertEqual(events.compose_reply(text, []), text)
+        self.assertEqual(events.compose_reply(text, [], []), text)
+        self.assertEqual(
+            events.compose_reply(text, [], parts),
+            f"{text}\n\nFictitious support.\n\nFictitious reach.\n\nFictitious footer.",
+        )
+
+    def test_refusal_separator_follows_wire_text_and_citations(self) -> None:
+        refusal = "Fictitious refusal."
+        parts = [{"kind": "refusal", "text": refusal}, {"kind": "reach", "text": "Fictitious reach."}]
+        closing = f"{refusal}\n\nFictitious reach."
+        citation = [{"start": 0, "end": 0, "citations": [
+            {"offset": 0, "passage": 1, "before": "", "text": "Fictitious Quay [1]"},
+        ]}]
+        for text, sentences, expected in (
+            ("", [], closing), (" \t", [], " \t" + closing),
+            ("Fictitious answer.", [], "Fictitious answer.\n\n" + closing),
+            ("", citation, "Fictitious Quay [1]\n\n" + closing),
+        ):
+            with self.subTest(text=text, citations=bool(sentences)):
+                self.assertEqual(events.compose_reply(text, sentences, parts), expected)
+
+    def test_reply_refuses_unreadable_parts_without_text(self) -> None:
+        for index, parts in enumerate(MALFORMED_CLOSING_PARTS):
+            with self.subTest(case=index), self.assertRaisesRegex(ValueError, "^invalid inline composition$"):
+                events.compose_reply("Fictitious private answer.", [], parts)
+
     def test_failure_carries_the_fixed_refusal_body(self) -> None:
         self.assertEqual(
             events.failure(TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")),
@@ -174,14 +264,39 @@ class TurnEventsDocument(unittest.TestCase):
     def test_document_tables_match_every_encoded_event_variant(self) -> None:
         text = "The log says “Fictitious record”."
         quote_end = text.index("”") + 1
+        bare_citation = "Fictitious Quay, 999 F.4th 41"
+        parenthetical = "(negative cite — check)"
+        badge_keys = ("persuasive", "unpublished")
+        badge_text = "[persuasive] [unpublished]"
+        line = notice.UNPINCITEABLE_LINE
         span: events.SentencePayload = {
             "start": 0, "end": len(text), "kind": "source_claim", "shown": "sentence", "details": (),
-            "citations": [{"offset": quote_end, "passage": 1, "before": " ", "text": "Fictitious Quay [1]"}],
-            "quotations": [{"start": text.index("“"), "end": quote_end, "whole": False}],
+            "citations": [{
+                "offset": quote_end, "passage": 1, "before": " ",
+                "text": f"{bare_citation} {line} {parenthetical} {badge_text} [1]",
+                "form": "full", "bare_text": bare_citation, "unpinciteable_line": line,
+            }],
+            "quotations": [{"start": text.index("“"), "end": quote_end, "whole": False}], "reason": None,
         }
+        retained = f"{text} {notice.REMOVAL_NOTICE}"
+        reason = notice.removal_reason("tag_resolution", "malformed")
+        removed_span: events.SentencePayload = {
+            "start": len(text) + 1, "end": len(retained), "kind": "source_claim", "shown": "removed", "details": (),
+            "citations": [], "quotations": [], "reason": reason,
+        }
+        parts: tuple[events.ClosingPartPayload, ...] = (
+            {"kind": "refusal", "text": "Fictitious refusal."},
+            {"kind": "thin_support", "text": "Fictitious support notice."},
+            {"kind": "cut_short", "text": "Fictitious length notice."},
+            {"kind": "removals", "text": "Fictitious removal notice.", "reasons": [{"reason": reason, "count": 1}]},
+            {"kind": "reach", "text": "Fictitious search limits."},
+            {"kind": "footer", "text": "Fictitious footer."},
+        )
         variants = {
             ("`passage`",): events.passage(
-                1, "fixture-chunk", 1, name="Fictitious Quay [1]", citation="Fictitious Quay [1]",
+                1, "fixture-chunk", 1, name="Fictitious Quay [1]", citation=f"{bare_citation} {parenthetical} {badge_text} [1]",
+                risk_state="caution", risk_parenthetical=parenthetical,
+                badges=badge_keys, bare_citation=bare_citation,
                 document="Fictitious record.", payload={"section_type": "majority"},
             ),
             ("`phase`", "`retrieve`"): events.phase("retrieve", {"pool": []}, line="Fictitious retrieval status."),
@@ -190,7 +305,7 @@ class TurnEventsDocument(unittest.TestCase):
             ("`text`",): events.text(text, (span,)),
             ("`answer`", "Without `family`"): events.answer(text, "complete", {"total": 12.0}, sentences=(span,)),
             ("`answer`", "With `family`"): events.answer(
-                text + "\n\nFictitious refusal.", "tripped", {"total": 12.0}, family="fixture-family", sentences=(span,),
+                retained, "tripped", {"total": 12.0}, family="fixture-family", sentences=(span, removed_span), parts=parts,
             ),
             ("`failure`",): events.failure(TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")),
         }
@@ -208,17 +323,38 @@ class TurnEventsDocument(unittest.TestCase):
                 if kind == "phase":
                     self.assertEqual(body["stage"], heading[1][1:-1])
                 if kind in {"text", "answer"}:
-                    (sentence,) = body["sentences"]
+                    sentence, *remaining = body["sentences"]
                     (citation,) = sentence["citations"]
                     (quotation,) = sentence["quotations"]
                     self.assertEqual(self.table_keys("Sentence spans"), sentence.keys())
                     self.assertEqual(self.table_keys("Citation entries"), citation.keys())
                     self.assertEqual(self.table_keys("Quotation entries"), quotation.keys())
+                    if "family" in body:
+                        (removed,) = remaining
+                        self.assertEqual(self.table_keys("Sentence spans"), removed.keys())
+                        self.assertEqual((removed["shown"], removed["reason"]), ("removed", reason))
+                    else:
+                        self.assertEqual(remaining, [])
+                if kind == "answer" and "family" in body:
+                    part_keys = self.table_keys("Closing parts")
+                    self.assertEqual(self.table_keys("Closing parts", "Closing part kinds"), {part["kind"] for part in body["parts"]})
+                    for part in body["parts"]:
+                        if part["kind"] == "removals":
+                            self.assertEqual(part_keys, part.keys())
+                            (entry,) = part["reasons"]
+                            self.assertEqual(self.table_keys("Closing parts", "Removal reason entries"), entry.keys())
+                        else:
+                            self.assertEqual(part_keys - {"reasons"}, part.keys())
 
     def test_document_word_tables_match_the_wire_vocabularies(self) -> None:
+        self.assertEqual(self.table_keys("Badges"), citation.BADGE_KEYS)
+        self.assertEqual(self.table_keys("Citation entries", "Citation forms"), set(get_args(events.CitationForm)))
+        self.assertEqual(get_args(events.CitationForm), get_args(citation.CitationForm))
         self.assertEqual(self.table_keys("Answer end words"), set(get_args(events.EndWord)))
         self.assertEqual(self.table_keys("Sentence spans", "Sentence kinds"), set(get_args(events.SentenceKind)))
         self.assertEqual(self.table_keys("Sentence spans", "Shown words"), set(get_args(events.SentenceShown)))
+        self.assertEqual(self.table_keys("Closing parts", "Closing part kinds"), set(get_args(events.ClosingPartKind)))
+        self.assertEqual(self.table_keys("Removal reasons"), set(get_args(notice.RemovalReason)))
 
     def test_document_offset_example_counts_code_points_and_utf16_units(self) -> None:
         _, _, (example, code_points, utf16_units) = self.tables[("Offsets", "Offset example")]

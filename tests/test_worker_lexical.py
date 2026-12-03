@@ -9,7 +9,7 @@ import logging
 import tempfile
 import unittest
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import asdict, astuple, replace
+from dataclasses import asdict, astuple, fields, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import cast
@@ -80,6 +80,7 @@ def opinion_for() -> caselaw.NewOpinion:
         31, "a" * 64, "court1", 41, "FICTITIOUS_CAPTION_SENTINEL\n99-A", NOW.date(),
         False, "published", "Published", ("7 Fiction 11", "8 Fiction 12"), "020",
         "FICTITIOUS_CASE_NAME_SENTINEL v. Example", None,
+        author="FICTITIOUS_AUTHOR_SENTINEL",
     )
 
 
@@ -124,6 +125,7 @@ class Projection(unittest.TestCase):
             opinion.court, opinion.decided_date.isoformat(),
         ))
         self.assertEqual(document.caption, f"{opinion.case_name} {old_caption}")
+        self.assertEqual(lexical.caption_for(replace(opinion, author=None)), document.caption)
         for case_name in (None, ""):
             with self.subTest(case_name=case_name):
                 self.assertEqual(lexical.caption_for(replace(opinion, case_name=case_name)),
@@ -697,17 +699,17 @@ class RecordAdapter(unittest.TestCase):
                                  (citation, lambda: self.record.citations(citation.doc_id, chunk.pipeline))):
             self.stream.rows = [astuple(value)]
             self.assertEqual(operation(), (value,))
-        self.stream.rows = [astuple(opinion)]
-        self.assertEqual(len(astuple(opinion)), 13)
-        self.assertEqual(lexical.OPINION_SQL, (
-            "SELECT opinion_id, doc_id, court, cluster_id, docket, decided_date, "
-            "decided_date_is_approximate, precedential, precedential_raw, reporter_cites, "
-            "opinion_type, case_name, per_curiam FROM opinions WHERE doc_id = %s"
-        ))
-        self.assertEqual(self.record.opinion(opinion.doc_id), opinion)
+        projection, source = lexical.OPINION_SQL.split(" FROM ", 1)
+        self.assertEqual(projection, "SELECT " + ", ".join(item.name for item in fields(opinion)))
+        self.assertEqual(source, "opinions WHERE doc_id = %s")
+        for author in (opinion.author, "", None):
+            with self.subTest(author=author):
+                expected = replace(opinion, author=author)
+                self.stream.rows = [astuple(expected)]
+                self.assertEqual(self.record.opinion(opinion.doc_id), expected)
         self.assertEqual(self.stream.statements[0], (lexical.CHUNKS_SQL, (chunk.doc_id, chunk.pipeline)))
         self.assertEqual(self.stream.statements[1], (caselaw.READ_CITATIONS_SQL, (citation.doc_id, chunk.pipeline)))
-        self.assertEqual(self.stream.statements[2], (lexical.OPINION_SQL, (opinion.doc_id,)))
+        self.assertEqual(self.stream.statements[2:], [(lexical.OPINION_SQL, (opinion.doc_id,))] * 3)
 
     def test_corpus_lookups_and_record_commits_leave_the_document_stream_readable(self) -> None:
         """Corpus reads share the cursor transaction; record commits do not."""

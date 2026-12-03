@@ -145,5 +145,85 @@
         "text": "The fictitious harbor sign 🪧 stayed up. The fictitious clerk filed the record Fictitious Moonbell v. Cobalt Harbor (11th Cir. Mar. 4, 2099) [1]. That might explain the delay.\n\nSearched: Supreme Court of the United States and Court of Appeals for the Eleventh Circuit, case law as of December 31, 2098. This answer is built from the top-ranked passages and is not a complete list.\n\nQuotes and pincites verified against GIDEON's corpus text (corpus-2099-01-01). Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
       }
     ]
+  },
+  {
+    "cases": [
+      "thin-support"
+    ],
+    "events": [
+      {
+        "kind": "text",
+        "marked_text": "The fictitious clerk filed the record Fictitious Moonbell v. Cobalt Harbor (11th Cir. Mar. 4, 2099) [persuasive] [1].",
+        "text": "The fictitious clerk filed the record Fictitious Moonbell v. Cobalt Harbor (11th Cir. Mar. 4, 2099) [persuasive] [1]."
+      },
+      {
+        "kind": "answer",
+        "marked_text": "The fictitious clerk filed the record Fictitious Moonbell v. Cobalt Harbor (11th Cir. Mar. 4, 2099) [persuasive] [1].\n\nSupport for this answer is thin: Legal found few passages that met its bar. Treat it as a starting point.\n\nSearched: Supreme Court of the United States and Court of Appeals for the Eleventh Circuit, case law as of December 31, 2098. This answer is built from the top-ranked passages and is not a complete list.\n\nQuotes and pincites verified against GIDEON's corpus text (corpus-2099-01-01). Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance.",
+        "text": "The fictitious clerk filed the record Fictitious Moonbell v. Cobalt Harbor (11th Cir. Mar. 4, 2099) [persuasive] [1].\n\nSupport for this answer is thin: Legal found few passages that met its bar. Treat it as a starting point.\n\nSearched: Supreme Court of the United States and Court of Appeals for the Eleventh Circuit, case law as of December 31, 2098. This answer is built from the top-ranked passages and is not a complete list.\n\nQuotes and pincites verified against GIDEON's corpus text (corpus-2099-01-01). Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
+      }
+    ]
+  },
+  {
+    "cases": [
+      "truncated-with-removal"
+    ],
+    "events": [
+      {
+        "kind": "text",
+        "marked_text": "The fictitious clerk filed the record Fictitious Moonbell v. Cobalt Harbor (11th Cir. Mar. 4, 2099) [1]. [verifying…]",
+        "text": "The fictitious clerk filed the record Fictitious Moonbell v. Cobalt Harbor (11th Cir. Mar. 4, 2099) [1]. [verifying…]"
+      },
+      {
+        "kind": "answer",
+        "marked_text": "The fictitious clerk filed the record Fictitious Moonbell v. Cobalt Harbor (11th Cir. Mar. 4, 2099) [1]. [A sentence has been removed. Legal could not confirm it against the passages it found.]\n\nSearched: Supreme Court of the United States and Court of Appeals for the Eleventh Circuit, case law as of December 31, 2098. This answer is built from the top-ranked passages and is not a complete list.\n\nQuotes and pincites verified against GIDEON's corpus text (corpus-2099-01-01). Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance.",
+        "text": "The fictitious clerk filed the record Fictitious Moonbell v. Cobalt Harbor (11th Cir. Mar. 4, 2099) [1]. [A sentence has been removed. Legal could not confirm it against the passages it found.]\n\nSearched: Supreme Court of the United States and Court of Appeals for the Eleventh Circuit, case law as of December 31, 2098. This answer is built from the top-ranked passages and is not a complete list.\n\nQuotes and pincites verified against GIDEON's corpus text (corpus-2099-01-01). Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
+      }
+    ]
+  },
+  {
+    "cases": [
+      "trip-before-release"
+    ],
+    "events": [
+      {
+        "kind": "text",
+        "marked_text": "GIDEON does not compute or confirm filing deadlines. Working out when something is due depends on legal judgments — what started the clock, what stopped it, and for how long — that a language model cannot make reliably, and the cost of being wrong can be the claim itself. Calculate this deadline with your unit's deadline procedure and a person who is responsible for it. GIDEON can explain how the limitations period works and cite the authorities — ask it that way.",
+        "text": "GIDEON does not compute or confirm filing deadlines. Working out when something is due depends on legal judgments — what started the clock, what stopped it, and for how long — that a language model cannot make reliably, and the cost of being wrong can be the claim itself. Calculate this deadline with your unit's deadline procedure and a person who is responsible for it. GIDEON can explain how the limitations period works and cite the authorities — ask it that way."
+      },
+      {
+        "kind": "answer",
+        "marked_text": "GIDEON does not compute or confirm filing deadlines. Working out when something is due depends on legal judgments — what started the clock, what stopped it, and for how long — that a language model cannot make reliably, and the cost of being wrong can be the claim itself. Calculate this deadline with your unit's deadline procedure and a person who is responsible for it. GIDEON can explain how the limitations period works and cite the authorities — ask it that way.\n\nSearched: Supreme Court of the United States and Court of Appeals for the Eleventh Circuit, case law as of December 31, 2098.",
+        "text": "GIDEON does not compute or confirm filing deadlines. Working out when something is due depends on legal judgments — what started the clock, what stopped it, and for how long — that a language model cannot make reliably, and the cost of being wrong can be the claim itself. Calculate this deadline with your unit's deadline procedure and a person who is responsible for it. GIDEON can explain how the limitations period works and cite the authorities — ask it that way.\n\nSearched: Supreme Court of the United States and Court of Appeals for the Eleventh Circuit, case law as of December 31, 2098."
+      }
+    ]
+  },
+  {
+    "cases": [
+      "all-removed"
+    ],
+    "events": [
+      {
+        "kind": "text",
+        "marked_text": "[A sentence has been removed. Legal could not confirm it against the passages it found.]",
+        "text": "[A sentence has been removed. Legal could not confirm it against the passages it found.]"
+      },
+      {
+        "kind": "answer",
+        "marked_text": "[A sentence has been removed. Legal could not confirm it against the passages it found.]\n\nSearched: Supreme Court of the United States and Court of Appeals for the Eleventh Circuit, case law as of December 31, 2098.",
+        "text": "[A sentence has been removed. Legal could not confirm it against the passages it found.]\n\nSearched: Supreme Court of the United States and Court of Appeals for the Eleventh Circuit, case law as of December 31, 2098."
+      }
+    ]
+  },
+  {
+    "cases": [
+      "unverified"
+    ],
+    "events": [
+      {
+        "kind": "answer",
+        "marked_text": "Legal found passages on this question but could not give an answer it could match to them. The passages are included with this reply. Asking again or rewording the question may help.\n\nSearched: Supreme Court of the United States and Court of Appeals for the Eleventh Circuit, case law as of December 31, 2098.",
+        "text": "Legal found passages on this question but could not give an answer it could match to them. The passages are included with this reply. Asking again or rewording the question may help.\n\nSearched: Supreme Court of the United States and Court of Appeals for the Eleventh Circuit, case law as of December 31, 2098."
+      }
+    ]
   }
 ]

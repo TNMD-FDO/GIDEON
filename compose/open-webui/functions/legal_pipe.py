@@ -203,6 +203,10 @@ def _marked_text(payload: dict[str, Any]) -> str:
             or not isinstance(quotations, list)
         ):
             raise _PipeError(_STREAM_ERROR)
+        if "reason" in sentence:
+            reason = sentence["reason"]
+            if (shown == "removed" and not isinstance(reason, str)) or (shown != "removed" and reason is not None):
+                raise _PipeError(_STREAM_ERROR)
         start, end = _span(sentence.get("start"), sentence.get("end"), 0, len(text), allow_empty=bool(citations))
         for citation in citations:
             if not isinstance(citation, dict):
@@ -246,9 +250,41 @@ def _marked_text(payload: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def _compose_reply(payload: dict[str, Any]) -> str:
+    inline = _marked_text(payload)
+    parts = payload.get("parts", [])
+    if not isinstance(parts, list):
+        raise _PipeError(_STREAM_ERROR)
+    shown = bool(payload["text"].strip()) or any(span.get("citations") for span in payload.get("sentences", []))
+    reply = [inline]
+    for part in parts:
+        if not isinstance(part, dict):
+            raise _PipeError(_STREAM_ERROR)
+        kind, paragraph = _text_field(part, "kind"), _text_field(part, "text")
+        if kind == "refusal":
+            reply.append("\n\n" + paragraph if shown else paragraph)
+        elif kind in ("thin_support", "reach", "footer"):
+            reply.extend(("\n\n", paragraph))
+        elif kind == "removals":
+            reasons = part.get("reasons")
+            if not isinstance(reasons, list) or any(
+                not isinstance(entry, dict) or not isinstance(entry.get("reason"), str)
+                or type(entry.get("count")) is not int or entry["count"] < 1
+                for entry in reasons
+            ):
+                raise _PipeError(_STREAM_ERROR)
+    return "".join(reply)
+
+
 def _source(payload: dict[str, Any]) -> dict[str, Any]:
     metadata = payload.get("payload")
-    if not isinstance(metadata, dict):
+    risk_state, risk_parenthetical = payload.get("risk_state"), payload.get("risk_parenthetical")
+    if (
+        not isinstance(metadata, dict)
+        or risk_state not in ("negative", "caution", None)
+        or (risk_parenthetical is not None and not isinstance(risk_parenthetical, str))
+        or (risk_state is None) != (risk_parenthetical is None)
+    ):
         raise _PipeError(_STREAM_ERROR)
     name = _text_field(payload, "name")
     citation = _text_field(payload, "citation")
@@ -302,7 +338,7 @@ async def _turn(
                         if streamed and emit is not None:
                             await emit({"type": "message", "data": {"content": text}})
                     case "answer":
-                        result = _marked_text(data)
+                        result = _compose_reply(data)
                     case "failure":
                         result = _error(_service_message(data) or _STREAM_ERROR)
     except _PipeError as error:

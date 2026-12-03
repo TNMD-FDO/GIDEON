@@ -18,7 +18,25 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `name` | String | The short display name for the passage. |
 | `citation` | String | The server-rendered citation for the passage. An answer's citation entries can use a different form or include a pinpoint reference. |
 | `document` | String | The passage text. |
+| `risk_state` | String or `null` | `negative` or `caution` when the passage has a treatment signal. |
+| `risk_parenthetical` | String or `null` | The rendered treatment parenthetical. |
+| `badges` | Array of strings | The applicable badge keys in display order. The array can be empty. |
+| `bare_citation` | String | The full-form citation with any section label retained and the treatment parenthetical, badges, and passage marker omitted. |
 | `payload` | Object | Retrieval metadata for this passage. |
+
+The two risk fields are `null` together when there is no signal to display. When the fields are set, `citation` still includes the same parenthetical.
+
+The `citation` field still includes the displayed badges. The `bare_citation` field can be an empty string when the record supplies no case name, reporter citation, or docket number.
+
+## Badges
+
+The server sends applicable keys in the order shown. A passage can carry at most one publication-status key.
+
+| Key | Meaning |
+|---|---|
+| `persuasive` | The source comes from a court outside the home jurisdiction the server is configured for. |
+| `unpublished` | The record identifies the opinion as unpublished. |
+| `unknown` | The record leaves the opinion's publication status unknown. |
 
 ## `phase`
 
@@ -53,26 +71,30 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `text` | String | The clean text of one or more checked paragraphs, or of a refusal after them. A paragraph that is citations alone can make this an empty string. |
 | `sentences` | Array of sentence spans | The spans for this release, in order. Their offsets refer to this event's `text`. |
 
+The terminal `answer` carries the same refusal as a closing part.
+
 ## `answer`
 
 ### Without `family`
 
 | Field | Type | Meaning |
 |---|---|---|
-| `text` | String | The complete terminal text, including any closing text. |
+| `text` | String | The clean answer text, or a notice when the server replaces the reply as a whole. |
 | `end` | String | `complete`, `truncated`, `abstained`, or `unverified`. |
 | `timings_ms` | Object | Durations in milliseconds. An unavailable measurement can be `null`. |
-| `sentences` | Array of sentence spans | The final spans, in order, with offsets into this event's `text`. Closing text has no spans. |
+| `sentences` | Array of sentence spans | The final spans, in order, with offsets into this event's `text`. |
+| `parts` | Array of closing parts | The labelled paragraphs that close the answer. The array can be empty. |
 
 ### With `family`
 
 | Field | Type | Meaning |
 |---|---|---|
-| `text` | String | Any retained answer text followed by the refusal and any closing text. |
+| `text` | String | The clean text of any retained answer paragraphs. The string can be empty. |
 | `end` | String | `tripped` |
 | `family` | String | The family of the safety rule that stopped the turn. |
 | `timings_ms` | Object | Durations in milliseconds. An unavailable measurement can be `null`. |
-| `sentences` | Array of sentence spans | The final spans for the retained content, in order. The refusal and closing text have no spans. |
+| `sentences` | Array of sentence spans | The final spans for the retained content, in order, with offsets into this event's `text`. |
+| `parts` | Array of closing parts | The refusal followed by any other closing paragraphs. |
 
 ## `failure`
 
@@ -90,6 +112,42 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `abstained` | Retrieval found insufficient support for an answer. The text explains the abstention. |
 | `unverified` | No source claim survived verification and repair. The text carries a notice in place of the draft. |
 
+## A reply replaced whole
+
+A reply replaced whole carries a notice in `text` and an empty `sentences` array. This happens when the end word is `abstained` or `unverified`, or when the end word is `complete` and the stream went directly from `retrieve` to `answer`. An `abstained` or direct `complete` reply has an empty `parts` array because its notice already includes the searched courts when applicable. An `unverified` reply carries a `reach` part if there are searched courts to list.
+
+## Closing parts
+
+Each closing part carries one labelled paragraph. Its text is separate from the answer's sentence spans. For the conditions below, a checked sentence is shown when a final span has `shown` set to `sentence`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | String | The kind of closing paragraph. |
+| `text` | String | The paragraph's text, with no separator before it. Reply composition adds any blank line. |
+| `reasons` | Array of removal reason entries | Present on `removals`. Each entry gives the count for a reason found in the answer's removed spans. |
+
+### Closing part kinds
+
+The server sends the applicable parts in this order.
+
+| Kind | When sent | Meaning |
+|---|---|---|
+| `refusal` | The end word is `tripped`. | The safety refusal. |
+| `thin_support` | A checked sentence is shown and the support level is `thin`. | A notice about how few passages met the server's threshold. |
+| `cut_short` | The end word is `truncated`. | A notice that generation reached its length limit. |
+| `removals` | At least one final span has `shown` set to `removed`. | The number of sentences removed and why they were removed. |
+| `reach` | A checked sentence is shown, or there are searched courts to list separately from the answer text. | With a checked sentence, describes the search and the limits of the answer. With no checked sentence, lists the searched courts and the case-law date. |
+| `footer` | A checked sentence is shown. | The corpus used for verification and the limits of the treatment signals. |
+
+### Removal reason entries
+
+The entries follow the order of the Removal reasons table below. The server includes only reasons that occur in the final removed spans.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `reason` | String | The reason word shared by the counted spans. |
+| `count` | Positive integer | The number of removed spans with this reason. |
+
 ## Sentence spans
 
 | Field | Type | Meaning |
@@ -101,6 +159,7 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `details` | Array of integer pairs | Half-open ranges of details supplied by the user, with offsets into the event's text. The array is empty when there are no details to mark. |
 | `citations` | Array of citation entries | The rendered citations for the span, in order. The array can be empty. |
 | `quotations` | Array of quotation entries | The verified quotations for the span, in order. The array is empty for untagged sentences, placeholders, and removed sentences. |
+| `reason` | String or `null` | A reason word for a removed sentence. The value is `null` for a displayed sentence or a placeholder. |
 
 ### Sentence kinds
 
@@ -118,6 +177,23 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `placeholder` | The server holds the sentence pending verification or repair and displays a temporary notice. |
 | `removed` | The server displays a removal notice for the sentence. |
 
+## Removal reasons
+
+Each removed span carries one reason. If several checks fail, the server uses the first reason from the first failing check in the order it checks the sentence. The summary uses the phrase for each reason it counts.
+
+| Reason | Phrase |
+|---|---|
+| `cited_without_passage` | cited a case without pointing to a passage it found |
+| `case_without_passage` | named a case without pointing to a passage it found |
+| `figure_without_passage` | gave a date or number without pointing to a passage it found |
+| `quote_without_passage` | quoted words without pointing to the passage they came from |
+| `source_not_found` | pointed to a source Legal did not find |
+| `quote_not_in_passage` | quoted words that are not in the passage it cited |
+| `detail_not_in_question` | stated a detail that is not in your question |
+| `citation_written_out` | wrote out a citation itself instead of pointing to a passage |
+| `case_only_mentioned` | named a case that the cited opinion only mentions |
+| `figure_not_in_passage` | gave a date or number that is not in the passage it cited |
+
 ## Citation entries
 
 | Field | Type | Meaning |
@@ -126,6 +202,18 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `passage` | Positive integer | The `number` of the referenced `passage`. |
 | `before` | String | The characters to insert immediately before this citation in inline composition. The string can be empty. |
 | `text` | String | The citation as rendered by the server. |
+| `form` | String | The citation form the server chose for this mention. |
+| `bare_text` | String | The citation with any pinpoint reference and section label retained and the un-pinciteable line, treatment parenthetical, badges, and passage marker omitted. |
+| `unpinciteable_line` | String or `null` | The line displayed when a full citation uses a reporter citation and the server cannot compute a pinpoint reference. |
+
+The `text` field includes all the parts omitted from `bare_text`. The server sends `unpinciteable_line` as `null` for short forms and for citations that use a docket number in place of a reporter citation.
+
+### Citation forms
+
+| Form | Meaning |
+|---|---|
+| `full` | The first displayed citation to a document in the answer. |
+| `short` | A later displayed citation to the same document. |
 
 ## Quotation entries
 
@@ -163,6 +251,25 @@ The server removes resolved source tags from the prose and puts the rendered cit
 
 For `🪧 Lit.`, two citations just before the period can carry `before` values of `" "` and `"; "`. With citation strings `Fictitious Quay [1]` and `Fictitious Beacon [2]` in that order, the composed result is `🪧 Lit Fictitious Quay [1]; Fictitious Beacon [2].`
 
+## Reply composition
+
+To get the final reply as one text, apply inline composition and then read the closing parts in the order the server sends them. An absent or empty `parts` array leaves the inline result as the reply.
+
+1. Apply inline composition to `text` and `sentences`.
+2. For `refusal`, append its text. Put a blank line (`\n\n`) before it if the original `text` contains a non-whitespace character or any span lists a citation.
+3. For `thin_support`, `reach`, and `footer`, append a blank line followed by the part's text.
+4. Skip `cut_short`, `removals`, and any unrecognized kind in this composition.
+
+Suppose a truncated answer has `The log lists a hearing.` as its text and a span that places `Fictitious Quay [1]` at offset `23` with one space as `before`. Its `cut_short` part gives the length-limit notice. Its `reach` and `footer` parts supply the two closing paragraphs in the composed reply below.
+
+```text
+The log lists a hearing Fictitious Quay [1].
+
+Searched the fictitious court records.
+
+Corpus checked for this example.
+```
+
 ## Span extent
 
 A span runs from its first displayed piece to its last. Each piece is either non-space text or a citation's insertion point. A citation at the start or end of a sentence can set that span boundary. Two spans can touch, with one span's `end` equal to the next span's `start`. A span consisting entirely of citations can have `start == end` and still be sent as a `text` event, even when the event's clean text is empty.
@@ -189,7 +296,7 @@ The rule reads the words between the outer marks and ignores surrounding whitesp
 
 ## Placeholders and the final answer
 
-Each `text` event's text follows the one before it, so a frontend appends them in order. A `text` event can show a placeholder while the server checks a held sentence. The terminal `answer` carries the complete result with repairs and removal notices applied. Replace the provisional text with the terminal answer so the page reflects those changes.
+Each `text` event's text follows the one before it, so a frontend appends them in order. A `text` event can show a placeholder while the server checks a held sentence. The terminal `answer` carries the complete result with repairs and removal notices applied. Replace the provisional text with the reply composition of the terminal answer so the page reflects those changes.
 
 ## Additional fields
 

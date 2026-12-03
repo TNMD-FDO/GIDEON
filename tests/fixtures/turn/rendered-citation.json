@@ -1,5 +1,5 @@
 {
-  "citation_format": 3,
+  "citation_format": 4,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -123,6 +123,48 @@
     "concurrence and dissent": {
       "hit": {"section_type": "concurrence_dissent"},
       "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (opinion concurring in part and dissenting in part) [1]"
+    },
+    "named concurrence": {
+      "hit": {"section_type": "concurrence", "section_author": "Willow"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Willow, J., concurring) [1]"
+    },
+    "named concurrence and dissent": {
+      "hit": {"section_type": "concurrence_dissent", "section_author": "Willow"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Willow, J., concurring in part and dissenting in part) [1]"
+    },
+    "dissent by a hyphenated author": {
+      "hit": {"section_type": "dissent", "section_author": "Finch-Willow"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Finch-Willow, J., dissenting) [1]"
+    },
+    "dissent by an author with an apostrophe": {
+      "hit": {"section_type": "dissent", "section_author": "O’Willow"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (O’Willow, J., dissenting) [1]"
+    },
+    "short named dissent": {
+      "hit": {"section_type": "dissent", "section_author": "Willow"},
+      "mention": {"state": "pinned", "cause": null, "basis": "passage", "pages": "45"},
+      "short": true,
+      "expected": "Beacon, 999 F.3d at 45 (Willow, J., dissenting) [1]"
+    },
+    "dissent with a two-word author": {
+      "hit": {"section_type": "dissent", "section_author": "Rowan Finch"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion) [1]"
+    },
+    "dissent with a bare title": {
+      "hit": {"section_type": "dissent", "section_author": "Justice"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion) [1]"
+    },
+    "dissent with an author in capitals": {
+      "hit": {"section_type": "dissent", "section_author": "WILLOW"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion) [1]"
+    },
+    "dissent with a blank author": {
+      "hit": {"section_type": "dissent", "section_author": ""},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion) [1]"
+    },
+    "majority with an author": {
+      "hit": {"section_type": "majority", "section_author": "Willow"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
     },
     "headmatter": {
       "hit": {"section_type": "headmatter"},
