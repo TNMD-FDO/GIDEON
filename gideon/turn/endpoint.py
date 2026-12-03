@@ -41,6 +41,7 @@ from gideon.turn import (
     notice,
     objectleg,
     objects,
+    panel,
     passages,
     plan,
     prompt,
@@ -144,11 +145,12 @@ class _Retrieval:
 
 @dataclass(frozen=True, repr=False, slots=True)
 class _AnswerEvidence:
-    """The prompt hits, citation hits, and chip passages in final-set order."""
+    """The prompt hits, citation hits, passages, and panels in final-set order."""
 
     prompt_hits: tuple[prompt.EvidenceHit, ...]
     citation_hits: tuple[CitationHit, ...]
     passages: tuple[passages.Passage, ...]
+    treatment_panels: tuple[panel.Panel | None, ...]
 
 
 async def _cancel_pending(*tasks: asyncio.Task[Any]) -> None:
@@ -464,7 +466,9 @@ class TurnEndpoint:
                         else:
                             if frozen is None:
                                 assert generation is not None
-                                answer_evidence = await self._read_answer_evidence(generation.gen_id, retrieval, turn_log)
+                                answer_evidence = await self._read_answer_evidence(
+                                    generation, retrieval, turn_log, case_law_date=searched_corpus.case_law_date,
+                                )
                             stream = await self._prepare_answer(
                                 request, turn.message, answer_evidence, final_set, retrieval_detail,
                                 started, send_message, turn_log,
@@ -831,8 +835,32 @@ class TurnEndpoint:
 
         return work
 
+    def _build_treatment_panel(self, facts: risk.TreatmentFacts, case_law_date: str) -> panel.Panel:
+        def citing_opinion(opinion: risk.CitingOpinion) -> panel.CitingOpinion:
+            return panel.CitingOpinion(
+                opinion.doc_id, opinion.name, self._court_file.find_citation_form(opinion.court_id), opinion.year,
+            )
+
+        signals = tuple(
+            panel.PanelSignal(
+                signal.source, signal.state, signal.signal, signal.qualifier,
+                section=signal.section, citation_id=signal.citation_id,
+                opinion=citing_opinion(signal.opinion) if signal.opinion is not None else None,
+                overruling_name=signal.overruling_name, overruling_year=signal.overruling_year,
+            )
+            for signal in facts.signals
+        )
+        findings = tuple(
+            panel.NoStateFinding(
+                finding.reason, finding.signal, finding.qualifier, finding.section, finding.citation_id,
+                citing_opinion(finding.opinion),
+            )
+            for finding in facts.findings
+        )
+        return panel.build_panel(panel.PanelInputs(facts.state, facts.citing_count, signals, findings), case_law_date)
+
     async def _read_answer_evidence(
-        self, generation_id: str, retrieval: _Retrieval, turn_log: TurnLog,
+        self, generation: PinnedGeneration, retrieval: _Retrieval, turn_log: TurnLog, *, case_law_date: str,
     ) -> _AnswerEvidence:
         settings = self._settings
         opinions_started = self._clock()
@@ -845,15 +873,24 @@ class TurnEndpoint:
             turn_log.timings_ms["opinions"] = (self._clock() - opinions_started) * 1000
 
         signals: Mapping[int, risk.TreatmentSignal] = {}
+        panels_by_cluster: dict[int, panel.Panel] = {}
         if risk.RISK_DISPLAY:
             treatment_started = self._clock()
             try:
-                signals = await self._read_treatment(
-                    settings.record, settings.corpus_record, generation_id,
+                court_ids, snapshot_dates = self._court_file.pinned_corpus(generation.lockfiles)
+                binding = risk.TreatmentBinding(generation.gen_id, frozenset(court_ids), frozenset(snapshot_dates))
+                treatment = await self._read_treatment(
+                    settings.record, settings.corpus_record, binding,
                     {header.cluster_id for header in evidence_record.headers.values()},
                 )
+                signals = treatment.named_signals
             finally:
                 turn_log.timings_ms["treatment"] = (self._clock() - treatment_started) * 1000
+            if treatment.recorded:
+                panels_by_cluster = {
+                    cluster_id: self._build_treatment_panel(facts, case_law_date)
+                    for cluster_id, facts in treatment.facts.items()
+                }
 
         canonical_started = self._clock()
         try:
@@ -866,8 +903,10 @@ class TurnEndpoint:
 
         prompt_hits = []
         citation_hits = []
+        treatment_panels = []
         for hit, passage in zip(retrieval.final_set.hits, retrieval.selected, strict=True):
             header = evidence_record.headers[hit.doc_id]
+            treatment_panels.append(panels_by_cluster.get(header.cluster_id))
             tier = cast(AuthorityTier, hit.authority_tier)
             citation_risk = None
             if (signal := signals.get(header.cluster_id)) is not None:
@@ -887,10 +926,11 @@ class TurnEndpoint:
                 court_form=self._court_file.find_citation_form(header.court_id), decided_date=header.decided_date,
                 section_type=passage.section_type, footnote_label=evidence_record.footnote_labels.get(passage.section_id),
                 section_author=evidence_record.section_author(hit.doc_id, passage.section_id, passage.section_type),
+                en_banc=header.en_banc,
                 authority_tier=tier, precedential=header.precedential, risk=citation_risk,
                 span=canonical.spans[hit.chunk_id], page_facts=canonical.page_facts[hit.chunk_id],
             ))
-        return _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), retrieval.selected)
+        return _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), retrieval.selected, tuple(treatment_panels))
 
     def _frozen_answer_evidence(
         self, frozen: FrozenEvidence, config: RetrievalConfig,
@@ -925,7 +965,7 @@ class TurnEndpoint:
                 "floor": None, "floor_dropped": 0, "best_under_floor": None,
             }, finalset.support_level(size, config["abstention.thin_below"]), (),
         )
-        return final_set, _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), tuple(store_passages))
+        return final_set, _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), tuple(store_passages), (None,) * size)
 
     async def _prepare_answer(
         self, request: Request, question: str, evidence: _AnswerEvidence,
@@ -955,7 +995,9 @@ class TurnEndpoint:
         sampling, repository = await _generator_sampling(engine, settings.engine_model)
         turn_log.generator_repository = repository
         try:
-            chips = chip.build_chips(final_set.hits, evidence.passages, evidence.citation_hits, research_config)
+            chips = chip.build_chips(
+                final_set.hits, evidence.passages, evidence.citation_hits, evidence.treatment_panels, research_config,
+            )
         except ValueError:
             # Carried passages can collide in their chip names; the request, not the service, caused it.
             if frozen:
@@ -1041,11 +1083,17 @@ class TurnEndpoint:
         failure: TurnFailure | None = None
         try:
             for hit, source in zip(hits, chips, strict=True):
+                treatment_panel: events.TreatmentPanelPayload | None = None
+                if source.treatment_panel is not None:
+                    treatment_panel = {
+                        "heading": source.treatment_panel.heading, "paragraphs": list(source.treatment_panel.paragraphs),
+                    }
                 await send_event(events.passage(
                     hit.number, hit.chunk_id, hit.pool_rank, name=source.name,
                     citation=source.citation, document=source.document, payload=source.payload,
                     risk_state=source.risk_state, risk_parenthetical=source.risk_parenthetical,
                     badges=source.badge_keys, bare_citation=source.bare_citation,
+                    treatment_panel=treatment_panel,
                 ))
                 turn_log.sent_count = hit.number
             await send_event(events.phase("retrieve", retrieval_detail, line=retrieve_line))

@@ -6,13 +6,15 @@ seat's identity to it, so frontend requests reach the service rather than the
 engine.
 """
 
+import ipaddress
 import json
+import re
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from string import Template
 from typing import Any, Final
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import yaml  # type: ignore[import-untyped]
 
@@ -51,6 +53,10 @@ LEGAL_PIPE_TEMPLATE: Final = "open-webui/functions/legal_pipe.py"
 LEGAL_PIPE_ID: Final = "gideon-legal"
 LEGAL_PIPE_NAME: Final = "Legal"
 LEGAL_PIPE_DESCRIPTION: Final = "Streams GIDEON research answers, progress, and source passages into the Legal chat."
+LEGAL_COPY_TEMPLATE: Final = "open-webui/functions/legal_copy.py"
+LEGAL_COPY_ID: Final = "gideon-legal-copy"
+LEGAL_COPY_NAME: Final = "Copy as text"
+LEGAL_COPY_DESCRIPTION: Final = "Copies a Legal answer to the clipboard as clean text."
 # Effectively permanent: chat rows, URLs, the service's listing, and the
 # default-model value name the frontend's row on this id.
 GENERAL_MODEL_ID: Final = "gideon-general"
@@ -60,6 +66,8 @@ GENERAL_MODEL_ID: Final = "gideon-general"
 # replaces it, and the read-back's stale-key check still has
 # a key to compare.
 GENERAL_FILTER_IDS: Final[tuple[str, ...]] = ()
+# An explicit empty list clears a live Action attachment even if sync merges meta.
+GENERAL_ACTION_IDS: Final[tuple[str, ...]] = ()
 # The feedback adapter reads only the admin list route, which answers each
 # rating without its chat snapshot. The frontend admits a key's request when
 # the path equals an entry or begins with it and a slash; the admin role gets
@@ -127,10 +135,21 @@ WEB_SEARCH_CONFIRMATION_TEXT: Final[str] = (
 # value from the environment and its pure-ASGI middleware sets it on every
 # response, computed once at start.  ``'self'`` admits the frontend's own files
 # and uploads, ``data:`` admits stored profile images and forms-plugin inline
-# backgrounds, and ``blob:`` admits the composer's previews.  No ``default-src``
-# is set, so every other directive is a later ruling; the ingress header is the
-# fallback if a frontend bump drops this setting. exempt: policy.
-CONTENT_SECURITY_POLICY: Final[str] = "img-src 'self' data: blob:"
+# backgrounds, and ``blob:`` admits the composer's previews.
+# The Markdown renderer frames model-written iframe URLs and YouTube embeds,
+# and hands model-written video and audio URLs to the browser. The frontend's
+# own frames use srcdoc or same-origin file URLs, so frame-src allows 'self'.
+# Media uses the same sources as images to allow local files and previews.
+# Omitting default-src keeps this policy focused on images, frames, and media.
+# The ingress header is the fallback if a frontend bump drops this setting.
+# exempt: policy.
+CONTENT_SECURITY_POLICY: Final[str] = (
+    "img-src 'self' data: blob:; frame-src 'self'; media-src 'self' data: blob:"
+)
+# The pinned security-headers module accepts same-origin and sets
+# Referrer-Policy on every response, so links followed off the box carry no
+# site hostname as a referrer. exempt: policy.
+REFERRER_POLICY: Final[str] = "same-origin"
 # The pinned frontend (Open WebUI v0.11.3) reads ``USER_AGENT`` in its
 # environment module, and ``safe_web`` puts it on the session headers every
 # fetch forwards. Its own comment names Wikipedia and Cloudflare as blockers
@@ -362,6 +381,43 @@ def _permission_environment(tree: Mapping[str, Mapping[str, bool]]) -> dict[str,
     return environment
 
 
+# ASCII DNS labels, an internationalized name in its xn-- form, and one
+# optional final dot, which a browser keeps in the origin.
+_ORIGIN_HOST: Final = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.?")
+
+
+def webui_origin(url: str) -> str:
+    """Return the HTTP origin of the frontend URL in browser form."""
+
+    # The CORS check compares strings, so the host takes the form a browser
+    # serializes: lower case, an IPv6 literal compressed. A Unicode name is
+    # refused rather than converted, since its browser form follows rules the
+    # standard library's codec does not.
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        port = parsed.port
+        if parsed.scheme not in {"http", "https"} or not hostname:
+            raise ValueError
+        if ":" in hostname:
+            host = f"[{ipaddress.IPv6Address(hostname).compressed}]"
+        else:
+            host = hostname.lower()
+            if _ORIGIN_HOST.fullmatch(host) is None:
+                raise ValueError
+    except ValueError:
+        raise ValueError(
+            "Cannot render the Open WebUI origin: hostname must yield an HTTP origin, "
+            "written in ASCII (an internationalized name in its xn-- form). "
+            "Correct hostname in /etc/gideon/site.yaml, then re-run render."
+        ) from None
+
+    default_port = 443 if parsed.scheme == "https" else 80
+    if port is not None and port != default_port:
+        host = f"{host}:{port}"
+    return f"{parsed.scheme}://{host}"
+
+
 def owui_environment(
     inputs: RenderInputs,
     *,
@@ -369,6 +425,7 @@ def owui_environment(
     search: bool = True,
     directory: bool = True,
     store: bool = True,
+    webui_url: str | None = None,
 ) -> Mapping[str, str]:
     """Return the non-secret Compose environment for Open WebUI.
 
@@ -379,14 +436,25 @@ def owui_environment(
     site says — the ``gideon-ci`` sibling, which has neither.
     ``store`` false leaves the image's own vector-store settings in place for
     a project without Qdrant.
+    The drill and the sibling pass their loopback address as ``webui_url``.
     """
 
+    if webui_url is None:
+        webui_url = f"https://{inputs.site.hostname}"
     ldap = inputs.site.auth.ldap
     connected = engine and not inputs.no_gpu
     searching = engine and search and search_enabled(inputs)
     environment: dict[str, str] = {
         "WEBUI_NAME": "GIDEON",
-        "WEBUI_URL": f"https://{inputs.site.hostname}",
+        "WEBUI_URL": webui_url,
+        # The image defaults to *. The pinned backend splits this setting on
+        # semicolons, validates HTTP origins as scheme://host with an optional
+        # port, and passes them to CORS and the socket server.
+        # Deriving the sole origin from WEBUI_URL keeps both settings in sync
+        # for each deployment. Foreign origins fail preflight and socket
+        # checks and cannot read credentialed responses. Simple cross-origin
+        # requests still reach the frontend.
+        "CORS_ALLOW_ORIGIN": webui_origin(webui_url),
         "ENABLE_PERSISTENT_CONFIG": "false",
         "ENABLE_SIGNUP": "false",
         "ENABLE_LOGIN_FORM": "true",
@@ -589,10 +657,22 @@ def owui_environment(
             "ENABLE_NOTES": "false",
             "ENABLE_CALENDAR": "false",
             "ENABLE_CHANNELS": "false",
+            # Automations default on, though the users' permission is off.
+            # An admin's scheduled automation can run a full completion even
+            # during the quiet window. The scheduler checks this switch before
+            # running a due automation, so turning it off covers every role.
+            # exempt: policy toggles.
+            "ENABLE_AUTOMATIONS": "false",
+            # Community sharing defaults on. Admins bypass chat.share, and
+            # the Share dialog's community button posts the whole chat to
+            # openwebui.com. This switch gates community sharing for every
+            # role. exempt: policy toggles.
+            "ENABLE_COMMUNITY_SHARING": "false",
             # No egress off the allowlist and no self-update nudge: releases are
             # digest-pinned, so the frontend never phones home for versions or models.
             "ENABLE_VERSION_UPDATE_CHECK": "false",
             "CONTENT_SECURITY_POLICY": CONTENT_SECURITY_POLICY,
+            "REFERRER_POLICY": REFERRER_POLICY,
             "TZ": inputs.site.office.timezone,
             "ENABLE_LDAP": "true" if directory else "false",
         }
@@ -677,6 +757,7 @@ def general_preset_record(inputs: RenderInputs) -> Mapping[str, object]:
             "capabilities": dict(GENERAL_CAPABILITIES),
             "suggestion_prompts": [dict(prompt) for prompt in GENERAL_SUGGESTION_PROMPTS],
             "filterIds": list(GENERAL_FILTER_IDS),
+            "actionIds": list(GENERAL_ACTION_IDS),
         },
         "access_grants": [dict(public_read_grant(GENERAL_MODEL_ID))],
         "is_active": True,
@@ -701,6 +782,7 @@ def legal_preset_record(inputs: RenderInputs) -> Mapping[str, object]:
             "suggestion_prompts": [],
             # An explicit empty list clears a live attachment even if sync merges meta.
             "filterIds": [],
+            "actionIds": [LEGAL_COPY_ID],
         },
         "access_grants": [
             {"principal_type": "group", "group": name, "permission": "read"}
@@ -828,24 +910,48 @@ def _manifest_group(name: str, membership: str, permissions: Mapping[str, Mappin
     }
 
 
-def _legal_pipe_function(inputs: RenderInputs) -> Mapping[str, object]:
-    """Compile the Legal Pipe and build its Functions sync row."""
+def _compiled_function_template(inputs: RenderInputs, path: str) -> str:
+    """Read and compile a Function template before it can reach the manifest."""
 
-    content = template_text(inputs, LEGAL_PIPE_TEMPLATE)
+    content = template_text(inputs, path)
     try:
-        compile(content, LEGAL_PIPE_TEMPLATE, "exec")
+        compile(content, path, "exec")
     except SyntaxError as exc:
         line = exc.lineno if exc.lineno is not None else "unknown"
         raise ValueError(
-            f"Render template {LEGAL_PIPE_TEMPLATE} has a syntax error on line {line}: {exc.msg}."
+            f"Render template {path} has a syntax error on line {line}: {exc.msg}."
         ) from exc
+    return content
+
+
+def _legal_pipe_function(inputs: RenderInputs) -> Mapping[str, object]:
+    """Build the Legal Pipe's Functions sync row."""
+
     return {
         "id": LEGAL_PIPE_ID,
         "user_id": SYNC_ROW_USER_ID,
         "name": LEGAL_PIPE_NAME,
         "type": "pipe",
-        "content": content,
+        "content": _compiled_function_template(inputs, LEGAL_PIPE_TEMPLATE),
         "meta": {"description": LEGAL_PIPE_DESCRIPTION},
+        "valves": {},
+        "is_active": True,
+        "is_global": False,
+        "updated_at": SYNC_ROW_UPDATED_AT,
+        "created_at": SYNC_ROW_CREATED_AT,
+    }
+
+
+def _legal_copy_function(inputs: RenderInputs) -> Mapping[str, object]:
+    """Build the Legal Copy Action's Functions sync row."""
+
+    return {
+        "id": LEGAL_COPY_ID,
+        "user_id": SYNC_ROW_USER_ID,
+        "name": LEGAL_COPY_NAME,
+        "type": "action",
+        "content": _compiled_function_template(inputs, LEGAL_COPY_TEMPLATE),
+        "meta": {"description": LEGAL_COPY_DESCRIPTION, "manifest": {}},
         "valves": {},
         "is_active": True,
         "is_global": False,
@@ -857,7 +963,7 @@ def _legal_pipe_function(inputs: RenderInputs) -> Mapping[str, object]:
 class ApplyManifestArtifact(Artifact):
     """Render the desired Open WebUI groups, identities, and sync sets.
 
-    A GPU host carries General's and Legal's baseless model records and the Legal Pipe.
+    A GPU host carries General's and Legal's baseless model records and both Legal Functions.
     A no-GPU host carries empty model and Function sets for desired-state sync.
     """
 
@@ -868,6 +974,7 @@ class ApplyManifestArtifact(Artifact):
         GENERAL_TEMPLATE,
         LEGAL_TEMPLATE,
         LEGAL_PIPE_TEMPLATE,
+        LEGAL_COPY_TEMPLATE,
     )
 
     def emit(self, inputs: RenderInputs) -> str:
@@ -902,7 +1009,9 @@ class ApplyManifestArtifact(Artifact):
         document: Mapping[str, Any] = {
             "groups": groups,
             "identities": identities,
-            "functions": [_legal_pipe_function(inputs)] if api_enabled(inputs.no_gpu) else [],
+            "functions": (
+                [_legal_pipe_function(inputs), _legal_copy_function(inputs)] if api_enabled(inputs.no_gpu) else []
+            ),
             "models": [] if inputs.no_gpu else [build(inputs) for build in _MODEL_RECORDS.values()],
         }
         return dump(document)

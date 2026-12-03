@@ -22,6 +22,7 @@ import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import opensearch_authinfo_result
 from test_announcements import window_query_argv
 from test_imagestore import image_listing
+from test_owui import live_model_actions
 from test_render import artifact_source_files, declared_source_files, inputs
 from test_secrets import answer_pair_command
 from test_servedpins import (
@@ -95,6 +96,7 @@ from gideon.host.render.owui import (
     BANNER_TIMESTAMP,
     BANNERS_ROUTE,
     GENERAL_MODEL_ID,
+    LEGAL_COPY_ID,
     LEGAL_PIPE_ID,
 )
 from gideon.host.render.services import all_service_names, store_services
@@ -388,7 +390,11 @@ class FakeFrontend:
                 200,
                 {
                     "data": [
-                        {"id": model["id"], "info": {key: value for key, value in model.items() if key != "params"}}
+                        {
+                            "id": model["id"],
+                            "info": {key: value for key, value in model.items() if key != "params"},
+                            "actions": live_model_actions(model, self.functions),
+                        }
                         for model in models
                     ]
                 },
@@ -2516,7 +2522,7 @@ class NewStages(unittest.TestCase):
         self.assertEqual(host.write_modes["/etc/gideon/secrets/gideon_admin_api_key"], 0o440)
         self.assertEqual(
             [item["id"] for item in host.frontend.functions],
-            [LEGAL_PIPE_ID],
+            [LEGAL_PIPE_ID, LEGAL_COPY_ID],
         )
         self.assertEqual([item["id"] for item in host.frontend.models], [GENERAL_MODEL_ID, LEGAL_PIPE_ID])
         self.assertEqual(host.frontend.banners, [])

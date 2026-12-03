@@ -1,0 +1,164 @@
+{
+  "case_law_date": "2099-10-07",
+  "heading": "Treatment signals",
+  "not_checked": "Not checked: point-specific overruling, statutory abrogation, implicit overruling, anything decided after the snapshot.",
+  "opinions": {
+    "lantern": {"name": "United States v. Ada Fictitious Lantern", "court_form": "6th Cir.", "year": 2097},
+    "beacon": {"name": "Fictitious Beacon v. Cobalt", "court_form": "11th Cir.", "year": 2096},
+    "hall": {"name": "Fictitious Hall v. Alder", "court_form": "6th Cir.", "year": 2096},
+    "oak": {"name": "Fictitious Oak v. Harbor", "court_form": "9th Cir.", "year": 2089},
+    "unnamed": {"name": null, "court_form": "9th Cir.", "year": 2095},
+    "missing_court": {"name": "Fictitious Quartz v. Fir", "court_form": null, "year": 2094},
+    "approximate_date": {"name": "Fictitious Jade v. Larch", "court_form": "D. Or.", "year": null},
+    "name_only": {"name": "Fictitious Finch v. Bunting", "court_form": "", "year": null},
+    "no_attribution": {"name": null, "court_form": "", "year": null}
+  },
+  "cases": {
+    "unchecked plural": {
+      "state": "unchecked", "citing_count": 12,
+      "expected": ["No negative citing language found among 12 citing opinions in GIDEON's corpus as of October 7, 2099."]
+    },
+    "unchecked singular": {
+      "state": "unchecked", "citing_count": 1,
+      "expected": ["No negative citing language found among 1 citing opinion in GIDEON's corpus as of October 7, 2099."]
+    },
+    "unchecked uncited": {
+      "state": "unchecked", "citing_count": 0,
+      "expected": ["GIDEON found no citing opinions for this case in its corpus as of October 7, 2099, so no citing language was read."]
+    },
+    "unchecked with a dissent": {
+      "state": "unchecked", "citing_count": 1,
+      "findings": [
+        {"reason": "non_holding", "signal": "overruled", "qualifier": "in_part", "section": "dissent", "citation_id": "001", "opinion": "hall"}
+      ],
+      "expected": [
+        "No negative citing language found in a majority or per curiam opinion among 1 citing opinion in GIDEON's corpus as of October 7, 2099.",
+        "Negative language that sets no state:",
+        "In a dissent (not the court's holding): Fictitious Hall (6th Cir. 2096)."
+      ]
+    },
+    "unchecked with every non-holding section": {
+      "state": "unchecked", "citing_count": 2,
+      "findings": [
+        {"reason": "non_holding", "signal": "overruled", "qualifier": "none", "section": "unknown", "citation_id": "011", "opinion": "hall"},
+        {"reason": "non_holding", "signal": "overruled", "qualifier": "none", "section": "order", "citation_id": "010", "opinion": "hall"},
+        {"reason": "non_holding", "signal": "overruled", "qualifier": "none", "section": "appendix", "citation_id": "009", "opinion": "hall"},
+        {"reason": "non_holding", "signal": "overruled", "qualifier": "none", "section": "footnote", "citation_id": "008", "opinion": "hall"},
+        {"reason": "non_holding", "signal": "overruled", "qualifier": "none", "section": "concurrence_dissent", "citation_id": "007", "opinion": "hall"},
+        {"reason": "non_holding", "signal": "overruled", "qualifier": "none", "section": "dissent", "citation_id": "006", "opinion": "hall"},
+        {"reason": "non_holding", "signal": "abrogated", "qualifier": "in_part", "section": "dissent", "citation_id": "005", "opinion": "lantern"},
+        {"reason": "non_holding", "signal": "overruled", "qualifier": "none", "section": "concurrence", "citation_id": "004", "opinion": "hall"},
+        {"reason": "non_holding", "signal": "overruled", "qualifier": "none", "section": "plurality", "citation_id": "003", "opinion": "hall"},
+        {"reason": "non_holding", "signal": "overruled", "qualifier": "none", "section": "headmatter", "citation_id": "002", "opinion": "hall"},
+        {"reason": "non_holding", "signal": "overruled", "qualifier": "none", "section": "syllabus", "citation_id": "001", "opinion": "hall"}
+      ],
+      "expected": [
+        "No negative citing language found in a majority or per curiam opinion among 2 citing opinions in GIDEON's corpus as of October 7, 2099.",
+        "Negative language that sets no state:",
+        "In the syllabus (the publisher's syllabus, not the court): Fictitious Hall (6th Cir. 2096).",
+        "In the headmatter (the publisher's syllabus, not the court): Fictitious Hall (6th Cir. 2096).",
+        "In a plurality opinion (not the court's holding): Fictitious Hall (6th Cir. 2096).",
+        "In a concurrence (not the court's holding): Fictitious Hall (6th Cir. 2096).",
+        "In a dissent (not the court's holding): Ada Fictitious Lantern (6th Cir. 2097); Fictitious Hall (6th Cir. 2096).",
+        "In an opinion concurring in part and dissenting in part (not the court's holding): Fictitious Hall (6th Cir. 2096).",
+        "In a footnote with no recorded parent section (may or may not be the court's opinion): Fictitious Hall (6th Cir. 2096).",
+        "In an appendix (not the court's holding): Fictitious Hall (6th Cir. 2096).",
+        "In an order (not the court's holding): Fictitious Hall (6th Cir. 2096).",
+        "In an unidentified section (may or may not be the court's opinion): Fictitious Hall (6th Cir. 2096)."
+      ]
+    },
+    "unchecked with lineage alone": {
+      "state": "unchecked", "citing_count": 1,
+      "findings": [
+        {"reason": "lineage_unverified", "signal": "reversed", "qualifier": "none", "section": "per_curiam", "citation_id": "001", "opinion": "lantern"}
+      ],
+      "expected": [
+        "Among 1 citing opinion in GIDEON's corpus as of October 7, 2099, GIDEON found reversed or vacated language it could not tie to this case's own appeal, so it sets no state.",
+        "Negative language that sets no state:",
+        "Reversed or vacated language GIDEON could not tie to this case's own appeal: Ada Fictitious Lantern (6th Cir. 2097)."
+      ]
+    },
+    "unchecked with lineage and a dissent": {
+      "state": "unchecked", "citing_count": 3,
+      "findings": [
+        {"reason": "lineage_unverified", "signal": "vacated", "qualifier": "none", "section": "majority", "citation_id": "001", "opinion": "beacon"},
+        {"reason": "non_holding", "signal": "disapproved", "qualifier": "none", "section": "dissent", "citation_id": "002", "opinion": "hall"},
+        {"reason": "lineage_unverified", "signal": "reversed", "qualifier": "on_other_grounds", "section": "per_curiam", "citation_id": "003", "opinion": "lantern"}
+      ],
+      "expected": [
+        "Among 3 citing opinions in GIDEON's corpus as of October 7, 2099, GIDEON found reversed or vacated language it could not tie to this case's own appeal, so it sets no state.",
+        "Negative language that sets no state:",
+        "In a dissent (not the court's holding): Fictitious Hall (6th Cir. 2096).",
+        "Reversed or vacated language GIDEON could not tie to this case's own appeal: Ada Fictitious Lantern (6th Cir. 2097); Fictitious Beacon (11th Cir. 2096)."
+      ]
+    },
+    "uncited with an unnamed list entry": {
+      "state": "negative", "citing_count": 0,
+      "signals": [
+        {"source": "list", "state": "negative", "signal": "overruled", "qualifier": "none", "overruling_name": null, "overruling_year": 2092}
+      ],
+      "expected": [
+        "GIDEON found no citing opinions for this case in its corpus as of October 7, 2099.",
+        "Overruled (2092), on the Congress.gov table of Supreme Court decisions overruled by later decisions."
+      ]
+    },
+    "one caution": {
+      "state": "caution", "citing_count": 1,
+      "signals": [
+        {"source": "pattern", "state": "caution", "signal": "overruled", "qualifier": "in_part", "section": "majority", "citation_id": "001", "opinion": "oak"}
+      ],
+      "expected": [
+        "1 opinion in GIDEON's corpus as of October 7, 2099 cites this case.",
+        "Negative cite (overruled in part) from a court that does not bind this case's court — check the majority opinions in: Fictitious Oak (9th Cir. 2089)."
+      ]
+    },
+    "list entries and ordered groups": {
+      "state": "negative", "citing_count": 4,
+      "signals": [
+        {"source": "pattern", "state": "caution", "signal": "overruled", "qualifier": "in_part", "section": "majority", "citation_id": "101", "opinion": "oak"},
+        {"source": "pattern", "state": "negative", "signal": "abrogated", "qualifier": "in_part", "section": "per_curiam", "citation_id": "099", "opinion": "lantern"},
+        {"source": "list", "state": "negative", "signal": "overruled", "qualifier": "in_part", "overruling_name": "Fictitious Tarrant v. Alder", "overruling_year": 2098},
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "none", "section": "majority", "citation_id": "090", "opinion": "hall"},
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "on_other_grounds", "section": "majority", "citation_id": "080", "opinion": "lantern"},
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "in_part", "section": "per_curiam", "citation_id": "070", "opinion": "beacon"},
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "in_part", "section": "majority", "citation_id": "030", "opinion": "beacon"},
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "in_part", "section": "majority", "citation_id": "001", "opinion": "oak"},
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "in_part", "section": "majority", "citation_id": "020", "opinion": "hall"},
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "in_part", "section": "majority", "citation_id": "010", "opinion": "beacon"},
+        {"source": "list", "state": "negative", "signal": "overruled", "qualifier": "on_other_grounds", "overruling_name": "Fictitious Emerald v. Cedar", "overruling_year": 2088},
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "in_part", "section": "majority", "citation_id": "040", "opinion": "lantern"}
+      ],
+      "findings": [
+        {"reason": "non_holding", "signal": "disapproved", "qualifier": "none", "section": "dissent", "citation_id": "110", "opinion": "hall"}
+      ],
+      "expected": [
+        "4 opinions in GIDEON's corpus as of October 7, 2099 cite this case.",
+        "Overruled in part by Fictitious Tarrant (2098), on the Congress.gov table of Supreme Court decisions overruled by later decisions.",
+        "Overruled on other grounds by Fictitious Emerald (2088), on the Congress.gov table of Supreme Court decisions overruled by later decisions.",
+        "Overruled in part — see the majority opinions in: Ada Fictitious Lantern (6th Cir. 2097); Fictitious Beacon (11th Cir. 2096); Fictitious Hall (6th Cir. 2096); Fictitious Oak (9th Cir. 2089).",
+        "Overruled in part — see the per curiam opinions in: Fictitious Beacon (11th Cir. 2096).",
+        "Overruled on other grounds — see the majority opinions in: Ada Fictitious Lantern (6th Cir. 2097).",
+        "Overruled — see the majority opinions in: Fictitious Hall (6th Cir. 2096).",
+        "Abrogated in part — see the per curiam opinions in: Ada Fictitious Lantern (6th Cir. 2097).",
+        "Negative cite (overruled in part) from a court that does not bind this case's court — check the majority opinions in: Fictitious Oak (9th Cir. 2089).",
+        "Negative language that sets no state:",
+        "In a dissent (not the court's holding): Fictitious Hall (6th Cir. 2096)."
+      ]
+    },
+    "incomplete attributions": {
+      "state": "negative", "citing_count": 5,
+      "signals": [
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "none", "section": "majority", "citation_id": "002", "opinion": "name_only"},
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "none", "section": "majority", "citation_id": "004", "opinion": "unnamed"},
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "none", "section": "majority", "citation_id": "003", "opinion": "missing_court"},
+        {"source": "pattern", "state": "negative", "signal": "overruled", "qualifier": "none", "section": "majority", "citation_id": "001", "opinion": "approximate_date"},
+        {"source": "pattern", "state": "negative", "signal": "superseded", "qualifier": "none", "section": "majority", "citation_id": "005", "opinion": "no_attribution"}
+      ],
+      "expected": [
+        "5 opinions in GIDEON's corpus as of October 7, 2099 cite this case.",
+        "Overruled — see the majority opinions in: 9th Cir. 2095; Fictitious Quartz (2094); Fictitious Jade (D. Or.); Fictitious Finch.",
+        "Superseded — see the majority opinions."
+      ]
+    }
+  }
+}

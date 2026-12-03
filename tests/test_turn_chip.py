@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from test_turn_citation import FIXTURE
 
-from gideon.turn import chip, citation, research
+from gideon.turn import chip, citation, panel, research
 from gideon.turn.finalset import FinalHit
 from gideon.turn.passages import Passage
 
@@ -56,6 +56,11 @@ class SourceChips(unittest.TestCase):
                 stage2_score=0.8, authority_tier=citation_hit.authority_tier, seat="score",
                 object=None, doc_id=passage.doc_id, tokens=passage.token_count,
             ))
+        self.treatment_panels = tuple(
+            panel.Panel(f"Fictitious panel {hit.number}", (f"Fictitious treatment for passage {hit.number}.",))
+            if hit.number != self.hits[0].number else None
+            for hit in self.hits
+        )
 
     def test_recorded_names(self) -> None:
         for form, hit, expected in recorded_names():
@@ -64,10 +69,10 @@ class SourceChips(unittest.TestCase):
 
     def test_chips_carry_names_full_citations_passage_text_and_wire_payloads(self) -> None:
         expected_parts = json.loads(FIXTURE.with_name("citation-pieces.json").read_text(encoding="utf-8"))
-        chips = chip.build_chips(self.hits, self.passages, self.citation_hits, research.RESEARCH_CONFIG)
+        chips = chip.build_chips(self.hits, self.passages, self.citation_hits, self.treatment_panels, research.RESEARCH_CONFIG)
         self.assertEqual({source.risk_state for source in chips}, {"negative", "caution", None})
-        for name, source, hit, passage, citation_hit in zip(
-            self.examples, chips, self.hits, self.passages, self.citation_hits, strict=True,
+        for name, source, hit, passage, citation_hit, treatment_panel in zip(
+            self.examples, chips, self.hits, self.passages, self.citation_hits, self.treatment_panels, strict=True,
         ):
             with self.subTest(name=name):
                 self.assertEqual(source.name, chip.render_name(citation_hit))
@@ -91,6 +96,10 @@ class SourceChips(unittest.TestCase):
                     self.assertNotIn(parenthetical, repr(source))
                 self.assertEqual(source.document, passage.text)
                 self.assertEqual(source.payload, hit.to_wire() | {"section_type": passage.section_type})
+                self.assertIs(source.treatment_panel, treatment_panel)
+                if treatment_panel is not None:
+                    for text in (treatment_panel.heading, *treatment_panel.paragraphs):
+                        self.assertNotIn(text, repr(source))
                 self.assertNotIn(source.name, repr(source))
                 self.assertNotIn(source.citation, repr(source))
                 self.assertNotIn(source.bare_citation, repr(source))
@@ -100,20 +109,22 @@ class SourceChips(unittest.TestCase):
         for value in ("fictitious-neighbour", "", None, False):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "unsupported chip_document"):
                 config = dict(research.RESEARCH_CONFIG, chip_document=value)
-                chip.build_chips(self.hits, self.passages, self.citation_hits, config)
+                chip.build_chips(self.hits, self.passages, self.citation_hits, self.treatment_panels, config)
 
     def test_mismatched_sequences_raise(self) -> None:
         first_hit, first_passage, first_citation = self.hits[0], self.passages[0], self.citation_hits[0]
-        for reason, hits, passages, citation_hits in (
-            ("lengths", self.hits[:-1], self.passages, self.citation_hits),
-            ("lengths", self.hits, self.passages[:-1], self.citation_hits),
-            ("lengths", self.hits, self.passages, self.citation_hits[:-1]),
-            ("numbers", [first_hit], [first_passage], [replace(first_citation, number=first_hit.number + 1)]),
-            ("chunk ids", [first_hit], [replace(first_passage, chunk_id="fictitious-other-chunk")], [first_citation]),
-            ("chunk ids", [first_hit], [first_passage], [replace(first_citation, chunk_id="fictitious-other-chunk")]),
+        panels = self.treatment_panels
+        for reason, hits, passages, citation_hits, treatment_panels in (
+            ("lengths", self.hits[:-1], self.passages, self.citation_hits, panels),
+            ("lengths", self.hits, self.passages[:-1], self.citation_hits, panels),
+            ("lengths", self.hits, self.passages, self.citation_hits[:-1], panels),
+            ("lengths", self.hits, self.passages, self.citation_hits, panels[:-1]),
+            ("numbers", [first_hit], [first_passage], [replace(first_citation, number=first_hit.number + 1)], (None,)),
+            ("chunk ids", [first_hit], [replace(first_passage, chunk_id="fictitious-other-chunk")], [first_citation], (None,)),
+            ("chunk ids", [first_hit], [first_passage], [replace(first_citation, chunk_id="fictitious-other-chunk")], (None,)),
         ):
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, f"chip input {reason} do not match"):
-                chip.build_chips(hits, passages, citation_hits, research.RESEARCH_CONFIG)
+                chip.build_chips(hits, passages, citation_hits, treatment_panels, research.RESEARCH_CONFIG)
 
     def test_unrenderable_citation_refuses_before_building_the_name(self) -> None:
         reserved = json.loads(FIXTURE.read_text(encoding="utf-8"))["reserved"]
@@ -121,7 +132,7 @@ class SourceChips(unittest.TestCase):
             with self.subTest(tier=tier), patch.object(chip, "render_name") as render_name:
                 citation_hit = replace(self.citation_hits[0], authority_tier=tier)
                 with self.assertRaisesRegex(ValueError, "reserved citation authority tier"):
-                    chip.build_chips((self.hits[0],), (self.passages[0],), (citation_hit,), research.RESEARCH_CONFIG)
+                    chip.build_chips((self.hits[0],), (self.passages[0],), (citation_hit,), (None,), research.RESEARCH_CONFIG)
                 render_name.assert_not_called()
 
     def test_equal_names_with_distinct_citations_raise(self) -> None:
@@ -135,5 +146,6 @@ class SourceChips(unittest.TestCase):
                 (hit, replace(hit, chunk_id=other_chunk)),
                 (passage, replace(passage, chunk_id=other_chunk)),
                 (citation_hit, other_citation_hit),
+                (None, None),
                 research.RESEARCH_CONFIG,
             )

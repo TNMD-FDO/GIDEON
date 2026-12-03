@@ -56,6 +56,11 @@ class ClosingPartPayload(TypedDict):
     reasons: NotRequired[list[RemovalReasonPayload]]
 
 
+class TreatmentPanelPayload(TypedDict):
+    heading: str
+    paragraphs: list[str]
+
+
 class _FailureBody(Protocol):
     def to_body(self) -> dict[str, dict[str, object]]: ...
 
@@ -142,12 +147,14 @@ def passage(
     name: str, citation: str, document: str, payload: Mapping[str, object],
     risk_state: Literal["negative", "caution"] | None = None, risk_parenthetical: str | None = None,
     badges: Sequence[str] = (), bare_citation: str = "",
+    treatment_panel: TreatmentPanelPayload | None = None,
 ) -> bytes:
     return encode("passage", {
         "number": number, "chunk_id": chunk_id, "pool_rank": pool_rank,
         "name": name, "citation": citation, "document": document,
         "risk_state": risk_state, "risk_parenthetical": risk_parenthetical,
-        "badges": list(badges), "bare_citation": bare_citation, "payload": dict(payload),
+        "badges": list(badges), "bare_citation": bare_citation, "treatment_panel": treatment_panel,
+        "payload": dict(payload),
     })
 
 

@@ -17,6 +17,7 @@ import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import opensearch_authinfo_result
 from test_announcements import window_query_argv
 from test_apply import PSQL_CORPUS_QUERY, lock_stat, lock_table
+from test_owui import live_model_actions
 from test_render import artifact_source_files, declared_source_files, inputs
 from test_secrets import (
     PAIR_CERT_TEXT,
@@ -425,6 +426,7 @@ class FakeFrontend:
                         {
                             "id": model["id"],
                             "info": {key: value for key, value in model.items() if key != "params"},
+                            "actions": live_model_actions(model, self.functions),
                         }
                         for model in self.models
                     ]

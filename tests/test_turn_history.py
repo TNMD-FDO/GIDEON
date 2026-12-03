@@ -136,6 +136,17 @@ class TurnHistory(unittest.TestCase):
                 self.assertEqual(result.text, f"See {name} {court_and_year} {risk}.")
                 self.assertEqual(result.citations_removed, 1)
 
+    def test_name_only_keeps_the_en_banc_parenthetical_of_a_stored_answer(self) -> None:
+        fixture = json.loads(RENDERED_CITATIONS.read_text(encoding="utf-8"))
+        example = fixture["examples"]["en banc with a pincite"]
+        facts = fixture["defaults"] | example["hit"]
+        reporter, = facts["reporter_cites"]
+        text = f"See {example['expected']}."
+        finding = finding_at(text, reporter, "full", example["mention"]["pages"])
+        result = counted_name_only(text, (finding,))
+        self.assertEqual(result.text, f"See {facts['case_name']} ({facts['court_form']} {facts['decided_date'][:4]}) (en banc).")
+        self.assertEqual(result.citations_removed, 1)
+
     def test_rendered_citation_ranges_are_removed_in_both_forms(self) -> None:
         fixture = json.loads(RENDERED_CITATIONS.read_text(encoding="utf-8"))
         reporter, = fixture["defaults"]["reporter_cites"]

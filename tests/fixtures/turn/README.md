@@ -1,5 +1,7 @@
 # Research turn fixtures
 
+- `answer-looks.json` supplies fictitious cited and uncited turns with their passage, text, and answer events and expected streamed, stored, and history text for each Legal Pipe look.
+- `answer-pastes.json` records the expected HTML and plain text for each stored answer in `answer-looks.json` and supplies fictitious paste pieces with their stored input and expected output.
 - `canonical-documents.json` supplies two fictitious canonical documents, keyed by document ID, whose chunk slices the endpoint's temporary content-addressed store serves as the hits' canonical spans.
 - `citation-pieces.json` records the expected form, bare citation, un-pinciteable line or null, and badge keys in order for each example in `rendered-citation.json`.
 - `cluster-treatment.json` records fictitious generation rows for pattern and list signals, a caution, a cluster with no row, and the citing opinions.
@@ -24,4 +26,5 @@
 - `rerank-under-floor.json` scores the endpoint fixture's four candidates below the release abstention floor.
 - `sentence-rule.json` records the sentence rule version and fictitious tagged text with its expected sentences grouped by paragraph.
 - `status-line.json` records fictitious retrieval facts and the expected status lines for retrieval, generation, and repair.
+- `treatment-panel.json` records fictitious treatment facts with resolved court forms and the expected heading and paragraphs for each panel form.
 - `whole-quotation.json` records quoted words and whether each quotation contains a whole sentence or spans a sentence break for display.

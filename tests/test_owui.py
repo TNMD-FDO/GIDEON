@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 import unittest
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, ClassVar, cast
@@ -43,6 +43,7 @@ from gideon.host.render.owui import (
     BREAK_GLASS,
     EVAL_IDENTITY,
     GENERAL_MODEL_ID,
+    LEGAL_COPY_ID,
     LEGAL_PIPE_ID,
     SERVICE_GROUP,
 )
@@ -62,6 +63,22 @@ _BAKERY = Announcement("moon-bakery", "warning", "The moon bakery is out of crat
 _STRAY = Announcement("moon-arcade", "success", "The moon arcade has reopened.", True)
 _EDITED_TEXT = "The moon cafe will close at dawn."
 _COVERAGE = "Covers: Fictitious Harbor Court. Case law as of February 3, 2099."
+
+
+def live_model_actions(
+    model: Mapping[str, object], functions: Sequence[Mapping[str, object]],
+) -> list[dict[str, str]]:
+    """Surface attached ids for the fake frontend's active Action rows."""
+
+    meta = model.get("meta")
+    attached = meta.get("actionIds") if isinstance(meta, Mapping) else None
+    if not isinstance(attached, list):
+        return []
+    active = {
+        identifier for row in functions
+        if row.get("type") == "action" and row.get("is_active") is True and isinstance(identifier := row.get("id"), str)
+    }
+    return [{"id": identifier} for identifier in sorted(active.intersection(attached))]
 
 
 def fixture_function() -> dict[str, object]:
@@ -303,6 +320,7 @@ class Frontend:
                     "object": "model",
                     "preset": model.get("base_model_id") is not None,
                     "info": info,
+                    "actions": live_model_actions(info, self.functions),
                 }
             )
         return Response(200, {"data": entries})
@@ -1151,10 +1169,7 @@ class Bootstrap(unittest.TestCase):
         self.assertEqual(report.removed_functions, ("hand_added",))
         self.assertEqual(report.removed_models, ("stray_model", "stray_base"))
         self.assertEqual(report.removed_groups, ("stray",))
-        self.assertEqual(
-            [item["id"] for item in frontend.functions],
-            [LEGAL_PIPE_ID],
-        )
+        self.assertEqual(frontend.functions, manifest()["functions"])
         self._assert_models_match_manifest(frontend)
 
     def _assert_swallowed_model_correction_refuses(
@@ -1294,6 +1309,69 @@ class Bootstrap(unittest.TestCase):
         self.assertIn("meta.filterIds", problem)
         self.assertIn("logs open-webui", report.fix)
 
+    def test_stale_live_action_ids_refuse_naming_only_the_meta_field(self) -> None:
+        frontend = Frontend()
+        live_models = frontend.live_models
+
+        def stale_listing() -> Response:
+            listing = live_models()
+            assert isinstance(listing.body, dict)
+            legal = next(row for row in listing.body["data"] if row["id"] == LEGAL_PIPE_ID)
+            info = legal["info"]
+            info["meta"] = {**info["meta"], "actionIds": ["fictitious-stale-action"]}
+            return listing
+
+        with patch.object(frontend, "live_models", side_effect=stale_listing):
+            report = self.run_bootstrap(frontend, FakeHost(secrets()))
+
+        self.assertFalse(report.ok)
+        self.assertEqual(
+            report.problem,
+            f"models refresh: Open WebUI live model listing: model {LEGAL_PIPE_ID} live entry field meta.actionIds differs.",
+        )
+        self.assertIn("logs open-webui", report.fix)
+
+    def test_inactive_action_missing_from_the_live_listing_refuses_naming_actions(self) -> None:
+        frontend = Frontend()
+        live_models = frontend.live_models
+
+        def listing_with_inactive_action() -> Response:
+            # The Function was active at sync read-back and is inactive when the listing is built.
+            copy = next(row for row in frontend.functions if row["id"] == LEGAL_COPY_ID)
+            copy["is_active"] = False
+            return live_models()
+
+        with patch.object(frontend, "live_models", side_effect=listing_with_inactive_action):
+            report = self.run_bootstrap(frontend, FakeHost(secrets()))
+
+        self.assertFalse(report.ok)
+        self.assertEqual(
+            report.problem,
+            f"models refresh: Open WebUI live model listing: model {LEGAL_PIPE_ID} live entry field actions differs.",
+        )
+        self.assertIn("logs open-webui", report.fix)
+
+    def test_stray_surfaced_action_on_general_refuses_naming_actions(self) -> None:
+        frontend = Frontend()
+        live_models = frontend.live_models
+
+        def listing_with_stray_action() -> Response:
+            listing = live_models()
+            assert isinstance(listing.body, dict)
+            general = next(row for row in listing.body["data"] if row["id"] == GENERAL_MODEL_ID)
+            general["actions"] = [{"id": "fictitious-stray-action"}]
+            return listing
+
+        with patch.object(frontend, "live_models", side_effect=listing_with_stray_action):
+            report = self.run_bootstrap(frontend, FakeHost(secrets()))
+
+        self.assertFalse(report.ok)
+        self.assertEqual(
+            report.problem,
+            f"models refresh: Open WebUI live model listing: model {GENERAL_MODEL_ID} live entry field actions differs.",
+        )
+        self.assertIn("logs open-webui", report.fix)
+
     def test_swallowed_general_sync_with_removed_grant_refuses(self) -> None:
         def mutate(model: dict[str, Any]) -> None:
             model["access_grants"] = []
@@ -1334,49 +1412,70 @@ class Bootstrap(unittest.TestCase):
         self.assertTrue(report.ok, report.problem)
         self.assertEqual(report, type(report)())
 
-    def test_legal_pipe_is_synced_and_read_back_before_the_live_model_listing(self) -> None:
+    def test_legal_functions_are_synced_and_read_back_before_the_live_model_listing(self) -> None:
         frontend = Frontend()
         report = self.run_bootstrap(frontend, FakeHost(secrets()))
         self.assertTrue(report.ok, report.problem)
         self.assertEqual(frontend.functions, manifest()["functions"])
-        function, = frontend.functions
-        self.assertEqual((function["id"], function["type"]), (LEGAL_PIPE_ID, "pipe"))
-        row_path = f"/api/v1/functions/id/{LEGAL_PIPE_ID}"
-        expected = [
-            ("POST", "/api/v1/functions/sync"),
-            ("GET", row_path),
-            ("GET", f"{row_path}/valves"),
-            ("GET", "/api/models"),
-        ]
+        expected = [("POST", "/api/v1/functions/sync")]
+        for function_id in (LEGAL_PIPE_ID, LEGAL_COPY_ID):
+            row_path = f"/api/v1/functions/id/{function_id}"
+            expected.extend((("GET", row_path), ("GET", f"{row_path}/valves")))
+        expected.append(("GET", "/api/models"))
         self.assertEqual([call for call in frontend.calls if call in expected], expected)
 
-    def test_stale_legal_pipe_readback_names_the_field_only(self) -> None:
+    def test_bootstrap_clears_the_hand_set_legal_look(self) -> None:
         frontend = Frontend()
         host = FakeHost(secrets())
         first = self.run_bootstrap(frontend, host)
         self.assertTrue(first.ok, first.problem)
-        function, = frontend.functions
-        function["content"] = "# Fictitious hand-edited Pipe\nclass Pipe: pass\n"
-        frontend.swallow_sync = True
+        function = next(row for row in frontend.functions if row["id"] == LEGAL_PIPE_ID)
+        hand_set = {"look": "inline"}
+        function["valves"] = hand_set
+        client = FakeClient(frontend, api_key=frontend.keys["u-admin"])
+        self.assertEqual(client.function_valves(LEGAL_PIPE_ID), hand_set)
+        frontend.calls.clear()
 
         report = self.run_bootstrap(frontend, host)
-        self.assertFalse(report.ok)
-        self.assertEqual(
-            report.problem,
-            f"functions sync: Open WebUI functions sync read-back: function {LEGAL_PIPE_ID} field content differs.",
-        )
-        self.assertIn("logs open-webui", report.fix)
 
-    def test_manifest_without_the_legal_pipe_removes_it(self) -> None:
+        self.assertTrue(report.ok, report.problem)
+        self.assertIn(("GET", f"/api/v1/functions/id/{LEGAL_PIPE_ID}/valves"), frontend.calls)
+        self.assertEqual(client.function_valves(LEGAL_PIPE_ID), {})
+        self.assertEqual(frontend.functions, manifest()["functions"])
+
+    def test_stale_legal_function_readback_names_the_field_only(self) -> None:
+        for function_id in (LEGAL_PIPE_ID, LEGAL_COPY_ID):
+            with self.subTest(function_id=function_id):
+                frontend = Frontend()
+                host = FakeHost(secrets())
+                first = self.run_bootstrap(frontend, host)
+                self.assertTrue(first.ok, first.problem)
+                function = next(row for row in frontend.functions if row["id"] == function_id)
+                function["content"] = "# Fictitious hand-edited Function\n"
+                frontend.swallow_sync = True
+
+                report = self.run_bootstrap(frontend, host)
+                self.assertFalse(report.ok)
+                self.assertEqual(
+                    report.problem,
+                    f"functions sync: Open WebUI functions sync read-back: function {function_id} field content differs.",
+                )
+                self.assertIn("logs open-webui", report.fix)
+
+    def test_manifest_without_the_legal_functions_removes_them(self) -> None:
         frontend = Frontend()
         host = FakeHost(secrets())
         first = self.run_bootstrap(frontend, host)
         self.assertTrue(first.ok, first.problem)
 
         desired = {**manifest(), "functions": []}
+        models = desired["models"]
+        assert isinstance(models, list)
+        for model in models:
+            model["meta"].pop("actionIds", None)
         report = bootstrap(host, factory_for(frontend), desired, rendered_dir=RENDERED)
         self.assertTrue(report.ok, report.problem)
-        self.assertEqual(report.removed_functions, (LEGAL_PIPE_ID,))
+        self.assertEqual(report.removed_functions, (LEGAL_PIPE_ID, LEGAL_COPY_ID))
         self.assertEqual(frontend.functions, [])
 
     def test_swallowed_functions_sync_with_missing_row_refuses(self) -> None:
@@ -1400,10 +1499,11 @@ class Bootstrap(unittest.TestCase):
         frontend = Frontend()
         host = FakeHost(secrets())
         desired = dict(manifest())
-        desired["functions"] = [fixture_function()]
-        first = bootstrap(host, factory_for(frontend), desired, rendered_dir=RENDERED)
+        functions = desired["functions"]
+        assert isinstance(functions, list)
+        desired["functions"] = [*functions, fixture_function()]
+        first = bootstrap(host, factory_for(frontend), deepcopy(desired), rendered_dir=RENDERED)
         self.assertTrue(first.ok, first.problem)
-        desired["functions"] = [fixture_function()]
         function = next(item for item in frontend.functions if item["id"] == function_id)
         original_content = function["content"]
         mutate(function)
@@ -1666,7 +1766,7 @@ class Manifest(unittest.TestCase):
         assert isinstance(functions, list)
         self.assertEqual(
             [function["id"] for function in functions],
-            [LEGAL_PIPE_ID],
+            [LEGAL_PIPE_ID, LEGAL_COPY_ID],
         )
         groups = document["groups"]
         assert isinstance(groups, list)

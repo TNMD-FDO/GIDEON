@@ -67,6 +67,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
+        self.assertEqual(citation.CITATION_FORMAT, 5)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -175,6 +176,13 @@ class RenderedCitation(unittest.TestCase):
         parts = citation.build_citation_parts(replace(hit, section_type=self.fixture["defaults"]["section_type"]))
         self.assertEqual(parts.bare, "")
         self.assertEqual(parts.whole, f"[{hit.number}]")
+
+    def test_full_forms_with_false_and_null_en_banc_status(self) -> None:
+        for form, status in (("full opinion marked false for en banc", False), ("full opinion with unread en banc status", None)):
+            with self.subTest(form=form):
+                self.assertIs(self.fixture["examples"][form]["hit"]["en_banc"], status)
+                hit = self.hit(form)
+                self.assertNotIn("(en banc)", citation.render_citation(hit))
 
     def test_the_caselaw_examples_are_recorded_verbatim(self) -> None:
         expected = {example["expected"] for example in self.fixture["examples"].values()}

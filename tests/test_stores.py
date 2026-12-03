@@ -60,6 +60,8 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0036_turn_reader_sections.sql": (ROOT / "migrations/0036_turn_reader_sections.sql").read_text(),
     f"{ROOT}/migrations/0037_turn_reader_chunks.sql": (ROOT / "migrations/0037_turn_reader_chunks.sql").read_text(),
     f"{ROOT}/migrations/0038_opinions_author.sql": (ROOT / "migrations/0038_opinions_author.sql").read_text(),
+    f"{ROOT}/migrations/0039_turn_reader_treatment.sql": (ROOT / "migrations/0039_turn_reader_treatment.sql").read_text(),
+    f"{ROOT}/migrations/0040_opinions_en_banc.sql": (ROOT / "migrations/0040_opinions_en_banc.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -219,6 +221,8 @@ class Converge(unittest.TestCase):
                 "0036_turn_reader_sections",
                 "0037_turn_reader_chunks",
                 "0038_opinions_author",
+                "0039_turn_reader_treatment",
+                "0040_opinions_en_banc",
             ),
         )
 
@@ -473,6 +477,8 @@ class Converge(unittest.TestCase):
                 "0036_turn_reader_sections",
                 "0037_turn_reader_chunks",
                 "0038_opinions_author",
+                "0039_turn_reader_treatment",
+                "0040_opinions_en_banc",
             ),
         )
 
@@ -1010,12 +1016,16 @@ class SessionReaderGrants(unittest.TestCase):
 
 
 class TurnReaderTableGrants(unittest.TestCase):
-    def test_later_turn_reader_grants_each_allow_one_table_read(self) -> None:
-        for migration, table in (("0036_turn_reader_sections", "sections"), ("0037_turn_reader_chunks", "chunks")):
+    def test_later_turn_reader_grants_allow_only_the_named_table_reads(self) -> None:
+        for migration, tables in (
+            ("0036_turn_reader_sections", "sections"),
+            ("0037_turn_reader_chunks", "chunks"),
+            ("0039_turn_reader_treatment", "citation_signals, build_reports"),
+        ):
             with self.subTest(migration=migration):
                 text = MIGRATIONS[f"{ROOT}/migrations/{migration}.sql"]
                 sql = " ".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
-                self.assertEqual(" ".join(sql.split()), f"GRANT SELECT ON TABLE {table} TO gideon_ro_turn;")
+                self.assertEqual(" ".join(sql.split()), f"GRANT SELECT ON TABLE {tables} TO gideon_ro_turn;")
 
 
 class Migration0038(unittest.TestCase):
@@ -1028,6 +1038,16 @@ class Migration0038(unittest.TestCase):
             "btrim(regexp_replace(author, '[[:space:]]+', ' ', 'g')))",
             " ".join(text.split()),
         )
+        for forbidden in ("DEFAULT", "NOT NULL", "GRANT", "schema_migrations"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, text)
+
+
+class Migration0040(unittest.TestCase):
+    def test_en_banc_is_nullable_boolean_metadata_with_existing_grants(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0040_opinions_en_banc.sql"]
+        sql = " ".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
+        self.assertEqual(" ".join(sql.split()), "ALTER TABLE opinions ADD COLUMN en_banc boolean;")
         for forbidden in ("DEFAULT", "NOT NULL", "GRANT", "schema_migrations"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, text)

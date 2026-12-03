@@ -23,12 +23,12 @@ _CASE_NAME = "Moonbell v. Cobalt Harbor"
 _AUTHOR = "Fictitiousauthor"
 _ROW = (
     _DOCUMENT, _CASE_NAME, "fxcourt", date(2099, 3, 4), False, "99-900", "published", ["999 F.4th 900", "999 F.3d 800"], 99001,
-    _AUTHOR,
+    _AUTHOR, True,
 )
 _SECTION = "fixture-footnote-section"
 _OPINIONS_QUERY = (
     "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, "
-    "reporter_cites, cluster_id, author FROM public.opinions WHERE doc_id = ANY(%s)"
+    "reporter_cites, cluster_id, author, en_banc FROM public.opinions WHERE doc_id = ANY(%s)"
 )
 _SECTIONS_QUERY = "SELECT section_id, label, typed_by FROM public.sections WHERE section_id = ANY(%s)"
 
@@ -42,26 +42,32 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.connect = AsyncMock(return_value=self.connection)
 
     async def test_one_bound_read_returns_headers_for_distinct_documents(self) -> None:
-        doc_id, name, court, decided, approximate, docket, precedential, cites, cluster_id, author = _ROW
+        doc_id, name, court, decided, approximate, docket, precedential, cites, cluster_id, author, en_banc = _ROW
         unnamed, blank = "fixture-unnamed-opinion", "fixture-blank-opinion"
         other_cluster = cluster_id + 1
         self.cursor.fetchall.return_value = [
-            (blank, "", court, decided, True, None, "unpublished", [], other_cluster, ""),
+            (blank, "", court, decided, True, None, "unpublished", [], other_cluster, "", None),
             _ROW,
-            (unnamed, None, court, decided, approximate, None, "unknown", cites, cluster_id, None),
+            (unnamed, None, court, decided, approximate, None, "unknown", cites, cluster_id, None, False),
         ]
 
         record = await read_opinions(self.record, (doc_id, unnamed, doc_id, blank), (), connect=self.connect)
 
         self.assertEqual(record.headers, {
-            doc_id: OpinionHeader(name, court, decided.year, docket, precedential, tuple(cites), decided, cluster_id, author=author),
-            unnamed: OpinionHeader(None, court, decided.year, None, "unknown", tuple(cites), decided, cluster_id, author=None),
-            blank: OpinionHeader(None, court, None, None, "unpublished", (), None, other_cluster, author=None),
+            doc_id: OpinionHeader(
+                name, court, decided.year, docket, precedential, tuple(cites), decided, cluster_id, author=author, en_banc=en_banc,
+            ),
+            unnamed: OpinionHeader(
+                None, court, decided.year, None, "unknown", tuple(cites), decided, cluster_id, author=None, en_banc=False,
+            ),
+            blank: OpinionHeader(None, court, None, None, "unpublished", (), None, other_cluster, author=None, en_banc=None),
         })
         self.assertEqual(record.footnote_labels, {})
         for value in (name, docket, author, *cites):
             self.assertNotIn(value, repr(record))
         self.assertNotIn(author, repr(record.headers[doc_id]))
+        for header in record.headers.values():
+            self.assertNotIn("en_banc", repr(header))
         self.connect.assert_awaited_once_with(
             host=self.record.host, port=self.record.port, dbname=self.record.database_name,
             user=self.record.role, password=self.record.password_file.read_text(encoding="utf-8").strip(), autocommit=True,
@@ -125,7 +131,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             (5, 123), (6, None), (6, "fictitious status"),
             (7, None), (7, tuple(_ROW[7])), (7, [123]), (7, [""]), (7, ["\t "]),
             (8, None), (8, str(_ROW[8])), (8, True),
-            (9, 123),
+            (9, 123), (10, 1), (10, 0), (10, "true"),
         )
         bad_rows = [(*_ROW[:index], value, *_ROW[index + 1:]) for index, value in malformed_fields]
         row_sets = (

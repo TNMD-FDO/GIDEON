@@ -1,6 +1,11 @@
 {
   "gen_id": "fictitious-generation",
-  "clusters": {"pattern": 99001, "list": 99002, "caution": 99003, "unchecked": 99004},
+  "pipeline": "71.82.93",
+  "pattern_set": "treatment/patterns@999",
+  "court_ids": ["ca1", "ca11"],
+  "snapshot_dates": ["2098-12-31", "2099-06-30"],
+  "clusters": {"pattern": 99001, "list": 99002, "caution": 99003, "unchecked": 99004, "uncited": 99005},
+  "citing_counts": [[99001, 1], [99002, 1], [99003, 1], [99004, 2]],
   "rows": [
     {
       "cluster_id": 99001,
@@ -11,7 +16,7 @@
           "signal": "overruled", "qualifier": "in_part", "state": "negative", "section": "majority",
           "citation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "doc_id": "1111111111111111111111111111111111111111111111111111111111111111",
-          "citing_cluster": 99101, "court": "ca1", "year": 2096
+          "citing_cluster": 99001, "court": "ca11", "year": 2096
         }
       ]
     },
@@ -41,12 +46,29 @@
       "signals": [
         {
           "source": "pattern", "pattern_set": "treatment/patterns@999",
-          "signal": "vacated", "qualifier": "none", "state": "caution", "section": "dissent",
+          "signal": "vacated", "qualifier": "none", "state": "caution", "section": "per_curiam",
           "citation_id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
           "doc_id": "3333333333333333333333333333333333333333333333333333333333333333",
           "citing_cluster": 99103, "court": "ca1", "year": 2095
         }
       ]
+    }
+  ],
+  "findings": [
+    {
+      "cluster_id": 99001, "reason": "non_holding", "signal": "overruled", "qualifier": "in_part",
+      "section": "dissent", "citation_id": "1111111111111111111111111111111111111111111111111111111111111111",
+      "doc_id": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "cluster_id": 99004, "reason": "non_holding", "signal": "abrogated", "qualifier": "none",
+      "section": "concurrence", "citation_id": "2222222222222222222222222222222222222222222222222222222222222222",
+      "doc_id": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    {
+      "cluster_id": 99004, "reason": "lineage_unverified", "signal": "reversed", "qualifier": "on_other_grounds",
+      "section": "majority", "citation_id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "doc_id": "3333333333333333333333333333333333333333333333333333333333333333"
     }
   ],
   "opinions": [
@@ -64,6 +86,11 @@
       "doc_id": "3333333333333333333333333333333333333333333333333333333333333333",
       "case_name": "Fictitious Kestrel v. Alder", "court": "ca1",
       "decided_date": "2095-01-01", "decided_date_is_approximate": true
+    },
+    {
+      "doc_id": "4444444444444444444444444444444444444444444444444444444444444444",
+      "case_name": "Fictitious Flare v. Bunting", "court": "ca11",
+      "decided_date": "2096-08-09", "decided_date_is_approximate": false
     }
   ]
 }

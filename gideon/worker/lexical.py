@@ -293,7 +293,7 @@ CHUNKS_SQL: Final = (
 )
 OPINION_SQL: Final = (
     "SELECT opinion_id, doc_id, court, cluster_id, docket, decided_date, decided_date_is_approximate, "
-    "precedential, precedential_raw, reporter_cites, opinion_type, case_name, per_curiam, author "
+    "precedential, precedential_raw, reporter_cites, opinion_type, case_name, per_curiam, author, en_banc "
     "FROM opinions WHERE doc_id = %s"
 )
 KEYS_SQL: Final = (
@@ -392,12 +392,12 @@ class PsycopgGenerations:
         (
             opinion_id, doc_id, court, cluster_id, docket, decided_date,
             decided_date_is_approximate, precedential, precedential_raw,
-            reporter_cites, opinion_type, case_name, per_curiam, author,
+            reporter_cites, opinion_type, case_name, per_curiam, author, en_banc,
         ) = rows[0]
         return caselaw.NewOpinion(
             opinion_id, doc_id, court, cluster_id, docket, decided_date,
             decided_date_is_approximate, precedential, precedential_raw,
-            tuple(reporter_cites), opinion_type, case_name, per_curiam, author=author,
+            tuple(reporter_cites), opinion_type, case_name, per_curiam, author=author, en_banc=en_banc,
         )
 
     def keys_for(self, name: str, hashes: Sequence[str]) -> dict[str, TextKeys]:

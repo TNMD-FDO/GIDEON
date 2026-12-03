@@ -19,12 +19,13 @@ from test_turn_history import fixture_findings
 from test_turn_hold import citation_inputs
 from test_turn_legs import FIXTURES, turn_fixture
 from test_turn_notice import assert_no_green_state
+from test_turn_panel import panel_inputs
 
 from gideon import guardrail
 from gideon.guardrail.families import FAMILIES
 from gideon.host.corpus.coverage import build_coverage
 from gideon.host.render.owui import legal_preset_record
-from gideon.turn import chip, citation, notice, prompt, statusline
+from gideon.turn import chip, citation, notice, panel, prompt, statusline
 from gideon.turn.answer import AnswerMechanics, stream_state
 from gideon.turn.history import prior_turn_messages
 from gideon.turn.scope import SearchedCorpus, read_court_file
@@ -228,6 +229,16 @@ class RenderedTurnText(unittest.TestCase):
         for form in forms:
             self.assertIn(fixture.fixture["examples"][form]["expected"], rendered)
         assert_no_green_state(self, rendered)
+
+    def test_each_rendered_treatment_panel(self) -> None:
+        fixture = turn_fixture("treatment-panel.json")
+        opinions = {
+            doc_id: panel.CitingOpinion(doc_id, **opinion) for doc_id, opinion in fixture["opinions"].items()
+        }
+        for form, case in fixture["cases"].items():
+            with self.subTest(form=form):
+                rendered = panel.build_panel(panel_inputs(case, opinions), fixture["case_law_date"])
+                assert_no_green_state(self, "\n\n".join((rendered.heading, *rendered.paragraphs)))
 
     def test_closing_and_notice_forms_over_the_pinned_corpus(self) -> None:
         path = FIXTURES / "courts.json"

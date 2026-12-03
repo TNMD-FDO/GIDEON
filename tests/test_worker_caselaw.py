@@ -30,6 +30,7 @@ from gideon.worker import (
     caselaw,
     chunker,
     citations,
+    enbanc,
     fetch,
     logs,
     opiniontext,
@@ -79,6 +80,17 @@ OPINION_COLUMNS = (
     "xml_harvard", "xml_scan", "html_with_citations", "extracted_by_ocr",
     "author_id", "cluster_id",
 )
+EN_BANC_HEADMATTER = "The fictitious court is sitting en banc."
+
+
+def _cluster(**fields: str) -> dict[str, str]:
+    return {
+        "id": "100", "date_filed": "2099-01-01", "date_filed_is_approximate": "f",
+        "precedential_status": "Published", "docket_id": "10",
+        "case_name": "Fictitious Case", "case_name_full": "Fictitious Full Case",
+        "case_name_short": "Fictitious", "judges": "", "other_dates": "", "headmatter": "",
+        **fields,
+    }
 
 
 def _opinion(opinion_id: str, cluster_id: str, **text: str) -> dict[str, str]:
@@ -124,6 +136,7 @@ class _Row:
     case_name: str | None = None
     per_curiam: bool | None = None
     author: str | None = field(default=None, repr=False)
+    en_banc: bool | None = field(default=None, repr=False)
 
 
 class _Record:
@@ -168,6 +181,7 @@ class _Record:
             assert row.opinion.doc_id == row.document.doc_id
         assert row.case_name is None or row.case_name == " ".join(row.case_name.split())
         assert row.author is None or row.author == " ".join(row.author.split())
+        assert row.en_banc is None or type(row.en_banc) is bool
         assert row.status == "ready" or not row.sections
         assert row.status == "ready" or not row.anchors
         assert row.anchored_at is None or row.status == "ready"
@@ -207,6 +221,7 @@ class _Record:
             case_name="" if named else None,
             per_curiam=False if status == "ready" else None,
             author="" if status == "ready" else None,
+            en_banc=False if status in {"ready", "processing"} else None,
         )
         if sectioned is None:
             sectioned = status == "ready"
@@ -251,6 +266,7 @@ class _Record:
                 row.case_name is not None,
                 row.per_curiam is not None,
                 row.author is not None,
+                row.en_banc is not None,
             )
             for opinion_id, row in self.rows.items()
             if row.document.source == source
@@ -262,6 +278,7 @@ class _Record:
         row = _Row(
             opinion.opinion_id, opinion.court, document, opinion, "processing", 1,
             case_name=opinion.case_name, per_curiam=opinion.per_curiam, author=opinion.author,
+            en_banc=opinion.en_banc,
         )
         self._check(row)
         self.rows[opinion.opinion_id] = row
@@ -289,6 +306,14 @@ class _Record:
         row.author = author
         self._check(row)
         self.events.append(("authored", doc_id))
+
+    def write_en_banc(self, doc_id: str, en_banc: bool) -> None:
+        row = self._row(doc_id)
+        assert row.status in {"ready", "processing"} and row.en_banc is None
+        assert type(en_banc) is bool
+        row.en_banc = en_banc
+        self._check(row)
+        self.events.append(("en_banc", doc_id))
 
     def retry(self, doc_id: str) -> None:
         row = self._row(doc_id)
@@ -470,12 +495,7 @@ class WorkerCaselaw(unittest.TestCase):
         if dockets is None:
             dockets = [{"id": "10", "docket_number": "23-A", "court_id": self.court}]
         if clusters is None:
-            clusters = [{
-                "id": "100", "date_filed": "2099-01-01", "date_filed_is_approximate": "f",
-                "precedential_status": "Published", "docket_id": "10",
-                "case_name": "Fictitious Case", "case_name_full": "Fictitious Full Case",
-                "case_name_short": "Fictitious",
-            }]
+            clusters = [_cluster()]
         if citations is None:
             citations = [{"id": "1", "cluster_id": "100", "volume": "1",
                           "reporter": "Example", "page": "2"}]
@@ -824,6 +844,129 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(self.record.events, [
             (event, row.document.doc_id) for event in ("authored", "cited", "treated", "chunked")
         ])
+
+    def test_circuit_opinions_in_an_admitted_cluster_begin_true(self) -> None:
+        self.stage(clusters=[_cluster(headmatter=EN_BANC_HEADMATTER)], opinions=[
+            _opinion("1", "100", type="020lead", plain_text="Fictitious lead opinion."),
+            _opinion("2", "100", type="040dissent", plain_text="Fictitious separate opinion."),
+        ])
+        with patch.dict(enbanc.ENABLED, {self.court: ("headmatter_phrase",)}, clear=True):
+            counts = self.run_ingest()
+        self.assertEqual((counts.ready, counts.en_banc_backfilled, counts.en_banc_true), (2, 0, 2))
+        self.assertEqual(counts.en_banc_by_rule, {"headmatter_phrase": 2})
+        for row in self.record.rows.values():
+            assert row.opinion is not None
+            self.assertIs(row.opinion.en_banc, True)
+            self.assertIs(row.en_banc, True)
+
+    def test_scotus_opinion_begins_false_without_reading_the_cluster_fields(self) -> None:
+        self.court = "scotus"
+        self.court_dir = self.whole / self.court
+        self.stage(clusters=[_cluster(headmatter=EN_BANC_HEADMATTER)])
+        with (
+            patch.dict(enbanc.ENABLED, {self.court: ("headmatter_phrase",)}, clear=True),
+            patch.object(enbanc, "read_cluster", side_effect=AssertionError("no non-circuit read")),
+        ):
+            counts = self.run_ingest(courts={self.court: {"level": "scotus", "circuit": None, "state": None}})
+        self.assertEqual((counts.ready, counts.en_banc_backfilled, counts.en_banc_true), (1, 0, 0))
+        self.assertEqual(counts.en_banc_by_rule, {})
+        row = self.record.rows[1]
+        assert row.opinion is not None
+        self.assertIs(row.opinion.en_banc, False)
+        self.assertIs(row.en_banc, False)
+
+    def test_complete_ready_opinion_gets_en_banc_once_without_store_reads_or_an_attempt(self) -> None:
+        for expected, headmatter in ((True, EN_BANC_HEADMATTER), (False, "Fictitious panel.")):
+            with self.subTest(en_banc=expected):
+                self.record = _Record()
+                self.stage(clusters=[_cluster(headmatter=headmatter)])
+                row = self.record.seed(
+                    1, "ready", 1, court=self.court, source=self.source,
+                    snapshot=self.snapshot_date, now=self.now,
+                )
+                row.en_banc = None
+                original = (row.status, row.attempts, row.sha256, row.canonical_text_sha256)
+                self.assertEqual(self._objects(), set())
+                with (
+                    patch.dict(enbanc.ENABLED, {self.court: ("headmatter_phrase",)}, clear=True),
+                    patch.object(cas, "get", side_effect=AssertionError("no store read")),
+                    patch.object(opiniontext, "choose", side_effect=AssertionError("no staged text read")),
+                    patch.object(opiniontext, "walk", side_effect=AssertionError("no walk")),
+                ):
+                    counts = self.run_ingest()
+                    self.assertEqual((counts.present, counts.ready, counts.en_banc_backfilled), (1, 0, 1))
+                    self.assertEqual(counts.en_banc_true, int(expected))
+                    self.assertEqual(counts.en_banc_by_rule, {"headmatter_phrase": 1} if expected else {})
+                    self.assertIs(row.en_banc, expected)
+                    self.assertEqual(self.record.events, [("en_banc", row.document.doc_id)])
+                    self.record.events.clear()
+                    replay = self.run_ingest()
+                self.assertEqual((replay.present, replay.ready, replay.en_banc_backfilled), (1, 0, 0))
+                self.assertEqual((replay.en_banc_true, replay.en_banc_by_rule), (0, {}))
+                self.assertEqual(self.record.events, [])
+                self.assertEqual((row.status, row.attempts, row.sha256, row.canonical_text_sha256), original)
+                self.assertEqual(self._objects(), set())
+
+    def test_ready_opinion_gets_en_banc_after_author_and_before_missing_pass(self) -> None:
+        row = self._ready_without_citations("Fictitious uncited opinion.")
+        row.author = None
+        row.en_banc = None
+        attempts = row.attempts
+        with patch.dict(enbanc.ENABLED, clear=True):
+            counts = self.run_ingest()
+        self.assertEqual((counts.authored, counts.en_banc_backfilled, counts.cited, counts.present), (1, 1, 1, 0))
+        self.assertIs(row.en_banc, False)
+        self.assertEqual(row.attempts, attempts)
+        self.assertEqual(self.record.events, [
+            (event, row.document.doc_id) for event in ("authored", "en_banc", "cited", "treated", "chunked")
+        ])
+
+    def test_retry_writes_en_banc_before_parsing_the_processing_opinion(self) -> None:
+        self.stage(clusters=[_cluster(headmatter=EN_BANC_HEADMATTER)], opinions=[
+            _opinion("1", "100", plain_text="Fictitious recovered opinion."),
+        ])
+        row = self.record.seed(
+            1, "processing", 1, court=self.court, source=self.source,
+            snapshot=self.snapshot_date, now=self.now,
+        )
+        row.en_banc = None
+        canonical_text = opiniontext.canonical_text
+
+        def parse(column: str, raw: str) -> opiniontext.Parsed:
+            self.assertIs(row.en_banc, True)
+            self.assertEqual(self.record.events, [("retry", row.document.doc_id), ("en_banc", row.document.doc_id)])
+            return canonical_text(column, raw)
+
+        with (
+            patch.dict(enbanc.ENABLED, {self.court: ("headmatter_phrase",)}, clear=True),
+            patch.object(opiniontext, "canonical_text", side_effect=parse),
+        ):
+            counts = self.run_ingest()
+        self.assertEqual((counts.retried, counts.ready, counts.en_banc_backfilled, counts.en_banc_true), (1, 1, 1, 1))
+        self.assertEqual(counts.en_banc_by_rule, {"headmatter_phrase": 1})
+        self.assertEqual((row.status, row.attempts), ("ready", 2))
+        self.assertIs(row.en_banc, True)
+        self.assertEqual(self.record.events, [
+            (event, row.document.doc_id) for event in ("retry", "en_banc", "ready")
+        ])
+
+    def test_opinion_with_unread_en_banc_and_no_cluster_refuses_without_an_attempt(self) -> None:
+        for status in ("ready", "processing"):
+            with self.subTest(status=status):
+                self.record = _Record()
+                self.stage(clusters=[])
+                row = self.record.seed(
+                    1, status, 1, court=self.court, source=self.source,
+                    snapshot=self.snapshot_date, now=self.now,
+                )
+                row.en_banc = None
+                with self.assertRaises(caselaw.CaselawFailure) as raised:
+                    self.run_ingest()
+                self.assertEqual((raised.exception.reason, raised.exception.table), ("stage-mismatch", "opinions"))
+                self.assert_failure(raised.exception)
+                self.assertEqual((row.status, row.attempts, row.en_banc), (status, 1, None))
+                self.assertEqual(self.record.events, [])
+                self.assertEqual(self._objects(), set())
 
     def test_new_document_citations_finish_with_the_mark_and_failed_has_none(self) -> None:
         text = "We overruled 1 Example 2."
@@ -1177,6 +1320,7 @@ class WorkerCaselaw(unittest.TestCase):
         counts = self.run_ingest()
         self.assertEqual(counts, caselaw.IngestCounts(
             5, 0, 1, 4, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual(self.record.present_calls, [(self.source, self.snapshot_date, self.court, self.pipeline)])
         self.assertEqual(self.record.closed, 1)
@@ -1285,6 +1429,7 @@ class WorkerCaselaw(unittest.TestCase):
         events = list(self.record.events)
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual(self.record.events, events)
 
@@ -1295,6 +1440,7 @@ class WorkerCaselaw(unittest.TestCase):
             counts = self.run_ingest()
         self.assertEqual(counts, caselaw.IngestCounts(
             1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         row = self.record.rows[1]
         self.assertEqual((row.status, row.failure_reason, row.canonical_text_sha256),
@@ -1385,12 +1531,14 @@ class WorkerCaselaw(unittest.TestCase):
             counts = self.run_ingest()
             self.assertEqual(counts, caselaw.IngestCounts(
                 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+                en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             ))
             self.assertEqual(row.case_name, "Fictitious Case")
             self.assertEqual(self.record.events, [("named", row.document.doc_id)])
             self.record.events.clear()
             self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
                 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             ))
         self.assertEqual(self.record.events, [])
         self.assertEqual((row.status, row.attempts, row.sha256, row.canonical_text_sha256),
@@ -1458,6 +1606,7 @@ class WorkerCaselaw(unittest.TestCase):
         counts = self.run_ingest()
         self.assertEqual(counts, caselaw.IngestCounts(
             3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual(self.record.events, [])
         self.assertEqual(self._objects(), set())
@@ -1515,6 +1664,7 @@ class WorkerCaselaw(unittest.TestCase):
         original_state = (row.status, row.attempts, row.sha256, row.canonical_text_sha256)
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual(
             (row.status, row.attempts, row.sha256, row.canonical_text_sha256),
@@ -1526,6 +1676,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(self.record.events, events)
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual(self.record.events, events)
 
@@ -1539,6 +1690,7 @@ class WorkerCaselaw(unittest.TestCase):
             counts = self.run_ingest()
         self.assertEqual(counts, caselaw.IngestCounts(
             1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         for token in ("anchored=1", "pgmap_checked=1", "pgmap_disagreeing=1"):
             self.assertIn(token, logged.output[-1])
@@ -1551,6 +1703,7 @@ class WorkerCaselaw(unittest.TestCase):
                                               ("chunked", row.document.doc_id)])
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual(self.record.events, [("anchored", row.document.doc_id),
                                               ("chunked", row.document.doc_id)])
@@ -1567,6 +1720,7 @@ class WorkerCaselaw(unittest.TestCase):
 
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual((row.status, row.attempts, row.sha256, row.canonical_text_sha256),
                          original_state)
@@ -1590,6 +1744,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(self.record.events, [("walked", row.document.doc_id)])
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual(self.record.events, [("walked", row.document.doc_id)])
 
@@ -1602,6 +1757,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(walk.call_count, 1)
         self.assertEqual(counts, caselaw.IngestCounts(
             1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual((row.status, row.attempts, row.sha256, row.canonical_text_sha256),
                          original_state)
@@ -1612,6 +1768,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual([event for event, _ in self.record.events], events)
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual([event for event, _ in self.record.events], events)
 
@@ -1725,6 +1882,7 @@ class WorkerCaselaw(unittest.TestCase):
         counts = self.run_ingest()
         self.assertEqual(counts, caselaw.IngestCounts(
             3, 0, 2, 1, 2, 1, 0, 2, 0, 0, 2, 2, 0, 2, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual([(self.record.rows[index].status, self.record.rows[index].attempts)
                           for index in (1, 2)], [("ready", 1), ("ready", 2)])
@@ -1752,6 +1910,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.store_root.chmod(cas.DIRECTORY_MODE)
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual((first.status, first.attempts), ("ready", 1))
         self.assertEqual([event for event, _ in self.record.events],
@@ -1763,11 +1922,13 @@ class WorkerCaselaw(unittest.TestCase):
                              for index in range(1, 4)])
         self.assertEqual(self.run_ingest(limit=2), caselaw.IngestCounts(
             2, 0, 2, 0, 0, 0, 0, 2, 0, 0, 2, 2, 0, 2, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         names = self._objects()
         events = list(self.record.events)
         self.assertEqual(self.run_ingest(limit=2), caselaw.IngestCounts(
             2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
         ))
         self.assertEqual(self._objects(), names)
         self.assertEqual(self.record.events, events)
@@ -1893,6 +2054,19 @@ class WorkerCaselaw(unittest.TestCase):
         self.assert_failure(raised.exception)
         self.assertEqual(self.record.events, [])
 
+    def test_clusters_without_an_en_banc_field_are_refused(self) -> None:
+        for missing in ("judges", "other_dates", "headmatter"):
+            with self.subTest(missing=missing):
+                self.stage()
+                columns = tuple(column for column in CLUSTER_COLUMNS if column != missing)
+                self._csv("opinion-clusters", columns, [_cluster()])
+                with self.assertRaises(caselaw.CaselawFailure) as raised:
+                    self.run_ingest()
+                self.assertEqual((raised.exception.reason, raised.exception.table, raised.exception.error),
+                                 ("malformed", "opinion-clusters", "ValueError"))
+                self.assert_failure(raised.exception)
+                self.assertEqual(self.record.events, [])
+
     def test_database_and_local_failures_are_filed_with_classes(self) -> None:
         self.stage()
         self.record.fail_present = caselaw.CaselawFailure("database", error="OperationalError")
@@ -1941,15 +2115,16 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(target.read_text(), "fictitious lock target")
         self.assertEqual(self.record.rows, {})
 
-    def test_logs_exclude_opinion_docket_citation_and_author_text(self) -> None:
+    def test_logs_exclude_opinion_docket_citation_author_and_en_banc_field_text(self) -> None:
         sentinel = "PRIVATE_CASELAW_SENTINEL"
         author_sentinel = "PRIVATE_CASELAW_AUTHOR_SENTINEL"
+        en_banc_sentinel = "PRIVATE_CASELAW_EN_BANC_SENTINEL"
         self.stage(
             dockets=[{"id": "10", "docket_number": sentinel, "court_id": self.court}],
-            clusters=[{
-                "id": "100", "date_filed": "2099-01-01", "date_filed_is_approximate": "f",
-                "precedential_status": "Published", "docket_id": "10", "case_name": sentinel,
-            }],
+            clusters=[_cluster(
+                case_name=sentinel, judges=en_banc_sentinel, other_dates=en_banc_sentinel,
+                headmatter=f"{EN_BANC_HEADMATTER} {en_banc_sentinel}",
+            )],
             citations=[{"id": "1", "cluster_id": "100", "volume": "1",
                         "reporter": sentinel, "page": "2"}],
             opinions=[_opinion("1", "100", plain_text=sentinel, author_str=author_sentinel)],
@@ -1961,22 +2136,26 @@ class WorkerCaselaw(unittest.TestCase):
         ticks = iter(range(0, 10000, fetch.LOG_INTERVAL_SECONDS + 1))
         logs.install_handler(output)
         try:
-            self.run_ingest(
-                monotonic=lambda: float(next(ticks)),
-                find=lambda text: (FoundCitation(
-                    text.index(sentinel), text.index(sentinel) + len(sentinel),
-                    "reference", "unknown", None, None, None, None, None, None,
-                ),),
-            )
+            with patch.dict(enbanc.ENABLED, {self.court: ("headmatter_phrase",)}, clear=True):
+                self.run_ingest(
+                    monotonic=lambda: float(next(ticks)),
+                    find=lambda text: (FoundCitation(
+                        text.index(sentinel), text.index(sentinel) + len(sentinel),
+                        "reference", "unknown", None, None, None, None, None, None,
+                    ),),
+                )
         finally:
             root_logger.handlers[:] = previous_handlers
             root_logger.setLevel(previous_level)
         lines = output.getvalue().splitlines()
         self.assertTrue(any("action=caselaw_progress" in line for line in lines))
-        self.assertTrue(any("action=caselaw_end" in line for line in lines))
+        self.assertIn("action=caselaw_end", lines[-1])
+        self.assertIn("en_banc_backfilled=0 en_banc_true=1 en_banc_by_rule=headmatter_phrase=1", lines[-1])
+        self.assertTrue(any("en_banc_true=0 en_banc_by_rule=-" in line for line in lines))
         for line in lines:
             self.assertNotIn(sentinel, line)
             self.assertNotIn(author_sentinel, line)
+            self.assertNotIn(en_banc_sentinel, line)
             self.assertIn("sectioned=", line)
             self.assertIn("anchored=", line)
             self.assertIn("pgmap_checked=", line)
@@ -1986,6 +2165,8 @@ class WorkerCaselaw(unittest.TestCase):
             self.assertIn("signalled=", line)
             self.assertIn("named=", line)
             self.assertRegex(line, r"\bflagged=\d+ authored=\d+\b")
+            self.assertRegex(line, r"\ben_banc_backfilled=\d+ en_banc_true=\d+ en_banc_by_rule=\S+")
+            self.assertIn(f"en_banc_rule={enbanc.EN_BANC_RULE} ", line)
             self.assertIn("ambiguous=", line)
         self.assertEqual(self.record.rows[1].citations[self.pipeline][0].raw_cite, sentinel)
         self.assertEqual(self.record.rows[1].case_name, sentinel)
@@ -1993,6 +2174,8 @@ class WorkerCaselaw(unittest.TestCase):
         assert opinion is not None
         self.assertEqual(opinion.author, author_sentinel)
         self.assertNotIn(author_sentinel, repr(opinion))
+        self.assertNotIn(en_banc_sentinel, repr(opinion))
+        self.assertNotIn("en_banc=", repr(opinion))
 
 
 class _CapturedConnection:
@@ -2072,11 +2255,11 @@ class PsycopgDocumentRecord(unittest.TestCase):
             91, document.doc_id, "court1", 100, "23-A", snapshot, False,
             "published", "Published", ("1 Example 2", "3 Example 4"), "020",
             "PRIVATE_CASELAW_SENTINEL", False,
-            author="Fictitious Author",
+            author="Fictitious Author", en_banc=True,
         )
         self.connection.rows = [(
             91, document.doc_id, "processing", 0, "plain_text", None, None, False, False,
-            False, None, None, False, True, True, False,
+            False, None, None, False, True, True, False, False,
         )]
         section = caselaw.NewSection(
             "d" * 64, document.doc_id, 0, "footnote", "markup", 4, 9,
@@ -2116,7 +2299,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
                                         version), {
             91: caselaw.PresentRow(
                 document.doc_id, "processing", 0, "plain_text", None, None, False, False,
-                False, None, None, False, True, True, False,
+                False, None, None, False, True, True, False, False,
             ),
         })
         record.begin(document, opinion)
@@ -2125,6 +2308,9 @@ class PsycopgDocumentRecord(unittest.TestCase):
         record.write_flag(document.doc_id, opinion.per_curiam is True)
         assert opinion.author is not None
         record.write_author(document.doc_id, opinion.author)
+        commits = self.connection.commits
+        record.write_en_banc(document.doc_id, False)
+        self.assertEqual(self.connection.commits, commits + 1)
         record.retry(document.doc_id)
         record.give_back(document.doc_id)
         record.finish_ready(
@@ -2148,7 +2334,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
         record.finish_failed(document.doc_id, "unparseable", now, "b" * 64)
         record.close()
         self.assertTrue(self.connection.closed)
-        self.assertEqual(self.connection.commits, 16)
+        self.assertEqual(self.connection.commits, 17)
         self.assertEqual(self.connection.rollbacks, 0)
         self.assertEqual(self.connection_kwargs, {
             **settings.connection_kwargs(self.configuration), "autocommit": False,
@@ -2165,11 +2351,12 @@ class PsycopgDocumentRecord(unittest.TestCase):
                 opinion.docket, opinion.decided_date, opinion.decided_date_is_approximate,
                 opinion.precedential, opinion.precedential_raw,
                 ["1 Example 2", "3 Example 4"], opinion.opinion_type, opinion.case_name,
-                opinion.per_curiam, opinion.author,
+                opinion.per_curiam, opinion.author, opinion.en_banc,
             )),
             (caselaw.NAME_SQL, (opinion.case_name, document.doc_id)),
             (caselaw.FLAG_SQL, (opinion.per_curiam, document.doc_id)),
             (caselaw.AUTHOR_SQL, (opinion.author, document.doc_id)),
+            (caselaw.EN_BANC_SQL, (False, document.doc_id)),
             (caselaw.RETRY_SQL, (document.doc_id,)),
             (caselaw.GIVE_BACK_SQL, (document.doc_id,)),
             (caselaw.FINISH_READY_SQL, (
@@ -2283,6 +2470,10 @@ class PsycopgDocumentRecord(unittest.TestCase):
         self.assertIn("%s::jsonb", caselaw.ANCHOR_SQL)
         self.assertEqual(caselaw.FLAG_SQL, "UPDATE opinions SET per_curiam = %s WHERE doc_id = %s")
         self.assertIn("o.per_curiam IS NOT NULL AS flagged", caselaw.PRESENT_SQL)
+        self.assertEqual(caselaw.EN_BANC_SQL, "UPDATE opinions SET en_banc = %s WHERE doc_id = %s")
+        self.assertIn("o.en_banc IS NOT NULL AS en_banc_read FROM opinions AS o", caselaw.PRESENT_SQL)
+        self.assertIn("per_curiam, author, en_banc) VALUES (", caselaw.BEGIN_OPINION_SQL)
+        self.assertEqual(caselaw.BEGIN_OPINION_SQL.count("%s"), 15)
         self.assertEqual(caselaw.PRESENT_SQL.count("AND pipeline = %s"), 2)
         for statement in (caselaw.READ_SECTIONS_SQL, caselaw.READ_CITATIONS_SQL):
             self.assertIn("WHERE doc_id = %s AND pipeline = %s", statement)
@@ -2298,17 +2489,17 @@ class PsycopgDocumentRecord(unittest.TestCase):
                 columns = statement.split("(", 1)[1].split(")", 1)[0].split(", ")
                 self.assertEqual(columns[position], "pipeline")
 
-    def test_presence_decodes_the_treatment_pipeline_flag_and_author_bit(self) -> None:
+    def test_presence_decodes_the_treatment_pipeline_and_metadata_bits(self) -> None:
         """The stored set, pipeline, and metadata presence survive reads."""
 
         version = pipeline.PIPELINE_VERSION
         record = caselaw.PsycopgRecord(connect=self.connect, worker_settings=self.configuration)
         self.addCleanup(record.close)
-        for flagged in (False, True):
-            with self.subTest(flagged=flagged):
+        for flagged, en_banc_read in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(flagged=flagged, en_banc_read=en_banc_read):
                 self.connection.rows = [(
                     91, "a" * 64, "ready", 1, "plain_text", "b" * 64, "c" * 64,
-                    True, True, True, treatment.PATTERN_SET_ID, version, True, True, flagged, not flagged,
+                    True, True, True, treatment.PATTERN_SET_ID, version, True, True, flagged, not flagged, en_banc_read,
                 )]
                 present = record.present("fictional-dump", date(2099, 1, 2), "court1", version)[91]
                 self.assertEqual(present.treated_pipeline, version)
@@ -2316,6 +2507,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
                 self.assertFalse(present.treated_at("1000.0.0"))
                 self.assertIs(present.flagged, flagged)
                 self.assertIs(present.authored, not flagged)
+                self.assertIs(present.en_banc_read, en_banc_read)
                 self.assertFalse(replace(present, treated_under="fictional-older-set").treated_at(version))
 
     def test_footnote_parent_with_higher_ordinal_is_written_first(self) -> None:

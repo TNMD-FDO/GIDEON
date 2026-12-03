@@ -69,9 +69,12 @@ chat:
   # a signed-in direct call can still reach transcription below the UI. That
   # is the accepted gate class; HF_HUB_OFFLINE makes its load refuse rather
   # than fetch. The frontend's admins bypass these leaves by design.
-  # exempt: policy toggles.
+  # Read-aloud uses browser speech synthesis without a model on the box.
+  # Cloud voices can carry answer text off the workstation. The pinned
+  # frontend gates the button on tts for users, and admins bypass this
+  # permission by design. exempt: policy toggles.
   stt: false # product decision; upstream default: true
-  tts: true # the read-aloud button uses browser speech synthesis, no model on the box
+  tts: false # product decision; upstream default: true
   call: false # product decision; upstream default: true
   multiple_models: false # product value
   temporary: true # upstream default

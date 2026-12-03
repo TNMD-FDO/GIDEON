@@ -80,7 +80,7 @@ def opinion_for() -> caselaw.NewOpinion:
         31, "a" * 64, "court1", 41, "FICTITIOUS_CAPTION_SENTINEL\n99-A", NOW.date(),
         False, "published", "Published", ("7 Fiction 11", "8 Fiction 12"), "020",
         "FICTITIOUS_CASE_NAME_SENTINEL v. Example", None,
-        author="FICTITIOUS_AUTHOR_SENTINEL",
+        author="FICTITIOUS_AUTHOR_SENTINEL", en_banc=None,
     )
 
 
@@ -702,9 +702,9 @@ class RecordAdapter(unittest.TestCase):
         projection, source = lexical.OPINION_SQL.split(" FROM ", 1)
         self.assertEqual(projection, "SELECT " + ", ".join(item.name for item in fields(opinion)))
         self.assertEqual(source, "opinions WHERE doc_id = %s")
-        for author in (opinion.author, "", None):
-            with self.subTest(author=author):
-                expected = replace(opinion, author=author)
+        for author, en_banc in ((opinion.author, True), ("", False), (None, None)):
+            with self.subTest(author=author, en_banc=en_banc):
+                expected = replace(opinion, author=author, en_banc=en_banc)
                 self.stream.rows = [astuple(expected)]
                 self.assertEqual(self.record.opinion(opinion.doc_id), expected)
         self.assertEqual(self.stream.statements[0], (lexical.CHUNKS_SQL, (chunk.doc_id, chunk.pipeline)))

@@ -55,7 +55,6 @@ from test_turn_history import finding_at
 from test_turn_hold import empty_citation_finder
 from test_turn_legs import FIXTURES, turn_fixture
 from test_turn_objectleg import invalid_msearch_replies
-from test_turn_risk import SOURCE_QUERY, TREATMENT_QUERY
 
 from gideon import guardrail
 from gideon.api.app import create_app
@@ -84,6 +83,7 @@ from gideon.turn import (
     notice,
     objectleg,
     objects,
+    panel,
     plan,
     provenance,
     repair,
@@ -154,7 +154,7 @@ UNSUPPORTED_CHARGE = "The fictitious harbor charge was $619."
 REPAIR_ONE_LINE = "Rewriting 1 sentence Legal could not confirm"
 REPAIR_TWO_LINE = "Rewriting 2 sentences Legal could not confirm"
 
-type OpinionRow = tuple[str, str | None, str, date, bool, str | None, str, list[str], int, str | None]
+type OpinionRow = tuple[str, str | None, str, date, bool, str | None, str, list[str], int, str | None, bool | None]
 type RecordFake = tuple[MagicMock, AsyncMock]
 
 
@@ -180,7 +180,7 @@ class RecordRoute:
 
     async def execute(self, query: str, *params: object) -> None:
         if self._bound is None:
-            self._bound = self._treatment() if query == TREATMENT_QUERY else self._generation
+            self._bound = self._treatment() if query == risk._PIPELINE_SQL else self._generation
         await self._bound[1].execute(query, *params)
 
     async def fetchall(self) -> object:
@@ -353,10 +353,16 @@ class TurnEndpointFixture(unittest.TestCase):
         self.opinion_precedential = "published"
         self.opinion_cites: tuple[str, ...] = ()
         self.opinion_authors: dict[str, str | None] = {}
+        self.opinion_en_banc: bool | None = None
         self.opinion_cursor: AsyncMock
         self.canonical_cursor: AsyncMock
         self.section_rows: Sequence[tuple[str, str | None, str]] = [(passage_docs[2]["_source"]["section_id"], None, "row")]
+        treatment = turn_fixture("cluster-treatment.json")
+        self.treatment_pipeline: str = treatment["pipeline"]
+        self.treatment_pattern_set: str | None = treatment["pattern_set"]
+        self.treatment_counts: dict[int, int] = dict(treatment["citing_counts"])
         self.treatment_rows: Sequence[tuple[object, ...]] | Exception = ()
+        self.treatment_findings: Sequence[tuple[object, ...]] = ()
         self.treatment_opinions: dict[str, tuple[str, str | None, str, date, bool]] = {}
         self.generator_listing = turn_fixture("generator-listing.json")
         self.capture = (FIXTURES / "generator-stream.sse").read_bytes()
@@ -504,7 +510,7 @@ class TurnEndpointFixture(unittest.TestCase):
         return [
             (doc_id, self.opinion_name, self.opinion_court, self.opinion_date, False,
              self.opinion_docket, self.opinion_precedential, list(self.opinion_cites),
-             self.opinion_cluster_ids.get(doc_id, self.opinion_cluster_id), self.opinion_authors.get(doc_id))
+             self.opinion_cluster_ids.get(doc_id, self.opinion_cluster_id), self.opinion_authors.get(doc_id), self.opinion_en_banc)
             for doc_id in doc_ids
         ]
 
@@ -573,13 +579,21 @@ class TurnEndpointFixture(unittest.TestCase):
             connection, cursor = record_with_rows(())
             self.treatment_cursor = cursor
 
-            async def execute_treatment(query: str, params: tuple[str, list[int]]) -> None:
-                self.assertEqual(query, TREATMENT_QUERY)
-                gen_id, clusters = params
-                self.assertEqual(gen_id, self.generation)
-                if isinstance(self.treatment_rows, Exception):
-                    raise self.treatment_rows
-                cursor.fetchall.return_value = [row for row in self.treatment_rows if row[0] in clusters]
+            async def execute_treatment(query: str, params: tuple[str] | tuple[str, list[int]]) -> None:
+                self.assertEqual(params[0], self.generation)
+                if query == risk._PIPELINE_SQL:
+                    cursor.fetchall.return_value = [(self.treatment_pipeline,)]
+                elif query == risk._PATTERN_SET_SQL:
+                    recorded = self.treatment_pattern_set is not None
+                    cursor.fetchall.return_value = [
+                        (recorded, self.treatment_pattern_set, True if recorded else None),
+                    ]
+                else:
+                    self.assertEqual(query, risk._TREATMENT_SQL)
+                    assert len(params) == 2
+                    if isinstance(self.treatment_rows, Exception):
+                        raise self.treatment_rows
+                    cursor.fetchall.return_value = [row for row in self.treatment_rows if row[0] in params[1]]
 
             cursor.execute.side_effect = execute_treatment
             return connection, cursor
@@ -588,11 +602,18 @@ class TurnEndpointFixture(unittest.TestCase):
             connection, cursor = record_with_rows(())
             chunks: Sequence[CanonicalRow] = ()
 
-            async def execute_record_read(query: str, params: tuple[list[str]]) -> None:
+            async def execute_record_read(query: str, params: tuple[Any, ...]) -> None:
                 nonlocal chunks
                 if "FROM public.sections " in query:
                     cursor.fetchall.return_value = self.section_rows
-                elif query == SOURCE_QUERY:
+                elif query == risk._COUNTS_SQL:
+                    cursor.fetchall.return_value = [
+                        (cluster, self.treatment_counts[cluster]) for cluster in params[1]
+                        if cluster in self.treatment_counts
+                    ]
+                elif query == risk._FINDINGS_SQL:
+                    cursor.fetchall.return_value = [row for row in self.treatment_findings if row[0] in params[1]]
+                elif query == risk._SOURCES_SQL:
                     cursor.fetchall.return_value = [
                         self.treatment_opinions[doc_id] for doc_id in params[0] if doc_id in self.treatment_opinions
                     ]
@@ -818,11 +839,17 @@ class TurnEndpointFixture(unittest.TestCase):
             self.assertIsInstance(badges, list)
             self.assertTrue(all(key in citation.BADGE_KEYS for key in badges))
             self.assertIsInstance(bare_citation, str)
+            treatment_panel = data["treatment_panel"]
+            if treatment_panel is not None:
+                self.assertEqual(set(treatment_panel), {"heading", "paragraphs"})
+                self.assertIsInstance(treatment_panel["heading"], str)
+                self.assertIsInstance(treatment_panel["paragraphs"], list)
             expected = {
                 "number": hit["number"], "chunk_id": hit["chunk_id"], "pool_rank": hit["pool_rank"],
                 "name": name, "citation": rendered, "document": source["text"],
                 "risk_state": risk_state, "risk_parenthetical": risk_parenthetical,
                 "badges": badges, "bare_citation": bare_citation,
+                "treatment_panel": treatment_panel,
                 "payload": {**hit, "section_type": source["section_type"]},
             }
             self.assertEqual(list(data), list(expected))
@@ -2451,7 +2478,25 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertGreater(timings["treatment"], 0)
         self.assertNotIn("canonical", timings)
         assert self.treatment_cursor is not None
-        self.treatment_cursor.execute.assert_awaited_once_with(TREATMENT_QUERY, (self.generation, [self.opinion_cluster_id]))
+        self.assertEqual(self.treatment_cursor.execute.await_args_list, [
+            call(risk._PIPELINE_SQL, (self.generation,)), call(risk._PATTERN_SET_SQL, (self.generation,)),
+            call(risk._TREATMENT_SQL, (self.generation, [self.opinion_cluster_id])),
+        ])
+
+    def test_panel_builder_refusal_is_a_content_free_internal_error_before_streaming(self) -> None:
+        sentinel = "Fictitious treatment panel builder diagnostic"
+        sent: list[Message] = []
+        with patch.object(panel, "build_panel", side_effect=ValueError(sentinel)) as build:
+            response = self.request(payload=FULL_TURN, on_send=sent.append, private_values=(sentinel,))
+
+        build.assert_called()
+        self.assert_refused(response, 500, "internal_error", pinned=True)
+        self.assertEqual([message["type"] for message in sent], ["http.response.start", "http.response.body"])
+        self.assertEqual(self.engine_requests, [])
+        row = self.assert_failed_row("internal_error")
+        self.assertNotIn(sentinel, repr(row))
+        self.assertNotIn(sentinel, repr(self.audit_row()))
+        self.assertIn("exception=ValueError", self.turn_logs[0].getMessage())
 
     def test_canonical_refusals_keep_the_plan_and_timing_before_any_stream_or_answer_request(self) -> None:
         fixture = turn_fixture("query-plan.json")
@@ -2830,6 +2875,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual([call.kwargs["dbname"] for call in self.connect.await_args_list], [
             self.settings.record.database_name, self.settings.corpus_record.database_name,
             self.settings.record.database_name, self.settings.corpus_record.database_name,
+            self.settings.corpus_record.database_name,
         ])
         request, = self.frontend_requests
         self.assertEqual(request.headers.get_list("Authorization"), [f"Bearer {token}"])
@@ -3989,9 +4035,29 @@ class TurnEndpoint(TurnEndpointFixture):
         name = opinion["case_name"]
         short_name = name.partition(" v. ")[2]
         decided = date.fromisoformat(opinion["decided_date"])
-        self.treatment_opinions[source_id] = (
-            source_id, name, opinion["court"], decided, opinion["decided_date_is_approximate"],
+        self.treatment_opinions = {
+            source["doc_id"]: (source["doc_id"], source["case_name"], source["court"],
+                               date.fromisoformat(source["decided_date"]), source["decided_date_is_approximate"])
+            for source in fixture["opinions"]
+        }
+        self.treatment_findings = tuple(
+            (row["cluster_id"], row["reason"], row["signal"], row["qualifier"], row["section"], row["citation_id"], row["doc_id"])
+            for row in fixture["findings"] if row["reason"] == "non_holding"
         )
+        finding_doc, = (row["doc_id"] for row in fixture["findings"]
+                        if row["cluster_id"] == unchecked_cluster and row["reason"] == "non_holding")
+        _, finding_name, finding_court, finding_date, _ = self.treatment_opinions[finding_doc]
+        assert finding_name is not None
+        finding_short_name = citation.short_name(finding_name)
+        court_file = read_court_file(self.settings.courts_file)
+        finding_court_form = court_file.find_citation_form(finding_court)
+        panel_fixture = turn_fixture("treatment-panel.json")
+        heading = panel_fixture["heading"]
+        sentinels = (name, short_name, finding_name, finding_short_name, heading)
+        lockfiles = list(turn_fixture("courts.json")["lockfiles"])
+        self.live_rows = ((*self.live_rows[0][:3], lockfiles),)
+        snapshot_date = self.searched_fixture_corpus(lockfiles).case_law_date
+        displayed_date = notice.render_case_law_date(snapshot_date)
         self.opinion_court = "ca1"
         parenthetical = f"(overruled in part — see {short_name}, 11th Cir. {decided.year})"
 
@@ -4018,8 +4084,11 @@ class TurnEndpoint(TurnEndpointFixture):
             with self.subTest(flagged=bool(rows)):
                 self.treatment_rows = rows
                 self.completions = [completion(FixtureStream(sse(payload({"content": text}, finish_reason="stop"))))]
-                with patch("gideon.turn.answer.TagReader", wraps=TagReader) as reader_factory:
-                    response = self.request(payload=FULL_TURN, answer_values=(name, short_name))
+                with (
+                    patch("gideon.turn.answer.TagReader", wraps=TagReader) as reader_factory,
+                    patch.object(panel, "build_panel", wraps=panel.build_panel) as build_panel,
+                ):
+                    response = self.request(payload=FULL_TURN, answer_values=sentinels)
                 emitted = self.read_events(response)
                 row = self.assert_answer_row(emitted, "complete")
                 passage_events = [data for kind, data in emitted if kind == "passage"]
@@ -4030,27 +4099,52 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual(retrieval["pool"], reply["pool"])
                 self.assertEqual(json.loads(row["evidence"]), final_set)
                 assert self.treatment_cursor is not None
-                statement, = self.treatment_cursor.execute.await_args_list
+                _, _, statement = self.treatment_cursor.execute.await_args_list
                 query, (generation, clusters) = statement.args
-                self.assertEqual((query, generation), (TREATMENT_QUERY, self.generation))
+                self.assertEqual((query, generation), (risk._TREATMENT_SQL, self.generation))
                 self.assertCountEqual(clusters, (flagged_cluster, unchecked_cluster))
 
                 rendered = "".join(composed_event_text(data) for kind, data in emitted if kind == "text")
-                self.assert_answer_close(emitted[-1][1], rendered)
+                self.assert_answer_close(emitted[-1][1], rendered, lockfiles=lockfiles)
                 report = json.loads(row["gate_report"])
                 state = treatment_row["state"] if rows else None
+                self.assertCountEqual([
+                    (build.args[0].state, build.args[0].citing_count, build.args[1]) for build in build_panel.call_args_list
+                ], [
+                    (state or "unchecked", self.treatment_counts[flagged_cluster], snapshot_date),
+                    ("unchecked", self.treatment_counts[unchecked_cluster], snapshot_date),
+                ])
                 evidence_lines = self.legal_request_messages()[-1]["content"].splitlines()
+                self.assertNotIn(finding_short_name, "\n".join(evidence_lines))
+                self.assertNotIn(heading, "\n".join(evidence_lines))
+                cluster_panels: dict[int, events.TreatmentPanelPayload] = {}
                 for hit, passage_event in zip(final_set, passage_events, strict=True):
-                    heading, = (line for line in evidence_lines if line.startswith(f"[SRC:{hit['number']}] "))
-                    flagged = self.opinion_cluster_ids[hit["doc_id"]] == flagged_cluster
+                    evidence_heading, = (line for line in evidence_lines if line.startswith(f"[SRC:{hit['number']}] "))
+                    cluster_id = self.opinion_cluster_ids[hit["doc_id"]]
+                    flagged = cluster_id == flagged_cluster
                     self.assertEqual(
                         (passage_event["risk_state"], passage_event["risk_parenthetical"]),
                         (state, parenthetical) if state is not None and flagged else (None, None),
                     )
                     self.assertEqual(parenthetical in passage_event["citation"], state is not None and flagged)
-                    self.assertEqual(heading.split(" | ")[3:], (
+                    self.assertEqual(evidence_heading.split(" | ")[3:], (
                         [f"Treatment signal: {state} {parenthetical}"] if state is not None and flagged else []
                     ))
+                    treatment_panel = passage_event["treatment_panel"]
+                    self.assertEqual(treatment_panel["heading"], heading)
+                    paragraphs = treatment_panel["paragraphs"]
+                    if state is not None and flagged:
+                        self.assertEqual(paragraphs[0], f"1 opinion in GIDEON's corpus as of {displayed_date} cites this case.")
+                        self.assertIn(f"Overruled in part — see the majority opinions in: {short_name} (11th Cir. {decided.year}).",
+                                      paragraphs)
+                    else:
+                        self.assertIn("No negative citing language found in a majority or per curiam opinion", paragraphs[0])
+                        self.assertIn(displayed_date, paragraphs[0])
+                    if not flagged:
+                        self.assertIn(f"In a concurrence (not the court's holding): "
+                                      f"{finding_short_name} ({finding_court_form} {finding_date.year}).", paragraphs)
+                    self.assertEqual(paragraphs[-1], panel_fixture["not_checked"])
+                    self.assertEqual(cluster_panels.setdefault(cluster_id, treatment_panel), treatment_panel)
                 if rows:
                     self.assertIn(parenthetical, rendered.partition(f" [{flagged_number}]")[0])
                     self.assertEqual(rendered.count(short_name), 1)
@@ -4062,7 +4156,10 @@ class TurnEndpoint(TurnEndpointFixture):
                     [(flagged_number, state), (unchecked_number, None)],
                 )
                 reader_factory.assert_called_once()
-                for value in (name, short_name):
+                self.assertNotIn(finding_short_name, rendered)
+                self.assertNotIn(finding_short_name, repr(emitted[-1][1]))
+                self.assertNotIn("treatment_panel", emitted[-1][1])
+                for value in sentinels:
                     self.assertNotIn(value, repr(row))
                     self.assertNotIn(value, repr(self.audit_row()))
                     self.assertNotIn(value, repr(reader_factory.call_args.args))
@@ -4090,6 +4187,38 @@ class TurnEndpoint(TurnEndpointFixture):
         parenthetical = f"(negative cite: {name}, {court_form} — check)"
         self.assertEqual((passage["risk_state"], passage["risk_parenthetical"]), ("caution", parenthetical))
         self.assertIn(parenthetical, passage["citation"])
+        treatment_panel = passage["treatment_panel"]
+        snapshot_date = self.searched_fixture_corpus((self.lockfile,)).case_law_date
+        displayed_date = notice.render_case_law_date(snapshot_date)
+        panel_fixture = turn_fixture("treatment-panel.json")
+        self.assertEqual(treatment_panel, {
+            "heading": panel_fixture["heading"],
+            "paragraphs": [
+                f"1 opinion in GIDEON's corpus as of {displayed_date} cites this case.",
+                "Negative cite (vacated) from a court that does not bind this case's court "
+                f"— check the per curiam opinions in: {name} ({court_form}).",
+                panel_fixture["not_checked"],
+            ],
+        })
+
+    def test_unrecorded_treatment_sends_null_without_building_a_panel(self) -> None:
+        self.treatment_pattern_set = None
+        self.treatment_rows = AssertionError("Fictitious materialized treatment must be skipped")
+        with patch.object(panel, "build_panel") as build:
+            emitted = self.read_events(self.request(payload=FULL_TURN))
+
+        self.assert_answer_row(emitted, "complete")
+        passages = [data for kind, data in emitted if kind == "passage"]
+        self.assertTrue(passages)
+        for passage_event in passages:
+            self.assertIsNone(passage_event["treatment_panel"])
+            self.assertIsNone(passage_event["risk_state"])
+            self.assertIsNone(passage_event["risk_parenthetical"])
+        build.assert_not_called()
+        assert self.treatment_cursor is not None
+        self.assertEqual(self.treatment_cursor.execute.await_args_list, [
+            call(risk._PIPELINE_SQL, (self.generation,)), call(risk._PATTERN_SET_SQL, (self.generation,)),
+        ])
 
     def test_treatment_display_off_skips_the_treatment_statement(self) -> None:
         self.enterContext(patch.object(objects, "extract_objects", AsyncMock(return_value=objects.TurnExtraction((), ()))))
@@ -4101,6 +4230,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertTrue(passages)
         for passage in passages:
             self.assertEqual((passage["risk_state"], passage["risk_parenthetical"]), (None, None))
+            self.assertIsNone(passage["treatment_panel"])
         self.assertIsNone(self.treatment_cursor)
         self.assertEqual([call.kwargs["dbname"] for call in self.connect.await_args_list], [
             self.settings.record.database_name, self.settings.corpus_record.database_name,
@@ -4109,6 +4239,62 @@ class TurnEndpoint(TurnEndpointFixture):
         row = self.assert_answer_row(emitted, "complete")
         self.assertNotIn("treatment", json.loads(row["timings_ms"]))
         self.assertEqual(json.loads(row["gate_report"])["citations"]["risk"], {})
+
+    def test_record_en_banc_status_reaches_the_passage_and_the_released_citation(self) -> None:
+        fixture = turn_fixture("rendered-citation.json")
+        example = fixture["examples"]["en banc with a pincite"]
+        facts = fixture["defaults"] | example["hit"]
+        reporter, = facts["reporter_cites"]
+        page = example["mention"]["pages"]
+        self.opinion_name = facts["case_name"]
+        self.opinion_date = date.fromisoformat(facts["decided_date"])
+        self.opinion_cites = (reporter,)
+        self.opinion_court = "ca6"
+        courts = turn_fixture("courts.json")
+        courts["courts"][self.opinion_court] = {
+            "level": "circuit", "circuit": self.opinion_court, "state": None,
+            "name": "Court of Appeals for the Sixth Circuit",
+        }
+        lockfile = courts["lockfiles"][self.lockfile]
+        lockfile["courts"] = sorted((*lockfile["courts"], self.opinion_court))
+        courts_path = self.settings.corpus_record.password_file.with_name("courts.json")
+        courts_path.write_text(json.dumps(courts), encoding="utf-8")
+        settings = replace(self.settings, courts_file=courts_path, courts_circuit=(self.opinion_court,))
+
+        chunk_id = self.passage_doc["_id"]
+        self.lexical_candidates((chunk_id,))
+        lexical = self.upstream_replies[self.lexical_path]
+        assert isinstance(lexical, dict)
+        lexical["hits"]["hits"][0]["_source"]["court"] = self.opinion_court
+        source = self.passage_doc["_source"]
+        doc_id, text = source["doc_id"], source["text"]
+        start = self.canonical_documents[doc_id].index(text)
+        document = (doc_id, FICTITIOUS_PIPELINE)
+        self.page_rows[document] = ((page, start, start + len(text), "fixture-scheme"),)
+        self.document_pages[document] = (1, int(page))
+        claim = f'The opinion says “{text.removesuffix(".")}”'
+        stream = sse(payload({"content": f"{claim} [SRC:1]."}, finish_reason="stop"))
+        full = example["expected"].removesuffix(f" [{facts['number']}]") + " [1]"
+
+        for status in (facts["en_banc"], False, None):
+            with self.subTest(en_banc=status):
+                self.opinion_en_banc = status
+                self.completions = [completion(FixtureStream(stream))]
+                with patch.object(endpoint.chip, "build_chips", wraps=endpoint.chip.build_chips) as build_chips:
+                    emitted = self.read_events(self.request(settings=settings, payload=FULL_TURN))
+                self.assert_answer_row(emitted, "complete")
+                build_chips.assert_called_once()
+                (hit,) = build_chips.call_args.args[2]
+                self.assertIs(hit.en_banc, status)
+                expected = full if status else full.replace(" (en banc)", "", 1)
+                (passage,) = (data for kind, data in emitted if kind == "passage")
+                self.assertEqual((passage["chunk_id"], passage["citation"]), (
+                    chunk_id, expected.replace(f"{reporter}, {page}", reporter, 1),
+                ))
+                released = "".join(composed_event_text(data) for kind, data in emitted if kind == "text")
+                self.assertEqual(released, f"{claim} {expected}.")
+                self.assertEqual(composed_event_text(emitted[-1][1]), released)
+                self.assertNotIn("(en banc)", self.legal_request_messages()[-1]["content"])
 
     def pincite_turn_fixture(self) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         fixture = turn_fixture("pincite-turn.json")
@@ -4610,7 +4796,7 @@ class TurnEndpoint(TurnEndpointFixture):
             return [
                 (doc_id, source["case_name"], source["court_id"], date.fromisoformat(source["decided_date"]),
                  False, source["docket"], source["precedential"], source["reporter_cites"], self.opinion_cluster_id,
-                 None)
+                 None, None)
                 for doc_id in doc_ids for source in (by_doc[doc_id],)
             ]
 
@@ -4698,6 +4884,7 @@ class TurnEndpoint(TurnEndpointFixture):
     def test_frozen_turn_answers_and_records_its_evidence_without_reading_the_stores(self) -> None:
         evidence = frozen_evidence_fixture()
         carried = evidence["passages"]
+        self.opinion_en_banc = True
         settings = replace(
             self.settings, rerank_url="http://fixture-reranker", rerank_key_file=self.settings.embed_key_file,
         )
@@ -4730,6 +4917,8 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual([kind for kind, _ in emitted], ["passage"] * len(carried) + ["phase", "phase", "text", "answer"])
         for _, passage in emitted[:len(carried)]:
             self.assertEqual((passage["risk_state"], passage["risk_parenthetical"]), (None, None))
+            self.assertIsNone(passage["treatment_panel"])
+            self.assertNotIn("(en banc)", passage["citation"])
         row = self.assert_answer_row(emitted, "complete")
         self.assertEqual(row["source"], "eval")
         self.assertEqual((row["generation_id"], row["embedding_space"], row["pool"]), (None, None, None))
@@ -4754,6 +4943,9 @@ class TurnEndpoint(TurnEndpointFixture):
         section = citation.SECTION_LABELS[cited["section_type"]]
         self.assertEqual(emitted[cited_number - 1][1]["citation"], f"{attribution} {section} [{cited_number}]")
         self.assertIn(f"{attribution} {notice.UNPINCITEABLE_LINE} {section} [{cited_number}]", composed_event_text(emitted[-1][1]))
+        for kind, data in emitted:
+            if kind in {"text", "answer"}:
+                self.assertNotIn("(en banc)", composed_event_text(data))
         self.assertNotIn("[SRC:", response.text)
         self.assertEqual(json.loads(row["gate_report"])["tag_resolution"]["tags"], 1)
 
@@ -5083,7 +5275,8 @@ class TurnEndpoint(TurnEndpointFixture):
             case_name: str | None, court: str, approximate: bool, doc_ids: Sequence[str],
         ) -> Sequence[OpinionRow]:
             return [
-                (doc_id, case_name, court, self.opinion_date, approximate, None, "published", [], self.opinion_cluster_id, None)
+                (doc_id, case_name, court, self.opinion_date, approximate, None, "published", [], self.opinion_cluster_id,
+                 None, None)
                 for doc_id in doc_ids
             ]
 

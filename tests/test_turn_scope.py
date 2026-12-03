@@ -313,6 +313,21 @@ class TurnScopeTests(unittest.TestCase):
             self.file.resolve(named, (_FIRST_LOCKFILE, _MISSING_LOCKFILE))
         self.assertNotIn(_MISSING_LOCKFILE, str(caught.exception))
 
+    def test_pinned_corpus_returns_court_ids_and_snapshot_dates_for_the_requested_labels(self) -> None:
+        lockfiles = turn_fixture("courts.json")["lockfiles"]
+        court_file = read_court_file(FIXTURES / "courts.json")
+        first, second = lockfiles
+        for labels in ((first,), (second, first, second)):
+            with self.subTest(labels=labels):
+                self.assertEqual(court_file.pinned_corpus(iter(labels)), (
+                    {court for label in labels for court in lockfiles[label]["courts"]},
+                    {lockfiles[label]["case_law_date"] for label in labels},
+                ))
+
+    def test_pinned_corpus_refuses_a_missing_label(self) -> None:
+        with self.assertRaisesRegex(LockfileOutsideRelease, "^pinned lockfile is absent from the court file$"):
+            self.file.pinned_corpus((_FIRST_LOCKFILE, _MISSING_LOCKFILE))
+
     def test_searched_corpus_uses_the_pinned_union_in_display_order(self) -> None:
         fixture = turn_fixture("courts.json")
         court_file = read_court_file(FIXTURES / "courts.json")

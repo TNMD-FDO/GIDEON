@@ -1,6 +1,8 @@
-"""Read the pinned generation's treatment signals and their source opinions."""
+"""Read treatment facts and select the named signal for each flagged case."""
 
 import asyncio
+import re
+from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -12,7 +14,12 @@ import anyio
 from psycopg import AsyncConnection, DataError, Error
 
 from gideon.api.settings import RecordCoordinates
-from gideon.turn.citation import QUALIFIER_WORDS, SIGNAL_WORDS, RiskState
+from gideon.turn.citation import (
+    QUALIFIER_WORDS,
+    SECTION_LABELS,
+    SIGNAL_WORDS,
+    RiskState,
+)
 from gideon.turn.generation import Connect
 from gideon.turn.states import State, TurnFailure
 
@@ -30,15 +37,56 @@ LIST_ELEMENT_KEYS: Final = frozenset({
     "overruling_cite", "overruling_docket", "overruling_year",
     "overruling_cluster", "overruling_resolution",
 })
+NO_STATE_REASONS: Final = ("non_holding", "lineage_unverified")
+_HOLDING_SECTIONS: Final = ("majority", "per_curiam")
+_PATTERN_SET = re.compile(r"treatment/patterns@[1-9][0-9]*")
+_PIPELINE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 
+_PIPELINE_SQL: Final = "SELECT pipeline FROM public.index_generations WHERE gen_id = %s"
+_PATTERN_SET_SQL: Final = (
+    "SELECT treatment IS NOT NULL, treatment->'pattern_set', treatment->'signal_pattern' FROM public.build_reports "
+    "WHERE gen_id = %s ORDER BY written_at DESC LIMIT 1"
+)
 _TREATMENT_SQL: Final = (
     "SELECT cluster_id, state, signals FROM public.cluster_treatment "
     "WHERE gen_id = %s AND cluster_id = ANY(%s)"
 )
-_SOURCES_SQL: Final = (
-    "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate "
-    "FROM public.opinions WHERE doc_id = ANY(%s)"
+_CITATION_SCOPE: Final = "c.pipeline = %s AND c.to_cluster = ANY(%s::bigint[])"
+_OPINION_SCOPE: Final = (
+    "d.status = 'ready' AND d.source_snapshot = ANY(%s::date[]) AND o.court = ANY(%s)"
 )
+_CITING_OPINIONS_JOIN: Final = (
+    "JOIN public.documents AS d ON d.doc_id = c.doc_id "
+    "JOIN public.opinions AS o ON o.doc_id = d.doc_id"
+)
+_COUNTS_SQL: Final = (
+    "SELECT c.to_cluster, count(DISTINCT c.doc_id) FROM public.citations AS c "
+    f"{_CITING_OPINIONS_JOIN} WHERE {_CITATION_SCOPE} AND {_OPINION_SCOPE} GROUP BY c.to_cluster"
+)
+_FINDINGS_SQL: Final = (
+    "SELECT c.to_cluster, s.no_state_reason, s.treatment_signal, s.qualifier, "
+    "s.effective_section, s.citation_id, s.doc_id FROM public.citations AS c "
+    "JOIN public.citation_signals AS s "
+    "ON s.citation_id = c.citation_id AND s.doc_id = c.doc_id AND s.pipeline = c.pipeline "
+    f"{_CITING_OPINIONS_JOIN} WHERE {_CITATION_SCOPE} AND {_OPINION_SCOPE} "
+    "AND s.pattern_set = %s AND s.signal_source = 'pattern' AND s.state IS NULL "
+    "AND s.no_state_reason = ANY(%s) ORDER BY c.to_cluster, s.citation_id"
+)
+_SOURCES_SQL: Final = (
+    "SELECT o.doc_id, o.case_name, o.court, o.decided_date, o.decided_date_is_approximate "
+    "FROM public.opinions AS o JOIN public.documents AS d ON d.doc_id = o.doc_id "
+    "WHERE o.doc_id = ANY(%s) AND EXISTS (SELECT 1 FROM public.citations AS c "
+    f"WHERE c.doc_id = o.doc_id AND {_CITATION_SCOPE}) AND {_OPINION_SCOPE}"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TreatmentBinding:
+    """The pinned generation and the corpus covered by its lockfiles."""
+
+    gen_id: str
+    court_ids: frozenset[str]
+    snapshot_dates: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,20 +103,95 @@ class TreatmentSignal:
 
 
 @dataclass(frozen=True, slots=True)
+class CitingOpinion:
+    """The citing document and its recorded citation facts."""
+
+    doc_id: str
+    name: str | None = field(repr=False)
+    court_id: str
+    year: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class PanelSignal:
+    """A materialized pattern or list signal for the treatment panel."""
+
+    source: Literal["pattern", "list"]
+    state: RiskState
+    signal: str
+    qualifier: str
+    section: str | None = None
+    citation_id: str | None = None
+    opinion: CitingOpinion | None = None
+    overruling_name: str | None = field(default=None, repr=False)
+    overruling_year: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NoStateFinding:
+    """A pattern finding that sets no risk state."""
+
+    reason: str
+    signal: str
+    qualifier: str
+    section: str
+    citation_id: str
+    opinion: CitingOpinion
+
+
+@dataclass(frozen=True, slots=True)
+class TreatmentFacts:
+    """The treatment facts for one requested case."""
+
+    state: RiskState | Literal["unchecked"]
+    citing_count: int
+    signals: tuple[PanelSignal, ...]
+    findings: tuple[NoStateFinding, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TreatmentRead:
+    """The generation's treatment availability, named signals, and case facts."""
+
+    recorded: bool
+    named_signals: Mapping[int, TreatmentSignal]
+    facts: Mapping[int, TreatmentFacts]
+
+
+@dataclass(frozen=True, slots=True)
 class _PatternSignal:
     state: RiskState
     signal: str
     qualifier: str
+    section: str
     citation_id: str
     doc_id: str
     year: int
 
 
-def _named_signal(row_state: RiskState, signals: object) -> TreatmentSignal | _PatternSignal:
+@dataclass(frozen=True, slots=True)
+class _ClusterTreatment:
+    state: RiskState
+    signals: tuple[PanelSignal | _PatternSignal, ...]
+    named: PanelSignal | _PatternSignal
+
+
+@dataclass(frozen=True, slots=True)
+class _Finding:
+    reason: str
+    signal: str
+    qualifier: str
+    section: str
+    citation_id: str
+    doc_id: str
+
+
+def _elements(row_state: RiskState, signals: object, pattern_set: str) -> _ClusterTreatment:
     if not isinstance(signals, list) or not signals:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
-    listed = None
-    patterns = []
+    listed: PanelSignal | None = None
+    elements: list[PanelSignal | _PatternSignal] = []
+    patterns: list[_PatternSignal] = []
     for element in signals:
         if not isinstance(element, dict):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
@@ -82,33 +205,47 @@ def _named_signal(row_state: RiskState, signals: object) -> TreatmentSignal | _P
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
         if source == "list" and element.keys() == LIST_ELEMENT_KEYS:
             name, year = element["overruling_name"], element["overruling_year"]
-            if row_state != "negative" or state != row_state or not isinstance(name, str) or type(year) is not int:
-                raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
-            if listed is None:
-                listed = TreatmentSignal(row_state, "list", signal, qualifier, name or None, None, year)
-        elif source == "pattern" and element.keys() == PATTERN_ELEMENT_KEYS:
-            citation_id, doc_id, year = element["citation_id"], element["doc_id"], element["year"]
-            if not (
-                isinstance(citation_id, str) and citation_id.strip()
-                and isinstance(doc_id, str) and doc_id.strip()
-                and type(year) is int
+            if (
+                row_state != "negative" or state != row_state or not isinstance(name, str) or type(year) is not int
+                or not isinstance(element["row_id"], str) or not element["row_id"].strip()
+                or (element["overruling_cite"] is not None and not isinstance(element["overruling_cite"], str))
+                or (element["overruling_docket"] is not None and not isinstance(element["overruling_docket"], str))
+                or (element["overruling_cluster"] is not None and type(element["overruling_cluster"]) is not int)
+                or element["overruling_resolution"] not in ("cite", "docket", "ambiguous", "absent")
             ):
                 raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+            list_signal = PanelSignal("list", row_state, signal, qualifier, overruling_name=name or None, overruling_year=year)
+            elements.append(list_signal)
+            if listed is None:
+                listed = list_signal
+        elif source == "pattern" and element.keys() == PATTERN_ELEMENT_KEYS:
+            citation_id, doc_id, year = element["citation_id"], element["doc_id"], element["year"]
+            section = element["section"]
+            if not (
+                element["pattern_set"] == pattern_set and section in _HOLDING_SECTIONS
+                and isinstance(citation_id, str) and citation_id.strip()
+                and isinstance(doc_id, str) and doc_id.strip()
+                and type(year) is int
+                and type(element["citing_cluster"]) is int
+                and isinstance(element["court"], str) and element["court"].strip()
+            ):
+                raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+            pattern = _PatternSignal(cast(RiskState, state), signal, qualifier, section, citation_id, doc_id, year)
+            elements.append(pattern)
             if state == row_state:
-                patterns.append(_PatternSignal(row_state, signal, qualifier, citation_id, doc_id, year))
+                patterns.append(pattern)
         else:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
-    if listed is not None:
-        return listed
-    if not patterns:
+    named = listed if listed is not None else min(patterns, key=lambda pattern: (-pattern.year, pattern.citation_id), default=None)
+    if named is None:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
-    return min(patterns, key=lambda pattern: (-pattern.year, pattern.citation_id))
+    return _ClusterTreatment(row_state, tuple(elements), named)
 
 
 def _treatments(
-    rows: Sequence[tuple[object, ...]], requested: set[int],
-) -> dict[int, TreatmentSignal | _PatternSignal]:
-    treatments: dict[int, TreatmentSignal | _PatternSignal] = {}
+    rows: Sequence[tuple[object, ...]], requested: set[int], pattern_set: str,
+) -> dict[int, _ClusterTreatment]:
+    treatments: dict[int, _ClusterTreatment] = {}
     for row in rows:
         if not isinstance(row, tuple) or len(row) != 3:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
@@ -118,14 +255,14 @@ def _treatments(
             and state in ("negative", "caution")
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
-        treatments[cluster_id] = _named_signal(cast(RiskState, state), signals)
+        treatments[cluster_id] = _elements(cast(RiskState, state), signals, pattern_set)
     return treatments
 
 
 def _source_opinions(
     rows: Sequence[tuple[object, ...]], requested: set[str],
-) -> dict[str, tuple[str | None, str, int | None]]:
-    sources: dict[str, tuple[str | None, str, int | None]] = {}
+) -> dict[str, CitingOpinion]:
+    sources: dict[str, CitingOpinion] = {}
     for row in rows:
         if not isinstance(row, tuple) or len(row) != 5:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
@@ -138,22 +275,97 @@ def _source_opinions(
             and isinstance(approximate, bool)
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
-        sources[doc_id] = (name or None, court, None if approximate else decided.year)
+        sources[doc_id] = CitingOpinion(doc_id, name or None, court, None if approximate else decided.year)
     if sources.keys() != requested:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
     return sources
 
 
+def _citing_counts(rows: Sequence[tuple[object, ...]], requested: set[int]) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != 2:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+        cluster_id, count = row
+        if not (
+            type(cluster_id) is int and cluster_id in requested and cluster_id not in counts
+            and type(count) is int and count >= 0
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+        counts[cluster_id] = count
+    return counts
+
+
+def _no_state_findings(rows: Sequence[tuple[object, ...]], requested: set[int]) -> dict[int, list[_Finding]]:
+    findings: dict[int, list[_Finding]] = defaultdict(list)
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != 7:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+        cluster_id, reason, signal, qualifier, section, citation_id, doc_id = row
+        if not (
+            type(cluster_id) is int and cluster_id in requested
+            and isinstance(reason, str) and reason in NO_STATE_REASONS
+            and isinstance(signal, str) and signal in SIGNAL_WORDS
+            and isinstance(qualifier, str) and qualifier in QUALIFIER_WORDS
+            and isinstance(section, str) and section in SECTION_LABELS
+            and (section in _HOLDING_SECTIONS) == (reason == "lineage_unverified")
+            and isinstance(citation_id, str) and citation_id.strip() and citation_id not in seen
+            and isinstance(doc_id, str) and doc_id.strip()
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+        seen.add(citation_id)
+        findings[cluster_id].append(_Finding(reason, signal, qualifier, section, citation_id, doc_id))
+    return findings
+
+
+def _pattern_set(rows: Sequence[tuple[object, ...]]) -> tuple[str, bool] | None:
+    """Return the report's pattern set and whether its pattern signals were materialized."""
+
+    if not rows:
+        return None
+    if len(rows) != 1 or not isinstance(rows[0], tuple) or len(rows[0]) != 3:
+        raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+    recorded, pattern_set, signal_pattern = rows[0]
+    if recorded is False and pattern_set is None and signal_pattern is None:
+        return None
+    if (
+        recorded is True and isinstance(pattern_set, str) and _PATTERN_SET.fullmatch(pattern_set)
+        and isinstance(signal_pattern, bool)
+    ):
+        return pattern_set, signal_pattern
+    raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+
+
+def _panel_signal(signal: PanelSignal | _PatternSignal, sources: Mapping[str, CitingOpinion]) -> PanelSignal:
+    if isinstance(signal, _PatternSignal):
+        return PanelSignal(
+            "pattern", signal.state, signal.signal, signal.qualifier, signal.section, signal.citation_id,
+            sources[signal.doc_id],
+        )
+    return signal
+
+
+def _named_signal(signal: PanelSignal | _PatternSignal, sources: Mapping[str, CitingOpinion]) -> TreatmentSignal:
+    if isinstance(signal, _PatternSignal):
+        opinion = sources[signal.doc_id]
+        return TreatmentSignal(signal.state, "pattern", signal.signal, signal.qualifier,
+                               opinion.name, opinion.court_id, opinion.year)
+    return TreatmentSignal(signal.state, "list", signal.signal, signal.qualifier,
+                           signal.overruling_name, None, signal.overruling_year)
+
+
 async def read_treatment(
-    record: RecordCoordinates, corpus_record: RecordCoordinates, gen_id: str, cluster_ids: Iterable[int],
+    record: RecordCoordinates, corpus_record: RecordCoordinates, binding: TreatmentBinding, cluster_ids: Iterable[int],
     *, connect: Connect = AsyncConnection.connect, timeout: float = RISK_TIMEOUT_SECONDS,
-) -> Mapping[int, TreatmentSignal]:
-    """Read treatment and its chosen sources under one deadline for both records."""
+) -> TreatmentRead:
+    """Read treatment and its citing opinions under one deadline for both records."""
 
     ids = list(dict.fromkeys(cluster_ids))
+    requested = set(ids)
     connections = AsyncExitStack()
 
-    async def fetch(coordinates: RecordCoordinates, sql: str, params: tuple[object, ...]) -> list[tuple[object, ...]]:
+    async def open_record(coordinates: RecordCoordinates) -> AsyncConnection[tuple[object, ...]]:
         password = coordinates.password_file.read_text(encoding="utf-8").strip()
         if not password:
             raise TurnFailure(State.RECORD_UNAVAILABLE, "treatment")
@@ -162,6 +374,11 @@ async def read_treatment(
             user=coordinates.role, password=password, autocommit=True,
         )
         connections.push_async_callback(connection.close)
+        return connection
+
+    async def fetch(
+        connection: AsyncConnection[tuple[object, ...]], sql: str, params: tuple[object, ...],
+    ) -> list[tuple[object, ...]]:
         async with connection.cursor() as cursor:
             await cursor.execute(sql, params)
             try:
@@ -169,23 +386,63 @@ async def read_treatment(
             except DataError:
                 raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment") from None
 
-    async def read_rows() -> Mapping[int, TreatmentSignal]:
-        treatments = _treatments(await fetch(record, _TREATMENT_SQL, (gen_id, ids)), set(ids))
-        documents = list(dict.fromkeys(
-            signal.doc_id for signal in treatments.values() if isinstance(signal, _PatternSignal)
-        ))
-        sources = (
-            _source_opinions(await fetch(corpus_record, _SOURCES_SQL, (documents,)), set(documents))
-            if documents else {}
+    async def read_rows() -> TreatmentRead:
+        generation = await open_record(record)
+        pipeline_rows = await fetch(generation, _PIPELINE_SQL, (binding.gen_id,))
+        if len(pipeline_rows) != 1 or not isinstance(pipeline_rows[0], tuple) or len(pipeline_rows[0]) != 1:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+        pipeline, = pipeline_rows[0]
+        if not isinstance(pipeline, str) or not _PIPELINE.fullmatch(pipeline):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+        report = _pattern_set(await fetch(generation, _PATTERN_SET_SQL, (binding.gen_id,)))
+        if report is None:
+            return TreatmentRead(False, MappingProxyType({}), MappingProxyType({}))
+        pattern_set, signal_pattern = report
+        treatments = _treatments(
+            await fetch(generation, _TREATMENT_SQL, (binding.gen_id, ids)), requested, pattern_set,
         )
-        result = {}
-        for cluster_id, signal in treatments.items():
-            if isinstance(signal, _PatternSignal):
-                name, court, year = sources[signal.doc_id]
-                result[cluster_id] = TreatmentSignal(signal.state, "pattern", signal.signal, signal.qualifier, name, court, year)
-            else:
-                result[cluster_id] = signal
-        return MappingProxyType(result)
+        if not signal_pattern:
+            # Without materialized pattern signals no citing language was read, so no case gets panel facts;
+            # a list element still names its signal.
+            if any(isinstance(signal, _PatternSignal) for treatment in treatments.values() for signal in treatment.signals):
+                raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+            named_lists = {cluster_id: _named_signal(treatment.named, {}) for cluster_id, treatment in treatments.items()}
+            return TreatmentRead(True, MappingProxyType(named_lists), MappingProxyType({}))
+
+        corpus = await open_record(corpus_record)
+        universe = (pipeline, ids, sorted(binding.snapshot_dates), sorted(binding.court_ids))
+        counts = _citing_counts(await fetch(corpus, _COUNTS_SQL, universe), requested)
+        findings = _no_state_findings(
+            await fetch(corpus, _FINDINGS_SQL, (*universe, pattern_set, list(NO_STATE_REASONS))), requested,
+        )
+        # Check distinct documents per cluster before reading their attributions.
+        documents: set[str] = set()
+        for cluster_id in ids:
+            treatment = treatments.get(cluster_id)
+            cluster_docs = {finding.doc_id for finding in findings.get(cluster_id, ())}
+            if treatment is not None:
+                cluster_docs.update(signal.doc_id for signal in treatment.signals if isinstance(signal, _PatternSignal))
+            if len(cluster_docs) > counts.get(cluster_id, 0):
+                raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
+            documents.update(cluster_docs)
+        sources = _source_opinions(
+            await fetch(corpus, _SOURCES_SQL, (sorted(documents), *universe)), documents,
+        )
+
+        named: dict[int, TreatmentSignal] = {}
+        facts: dict[int, TreatmentFacts] = {}
+        for cluster_id in ids:
+            treatment = treatments.get(cluster_id)
+            signals: tuple[PanelSignal, ...] = ()
+            if treatment is not None:
+                named[cluster_id] = _named_signal(treatment.named, sources)
+                signals = tuple(_panel_signal(signal, sources) for signal in treatment.signals)
+            facts[cluster_id] = TreatmentFacts(
+                treatment.state if treatment is not None else "unchecked", counts.get(cluster_id, 0), signals,
+                tuple(NoStateFinding(item.reason, item.signal, item.qualifier, item.section, item.citation_id,
+                                     sources[item.doc_id]) for item in findings.get(cluster_id, ())),
+            )
+        return TreatmentRead(True, MappingProxyType(named), MappingProxyType(facts))
 
     task = asyncio.create_task(read_rows())
     try:

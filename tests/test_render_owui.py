@@ -30,6 +30,7 @@ from gideon.host.render.api import (
     TURN_READER_SECRET_NAME,
     api_base_url,
 )
+from gideon.host.render.ci import CI_BASE_URL
 from gideon.host.render.compose import NETWORK_NAME, STORE_SERVICES, service_names
 from gideon.host.render.drill import (
     DRILL_PORT,
@@ -49,12 +50,17 @@ from gideon.host.render.owui import (
     AUDIT_LOG_FILE,
     BANNERS_ROUTE,
     BREAK_GLASS,
+    CONTENT_SECURITY_POLICY,
     EVAL_IDENTITY,
     FEEDBACK_LIST_ROUTE,
     GENERAL_CAPABILITIES,
     GENERAL_FUNCTION_CALLING,
     GENERAL_MODEL_ID,
     GENERAL_TEMPLATE,
+    LEGAL_COPY_DESCRIPTION,
+    LEGAL_COPY_ID,
+    LEGAL_COPY_NAME,
+    LEGAL_COPY_TEMPLATE,
     LEGAL_PIPE_DESCRIPTION,
     LEGAL_PIPE_ID,
     LEGAL_PIPE_NAME,
@@ -86,6 +92,7 @@ from gideon.host.render.owui import (
     owui_secret_environment,
     owui_secret_names,
     permission_tree,
+    webui_origin,
 )
 from gideon.host.render.pgbackrest import PG_BACKREST_CONF_PATH, REPOSITORY_PATH
 from gideon.host.render.qdrant import (
@@ -171,8 +178,12 @@ def _frontend_environments() -> dict[str, Mapping[str, str]]:
         "gpu": owui_environment(rendered_inputs),
         "no-gpu": owui_environment(inputs(no_gpu=True)),
         "disconnected": owui_environment(rendered_inputs, engine=False),
-        "drill": owui_environment(rendered_inputs, engine=False, store=False),
-        "sibling": owui_environment(rendered_inputs, search=False, directory=False),
+        "drill": owui_environment(
+            rendered_inputs, engine=False, store=False, webui_url=f"http://127.0.0.1:{DRILL_PORT}"
+        ),
+        "sibling": owui_environment(
+            rendered_inputs, search=False, directory=False, webui_url=CI_BASE_URL
+        ),
     }
 
 
@@ -224,9 +235,54 @@ class Environment(unittest.TestCase):
     def test_feature_switches_apply_to_every_frontend_environment(self) -> None:
         for frontend, environment in _frontend_environments().items():
             with self.subTest(frontend=frontend):
-                for name in ("ENABLE_NOTES", "ENABLE_CALENDAR", "ENABLE_CHANNELS"):
+                for name in (
+                    "ENABLE_NOTES",
+                    "ENABLE_CALENDAR",
+                    "ENABLE_CHANNELS",
+                    "ENABLE_AUTOMATIONS",
+                    "ENABLE_COMMUNITY_SHARING",
+                ):
                     self.assertEqual(environment[name], "false", name)
                 self.assertNotIn("ENABLE_FOLDERS", environment)
+
+    def test_security_headers_apply_to_every_frontend_environment(self) -> None:
+        for frontend, environment in _frontend_environments().items():
+            with self.subTest(frontend=frontend):
+                self.assertEqual(environment["REFERRER_POLICY"], "same-origin")
+                directives = environment["CONTENT_SECURITY_POLICY"].split("; ")
+                self.assertEqual(
+                    directives,
+                    ["img-src 'self' data: blob:", "frame-src 'self'", "media-src 'self' data: blob:"],
+                )
+
+    def test_webui_origin_normalizes_the_url(self) -> None:
+        for url, origin in (
+            ("HTTPS://viewer@FRONTEND.EXAMPLE.INVALID:443/chat?view=all#sources", "https://frontend.example.invalid"),
+            ("http://frontend.example.invalid:80/", "http://frontend.example.invalid"),
+            ("https://frontend.example.invalid:8443/chat", "https://frontend.example.invalid:8443"),
+            ("http://[2001:DB8::1]:8080/", "http://[2001:db8::1]:8080"),
+            ("http://[2001:0db8:0000:0000:0000:0000:0000:0001]/", "http://[2001:db8::1]"),
+            ("https://XN--BRO-HOA.example.invalid/", "https://xn--bro-hoa.example.invalid"),
+            ("https://frontend.example.invalid./chat", "https://frontend.example.invalid."),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(webui_origin(url), origin)
+
+    def test_webui_origin_refuses_invalid_urls_with_the_hostname_fix(self) -> None:
+        for url in (
+            "ftp://frontend.example.invalid",
+            "https:///chat",
+            "https://frontend.example.invalid:invalid",
+            "https://frontend example.invalid",
+            "https://frontend_.example.invalid",
+            "https://büro.example.invalid",
+            "https://faß.example.invalid",
+            "https://frontend.example.invalid..",
+        ):
+            with self.subTest(url=url), self.assertRaisesRegex(
+                ValueError, r"Correct hostname in /etc/gideon/site\.yaml, then re-run render\.$"
+            ):
+                webui_origin(url)
 
     def test_interface_defaults_apply_to_every_frontend_environment(self) -> None:
         for frontend, environment in _frontend_environments().items():
@@ -350,7 +406,7 @@ class Environment(unittest.TestCase):
         self.assertEqual(env["HF_HUB_OFFLINE"], "1")
         for name in ("RAG_EMBEDDING_ENGINE", "OFFLINE_MODE", "RAG_EMBEDDING_MODEL_AUTO_UPDATE"):
             self.assertNotIn(name, env)
-        self.assertEqual(env["CONTENT_SECURITY_POLICY"], "img-src 'self' data: blob:")
+        self.assertEqual(env["CONTENT_SECURITY_POLICY"], CONTENT_SECURITY_POLICY)
         self.assertNotIn("NO_PROXY", env)
         for value in env.values():
             self.assertNotIn("password", value.lower())
@@ -374,7 +430,7 @@ class Environment(unittest.TestCase):
             "LOGURU_DIAGNOSE": "false",
             "RAG_EMBEDDING_MODEL": "",
             "HF_HUB_OFFLINE": "1",
-            "CONTENT_SECURITY_POLICY": "img-src 'self' data: blob:",
+            "CONTENT_SECURITY_POLICY": CONTENT_SECURITY_POLICY,
         }
         drill = drill_compose_document(inputs())
         services = drill["services"]
@@ -482,7 +538,7 @@ class Environment(unittest.TestCase):
         self.assertEqual(env["USER_PERMISSIONS_CHAT_WEB_UPLOAD"], "false")
         self.assertEqual(env["USER_PERMISSIONS_CHAT_STT"], "false")
         self.assertEqual(env["USER_PERMISSIONS_CHAT_CALL"], "false")
-        self.assertEqual(env["USER_PERMISSIONS_CHAT_TTS"], "true")
+        self.assertEqual(env["USER_PERMISSIONS_CHAT_TTS"], "false")
         self.assertEqual(env["USER_PERMISSIONS_CHAT_MULTIPLE_MODELS"], "false")
         self.assertEqual(env["USER_PERMISSIONS_SHARING_PROMPTS"], "true")
         for name, value in env.items():
@@ -648,6 +704,7 @@ class Manifest(unittest.TestCase):
         for name, group in groups.items():
             with self.subTest(group=name):
                 self.assertFalse(group["permissions"]["chat"]["web_upload"])
+                self.assertIs(group["permissions"]["chat"]["tts"], False)
                 features = group["permissions"]["features"]
                 self.assertIs(features["notes"], False)
                 self.assertIs(features["calendar"], False)
@@ -681,6 +738,7 @@ class Manifest(unittest.TestCase):
                 "capabilities": dict(GENERAL_CAPABILITIES),
                 "suggestion_prompts": [],
                 "filterIds": [],
+                "actionIds": [],
             },
         )
         self.assertEqual(
@@ -742,6 +800,7 @@ class Manifest(unittest.TestCase):
                         },
                         "suggestion_prompts": [],
                         "filterIds": [],
+                        "actionIds": [LEGAL_COPY_ID],
                     },
                     "access_grants": [
                         {"principal_type": "group", "group": users_group, "permission": "read"},
@@ -873,7 +932,7 @@ class Manifest(unittest.TestCase):
                     legal_texts(replace(base, templates=templates))
                 self.assertEqual(str(ctx.exception), f"Render template {LEGAL_TEMPLATE} leaf {detail}.")
 
-    def test_gpu_manifest_carries_the_legal_pipe_in_the_functions_sync_form(self) -> None:
+    def test_gpu_manifest_carries_both_legal_functions_in_the_sync_form(self) -> None:
         self.assertEqual(LEGAL_PIPE_ID, LEGAL_BRANCH)
         self.assertEqual(LEGAL_PIPE_NAME, "Legal")
         for site_path in (EXAMPLE, SECOND):
@@ -892,10 +951,22 @@ class Manifest(unittest.TestCase):
                     "is_global": False,
                     "updated_at": SYNC_ROW_UPDATED_AT,
                     "created_at": SYNC_ROW_CREATED_AT,
+                }, {
+                    "id": LEGAL_COPY_ID,
+                    "user_id": SYNC_ROW_USER_ID,
+                    "name": LEGAL_COPY_NAME,
+                    "type": "action",
+                    "content": rendered_inputs.templates[LEGAL_COPY_TEMPLATE],
+                    "meta": {"description": LEGAL_COPY_DESCRIPTION, "manifest": {}},
+                    "valves": {},
+                    "is_active": True,
+                    "is_global": False,
+                    "updated_at": SYNC_ROW_UPDATED_AT,
+                    "created_at": SYNC_ROW_CREATED_AT,
                 }])
         self.assertEqual(
             ApplyManifestArtifact().template_paths,
-            (PERMISSIONS_TEMPLATE, GENERAL_TEMPLATE, LEGAL_TEMPLATE, LEGAL_PIPE_TEMPLATE),
+            (PERMISSIONS_TEMPLATE, GENERAL_TEMPLATE, LEGAL_TEMPLATE, LEGAL_PIPE_TEMPLATE, LEGAL_COPY_TEMPLATE),
         )
 
     def test_no_gpu_manifest_has_no_functions_or_model_records(self) -> None:
@@ -903,15 +974,17 @@ class Manifest(unittest.TestCase):
         self.assertEqual(document["functions"], [])
         self.assertEqual(document["models"], [])
 
-    def test_manifest_refuses_a_broken_pipe_with_its_template_and_line(self) -> None:
+    def test_manifest_refuses_a_broken_function_with_its_template_and_line(self) -> None:
         rendered_inputs = inputs()
-        broken = replace(rendered_inputs, templates={
-            **rendered_inputs.templates, LEGAL_PIPE_TEMPLATE: "# Fictitious header\nclass Pipe(\n",
-        })
-        with self.assertRaises(ValueError) as ctx:
-            ApplyManifestArtifact().emit(broken)
-        self.assertIn(LEGAL_PIPE_TEMPLATE, str(ctx.exception))
-        self.assertIn("syntax error on line 2", str(ctx.exception))
+        for path in (LEGAL_PIPE_TEMPLATE, LEGAL_COPY_TEMPLATE):
+            with self.subTest(path=path):
+                broken = replace(rendered_inputs, templates={
+                    **rendered_inputs.templates, path: "# Fictitious header\nclass Fictitious(\n",
+                })
+                with self.assertRaises(ValueError) as ctx:
+                    ApplyManifestArtifact().emit(broken)
+                self.assertIn(path, str(ctx.exception))
+                self.assertIn("syntax error on line 2", str(ctx.exception))
 
     def test_dn_form_groups_are_named_by_their_cn(self) -> None:
         document = yaml.safe_load(ApplyManifestArtifact().emit(inputs(DN_GROUPS)))
@@ -1068,11 +1141,15 @@ class ComposeShape(unittest.TestCase):
         self.assertEqual(STORE_SERVICES, ("postgres", "qdrant", "opensearch"))
 
     def test_compose_document_wires_the_frontend_to_its_dependencies(self) -> None:
-        rendered = render_all(inputs())
+        rendered_inputs = inputs()
+        rendered = render_all(rendered_inputs)
         compose = yaml.safe_load(rendered.by_path["compose.yaml"].content)
         frontend = compose["services"]["open-webui"]
+        environment = frontend["environment"]
+        self.assertEqual(environment["CORS_ALLOW_ORIGIN"], webui_origin(environment["WEBUI_URL"]))
+        self.assertEqual(environment["CORS_ALLOW_ORIGIN"], f"https://{rendered_inputs.site.hostname}")
         self.assertEqual(
-            json.loads(frontend["environment"]["DEFAULT_INTERFACE_SETTINGS"]),
+            json.loads(environment["DEFAULT_INTERFACE_SETTINGS"]),
             {"richTextInput": False},
         )
         self.assertEqual(frontend["depends_on"], {"postgres": {"condition": "service_healthy"}})
@@ -1137,6 +1214,16 @@ class ComposeShape(unittest.TestCase):
         for secret in SECRETS.values():
             self.assertNotIn(secret, rendered.by_path["compose.yaml"].content)
 
+    def test_site_with_uppercase_hostname_preserves_the_url_and_normalizes_its_origin(self) -> None:
+        rendered_inputs = inputs()
+        hostname = "GIDEON.EXAMPLE.INVALID"
+        site = replace(rendered_inputs.site, hostname=hostname)
+        rendered = render_all(replace(rendered_inputs, site=site))
+        compose = yaml.safe_load(rendered.by_path["compose.yaml"].content)
+        environment = compose["services"]["open-webui"]["environment"]
+        self.assertEqual(environment["WEBUI_URL"], f"https://{hostname}")
+        self.assertEqual(environment["CORS_ALLOW_ORIGIN"], f"https://{hostname.lower()}")
+
     def test_every_rendered_service_carries_the_site_timezone(self) -> None:
         for site_path in (EXAMPLE, SECOND):
             with self.subTest(site=site_path.name):
@@ -1191,10 +1278,9 @@ class ComposeShape(unittest.TestCase):
         environment = cast(Mapping[str, str], frontend["environment"])
         self.assertEqual(
             environment,
-            {
-                **owui_environment(rendered_inputs, engine=False, store=False),
-                "WEBUI_URL": f"http://127.0.0.1:{DRILL_PORT}",
-            },
+            owui_environment(
+                rendered_inputs, engine=False, store=False, webui_url=f"http://127.0.0.1:{DRILL_PORT}"
+            ),
         )
         self.assertEqual(
             json.loads(environment["DEFAULT_INTERFACE_SETTINGS"]),
@@ -1240,7 +1326,8 @@ class ComposeShape(unittest.TestCase):
         self.assertEqual(drill_frontend["secrets"], [*mounted, extra_secret])
 
     def test_drill_document_is_isolated_and_does_not_archive(self) -> None:
-        document = drill_compose_document(inputs(SECOND, no_gpu=True))
+        rendered_inputs = inputs(SECOND, no_gpu=True)
+        document = drill_compose_document(rendered_inputs)
         self.assertEqual(document["name"], DRILL_PROJECT)
         services = cast(Mapping[str, object], document["services"])
         postgres = cast(Mapping[str, object], services["postgres"])
@@ -1255,7 +1342,12 @@ class ComposeShape(unittest.TestCase):
         self.assertEqual(frontend["ports"], [f"127.0.0.1:{DRILL_PORT}:8080"])
         self.assertIn(f"{DRILL_ROOT}/openwebui:/app/backend/data", frontend_volumes)
         self.assertIn("/etc/gideon/ca.pem:/etc/gideon/ca.pem:ro", frontend_volumes)
-        self.assertEqual(frontend_environment["WEBUI_URL"], f"http://127.0.0.1:{DRILL_PORT}")
+        drill_url = f"http://127.0.0.1:{DRILL_PORT}"
+        self.assertEqual(frontend_environment["WEBUI_URL"], drill_url)
+        origin = frontend_environment["CORS_ALLOW_ORIGIN"]
+        self.assertEqual(origin, webui_origin(frontend_environment["WEBUI_URL"]))
+        self.assertEqual(origin, drill_url)
+        self.assertNotEqual(origin, owui_environment(rendered_inputs)["CORS_ALLOW_ORIGIN"])
         self.assertEqual(frontend_environment["ENABLE_OPENAI_API"], "false")
         self.assertNotIn("DEFAULT_MODELS", frontend_environment)
         self.assertNotIn("MODEL_ORDER_LIST", frontend_environment)

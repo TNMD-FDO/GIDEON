@@ -1009,32 +1009,56 @@ def list_live_model_ids(client: Client) -> tuple[str, ...]:
     return tuple(identifier for identifier, _ in _live_model_entries(client))
 
 
+def _surfaced_action_ids(actions: object) -> list[str] | None:
+    """Read the surfaced Action ids in sorted order, or None for a malformed list."""
+
+    if actions is None:
+        return []
+    if not isinstance(actions, list):
+        return None
+    ids: list[str] = []
+    for action in actions:
+        if not isinstance(action, Mapping) or not isinstance(identifier := action.get("id"), str):
+            return None
+        ids.append(identifier)
+    return sorted(ids)
+
+
 def _live_attachment_difference(
     desired: Mapping[str, object], live: Mapping[str, object]
 ) -> str | None:
-    """The live listing's entry disagreeing with the manifest's attachment key, or None.
+    """Name a live attachment field that differs from the manifest, or return None.
 
-    The listing carries the record under ``info`` with its ``meta``; turns
-    read the per-model Filter attachment from ``info.meta.filterIds``. Names
-    the field, never a value.
+    The attachment keys are under ``info.meta``. The frontend silently drops
+    an inactive Action or one that failed to load from the surfaced ``actions``
+    list even after its row syncs. This read catches that difference.
     """
 
     identifier = desired.get("id")
     label = identifier if isinstance(identifier, str) else "unknown"
     desired_meta = desired.get("meta")
-    wanted = desired_meta.get("filterIds") if isinstance(desired_meta, Mapping) else None
+    meta: Mapping[str, object] = desired_meta if isinstance(desired_meta, Mapping) else {}
     info = live.get("info")
     live_meta = info.get("meta") if isinstance(info, Mapping) else None
-    observed = live_meta.get("filterIds") if isinstance(live_meta, Mapping) else None
-    if (wanted or None) != (observed or None):
-        return f"model {label} live entry field meta.filterIds differs."
+    for key in ("filterIds", "actionIds"):
+        observed = live_meta.get(key) if isinstance(live_meta, Mapping) else None
+        if (meta.get(key) or None) != (observed or None):
+            return f"model {label} live entry field meta.{key} differs."
+
+    wanted_actions = meta.get("actionIds") or []
+    if (
+        not isinstance(wanted_actions, list)
+        or any(not isinstance(action_id, str) for action_id in wanted_actions)
+        or sorted(wanted_actions) != _surfaced_action_ids(live.get("actions"))
+    ):
+        return f"model {label} live entry field actions differs."
     return None
 
 
 def _refresh_live_models(client: Client, desired_by_id: Mapping[str, Mapping[str, object]]) -> None:
     """Read the live model listing so the frontend's cache holds the pushed records.
 
-    Every manifest model the listing shows is held to its attachment key; a
+    Every manifest model the listing shows is held to its attachments; a
     model the listing omits — General until its service's model listing
     answers — is verify's concern, not this read's.
     """

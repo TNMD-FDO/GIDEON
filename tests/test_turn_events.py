@@ -38,6 +38,7 @@ class TurnEvents(unittest.TestCase):
                 document="Fictitious chunk.\nSecond line.",
                 risk_state="caution", risk_parenthetical="(negative cite — check)",
                 badges=("persuasive", "unpublished"), bare_citation="Fictitious case",
+                treatment_panel={"heading": "Fictitious signals", "paragraphs": ["Fictitious first.", "Fictitious second."]},
                 payload=MappingProxyType({"doc_id": "fixture-doc", "section_type": "majority"}),
             ),
             b'event: passage\ndata: {"number":2,"chunk_id":"fixture-chunk","pool_rank":7,'
@@ -46,16 +47,18 @@ class TurnEvents(unittest.TestCase):
             b'"document":"Fictitious chunk.\\nSecond line.","risk_state":"caution",'
             b'"risk_parenthetical":"(negative cite \\u2014 check)",'
             b'"badges":["persuasive","unpublished"],"bare_citation":"Fictitious case",'
+            b'"treatment_panel":{"heading":"Fictitious signals","paragraphs":["Fictitious first.","Fictitious second."]},'
             b'"payload":{"doc_id":"fixture-doc","section_type":"majority"}}\n\n',
         )
 
-    def test_passage_encodes_missing_risk_and_citation_parts(self) -> None:
+    def test_passage_encodes_missing_risk_citation_parts_and_panel(self) -> None:
         self.assertEqual(
             events.passage(1, "fixture-chunk", 1, name="Fictitious party", citation="Fictitious opinion",
                            document="Fictitious text.", payload={}),
             b'event: passage\ndata: {"number":1,"chunk_id":"fixture-chunk","pool_rank":1,'
             b'"name":"Fictitious party","citation":"Fictitious opinion","document":"Fictitious text.",'
-            b'"risk_state":null,"risk_parenthetical":null,"badges":[],"bare_citation":"","payload":{}}\n\n',
+            b'"risk_state":null,"risk_parenthetical":null,"badges":[],"bare_citation":"",'
+            b'"treatment_panel":null,"payload":{}}\n\n',
         )
 
     def test_retrieve_phase_carries_the_retrieval_reply_and_line(self) -> None:
@@ -297,6 +300,7 @@ class TurnEventsDocument(unittest.TestCase):
                 1, "fixture-chunk", 1, name="Fictitious Quay [1]", citation=f"{bare_citation} {parenthetical} {badge_text} [1]",
                 risk_state="caution", risk_parenthetical=parenthetical,
                 badges=badge_keys, bare_citation=bare_citation,
+                treatment_panel={"heading": "Fictitious signals", "paragraphs": ["Fictitious treatment."]},
                 document="Fictitious record.", payload={"section_type": "majority"},
             ),
             ("`phase`", "`retrieve`"): events.phase("retrieve", {"pool": []}, line="Fictitious retrieval status."),
@@ -320,6 +324,10 @@ class TurnEventsDocument(unittest.TestCase):
                 self.assertEqual(kind, heading[0][1:-1])
                 body = json.loads(data.removeprefix(b"data: "))
                 self.assertEqual(self.table_keys(*heading), body.keys())
+                if kind == "passage":
+                    _, field_type, meaning = next(row for row in self.tables[heading] if row[0] == "`treatment_panel`")
+                    self.assertEqual(field_type, "Object or `null`")
+                    self.assertEqual(set(re.findall(r"`([^`]+)`", meaning)), body["treatment_panel"].keys())
                 if kind == "phase":
                     self.assertEqual(body["stage"], heading[1][1:-1])
                 if kind in {"text", "answer"}:

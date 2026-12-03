@@ -22,11 +22,14 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `risk_parenthetical` | String or `null` | The rendered treatment parenthetical. |
 | `badges` | Array of strings | The applicable badge keys in display order. The array can be empty. |
 | `bare_citation` | String | The full-form citation with any section label retained and the treatment parenthetical, badges, and passage marker omitted. |
-| `payload` | Object | Retrieval metadata for this passage. |
+| `treatment_panel` | Object or `null` | The panel's `heading` string and `paragraphs` array of strings in display order. |
+| `payload` | Object | Retrieval metadata for this passage. Passages from the same document share its `doc_id`. The `section_type` names the kind of section containing the passage. A frontend can group passages by these two fields. |
 
 The two risk fields are `null` together when there is no signal to display. When the fields are set, `citation` still includes the same parenthetical.
 
 The `citation` field still includes the displayed badges. The `bare_citation` field can be an empty string when the record supplies no case name, reporter citation, or docket number.
+
+The panel is `null` for frozen evidence, when treatment display is off, or when the generation has no recorded treatment or was built without pattern signals, since then no citing language was read. When the server reads treatment for an `unchecked` case, the passage carries a panel and both risk fields are `null`.
 
 ## Badges
 

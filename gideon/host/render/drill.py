@@ -122,10 +122,9 @@ def drill_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     del postgres["command"]
 
     open_webui = dict(OpenWebuiService().block(inputs, target))
-    open_webui["environment"] = {
-        **owui_environment(inputs, engine=False, store=False),
-        "WEBUI_URL": f"http://127.0.0.1:{DRILL_PORT}",
-    }
+    open_webui["environment"] = owui_environment(
+        inputs, engine=False, store=False, webui_url=f"http://127.0.0.1:{DRILL_PORT}"
+    )
     open_webui["volumes"] = [
         f"{DRILL_ROOT}/openwebui:/app/backend/data",
         "/etc/gideon/ca.pem:/etc/gideon/ca.pem:ro",

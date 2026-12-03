@@ -23,7 +23,7 @@ TYPED_BY: Final = ("row", "flag", "element", "line", "markup", "none")
 SECTION_READ_TYPES: Final = frozenset({"footnote", *NAMED_SECTIONS})
 _OPINIONS_SQL: Final = (
     "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, "
-    "reporter_cites, cluster_id, author FROM public.opinions WHERE doc_id = ANY(%s)"
+    "reporter_cites, cluster_id, author, en_banc FROM public.opinions WHERE doc_id = ANY(%s)"
 )
 _SECTIONS_SQL: Final = "SELECT section_id, label, typed_by FROM public.sections WHERE section_id = ANY(%s)"
 
@@ -41,6 +41,7 @@ class OpinionHeader:
     decided_date: date | None = field(repr=False)
     cluster_id: int
     author: str | None = field(repr=False)
+    en_banc: bool | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,9 +63,12 @@ class EvidenceRecord:
 def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, OpinionHeader]:
     headers: dict[str, OpinionHeader] = {}
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 10:
+        if not isinstance(row, tuple) or len(row) != 11:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-        doc_id, case_name, court_id, decided_date, approximate, docket, precedential, reporter_cites, cluster_id, author = row
+        (
+            doc_id, case_name, court_id, decided_date, approximate, docket,
+            precedential, reporter_cites, cluster_id, author, en_banc,
+        ) = row
         if not (
             isinstance(doc_id, str) and doc_id in requested and doc_id not in headers
             and (case_name is None or isinstance(case_name, str))
@@ -77,6 +81,7 @@ def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[st
             and all(isinstance(cite, str) and cite.strip() for cite in reporter_cites)
             and type(cluster_id) is int
             and (author is None or isinstance(author, str))
+            and (en_banc is None or isinstance(en_banc, bool))
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
         headers[doc_id] = OpinionHeader(
@@ -84,6 +89,7 @@ def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[st
             docket=docket, precedential=precedential, reporter_cites=tuple(reporter_cites),
             decided_date=None if approximate else decided_date, cluster_id=cluster_id,
             author=author if author and author.strip() else None,
+            en_banc=en_banc,
         )
     if headers.keys() != requested:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")

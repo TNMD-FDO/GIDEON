@@ -249,10 +249,9 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     open_webui["env_file"] = [
         {**entry, "path": "./open-webui/env"} for entry in open_webui_env_file
     ]
-    open_webui["environment"] = {
-        **owui_environment(inputs, search=False, directory=False),
-        "WEBUI_URL": CI_BASE_URL,
-    }
+    open_webui["environment"] = owui_environment(
+        inputs, search=False, directory=False, webui_url=CI_BASE_URL
+    )
     open_webui["volumes"] = [f"{CI_ROOT}/openwebui:/app/backend/data"]
     open_webui["ports"] = [f"127.0.0.1:{CI_PORT}:8080"]
 

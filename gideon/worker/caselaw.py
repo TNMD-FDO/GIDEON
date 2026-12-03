@@ -27,6 +27,7 @@ from . import (
     anchors,
     chunker,
     citations,
+    enbanc,
     fetch,
     opiniontext,
     sections,
@@ -60,7 +61,7 @@ _DOCKET_COLUMNS: Final = ("id", "docket_number", "court_id")
 _NAME_COLUMNS: Final = ("case_name", "case_name_full", "case_name_short")
 _CLUSTER_COLUMNS: Final = (
     "id", "date_filed", "date_filed_is_approximate", "precedential_status", "docket_id",
-    *_NAME_COLUMNS,
+    *_NAME_COLUMNS, "judges", "other_dates", "headmatter",
 )
 _CITATION_COLUMNS: Final = ("cluster_id", "volume", "reporter", "page")
 _OPINION_COLUMNS: Final = ("id", "cluster_id", "type", "per_curiam", "author_str", *opiniontext.TEXT_SOURCES)
@@ -76,7 +77,7 @@ PRESENT_SQL: Final = (
     "d.treatment_pattern_set AS treated_under, d.treated_pipeline, "
     "EXISTS (SELECT 1 FROM chunks WHERE doc_id = d.doc_id AND pipeline = %s) AS chunked, "
     "o.case_name IS NOT NULL AS named, o.per_curiam IS NOT NULL AS flagged, "
-    "o.author IS NOT NULL AS authored "
+    "o.author IS NOT NULL AS authored, o.en_banc IS NOT NULL AS en_banc_read "
     "FROM opinions AS o JOIN documents AS d ON d.doc_id = o.doc_id "
     "WHERE d.source = %s AND d.source_snapshot = %s AND o.court = %s"
 )
@@ -87,12 +88,13 @@ BEGIN_DOCUMENT_SQL: Final = (
 BEGIN_OPINION_SQL: Final = (
     "INSERT INTO opinions (opinion_id, doc_id, court, cluster_id, docket, decided_date, "
     "decided_date_is_approximate, precedential, precedential_raw, reporter_cites, "
-    "opinion_type, case_name, per_curiam, author) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "opinion_type, case_name, per_curiam, author, en_banc) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 NAME_SQL: Final = "UPDATE opinions SET case_name = %s WHERE doc_id = %s"
 FLAG_SQL: Final = "UPDATE opinions SET per_curiam = %s WHERE doc_id = %s"
 AUTHOR_SQL: Final = "UPDATE opinions SET author = %s WHERE doc_id = %s"
+EN_BANC_SQL: Final = "UPDATE opinions SET en_banc = %s WHERE doc_id = %s"
 RETRY_SQL: Final = "UPDATE documents SET attempts = attempts + 1 WHERE doc_id = %s"
 GIVE_BACK_SQL: Final = (
     "UPDATE documents SET attempts = GREATEST(attempts - 1, 0) WHERE doc_id = %s"
@@ -205,6 +207,7 @@ class PresentRow:
     named: bool
     flagged: bool
     authored: bool
+    en_banc_read: bool
 
     def treated_at(self, pipeline: str) -> bool:
         """Whether the current pattern set completed under this pipeline."""
@@ -243,6 +246,7 @@ class NewOpinion:
     case_name: str | None
     per_curiam: bool | None
     author: str | None = field(repr=False)
+    en_banc: bool | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,6 +299,9 @@ class IngestCounts:
     named: int
     flagged: int
     authored: int
+    en_banc_backfilled: int
+    en_banc_true: int
+    en_banc_by_rule: Mapping[enbanc.RuleName, int]
 
 
 class DocumentRecord(Protocol):
@@ -307,6 +314,7 @@ class DocumentRecord(Protocol):
     def write_name(self, doc_id: str, case_name: str) -> None: ...
     def write_flag(self, doc_id: str, per_curiam: bool) -> None: ...
     def write_author(self, doc_id: str, author: str) -> None: ...
+    def write_en_banc(self, doc_id: str, en_banc: bool) -> None: ...
     def retry(self, doc_id: str) -> None: ...
     def give_back(self, doc_id: str) -> None: ...
     def finish_ready(
@@ -466,11 +474,11 @@ class PsycopgRecord:
                 bool(sectioned), bool(anchored), bool(cited),
                 str(treated_under) if treated_under is not None else None,
                 str(treated_pipeline) if treated_pipeline is not None else None,
-                bool(chunked), bool(named), bool(flagged), bool(authored),
+                bool(chunked), bool(named), bool(flagged), bool(authored), bool(en_banc_read),
             )
             for opinion_id, doc_id, status, attempts, text_source, sha256,
             canonical_sha256, sectioned, anchored, cited, treated_under,
-            treated_pipeline, chunked, named, flagged, authored in rows
+            treated_pipeline, chunked, named, flagged, authored, en_banc_read in rows
         }
 
     def begin(self, document: NewDocument, opinion: NewOpinion) -> None:
@@ -486,7 +494,7 @@ class PsycopgRecord:
                 opinion.docket, opinion.decided_date, opinion.decided_date_is_approximate,
                 opinion.precedential, opinion.precedential_raw,
                 list(opinion.reporter_cites), opinion.opinion_type, opinion.case_name,
-                opinion.per_curiam, opinion.author,
+                opinion.per_curiam, opinion.author, opinion.en_banc,
             )),
         ))
 
@@ -504,6 +512,11 @@ class PsycopgRecord:
         """Commit the author for an already ready opinion."""
 
         self._run(((AUTHOR_SQL, (author, doc_id)),))
+
+    def write_en_banc(self, doc_id: str, en_banc: bool) -> None:
+        """Commit the cluster's en banc verdict for an existing opinion."""
+
+        self._run(((EN_BANC_SQL, (en_banc, doc_id)),))
 
     def retry(self, doc_id: str) -> None:
         """Count one more parse attempt for a processing document."""
@@ -629,6 +642,8 @@ class _Cluster:
     approximate: bool
     precedential_raw: str
     case_name: str
+    en_banc: bool
+    en_banc_rule: enbanc.RuleName | None
 
 
 @dataclass(slots=True)
@@ -656,8 +671,16 @@ class _Progress:
     named: int = 0
     flagged: int = 0
     authored: int = 0
+    en_banc_backfilled: int = 0
+    en_banc_true: int = 0
+    en_banc_by_rule: dict[enbanc.RuleName, int] = field(default_factory=dict)
     ambiguous: int = 0
     error: str = "-"
+
+    def count_en_banc(self, rule: enbanc.RuleName | None) -> None:
+        if rule is not None:
+            self.en_banc_true += 1
+            self.en_banc_by_rule[rule] = self.en_banc_by_rule.get(rule, 0) + 1
 
     def counts(self) -> IngestCounts:
         return IngestCounts(
@@ -665,6 +688,7 @@ class _Progress:
             self.retried, self.interrupted, self.sectioned, self.anchored,
             self.pgmap_checked, self.pgmap_disagreeing, self.cited,
             self.treated, self.signalled, self.chunked, self.named, self.flagged, self.authored,
+            self.en_banc_backfilled, self.en_banc_true, dict(self.en_banc_by_rule),
         )
 
 
@@ -673,13 +697,17 @@ def _log(progress: _Progress, action: str) -> None:
         "action=caselaw_%s job_id=%d label=%s court=%s seen=%d present=%d "
         "ready=%d failed=%d retried=%d interrupted=%d sectioned=%d anchored=%d "
         "pgmap_checked=%d pgmap_disagreeing=%d cited=%d treated=%d "
-        "signalled=%d chunked=%d named=%d flagged=%d authored=%d ambiguous=%d seconds=%.3f error=%s",
+        "signalled=%d chunked=%d named=%d flagged=%d authored=%d "
+        "en_banc_backfilled=%d en_banc_true=%d en_banc_by_rule=%s en_banc_rule=%d "
+        "ambiguous=%d seconds=%.3f error=%s",
         action, progress.job, progress.label, progress.court, progress.seen,
         progress.present, progress.ready, progress.failed, progress.retried,
         progress.interrupted, progress.sectioned, progress.anchored,
         progress.pgmap_checked, progress.pgmap_disagreeing, progress.cited,
         progress.treated, progress.signalled, progress.chunked, progress.named,
-        progress.flagged, progress.authored, progress.ambiguous,
+        progress.flagged, progress.authored, progress.en_banc_backfilled, progress.en_banc_true,
+        ",".join(f"{rule}={count}" for rule, count in sorted(progress.en_banc_by_rule.items())) or "-",
+        enbanc.EN_BANC_RULE, progress.ambiguous,
         max(0.0, progress.monotonic() - progress.started),
         progress.error,
     )
@@ -790,7 +818,7 @@ def _load_dockets(court_dir: Path, progress: _Progress) -> dict[int, _Docket]:
     return dockets
 
 
-def _load_clusters(court_dir: Path, progress: _Progress) -> dict[int, _Cluster]:
+def _load_clusters(court_dir: Path, court: str, level: str, progress: _Progress) -> dict[int, _Cluster]:
     clusters: dict[int, _Cluster] = {}
     table = "opinion-clusters"
     with _table_rows(court_dir, table, _CLUSTER_COLUMNS, progress) as (columns, rows):
@@ -805,11 +833,18 @@ def _load_clusters(court_dir: Path, progress: _Progress) -> dict[int, _Cluster]:
                 if parts:
                     case_name = " ".join(parts)
                     break
+            rule = None
+            if level == "circuit":
+                reading = enbanc.read_cluster(
+                    court, fields[columns["judges"]], fields[columns["other_dates"]],
+                    fields[columns["headmatter"]],
+                )
+                rule = enbanc.admitting_rule(court, reading)
             clusters[cluster_id] = _Cluster(
                 _positive_integer(fields[columns["docket_id"]], table),
                 _date(fields[columns["date_filed"]], table),
                 approximate == "t", fields[columns["precedential_status"]],
-                case_name,
+                case_name, rule is not None, rule,
             )
     return clusters
 
@@ -1162,6 +1197,12 @@ def _court_lock(path: Path) -> Iterator[None]:
         os.close(descriptor)
 
 
+def _backfill_en_banc(record: DocumentRecord, doc_id: str, cluster: _Cluster, progress: _Progress) -> None:
+    record.write_en_banc(doc_id, cluster.en_banc)
+    progress.en_banc_backfilled += 1
+    progress.count_en_banc(cluster.en_banc_rule)
+
+
 def ingest(
     snapshots_root: Path, work_root: Path, store_root: Path,
     label: str, snapshot: str, court: str, limit: int | None, job: int,
@@ -1203,7 +1244,7 @@ def ingest(
             failure_path.unlink(missing_ok=True)
             try:
                 dockets = _load_dockets(court_dir, progress)
-                clusters = _load_clusters(court_dir, progress)
+                clusters = _load_clusters(court_dir, court, geography[court].level, progress)
                 reporter_cites, cite_map, cluster_court = _load_cite_map(
                     whole, staged.courts, court, progress,
                 )
@@ -1232,9 +1273,6 @@ def ingest(
                         per_curiam = per_curiam_value == "t"
                         author = " ".join(fields[columns["author_str"]].split())
                         opinion_type = fields[columns["type"]]
-                        chosen = opiniontext.choose({
-                            name: fields[columns[name]] for name in opiniontext.TEXT_SOURCES
-                        })
                         previous = present.get(opinion_id)
                         if previous is not None and previous.status == "ready" and not previous.named:
                             cluster = clusters.get(cluster_id)
@@ -1248,6 +1286,11 @@ def ingest(
                         if previous is not None and previous.status == "ready" and not previous.authored:
                             record.write_author(previous.doc_id, author)
                             progress.authored += 1
+                        if previous is not None and previous.status == "ready" and not previous.en_banc_read:
+                            cluster = clusters.get(cluster_id)
+                            if cluster is None:
+                                raise CaselawFailure("stage-mismatch", table="opinions")
+                            _backfill_en_banc(record, previous.doc_id, cluster, progress)
                         if (previous is not None and previous.status == "ready"
                                 and not (previous.sectioned and previous.anchored
                                          and previous.cited and previous.treated_at(pipeline)
@@ -1271,12 +1314,22 @@ def ingest(
                             progress.failed += 1
                             progress.interrupted += 1
                             continue
+                        chosen = opiniontext.choose({
+                            name: fields[columns[name]] for name in opiniontext.TEXT_SOURCES
+                        })
                         active_doc: str | None = None
                         try:
                             if previous is not None:
+                                cluster = None
+                                if not previous.en_banc_read:
+                                    cluster = clusters.get(cluster_id)
+                                    if cluster is None:
+                                        raise CaselawFailure("stage-mismatch", table="opinions")
                                 record.retry(previous.doc_id)
                                 active_doc = previous.doc_id
                                 progress.retried += 1
+                                if cluster is not None:
+                                    _backfill_en_banc(record, active_doc, cluster, progress)
                             else:
                                 cluster = clusters.get(cluster_id)
                                 docket = dockets.get(cluster.docket_id) if cluster else None
@@ -1295,9 +1348,11 @@ def ingest(
                                         cluster.precedential_raw,
                                         tuple(reporter_cites.get(cluster_id, ())),
                                         opinion_type, cluster.case_name, per_curiam, author=author,
+                                        en_banc=cluster.en_banc,
                                     ),
                                 )
                                 active_doc = doc_id
+                                progress.count_en_banc(cluster.en_banc_rule)
                             _parse_opinion(
                                 record, host, store_root, active_doc, chosen,
                                 opinion_type, per_curiam, progress, clock,

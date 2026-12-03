@@ -121,6 +121,7 @@ from gideon.host.render.owui import (
     GENERAL_MODEL_ID,
     owui_environment,
     owui_secret_names,
+    webui_origin,
 )
 from gideon.host.render.qdrant import (
     QDRANT_SERVICE_NAME,
@@ -305,12 +306,15 @@ class Compose(unittest.TestCase):
             frontend["env_file"],
             [{**entry, "path": "./open-webui/env"} for entry in definition_env_file],
         )
-        expected_environment = {
-            **owui_environment(render_inputs, search=False, directory=False),
-            "WEBUI_URL": CI_BASE_URL,
-        }
+        expected_environment = owui_environment(
+            render_inputs, search=False, directory=False, webui_url=CI_BASE_URL
+        )
         self.assertEqual(frontend["environment"], expected_environment)
         environment = mapping(frontend["environment"])
+        origin = environment["CORS_ALLOW_ORIGIN"]
+        self.assertEqual(origin, webui_origin(str(environment["WEBUI_URL"])))
+        self.assertEqual(origin, CI_BASE_URL)
+        self.assertNotEqual(origin, owui_environment(render_inputs)["CORS_ALLOW_ORIGIN"])
         self.assertEqual(
             json.loads(str(environment["DEFAULT_INTERFACE_SETTINGS"])),
             {"richTextInput": False},

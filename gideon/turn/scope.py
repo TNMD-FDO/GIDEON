@@ -189,20 +189,23 @@ class CourtFile:
 
         return self._citation_forms.get(court_id)
 
-    def _pinned_courts(self, lockfiles: Iterable[str]) -> set[str]:
+    def pinned_corpus(self, lockfiles: Iterable[str]) -> tuple[set[str], set[str]]:
+        """Return the pinned labels' court ids and case-law snapshot dates."""
+
         installed: set[str] = set()
+        dates: set[str] = set()
         for label in lockfiles:
             lockfile = self._lockfiles.get(label)
             if lockfile is None:
                 raise LockfileOutsideRelease("pinned lockfile is absent from the court file")
             installed.update(lockfile.courts)
-        return installed
+            dates.add(lockfile.case_law_date)
+        return installed, dates
 
     def searched_corpus(self, lockfiles: Iterable[str], scope: StatedScope | None) -> SearchedCorpus:
         """Read the searched courts and the earliest date across the pinned labels."""
 
-        labels = tuple(lockfiles)
-        installed = self._pinned_courts(labels)
+        installed, dates = self.pinned_corpus(lockfiles)
         if scope is not None:
             installed.intersection_update(scope.courts)
         courts = sorted(
@@ -211,7 +214,7 @@ class CourtFile:
         )
         return SearchedCorpus(
             tuple(court.name for court in courts),
-            min(self._lockfiles[label].case_law_date for label in labels),
+            min(dates),
         )
 
     def match(self, message: str, objects: Sequence[_ExactSpan]) -> tuple[NamedCourt, ...]:
@@ -249,7 +252,7 @@ class CourtFile:
 
         if not named:
             return None
-        installed = self._pinned_courts(lockfiles)
+        installed, _ = self.pinned_corpus(lockfiles)
 
         named_ids = {match.court for match in named}
         circuits = {court_id for court_id in named_ids if self._courts[court_id].level == "circuit"}

@@ -1,5 +1,5 @@
 {
-  "citation_format": 4,
+  "citation_format": 5,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -33,6 +33,14 @@
       "mention": {"state": "pinned", "cause": null, "basis": "quotation", "pages": "398"},
       "short": true,
       "expected": "Burris, 912 F.3d at 398 [3]"
+    },
+    "full opinion marked false for en banc": {
+      "hit": {"en_banc": false},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "full opinion with unread en banc status": {
+      "hit": {"en_banc": null},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
     },
     "named dissent with a pincite and persuasive badge": {
       "hit": {

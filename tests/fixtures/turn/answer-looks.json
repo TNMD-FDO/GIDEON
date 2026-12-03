@@ -1,0 +1,1641 @@
+{
+  "cited": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-chunk-1",
+        "pool_rank": 1,
+        "name": "Fictitious Lantern [1]",
+        "citation": "Fictitious Lantern, folio 3 [1]",
+        "document": "Fictitious passage 1.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Lantern, folio 3",
+        "payload": {
+          "doc_id": "fictitious-lantern",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-chunk-2",
+        "pool_rank": 2,
+        "name": "Fictitious Lantern [2]",
+        "citation": "Fictitious Lantern, folio 3 [2]",
+        "document": "Fictitious passage 2.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Lantern, folio 3",
+        "payload": {
+          "doc_id": "fictitious-lantern",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 3,
+        "chunk_id": "fictitious-chunk-3",
+        "pool_rank": 3,
+        "name": "Fictitious Quay Dock [3]",
+        "citation": "Fictitious Quay Dock [3]",
+        "document": "Fictitious passage 3.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [
+          "persuasive",
+          "unpublished"
+        ],
+        "bare_citation": "Fictitious Quay Dock",
+        "payload": {
+          "doc_id": "fictitious-quay",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 4,
+        "chunk_id": "fictitious-chunk-4",
+        "pool_rank": 4,
+        "name": "Fictitious Echo [4]",
+        "citation": "Fictitious Echo, folio 9 [4]",
+        "document": "Fictitious passage 4.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [
+          "unknown"
+        ],
+        "bare_citation": "",
+        "payload": {
+          "doc_id": "fictitious-echo",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 5,
+        "chunk_id": "fictitious-ledger-chunk-5",
+        "pool_rank": 5,
+        "name": "Fictitious Ledger [5]",
+        "citation": "Fictitious Ledger, fictitious folio 3 (negative cite: Fictitious Orchard — check) [5]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": "caution",
+        "risk_parenthetical": "(negative cite: Fictitious Orchard — check)",
+        "badges": [],
+        "bare_citation": "Fictitious Ledger, fictitious folio 3",
+        "payload": {
+          "doc_id": "fictitious-ledger",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 6,
+        "chunk_id": "fictitious-bell-chunk-6",
+        "pool_rank": 6,
+        "name": "Fictitious Bell [6]",
+        "citation": "Fictitious Bell, fictitious folio 3 (overruled in part — see Fictitious Grove) [6]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": "negative",
+        "risk_parenthetical": "(overruled in part — see Fictitious Grove)",
+        "badges": [],
+        "bare_citation": "Fictitious Bell, fictitious folio 3",
+        "payload": {
+          "doc_id": "fictitious-bell",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 7,
+        "chunk_id": "fictitious-ferry-chunk-7",
+        "pool_rank": 7,
+        "name": "Fictitious Ferry [7]",
+        "citation": "Fictitious Ferry, fictitious folio 3 (overruled — see Fictitious Bluff) [7]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": "negative",
+        "risk_parenthetical": "(overruled — see Fictitious Bluff)",
+        "badges": [],
+        "bare_citation": "Fictitious Ferry, fictitious folio 3",
+        "payload": {
+          "doc_id": "fictitious-ferry",
+          "section_type": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious lantern hung above the dock. The ledger calls it “amber glass”.\n\n",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 43,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 42,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Lantern, folio 3 (page unavailable) [1]",
+                "form": "full",
+                "bare_text": "Fictitious Lantern, folio 3",
+                "unpinciteable_line": "(page unavailable)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 44,
+            "end": 78,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 77,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Lantern [2]",
+                "form": "short",
+                "bare_text": "Fictitious Lantern",
+                "unpinciteable_line": null
+              },
+              {
+                "offset": 77,
+                "passage": 1,
+                "before": "; ",
+                "text": "Fictitious Lantern [1]",
+                "form": "short",
+                "bare_text": "Fictitious Lantern",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [
+              {
+                "start": 64,
+                "end": 77,
+                "whole": false
+              }
+            ],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": "The fictitious ledger and dock log agree. The dock log records a bell.\n\n",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 41,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 40,
+                "passage": 3,
+                "before": " ",
+                "text": "Fictitious Quay | Dock, page 5 [3]",
+                "form": "full",
+                "bare_text": "Fictitious Quay | Dock, page 5",
+                "unpinciteable_line": null
+              },
+              {
+                "offset": 40,
+                "passage": 1,
+                "before": "; ",
+                "text": "Fictitious Lantern [1]",
+                "form": "short",
+                "bare_text": "Fictitious Lantern",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 42,
+            "end": 70,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 69,
+                "passage": 3,
+                "before": " ",
+                "text": "Fictitious Quay Dock [3]",
+                "form": "short",
+                "bare_text": "Fictitious Quay Dock",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": "The timing may matter. You described a blue hat. The fictitious echo log names the pier.\n\n",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 22,
+            "kind": "analysis",
+            "shown": "sentence",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 23,
+            "end": 48,
+            "kind": "user_fact",
+            "shown": "sentence",
+            "details": [
+              [
+                37,
+                47
+              ]
+            ],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 49,
+            "end": 88,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 87,
+                "passage": 4,
+                "before": " ",
+                "text": "Fictitious Echo [4]",
+                "form": "short",
+                "bare_text": "Fictitious Echo",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": "The fictitious keeper wrote: “The dock reopened.” “The gate stayed shut.”. The keeper wrote “The fictitious pier opened.” and “The lantern stayed lit”. “The watch changed.” was the fictitious heading.\n\n",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 49,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 49,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Lantern [1]",
+                "form": "short",
+                "bare_text": "Fictitious Lantern, folio 3",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [
+              {
+                "start": 29,
+                "end": 49,
+                "whole": true
+              }
+            ],
+            "reason": null
+          },
+          {
+            "start": 50,
+            "end": 74,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 73,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Lantern [1]",
+                "form": "short",
+                "bare_text": "Fictitious Lantern, folio 3",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [
+              {
+                "start": 50,
+                "end": 73,
+                "whole": true
+              }
+            ],
+            "reason": null
+          },
+          {
+            "start": 75,
+            "end": 151,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 150,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Lantern [1]",
+                "form": "short",
+                "bare_text": "Fictitious Lantern, folio 3",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [
+              {
+                "start": 92,
+                "end": 121,
+                "whole": true
+              },
+              {
+                "start": 126,
+                "end": 150,
+                "whole": false
+              }
+            ],
+            "reason": null
+          },
+          {
+            "start": 152,
+            "end": 200,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 199,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Lantern [1]",
+                "form": "short",
+                "bare_text": "Fictitious Lantern, folio 3",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [
+              {
+                "start": 152,
+                "end": 172,
+                "whole": true
+              }
+            ],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": "[A sentence has been removed. Legal could not confirm it against the passages it found.] [A sentence has been removed. Legal could not confirm it against the passages it found.]\n\n[A sentence has been removed. Legal could not confirm it against the passages it found.]\n\n",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 88,
+            "kind": "source_claim",
+            "shown": "removed",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": "source_not_found"
+          },
+          {
+            "start": 89,
+            "end": 177,
+            "kind": "source_claim",
+            "shown": "removed",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": "source_not_found"
+          },
+          {
+            "start": 179,
+            "end": 267,
+            "kind": "source_claim",
+            "shown": "removed",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": "source_not_found"
+          }
+        ]
+      },
+      {
+        "text": "The fictitious dock ledger, bell list, and ferry log describe the same hour.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 76,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 75,
+                "passage": 5,
+                "before": " ",
+                "text": "Fictitious Ledger, fictitious folio 3 (negative cite: Fictitious Orchard — check) [5]",
+                "form": "full",
+                "bare_text": "Fictitious Ledger, fictitious folio 3",
+                "unpinciteable_line": null
+              },
+              {
+                "offset": 75,
+                "passage": 6,
+                "before": "; ",
+                "text": "Fictitious Bell, fictitious folio 3 (overruled in part — see Fictitious Grove) [6]",
+                "form": "full",
+                "bare_text": "Fictitious Bell, fictitious folio 3",
+                "unpinciteable_line": null
+              },
+              {
+                "offset": 75,
+                "passage": 7,
+                "before": "; ",
+                "text": "Fictitious Ferry, fictitious folio 3 (overruled — see Fictitious Bluff) [7]",
+                "form": "full",
+                "bare_text": "Fictitious Ferry, fictitious folio 3",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious lantern hung above the dock. The ledger calls it “amber glass”.\n\nThe fictitious ledger and dock log agree. The dock log records a bell.\n\nThe timing may matter. You described a blue hat. The fictitious echo log names the pier.\n\nThe fictitious keeper wrote: “The dock reopened.” “The gate stayed shut.”. The keeper wrote “The fictitious pier opened.” and “The lantern stayed lit”. “The watch changed.” was the fictitious heading.\n\n[A sentence has been removed. Legal could not confirm it against the passages it found.] [A sentence has been removed. Legal could not confirm it against the passages it found.]\n\n[A sentence has been removed. Legal could not confirm it against the passages it found.]\n\nThe fictitious dock ledger, bell list, and ferry log describe the same hour.",
+      "end": "complete",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 43,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 42,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Lantern, folio 3 (page unavailable) [1]",
+              "form": "full",
+              "bare_text": "Fictitious Lantern, folio 3",
+              "unpinciteable_line": "(page unavailable)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 44,
+          "end": 78,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 77,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Lantern [2]",
+              "form": "short",
+              "bare_text": "Fictitious Lantern",
+              "unpinciteable_line": null
+            },
+            {
+              "offset": 77,
+              "passage": 1,
+              "before": "; ",
+              "text": "Fictitious Lantern [1]",
+              "form": "short",
+              "bare_text": "Fictitious Lantern",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [
+            {
+              "start": 64,
+              "end": 77,
+              "whole": false
+            }
+          ],
+          "reason": null
+        },
+        {
+          "start": 80,
+          "end": 121,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 120,
+              "passage": 3,
+              "before": " ",
+              "text": "Fictitious Quay | Dock, page 5 [3]",
+              "form": "full",
+              "bare_text": "Fictitious Quay | Dock, page 5",
+              "unpinciteable_line": null
+            },
+            {
+              "offset": 120,
+              "passage": 1,
+              "before": "; ",
+              "text": "Fictitious Lantern [1]",
+              "form": "short",
+              "bare_text": "Fictitious Lantern",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 122,
+          "end": 150,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 149,
+              "passage": 3,
+              "before": " ",
+              "text": "Fictitious Quay Dock [3]",
+              "form": "short",
+              "bare_text": "Fictitious Quay Dock",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 152,
+          "end": 174,
+          "kind": "analysis",
+          "shown": "sentence",
+          "details": [],
+          "citations": [],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 175,
+          "end": 200,
+          "kind": "user_fact",
+          "shown": "sentence",
+          "details": [
+            [
+              189,
+              199
+            ]
+          ],
+          "citations": [],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 201,
+          "end": 240,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 239,
+              "passage": 4,
+              "before": " ",
+              "text": "Fictitious Echo [4]",
+              "form": "short",
+              "bare_text": "Fictitious Echo",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 242,
+          "end": 291,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 291,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Lantern [1]",
+              "form": "short",
+              "bare_text": "Fictitious Lantern, folio 3",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [
+            {
+              "start": 271,
+              "end": 291,
+              "whole": true
+            }
+          ],
+          "reason": null
+        },
+        {
+          "start": 292,
+          "end": 316,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 315,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Lantern [1]",
+              "form": "short",
+              "bare_text": "Fictitious Lantern, folio 3",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [
+            {
+              "start": 292,
+              "end": 315,
+              "whole": true
+            }
+          ],
+          "reason": null
+        },
+        {
+          "start": 317,
+          "end": 393,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 392,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Lantern [1]",
+              "form": "short",
+              "bare_text": "Fictitious Lantern, folio 3",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [
+            {
+              "start": 334,
+              "end": 363,
+              "whole": true
+            },
+            {
+              "start": 368,
+              "end": 392,
+              "whole": false
+            }
+          ],
+          "reason": null
+        },
+        {
+          "start": 394,
+          "end": 442,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 441,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Lantern [1]",
+              "form": "short",
+              "bare_text": "Fictitious Lantern, folio 3",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [
+            {
+              "start": 394,
+              "end": 414,
+              "whole": true
+            }
+          ],
+          "reason": null
+        },
+        {
+          "start": 444,
+          "end": 532,
+          "kind": "source_claim",
+          "shown": "removed",
+          "details": [],
+          "citations": [],
+          "quotations": [],
+          "reason": "source_not_found"
+        },
+        {
+          "start": 533,
+          "end": 621,
+          "kind": "source_claim",
+          "shown": "removed",
+          "details": [],
+          "citations": [],
+          "quotations": [],
+          "reason": "source_not_found"
+        },
+        {
+          "start": 623,
+          "end": 711,
+          "kind": "source_claim",
+          "shown": "removed",
+          "details": [],
+          "citations": [],
+          "quotations": [],
+          "reason": "source_not_found"
+        },
+        {
+          "start": 713,
+          "end": 789,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 788,
+              "passage": 5,
+              "before": " ",
+              "text": "Fictitious Ledger, fictitious folio 3 (negative cite: Fictitious Orchard — check) [5]",
+              "form": "full",
+              "bare_text": "Fictitious Ledger, fictitious folio 3",
+              "unpinciteable_line": null
+            },
+            {
+              "offset": 788,
+              "passage": 6,
+              "before": "; ",
+              "text": "Fictitious Bell, fictitious folio 3 (overruled in part — see Fictitious Grove) [6]",
+              "form": "full",
+              "bare_text": "Fictitious Bell, fictitious folio 3",
+              "unpinciteable_line": null
+            },
+            {
+              "offset": 788,
+              "passage": 7,
+              "before": "; ",
+              "text": "Fictitious Ferry, fictitious folio 3 (overruled — see Fictitious Bluff) [7]",
+              "form": "full",
+              "bare_text": "Fictitious Ferry, fictitious folio 3",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": [
+        {
+          "kind": "removals",
+          "text": "Three fictitious sentences were removed because their sources could not be found.",
+          "reasons": [
+            {
+              "reason": "source_not_found",
+              "count": 3
+            }
+          ]
+        },
+        {
+          "kind": "reach",
+          "text": "The fictitious search covered the pier logs."
+        },
+        {
+          "kind": "footer",
+          "text": "The fictitious records describe the dock only."
+        }
+      ]
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious lantern hung above the dock Fictitious Lantern, folio 3 (page unavailable) [1]. The ledger calls it “amber glass” Fictitious Lantern [2]; Fictitious Lantern [1].\n\n",
+        "The fictitious ledger and dock log agree Fictitious Quay | Dock, page 5 [3]; Fictitious Lantern [1]. The dock log records a bell Fictitious Quay Dock [3].\n\n",
+        "[analysis] The timing may matter. [analysis] You described <u>a blue hat</u>. The fictitious echo log names the pier Fictitious Echo [4].\n\n",
+        "The fictitious keeper wrote: “The dock reopened.” Fictitious Lantern [1] “The gate stayed shut.” Fictitious Lantern [1]. The keeper wrote “The fictitious pier opened.” and “The lantern stayed lit” Fictitious Lantern [1]. “The watch changed.” was the fictitious heading Fictitious Lantern [1].\n\n",
+        "[A sentence has been removed. Legal could not confirm it against the passages it found.] [A sentence has been removed. Legal could not confirm it against the passages it found.]\n\n[A sentence has been removed. Legal could not confirm it against the passages it found.]\n\n",
+        "The fictitious dock ledger, bell list, and ferry log describe the same hour Fictitious Ledger, fictitious folio 3 (negative cite: Fictitious Orchard — check) [5]; Fictitious Bell, fictitious folio 3 (overruled in part — see Fictitious Grove) [6]; Fictitious Ferry, fictitious folio 3 (overruled — see Fictitious Bluff) [7]."
+      ],
+      "stored": "The fictitious lantern hung above the dock Fictitious Lantern, folio 3 (page unavailable) [1]. The ledger calls it “amber glass” Fictitious Lantern [2]; Fictitious Lantern [1].\n\nThe fictitious ledger and dock log agree Fictitious Quay | Dock, page 5 [3]; Fictitious Lantern [1]. The dock log records a bell Fictitious Quay Dock [3].\n\n[analysis] The timing may matter. [analysis] You described <u>a blue hat</u>. The fictitious echo log names the pier Fictitious Echo [4].\n\nThe fictitious keeper wrote: “The dock reopened.” Fictitious Lantern [1] “The gate stayed shut.” Fictitious Lantern [1]. The keeper wrote “The fictitious pier opened.” and “The lantern stayed lit” Fictitious Lantern [1]. “The watch changed.” was the fictitious heading Fictitious Lantern [1].\n\n[A sentence has been removed. Legal could not confirm it against the passages it found.] [A sentence has been removed. Legal could not confirm it against the passages it found.]\n\n[A sentence has been removed. Legal could not confirm it against the passages it found.]\n\nThe fictitious dock ledger, bell list, and ferry log describe the same hour Fictitious Ledger, fictitious folio 3 (negative cite: Fictitious Orchard — check) [5]; Fictitious Bell, fictitious folio 3 (overruled in part — see Fictitious Grove) [6]; Fictitious Ferry, fictitious folio 3 (overruled — see Fictitious Bluff) [7].\n\nThe fictitious search covered the pier logs.\n\nThe fictitious records describe the dock only.",
+      "history": "The fictitious lantern hung above the dock Fictitious Lantern, folio 3 (page unavailable) [1]. The ledger calls it “amber glass” Fictitious Lantern [2]; Fictitious Lantern [1].\n\nThe fictitious ledger and dock log agree Fictitious Quay | Dock, page 5 [3]; Fictitious Lantern [1]. The dock log records a bell Fictitious Quay Dock [3].\n\n[analysis] The timing may matter. [analysis] You described a blue hat. The fictitious echo log names the pier Fictitious Echo [4].\n\nThe fictitious keeper wrote: “The dock reopened.” Fictitious Lantern [1] “The gate stayed shut.” Fictitious Lantern [1]. The keeper wrote “The fictitious pier opened.” and “The lantern stayed lit” Fictitious Lantern [1]. “The watch changed.” was the fictitious heading Fictitious Lantern [1].\n\n[A sentence has been removed. Legal could not confirm it against the passages it found.] [A sentence has been removed. Legal could not confirm it against the passages it found.]\n\n[A sentence has been removed. Legal could not confirm it against the passages it found.]\n\nThe fictitious dock ledger, bell list, and ferry log describe the same hour Fictitious Ledger, fictitious folio 3 (negative cite: Fictitious Orchard — check) [5]; Fictitious Bell, fictitious folio 3 (overruled in part — see Fictitious Grove) [6]; Fictitious Ferry, fictitious folio 3 (overruled — see Fictitious Bluff) [7].\n\nThe fictitious search covered the pier logs.\n\nThe fictitious records describe the dock only."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Lantern\"}\nThe fictitious lantern hung above the dock.[1] The ledger calls it “amber glass”.[2] [1]\n:::\n\n",
+        ":::source{subject=\"Fictitious Quay Dock; Fictitious Lantern\"}\nThe fictitious ledger and dock log agree.[3] [1]\n:::\n\n:::source{subject=\"Fictitious Quay Dock\"}\nThe dock log records a bell.[3]\n:::\n\n",
+        "The timing may matter. You described <u>a blue hat</u>.\n\n:::source{subject=\"Fictitious Echo\"}\nThe fictitious echo log names the pier.[4]\n:::\n\n",
+        ":::source{subject=\"Fictitious Lantern\"}\nThe fictitious keeper wrote:[1]\n\n> The dock reopened.\n\n> The gate stayed shut.\n\n[1]\n\nThe keeper wrote[1]\n\n> The fictitious pier opened.\n\nand “The lantern stayed lit”.\n\n> The watch changed.\n\nwas the fictitious heading.[1]\n:::\n\n",
+        "[2 sentences removed]\n\n[1 sentence removed]\n\n",
+        ":::source{subject=\"Fictitious Ledger; Fictitious Bell; Fictitious Ferry\"}\nThe fictitious dock ledger, bell list, and ferry log describe the same hour.[5] [6] [7]\n:::\n\n> [!CAUTION]\n> Fictitious Bell: treatment signal (overruled in part — see Fictitious Grove).\n>\n> Fictitious Ferry: treatment signal (overruled — see Fictitious Bluff).\n\n> [!WARNING]\n> Fictitious Ledger: treatment signal (negative cite: Fictitious Orchard — check)."
+      ],
+      "stored": ":::source{subject=\"Fictitious Lantern\"}\nThe fictitious lantern hung above the dock.[1] The ledger calls it “amber glass”.[2] [1]\n:::\n\n:::source{subject=\"Fictitious Quay Dock; Fictitious Lantern\"}\nThe fictitious ledger and dock log agree.[3] [1]\n:::\n\n:::source{subject=\"Fictitious Quay Dock\"}\nThe dock log records a bell.[3]\n:::\n\nThe timing may matter. You described <u>a blue hat</u>.\n\n:::source{subject=\"Fictitious Echo\"}\nThe fictitious echo log names the pier.[4]\n:::\n\n:::source{subject=\"Fictitious Lantern\"}\nThe fictitious keeper wrote:[1]\n\n> The dock reopened.\n\n> The gate stayed shut.\n\n[1]\n\nThe keeper wrote[1]\n\n> The fictitious pier opened.\n\nand “The lantern stayed lit”.\n\n> The watch changed.\n\nwas the fictitious heading.[1]\n:::\n\n[2 sentences removed]\n\n[1 sentence removed]\n\n:::source{subject=\"Fictitious Ledger; Fictitious Bell; Fictitious Ferry\"}\nThe fictitious dock ledger, bell list, and ferry log describe the same hour.[5] [6] [7]\n:::\n\n> [!CAUTION]\n> Fictitious Bell: treatment signal (overruled in part — see Fictitious Grove).\n>\n> Fictitious Ferry: treatment signal (overruled — see Fictitious Bluff).\n\n> [!WARNING]\n> Fictitious Ledger: treatment signal (negative cite: Fictitious Orchard — check).\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Lantern, folio 3 | Published, no pincite |\n| [2] | Fictitious Lantern, folio 3 | Published |\n| [3] | Fictitious Quay \\| Dock, page 5 | Unpublished, persuasive |\n| [4] | Fictitious Echo | Publication status unknown |\n| [5] | Fictitious Ledger, fictitious folio 3 | Published |\n| [6] | Fictitious Bell, fictitious folio 3 | Published |\n| [7] | Fictitious Ferry, fictitious folio 3 | Published |\n\n> [!NOTE]\n> Three fictitious sentences were removed because their sources could not be found.\n>\n> The fictitious search covered the pier logs.\n\n> [!IMPORTANT]\n> The fictitious records describe the dock only.",
+      "history": "Fictitious Lantern. The fictitious lantern hung above the dock.[1] The ledger calls it “amber glass”.[2] [1]\n\nFictitious Quay Dock; Fictitious Lantern. The fictitious ledger and dock log agree.[3] [1]\n\nFictitious Quay Dock. The dock log records a bell.[3]\n\nThe timing may matter. You described a blue hat.\n\nFictitious Echo. The fictitious echo log names the pier.[4]\n\nFictitious Lantern. The fictitious keeper wrote:[1] “The dock reopened.” “The gate stayed shut.” [1] The keeper wrote[1] “The fictitious pier opened.” and “The lantern stayed lit”. “The watch changed.” was the fictitious heading.[1]\n\nFictitious Ledger; Fictitious Bell; Fictitious Ferry. The fictitious dock ledger, bell list, and ferry log describe the same hour.[5] [6] [7]\n"
+    }
+  },
+  "same-name": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-twin-west-chunk-1",
+        "pool_rank": 1,
+        "name": "Fictitious Twin [1]",
+        "citation": "Fictitious western folio (overruled in part — see Fictitious Grove) [1]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": "negative",
+        "risk_parenthetical": "(overruled in part — see Fictitious Grove)",
+        "badges": [],
+        "bare_citation": "Fictitious western folio",
+        "payload": {
+          "doc_id": "fictitious-twin-west",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-twin-east-chunk-2",
+        "pool_rank": 2,
+        "name": "Fictitious Twin [2]",
+        "citation": "Fictitious eastern folio (negative cite: Fictitious Orchard — check) [2]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": "caution",
+        "risk_parenthetical": "(negative cite: Fictitious Orchard — check)",
+        "badges": [],
+        "bare_citation": "Fictitious eastern folio",
+        "payload": {
+          "doc_id": "fictitious-twin-east",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 3,
+        "chunk_id": "fictitious-marker-chunk-3",
+        "pool_rank": 3,
+        "name": "Fictitious Marker [3]",
+        "citation": "Fictitious ruling folio [3]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious ruling folio",
+        "payload": {
+          "doc_id": "fictitious-marker",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 4,
+        "chunk_id": "fictitious-marker-chunk-4",
+        "pool_rank": 4,
+        "name": "Fictitious Marker [4]",
+        "citation": "Fictitious dissent folio [4]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious dissent folio",
+        "payload": {
+          "doc_id": "fictitious-marker",
+          "section_type": "dissent"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The western fictitious entry names the gate. The eastern fictitious entry names the pier.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 44,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 43,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious western folio (overruled in part — see Fictitious Grove) [1]",
+                "form": "full",
+                "bare_text": "Fictitious western folio",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 45,
+            "end": 89,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 88,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious eastern folio (negative cite: Fictitious Orchard — check) [2]",
+                "form": "full",
+                "bare_text": "Fictitious eastern folio",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " Both fictitious entries list a bell. The fictitious majority mentions the dock. The fictitious dissent describes the ferry.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 37,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 36,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Twin [1]",
+                "form": "short",
+                "bare_text": "Fictitious western folio",
+                "unpinciteable_line": null
+              },
+              {
+                "offset": 36,
+                "passage": 2,
+                "before": "; ",
+                "text": "Fictitious Twin [2]",
+                "form": "short",
+                "bare_text": "Fictitious eastern folio",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 38,
+            "end": 80,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 79,
+                "passage": 3,
+                "before": " ",
+                "text": "Fictitious ruling folio [3]",
+                "form": "full",
+                "bare_text": "Fictitious ruling folio",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 81,
+            "end": 124,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 123,
+                "passage": 4,
+                "before": " ",
+                "text": "Fictitious dissent folio [4]",
+                "form": "full",
+                "bare_text": "Fictitious dissent folio",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The western fictitious entry names the gate. The eastern fictitious entry names the pier. Both fictitious entries list a bell. The fictitious majority mentions the dock. The fictitious dissent describes the ferry.",
+      "end": "complete",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 44,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 43,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious western folio (overruled in part — see Fictitious Grove) [1]",
+              "form": "full",
+              "bare_text": "Fictitious western folio",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 45,
+          "end": 89,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 88,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious eastern folio (negative cite: Fictitious Orchard — check) [2]",
+              "form": "full",
+              "bare_text": "Fictitious eastern folio",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 90,
+          "end": 126,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 125,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Twin [1]",
+              "form": "short",
+              "bare_text": "Fictitious western folio",
+              "unpinciteable_line": null
+            },
+            {
+              "offset": 125,
+              "passage": 2,
+              "before": "; ",
+              "text": "Fictitious Twin [2]",
+              "form": "short",
+              "bare_text": "Fictitious eastern folio",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 127,
+          "end": 169,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 168,
+              "passage": 3,
+              "before": " ",
+              "text": "Fictitious ruling folio [3]",
+              "form": "full",
+              "bare_text": "Fictitious ruling folio",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 170,
+          "end": 213,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 212,
+              "passage": 4,
+              "before": " ",
+              "text": "Fictitious dissent folio [4]",
+              "form": "full",
+              "bare_text": "Fictitious dissent folio",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The western fictitious entry names the gate Fictitious western folio (overruled in part — see Fictitious Grove) [1]. The eastern fictitious entry names the pier Fictitious eastern folio (negative cite: Fictitious Orchard — check) [2].",
+        " Both fictitious entries list a bell Fictitious Twin [1]; Fictitious Twin [2]. The fictitious majority mentions the dock Fictitious ruling folio [3]. The fictitious dissent describes the ferry Fictitious dissent folio [4]."
+      ],
+      "stored": "The western fictitious entry names the gate Fictitious western folio (overruled in part — see Fictitious Grove) [1]. The eastern fictitious entry names the pier Fictitious eastern folio (negative cite: Fictitious Orchard — check) [2]. Both fictitious entries list a bell Fictitious Twin [1]; Fictitious Twin [2]. The fictitious majority mentions the dock Fictitious ruling folio [3]. The fictitious dissent describes the ferry Fictitious dissent folio [4].",
+      "history": "The western fictitious entry names the gate Fictitious western folio (overruled in part — see Fictitious Grove) [1]. The eastern fictitious entry names the pier Fictitious eastern folio (negative cite: Fictitious Orchard — check) [2]. Both fictitious entries list a bell Fictitious Twin [1]; Fictitious Twin [2]. The fictitious majority mentions the dock Fictitious ruling folio [3]. The fictitious dissent describes the ferry Fictitious dissent folio [4]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Twin [1]\"}\nThe western fictitious entry names the gate.[1]\n:::\n\n> [!CAUTION]\n> Fictitious Twin [1]: treatment signal (overruled in part — see Fictitious Grove).\n\n:::source{subject=\"Fictitious Twin [2]\"}\nThe eastern fictitious entry names the pier.[2]\n:::\n\n> [!WARNING]\n> Fictitious Twin [2]: treatment signal (negative cite: Fictitious Orchard — check).",
+        "\n\n:::source{subject=\"Fictitious Twin [1]; Fictitious Twin [2]\"}\nBoth fictitious entries list a bell.[1] [2]\n:::\n\n:::source{subject=\"Fictitious Marker [3]\"}\nThe fictitious majority mentions the dock.[3]\n:::\n\n:::source{subject=\"Fictitious Marker [4]\"}\nThe fictitious dissent describes the ferry.[4]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Twin [1]\"}\nThe western fictitious entry names the gate.[1]\n:::\n\n> [!CAUTION]\n> Fictitious Twin [1]: treatment signal (overruled in part — see Fictitious Grove).\n\n:::source{subject=\"Fictitious Twin [2]\"}\nThe eastern fictitious entry names the pier.[2]\n:::\n\n> [!WARNING]\n> Fictitious Twin [2]: treatment signal (negative cite: Fictitious Orchard — check).\n\n:::source{subject=\"Fictitious Twin [1]; Fictitious Twin [2]\"}\nBoth fictitious entries list a bell.[1] [2]\n:::\n\n:::source{subject=\"Fictitious Marker [3]\"}\nThe fictitious majority mentions the dock.[3]\n:::\n\n:::source{subject=\"Fictitious Marker [4]\"}\nThe fictitious dissent describes the ferry.[4]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious western folio | Published |\n| [2] | Fictitious eastern folio | Published |\n| [3] | Fictitious ruling folio | Published |\n| [4] | Fictitious dissent folio | Published |",
+      "history": "Fictitious Twin [1]. The western fictitious entry names the gate.[1]\n\nFictitious Twin [2]. The eastern fictitious entry names the pier.[2]\n\nFictitious Twin [1]; Fictitious Twin [2]. Both fictitious entries list a bell.[1] [2]\n\nFictitious Marker [3]. The fictitious majority mentions the dock.[3]\n\nFictitious Marker [4]. The fictitious dissent describes the ferry.[4]\n"
+    }
+  },
+  "thin": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-chunk-1",
+        "pool_rank": 1,
+        "name": "Fictitious Lantern [1]",
+        "citation": "Fictitious Lantern, folio 3 [1]",
+        "document": "Fictitious passage 1.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Lantern, folio 3",
+        "payload": {
+          "doc_id": "fictitious-lantern",
+          "section_type": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious record lists a departure.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 40,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 39,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Lantern, folio 3 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Lantern, folio 3",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious record lists a departure.",
+      "end": "complete",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 40,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 39,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Lantern, folio 3 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Lantern, folio 3",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": [
+        {
+          "kind": "thin_support",
+          "text": "The fictitious search found little support."
+        },
+        {
+          "kind": "reach",
+          "text": "The fictitious search covered the pier logs."
+        },
+        {
+          "kind": "footer",
+          "text": "The fictitious records describe the dock only."
+        }
+      ]
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious record lists a departure Fictitious Lantern, folio 3 [1]."
+      ],
+      "stored": "The fictitious record lists a departure Fictitious Lantern, folio 3 [1].\n\nThe fictitious search found little support.\n\nThe fictitious search covered the pier logs.\n\nThe fictitious records describe the dock only.",
+      "history": "The fictitious record lists a departure Fictitious Lantern, folio 3 [1].\n\nThe fictitious search found little support.\n\nThe fictitious search covered the pier logs.\n\nThe fictitious records describe the dock only."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Lantern\"}\nThe fictitious record lists a departure.[1]\n:::"
+      ],
+      "stored": "> [!WARNING]\n> The fictitious search found little support.\n\n:::source{subject=\"Fictitious Lantern\"}\nThe fictitious record lists a departure.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Lantern, folio 3 | Published |\n\n> [!NOTE]\n> The fictitious search covered the pier logs.\n\n> [!IMPORTANT]\n> The fictitious records describe the dock only.",
+      "history": "Fictitious Lantern. The fictitious record lists a departure.[1]\n"
+    }
+  },
+  "refusal": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-chunk-1",
+        "pool_rank": 1,
+        "name": "Fictitious Lantern [1]",
+        "citation": "Fictitious Lantern, folio 3 [1]",
+        "document": "Fictitious passage 1.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Lantern, folio 3",
+        "payload": {
+          "doc_id": "fictitious-lantern",
+          "section_type": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious record lists a departure.\n\n",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 40,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 39,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Lantern, folio 3 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Lantern, folio 3",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": "The fictitious turn could not continue.",
+        "sentences": []
+      }
+    ],
+    "answer": {
+      "text": "The fictitious record lists a departure.",
+      "end": "tripped",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 40,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 39,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Lantern, folio 3 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Lantern, folio 3",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": [
+        {
+          "kind": "refusal",
+          "text": "The fictitious turn could not continue."
+        },
+        {
+          "kind": "reach",
+          "text": "The fictitious search covered the pier logs."
+        }
+      ]
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious record lists a departure Fictitious Lantern, folio 3 [1].\n\n",
+        "The fictitious turn could not continue."
+      ],
+      "stored": "The fictitious record lists a departure Fictitious Lantern, folio 3 [1].\n\nThe fictitious turn could not continue.\n\nThe fictitious search covered the pier logs.",
+      "history": "The fictitious record lists a departure Fictitious Lantern, folio 3 [1].\n\nThe fictitious turn could not continue.\n\nThe fictitious search covered the pier logs."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Lantern\"}\nThe fictitious record lists a departure.[1]\n:::\n\n",
+        "The fictitious turn could not continue."
+      ],
+      "stored": ":::source{subject=\"Fictitious Lantern\"}\nThe fictitious record lists a departure.[1]\n:::\n\n> [!CAUTION]\n> The fictitious turn could not continue.\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Lantern, folio 3 | Published |\n\n> [!NOTE]\n> The fictitious search covered the pier logs.",
+      "history": "Fictitious Lantern. The fictitious record lists a departure.[1]\n"
+    }
+  },
+  "cut-short": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-chunk-1",
+        "pool_rank": 1,
+        "name": "Fictitious Lantern [1]",
+        "citation": "Fictitious Lantern, folio 3 [1]",
+        "document": "Fictitious passage 1.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Lantern, folio 3",
+        "payload": {
+          "doc_id": "fictitious-lantern",
+          "section_type": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious record lists a departure.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 40,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 39,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Lantern, folio 3 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Lantern, folio 3",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious record lists a departure.",
+      "end": "truncated",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 40,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 39,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Lantern, folio 3 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Lantern, folio 3",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": [
+        {
+          "kind": "cut_short",
+          "text": "The fictitious turn reached its length limit."
+        },
+        {
+          "kind": "reach",
+          "text": "The fictitious search covered the pier logs."
+        },
+        {
+          "kind": "footer",
+          "text": "The fictitious records describe the dock only."
+        }
+      ]
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious record lists a departure Fictitious Lantern, folio 3 [1]."
+      ],
+      "stored": "The fictitious record lists a departure Fictitious Lantern, folio 3 [1].\n\nThe fictitious search covered the pier logs.\n\nThe fictitious records describe the dock only.",
+      "history": "The fictitious record lists a departure Fictitious Lantern, folio 3 [1].\n\nThe fictitious search covered the pier logs.\n\nThe fictitious records describe the dock only."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Lantern\"}\nThe fictitious record lists a departure.[1]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Lantern\"}\nThe fictitious record lists a departure.[1]\n:::\n\n> [!WARNING]\n> The fictitious turn reached its length limit.\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Lantern, folio 3 | Published |\n\n> [!NOTE]\n> The fictitious search covered the pier logs.\n\n> [!IMPORTANT]\n> The fictitious records describe the dock only.",
+      "history": "Fictitious Lantern. The fictitious record lists a departure.[1]\n"
+    }
+  },
+  "uncited": {
+    "generate": true,
+    "passages": [],
+    "texts": [
+      {
+        "text": "The fictitious timetable may explain the delay.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 47,
+            "kind": "analysis",
+            "shown": "sentence",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious timetable may explain the delay.",
+      "end": "complete",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 47,
+          "kind": "analysis",
+          "shown": "sentence",
+          "details": [],
+          "citations": [],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "[analysis] The fictitious timetable may explain the delay."
+      ],
+      "stored": "[analysis] The fictitious timetable may explain the delay.",
+      "history": "[analysis] The fictitious timetable may explain the delay."
+    },
+    "cards": {
+      "streamed": [
+        "The fictitious timetable may explain the delay."
+      ],
+      "stored": "The fictitious timetable may explain the delay.",
+      "history": "The fictitious timetable may explain the delay."
+    }
+  },
+  "replaced-abstained": {
+    "generate": false,
+    "passages": [],
+    "texts": [],
+    "answer": {
+      "text": "The fictitious search found no supporting records.\n\nTry a different fictitious docket.",
+      "end": "abstained",
+      "timings_ms": {},
+      "sentences": [],
+      "parts": []
+    },
+    "inline": {
+      "streamed": [],
+      "stored": "The fictitious search found no supporting records.\n\nTry a different fictitious docket.",
+      "history": "The fictitious search found no supporting records.\n\nTry a different fictitious docket."
+    },
+    "cards": {
+      "streamed": [],
+      "stored": "> [!NOTE]\n> The fictitious search found no supporting records.\n>\n> Try a different fictitious docket.",
+      "history": ""
+    }
+  },
+  "replaced-unverified": {
+    "generate": true,
+    "passages": [],
+    "texts": [
+      {
+        "text": "[verifying…]",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 12,
+            "kind": "source_claim",
+            "shown": "placeholder",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious answer could not be verified.",
+      "end": "unverified",
+      "timings_ms": {},
+      "sentences": [],
+      "parts": [
+        {
+          "kind": "fictitious_part",
+          "text": "Fictitious text from an unrecognised part."
+        },
+        {
+          "kind": "reach",
+          "text": "The fictitious search covered the dock ledgers."
+        }
+      ]
+    },
+    "inline": {
+      "streamed": [
+        "[verifying…]"
+      ],
+      "stored": "The fictitious answer could not be verified.\n\nThe fictitious search covered the dock ledgers.",
+      "history": "The fictitious answer could not be verified.\n\nThe fictitious search covered the dock ledgers."
+    },
+    "cards": {
+      "streamed": [
+        "[verifying…]"
+      ],
+      "stored": "> [!NOTE]\n> The fictitious answer could not be verified.\n>\n> The fictitious search covered the dock ledgers.",
+      "history": ""
+    }
+  },
+  "replaced-complete": {
+    "generate": false,
+    "passages": [],
+    "texts": [],
+    "answer": {
+      "text": "No fictitious dock entry matched the request.",
+      "end": "complete",
+      "timings_ms": {},
+      "sentences": [],
+      "parts": []
+    },
+    "inline": {
+      "streamed": [],
+      "stored": "No fictitious dock entry matched the request.",
+      "history": "No fictitious dock entry matched the request."
+    },
+    "cards": {
+      "streamed": [],
+      "stored": "> [!NOTE]\n> No fictitious dock entry matched the request.",
+      "history": ""
+    }
+  }
+}

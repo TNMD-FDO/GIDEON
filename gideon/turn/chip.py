@@ -12,12 +12,13 @@ from gideon.turn.citation import build_citation_parts, render_citation, source_p
 if TYPE_CHECKING:
     from gideon.turn.citation import CitationHit, RiskState
     from gideon.turn.finalset import FinalHit
+    from gideon.turn.panel import Panel
     from gideon.turn.passages import Passage
 
 
 @dataclass(frozen=True, slots=True)
 class Chip:
-    """The name, citation, passage text, risk fields, and metadata for one source."""
+    """One source's name, citation, passage text, treatment, and metadata."""
 
     name: str = field(repr=False)
     citation: str = field(repr=False)
@@ -27,6 +28,7 @@ class Chip:
     risk_parenthetical: str | None = field(repr=False)
     badge_keys: tuple[str, ...] = field(repr=False)
     bare_citation: str = field(repr=False)
+    treatment_panel: Panel | None = field(repr=False)
 
 
 def render_name(hit: CitationHit) -> str:
@@ -44,18 +46,18 @@ def render_name(hit: CitationHit) -> str:
 
 def build_chips(
     hits: Sequence[FinalHit], passages: Sequence[Passage], citation_hits: Sequence[CitationHit],
-    research_config: Mapping[str, object],
+    treatment_panels: Sequence[Panel | None], research_config: Mapping[str, object],
 ) -> tuple[Chip, ...]:
     """Render one chip per hit in final-set order, with distinct names."""
 
     if research_config["chip_document"] != "chunk":
         raise ValueError("unsupported chip_document")
-    if len(hits) != len(passages) or len(hits) != len(citation_hits):
+    if not len(hits) == len(passages) == len(citation_hits) == len(treatment_panels):
         raise ValueError("chip input lengths do not match")
 
     chips: list[Chip] = []
     seen_names: set[str] = set()
-    for hit, passage, citation_hit in zip(hits, passages, citation_hits, strict=True):
+    for hit, passage, citation_hit, treatment_panel in zip(hits, passages, citation_hits, treatment_panels, strict=True):
         if hit.number != citation_hit.number:
             raise ValueError("chip input numbers do not match")
         if hit.chunk_id != passage.chunk_id or hit.chunk_id != citation_hit.chunk_id:
@@ -75,5 +77,6 @@ def build_chips(
             risk_parenthetical=parts.risk,
             badge_keys=parts.badge_keys,
             bare_citation=parts.bare,
+            treatment_panel=treatment_panel,
         ))
     return tuple(chips)

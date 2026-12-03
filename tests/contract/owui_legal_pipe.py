@@ -4,6 +4,7 @@ Run with ``python3 -m unittest tests/contract/owui_legal_pipe.py`` on the
 self-hosted runner with Docker and the mirrored images. The shared stack
 lifecycle holds the contract lock through teardown. The stub replays events
 under gates while the test reads each checkpoint from the stored chat.
+The answer fixtures exercise both looks and history across a Valve change.
 The evaluation identity also runs a turn through its service-group grant.
 """
 
@@ -37,6 +38,8 @@ from gideon.turn.states import State, TurnFailure
 
 _CHECKPOINT_SECONDS = 5.0
 _POLL_INTERVAL = 0.05
+_LOOK_UPDATE_PATH = f"/api/v1/functions/id/{LEGAL_PIPE_ID}/valves/update"
+_ANSWER_LOOKS = manifest_contract.ROOT / "tests/fixtures/turn/answer-looks.json"
 _PROMPT = "What does the fictitious record say about the blue hat?"
 _FOLLOW_UP = "What else does the fictitious record show?"
 _RETRIEVE = "Searched the fictitious collection · 2 passages"
@@ -82,6 +85,30 @@ class _Turn:
     response: owui.Response
 
 
+def _fixture_group(case: Mapping[str, object]) -> _Group:
+    passages, texts, answer = case["passages"], case["texts"], case["answer"]
+    generate = case["generate"]
+    assert isinstance(passages, list) and isinstance(texts, list) and isinstance(answer, dict)
+    assert isinstance(generate, bool)
+    phases = [events.phase("retrieve", {}, line=f"Searched the fictitious collection · {len(passages)} passages")]
+    if generate:
+        phases.append(events.phase("generate", 1, line="Writing a fictitious answer"))
+    return _Group(b"".join((
+        *(events.encode("passage", passage) for passage in passages),
+        *phases,
+        *(events.encode("text", text) for text in texts),
+        events.encode("answer", answer),
+    )))
+
+
+def _fixture_text(case: Mapping[str, object], look: str, field: str) -> str:
+    rendered = case[look]
+    assert isinstance(rendered, dict)
+    text = rendered[field]
+    assert isinstance(text, str)
+    return text
+
+
 class LegalPipeContract(manifest_contract.FrontendContract):
     client: owui.Client
     account: owui.User
@@ -106,6 +133,27 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         except BaseException:
             cls.tearDownClass()
             raise
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.addCleanup(self._set_look, None)
+        self._set_look("inline")
+
+    def _read_valves(self) -> Mapping[str, object]:
+        # The class session stays admin when an individual test switches callers.
+        return type(self).client.function_valves(LEGAL_PIPE_ID)
+
+    def _set_look(self, look: str | None) -> None:
+        values = {"look": look} if look is not None else {}
+        response = type(self).client.request("POST", _LOOK_UPDATE_PATH, values)
+        self.assertEqual(response.status, 200, response.body)
+        self.assertEqual(self._read_valves(), values)
+
+    @cached_property
+    def answer_looks(self) -> dict[str, dict[str, object]]:
+        cases = json.loads(_ANSWER_LOOKS.read_text(encoding="utf-8"))
+        assert isinstance(cases, dict)
+        return cases
 
     @cached_property
     def chat(self) -> tuple[str, frozenset[str]]:
@@ -305,6 +353,44 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             for chunk, name, citation, document in _PASSAGES
         ])
 
+    def test_treatment_panel_stores_two_documents_in_one_source_with_its_citation(self) -> None:
+        chunk, name, citation, document = _PASSAGES[0]
+        panel: events.TreatmentPanelPayload = {
+            "heading": "Fictitious treatment signals",
+            "paragraphs": ["Fictitious citing opinion count.", "Fictitious treatment finding."],
+        }
+        passage = events.passage(
+            1, chunk, 1, name=name, citation=citation, document=document, payload=_PASSAGE_PAYLOAD,
+            risk_state="negative", risk_parenthetical=_RISK_PARENTHETICAL, treatment_panel=panel,
+        )
+        text = _SUPPORTED + "."
+        span: events.SentencePayload = {
+            "start": 0, "end": len(text), "kind": "source_claim", "shown": "sentence", "details": (),
+            "citations": [{
+                "offset": len(_SUPPORTED), "passage": 1, "before": " ", "text": citation,
+                "form": "full", "bare_text": "Fictitious Opinion A", "unpinciteable_line": None,
+            }],
+            "quotations": [], "reason": None,
+        }
+        turn = self._play(
+            _Group(passage + events.phase("retrieve", {}, line="Searched the fictitious collection · 1 passage"), "statusHistory"),
+            _Group(events.phase("generate", 1, line="Writing the answer from 1 passage")
+                   + events.answer(text, "complete", {}, sentences=(span,))),
+        )
+        chips, = turn.checkpoints
+        self.assertEqual(chips.get("content"), "")
+        expected_sources = [{
+            "source": {"name": name},
+            "document": [
+                f"{citation}\n\n{document}",
+                "**Fictitious treatment signals**\n\nFictitious citing opinion count.\n\nFictitious treatment finding.",
+            ],
+            "metadata": [{**_PASSAGE_PAYLOAD, "source": chunk}, {"source": chunk}],
+        }]
+        self.assertEqual(chips.get("sources"), expected_sources)
+        self.assertEqual(turn.assistant.get("sources"), expected_sources)
+        self._assert_answer(turn, f"{_SUPPORTED} {citation}.")
+
     def test_status_history_leaves_retrieval_last_and_done(self) -> None:
         turn = self._research_turn()
         self.assertEqual(turn.assistant.get("statusHistory"), [
@@ -406,6 +492,74 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         turn = self._play(_Group(events.phase("retrieve", {}, line=line) + events.answer(text, "abstained", {})))
         self._assert_answer(turn, text)
         self.assertFalse(turn.assistant.get("sources"))
+
+    def test_stored_answers_match_each_fixture_in_both_looks(self) -> None:
+        for look in ("inline", "cards"):
+            self._set_look(look)
+            for name, case in self.answer_looks.items():
+                with self.subTest(case=name, look=look):
+                    turn = self._play(_fixture_group(case))
+                    self._assert_answer(turn, _fixture_text(case, look, "stored"))
+
+    def _assert_history_after_switch(self, before: str, after: str) -> None:
+        case = self.answer_looks["cited"]
+        group = _fixture_group(case)
+        self._set_look(before)
+        first = self._play(group)
+        self._assert_answer(first, _fixture_text(case, before, "stored"))
+
+        self._set_look(after)
+        followup = self._play(
+            group, prompt=_FOLLOW_UP, parent_id=first.assistant_id,
+            history=(
+                {"role": "user", "text": _PROMPT},
+                {"role": "assistant", "text": _fixture_text(case, before, "history")},
+            ),
+        )
+        self.assertIs(followup.verdicts["history"], True)
+        self._assert_answer(followup, _fixture_text(case, after, "stored"))
+
+    def test_follow_up_reads_inline_history_after_switching_to_cards(self) -> None:
+        self._assert_history_after_switch("inline", "cards")
+
+    def test_follow_up_reads_cards_history_after_switching_to_inline(self) -> None:
+        self._assert_history_after_switch("cards", "inline")
+
+    def test_invalid_look_is_refused_and_the_saved_choice_stays(self) -> None:
+        response = self.client.request("POST", _LOOK_UPDATE_PATH, {"look": "fictitious-look"})
+        self.assertEqual(response.status, 400, response.body)
+        self.assertEqual(self._read_valves(), {"look": "inline"})
+
+    def test_legal_is_listed_for_a_users_group_member_in_both_looks(self) -> None:
+        models = self.manifest()["models"]
+        assert isinstance(models, list)
+        legal, = (row for row in models if row["id"] == LEGAL_PIPE_ID)
+        users_group, = (grant["group"] for grant in legal["access_grants"] if grant["group"] != SERVICE_GROUP)
+        groups = {group.name: group for group in self.client.groups()}
+        name = "fictitious-legal-group-member"
+        password = uuid4().hex
+        user = self.client.add_user(name, f"{name}@example.invalid", password, "user")
+        self.assertEqual(user.role, "user")
+        self.client.add_group_users(groups[users_group].id, [user.id])
+        self.assertIn(user.id, self.client.group_members(groups[users_group].id))
+        self.assertNotIn(user.id, self.client.group_members(groups[SERVICE_GROUP].id))
+        token = owuiturn.signin(manifest_contract.client_factory, user.email, password)
+        client = manifest_contract.client_factory(token=token)
+        for look in ("inline", "cards"):
+            with self.subTest(look=look):
+                self._set_look(look)
+                self.assertIn(LEGAL_PIPE_ID, owui.list_live_model_ids(client))
+
+    def test_bootstrap_restores_the_manifest_functions_and_clears_the_saved_look(self) -> None:
+        self.assertEqual(self._read_valves(), {"look": "inline"})
+        manifest = self.manifest()
+        report = owui.bootstrap(
+            manifest_contract.ContractHost(), manifest_contract.client_factory, manifest,
+            rendered_dir=self.stack.directory,
+        )
+        self.assertTrue(report.ok, report.problem)
+        self.assertEqual(self._read_valves(), {})
+        self._assert_manifest_function_state(self.client)
 
 
 if __name__ == "__main__":

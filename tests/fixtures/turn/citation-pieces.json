@@ -406,5 +406,17 @@
     "bare": "Beacon, 999 F.3d 42",
     "line": null,
     "badge_keys": []
+  },
+  "full opinion marked false for en banc": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "full opinion with unread en banc status": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
   }
 }

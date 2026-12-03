@@ -7,12 +7,15 @@ no ``test_`` prefix so the hosted pytest run never collects it.  It brings up
 a throwaway Compose project (Postgres, Open WebUI, and a standard-library model
 stub on loopback) in production order — Postgres, ``stores.converge``, then the
 frontend — adds a Function by hand, pushes the rendered example manifest with
-``owui.bootstrap``, and proves the added Function is removed and the Legal
-Pipe, both baseless model records, groups, and keys match. The live listing shows
+``owui.bootstrap``, and proves the added Function is removed and both Legal
+Functions, both baseless model records, groups, and keys match. The live listing shows
 General followed by Legal to the admin, the evaluation identity, and a users-group member.
 A user outside the granted groups sees General alone and gets a model-not-found
 response on a Legal request. The next push restores both hand-edited records and
 the changed group and removes the added model. Another push changes nothing.
+The Copy Action is listed only on Legal for a users-group member. Bootstrap
+clears a hand attachment on General and removes and restores the Action as the
+manifest changes.
 
 It also proves that the rendered default model, model order, and disabled arena
 are visible through signed-in config routes and return to their rendered values
@@ -64,6 +67,8 @@ from gideon.host.render.owui import (
     EVAL_IDENTITY,
     GENERAL_CAPABILITIES,
     GENERAL_MODEL_ID,
+    LEGAL_COPY_ID,
+    LEGAL_COPY_NAME,
     LEGAL_PIPE_ID,
     SERVICE_GROUP,
     model_order_list,
@@ -294,6 +299,23 @@ class FrontendContract(unittest.TestCase):
         token = owuiturn.signin(client_factory, BREAK_GLASS.email, self.stack.passwords["gideon_admin_password"])
         return client_factory(token=token)
 
+    def _assert_manifest_function_state(self, admin: owui.Client) -> None:
+        """Hold the live Function rows and their valves to the manifest."""
+
+        rendered = self.manifest()["functions"]
+        assert isinstance(rendered, list)
+        expected_by_id = {row["id"]: row for row in rendered}
+        listing = admin.request("GET", "/api/v1/functions/")
+        self.assertEqual(listing.status, 200)
+        assert isinstance(listing.body, list)
+        self.assertCountEqual([row["id"] for row in listing.body], list(expected_by_id))
+        for function_id, expected in expected_by_id.items():
+            observed = admin.function_by_id(function_id)
+            self.assertIsNotNone(observed, function_id)
+            assert observed is not None
+            difference = owui._function_difference(expected, observed, admin.function_valves(function_id))
+            self.assertIsNone(difference)
+
 
 class ApplyManifestContract(FrontendContract):
     def _base_models(self, admin: owui.Client) -> dict[str, dict[str, Any]]:
@@ -335,7 +357,7 @@ class ApplyManifestContract(FrontendContract):
                 self.assertEqual(model["user_id"], admin_id)
                 meta = model["meta"]
                 rendered_meta = rendered["meta"]
-                for field in ("description", "capabilities", "suggestion_prompts", "filterIds"):
+                for field in ("description", "capabilities", "suggestion_prompts", "filterIds", "actionIds"):
                     expected = rendered_meta[field]
                     if model_id == LEGAL_PIPE_ID and field == "description" and legal_description is not None:
                         expected = legal_description
@@ -377,8 +399,8 @@ class ApplyManifestContract(FrontendContract):
     def _assert_live_model_listing(
         self, client: owui.Client, expected: list[str], *, arena: bool = False,
         legal_description: str | None = None,
-    ) -> None:
-        """Check model visibility and order for the signed-in role."""
+    ) -> list[dict[str, Any]]:
+        """Check and return the visible models in order for the signed-in role."""
 
         listing = client.request("GET", "/api/models")
         self.assertEqual(listing.status, 200, listing.body)
@@ -402,6 +424,20 @@ class ApplyManifestContract(FrontendContract):
         if legal_description is not None:
             legal = next(row for row in rows if row["id"] == LEGAL_PIPE_ID)
             self.assertEqual(legal["info"]["meta"]["description"], legal_description)
+        return rows
+
+    def _bootstrap_admin(self) -> owui.Client:
+        report = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
+        self.assertTrue(report.ok, report.problem)
+        return client_factory(api_key=(self.stack.secrets / "gideon_admin_api_key").read_text().strip())
+
+    def _assert_copy_on_legal_alone(self, client: owui.Client) -> None:
+        rows = self._assert_live_model_listing(client, [GENERAL_MODEL_ID, LEGAL_PIPE_ID])
+        actions = [
+            (row["id"], action["id"], action["name"])
+            for row in rows for action in (row.get("actions") or [])
+        ]
+        self.assertEqual(actions, [(LEGAL_PIPE_ID, LEGAL_COPY_ID, LEGAL_COPY_NAME)])
 
     def _assert_office_model_access(
         self, admin: owui.Client, users_group: owui.Group, service_group: owui.Group
@@ -432,24 +468,6 @@ class ApplyManifestContract(FrontendContract):
                     })
                     self.assertEqual(refused.status, 400, refused.body)
                     self.assertEqual(refused.body, {"detail": "Model not found"})
-
-    def _assert_manifest_function_state(self, admin: owui.Client) -> None:
-        """Hold the live Legal Pipe row and its valves to the manifest."""
-
-        rendered = self.manifest()["functions"]
-        assert isinstance(rendered, list)
-        expected, = rendered
-        assert isinstance(expected, dict)
-        self.assertEqual((expected["id"], expected["type"]), (LEGAL_PIPE_ID, "pipe"))
-        listing = admin.request("GET", "/api/v1/functions/")
-        self.assertEqual(listing.status, 200)
-        assert isinstance(listing.body, list)
-        self.assertEqual([row["id"] for row in listing.body], [LEGAL_PIPE_ID])
-        observed = admin.function_by_id(LEGAL_PIPE_ID)
-        self.assertIsNotNone(observed)
-        assert observed is not None
-        difference = owui._function_difference(expected, observed, admin.function_valves(LEGAL_PIPE_ID))
-        self.assertIsNone(difference)
 
     def _assert_banner_list(
         self, response: owui.Response, announcements: tuple[Announcement, ...]
@@ -682,6 +700,69 @@ class ApplyManifestContract(FrontendContract):
         self.assertTrue(synced.has_legal)
         self.assertIs(synced.state, owui.ModelWriteState.WRITTEN)
         read_back()
+
+    def test_legal_copy_is_listed_only_on_legal_for_a_users_group_member(self) -> None:
+        admin = self._bootstrap_admin()
+        site = load_site(self.stack.site_path).config
+        assert site is not None
+        groups = {group.name: group for group in admin.groups()}
+        users_group = groups[group_name(site.auth.ldap.users_group)]
+        name = "fictitious-legal-copy-listing-member"
+        password = token_secrets.token_urlsafe(24)
+        user = admin.add_user(name, f"{name}@example.invalid", password, "user")
+        self.assertEqual(user.role, "user")
+        admin.add_group_users(users_group.id, [user.id])
+        self.assertIn(user.id, admin.group_members(users_group.id))
+        self.assertNotIn(user.id, admin.group_members(groups[SERVICE_GROUP].id))
+        token = owuiturn.signin(client_factory, user.email, password)
+        self._assert_copy_on_legal_alone(client_factory(token=token))
+
+    def test_legal_copy_hand_attached_to_general_is_cleared_by_bootstrap(self) -> None:
+        admin = self._bootstrap_admin()
+        general = self._base_models(admin)[GENERAL_MODEL_ID]
+        edited = {
+            field: general[field]
+            for field in ("id", "base_model_id", "name", "params", "access_grants", "is_active")
+        }
+        edited["meta"] = {**general["meta"], "actionIds": [LEGAL_COPY_ID]}
+        try:
+            changed = self.admin_session().request("POST", "/api/v1/models/model/update", edited)
+            self.assertEqual(changed.status, 200, changed.body)
+            general_live, _ = self._assert_live_model_listing(admin, [GENERAL_MODEL_ID, LEGAL_PIPE_ID])
+            self.assertEqual(general_live["info"]["meta"]["actionIds"], [LEGAL_COPY_ID])
+            self.assertEqual([action["id"] for action in general_live["actions"]], [LEGAL_COPY_ID])
+        finally:
+            self._bootstrap_admin()
+
+        self.assertEqual(self._base_models(admin)[GENERAL_MODEL_ID]["meta"]["actionIds"], [])
+        self._assert_copy_on_legal_alone(admin)
+
+    def test_manifest_without_legal_copy_removes_it_and_the_full_manifest_restores_it(self) -> None:
+        admin = self._bootstrap_admin()
+        self._assert_copy_on_legal_alone(admin)
+        older = self.manifest()
+        functions, models = older["functions"], older["models"]
+        assert isinstance(functions, list) and isinstance(models, list)
+        kept_functions = [row for row in functions if row["id"] != LEGAL_COPY_ID]
+        older["functions"] = kept_functions
+        for model in models:
+            model["meta"].pop("actionIds", None)
+
+        try:
+            removed = owui.bootstrap(ContractHost(), client_factory, older, rendered_dir=self.stack.directory)
+            self.assertTrue(removed.ok, removed.problem)
+            self.assertEqual(removed.removed_functions, (LEGAL_COPY_ID,))
+            listing = admin.request("GET", "/api/v1/functions/")
+            self.assertEqual(listing.status, 200)
+            assert isinstance(listing.body, list)
+            self.assertCountEqual([row["id"] for row in listing.body], [row["id"] for row in kept_functions])
+            for row in self._assert_live_model_listing(admin, [GENERAL_MODEL_ID, LEGAL_PIPE_ID]):
+                self.assertIsNone(row["info"]["meta"].get("actionIds"))
+                self.assertEqual(row.get("actions") or [], [])
+        finally:
+            self._bootstrap_admin()
+        self._assert_manifest_function_state(admin)
+        self._assert_copy_on_legal_alone(admin)
 
     def _assert_model_order_config(self, admin: owui.Client, expected: list[str]) -> None:
         config = admin.request("GET", _MODELS_CONFIG_ROUTE)
