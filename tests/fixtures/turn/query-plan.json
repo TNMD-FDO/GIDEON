@@ -1,5 +1,5 @@
 {
-  "version": "query-plan@2",
+  "version": "query-plan@3",
   "history": [
     "For a fictitious exercise, consider Quillfin v. Paperwharf and the moonbell notice rule.",
     "I'm interested in whether the rule applies when a harbor closes at night."
@@ -10,11 +10,11 @@
     "messages": [
       {
         "role": "system",
-        "content": "Prepare a search plan for the current message. Use earlier messages only to resolve what the current message refers to. Write one to four search queries. Each query must make sense on its own and include the context it needs. Keep each query short, a phrase of its key terms rather than a full sentence.\n\nChoose lookup when the user wants a specific case or other authority. Choose doctrinal when the user asks how the law applies to an issue or set of facts. Choose standard when the user asks for the governing test, rule, or standard of review. Choose existence when the user asks whether any authority has addressed an issue or reached a particular holding.\n\nList a case name only if it appears in a user message, and copy it exactly as typed. Return only the search plan. Do not answer the question or add citations of your own."
+        "content": "Prepare a search plan for the latest message. Use earlier messages only to resolve what the latest message refers to. Write one to four search queries. Each query must make sense on its own and include the context it needs. Keep each query short, a phrase of its key terms rather than a full sentence.\n\nChoose lookup when the user wants a specific case or other authority. Choose doctrinal when the user asks how the law applies to an issue or set of facts. Choose standard when the user asks for the governing test, rule, or standard of review. Choose existence when the user asks whether any authority has addressed an issue or reached a particular holding.\n\nList each case the user names in a user message, including a case named by one party alone, such as a single surname, wherever the name stands in the sentence: the subject of a question, or after in, under, or cites. A name placed before a word such as hearing, challenge, claim, test, motion, or case is the case that hearing or test is named for, so list it too, after a, an, or a word such as as-applied or separate, and even when the message also cites a rule or statute. For example, list Velnor in \"Does a Velnor hearing apply here?\" and Corvane in \"Could he still bring an as-applied Corvane challenge under the rule?\" Copy each name exactly as typed and leave out the words around it. A judge, a client, a statute, a rule, or a court is not a case name. Write an empty list of case names when the user names no case. Return only the search plan. Do not answer the question or add citations of your own."
       },
       {
         "role": "user",
-        "content": "Earlier user messages:\n1. For a fictitious exercise, consider Quillfin v. Paperwharf and the moonbell notice rule.\n\n2. I'm interested in whether the rule applies when a harbor closes at night.\n\nCurrent user message:\nWhat about in the Sixth Circuit?"
+        "content": "Earlier user messages:\n1. For a fictitious exercise, consider Quillfin v. Paperwharf and the moonbell notice rule.\n\n2. I'm interested in whether the rule applies when a harbor closes at night.\n\nLatest user message:\nWhat about in the Sixth Circuit?"
       }
     ],
     "max_tokens": 160,
@@ -36,6 +36,14 @@
                 "existence"
               ]
             },
+            "case_names": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "string",
+                "maxLength": 120
+              }
+            },
             "sub_queries": {
               "type": "array",
               "minItems": 1,
@@ -45,18 +53,11 @@
                 "minLength": 1,
                 "maxLength": 170
               }
-            },
-            "case_names": {
-              "type": "array",
-              "maxItems": 8,
-              "items": {
-                "type": "string",
-                "maxLength": 120
-              }
             }
           },
           "required": [
             "intent",
+            "case_names",
             "sub_queries"
           ],
           "additionalProperties": false

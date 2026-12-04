@@ -436,5 +436,221 @@
     "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
     "line": null,
     "badge_keys": []
+  },
+  "full federal caption with lost commas": {
+    "form": "full",
+    "bare": "United States v. McClain, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short federal caption with lost commas": {
+    "form": "short",
+    "bare": "McClain, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full federal caption with consolidated dockets": {
+    "form": "full",
+    "bare": "United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short federal caption with consolidated dockets": {
+    "form": "short",
+    "bare": "Sangineto-Miranda, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full federal caption with a family name before the surname": {
+    "form": "full",
+    "bare": "United States v. Lorenzo Cortez Colbert, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short federal caption with a family name before the surname": {
+    "form": "short",
+    "bare": "Lorenzo Cortez Colbert, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full private parties with given names": {
+    "form": "full",
+    "bare": "Walters v. Stafford, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short private parties with given names": {
+    "form": "short",
+    "bare": "Walters, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full private party opposite a city": {
+    "form": "full",
+    "bare": "Ewolski v. City of Brunswick, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short private party opposite a city": {
+    "form": "short",
+    "bare": "Ewolski, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full suffix opposite an abbreviated title": {
+    "form": "full",
+    "bare": "Alford v. Vernier, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short suffix opposite an abbreviated title": {
+    "form": "short",
+    "bare": "Alford, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full government first party with irregular spacing": {
+    "form": "full",
+    "bare": "The United  States v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short government first party with irregular spacing": {
+    "form": "short",
+    "bare": "Lantern, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full government second party": {
+    "form": "full",
+    "bare": "Lantern v. The State  of Beacon, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short government second party": {
+    "form": "short",
+    "bare": "Lantern, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full given name opposite a state": {
+    "form": "full",
+    "bare": "Ohio v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short given name opposite a state": {
+    "form": "short",
+    "bare": "Lantern, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full unlisted given name opposite a state": {
+    "form": "full",
+    "bare": "Ohio v. Fictitious Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short unlisted given name opposite a state": {
+    "form": "short",
+    "bare": "Fictitious Lantern, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full unlisted given name opposite the United States": {
+    "form": "full",
+    "bare": "United States v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short unlisted given name opposite the United States": {
+    "form": "short",
+    "bare": "Lantern, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full undivided proceeding": {
+    "form": "full",
+    "bare": "In re Fictitious Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short undivided proceeding": {
+    "form": "short",
+    "bare": "In re Fictitious Lantern, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full undivided person": {
+    "form": "full",
+    "bare": "Mary Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short undivided person": {
+    "form": "short",
+    "bare": "Mary Lantern, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full caption with a second versus": {
+    "form": "full",
+    "bare": "Lantern v. John Beacon v. Rose Finch, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short caption with a second versus": {
+    "form": "short",
+    "bare": "Lantern, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full blank second side": {
+    "form": "full",
+    "bare": "Mary Lantern v. , 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short blank second side": {
+    "form": "short",
+    "bare": "Mary Lantern, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full blank first side": {
+    "form": "full",
+    "bare": " v. Mary Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short blank first side": {
+    "form": "short",
+    "bare": "999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern with a reduced name": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative list with a reduced name": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "caution pattern with a reduced name": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern with an undivided name": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
   }
 }

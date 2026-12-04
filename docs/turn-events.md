@@ -177,12 +177,12 @@ The entries follow the order of the Removal reasons table below. The server incl
 | Shown word | Meaning |
 |---|---|
 | `sentence` | The server displays an accepted sentence or its verified rewrite. |
-| `placeholder` | The server holds the sentence pending verification or repair and displays a temporary notice. |
+| `placeholder` | The server displays a temporary notice while the sentence awaits verification or repair, or while the sentence it depends on is held. |
 | `removed` | The server displays a removal notice for the sentence. |
 
 ## Removal reasons
 
-Each removed span carries one reason. If several checks fail, the server uses the first reason from the first failing check in the order it checks the sentence. The summary uses the phrase for each reason it counts.
+Each removed span carries one reason. If several checks fail, the server uses the first reason from the first failing check in the order it checks the sentence. A sentence that passed its own checks and was removed because it depended on a removed sentence carries `leaned_on_removed`. The summary uses the phrase for each reason it counts.
 
 | Reason | Phrase |
 |---|---|
@@ -196,6 +196,7 @@ Each removed span carries one reason. If several checks fail, the server uses th
 | `citation_written_out` | wrote out a citation itself instead of pointing to a passage |
 | `case_only_mentioned` | named a case that the cited opinion only mentions |
 | `figure_not_in_passage` | gave a date or number that is not in the passage it cited |
+| `leaned_on_removed` | depended on a sentence Legal removed |
 
 ## Citation entries
 

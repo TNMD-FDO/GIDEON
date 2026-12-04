@@ -22,6 +22,8 @@ from gideon.turn import (
     freeform,
     hold,
     kinds,
+    lean,
+    notice,
     pincite,
     plan,
     quotes,
@@ -278,6 +280,8 @@ class TurnLog(unittest.TestCase):
             "hold": {
                 "release_unit": None,
                 ANALYSIS_REPAIR: "off",
+                "lean_rule": lean.LEAN_RULE,
+                "lean": {key: dict.fromkeys(lean.LEAN_SHAPES, 0) for key in ("read", "removed")},
                 "paragraphs_released": None, "sentences_checked": 3, "source_claims": 2, "source_claims_shown": None,
                 "kinds": {"source_claim": 2},
                 "sentences": {"held": 3, "repaired": None, "removed": None},
@@ -473,6 +477,39 @@ class TurnLog(unittest.TestCase):
         )
         self.assertNotIn(SENTINEL, repr(kept))
 
+    def test_lean_rule_and_counts_project_only_the_allowed_values(self) -> None:
+        base = hold.ParagraphHold[object]((), **citation_inputs()).report
+        unknown = cast(lean.LeanShape, SENTINEL)
+        counts = hold.LeanCounts(
+            read={"restatement": 7, "list_item": True, "ordinal": -1, unknown: 9},
+            removed={"restatement": cast(int, SENTINEL), "list_item": 0, "ordinal": 2, unknown: 3},
+        )
+        for version, expected in ((lean.LEAN_RULE, lean.LEAN_RULE), (0, None), (-1, None), (True, None), (SENTINEL, None)):
+            with self.subTest(version=version):
+                self.turn.gate_report = replace(base, lean_rule=cast(int, version), lean=counts)
+                row = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+                report = cast(dict[str, dict[str, object]], row["gate_report"])["hold"]
+                self.assertEqual(report["lean_rule"], expected)
+                self.assertEqual(report["lean"], {"read": {"restatement": 7}, "removed": {"list_item": 0, "ordinal": 2}})
+                self.assertNotIn(SENTINEL, repr(report))
+
+    def test_lean_removal_has_a_count_and_no_sentence_removed_miss(self) -> None:
+        paragraph_hold = hold.ParagraphHold[object]((), **citation_inputs())
+        paragraph_hold.feed((citation.TextPiece(f"{SENTINEL} charged $719. In other words, the clerk recorded a charge."),))
+        (release,) = paragraph_hold.finish()
+        self.assertEqual(release.sentences[1].reason, notice.LEANED_ON_REMOVED)
+        self.turn.outcome = "complete"
+        self.turn.support_level = "ok"
+        self.turn.gate_report = release.report
+        row = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+        report = cast(dict[str, dict[str, object]], row["gate_report"])["hold"]
+        counts = dict.fromkeys(lean.LEAN_SHAPES, 0) | {"restatement": 1}
+        self.assertEqual(report["lean"], {"read": counts, "removed": counts})
+        self.assertEqual(row["misses"], [{
+            "kind": "sentence_removed", "position": {"paragraph": 1, "sentence": 1},
+            "check": "analysis_rule", "reason": "figure", "chunk_ids": [], "stage2_scores": [],
+        }])
+
     def test_gate_report_keeps_only_admitted_analysis_repair_arms(self) -> None:
         """Keep E57's arm as a vocabulary word in the turn's row."""
         report = hold.ParagraphHold[object]((), **citation_inputs()).report
@@ -665,6 +702,7 @@ class Imports(unittest.TestCase):
                             "gideon.turn.hold.CheckCounts", "gideon.turn.hold.HeldEnd",
                             "gideon.turn.hold.HoldEntry", "gideon.turn.hold.HoldReport",
                             "gideon.turn.kinds.SentenceKind",
+                            "gideon.turn.lean.LEAN_SHAPES",
                             "gideon.turn.pincite.PINCITE_RULE",
                             "gideon.turn.quotes.QUOTE_RULE",
                             "gideon.turn.repair.RepairOutcome", "gideon.turn.repair.RepairWord",

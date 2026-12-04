@@ -144,7 +144,7 @@ class TurnNotice(unittest.TestCase):
                     word = notice.removal_reason(check.id, reason)
                     self.assertEqual(word, words[reason] if isinstance(words, dict) else words)
                     mapped.add(word)
-        self.assertEqual(mapped, set(get_args(notice.RemovalReason)))
+        self.assertEqual(mapped, set(get_args(notice.RemovalReason)) - {notice.LEANED_ON_REMOVED})
         for check_id, reason in (("fictitious_check", "figure"), ("analysis_rule", "fictitious_reason")):
             with self.subTest(check=check_id, reason=reason), self.assertRaisesRegex(ValueError, "^unknown removal reason$"):
                 notice.removal_reason(check_id, reason)
@@ -161,9 +161,11 @@ class TurnNotice(unittest.TestCase):
             ("citation_written_out", "wrote out a citation itself instead of pointing to a passage"),
             ("case_only_mentioned", "named a case that the cited opinion only mentions"),
             ("figure_not_in_passage", "gave a date or number that is not in the passage it cited"),
+            ("leaned_on_removed", "depended on a sentence Legal removed"),
         )
         words = tuple(word for word, _ in wordings)
         self.assertEqual(get_args(notice.RemovalReason), words)
+        self.assertEqual(notice.LEANED_ON_REMOVED, words[-1])
         corpus = SearchedCorpus((), "2099-09-07")
         for word, phrase in wordings:
             for count, expected in (

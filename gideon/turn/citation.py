@@ -15,7 +15,7 @@ from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
-CITATION_FORMAT: Final = 6
+CITATION_FORMAT: Final = 7
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -225,19 +225,28 @@ def shown_cite(hit: CitationHit) -> str | None:
     return next((by_reporter[reporter] for reporter in _REPORTER_PREFERENCE if reporter in by_reporter), fallback)
 
 
+def _folded_side(side: str) -> str:
+    return " ".join(side.casefold().removeprefix("the ").split())
+
+
+def _government(side: str) -> bool:
+    """Recognize one side of a caption as a government party."""
+
+    party = _folded_side(side)
+    return party in STATE_NAMES or party.partition(" of ")[0] in _GOVERNMENT_PARTIES
+
+
 def _split_party(name: str) -> tuple[str, bool]:
     """Pick the short-form party and report whether the United States was dropped."""
 
     first, versus, second = name.partition(" v. ")
-    party = " ".join(first.casefold().removeprefix("the ").split())
-    government = party in STATE_NAMES or party.partition(" of ")[0] in _GOVERNMENT_PARTIES
-    if versus and government:
-        return second, party.startswith("united states") and second.strip() != first.strip()
+    if versus and _government(first):
+        return second, _folded_side(first).startswith("united states") and second.strip() != first.strip()
     return first, False
 
 
 def short_name(name: str) -> str:
-    """Pick the named party used in a short citation."""
+    """Pick the whole named party for the nested-case check and treatment panel."""
 
     party, _ = _split_party(name)
     return party
@@ -288,6 +297,22 @@ def source_party(case_name: str) -> str:
     selected, united_states = _split_party(case_name)
     party = selected.strip()
     return read_party(party, united_states)[0] if party else ""
+
+
+def _read_caption(name: str) -> tuple[str, str]:
+    """Return the shown full caption and the party named in short form."""
+
+    head, versus, tail = name.partition(" v. ")
+    first, second = head.strip(), tail.strip()
+    if not versus or not first or not second:
+        return name, short_name(name)
+
+    # The side the short form names keeps the United States evidence; the other side is read with none.
+    party = source_party(name)
+    if _government(head):
+        return f"{first} v. {second if _government(tail) else party}", party
+    other = second if _government(tail) else read_party(second, False)[0]
+    return f"{party} v. {other}", party
 
 
 def _fold(word: str) -> str:
@@ -552,7 +577,7 @@ def render_risk(risk: RiskSignal) -> str:
     if signal is None or qualifier is None:
         raise ValueError("unsupported risk signal or qualifier")
 
-    name = short_name(risk.name) if risk.name else ""
+    name = _read_caption(risk.name)[1] if risk.name else ""
     year = str(risk.year) if risk.year is not None else ""
     court = risk.court_form if risk.source == "pattern" else None
     court_year = " ".join(part for part in (court, year) if part)
@@ -661,8 +686,9 @@ def build_citation_parts(
     badges = _badges(hit)
 
     name = hit.case_name
-    if name and short:
-        name = short_name(name)
+    if name:
+        caption, party = _read_caption(name)
+        name = party if short else caption
     cite = shown_cite(hit)
     reference = cite
     if cite and pincite is not None and pincite.pages:

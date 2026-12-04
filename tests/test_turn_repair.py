@@ -51,11 +51,13 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(guardrail.writer, "dispatch_trip_row", self.trips.append))
 
     def finished_hold(
-        self, text: str, *, messages: tuple[str, ...] = (), config: Mapping[str, object] = RESEARCH_CONFIG,
+        self, text: str, *parts: str, messages: tuple[str, ...] = (), config: Mapping[str, object] = RESEARCH_CONFIG,
     ) -> ParagraphHold[object]:
         reader = TagReader(self.hits)
         hold = ParagraphHold[object](self.hits, config, **citation_inputs(messages=messages))
-        hold.feed(reader.feed(text) + reader.finish())
+        for part in (text, *parts):
+            hold.feed(reader.feed(part))
+        hold.feed(reader.finish())
         hold.finish()
         return hold
 
@@ -374,6 +376,75 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.trips, [guardrail.TripRow(
             LEGAL_BRANCH, expected.family, expected.pattern_id, guardrail.EVAL_SOURCE, CHAT_ID,
         )])
+
+    async def test_repair_candidate_screens_the_waiting_restatement_after_a_rewrite(self) -> None:
+        self.set_first_passage("The fictitious lantern stayed lit.")
+        restatement = 'In other words, the log says “The fictitious [7] lantern stayed lit” [SRC:1].'
+        draft = f"{HELD}\n{restatement}"
+        rewrite = "The clerk noted the lantern [SRC:1]."
+        candidate = f"{rewrite}\n{restatement.replace(' [7]', '')}"
+        reply = self.completion(rewrite)
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                hold = self.finished_hold(draft[:offset], draft[offset:])
+                with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+                    result = await self.call(hold, httpx.Response(200, content=reply))
+                self.assertEqual(judge.call_count, 1)
+                self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+                self.assertEqual(json.loads(self.requests[-1].content)["messages"][-2]["content"], draft)
+                self.assertEqual((result.outcome, result.trip, result.sent), ("complete", None, 1))
+                final = hold.resolve(result.ends)
+                assert final is not None
+                self.assertEqual((final.end, final.text), ("complete", candidate.replace(" [SRC:1]", "")))
+
+    async def test_repair_drops_a_passing_rewrite_after_its_antecedent_fails(self) -> None:
+        opening = "The lantern room is lit [SRC:1]."
+        dependent = "Put differently, the clerk misplaced the ledger [SRC:9]."
+        draft = f"{opening}\n\n{HELD}\n{dependent}"
+        failed = "The ledger went missing [SRC:?]."
+        rewrite = "The clerk located the lantern [SRC:1]."
+        reply = self.completion(failed, rewrite)
+        candidate = f"{opening}\n\n{failed}\n{rewrite}"
+        removed = notice.REMOVAL_NOTICE
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                hold = self.finished_hold(draft[:offset], draft[offset:])
+                with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+                    result = await self.call(hold, httpx.Response(200, content=reply))
+                self.assertEqual(judge.call_count, 1)
+                self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+                self.assertEqual((result.outcome, result.trip, result.sent), ("complete", None, 2))
+                self.assertEqual(tuple(end is not None for end in result.ends.values()), (False, True))
+                final = hold.resolve(result.ends)
+                assert final is not None
+                self.assertEqual(final.text, f"{opening.replace(' [SRC:1]', '')}\n\n{removed}\n{removed}")
+                self.assertEqual(final.sentences[-1].reason, "source_not_found")
+
+    async def test_repair_with_a_blank_antecedent_omits_the_dependents_tripping_rewrite(self) -> None:
+        passage = "In the fictitious lantern case, the total offense level is 23."
+        self.set_first_passage(passage)
+        opening = "The lantern room is lit [SRC:1]."
+        dependent = "That is, the clerk misplaced the ledger [SRC:9]."
+        draft = f"{opening}\n\n{HELD}\n{dependent}"
+        rewrite = f'The log quotes “{passage.removesuffix(".")}” [SRC:1].'
+        candidate = f"{opening}\n\n\n{dependent}"
+        with_rewrite = candidate.replace(dependent, rewrite)
+        self.assertIsInstance(guardrail.judge_rendered((with_rewrite,), with_rewrite), guardrail.Trip)
+        reply = self.completion(" \t ", rewrite)
+        removed = notice.REMOVAL_NOTICE
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                hold = self.finished_hold(draft[:offset], draft[offset:])
+                with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+                    result = await self.call(hold, httpx.Response(200, content=reply))
+                self.assertEqual(judge.call_count, 1)
+                self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+                self.assertEqual((result.outcome, result.trip, result.sent), ("complete", None, 2))
+                self.assertEqual(self.trips, [])
+                self.assertEqual(tuple(end is not None for end in result.ends.values()), (False, True))
+                final = hold.resolve(result.ends)
+                assert final is not None
+                self.assertEqual(final.text, f"{opening.replace(' [SRC:1]', '')}\n\n{removed}\n{removed}")
 
     async def test_held_sentence_past_the_repair_limit_keeps_its_marker_in_the_candidate(self) -> None:
         limit = repair.REPAIR_SENTENCE_LIMIT

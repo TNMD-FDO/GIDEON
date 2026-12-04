@@ -1272,12 +1272,12 @@ class Caddyfile(unittest.TestCase):
                 text = CaddyfileArtifact().emit(inputs(site_path))
                 self.assertIn(f"https://{site(site_path).hostname} {{", text)
                 self.assertNotIn("$", text)
-                block_start = text.index("    log {\n")
-                block_end = text.index("    }\n    redir /grafana", block_start) + len("    }\n")
+                block_start = text.index("\tlog {\n")
+                block_end = text.index("\t}\n\tredir /grafana", block_start) + len("\t}\n")
                 block = text[block_start:block_end]
                 lines = block.splitlines()
-                self.assertIn("        format filter {", lines)
-                self.assertIn("            wrap json", lines)
+                self.assertIn("\t\tformat filter {", lines)
+                self.assertIn("\t\t\twrap json", lines)
                 self.assertNotIn("format json", block)
                 self.assertNotIn("delete", block)
                 self.assertNotIn("hash", block)
@@ -1286,13 +1286,64 @@ class Caddyfile(unittest.TestCase):
                 self.assertEqual(block.count("replace "), 18)
                 for field in fields:
                     with self.subTest(field=field):
-                        field_line = f"                {field} query {{"
+                        field_line = f"\t\t\t\t{field} query {{"
                         field_index = lines.index(field_line)
-                        field_end = lines.index("                }", field_index)
+                        field_end = lines.index("\t\t\t\t}", field_index)
                         self.assertEqual(
                             lines[field_index + 1 : field_end],
-                            [f"                    replace {name} redacted" for name in parameters],
+                            [f"\t\t\t\t\treplace {name} redacted" for name in parameters],
                         )
+
+    def test_refuses_only_caller_url_fetch_paths_before_the_frontend_proxy(self) -> None:
+        paths = (
+            "/api/v1/retrieval/process/url",
+            "/api/v1/retrieval/process/web",
+            "/api/v1/retrieval/process/youtube",
+        )
+        expected = [form for path in paths for form in (path, f"{path}/")]
+        for site_path in (EXAMPLE, SECOND):
+            with self.subTest(site=site_path.name):
+                text = CaddyfileArtifact().emit(inputs(site_path))
+                lines = [line.strip() for line in text.splitlines()]
+                matcher = lines.index("@caller_url_fetch {")
+                matcher_end = lines.index("}", matcher + 1)
+                [path_line] = lines[matcher + 1 : matcher_end]
+                directive, *matched = path_line.split()
+                self.assertEqual(directive, "path")
+                self.assertCountEqual(matched, expected)
+                self.assertFalse(any("*" in path for path in matched))
+                for path in (
+                    "/api/v1/retrieval/process/web/search",
+                    "/api/v1/retrieval/process/file",
+                    "/api/chat/completions",
+                ):
+                    self.assertNotIn(path, matched)
+
+                refusal = lines.index("handle @caller_url_fetch {")
+                refusal_end = lines.index("}", refusal + 1)
+                [response] = lines[refusal + 1 : refusal_end]
+                directive, body, status = response.split("`")
+                self.assertEqual(directive.strip(), "respond")
+                self.assertEqual(status.strip(), "403")
+                self.assertEqual(
+                    json.loads(body), {"detail": "Fetching a web address is turned off on this system."}
+                )
+
+                catch_all = lines.index("handle {")
+                self.assertLess(refusal_end, catch_all)
+                upstream = "reverse_proxy open-webui:8080"
+                self.assertEqual(text.count(upstream), 1)
+                proxy = lines.index(f"{upstream} {{")
+                self.assertLess(catch_all, proxy)
+                self.assertLess(proxy, lines.index("}", catch_all + 1))
+
+    def test_rendered_indentation_uses_tabs_and_has_no_trailing_whitespace(self) -> None:
+        for site_path in (EXAMPLE, SECOND):
+            with self.subTest(site=site_path.name):
+                text = CaddyfileArtifact().emit(inputs(site_path))
+                for number, line in enumerate(text.splitlines(), start=1):
+                    self.assertFalse(line.lstrip("\t").startswith(" "), f"line {number}")
+                    self.assertEqual(line, line.rstrip(), f"line {number}")
 
     def test_missing_template_refuses_naming_it(self) -> None:
         with self.assertRaises(ValueError) as ctx:

@@ -13,7 +13,7 @@ type PlanInvalidDetail = Literal[
     "case_name_count", "case_name_length", "type",
 ]
 
-PLAN_VERSION: Final = "query-plan@2"
+PLAN_VERSION: Final = "query-plan@3"
 PLAN_INTENTS: Final[tuple[PlanIntent, ...]] = get_args(PlanIntent.__value__)
 
 PLAN_TIMEOUT_SECONDS: Final = 4  # E14 and E15's latency reading.
@@ -33,36 +33,43 @@ PLAN_SCHEMA: Final[dict[str, object]] = {
     "type": "object",
     "properties": {
         "intent": {"type": "string", "enum": list(PLAN_INTENTS)},
+        "case_names": {
+            "type": "array",
+            "maxItems": PLAN_MAX_CASE_NAMES,
+            "items": {"type": "string", "maxLength": PLAN_CASE_NAME_MAX_CHARS},
+        },
         "sub_queries": {
             "type": "array",
             "minItems": PLAN_MIN_SUB_QUERIES,
             "maxItems": PLAN_MAX_SUB_QUERIES,
             "items": {"type": "string", "minLength": PLAN_SUB_QUERY_MIN_CHARS, "maxLength": PLAN_SUB_QUERY_MAX_CHARS},
         },
-        "case_names": {
-            "type": "array",
-            "maxItems": PLAN_MAX_CASE_NAMES,
-            "items": {"type": "string", "maxLength": PLAN_CASE_NAME_MAX_CHARS},
-        },
     },
-    "required": ["intent", "sub_queries"],
+    "required": ["intent", "case_names", "sub_queries"],
     "additionalProperties": False,
 }
 
 PLAN_SYSTEM: Final = (
-    "Prepare a search plan for the current message. Use earlier messages only to resolve what the current "
+    "Prepare a search plan for the latest message. Use earlier messages only to resolve what the latest "
     "message refers to. Write one to four search queries. Each query must make sense on its own and include "
     "the context it needs. Keep each query short, a phrase of its key terms rather than a full sentence.\n\n"
     "Choose lookup when the user wants a specific case or other authority. Choose doctrinal when the user "
     "asks how the law applies to an issue or set of facts. Choose standard when the user asks for the governing "
     "test, rule, or standard of review. Choose existence when the user asks whether any authority has addressed "
     "an issue or reached a particular holding.\n\n"
-    "List a case name only if it appears in a user message, and copy it exactly as typed. Return only the search plan. "
-    "Do not answer the question or add citations of your own."
+    "List each case the user names in a user message, including a case named by one party alone, such as a single "
+    "surname, wherever the name stands in the sentence: the subject of a question, or after in, under, or cites. "
+    "A name placed before a word such as hearing, challenge, claim, test, motion, or case is the case that hearing "
+    "or test is named for, so list it too, after a, an, or a word such as as-applied or separate, and even when the "
+    'message also cites a rule or statute. For example, list Velnor in "Does a Velnor hearing apply here?" and '
+    'Corvane in "Could he still bring an as-applied Corvane challenge under the rule?" Copy each name exactly as '
+    "typed and leave out the words around it. A judge, a client, a statute, a rule, or a court is not a case name. "
+    "Write an empty list of case names when the user names no case. "
+    "Return only the search plan. Do not answer the question or add citations of your own."
 )
 
 _EARLIER_MESSAGES_LABEL: Final = "Earlier user messages:"
-_CURRENT_MESSAGE_LABEL: Final = "Current user message:"
+_LATEST_MESSAGE_LABEL: Final = "Latest user message:"
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +111,7 @@ def plan_messages(history: Sequence[str], message: str) -> tuple[list[dict[str, 
         first -= 1
     shown = shown[first:]
 
-    current = f"{_CURRENT_MESSAGE_LABEL}\n{message}"
+    current = f"{_LATEST_MESSAGE_LABEL}\n{message}"
     if shown:
         numbered = "\n\n".join(f"{number}. {earlier}" for number, earlier in enumerate(shown, start=1))
         current = f"{_EARLIER_MESSAGES_LABEL}\n{numbered}\n\n{current}"
@@ -143,12 +150,11 @@ def _invalid_constant(_: str) -> None:
 
 
 def _invalid_detail(document: dict[str, object]) -> PlanInvalidDetail | None:
-    required = {"intent", "sub_queries"}
-    if not required <= document.keys() <= required | {"case_names"}:
+    if document.keys() != {"intent", "case_names", "sub_queries"}:
         return "keys"
     intent = document["intent"]
     queries = document["sub_queries"]
-    names = document.get("case_names", [])
+    names = document["case_names"]
     if (
         not isinstance(intent, str)
         or not isinstance(queries, list) or any(not isinstance(query, str) for query in queries)
@@ -260,7 +266,7 @@ def read_plan(reply: bytes, shown: Sequence[str], message: str) -> PlanOutcome:
     queries: dict[str, str] = {}
     for query in cast(list[str], document["sub_queries"]):
         queries.setdefault(_fold(query), query.strip())
-    names, dropped = _guard_case_names(cast(list[str], document.get("case_names", [])), shown, message)
+    names, dropped = _guard_case_names(cast(list[str], document["case_names"]), shown, message)
     usage = completion.get("usage")
     tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
     return QueryPlan(

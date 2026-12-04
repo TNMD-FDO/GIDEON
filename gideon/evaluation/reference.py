@@ -3,6 +3,7 @@
 Reference files are the one stable, content-free record of an evaluation slice:
 ``eval/reference/<slice>/<list>.json`` contains the format number, the release
 identity, and one ``pass`` or ``fail`` verdict for each case in that id list.
+Format 2 also records the generation and the slice verdict.
 The format deliberately excludes run ids, timestamps, metrics, judges, case
 text, and other facts that can change without changing the release's verdicts.
 
@@ -12,6 +13,8 @@ shape and admits case IDs through the loader's shape and synthetic patterns.
 Its comparison only operates on already-loaded values. A regression
 is a reference ``pass`` that is a current ``fail``; gains, new cases, and
 dropped cases make a reference stale but never make the gate fail.
+``uncompared`` means the slice's rule skips comparison for the run. This
+outcome never fails a gate or makes a reference stale.
 Cases gated by a ceiling leave the regression and gain lists because the
 ceiling gates them by count; their changed verdicts are reported separately
 and never make the reference stale.
@@ -41,6 +44,7 @@ type ReferenceOutcome = Literal[
     "other-version",
     "regressed",
     "malformed",
+    "uncompared",
 ]
 
 FORMAT_VERSION: Final[int] = 2
@@ -52,6 +56,7 @@ OUTCOMES: Final[tuple[ReferenceOutcome, ...]] = (
     "other-version",
     "regressed",
     "malformed",
+    "uncompared",
 )
 REFERENCE_ROOT: Final[Path] = Path("eval", "reference")
 
@@ -116,6 +121,12 @@ class SliceReference:
     files: tuple[ReferenceFile, ...]
 
 
+def reference_generation(reference: SliceReference) -> str | None:
+    """Return the loaded files' shared generation, if recorded in their header."""
+
+    return reference.files[0].generation_id if reference.files else None
+
+
 @dataclass(frozen=True, slots=True)
 class ReferenceLoadResult:
     """A slice reference or every finding collected while reading it."""
@@ -142,6 +153,10 @@ class Comparison:
     dropped: tuple[str, ...]
     stale: bool
     ceiling: tuple[str, ...] = ()
+
+
+UNCOMPARED: Final[Comparison] = Comparison("uncompared", None, (), (), (), (), False)
+"""A run its slice's rule does not compare: no list, no tag, never stale."""
 
 
 def serialize_reference(reference: ReferenceFile) -> str:

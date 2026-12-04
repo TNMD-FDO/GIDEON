@@ -68,6 +68,7 @@ from test_research_qa_slice import (
     REPORTED_SLICES,
     RETRIEVAL,
     SECTION_ATTRIBUTION,
+    SYNTHESIS,
     TRAP,
     TREATMENT,
     UNANSWERABLE,
@@ -392,6 +393,7 @@ def _reference_files(
     eval_set_version: str | None = None,
     reference_verdicts: Mapping[str, reference.Verdict] | None = None,
     slice_name: str = "extraction",
+    generation_id: str | None = None,
 ) -> None:
     verdicts = {result.case_id: cast(reference.Verdict, result.verdict) for result in results}
     if reference_verdicts is not None:
@@ -399,7 +401,7 @@ def _reference_files(
     version = loaded.version if eval_set_version is None else eval_set_version
     for list_name, ids in loaded.slice_lists[slice_name].items():
         value = reference.ReferenceFile(
-            format=1,
+            format=1 if generation_id is None else reference.FORMAT_VERSION,
             product_version=gideon.__version__,
             corpus_lockfile=None,
             eval_set_version=version,
@@ -410,6 +412,8 @@ def _reference_files(
             repeats=1,
             set_digest=loaded.digest,
             cases={case_id: verdicts[case_id] for case_id in ids if case_id in verdicts},
+            generation_id=generation_id,
+            verdict=None if generation_id is None else "pass",
         )
         path = checkout / reference.REFERENCE_ROOT / slice_name / f"{list_name}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -730,7 +734,7 @@ class Command(unittest.TestCase):
                 command, "_run_repeats",
                 return_value=command._RunRepeats(slice_result, 5, 5, None),
             ),
-            patch.object(command, "_compare_reference", return_value=(comparison, "")),
+            patch.object(command, "_compare_reference", return_value=(comparison, "", False)),
             patch.object(command, "_paired_decision", return_value=paired),
             patch.object(command, "_decision_gate", wraps=command._decision_gate) as gate,
             patch.object(command, "print_stage", wraps=command.print_stage) as stages,
@@ -765,7 +769,7 @@ class Command(unittest.TestCase):
         self.assertEqual(recorded.gated_cases, slice_result.gated_cases)
         self.assertEqual(recorded.decision, decision.to_json(paired))
 
-    def test_decision_run_without_a_reference_reaches_the_gate_and_records_the_pairing(self) -> None:
+    def test_decision_run_reports_a_regression_and_records_the_passing_pairing(self) -> None:
         host = EvalHost()
         slice_name = "research-qa-retrieval"
         spec = SLICE_RUNNERS[slice_name]
@@ -775,9 +779,10 @@ class Command(unittest.TestCase):
         clusters = {cast(str, loaded.cases_by_id[case_id]["cluster_id"]) for case_id in case_ids}
         self.assertGreaterEqual(len(clusters), decision.CLUSTER_FLOOR)
         comparand_id = "22222222-3333-4444-8555-666666666666"
+        generation_row = _generation_row()
         comparand = command.record.ComparandRun(
             comparand_id, slice_name, loaded.version, loaded.digest, 1, "manual", False,
-            generation_id=_generation_row()["gen_id"], overrides={}, stack=PRODUCTION_STACK,
+            generation_id=generation_row["gen_id"], overrides={}, stack=PRODUCTION_STACK,
             results=tuple((case_id, 1, {"held_gold_passages": 2, "met_in_evidence": 0}) for case_id in case_ids),
         )
         slice_result = SliceResult(
@@ -788,23 +793,37 @@ class Command(unittest.TestCase):
             served_model_name=None, turns=None, ranked=None, checkpoint=results.no_checkpoint,
             started=NOW, forced=False, overrides={},
             record=command._RecordFacts("fictitious-profile", "a" * 40, False),
+            generation=command.GenerationAccess(
+                generation_row["gen_id"], generation_row["corpus_lockfile"], generation_row["state"],
+            ),
         )
         runner = Mock(return_value=slice_result)
         with (
+            tempfile.TemporaryDirectory() as directory,
             patch.dict(SLICE_RUNNERS, {slice_name: replace(spec, runner=runner)}),
             patch.object(command, "_prepare", return_value=prepared),
             patch.object(command.record, "read_run_metrics", return_value=(comparand, None)),
         ):
+            checkout = _reference_checkout(directory)
+            regressed = case_ids[0]
+            _reference_files(
+                checkout, loaded, slice_result.results, slice_name=slice_name,
+                generation_id=generation_row["gen_id"],
+                reference_verdicts={case_id: "pass" if case_id == regressed else "fail" for case_id in case_ids},
+            )
             code, stdout, stderr = _invoke(
                 ["eval", "run", "--slice", slice_name, "--decision", "--against", comparand_id],
-                **_run_kwargs(host),
+                **_run_kwargs(host, checkout=checkout),
             )
 
         self.assertEqual((code, stderr), (0, ""), stdout)
-        self.assertNotIn("reference:", stdout)
+        _assert_comparison_lines(self, stdout, "regressed", "pass")
+        self.assertIn(f"regressed {regressed}", stdout.splitlines())
         self.assertIn(f"decision: ok — in-evidence vs {comparand_id}", stdout)
         self.assertIn("record: ok", stdout)
-        self.assertIn(f"gate: ok — {spec.gate_pass}; {slice_name} keeps no reference; decision wins", stdout)
+        self.assertIn(f"gate: ok — {spec.gate_pass}; 1 regression against", stdout)
+        self.assertIn("; regressions are reported and not gated; decision wins", stdout)
+        self.assertNotIn(reference.REGRESSION_FIX, stdout)
         write, = (sql for _, sql in host.calls if sql is not None and "INSERT INTO eval_runs" in sql)
         run_bindings = write.partition("INSERT INTO eval_runs")[0]
         self.assertIn("\\set kind 'decision'", run_bindings)
@@ -1676,6 +1695,7 @@ def _invoke_engine_command(
     second_slice_name: str | None = None,
     stack_name: str = "ci",
     kind: str = "smoke",
+    checkout: Path = ROOT,
     rendered_dir: Path | None = None,
     set_root: Path | None = None,
     clock: Callable[[], datetime] | None = None,
@@ -1723,7 +1743,7 @@ def _invoke_engine_command(
         "eval", "run", *(flag for name in names for flag in ("--slice", name)), "--stack", stack_name,
         "--kind", kind, *set_args, *flags,
     ]
-    run_kwargs = _run_kwargs(host)
+    run_kwargs = _run_kwargs(host, checkout=checkout)
     if run_id_factory is not None:
         run_kwargs["run_id_factory"] = run_id_factory
     if rendered_dir is not None:
@@ -1740,11 +1760,10 @@ def _invoke_engine_command(
             replacement[name] = replace(replacement[name], runner=run_slice)
     first_spec = replacement.get(slice_name)
     if first_spec is not None and CallSurface.STORES in first_spec.surfaces:
-        if stack_name == CI_STACK:
-            host.generation_output = (
-                json.dumps(_sibling_row(run_kwargs["checkout_root"])) + "\n"
-                if generation_reply is None else generation_reply
-            )
+        if generation_reply is not None:
+            host.generation_output = generation_reply
+        elif stack_name == CI_STACK:
+            host.generation_output = json.dumps(_sibling_row(checkout)) + "\n"
         else:
             host.generation_output = json.dumps(_generation_row()) + "\n"
     with (
@@ -1766,6 +1785,147 @@ def _invoke_engine_command(
         else:
             select_directory.assert_not_called()
     return (*outcome, observed)
+
+
+class ResearchReferences(unittest.TestCase):
+    def setUp(self) -> None:
+        self.checkout = _reference_checkout(self.enterContext(tempfile.TemporaryDirectory()))
+        _copy_sibling_artifacts(self.checkout)
+        loaded = load_set(self.checkout / SET_ROOT).loaded
+        assert loaded is not None
+        self.loaded = loaded
+        self.live = _generation_row()
+
+    def plant_reference(
+        self, slice_name: str, *, generation_id: str | None, version: str | None = None,
+    ) -> str:
+        case_id = select_cases(self.loaded, slice_name).counted[0]
+        _reference_files(
+            self.checkout, self.loaded, (CaseResult(case_id, 1, "pass", {}),),
+            slice_name=slice_name, generation_id=generation_id, eval_set_version=version,
+        )
+        return case_id
+
+    def run_slice(
+        self, slice_name: str, host: EvalHost, rows: tuple[CaseResult, ...] = (), *,
+        flags: tuple[str, ...] = (), row: dict[str, str] | None = None,
+        stack_name: str = PRODUCTION_STACK, bounds_ok: bool = True,
+    ) -> tuple[int, str, str]:
+        result = SliceResult(bounds_ok, "Fictitious Research results\n", rows)
+        with patch.object(command.research_door, "probe", return_value=None):
+            code, stdout, stderr, _ = _invoke_engine_command(
+                host, slice_name=slice_name, stack_name=stack_name, kind="manual",
+                checkout=self.checkout, flags=flags, on_run=lambda _context: result,
+                generation_reply=json.dumps(self.live if row is None else row) + "\n",
+            )
+        return code, stdout, stderr
+
+    def test_plain_run_compares_on_its_generation_and_with_a_legacy_reference(self) -> None:
+        for generation_id in (self.live["gen_id"], None):
+            with self.subTest(generation=generation_id):
+                case_id = self.plant_reference(LOOKUP, generation_id=generation_id)
+                code, stdout, stderr = self.run_slice(LOOKUP, EvalHost(), (CaseResult(case_id, 1, "pass", {}),))
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                _assert_comparison_lines(self, stdout, "current", "pass")
+                self.assertNotIn("reference reason:", stdout)
+
+    def test_arm_and_selection_skip_the_reference_read(self) -> None:
+        self.plant_reference(LOOKUP, generation_id=self.live["gen_id"])
+        for flags, reason in (
+            (("--baseline", "plan-off"), "run uses a baseline arm"),
+            (("--tuning",), "run uses a --tuning selection"),
+        ):
+            with (
+                self.subTest(flags=flags),
+                patch.object(reference, "read_reference", wraps=reference.read_reference) as reader,
+            ):
+                code, stdout, stderr = self.run_slice(LOOKUP, EvalHost(), flags=flags)
+                reader.assert_not_called()
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                _assert_comparison_lines(self, stdout, "uncompared", "pass")
+                self.assertEqual(
+                    [line for line in stdout.splitlines() if line.startswith("reference reason:")],
+                    [f"reference reason: {reason}"],
+                )
+                self.assertIn("; reference uncompared", stdout)
+                self.assertNotIn("eval reference --run", stdout)
+
+    def test_plain_run_reports_absence(self) -> None:
+        code, stdout, stderr = self.run_slice(LOOKUP, EvalHost())
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        _assert_comparison_lines(self, stdout, "absent", "pass")
+        self.assertIn(f"no reference for {LOOKUP}", stdout)
+        self.assertNotIn("reference reason:", stdout)
+
+    def test_malformed_and_other_version_take_precedence_over_a_generation_mismatch(self) -> None:
+        other_generation = self.live["gen_id"] + "-previous"
+        self.plant_reference(LOOKUP, generation_id=other_generation, version="eval-v-fictitious-other")
+        code, stdout, stderr = self.run_slice(LOOKUP, EvalHost())
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        _assert_comparison_lines(self, stdout, "other-version", "pass")
+        self.assertNotIn("reference reason:", stdout)
+
+        self.plant_reference(LOOKUP, generation_id=other_generation)
+        path = next((self.checkout / reference.REFERENCE_ROOT / LOOKUP).glob("*.json"))
+        path.write_text("fictitious malformed reference", encoding="utf-8")
+        code, stdout, stderr = self.run_slice(LOOKUP, EvalHost())
+        self.assertEqual(code, 1, stdout)
+        self.assertIn(str(path.relative_to(self.checkout)), stderr)
+        _assert_comparison_lines(self, stdout, "malformed", "pass")
+        self.assertNotIn("reference reason:", stdout)
+        self.assertIn(reference.SLICE_REPAIR_FIX, stdout)
+
+    def test_another_generation_offers_the_writer_only_for_a_recorded_live_production_run(self) -> None:
+        previous = self.live["gen_id"] + "-previous"
+        case_id = self.plant_reference(LOOKUP, generation_id=previous)
+        run_cases = (CaseResult(case_id, 1, "fail", {}),)
+        for stack_name, state, write_rc, status, writer in (
+            (PRODUCTION_STACK, "live", 0, "", True),
+            (PRODUCTION_STACK, "built", 0, "", False),
+            (CI_STACK, "live", 0, "", False),
+            (PRODUCTION_STACK, "live", 1, "", False),
+            (PRODUCTION_STACK, "live", 0, " M changed.py\n", False),
+        ):
+            with self.subTest(stack=stack_name, state=state, write_rc=write_rc, dirty=bool(status)):
+                row = {**self.live, "state": state}
+                flags = ("--generation", row["gen_id"]) if state == "built" or stack_name == CI_STACK else ()
+                code, stdout, stderr = self.run_slice(
+                    LOOKUP, EvalHost(write_rc=write_rc, status_stdout=status), run_cases,
+                    flags=flags, row=row, stack_name=stack_name,
+                )
+                self.assertEqual((code, stderr), (write_rc, ""), stdout)
+                _assert_comparison_lines(self, stdout, "uncompared", "pass")
+                self.assertEqual(
+                    [line for line in stdout.splitlines() if line.startswith("reference reason:")],
+                    [f"reference reason: reference generation {previous} differs from the run generation"],
+                )
+                self.assertNotIn(f"regressed {case_id}", stdout)
+                self.assertIn("gate: ok", stdout)
+                writer_command = f"eval reference --run {RUN_ID}"
+                if writer:
+                    self.assertLess(stdout.index("record: ok"), stdout.index(writer_command))
+                else:
+                    self.assertNotIn(writer_command, stdout)
+
+    def test_a_research_regression_uses_the_slice_policy_in_the_gate_and_record(self) -> None:
+        for slice_name, bounds_ok, expected_pass in (
+            (RETRIEVAL, True, True), (LOOKUP, True, False), (RETRIEVAL, False, False),
+        ):
+            with self.subTest(slice_name=slice_name, bounds_ok=bounds_ok):
+                case_id = self.plant_reference(slice_name, generation_id=self.live["gen_id"])
+                host = EvalHost()
+                code, stdout, stderr = self.run_slice(
+                    slice_name, host, (CaseResult(case_id, 1, "fail", {}),), bounds_ok=bounds_ok,
+                )
+                self.assertEqual((code, stderr), (int(not expected_pass), ""), stdout)
+                _assert_comparison_lines(self, stdout, "regressed", "pass" if bounds_ok else "FAIL")
+                self.assertIn(f"regressed {case_id}", stdout.splitlines())
+                self.assertIn("gate: ok" if expected_pass else "gate: refuse", stdout)
+                self.assertEqual("regressions are reported and not gated" in stdout, slice_name == RETRIEVAL)
+                self.assertEqual(reference.REGRESSION_FIX in stdout, slice_name == LOOKUP)
+                sql, = (sql for _, sql in host.calls if sql is not None and "INSERT INTO eval_runs" in sql)
+                word = "pass" if expected_pass else "fail"
+                self.assertIn(f"\\set run_verdict '{word}'", sql)
 
 
 def _nightly_start() -> datetime:
@@ -2859,7 +3019,7 @@ class SliceRegistry(unittest.TestCase):
                 self.assertEqual(spec.categories, frozenset({("research-qa", category)}))
                 self.assertEqual(spec.repeats, 1)
                 self.assertEqual(spec.judge_prompt, prompt)
-                self.assertFalse(spec.compares_reference)
+                self.assertTrue(spec.compares_reference)
                 self.assertFalse(spec.accepts_assessments)
                 self.assertFalse(spec.accepts_ranked)
                 self.assertTrue(spec.accepts_selection)
@@ -2880,7 +3040,7 @@ class SliceRegistry(unittest.TestCase):
                 for phrase in ("failed turns", "unresolved pools", "Research service logs"):
                     self.assertIn(phrase, spec.gate_fix)
 
-    def test_nondecision_research_qa_entries_keep_no_reference(self) -> None:
+    def test_nondecision_research_qa_entries_settings(self) -> None:
         retrieval = SLICE_RUNNERS[RETRIEVAL]
         for name, category, prompt_id, gate_pass, gate_fail, gate_fix in (
             (
@@ -2937,7 +3097,7 @@ class SliceRegistry(unittest.TestCase):
                 self.assertEqual(spec.categories, frozenset({("research-qa", category)}))
                 self.assertEqual(spec.repeats, 1)
                 self.assertTrue(spec.accepts_selection)
-                self.assertFalse(spec.compares_reference)
+                self.assertTrue(spec.compares_reference)
                 self.assertFalse(spec.accepts_assessments)
                 self.assertFalse(spec.accepts_ranked)
                 self.assertFalse(spec.accepts_thinking_budget)
@@ -2951,6 +3111,18 @@ class SliceRegistry(unittest.TestCase):
                 self.assertEqual((spec.gate_pass, spec.gate_fail, spec.gate_fix), (
                     gate_pass + self.answer_gate_pass, gate_fail + self.answer_gate_fail, self.answer_gate_fix + gate_fix,
                 ))
+
+    def test_all_ten_research_entries_compare_and_only_five_report_regressions(self) -> None:
+        report_only = {"judgments", RETRIEVAL, SYNTHESIS, *REPORTED_SLICES}
+        gated = {LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT, EXISTENCE}
+        self.assertEqual({
+            name for name, spec in SLICE_RUNNERS.items() if spec.door_facts_key is not None
+        }, report_only | gated)
+        for name, spec in SLICE_RUNNERS.items():
+            with self.subTest(name=name):
+                if name in report_only | gated:
+                    self.assertTrue(spec.compares_reference)
+                self.assertEqual(spec.regression_fails_gate, name not in report_only)
 
     def test_report_readings_advance_both_research_definition_ids(self) -> None:
         self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@6")

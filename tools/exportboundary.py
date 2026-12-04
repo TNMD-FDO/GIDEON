@@ -92,6 +92,10 @@ EXCLUDED_PREFIXES = (
     "eval/sets/eval-v1/slices/research-qa-lookup/harvest.ids",  # leave with the excluded research questions
     "eval/reference/extraction/harvest.json",  # the harvest reference must leave with its id list
     "eval/reference/smoke/harvest.json",  # the smoke harvest reference must leave with its id list
+    "eval/reference/judgments/queries.json",  # the judgments reference leaves with its excluded query list
+    "eval/reference/research-qa-retrieval/harvest.json",  # the retrieval reference leaves with its excluded harvest list
+    "eval/reference/research-qa-synthesis/harvest.json",  # the synthesis reference leaves with its excluded harvest list
+    "eval/reference/research-qa-lookup/harvest.json",  # the lookup reference leaves with its excluded harvest list
     ".github/workflows/pin-watch.yml",  # the box pin-watch workflow
     ".github/dependabot.yml",  # Dependabot's development-repository trigger
     "bin",  # the development lifecycle launcher, naming excluded paths

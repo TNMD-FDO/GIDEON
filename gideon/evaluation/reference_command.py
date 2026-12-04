@@ -7,17 +7,21 @@ from pathlib import Path
 from stat import S_ISDIR
 from typing import Final, cast
 
-from gideon.evaluation import record, reference
+from gideon.evaluation import generation, record, reference
 from gideon.evaluation.command import git_argv, load_set_with_courts
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, print_findings
-from gideon.evaluation.slices import SLICE_RUNNERS
+from gideon.evaluation.slices import SLICE_RUNNERS, SliceSpec, is_plain_run
 from gideon.host import courts
-from gideon.host.report import Problem, StageResult, print_stage
+from gideon.host.render.ci import PRODUCTION_STACK
+from gideon.host.report import Problem, StageResult, command, print_stage
 from gideon.host.sysio import Host, PathLike, RealHost
 
 _READER_FIX: Final[str] = "Use a recorded run from the release's eval set, then retry."
 _CLEAN_FIX: Final[str] = "Run the evaluation from a clean checkout at the release tag, then retry."
 _OVERRIDES_FIX: Final[str] = "Run the evaluation without overrides, then retry."
+_LIVE_GENERATION_FIX: Final[str] = (
+    "Run a plain production evaluation on the live generation, then retry with its run id."
+)
 # A suite-wide run names no slice, so it has no key under eval/reference/;
 # a slice defines the reference when its suite lands.
 _SUITE_WIDE_FIX: Final[str] = (
@@ -52,16 +56,21 @@ def _tag_fix(checkout: Path, product_version: str) -> str:
 def _check(
     loaded: LoadedSet,
     run: record.RecordedRun,
+    slice_spec: SliceSpec | None,
     *,
+    live_generation: str | None,
     checkout: Path,
     host: Host,
 ) -> CheckResult:
+    if run.partial:
+        return Problem(
+            "recorded run is partial",
+            "Use a run that completed every repeat, then retry.",
+        )
     if run.git_dirty is not False:
         return Problem("recorded run was not clean", _CLEAN_FIX)
     if run.git_sha is None:
         return Problem("recorded run has no git sha", _CLEAN_FIX)
-    if run.overrides:
-        return Problem("recorded run has overrides", _OVERRIDES_FIX)
     if run.slice is None:
         return Problem("recorded run names no slice", _SUITE_WIDE_FIX)
     if run.slice not in loaded.slices:
@@ -69,7 +78,10 @@ def _check(
             f"recorded run names slice {run.slice!r}, which the loaded eval set does not hold",
             _READER_FIX,
         )
-    slice_spec = SLICE_RUNNERS.get(run.slice)
+    research = slice_spec is not None and slice_spec.door_facts_key is not None
+    plain = not run.overrides if slice_spec is None else is_plain_run(slice_spec, run.overrides)
+    if not plain:
+        return Problem("recorded run has overrides", _OVERRIDES_FIX)
     if slice_spec is not None and not slice_spec.compares_reference:
         return Problem(f"slice {run.slice!r} keeps no reference", _NO_REFERENCE_FIX)
     if run.eval_set_version != loaded.version:
@@ -77,13 +89,16 @@ def _check(
             f"recorded run is for {run.eval_set_version}, not {loaded.version}",
             _READER_FIX,
         )
-    if run.partial:
-        return Problem(
-            "recorded run is partial",
-            "Use a run that completed every repeat, then retry.",
-        )
     if run.set_digest != loaded.digest:
         return Problem("recorded run has a different eval-set digest", _READER_FIX)
+    if research:
+        if run.generation_id is None:
+            return Problem("recorded run has no generation id", _LIVE_GENERATION_FIX)
+        if run.generation_id != live_generation:
+            return Problem(
+                f"recorded run did not use production's live generation {live_generation}",
+                _LIVE_GENERATION_FIX,
+            )
 
     tag = f"v{run.product_version}^{{commit}}"
     try:
@@ -127,8 +142,14 @@ def _check(
             f"recorded run names unsigned cases: {' '.join(unsigned_ids)}",
             _UNSIGNED_FIX,
         )
+    previous = reference_result.reference
+    if research and previous is not None and previous.files and previous.files[0].eval_set_version == loaded.version:
+        previous_generation = reference.reference_generation(previous)
+        if previous_generation is not None and previous_generation != run.generation_id:
+            return run.slice, current, reference.UNCOMPARED
+
     comparison = reference.compare_reference(
-        reference_result.reference,
+        previous,
         current,
         loaded.version,
         ceiling_cases=(
@@ -258,6 +279,23 @@ def run_reference(
             "read",
             Problem("recorded run was not read", "Use a recorded run id, then retry."),
         )
+    slice_spec = None if run.slice is None else SLICE_RUNNERS.get(run.slice)
+    live_generation = None
+    if slice_spec is not None and slice_spec.door_facts_key is not None:
+        resolved = generation.resolve_generation(
+            io, rendered_dir, None, stack_name=PRODUCTION_STACK,
+            retry_command=command(f"eval reference --run {run_id}"),
+        )
+        if isinstance(resolved, Problem):
+            return _stage_refusal(
+                "read",
+                Problem(resolved.problem, f"Check production with {command('index report')}. {_LIVE_GENERATION_FIX}"),
+            )
+        if resolved.state != "live":
+            return _stage_refusal(
+                "read", Problem("production's generation record is not live", _LIVE_GENERATION_FIX),
+            )
+        live_generation = resolved.name
     print_stage(
         StageResult(
             "read",
@@ -267,15 +305,20 @@ def run_reference(
         )
     )
 
-    checked = _check(loaded, run, checkout=checkout, host=io)
+    checked = _check(loaded, run, slice_spec, live_generation=live_generation, checkout=checkout, host=io)
     if isinstance(checked, Problem):
         return _stage_refusal("check", checked)
     slice_name, current, comparison = checked
+    detail = (
+        "reference uncompared; replacing the predecessor generation's reference"
+        if comparison.outcome == "uncompared"
+        else f"reference {comparison.outcome}; no regression; ceiling {len(comparison.ceiling)}"
+    )
     print_stage(
         StageResult(
             "check",
             True,
-            f"reference {comparison.outcome}; no regression; ceiling {len(comparison.ceiling)}",
+            detail,
             "",
         )
     )

@@ -1,5 +1,5 @@
 {
-  "citation_format": 6,
+  "citation_format": 7,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -448,6 +448,190 @@
       },
       "short": true,
       "expected": "Beacon, 999 F.3d 42 [6]"
+    },
+    "full federal caption with lost commas": {
+      "hit": {"case_name": "United States v. Kevin McClain George Brandt, III Jason Davis"},
+      "expected": "United States v. McClain, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short federal caption with lost commas": {
+      "hit": {"case_name": "United States v. Kevin McClain George Brandt, III Jason Davis"},
+      "short": true,
+      "expected": "McClain, 999 F.3d 42 [1]"
+    },
+    "full federal caption with consolidated dockets": {
+      "hit": {
+        "case_name": "United States v. Francisco Sangineto-Miranda, (87-5667) Luray Betts, (87-5668) Enrique Vargas, (87-5711) & Benjamin Nelson, (87-5712)"
+      },
+      "expected": "United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short federal caption with consolidated dockets": {
+      "hit": {
+        "case_name": "United States v. Francisco Sangineto-Miranda, (87-5667) Luray Betts, (87-5668) Enrique Vargas, (87-5711) & Benjamin Nelson, (87-5712)"
+      },
+      "short": true,
+      "expected": "Sangineto-Miranda, 999 F.3d 42 [1]"
+    },
+    "full federal caption with a family name before the surname": {
+      "hit": {"case_name": "United States v. Lorenzo Cortez Colbert"},
+      "expected": "United States v. Lorenzo Cortez Colbert, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short federal caption with a family name before the surname": {
+      "hit": {"case_name": "United States v. Lorenzo Cortez Colbert"},
+      "short": true,
+      "expected": "Lorenzo Cortez Colbert, 999 F.3d 42 [1]"
+    },
+    "full private parties with given names": {
+      "hit": {"case_name": "Christa Walters v. Chad Stafford"},
+      "expected": "Walters v. Stafford, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short private parties with given names": {
+      "hit": {"case_name": "Christa Walters v. Chad Stafford"},
+      "short": true,
+      "expected": "Walters, 999 F.3d 42 [1]"
+    },
+    "full private party opposite a city": {
+      "hit": {"case_name": "Emil Ewolski v. City of Brunswick"},
+      "expected": "Ewolski v. City of Brunswick, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short private party opposite a city": {
+      "hit": {"case_name": "Emil Ewolski v. City of Brunswick"},
+      "short": true,
+      "expected": "Ewolski, 999 F.3d 42 [1]"
+    },
+    "full suffix opposite an abbreviated title": {
+      "hit": {"case_name": "Kirk Alford, Sr. v. Det. James Vernier"},
+      "expected": "Alford v. Vernier, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short suffix opposite an abbreviated title": {
+      "hit": {"case_name": "Kirk Alford, Sr. v. Det. James Vernier"},
+      "short": true,
+      "expected": "Alford, 999 F.3d 42 [1]"
+    },
+    "full government first party with irregular spacing": {
+      "hit": {"case_name": "The United  States  v.  Mary Lantern "},
+      "expected": "The United  States v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short government first party with irregular spacing": {
+      "hit": {"case_name": "The United  States  v.  Mary Lantern "},
+      "short": true,
+      "expected": "Lantern, 999 F.3d 42 [1]"
+    },
+    "full government second party": {
+      "hit": {"case_name": "Mary Lantern v. The State  of Beacon"},
+      "expected": "Lantern v. The State  of Beacon, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short government second party": {
+      "hit": {"case_name": "Mary Lantern v. The State  of Beacon"},
+      "short": true,
+      "expected": "Lantern, 999 F.3d 42 [1]"
+    },
+    "full given name opposite a state": {
+      "hit": {"case_name": "Ohio v. Mary Lantern"},
+      "expected": "Ohio v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short given name opposite a state": {
+      "hit": {"case_name": "Ohio v. Mary Lantern"},
+      "short": true,
+      "expected": "Lantern, 999 F.3d 42 [1]"
+    },
+    "full unlisted given name opposite a state": {
+      "hit": {"case_name": "Ohio v. Fictitious Lantern"},
+      "expected": "Ohio v. Fictitious Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short unlisted given name opposite a state": {
+      "hit": {"case_name": "Ohio v. Fictitious Lantern"},
+      "short": true,
+      "expected": "Fictitious Lantern, 999 F.3d 42 [1]"
+    },
+    "full unlisted given name opposite the United States": {
+      "hit": {"case_name": "United States v. Fictitious Lantern"},
+      "expected": "United States v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short unlisted given name opposite the United States": {
+      "hit": {"case_name": "United States v. Fictitious Lantern"},
+      "short": true,
+      "expected": "Lantern, 999 F.3d 42 [1]"
+    },
+    "full undivided proceeding": {
+      "hit": {"case_name": "In re Fictitious Lantern"},
+      "expected": "In re Fictitious Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short undivided proceeding": {
+      "hit": {"case_name": "In re Fictitious Lantern"},
+      "short": true,
+      "expected": "In re Fictitious Lantern, 999 F.3d 42 [1]"
+    },
+    "full undivided person": {
+      "hit": {"case_name": "Mary Lantern"},
+      "expected": "Mary Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short undivided person": {
+      "hit": {"case_name": "Mary Lantern"},
+      "short": true,
+      "expected": "Mary Lantern, 999 F.3d 42 [1]"
+    },
+    "full caption with a second versus": {
+      "hit": {"case_name": "Mary Lantern v. John Beacon v. Rose Finch"},
+      "expected": "Lantern v. John Beacon v. Rose Finch, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short caption with a second versus": {
+      "hit": {"case_name": "Mary Lantern v. John Beacon v. Rose Finch"},
+      "short": true,
+      "expected": "Lantern, 999 F.3d 42 [1]"
+    },
+    "full blank second side": {
+      "hit": {"case_name": "Mary Lantern v. "},
+      "expected": "Mary Lantern v. , 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short blank second side": {
+      "hit": {"case_name": "Mary Lantern v. "},
+      "short": true,
+      "expected": "Mary Lantern, 999 F.3d 42 [1]"
+    },
+    "full blank first side": {
+      "hit": {"case_name": " v. Mary Lantern"},
+      "expected": " v. Mary Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short blank first side": {
+      "hit": {"case_name": " v. Mary Lantern"},
+      "short": true,
+      "expected": "999 F.3d 42 [1]"
+    },
+    "negative pattern with a reduced name": {
+      "hit": {
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "overruled", "qualifier": "none",
+          "name": "Mary Lantern v. Rose Finch", "court_form": "6th Cir.", "year": 2026
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (overruled — see Lantern, 6th Cir. 2026) [1]"
+    },
+    "negative list with a reduced name": {
+      "hit": {
+        "risk": {
+          "state": "negative", "source": "list", "signal": "overruled", "qualifier": "none",
+          "name": "Ohio v. John Beacon", "court_form": null, "year": 2026
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (overruled by Beacon, 2026) [1]"
+    },
+    "caution pattern with a reduced name": {
+      "hit": {
+        "risk": {
+          "state": "caution", "source": "pattern", "signal": "disapproved", "qualifier": "none",
+          "name": "United States v. Fictitious Lantern", "court_form": "9th Cir.", "year": 2021
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (negative cite: Lantern, 9th Cir. 2021 — check) [1]"
+    },
+    "negative pattern with an undivided name": {
+      "hit": {
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "reversed", "qualifier": "none",
+          "name": "Mary Lantern", "court_form": "6th Cir.", "year": 2026
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (reversed — see Mary Lantern, 6th Cir. 2026) [1]"
     }
   },
   "names": {

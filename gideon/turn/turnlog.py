@@ -30,6 +30,7 @@ from gideon.turn.hold import (
     HoldReport,
 )
 from gideon.turn.kinds import SentenceKind
+from gideon.turn.lean import LEAN_SHAPES
 from gideon.turn.pincite import PINCITE_RULE
 from gideon.turn.quotes import QUOTE_RULE
 from gideon.turn.repair import RepairOutcome, RepairWord, RewriteTagCounts
@@ -424,6 +425,11 @@ def _gate_report(
         "hold": {
             "release_unit": _word(report.release_unit, ("paragraph",)),
             "analysis_repair": _word(report.analysis_repair, ANALYSIS_REPAIR_ARMS),
+            "lean_rule": _positive_int(report.lean_rule),
+            "lean": {
+                "read": _vocabulary_counts(report.lean.read, LEAN_SHAPES),
+                "removed": _vocabulary_counts(report.lean.removed, LEAN_SHAPES),
+            },
             "paragraphs_released": _nonnegative_int(report.paragraphs_released),
             "sentences_checked": _nonnegative_int(report.sentences_checked),
             "source_claims": _nonnegative_int(report.source_claims),

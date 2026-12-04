@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -61,10 +61,12 @@ from test_research_qa_slice import (
 from gideon.cli import build_parser
 from gideon.evaluation import (
     baselines,
+    challenger,
     command,
     rankmetrics2,
     research_qa_slice,
     sampling,
+    slices,
 )
 from gideon.evaluation.assessments import (
     ASSESSMENTS_FIX,
@@ -74,7 +76,7 @@ from gideon.evaluation.assessments import (
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet
 from gideon.evaluation.rankmetrics import RELEVANT_GRADE
 from gideon.evaluation.results import RunContext, SliceResult
-from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface, SliceSpec
+from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface, SliceSpec, is_plain_run
 from gideon.host import backuplock, models, report, secrets, stack, weights
 from gideon.host.corpus.lockfile import (
     read_lockfile_directory,
@@ -85,7 +87,7 @@ from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.render.engine import GENERATOR, RERANK
 from gideon.host.sysio import ReadBytesHost
 from gideon.turn import config as turn_config
-from gideon.turn.research import turn_hash
+from gideon.turn.research import THINKING_BUDGET, turn_hash
 
 _ENGINE_RESEARCH_SURFACES = frozenset({CallSurface.ENGINE, CallSurface.RESEARCH, CallSurface.STORES})
 
@@ -154,6 +156,10 @@ class SliceSurfaces(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requiring query_plan=on must name the engine surface"):
             replace(spec, surfaces=spec.surfaces - {CallSurface.ENGINE})
 
+    def test_reporting_regressions_requires_a_reference_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "must compare a reference"):
+            replace(SLICE_RUNNERS[RETRIEVAL], compares_reference=False)
+
     def test_query_plan_adds_the_engine_only_to_judgments_using_research(self) -> None:
         judgments = SLICE_RUNNERS["judgments"]
         for has_ranked, plan_on, expected in (
@@ -181,6 +187,78 @@ class SliceSurfaces(unittest.TestCase):
                 changed = replace(original, runner=runner)
                 self.assertIs(changed.runner, runner)
                 self.assertEqual(changed.surfaces, original.surfaces)
+
+
+class PlainRuns(unittest.TestCase):
+    def test_slice_without_research_requires_empty_overrides(self) -> None:
+        spec = SLICE_RUNNERS["extraction"]
+        self.assertTrue(is_plain_run(spec, {}))
+        self.assertFalse(is_plain_run(spec, {challenger.OVERRIDE_KEY: {}}))
+
+    def test_research_admits_ordinary_door_and_run_facts(self) -> None:
+        spec = SLICE_RUNNERS[RETRIEVAL]
+        key = spec.door_facts_key
+        assert key is not None
+        for overrides in (
+            {},
+            {key: {slices.DEFINITION_KEY: "fictitious-definition"}},
+            {key: {slices.DOOR_KEY: "fictitious-door"}},
+            {key: {slices.CONFIG_HASH_KEY: "fictitious-hash"}},
+            {research_qa_slice.RUN_KEY: {slices.DEFINITION_KEY: "fictitious-definition"}},
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertTrue(is_plain_run(spec, overrides))
+
+    def test_research_refuses_each_arm_selection_and_unknown_fact(self) -> None:
+        spec = SLICE_RUNNERS[RETRIEVAL]
+        key = spec.door_facts_key
+        assert key is not None
+        refused: tuple[Mapping[str, object], ...] = (
+            {key: {"baseline": "fictitious-baseline"}},
+            {key: {slices.TURN_OVERRIDES_KEY: {"query_plan": "fictitious-plan"}}},
+            {key: {slices.TURN_OVERRIDES_KEY: {THINKING_BUDGET: "off"}}},
+            {key: {slices.REQUIRED_OVERRIDES_KEY: ["query_plan"]}},
+            {key: {"ranked_sha256": "fictitious-ranked-digest"}},
+            {key: {"assessed_sha256": "fictitious-assessed-digest"}},
+            {key: {"assessed_prompt": "fictitious-assessor-prompt"}},
+            {key: {"assessed_model": "fictitious-assessor-model"}},
+            {key: {"fictitious-key": True}},
+            {key: None},
+            {challenger.OVERRIDE_KEY: {}},
+            {"fictitious-key": True},
+            {research_qa_slice.RUN_KEY: {}},
+            {research_qa_slice.RUN_KEY: None},
+        )
+        for overrides in refused:
+            with self.subTest(overrides=overrides):
+                self.assertFalse(is_plain_run(spec, overrides))
+        for selection in ("unsigned", "tuning", THINKING_BUDGET, "fictitious-key"):
+            with self.subTest(selection=selection):
+                self.assertFalse(is_plain_run(spec, {
+                    research_qa_slice.RUN_KEY: {
+                        slices.DEFINITION_KEY: "fictitious-definition", selection: True,
+                    },
+                }))
+
+    def test_existence_admits_only_its_forced_overrides_and_their_keys(self) -> None:
+        spec = SLICE_RUNNERS[EXISTENCE]
+        key = spec.door_facts_key
+        assert key is not None
+        required = dict(spec.required_overrides)
+        names = sorted(required)
+        self.assertTrue(is_plain_run(spec, {
+            key: {slices.TURN_OVERRIDES_KEY: required, slices.REQUIRED_OVERRIDES_KEY: names},
+        }))
+        for facts in (
+            {slices.TURN_OVERRIDES_KEY: required},
+            {slices.REQUIRED_OVERRIDES_KEY: names},
+            {slices.TURN_OVERRIDES_KEY: required, slices.REQUIRED_OVERRIDES_KEY: ["fictitious-key"]},
+            {slices.TURN_OVERRIDES_KEY: {"query_plan": "off"}, slices.REQUIRED_OVERRIDES_KEY: names},
+            {slices.TURN_OVERRIDES_KEY: {**required, THINKING_BUDGET: "off"},
+             slices.REQUIRED_OVERRIDES_KEY: names},
+        ):
+            with self.subTest(facts=facts):
+                self.assertFalse(is_plain_run(spec, {key: facts}))
 
 
 def _judgments_with_surfaces(surfaces: frozenset[CallSurface], use_ranked: bool) -> SliceSpec:
@@ -1284,7 +1362,14 @@ class ResearchPreparation(unittest.TestCase):
             f"door {command.research_door.TURN_PATH} probed, baseline shipped"
         ))
         self.assertEqual(host.lock_records, [])
-        self.assertEqual(_binding(_write_sql(host), "forced"), "false")
+        write_sql = _write_sql(host)
+        self.assertEqual(_binding(write_sql, "forced"), "false")
+        overrides = json.loads(_binding(write_sql, "overrides"))
+        self.assertEqual(set(overrides), {spec.door_facts_key})
+        self.assertEqual(set(overrides[spec.door_facts_key]), {
+            slices.DEFINITION_KEY, slices.DOOR_KEY, slices.CONFIG_HASH_KEY,
+        })
+        self.assertTrue(is_plain_run(spec, overrides))
         self.assertEqual((forced_code, forced_stdout), (1, ""))
         self.assertIn("--force is not valid for slice 'judgments', which does not reach the engine", forced_stderr)
 
@@ -1333,8 +1418,12 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(context.started, NOW)
                 self.assertEqual(context.started, datetime.fromisoformat(_binding(write_sql, "run_started_at")))
                 overrides = json.loads(_binding(write_sql, "overrides"))
-                self.assertEqual(overrides["research"], {"door": "turn", "config_hash": expected_hash})
-                self.assertEqual(overrides[research_qa_slice.RUN_KEY], {"definition": "research-qa@6"})
+                self.assertEqual(set(overrides), {spec.door_facts_key, research_qa_slice.RUN_KEY})
+                self.assertEqual(overrides[spec.door_facts_key], {
+                    slices.DOOR_KEY: "turn", slices.CONFIG_HASH_KEY: expected_hash,
+                })
+                self.assertEqual(overrides[research_qa_slice.RUN_KEY], {slices.DEFINITION_KEY: research_qa_slice.DEFINITION_ID})
+                self.assertTrue(is_plain_run(spec, overrides))
                 self.assertEqual(context.served_model_name, target.served_model_name)
                 self.assertEqual(context.judge_prompt_id, prompt_id)
                 if prompt_id is not None:
@@ -1373,9 +1462,10 @@ class ResearchPreparation(unittest.TestCase):
                 facts = json.loads(_binding(_write_sql(host), "overrides"))
                 self.assertEqual(facts["research"], {
                     "door": "turn", "config_hash": expected_hash,
-                    "turn_overrides": overrides, "required_overrides": ["query_plan"],
+                    slices.TURN_OVERRIDES_KEY: overrides, slices.REQUIRED_OVERRIDES_KEY: sorted(overrides),
                     **({} if baseline is None else {"baseline": baseline}),
                 })
+                self.assertEqual(is_plain_run(SLICE_RUNNERS[EXISTENCE], facts), baseline is None)
 
     def test_required_plan_keeps_the_landed_retrieval_facts_and_label(self) -> None:
         host = EvalHost()

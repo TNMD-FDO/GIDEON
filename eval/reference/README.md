@@ -42,8 +42,8 @@ references as evidence of a passing run of its lockfile's sample generation.
 `cases` maps case ids to `pass` or `fail`. A case passes only when every one
 of its repeats passes. The four comparison lists are derived at run time:
 
-- `regressed`: passed in the reference and fails now; this is the only list
-  that blocks the gate;
+- `regressed`: passed in the reference and fails now. The slice's registry
+  entry determines whether these regressions fail its gate;
 - `gained`: failed in the reference and passes now;
 - `new`: evaluated now but absent from the reference;
 - `dropped`: present in the reference but not evaluated now.
@@ -83,6 +83,32 @@ then writes one file per id list. A list with no evaluated case still gets an
 empty `cases` object. The command reports gained, new, dropped, and ceiling
 counts and whether the files were `written` or `unchanged`; it refuses to
 write over a regression among cases outside the slice's ceiling set.
+
+## Research references
+
+The Research slices with references are `judgments` and the `research-qa-`
+slices `lookup`, `unanswerable`, `section-attribution`, `treatment`, `existence`,
+`retrieval`, `synthesis`, `trap`, and `poisoned-premise`.
+
+Record each baseline from a plain production run on the live generation. Run
+the slice with its shipped settings and normal case selection. Settings the
+slice itself requires, such as the query plan for `research-qa-existence`, are
+part of a plain run. The writer refuses overrides, selection flags, and runs
+on any other generation, including a sample or an unpromoted build.
+
+`eval run` compares a plain run with the reference for the same generation.
+An arm, a selection, or a different generation yields `reference: uncompared`
+with a reason, and the reference comparison leaves the gate verdict to the
+slice. After a promotion, use the first plain run on the new live generation
+to record its baseline. The writer replaces the predecessor's reference as a
+whole.
+
+`judgments`, `research-qa-retrieval`, `research-qa-synthesis`, `research-qa-trap`,
+and `research-qa-poisoned-premise` report per-case regressions without failing
+their gates on those regressions. In every slice the writer still refuses to
+replace a reference on the same generation if a compared case regressed.
+
+## Release checks
 
 Every release runs the comparison at its own tag for the slices whose gate
 the release owns: `extraction`, and `smoke` on the CI sibling. `current` with exit 0

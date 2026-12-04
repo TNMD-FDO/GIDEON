@@ -52,6 +52,12 @@ DOCUMENT_FAILURE_REASONS: Final = frozenset({
     "no-text", "unparseable", "empty", "illegible", "interrupted",
 })
 PRECEDENTIAL_VALUES: Final = ("published", "unpublished", "unknown")
+# exempt: the Federal Appendix's spellings as the snapshot writes them; it prints unpublished opinions alone.
+_FEDERAL_APPENDIX: Final = frozenset({"F. App'x", "F. App’x", "Fed. Appx."})
+# exempt: the Federal Reporter's series, where a circuit's published opinions are reported.
+_FEDERAL_REPORTER: Final = frozenset({"F.2d", "F.3d", "F.4th"})
+# exempt: the letter of a cluster's source naming the court's own copy, whose status upstream reads right.
+_COURT_COPY: Final = "C"
 # exempt: two attempts are a starting value; only a stopped parse spends one.
 MAX_ATTEMPTS: Final = 2
 # exempt: the bound limits a queue argument and exceeds any one court's rows.
@@ -61,7 +67,7 @@ MODELS_ROOT: Final = Path("/data/models")
 _DOCKET_COLUMNS: Final = ("id", "docket_number", "court_id")
 _NAME_COLUMNS: Final = ("case_name", "case_name_full", "case_name_short")
 _CLUSTER_COLUMNS: Final = (
-    "id", "date_filed", "date_filed_is_approximate", "precedential_status", "docket_id",
+    "id", "date_filed", "date_filed_is_approximate", "precedential_status", "source", "docket_id",
     *_NAME_COLUMNS, "judges", "other_dates", "headmatter",
 )
 _CITATION_COLUMNS: Final = ("cluster_id", "volume", "reporter", "page")
@@ -82,7 +88,8 @@ PRESENT_SQL: Final = (
     "EXISTS (SELECT 1 FROM sections AS s WHERE s.doc_id = d.doc_id AND s.pipeline = %s "
     "AND s.typed_by = 'line' AND s.section_type IN ('concurrence', 'dissent', 'concurrence_dissent') "
     "AND NOT EXISTS (SELECT 1 FROM section_authors AS sa "
-    "WHERE sa.section_id = s.section_id AND sa.pipeline = s.pipeline)) AS section_authors_missing "
+    "WHERE sa.section_id = s.section_id AND sa.pipeline = s.pipeline)) AS section_authors_missing, "
+    "o.precedential "
     "FROM opinions AS o JOIN documents AS d ON d.doc_id = o.doc_id "
     "WHERE d.source = %s AND d.source_snapshot = %s AND o.court = %s"
 )
@@ -100,6 +107,7 @@ NAME_SQL: Final = "UPDATE opinions SET case_name = %s WHERE doc_id = %s"
 FLAG_SQL: Final = "UPDATE opinions SET per_curiam = %s WHERE doc_id = %s"
 AUTHOR_SQL: Final = "UPDATE opinions SET author = %s WHERE doc_id = %s"
 EN_BANC_SQL: Final = "UPDATE opinions SET en_banc = %s WHERE doc_id = %s"
+PRECEDENTIAL_SQL: Final = "UPDATE opinions SET precedential = %s WHERE doc_id = %s"
 READ_COURT_AUTHORS_SQL: Final = "SELECT DISTINCT author FROM opinions WHERE court = %s AND author <> ''"
 RETRY_SQL: Final = "UPDATE documents SET attempts = attempts + 1 WHERE doc_id = %s"
 GIVE_BACK_SQL: Final = (
@@ -218,6 +226,7 @@ class PresentRow:
     authored: bool
     en_banc_read: bool
     section_authors_missing: bool
+    precedential: str
 
     def treated_at(self, pipeline: str) -> bool:
         """Whether the current pattern set completed under this pipeline."""
@@ -314,6 +323,7 @@ class IngestCounts:
     en_banc_by_rule: Mapping[enbanc.RuleName, int]
     section_authored: int
     section_author_mismatched: int
+    precedential_rewritten: int
 
 
 class DocumentRecord(Protocol):
@@ -327,6 +337,7 @@ class DocumentRecord(Protocol):
     def write_flag(self, doc_id: str, per_curiam: bool) -> None: ...
     def write_author(self, doc_id: str, author: str) -> None: ...
     def write_en_banc(self, doc_id: str, en_banc: bool) -> None: ...
+    def write_precedential(self, doc_id: str, precedential: str) -> None: ...
     def read_court_authors(self, court: str) -> tuple[str, ...]: ...
     def write_section_authors(
         self, doc_id: str, pipeline: str, rows: tuple[sectionauthors.SectionAuthorRow, ...],
@@ -491,11 +502,12 @@ class PsycopgRecord:
                 str(treated_under) if treated_under is not None else None,
                 str(treated_pipeline) if treated_pipeline is not None else None,
                 bool(chunked), bool(named), bool(flagged), bool(authored), bool(en_banc_read),
-                bool(section_authors_missing),
+                bool(section_authors_missing), str(precedential),
             )
             for opinion_id, doc_id, status, attempts, text_source, sha256,
             canonical_sha256, sectioned, anchored, cited, treated_under,
-            treated_pipeline, chunked, named, flagged, authored, en_banc_read, section_authors_missing in rows
+            treated_pipeline, chunked, named, flagged, authored, en_banc_read,
+            section_authors_missing, precedential in rows
         }
 
     def begin(self, document: NewDocument, opinion: NewOpinion) -> None:
@@ -534,6 +546,11 @@ class PsycopgRecord:
         """Commit the cluster's en banc verdict for an existing opinion."""
 
         self._run(((EN_BANC_SQL, (en_banc, doc_id)),))
+
+    def write_precedential(self, doc_id: str, precedential: str) -> None:
+        """Commit the opinion's computed precedential status."""
+
+        self._run(((PRECEDENTIAL_SQL, (precedential, doc_id)),))
 
     def read_court_authors(self, court: str) -> tuple[str, ...]:
         """Read the court's distinct recorded opinion author spellings."""
@@ -674,6 +691,7 @@ class _Cluster:
     decided_date: date
     approximate: bool
     precedential_raw: str
+    source: str
     case_name: str
     en_banc: bool
     en_banc_rule: enbanc.RuleName | None
@@ -721,6 +739,7 @@ class _Progress:
     error: str = "-"
     section_authored: int = 0
     section_author_mismatched: int = 0
+    precedential_rewritten: int = 0
 
     def count_en_banc(self, rule: enbanc.RuleName | None) -> None:
         if rule is not None:
@@ -734,7 +753,7 @@ class _Progress:
             self.pgmap_checked, self.pgmap_disagreeing, self.cited,
             self.treated, self.signalled, self.chunked, self.named, self.flagged, self.authored,
             self.en_banc_backfilled, self.en_banc_true, dict(self.en_banc_by_rule),
-            self.section_authored, self.section_author_mismatched,
+            self.section_authored, self.section_author_mismatched, self.precedential_rewritten,
         )
 
 
@@ -745,7 +764,7 @@ def _log(progress: _Progress, action: str) -> None:
         "pgmap_checked=%d pgmap_disagreeing=%d cited=%d treated=%d "
         "signalled=%d chunked=%d named=%d flagged=%d authored=%d "
         "en_banc_backfilled=%d section_authored=%d section_author_mismatched=%d "
-        "en_banc_true=%d en_banc_by_rule=%s en_banc_rule=%d "
+        "precedential_rewritten=%d en_banc_true=%d en_banc_by_rule=%s en_banc_rule=%d "
         "ambiguous=%d seconds=%.3f error=%s",
         action, progress.job, progress.label, progress.court, progress.seen,
         progress.present, progress.ready, progress.failed, progress.retried,
@@ -753,7 +772,8 @@ def _log(progress: _Progress, action: str) -> None:
         progress.pgmap_checked, progress.pgmap_disagreeing, progress.cited,
         progress.treated, progress.signalled, progress.chunked, progress.named,
         progress.flagged, progress.authored, progress.en_banc_backfilled,
-        progress.section_authored, progress.section_author_mismatched, progress.en_banc_true,
+        progress.section_authored, progress.section_author_mismatched,
+        progress.precedential_rewritten, progress.en_banc_true,
         ",".join(f"{rule}={count}" for rule, count in sorted(progress.en_banc_by_rule.items())) or "-",
         enbanc.EN_BANC_RULE, progress.ambiguous,
         max(0.0, progress.monotonic() - progress.started),
@@ -892,7 +912,7 @@ def _load_clusters(court_dir: Path, court: str, level: str, progress: _Progress)
                 _positive_integer(fields[columns["docket_id"]], table),
                 _date(fields[columns["date_filed"]], table),
                 approximate == "t", fields[columns["precedential_status"]],
-                case_name, rule is not None, rule,
+                fields[columns["source"]], case_name, rule is not None, rule,
             )
     return clusters
 
@@ -900,11 +920,13 @@ def _load_clusters(court_dir: Path, court: str, level: str, progress: _Progress)
 def _load_cite_map(
     whole: Path, courts: list[str], court: str, progress: _Progress,
 ) -> tuple[
-    dict[int, list[str]], dict[tuple[str, str, str], int | None], dict[int, str],
+    dict[int, list[str]], dict[tuple[str, str, str], int | None], dict[int, str], frozenset[int],
 ]:
     citing_court: dict[int, list[str]] = {}
     by_key: dict[tuple[str, str, str], int | None] = {}
     cluster_court: dict[int, str] = {}
+    appendix_clusters: set[int] = set()
+    federal_reporter_clusters: set[int] = set()
     table = "citations"
     for staged_court in courts:
         court_dir = whole / staged_court
@@ -914,18 +936,20 @@ def _load_cite_map(
             for fields, _ in rows:
                 cluster_id = _positive_integer(fields[columns["cluster_id"]], table)
                 cluster_court[cluster_id] = staged_court
-                key = (
-                    fields[columns["volume"]], fields[columns["reporter"]],
-                    fields[columns["page"]],
-                )
+                reporter = fields[columns["reporter"]]
+                key = (fields[columns["volume"]], reporter, fields[columns["page"]])
                 if staged_court == court:
                     citing_court.setdefault(cluster_id, []).append(" ".join(key))
+                    if reporter in _FEDERAL_APPENDIX:
+                        appendix_clusters.add(cluster_id)
+                    elif reporter in _FEDERAL_REPORTER:
+                        federal_reporter_clusters.add(cluster_id)
                 if key not in by_key:
                     by_key[key] = cluster_id
                 elif by_key[key] is not None and by_key[key] != cluster_id:
                     by_key[key] = None
                     progress.ambiguous += 1
-    return citing_court, by_key, cluster_court
+    return citing_court, by_key, cluster_court, frozenset(appendix_clusters - federal_reporter_clusters)
 
 
 def _document_id(opinion_id: int, snapshot_date: date) -> str:
@@ -999,9 +1023,20 @@ def _anchor_rows(
         raise CaselawFailure("anchors", error=type(exc).__name__) from exc
 
 
-def _precedential(raw: str) -> str:
+def _reporter_overrules(level: str, appendix_only: bool, source: str) -> bool:
+    # A circuit opinion the Federal Appendix alone reports is unpublished unless the cluster holds the court's copy.
+    return level == "circuit" and appendix_only and _COURT_COPY not in source
+
+
+def _precedential(raw: str, reporter_overrules: bool) -> str:
+    if reporter_overrules:
+        return "unpublished"
     # The two CourtListener values that state a status; every other is unknown.
     return {"Published": "published", "Unpublished": "unpublished"}.get(raw, "unknown")
+
+
+def _cluster_precedential(cluster: _Cluster, level: str, appendix_only: bool) -> str:
+    return _precedential(cluster.precedential_raw, _reporter_overrules(level, appendix_only, cluster.source))
 
 
 def _put(host: RealHost, root: Path, text: str) -> str:
@@ -1298,6 +1333,14 @@ def _backfill_en_banc(record: DocumentRecord, doc_id: str, cluster: _Cluster, pr
     progress.count_en_banc(cluster.en_banc_rule)
 
 
+def _rewrite_precedential(
+    record: DocumentRecord, previous: PresentRow, precedential: str, progress: _Progress,
+) -> None:
+    if previous.precedential != precedential:
+        record.write_precedential(previous.doc_id, precedential)
+        progress.precedential_rewritten += 1
+
+
 def ingest(
     snapshots_root: Path, work_root: Path, store_root: Path,
     label: str, snapshot: str, court: str, limit: int | None, job: int,
@@ -1339,8 +1382,9 @@ def ingest(
             failure_path.unlink(missing_ok=True)
             try:
                 dockets = _load_dockets(court_dir, progress)
-                clusters = _load_clusters(court_dir, court, geography[court].level, progress)
-                reporter_cites, cite_map, cluster_court = _load_cite_map(
+                level = geography[court].level
+                clusters = _load_clusters(court_dir, court, level, progress)
+                reporter_cites, cite_map, cluster_court, appendix_only_clusters = _load_cite_map(
                     whole, staged.courts, court, progress,
                 )
                 if find is None:
@@ -1370,8 +1414,9 @@ def ingest(
                         author = " ".join(fields[columns["author_str"]].split())
                         opinion_type = fields[columns["type"]]
                         previous = present.get(opinion_id)
+                        cluster = clusters.get(cluster_id)
+                        appendix_only = cluster_id in appendix_only_clusters
                         if previous is not None and previous.status == "ready" and not previous.named:
-                            cluster = clusters.get(cluster_id)
                             if cluster is None:
                                 raise CaselawFailure("stage-mismatch", table="opinions")
                             record.write_name(previous.doc_id, cluster.case_name)
@@ -1382,11 +1427,14 @@ def ingest(
                         if previous is not None and previous.status == "ready" and not previous.authored:
                             record.write_author(previous.doc_id, author)
                             progress.authored += 1
-                        if previous is not None and previous.status == "ready" and not previous.en_banc_read:
-                            cluster = clusters.get(cluster_id)
+                        if previous is not None and previous.status == "ready":
                             if cluster is None:
                                 raise CaselawFailure("stage-mismatch", table="opinions")
-                            _backfill_en_banc(record, previous.doc_id, cluster, progress)
+                            if not previous.en_banc_read:
+                                _backfill_en_banc(record, previous.doc_id, cluster, progress)
+                            _rewrite_precedential(
+                                record, previous, _cluster_precedential(cluster, level, appendix_only), progress,
+                            )
                         if (previous is not None and previous.status == "ready"
                                 and previous.sectioned and previous.section_authors_missing):
                             staged_text = {name: fields[columns[name]] for name in opiniontext.TEXT_SOURCES}
@@ -1425,18 +1473,17 @@ def ingest(
                         active_doc: str | None = None
                         try:
                             if previous is not None:
-                                cluster = None
-                                if not previous.en_banc_read:
-                                    cluster = clusters.get(cluster_id)
-                                    if cluster is None:
-                                        raise CaselawFailure("stage-mismatch", table="opinions")
+                                if cluster is None:
+                                    raise CaselawFailure("stage-mismatch", table="opinions")
                                 record.retry(previous.doc_id)
                                 active_doc = previous.doc_id
                                 progress.retried += 1
-                                if cluster is not None:
+                                if not previous.en_banc_read:
                                     _backfill_en_banc(record, active_doc, cluster, progress)
+                                _rewrite_precedential(
+                                    record, previous, _cluster_precedential(cluster, level, appendix_only), progress,
+                                )
                             else:
-                                cluster = clusters.get(cluster_id)
                                 docket = dockets.get(cluster.docket_id) if cluster else None
                                 if cluster is None or docket is None or docket.court != court:
                                     raise CaselawFailure("stage-mismatch", table="opinions")
@@ -1449,7 +1496,7 @@ def ingest(
                                     NewOpinion(
                                         opinion_id, doc_id, court, cluster_id, docket.number,
                                         cluster.decided_date, cluster.approximate,
-                                        _precedential(cluster.precedential_raw),
+                                        _cluster_precedential(cluster, level, appendix_only),
                                         cluster.precedential_raw,
                                         tuple(reporter_cites.get(cluster_id, ())),
                                         opinion_type, cluster.case_name, per_curiam, author=author,

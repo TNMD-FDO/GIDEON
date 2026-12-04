@@ -67,7 +67,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 6)
+        self.assertEqual(citation.CITATION_FORMAT, 7)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -220,6 +220,33 @@ class RenderedCitation(unittest.TestCase):
         ):
             with self.subTest(caption=caption):
                 self.assertEqual(citation.short_name(caption), expected)
+
+    def test_short_form_party_agrees_with_the_full_caption_and_source_party(self) -> None:
+        captions: set[str | None] = {self.fixture["defaults"]["case_name"]}
+        for group in ("examples", "names"):
+            for example in self.fixture[group].values():
+                facts = example["hit"]
+                captions.add(facts.get("case_name"))
+                if risk := facts.get("risk"):
+                    captions.add(risk["name"])
+
+        base = replace(
+            self.hit("full reporter citation with an unavailable pincite"),
+            reporter_cites=(), docket=None, court_form=None, decided_date=None, en_banc=None, risk=None,
+        )
+        for caption in sorted(name for name in captions if name is not None):
+            with self.subTest(caption=caption):
+                hit = replace(base, case_name=caption)
+                full = citation.build_citation_parts(hit).lead
+                short = citation.build_citation_parts(hit, short=True).lead
+                first, versus, second = caption.partition(" v. ")
+                if versus and first.strip() and second.strip():
+                    self.assertEqual(short, citation.source_party(caption))
+                    self.assertIn(versus, full)
+                    self.assertIn(short, full.split(versus, 1))
+                else:
+                    self.assertEqual(full, caption)
+                    self.assertEqual(short, citation.short_name(caption))
 
     def test_a_controlling_published_hit_carries_no_badge(self) -> None:
         base = self.hit("full controlling published opinion without a pincite")

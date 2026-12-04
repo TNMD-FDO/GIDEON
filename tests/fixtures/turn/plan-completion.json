@@ -8,7 +8,7 @@
       "index": 0,
       "message": {
         "role": "assistant",
-        "content": "{\"intent\": \"doctrinal\", \"sub_queries\": [\"Sixth Circuit application of the moonbell notice rule to night harbor closures\", \"Quillfin v. Paperwharf moonbell notice rule for night closures in the Sixth Circuit\"], \"case_names\": [\"Quillfin v. Paperwharf\"]}",
+        "content": "{\"intent\": \"doctrinal\", \"case_names\": [\"Quillfin v. Paperwharf\"], \"sub_queries\": [\"Sixth Circuit application of the moonbell notice rule to night harbor closures\", \"Quillfin v. Paperwharf moonbell notice rule for night closures in the Sixth Circuit\"]}",
         "reasoning": null,
         "tool_calls": []
       },

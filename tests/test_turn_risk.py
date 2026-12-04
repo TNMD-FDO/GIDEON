@@ -145,7 +145,7 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
         baseline = fixture.fixture["examples"]["per curiam"]["expected"]
         courts = read_court_file(FIXTURES / "courts.json")
         for form, parenthetical in (
-            ("pattern", "(overruled in part — see Fictitious Lantern, 11th Cir. 2097)"),
+            ("pattern", "(overruled in part — see Lantern, 11th Cir. 2097)"),
             ("list", "(overruled by Fictitious Quartz, 2098)"),
             ("caution", "(negative cite: Fictitious Kestrel, 1st Cir. — check)"),
             ("unchecked", ""),

@@ -6,9 +6,11 @@ import sys
 import unittest
 from pathlib import Path
 
+from test_extraction_set import _available_case_files
 from test_host_import_boundary import absolute_targets
 from test_turn_legs import FIXTURES, turn_fixture
 
+from gideon.extraction.scoring import active_cases
 from gideon.turn import plan
 
 
@@ -20,6 +22,23 @@ class QueryPlan(unittest.TestCase):
         self.assertEqual(plan.PLAN_VERSION, fixture["version"])
         self.assertEqual(shown, tuple(fixture["history"]))
         self.assertEqual(plan.request_body(fixture["request"]["model"], messages), fixture["request"])
+        schema = fixture["request"]["response_format"]["json_schema"]["schema"]
+        self.assertEqual(list(schema["properties"]), schema["required"])
+
+        latest_only, _ = plan.plan_messages((), fixture["message"])
+        latest_content = fixture["request"]["messages"][-1]["content"].rsplit("\n\n", 1)[-1]
+        self.assertEqual(latest_only[-1]["content"], latest_content)
+
+    def test_system_instruction_contains_no_active_caption_labels(self) -> None:
+        files = tuple(tuple(line.record for line in lines) for _, _, lines in _available_case_files(self))
+        instruction = " ".join(plan.PLAN_SYSTEM.casefold().split())
+        matching_case_ids = {
+            case["id"]
+            for case in active_cases(files)
+            for label in case["expected"]["objects"]
+            if label["type"] == "caption" and " ".join(label["text"].casefold().split()) in instruction
+        }
+        self.assertFalse(matching_case_ids)
 
     def test_schema_uses_only_supported_keywords_and_the_planner_bounds(self) -> None:
         allowed = {
@@ -39,6 +58,9 @@ class QueryPlan(unittest.TestCase):
 
         properties = plan.PLAN_SCHEMA["properties"]
         assert isinstance(properties, dict)
+        required = ["intent", "case_names", "sub_queries"]
+        self.assertEqual(plan.PLAN_SCHEMA["required"], required)
+        self.assertEqual(list(properties), required)
         self.assertEqual(properties["intent"]["enum"], list(plan.PLAN_INTENTS))
         queries = properties["sub_queries"]
         self.assertEqual(queries["minItems"], plan.PLAN_MIN_SUB_QUERIES)
@@ -55,6 +77,7 @@ class QueryPlan(unittest.TestCase):
         reply = (FIXTURES / "plan-completion.json").read_bytes()
         envelope = json.loads(reply)
         expected = json.loads(envelope["choices"][0]["message"]["content"])
+        self.assertEqual(list(expected), plan.PLAN_SCHEMA["required"])
 
         outcome = plan.read_plan(reply, shown, fixture["message"])
 
@@ -181,6 +204,7 @@ class PlanReply(unittest.TestCase):
         overlong_name = name.ljust(plan.PLAN_CASE_NAME_MAX_CHARS + 1)
         cases: tuple[tuple[str, dict[str, object], plan.PlanInvalidDetail], ...] = (
             ("missing intent", {key: value for key, value in self.document.items() if key != "intent"}, "keys"),
+            ("missing case names", {key: value for key, value in self.document.items() if key != "case_names"}, "keys"),
             ("tools", {**self.document, "tools": []}, "keys"),
             ("scope before type", {**self.document, "scope": "Fictitious Moonbell Court", "intent": True}, "keys"),
             ("route field", {**self.document, "route": self.document["intent"]}, "keys"),
@@ -210,13 +234,24 @@ class PlanReply(unittest.TestCase):
     def test_sub_queries_are_stripped_and_duplicates_keep_the_first(self) -> None:
         first, other = self.document["sub_queries"]
         duplicate = " \t ".join(first.swapcase().split())
-        content = json.dumps({"intent": self.document["intent"], "sub_queries": [f" \n{first}\t ", duplicate, other]})
+        content = json.dumps({
+            **self.document, "case_names": [], "sub_queries": [f" \n{first}\t ", duplicate, other],
+        })
 
         outcome = plan.read_plan(self.with_content(content), self.shown, self.message)
 
         assert isinstance(outcome, plan.QueryPlan)
         self.assertEqual(outcome.sub_queries, (first, other))
         self.assertEqual(outcome.case_names, ())
+
+    def test_empty_case_name_list_is_valid_and_keeps_no_names(self) -> None:
+        content = json.dumps({**self.document, "case_names": []})
+
+        outcome = plan.read_plan(self.with_content(content), self.shown, self.message)
+
+        assert isinstance(outcome, plan.QueryPlan)
+        self.assertEqual(outcome.case_names, ())
+        self.assertEqual(outcome.case_names_dropped, 0)
 
     def test_case_names_keep_the_most_recent_user_span_and_count_guard_failures(self) -> None:
         earlier = "STRASSE v. Laterne"

@@ -311,9 +311,11 @@ All nine `research-qa` slices also read each answer before it is dropped, with c
 
 `--challenger --stack ci` runs the experiment in `config/challenger.yaml` beside the release configuration on the build box and records paired runs, or prints `skipped` when no challenger is set.
 
-`--decision --against <run-id>` runs guardrails five times in the weekend window, pairing each control's false refusal with the named run's to record the mean difference, its 95% interval, and a verdict of wins, loses, or undecided. Too few paired clusters causes a refusal without an interval. `research-qa-retrieval` and `research-qa-synthesis` also admit it from one run, pairing each case's share of held gold passages in the evidence, scored 0 for a synthesis answer that does not end complete, and compare no reference.
+`--decision --against <run-id>` runs guardrails five times in the weekend window, pairing each control's false refusal with the named run's to record the mean difference, its 95% interval, and a verdict of wins, loses, or undecided. Too few paired clusters causes a refusal without an interval. `research-qa-retrieval` and `research-qa-synthesis` also admit it from one run, pairing each case's share of held gold passages in the evidence, scored 0 for a synthesis answer that does not end complete; such a run is compared with the reference only when it carries no baseline word or override.
 
 `--force` starts a run outside its window and notes it on the run's record; engine-reaching runs still take the engine lock, so a held lock ordinarily refuses another. At the window's end, an engine-reaching run aborts, keeping completed repeats and recording a partial run.
+
+The ten Research slices, `judgments` and the nine `research-qa` ones, compare with their reference like for like only: a plain run, with no arm, no selection flag, and only the overrides the slice itself requires, on the generation the reference was recorded on. Any other run prints `reference: uncompared` and a `reference reason:` line naming the kind of arm or selection, or the reference's generation by id, and its gate is the slice's own. When a plain, clean production run on the live generation differs from the reference's generation, the gate row names the `eval reference` command that records the new generation's baseline. A regressed case fails `lookup`, `unanswerable`, `section-attribution`, `treatment`, and `existence`; in `retrieval`, `synthesis`, `trap`, `poisoned-premise`, and `judgments` it is printed and its gate row says the regressions are reported and not gated.
 
 A zero-tolerance gate reports counted cases and the 3/n bound on its gate row and `bound:` line before `verdict`, and a `research-qa` run's three answer rows report their own counts and bounds beside it; the count stays on the run record, while the bound is reported without gating. Recorded engine-reaching runs carry the engine's in-flight maximum and preemption count on the run and `record` rows, with those readings unknown when Prometheus is unreadable or engine scrapes do not cover the span.
 
@@ -321,7 +323,7 @@ At 21:00 office time, the nightly timer runs `general-smoke` then `guardrails` i
 
 ### gideon eval reference --run <id>
 
-Eval reference takes one recorded run as a tagged release's reference, writing one content-free file per ID list so a later comparison can block by ID when a case that passed there fails now; a mean does not gate. A developer runs it from a clean checkout at the release tag.
+Eval reference takes one recorded run as a tagged release's reference, writing one content-free file per ID list so a later comparison can block by ID when a case that passed there fails now; a mean does not gate. A developer runs it from a clean checkout at the release tag. A Research slice's run must also be plain and on production's live generation, which the writer reads before any write; a current reference of another generation is replaced whole, never compared.
 
 **Command.** `gideon eval reference --run <id>`.\
 **Steps.** [eval/reference/README.md](../eval/reference/README.md#commands).

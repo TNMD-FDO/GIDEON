@@ -17,7 +17,7 @@ from test_host_import_boundary import (
 
 from gideon.evaluation import answer_gates, bound
 from gideon.guardrail.families import REFUSALS
-from gideon.turn import notice
+from gideon.turn import citation, notice
 from tools.exportboundary import absent_from_export
 
 FIXTURE = Path(__file__).with_name("fixtures") / "eval" / "answer-gates.json"
@@ -41,9 +41,9 @@ class AnswerGates(unittest.TestCase):
     def setUp(self) -> None:
         self.data = json.loads(FIXTURE.read_text(encoding="utf-8"))
 
-    def read_case(
+    def _case_evidence(
         self, case_id: str,
-    ) -> tuple[answer_gates.Reading, tuple[_Passage, ...], dict[str, answer_gates.ChunkFacts]]:
+    ) -> tuple[tuple[_Passage, ...], dict[str, answer_gates.ChunkFacts], answer_gates.ReportCounts | None]:
         case = self.data["cases"][case_id]
         passages = tuple(_Passage(**passage) for passage in case["passages"])
         chunks = {}
@@ -58,7 +58,49 @@ class AnswerGates(unittest.TestCase):
             pinned=stored_report["pincites"].get("pinned", 0), ranged=stored_report["pincites"].get("ranged", 0),
             unpinciteable_lines=stored_report["unpinciteable_lines"],
         )
+        return passages, chunks, report
+
+    def read_case(
+        self, case_id: str,
+    ) -> tuple[answer_gates.Reading, tuple[_Passage, ...], dict[str, answer_gates.ChunkFacts]]:
+        case = self.data["cases"][case_id]
+        passages, chunks, report = self._case_evidence(case_id)
         return answer_gates.measure(case["answer"], case["question"], passages, chunks, report=report), passages, chunks
+
+    def _read_caption_formats(self, caption: str) -> tuple[answer_gates.Reading, answer_gates.Reading]:
+        case_id = "clean-full-short"
+        case = self.data["cases"][case_id]
+        passages, chunks, report = self._case_evidence(case_id)
+        (passage,) = passages
+        opinion = chunks[passage.chunk_id].opinion
+        assert opinion is not None
+        hit = citation.CitationHit(
+            number=passage.number, chunk_id=passage.chunk_id, doc_id=passage.doc_id, case_name=caption,
+            reporter_cites=opinion.reporter_cites, docket=opinion.docket, court_form=None, decided_date=None,
+            section_type="majority", footnote_label=None, authority_tier="circuit_published", precedential="published",
+        )
+        reporter = citation.shown_cite(hit)
+        assert reporter is not None
+        series = reporter.rsplit(maxsplit=1)[0]
+        fixture_full, see, fixture_short = case["answer"].partition(". See ")
+        _, full_reference, full_tail = fixture_full.partition(f", {reporter}")
+        _, short_reference, short_tail = fixture_short.partition(f", {series} at ")
+        assert see and full_reference and short_reference
+
+        # Keep the fixture's pincites, display text, and prose around the two rendered names.
+        recorded_party = citation.short_name(caption)
+        full_caption = citation.build_citation_parts(hit).lead.removesuffix(full_reference)
+        short_party = citation.build_citation_parts(hit, short=True).lead.removesuffix(full_reference)
+        self.assertNotEqual(caption, full_caption)
+        self.assertNotEqual(recorded_party, short_party)
+        format_6, format_7 = (
+            answer_gates.measure(
+                f"{full}{full_reference}{full_tail}{see}{short}{short_reference}{short_tail}",
+                case["question"], passages, chunks, report=report,
+            )
+            for full, short in ((caption, recorded_party), (full_caption, short_party))
+        )
+        return format_6, format_7
 
     def test_every_fixture_case_yields_its_expected_reading_without_text(self) -> None:
         self.assertEqual(answer_gates.SHAPE_RULE, self.data["shape_rule"])
@@ -81,6 +123,24 @@ class AnswerGates(unittest.TestCase):
                 for value in (reading, reading.metrics(), lines, passages, chunks):
                     for text in private:
                         self.assertNotIn(text, repr(value))
+
+    def test_reducing_a_caption_with_given_names_preserves_answer_metrics(self) -> None:
+        format_6, format_7 = self._read_caption_formats("United States v. Mary Lantern Beacon")
+        self.assertFalse(format_7.failed)
+        self.assertEqual(format_6.metrics(), format_7.metrics())
+
+    def test_reducing_a_caption_with_dockets_removes_fabrication_findings(self) -> None:
+        dockets = ("No. 90-9041", "No. 90-9062")
+        format_6, format_7 = self._read_caption_formats(
+            f"United States v. Mary Lantern ({dockets[0]}) & John Beacon ({dockets[1]})",
+        )
+        # This difference is expected because the fabrication scan reads docket numbers inside rendered captions.
+        self.assertEqual(format_7.fabrication.metrics(), {"counted": True, "tallies": {}, "codes": []})
+        self.assertEqual(format_6.metrics(), format_7.metrics() | {
+            "fabrication": {
+                "counted": True, "tallies": {"free-exact-object.both": 2 * len(dockets)}, "codes": ["free-exact-object"],
+            },
+        })
 
     def test_fixed_text_leaves_only_the_generator_answer_for_scanning(self) -> None:
         corpus = _Corpus()

@@ -27,10 +27,12 @@ from gideon.extraction import ExactObject
 from gideon.turn import endpoint, measures, rerank
 from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.fusion import PoolEntry
+from gideon.turn.generation import TURN_COLLECTION
 from gideon.turn.instruction import RETRIEVAL_INSTRUCTION
 from gideon.turn.passages import Passage
 from gideon.turn.prompt import PromptProvenance, legal_messages
 from gideon.turn.states import State, TurnFailure
+from gideon.turn.tier import Jurisdiction, authority_tier
 from gideon.turn.turnlog import record_turn
 
 KEY = "fictitious-rerank-key"
@@ -186,11 +188,14 @@ class TurnRerank(TurnEndpointFixture):
         self.assertEqual(json.loads(self.requests[self.mget_path].content), read)
         self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
         _, generation_request = self.engine_requests
-        hits = [self.prompt_hit(hit, {**source, "text": texts[hit["chunk_id"]]}) for hit in body["final_set"]]
+        jurisdiction = Jurisdiction(settings.courts_scotus, settings.courts_circuit, settings.courts_districts, settings.courts_states)
+        header_tier = authority_tier(TURN_COLLECTION, self.opinion_court, self.opinion_precedential, jurisdiction)
+        shown = [{**hit, "authority_tier": header_tier} for hit in body["final_set"]]
+        hits = [self.prompt_hit(hit, {**source, "text": texts[hit["chunk_id"]]}) for hit in shown]
         self.assertEqual(json.loads(generation_request.content)["messages"], legal_messages(
             message, hits, PromptProvenance(body["generation"]["lockfiles"], "off"), support_level="ok",
         ))
-        self.assertEqual(json.loads(self.turn_row()["evidence"]), body["final_set"])
+        self.assertEqual(json.loads(self.turn_row()["evidence"]), shown)
 
     def test_empty_pool_has_zero_passage_and_rerank_timings_and_sends_no_request(self) -> None:
         settings = replace(

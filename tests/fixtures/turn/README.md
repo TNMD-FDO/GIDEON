@@ -14,6 +14,7 @@
 - `frozen-evidence.json` supplies the pincite turn's final passages in order, with the fixture lockfile label, opinion facts, canonical offsets, and reporter-page data.
 - `generator-astral.sse` supplies a fictitious generator stream with a character outside the Basic Multilingual Plane before a cited sentence in the same paragraph.
 - `kind-rule.json` records `KIND_RULE` and fictitious sentences with their expected kinds, matched spans, unmatched types, and quotation states.
+- `lean-rule.json` records `LEAN_RULE` and fictitious answers with each sentence's line and paragraph positions and expected lean shape.
 - `legal-prompt.json` records a fictitious Legal turn with its citation-bearing history, expected name-only answer, evidence with court-file names and treatment signals, retrieval provenance, question, and assembled messages.
 - `passages-mget.json` supplies passage text, section types, document IDs, and token counts for three chunks, plus one missing chunk.
 - `pincite-rule.json` records the rule version, page-fit window, and expected mention pincites for fictitious spans, anchors, and reporter cites.

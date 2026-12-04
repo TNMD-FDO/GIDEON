@@ -1024,6 +1024,24 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.invoke(events.encode("text", body), events.encode("answer", body)), [text])
                 self.assertEqual(self.emitted, [{"type": "message", "data": {"content": text}}])
 
+    async def test_cards_join_a_lean_removal_with_an_adjacent_removal(self) -> None:
+        removed = notice.REMOVAL_NOTICE
+        text = f"{removed} {removed}"
+        spans: list[events.SentencePayload] = [
+            {
+                "start": start, "end": start + len(removed), "kind": "analysis", "shown": "removed",
+                "details": (), "citations": [], "quotations": [], "reason": reason,
+            }
+            for start, reason in ((0, "figure_without_passage"), (len(removed) + 1, notice.LEANED_ON_REMOVED))
+        ]
+        stored, = await self.invoke(
+            events.phase("generate", 1, line="Writing a fictitious answer"),
+            events.text(text, spans), events.answer(text, "complete", {}, sentences=spans), look="cards",
+        )
+        streamed = [event["data"]["content"] for event in self.emitted if event["type"] == "message"]
+        self.assertEqual(streamed, ["[2 sentences removed]"])
+        self.assertEqual(stored, "[2 sentences removed]")
+
     async def test_marked_answer_round_trips_as_history_with_label_and_without_underline(self) -> None:
         detail = "Fictitious hat"
         text = f"{detail} was blue."

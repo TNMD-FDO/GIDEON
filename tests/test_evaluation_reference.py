@@ -148,7 +148,7 @@ class Comparison(unittest.TestCase):
     def test_outcome_vocabulary_is_closed(self) -> None:
         self.assertEqual(
             set(reference.OUTCOMES),
-            {"current", "stale", "absent", "other-version", "regressed", "malformed"},
+            {"current", "stale", "absent", "other-version", "regressed", "malformed", "uncompared"},
         )
 
 
@@ -278,6 +278,25 @@ class Serialization(unittest.TestCase):
                 document = json.loads(before)
                 self.assertEqual("generation_id" in document, value.format == 2)
                 self.assertEqual("verdict" in document, value.format == 2)
+
+    def test_generation_reader_uses_the_loaded_files_shared_header(self) -> None:
+        for format_value, generation, verdict in (
+            (1, None, None),
+            (reference.FORMAT_VERSION, None, "pass"),
+            (reference.FORMAT_VERSION, GENERATION, "pass"),
+        ):
+            with self.subTest(format=format_value, generation=generation), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for list_name in LISTS:
+                    value = replace(
+                        _file(list_name), format=format_value, generation_id=generation,
+                        verdict=cast(reference.Verdict | None, verdict),
+                    )
+                    _write(root, value)
+                loaded = reference.read_reference(root, "extraction", LISTS, VERSION)
+                self.assertEqual(loaded.findings, ())
+                assert loaded.reference is not None
+                self.assertEqual(reference.reference_generation(loaded.reference), generation)
 
     def test_serialization_is_key_ordered_ascii_and_newline_terminated(self) -> None:
         text = reference.serialize_reference(

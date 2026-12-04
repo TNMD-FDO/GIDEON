@@ -17,10 +17,21 @@ from unittest.mock import patch
 
 import gideon
 from gideon.cli import main
-from gideon.evaluation import reference, reference_command
+from gideon.evaluation import (
+    challenger,
+    record,
+    reference,
+    reference_command,
+    research_qa_slice,
+    slices,
+)
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, load_set, select_cases
+from gideon.evaluation.generation import COLLECTION
 from gideon.host import report
+from gideon.host.index.generations import generation_name
+from gideon.host.index.sample import sample_name
 from gideon.host.sysio import Command, PathLike
+from gideon.turn.research import THINKING_BUDGET
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +48,9 @@ class WriterHost:
     def __init__(self, document: Mapping[str, object], *, reader_rc: int = 0) -> None:
         self.document = document
         self.reader_rc = reader_rc
+        self.generation_rc = 0
+        self.generation_stdout = ""
+        self.generation_error: OSError | None = None
         self.tag_rc = 0
         self.tag_stdout = GIT_SHA + "\n"
         self.calls: list[tuple[tuple[str, ...], str | None]] = []
@@ -60,6 +74,12 @@ class WriterHost:
         if command[0] == "git":
             return subprocess.CompletedProcess(list(command), self.tag_rc, self.tag_stdout, "git diagnostic")
         if command[0] == "docker":
+            if input is not None and "FROM public.index_generations" in input:
+                if self.generation_error is not None:
+                    raise self.generation_error
+                return subprocess.CompletedProcess(
+                    list(command), self.generation_rc, self.generation_stdout, "generation diagnostic",
+                )
             return subprocess.CompletedProcess(
                 list(command), self.reader_rc, json.dumps(self.document), "database diagnostic"
             )
@@ -173,6 +193,7 @@ def _write_references(
     *,
     eval_set_version: str | None = None,
     slice_name: str = "extraction",
+    generation_id: str | None = None,
 ) -> None:
     version = loaded.version if eval_set_version is None else eval_set_version
     for list_name, ids in loaded.slice_lists[slice_name].items():
@@ -188,6 +209,7 @@ def _write_references(
             repeats=1,
             set_digest=loaded.digest,
             cases={case_id: cases[case_id] for case_id in ids if case_id in cases},
+            generation_id=generation_id,
             verdict="pass",
         )
         path = checkout / reference.REFERENCE_ROOT / slice_name / f"{list_name}.json"
@@ -271,12 +293,12 @@ class CheckRefusals(unittest.TestCase):
         self.assertIn("does not name the recorded git sha", stdout)
         self.assertIn("rev-parse --verify", stdout)
 
-    def test_partial_recorded_run_refuses_before_digest_check(self) -> None:
+    def test_partial_recorded_run_refuses_before_other_run_checks(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             checkout = _checkout(directory)
             loaded = _loaded(checkout)
             host = WriterHost(
-                _document(loaded, partial=True, set_digest="fictitious-other-digest")
+                _document(loaded, partial=True, git_dirty=True, set_digest="fictitious-other-digest")
             )
             code, stdout, stderr = _invoke(host, checkout)
         self.assertEqual(code, 1)
@@ -554,6 +576,175 @@ class Writing(unittest.TestCase):
         self.assertTrue(files)
         for unsigned_id in loaded.unsigned_ids:
             self.assertTrue(all(unsigned_id not in content for content in contents))
+
+
+class ResearchWriting(unittest.TestCase):
+    slice_name = "research-qa-retrieval"
+
+    def setUp(self) -> None:
+        self.checkout = _checkout(self.enterContext(tempfile.TemporaryDirectory()))
+        self.loaded = _loaded(self.checkout)
+        self.reference_dir = self.checkout / reference.REFERENCE_ROOT / self.slice_name
+        if self.reference_dir.exists():
+            shutil.rmtree(self.reference_dir)
+        self.case_id = select_cases(self.loaded, self.slice_name).counted[0]
+        self.live = {
+            "gen_id": generation_name(COLLECTION, "corpus-2099-01-03", "fictitious-embedding"),
+            "corpus_lockfile": "corpus-2099-01-03",
+            "state": "live",
+        }
+        self.previous = generation_name(COLLECTION, "corpus-2099-01-02", "fictitious-embedding")
+        key = slices.SLICE_RUNNERS[self.slice_name].door_facts_key
+        assert key is not None
+        self.door_key = key
+        self.door_facts = {slices.DOOR_KEY: "turn", slices.CONFIG_HASH_KEY: "fictitious-config-hash"}
+        self.run_facts = {slices.DEFINITION_KEY: research_qa_slice.DEFINITION_ID}
+
+    def host_for(self, *, case_verdict: reference.Verdict = "pass", **changes: object) -> WriterHost:
+        fields = {
+            "slice": self.slice_name,
+            "generation_id": self.live["gen_id"],
+            "corpus_lockfile": self.live["corpus_lockfile"],
+            "overrides": {self.door_key: self.door_facts, research_qa_slice.RUN_KEY: self.run_facts},
+            "verdict": case_verdict,
+            "results": [{"case_id": self.case_id, "repeat": 1, "verdict": case_verdict}],
+            **changes,
+        }
+        host = WriterHost(_document(self.loaded, **fields))
+        host.generation_stdout = json.dumps(self.live) + "\n"
+        return host
+
+    def plant_reference(self, generation_id: str) -> None:
+        _write_references(
+            self.checkout, self.loaded, {self.case_id: "pass"},
+            slice_name=self.slice_name, generation_id=generation_id,
+        )
+
+    def reference_bytes(self) -> dict[Path, bytes]:
+        return {path: path.read_bytes() for path in self.reference_dir.glob("*.json")}
+
+    def assert_refused_without_writing(self, host: WriterHost, stage: str, problem: str, fix: str) -> None:
+        before = self.reference_bytes()
+        code, stdout, stderr = _invoke(host, self.checkout)
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn(f"{stage}: refuse — {problem}", stdout)
+        self.assertIn(fix, stdout)
+        self.assertNotIn("write:", stdout)
+        self.assertEqual(self.reference_bytes(), before)
+        self.assertFalse(host.writes)
+        self.assertFalse(host.chowns)
+
+    def test_plain_run_on_the_live_production_generation_writes_every_list(self) -> None:
+        host = self.host_for()
+        code, stdout, stderr = _invoke(host, self.checkout)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn("check: ok — reference absent", stdout)
+        self.assertIn("; written", stdout)
+        reads = [(argv, sql) for argv, sql in host.calls if argv[0] == "docker"]
+        self.assertEqual([argv for argv, _ in reads], [tuple(record.reader_argv("/etc/gideon/rendered"))] * 2)
+        run_sql, generation_sql = (sql for _, sql in reads)
+        assert run_sql is not None and generation_sql is not None
+        self.assertIn("FROM eval_runs", run_sql)
+        self.assertIn("FROM public.index_generations", generation_sql)
+        self.assertIn("state = 'live'", generation_sql)
+        self.assertEqual(set(host.writes), {
+            self.reference_dir / f"{list_name}.json" for list_name in self.loaded.slice_lists[self.slice_name]
+        })
+        result = reference.read_reference(
+            self.checkout, self.slice_name, self.loaded.slice_lists[self.slice_name], self.loaded.version,
+        )
+        self.assertEqual(result.findings, ())
+        assert result.reference is not None
+        self.assertEqual(reference.reference_generation(result.reference), self.live["gen_id"])
+        self.assertEqual({case_id: verdict for file in result.reference.files for case_id, verdict in file.cases.items()}, {
+            self.case_id: "pass",
+        })
+
+    def test_each_arm_and_case_selection_refuses(self) -> None:
+        self.plant_reference(self.live["gen_id"])
+        for name, extras in (
+            ("baseline", {self.door_key: {**self.door_facts, "baseline": "fictitious-baseline"}}),
+            ("override", {self.door_key: {**self.door_facts, slices.TURN_OVERRIDES_KEY: {"query_plan": "off"}}}),
+            ("thinking budget", {
+                self.door_key: {**self.door_facts, slices.TURN_OVERRIDES_KEY: {THINKING_BUDGET: "off"}},
+                research_qa_slice.RUN_KEY: {**self.run_facts, THINKING_BUDGET: "off"},
+            }),
+            ("challenger", {challenger.OVERRIDE_KEY: {challenger.NAME_FIELD: "fictitious-challenger"}}),
+            ("unsigned", {research_qa_slice.RUN_KEY: {**self.run_facts, "unsigned": True}}),
+            ("tuning", {research_qa_slice.RUN_KEY: {**self.run_facts, "tuning": True}}),
+        ):
+            with self.subTest(arm_or_selection=name):
+                host = self.host_for(overrides={
+                    self.door_key: self.door_facts, research_qa_slice.RUN_KEY: self.run_facts, **extras,
+                })
+                self.assert_refused_without_writing(host, "check", "recorded run has overrides", "without overrides")
+
+    def test_a_ranked_or_assessed_file_selection_refuses(self) -> None:
+        slice_name = "judgments"
+        if slice_name not in self.loaded.slices:
+            self.skipTest("the exported set omits the judgments slice")
+        spec = slices.SLICE_RUNNERS[slice_name]
+        case_id = select_cases(self.loaded, slice_name).counted[0]
+        for field in ("ranked_sha256", "assessed_sha256"):
+            with self.subTest(field=field):
+                host = self.host_for(
+                    slice=slice_name, results=[{"case_id": case_id, "repeat": 1, "verdict": "pass"}],
+                    overrides={spec.door_facts_key: {
+                        slices.DEFINITION_KEY: spec.door_definition_id, field: "fictitious-file-digest",
+                    }},
+                )
+                self.assert_refused_without_writing(host, "check", "recorded run has overrides", "without overrides")
+
+    def test_sample_built_and_missing_generation_runs_leave_the_baseline_byte_equal(self) -> None:
+        self.plant_reference(self.live["gen_id"])
+        built = generation_name(COLLECTION, "corpus-2099-01-04", "fictitious-embedding")
+        for candidate, problem in (
+            (sample_name(self.live["gen_id"]), "did not use production's live generation"),
+            (built, "did not use production's live generation"),
+            (None, "has no generation id"),
+        ):
+            with self.subTest(candidate=candidate):
+                host = self.host_for(generation_id=candidate)
+                self.assert_refused_without_writing(host, "check", f"recorded run {problem}", "on the live generation")
+
+    def test_absent_or_unreadable_live_generation_refuses_in_the_read_stage(self) -> None:
+        self.plant_reference(self.live["gen_id"])
+        for output, returncode, error, problem in (
+            ("", 0, None, f"no live {COLLECTION} generation"),
+            ("fictitious malformed row", 0, None, "generation record row is invalid"),
+            (json.dumps(self.live), 1, None, "generation record read failed (exit 1)"),
+            ("", 0, OSError("fictitious reader outage"), "generation record read could not run"),
+        ):
+            with self.subTest(problem=problem):
+                host = self.host_for()
+                host.generation_stdout, host.generation_rc, host.generation_error = output, returncode, error
+                self.assert_refused_without_writing(host, "read", problem, "on the live generation")
+
+    def test_a_run_replaces_the_predecessor_generation_reference_whole(self) -> None:
+        self.plant_reference(self.previous)
+        before = self.reference_bytes()
+        host = self.host_for(case_verdict="fail")
+        code, stdout, stderr = _invoke(host, self.checkout)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn("check: ok — reference uncompared", stdout)
+        self.assertIn("; written", stdout)
+        after = self.reference_bytes()
+        self.assertEqual(set(after), set(before))
+        self.assertEqual(set(host.writes), set(before))
+        for content in after.values():
+            value = json.loads(content)
+            self.assertEqual(value["generation_id"], self.live["gen_id"])
+            self.assertEqual(value["verdict"], "fail")
+        self.assertEqual({case_id: verdict for content in after.values() for case_id, verdict in json.loads(content)["cases"].items()}, {
+            self.case_id: "fail",
+        })
+
+    def test_a_regression_on_the_same_generation_refuses_for_a_report_only_slice(self) -> None:
+        self.plant_reference(self.live["gen_id"])
+        self.assert_refused_without_writing(
+            self.host_for(case_verdict="fail", verdict="pass"), "check",
+            f"recorded run regresses 1 reference case: {self.case_id}", reference.REGRESSION_FIX,
+        )
 
 
 class Imports(unittest.TestCase):

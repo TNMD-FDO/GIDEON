@@ -39,7 +39,9 @@ from gideon.turn.kinds import (
     quotation_spans,
     read_sentence_details,
 )
+from gideon.turn.lean import LEAN_RULE, LEAN_SHAPES, LeanReader, LeanShape
 from gideon.turn.notice import (
+    LEANED_ON_REMOVED,
     NOTHING_SURVIVES_NOTICE,
     REMOVAL_NOTICE,
     VERIFYING_PLACEHOLDER,
@@ -95,6 +97,8 @@ type _Atom = str | ResolvedTag | FailedTag
 type HeldEnd = Literal["repaired", "removed"]
 # exempt: the two dispositions for a failed check.
 type CheckEnd = Literal["repair", "remove"]
+type _ReleaseState = Literal["shown", "waiting", "held", "removed"]
+type _FinalState = Literal["shown"] | HeldEnd
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,7 +531,7 @@ CHECKS: Final = (
 
 @dataclass(frozen=True, slots=True)
 class CheckedSentence:
-    """A sentence's citation reading, classification, check failures, and quotation boundary."""
+    """A sentence's citation reading, classification, check failures, quotation boundary, and lean."""
 
     sentence: Sentence
     failures: Mapping[str, tuple[CheckFailure, ...]]
@@ -540,6 +544,7 @@ class CheckedSentence:
     reading: freeform.SentenceReading
     tallies: Mapping[str, Mapping[str, int]] = field(default_factory=lambda: MappingProxyType({}))
     line: int = 0
+    lean: LeanShape | None = None
 
 
 def _case_names(evidence: Evidence) -> tuple[str, ...]:
@@ -648,6 +653,18 @@ class CheckCounts:
 
 
 @dataclass(frozen=True, slots=True)
+class LeanCounts:
+    """Counts by shape for sentences read as leaning and removed for it."""
+
+    read: Mapping[LeanShape, int] = field(default_factory=lambda: dict.fromkeys(LEAN_SHAPES, 0))
+    removed: Mapping[LeanShape, int] = field(default_factory=lambda: dict.fromkeys(LEAN_SHAPES, 0))
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "read", MappingProxyType(dict(self.read)))
+        object.__setattr__(self, "removed", MappingProxyType(dict(self.removed)))
+
+
+@dataclass(frozen=True, slots=True)
 class HoldReport:
     """A frozen snapshot of the hold and citation counts."""
 
@@ -656,6 +673,8 @@ class HoldReport:
     freeform_rule: int
     detail_rule: int = field(default=details.DETAIL_RULE, kw_only=True)
     equivalence_list: int = field(default=details.EQUIVALENCE_LIST, kw_only=True)
+    lean_rule: int = field(default=LEAN_RULE, kw_only=True)
+    lean: LeanCounts = field(default=LeanCounts(), kw_only=True)
     release_unit: Literal["paragraph"]
     analysis_repair: AnalysisRepairArm = field(default=ANALYSIS_REPAIR_ARMS[0], kw_only=True)
     paragraphs_released: int
@@ -687,6 +706,8 @@ class _Progress:
         self.held: Counter[str] = Counter()
         self.repaired: Counter[str] = Counter()
         self.removed: Counter[str] = Counter()
+        self.lean_read: Counter[LeanShape] = Counter()
+        self.lean_removed: Counter[LeanShape] = Counter()
         self.held_sentences = self.repaired_sentences = self.removed_sentences = 0
         self.tallies: dict[str, Counter[str]] = {check.id: Counter() for check in CHECKS if check.tally is not None}
         self.entries: list[HoldEntry] = []
@@ -694,13 +715,16 @@ class _Progress:
 
     def add(
         self, checked: CheckedSentence, *, shown: Sequence[CitationUse], end: HeldEnd | None,
-        kinds: Iterable[SentenceKind],
+        kinds: Iterable[SentenceKind], removed_for_lean: bool,
     ) -> None:
         sentence = checked.sentence
         self.sentences += 1
         self.claims += checked.kind == "source_claim"
         self.claims_shown += bool(shown)
         self.kinds.update(kinds)
+        if checked.lean is not None:
+            self.lean_read[checked.lean] += 1
+            self.lean_removed[checked.lean] += removed_for_lean
         # A repaired sentence's original tags were never shown; its rewrite's risk counts on the renderer.
         self.tags.add(sentence.pieces, shown=() if end == "repaired" else shown)
         for check, counts in checked.tallies.items():
@@ -747,6 +771,10 @@ class _Progress:
             }),
             tuple(self.entries), self.entries_truncated, self.renderer.report(self.tags),
             analysis_repair=self.analysis_repair,
+            lean=LeanCounts(
+                read={shape: self.lean_read[shape] for shape in LEAN_SHAPES},
+                removed={shape: self.lean_removed[shape] for shape in LEAN_SHAPES},
+            ),
             sentences=CheckCounts(self.held_sentences, self.repaired_sentences, self.removed_sentences),
             tallies=MappingProxyType({
                 check.id: MappingProxyType({word: self.tallies[check.id][word] for word in check.tally_words})
@@ -864,10 +892,10 @@ def _sentence_display(
     return _Rendered(text, spans)
 
 
-def _notice_for(checked: CheckedSentence, held_notice: str) -> str | None:
-    if checked.failure_end is None:
+def _notice_for(checked: CheckedSentence, state: _ReleaseState, held_notice: str) -> str | None:
+    if state == "shown":
         return None
-    notice = REMOVAL_NOTICE if checked.failure_end == "remove" else held_notice
+    notice = REMOVAL_NOTICE if state == "removed" else held_notice
     if checked.quote_mark is None:
         return notice
     return checked.quote_mark + notice if checked.quote_end else notice + checked.quote_mark
@@ -903,6 +931,7 @@ def _screened_text(pieces: Iterable[Piece]) -> str:
 
 def _spliced_text(
     paragraphs: Iterable[_Paragraph], replacement: Callable[[CheckedSentence], str | None], *, screened: bool,
+    states: Mapping[Position, _ReleaseState | _FinalState],
 ) -> str:
     parts: list[str] = []
     for paragraph in paragraphs:
@@ -911,7 +940,7 @@ def _spliced_text(
             splice = replacement(checked)
             if splice is not None:
                 parts.append(_replace_sentence(sentence, splice))
-            elif screened and checked.failure_end is None:
+            elif screened and states[sentence.position] == "shown":
                 parts.append(_screened_text(sentence.pieces))
             else:
                 parts.append(sentence.text)
@@ -981,10 +1010,12 @@ class ParagraphHold[RefusalToken]:
         )
         self._delivery = _Progress("paragraph", self._evidence.hits, analysis_repair=analysis_repair)
         self._lines = _LineReader()
+        self._lean_reader = LeanReader()
         self._leading = ""
         self._quote_open = False
         self._draft: list[CheckedSentence] = []
         self._paragraphs: list[_Paragraph] = []
+        self._release_states: dict[Position, _ReleaseState] = {}
         self._held: dict[Position, CheckedSentence] = {}
         self._checked_rewrites: dict[Position, _Rewrite] = {}
         self._lines_read = 0
@@ -994,6 +1025,7 @@ class ParagraphHold[RefusalToken]:
         self._displayed_removed = ""
         self._refusal: RefusalToken | None = None
         self._released = 0
+        self._has_source_claim = False
         self._latch = False
         self._state: Literal["open", "finished", "tripped"] = "open"
 
@@ -1055,7 +1087,7 @@ class ParagraphHold[RefusalToken]:
             self._leading = ""
         if self._latch:
             releases.extend(self._publish())
-        elif not self._held:
+        elif not self._held and not self._has_source_claim:
             releases.extend(self._publish(whole=True))
         return tuple(releases)
 
@@ -1064,11 +1096,18 @@ class ParagraphHold[RefusalToken]:
 
         if self._state != "finished":
             raise ValueError("finish the hold before reading its model text")
-        splices = {} if rewrites is None else rewrites
+        if not rewrites:
+            return _spliced_text(self._paragraphs, lambda _: None, screened=screened, states=self._release_states)
+        states, lean_removed = self._final_states({position: text for position, text in rewrites.items() if text.strip()})
 
         def splice(checked: CheckedSentence) -> str | None:
-            rewrite = splices.get(checked.sentence.position)
-            if rewrite is None:
+            position = checked.sentence.position
+            rewrite = rewrites.get(position)
+            if rewrite is None or position in lean_removed:
+                return None
+            if not rewrite.strip():
+                return ""
+            if states[position] != "repaired":
                 return None
             if not screened:
                 return rewrite.strip()
@@ -1076,7 +1115,7 @@ class ParagraphHold[RefusalToken]:
             reader = TagReader(())
             return _screened_text(reader.feed(rewrite) + reader.finish()).strip()
 
-        return _spliced_text(self._paragraphs, splice, screened=screened)
+        return _spliced_text(self._paragraphs, splice, screened=screened, states=states)
 
     def check_rewrite(self, text: str, *, held: CheckedSentence) -> tuple[tuple[Piece, ...], bool]:
         """Read a held sentence's rewrite over the original evidence and report whether it passes the gate."""
@@ -1161,20 +1200,24 @@ class ParagraphHold[RefusalToken]:
             if accepted is None:
                 raise ValueError("resolution contains a rewrite that did not pass the gate")
             replacements[position] = accepted
-        replacements = self._without_rejoined_failures(replacements)
-        survives = self._latch or not any(
-            checked.kind == "source_claim" for paragraph in self._paragraphs for checked in paragraph.sentences
-        ) or any(
+        replacements, states = self._without_rejoined_failures(replacements)
+        survives = self._latch or not self._has_source_claim or any(
             checked.kind == "source_claim" for rewrite in replacements.values() for checked in rewrite.sentences
+        ) or any(
+            checked.kind == "source_claim" and states[checked.sentence.position] == "shown"
+            for paragraph in self._paragraphs for checked in paragraph.sentences
         )
         if self._screen is not None:
             def splice(checked: CheckedSentence) -> str | None:
-                rewrite = replacements.get(checked.sentence.position)
-                if rewrite is not None:
-                    return _screened_text(rewrite.pieces).strip()
-                return _notice_for(checked, REMOVAL_NOTICE)
+                position = checked.sentence.position
+                state = states[position]
+                if state == "repaired":
+                    return _screened_text(replacements[position].pieces).strip()
+                return _notice_for(checked, state, REMOVAL_NOTICE)
 
-            displayed = _spliced_text(self._paragraphs, splice, screened=True) if survives else NOTHING_SURVIVES_NOTICE
+            displayed = (
+                _spliced_text(self._paragraphs, splice, screened=True, states=states) if survives else NOTHING_SURVIVES_NOTICE
+            )
             self._refusal = self._screen(displayed)
             if self.refusal is not None:
                 return None
@@ -1185,7 +1228,7 @@ class ParagraphHold[RefusalToken]:
         paragraphs: list[_Rendered] = []
         releases: list[Release] = []
         for paragraph in self._paragraphs:
-            rendered = self._render(paragraph, progress, visible=survives, ends=replacements)
+            rendered = self._render(paragraph, progress, states, visible=survives, rewrites=replacements)
             paragraphs.append(rendered)
             if not self._released and has_shown_content(rendered):
                 releases.append(Release(rendered.text, progress.snapshot(), rendered.sentences))
@@ -1195,34 +1238,62 @@ class ParagraphHold[RefusalToken]:
             "complete" if survives else "unverified", progress.snapshot(), tuple(releases), final.sentences,
         )
 
-    def _without_rejoined_failures(self, replacements: Mapping[Position, _Rewrite]) -> dict[Position, _Rewrite]:
-        """Drop rewrites whose spliced lines expose failing citations or figures.
+    def _final_states(self, rewrites: Mapping[Position, object]) -> tuple[dict[Position, _FinalState], set[Position]]:
+        """Walk the original sentences in model order and identify removals that follow their antecedents."""
 
-        A rewrite is checked alone, so a citation it first completes beside a neighbouring sentence is
-        read only over the spliced line. A removed sentence separates the text around it. Dropping a
-        rewrite removes its sentence, which can only shorten a segment, so the loop ends.
+        states: dict[Position, _FinalState] = {}
+        lean_removed: set[Position] = set()
+        previous: _FinalState | None = None
+        for paragraph in self._paragraphs:
+            for checked in paragraph.sentences:
+                position = checked.sentence.position
+                release = self._release_states[position]
+                if checked.lean is not None and previous == "removed":
+                    lean_removed.add(position)
+                    state: _FinalState = "removed"
+                elif release == "removed":
+                    state = "removed"
+                elif release == "held":
+                    state = "repaired" if position in rewrites else "removed"
+                else:
+                    state = "shown"
+                states[position] = previous = state
+        return states, lean_removed
+
+    def _without_rejoined_failures(
+        self, replacements: Mapping[Position, _Rewrite],
+    ) -> tuple[dict[Position, _Rewrite], dict[Position, _FinalState]]:
+        """Drop rewrites whose antecedent was removed or whose spliced line fails a check.
+
+        A rewrite is checked alone, so a citation it completes beside a neighbour is read only over the spliced line.
+        Removed sentences separate that text, and each pass can only shrink the kept set.
         """
 
         kept = dict(replacements)
-        while rejected := self._rejoining_rewrites(kept):
+        while True:
+            states, lean_removed = self._final_states(kept)
+            if not kept:
+                return kept, states
+            rejected = (kept.keys() & lean_removed) | self._rejoining_rewrites(kept, states)
+            if not rejected:
+                return kept, states
             for position in rejected:
                 del kept[position]
-        return kept
 
-    def _rejoining_rewrites(self, kept: Mapping[Position, _Rewrite]) -> set[Position]:
-        def removed(checked: CheckedSentence) -> bool:
-            return checked.failure_end is not None and checked.sentence.position not in kept
-
+    def _rejoining_rewrites(
+        self, kept: Mapping[Position, _Rewrite], states: Mapping[Position, _FinalState],
+    ) -> set[Position]:
         rejected: set[Position] = set()
         for paragraph in self._paragraphs:
             segment: list[CheckedSentence] = []
             for checked in (*paragraph.sentences, None):
-                if checked is None or removed(checked) or (segment and checked.line != segment[-1].line):
+                removed = checked is None or states[checked.sentence.position] == "removed"
+                if removed or (checked is not None and segment and checked.line != segment[-1].line):
                     rewritten = [entry.sentence.position for entry in segment if entry.sentence.position in kept]
                     if rewritten and self._segment_fails_after_splicing(segment, kept):
                         rejected.update(rewritten)
                     segment = []
-                if checked is not None and not removed(checked):
+                if checked is not None and not removed:
                     segment.append(checked)
         return rejected
 
@@ -1258,7 +1329,8 @@ class ParagraphHold[RefusalToken]:
         progress = _Progress(
             self._delivery.release_unit, self._evidence.hits, analysis_repair=self._delivery.analysis_repair,
         )
-        prefix = _joined(self._render(paragraph, progress, ends={}) for paragraph in self._paragraphs)
+        states, _ = self._final_states({})
+        prefix = _joined(self._render(paragraph, progress, states, rewrites={}) for paragraph in self._paragraphs)
         displayed_refusal = separator + refusal if has_shown_content(prefix) else refusal
         return HoldResult(
             prefix.text, "tripped", progress.snapshot(),
@@ -1287,17 +1359,35 @@ class ParagraphHold[RefusalToken]:
             atoms[:0] = list(self._leading)
             self._leading = ""
         self._lines_read += 1
-        for checked in _classify_line(
+        sentences = _classify_line(
             atoms, len(self._paragraphs) + 1, len(self._draft) + 1, self._evidence, self._quote_open,
             analysis_repair=self._analysis_repair,
-        ):
-            checked = replace(checked, line=self._lines_read)
+        )
+        for index, checked in enumerate(sentences):
+            shape = self._lean_reader.read(
+                opaque_sentence_text(checked.sentence.pieces), opens_line=index == 0, opens_paragraph=not self._draft,
+            )
+            checked = replace(checked, line=self._lines_read, lean=shape)
+            position = checked.sentence.position
+            previous = next(reversed(self._release_states.values()), None)
+            state: _ReleaseState
+            if (shape is not None and previous == "removed") or checked.failure_end == "remove":
+                state = "removed"
+            elif checked.failure_end == "repair":
+                state = "held"
+            elif shape is not None and previous in ("held", "waiting"):
+                state = "waiting"
+            else:
+                state = "shown"
+            self._release_states[position] = state
             self._quote_open = checked.quote_end
             self._draft.append(checked)
-            if checked.failure_end == "repair":
-                self._held[checked.sentence.position] = checked
-            elif checked.failure_end is None and checked.kind == "source_claim":
-                self._latch = True
+            if state == "held":
+                self._held[position] = checked
+            if checked.kind == "source_claim":
+                self._has_source_claim = True
+                if state == "shown":
+                    self._latch = True
         return ()
 
     def _close_paragraph(self, tail: str) -> None:
@@ -1313,10 +1403,14 @@ class ParagraphHold[RefusalToken]:
             # A trip later shows the released paragraphs with removal notices in place,
             # so both forms of the released text must pass before either is shown.
             placeholders = self._displayed + _spliced_text(
-                pending, lambda checked: _notice_for(checked, VERIFYING_PLACEHOLDER), screened=True,
+                pending,
+                lambda checked: _notice_for(checked, self._release_states[checked.sentence.position], VERIFYING_PLACEHOLDER),
+                screened=True, states=self._release_states,
             )
             removals = self._displayed_removed + _spliced_text(
-                pending, lambda checked: _notice_for(checked, REMOVAL_NOTICE), screened=True,
+                pending,
+                lambda checked: _notice_for(checked, self._release_states[checked.sentence.position], REMOVAL_NOTICE),
+                screened=True, states=self._release_states,
             )
             for form in dict.fromkeys((placeholders, removals)):
                 self._refusal = self._screen(form)
@@ -1327,7 +1421,7 @@ class ParagraphHold[RefusalToken]:
         releases: list[Release] = []
         paragraphs: list[_Rendered] = []
         for paragraph in pending:
-            rendered = self._render(paragraph, self._delivery)
+            rendered = self._render(paragraph, self._delivery, self._release_states)
             if whole:
                 paragraphs.append(rendered)
             else:
@@ -1339,27 +1433,33 @@ class ParagraphHold[RefusalToken]:
         return tuple(releases)
 
     def _render(
-        self, paragraph: _Paragraph, progress: _Progress, *,
-        visible: bool = True, ends: Mapping[Position, _Rewrite] | None = None,
+        self, paragraph: _Paragraph, progress: _Progress, states: Mapping[Position, _ReleaseState | _FinalState], *,
+        visible: bool = True, rewrites: Mapping[Position, _Rewrite] | None = None,
     ) -> _Rendered:
         parts: list[_Rendered] = []
         for checked in paragraph.sentences:
             sentence = checked.sentence
+            state = states[sentence.position]
+            removed_for_lean = state == "removed" and not checked.failures
             end: HeldEnd | None = None
-            if ends is not None and (rewrite := ends.get(sentence.position)) is not None:
-                end = "repaired"
-                part, citations = _render_rewrite(sentence, rewrite, self._evidence, progress.renderer)
+            if state == "repaired":
+                assert rewrites is not None
+                end = state
+                part, citations = _render_rewrite(sentence, rewrites[sentence.position], self._evidence, progress.renderer)
             else:
                 shown: SentenceShown = "sentence"
                 quotations: tuple[QuotationSpan, ...] = ()
                 reason = None
-                if checked.failure_end is not None:
-                    if checked.failure_end == "remove" or ends is not None:
-                        end = "removed"
-                        check, failures = next(iter(checked.failures.items()))
-                        reason = removal_reason(check, failures[0].reason)
-                    shown = "removed" if end == "removed" else "placeholder"
-                    notice = _notice_for(checked, REMOVAL_NOTICE if end == "removed" else VERIFYING_PLACEHOLDER)
+                if state != "shown":
+                    if state == "removed":
+                        end = state
+                        if removed_for_lean:
+                            reason = LEANED_ON_REMOVED
+                        else:
+                            check, failures = next(iter(checked.failures.items()))
+                            reason = removal_reason(check, failures[0].reason)
+                    shown = "removed" if state == "removed" else "placeholder"
+                    notice = _notice_for(checked, state, VERIFYING_PLACEHOLDER)
                     assert notice is not None
                     rendered = RenderedSentence(_replace_sentence(sentence, notice))
                 elif not visible:
@@ -1369,13 +1469,16 @@ class ParagraphHold[RefusalToken]:
                     progress.renderer.keep(rendered)
                 else:
                     rendered, quotations = _render_sentence(sentence, self._evidence, progress.renderer)
-                    if ends is None:
+                    if rewrites is None:
                         self._shown[sentence.position] = (rendered, quotations)
                 citations = rendered.citations
                 # User facts contain only TextPieces, copied verbatim unless a marker was cut.
                 matched = () if rendered.bare_markers_removed else checked.matched_spans
                 part = _sentence_display(rendered, checked.kind, shown, matched, quotations, reason=reason)
-            progress.add(checked, shown=citations, end=end, kinds=(span.kind for span in part.sentences) if visible else ())
+            progress.add(
+                checked, shown=citations, end=end, kinds=(span.kind for span in part.sentences) if visible else (),
+                removed_for_lean=removed_for_lean,
+            )
             parts.append(part)
         if not visible:
             return _Rendered("")

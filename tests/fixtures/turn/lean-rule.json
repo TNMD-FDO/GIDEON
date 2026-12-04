@@ -1,0 +1,263 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "restatement_connectives",
+      "sentences": [
+        {"text": "The lantern room is closed after dusk.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": " In other words, the room closes at dusk.", "opens_line": false, "opens_paragraph": false, "shape": "restatement"},
+        {"text": " That is, dusk marks closing time.", "opens_line": false, "opens_paragraph": false, "shape": "restatement"},
+        {"text": "Put differently, the last visitors leave at dusk.", "opens_line": true, "opens_paragraph": false, "shape": "restatement"},
+        {"text": " Put another way, visitors cannot stay past dusk.", "opens_line": false, "opens_paragraph": false, "shape": "restatement"},
+        {"text": " Stated differently, admission ends by dusk.", "opens_line": false, "opens_paragraph": false, "shape": "restatement"},
+        {"text": " i.e., the door shuts at dusk.", "opens_line": false, "opens_paragraph": false, "shape": "restatement"},
+        {"text": " i.e. visitors leave before dark.", "opens_line": false, "opens_paragraph": false, "shape": "restatement"}
+      ]
+    },
+    {
+      "name": "connectives_without_required_comma",
+      "sentences": [
+        {"text": "The keeper posted a lantern room notice.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": " In other words the notice describes a closing time.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": " That is the rule.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": " Put differently the rule might be easier to read.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": " Put another way the sign might fit in the frame.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": " Stated differently the notice might stand out.", "opens_line": false, "opens_paragraph": false, "shape": null}
+      ]
+    },
+    {
+      "name": "demonstratives_and_conclusions",
+      "sentences": [
+        {"text": "The keeper stocked the lantern room.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": " This shelf holds the oil.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": " That shelf holds the wicks.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": " These shelves stand beside the door.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": " Thus, the supplies are within reach.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": " Therefore, the keeper can refill the lantern.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": " Accordingly, the keeper prepared a spare lantern.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": " Hence, the lantern room had a spare.", "opens_line": false, "opens_paragraph": false, "shape": null}
+      ]
+    },
+    {
+      "name": "sequence_openers",
+      "sentences": [
+        {"text": "The keeper lit the lantern.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "Next, the keeper shut the door.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "Finally, the keeper locked the door.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "Lastly, the keeper hung up the key.", "opens_line": true, "opens_paragraph": false, "shape": null}
+      ]
+    },
+    {
+      "name": "first_sentence_of_attempt",
+      "sentences": [
+        {"text": "In other words, the lantern belongs indoors.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": " That is, it should stay inside.", "opens_line": false, "opens_paragraph": false, "shape": "restatement"}
+      ]
+    },
+    {
+      "name": "opener_after_source_tag",
+      "sentences": [
+        {"text": "The keeper cleaned the lantern.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "[SRC:1] In other words, the lantern glass was clean.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "[SRC:1] First, wipe the lantern glass.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "[SRC:1] 1. Wipe the lantern glass.", "opens_line": true, "opens_paragraph": false, "shape": null}
+      ]
+    },
+    {
+      "name": "opening_marks_and_case",
+      "sentences": [
+        {"text": "The keeper described the lantern room.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": " “(In OTHER words, the room is open until dusk.)”", "opens_line": false, "opens_paragraph": false, "shape": "restatement"},
+        {"text": " \t[_**Put differently,** the room closes at dusk.]", "opens_line": false, "opens_paragraph": false, "shape": "restatement"}
+      ]
+    },
+    {
+      "name": "leading_blank_lines",
+      "sentences": [
+        {"text": "The lantern room is warm.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "\n\n  That is, the lantern warms the room.", "opens_line": true, "opens_paragraph": true, "shape": "restatement"}
+      ]
+    },
+    {
+      "name": "numbered_list",
+      "sentences": [
+        {"text": "The keeper wrote down the closing tasks.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "1. Extinguish the lantern.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "2) Shut the door.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "3. Hang up the key.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"}
+      ]
+    },
+    {
+      "name": "lettered_list",
+      "sentences": [
+        {"text": "The clerk logged the lantern room supplies.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "(A) Oil for the lantern.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "(b) Wicks for the lantern.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"}
+      ]
+    },
+    {
+      "name": "parenthesized_numbers",
+      "sentences": [
+        {"text": "The clerk recorded the room checks.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "(01) The latch was closed.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "(12) The lantern was cold.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"}
+      ]
+    },
+    {
+      "name": "bullet_markers_after_prose_and_other_items",
+      "sentences": [
+        {"text": "The keeper checked the lantern room.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "- The lantern was clean.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "* The wick was dry.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "+ The key was on the hook.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "• The door was locked.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"}
+      ]
+    },
+    {
+      "name": "numbered_items_after_follow_on_sentences",
+      "sentences": [
+        {"text": "The keeper made a list.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "1. The locker held oil.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": " The locker stood by the door.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": "2. The door was locked.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "The key was on the hook.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "3. The hook was painted.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "4. The paint was dry.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"}
+      ]
+    },
+    {
+      "name": "bullet_after_a_same_line_follow_on",
+      "sentences": [
+        {"text": "The keeper checked the key.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "- The key hung outside.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": " It was dry.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": "- The hook was clean.", "opens_line": true, "opens_paragraph": false, "shape": null}
+      ]
+    },
+    {
+      "name": "bullets_keep_list_open_through_adjacent_follow_on_lines",
+      "sentences": [
+        {"text": "The keeper checked the shelves.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "- The upper shelf held oil.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "  The oil was in a can.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "- The lower shelf held wicks.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "The wicks had been trimmed.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "- The middle shelf was empty.", "opens_line": true, "opens_paragraph": false, "shape": null}
+      ]
+    },
+    {
+      "name": "unindented_prose_after_a_blank_line_ends_a_list",
+      "sentences": [
+        {"text": "The keeper checked the shelves.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "- The upper shelf held oil.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "  \r\nThe lantern room was otherwise empty.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "- The door had a new latch.", "opens_line": true, "opens_paragraph": true, "shape": "list_item"}
+      ]
+    },
+    {
+      "name": "indented_follow_on_after_a_blank_line_keeps_a_list_open",
+      "sentences": [
+        {"text": "The keeper checked the shelves.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "- The upper shelf held oil.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "  The oil was in a can.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "- The lower shelf held wicks.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "\n\tThe wicks had been trimmed.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "- The middle shelf was empty.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": " The keeper was done with the shelves.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "- The door needed oil.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"}
+      ]
+    },
+    {
+      "name": "ordinals_first_to_tenth",
+      "sentences": [
+        {"text": "The keeper made a closing list.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "First, drain the lantern.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": " Second, wipe the glass.", "opens_line": false, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Third, trim the wick.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Fourth, fill the oil can.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Fifth, latch the window.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Sixth, close the door.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Seventh, lock the door.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Eighth, hang up the key.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Ninth, sign the log.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Tenth, inspect the hallway.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"}
+      ]
+    },
+    {
+      "name": "ordinal_ly_forms",
+      "sentences": [
+        {"text": "The keeper asked for a closing list.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "\n\n  “[_FIRSTLY, drain the lantern._]”", "opens_line": true, "opens_paragraph": true, "shape": "ordinal"},
+        {"text": "Secondly, wipe the glass.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Thirdly, trim the wick.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Fourthly, fill the oil can.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Fifthly, latch the window.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Sixthly, close the door.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Seventhly, lock the door.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Eighthly, hang up the key.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Ninthly, sign the log.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "Tenthly, inspect the hallway.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"}
+      ]
+    },
+    {
+      "name": "ordinals_need_commas",
+      "sentences": [
+        {"text": "The fictitious clerk compared two issues.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "First Amendment protections appear in the brief.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "Second Circuit precedent appears in the reply.", "opens_line": true, "opens_paragraph": false, "shape": null}
+      ]
+    },
+    {
+      "name": "later_ordinal_after_a_follow_on",
+      "sentences": [
+        {"text": "First, the lantern had been filled.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": " The oil can was on the shelf.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": "Second, the wick had been trimmed.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "Third, the glass had been cleaned.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"}
+      ]
+    },
+    {
+      "name": "marker_precedes_ordinal_and_later_items_lean_across_shapes",
+      "sentences": [
+        {"text": "The keeper gave the closing order.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "2. First, extinguish the lantern.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "Second, shut the door.", "opens_line": true, "opens_paragraph": false, "shape": "ordinal"},
+        {"text": "3. Third, hang up the key.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"}
+      ]
+    },
+    {
+      "name": "later_marker_does_not_fall_back_to_restatement",
+      "sentences": [
+        {"text": "The keeper checked the lantern.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "2. In other words, the lantern was ready.", "opens_line": true, "opens_paragraph": false, "shape": null}
+      ]
+    },
+    {
+      "name": "numbered_list_restart_leans_on_the_previous_item",
+      "sentences": [
+        {"text": "The clerk read the lantern room log.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "1. The lantern was clean.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "2. The oil was fresh.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "1. The keeper signed the receipt.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"},
+        {"text": "2. The clerk filed the receipt.", "opens_line": true, "opens_paragraph": false, "shape": "list_item"}
+      ]
+    },
+    {
+      "name": "lettered_subsection_in_prose",
+      "sentences": [
+        {"text": "The fictitious Lantern Room Ordinance sets out closing rules.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": "(a) The keeper must extinguish the lantern at dusk.", "opens_line": true, "opens_paragraph": true, "shape": "list_item"}
+      ]
+    },
+    {
+      "name": "markers_need_ascii_labels_a_space_and_the_start_of_a_line",
+      "sentences": [
+        {"text": "The keeper filed the log.", "opens_line": true, "opens_paragraph": true, "shape": null},
+        {"text": " 1. The door was locked.", "opens_line": false, "opens_paragraph": false, "shape": null},
+        {"text": "1.\tThe key was on the hook.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "１. The lantern was cold.", "opens_line": true, "opens_paragraph": false, "shape": null},
+        {"text": "(aa) The room was dark.", "opens_line": true, "opens_paragraph": false, "shape": null}
+      ]
+    }
+  ]
+}

@@ -55,7 +55,17 @@ from gideon.evaluation.results import (
     SliceResult,
     no_checkpoint,
 )
-from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface, SliceSpec
+from gideon.evaluation.slices import (
+    CONFIG_HASH_KEY,
+    DEFINITION_KEY,
+    DOOR_KEY,
+    REQUIRED_OVERRIDES_KEY,
+    SLICE_RUNNERS,
+    TURN_OVERRIDES_KEY,
+    CallSurface,
+    SliceSpec,
+    is_plain_run,
+)
 from gideon.evaluation.turns import access, door, run
 from gideon.host import (
     backuplock,
@@ -478,23 +488,46 @@ def _verdict_word(slice_result: SliceResult, *, partial: bool) -> str:
     return "pass" if slice_result.verdict and not partial else "FAIL"
 
 
+def _reference_arm_reason(request: _Request) -> str:
+    """Name the kind of arm or selection without printing its value."""
+
+    for active, kind in (
+        (request.unsigned, "an --unsigned selection"),
+        (request.tuning, "a --tuning selection"),
+        (request.ranked_path is not None, "a ranked-file selection"),
+        (request.assessed_path is not None, "an assessments-file selection"),
+        (request.thinking_budget is not None, "a thinking-budget arm"),
+        (request.baseline is not None, "a baseline arm"),
+        (request.mode.challenger, "a challenger arm"),
+    ):
+        if active:
+            return f"run uses {kind}"
+    return "run uses an override arm"
+
+
 def _compare_reference(
     loaded: LoadedSet,
     slice_name: str,
     slice_result: SliceResult,
     slice_spec: SliceSpec,
     *,
+    request: _Request,
+    prepared: _Prepared,
     checkout: Path,
     host: Host,
-) -> tuple[reference.Comparison, str]:
+) -> tuple[reference.Comparison, str, bool]:
     """Compare the run with the slice's committed reference and print its lines.
 
-    Returns the comparison and the eval-set version the reference names, empty
-    when no reference file was read. The comparison is folded from each
-    result's case id, repeat, and verdict, with the registry's ceiling cases
-    left out of the regression and gain lists because their ceilings gate
-    them by count.
+    Returns the comparison, the reference's set version (empty when absent),
+    and whether a generation mismatch skipped comparison. Verdicts are folded
+    by case and repeat, with the registry's ceiling cases counted separately.
     """
+
+    research = slice_spec.door_facts_key is not None
+    if research and not is_plain_run(slice_spec, prepared.overrides):
+        print("reference: uncompared")
+        print(f"reference reason: {_reference_arm_reason(request)}")
+        return reference.UNCOMPARED, "", False
 
     reference_result = reference.read_reference(
         checkout,
@@ -503,9 +536,22 @@ def _compare_reference(
         loaded.version,
         host=host,
     )
+    loaded_reference = reference_result.reference
+    reference_files = () if loaded_reference is None else loaded_reference.files
+    reference_version = reference_files[0].eval_set_version if reference_files else ""
+    reference_generation = (
+        reference.reference_generation(loaded_reference)
+        if research and reference_result.ok and loaded_reference is not None and reference_version == loaded.version
+        else None
+    )
+    run_generation = None if prepared.generation is None else prepared.generation.name
     if reference_result.findings:
         print_findings(reference_result.findings)
         comparison = reference.Comparison("malformed", None, (), (), (), (), False)
+    elif reference_generation is not None and reference_generation != run_generation:
+        print("reference: uncompared")
+        print(f"reference reason: reference generation {reference_generation} differs from the run generation")
+        return reference.UNCOMPARED, reference_version, True
     else:
         current = reference.fold_repeats(
             tuple(
@@ -514,7 +560,7 @@ def _compare_reference(
             )
         )
         comparison = reference.compare_reference(
-            reference_result.reference,
+            loaded_reference,
             current,
             loaded.version,
             ceiling_cases=(
@@ -523,8 +569,6 @@ def _compare_reference(
             ),
         )
 
-    reference_files = () if reference_result.reference is None else reference_result.reference.files
-    reference_version = reference_files[0].eval_set_version if reference_files else ""
     print(f"reference: {comparison.outcome}")
     if reference_files:
         print(f"reference tag {reference_files[0].tag}")
@@ -538,7 +582,7 @@ def _compare_reference(
     ):
         if ids:
             print(f"{name} {' '.join(ids)}")
-    return comparison, reference_version
+    return comparison, reference_version, False
 
 
 def _reference_command(run_id: str) -> str:
@@ -553,8 +597,10 @@ def _reference_detail(
     reference_version: str,
     run_id: str,
     written: bool,
+    regression_fails_gate: bool,
+    rerecord_generation: bool,
 ) -> str:
-    """Word the reference half of a gate row from the comparison alone.
+    """Word the reference half of a gate row from the comparison and slice policy.
 
     Shared by ``_reference_gate`` and ``_decision_gate`` and walked by the
     tripwire beside them, since a gate's reads include its helpers'.
@@ -566,10 +612,18 @@ def _reference_detail(
         return "reference malformed"
     if comparison.outcome == "other-version":
         return f"reference is for {reference_version}, not {set_version}"
+    if comparison.outcome == "uncompared":
+        detail = "reference uncompared"
+        if rerecord_generation and written:
+            detail += f"; re-record with {_reference_command(run_id)}"
+        return detail
     if comparison.regressed:
         count = len(comparison.regressed)
         noun = "regression" if count == 1 else "regressions"
-        return f"{count} {noun} against {comparison.tag}"
+        detail = f"{count} {noun} against {comparison.tag}"
+        if not regression_fails_gate:
+            detail += "; regressions are reported and not gated"
+        return detail
     detail = f"no regression against {comparison.tag}"
     if comparison.outcome == "stale" and written:
         detail += f"; re-record with {_reference_command(run_id)}"
@@ -582,10 +636,11 @@ def _reference_fix(
     run_id: str,
     written: bool,
     record_root_fix: str,
+    regression_fails_gate: bool,
 ) -> str:
     """Return the fix for a failing reference half, or empty when it held."""
 
-    if comparison.regressed:
+    if regression_fails_gate and comparison.regressed:
         return reference.REGRESSION_FIX
     if comparison.outcome == "other-version":
         if written:
@@ -608,12 +663,13 @@ def _reference_gate(
     written: bool,
     record_root_fix: str,
     partial: bool,
+    rerecord_generation: bool = False,
 ) -> bool:
     """Print the gate of a slice that compares against its reference.
 
     Walked by ``tests/test_judge_never_gates.py`` beside ``_gate``: beyond the
-    slice verdict and the spec's gate texts it reads the comparison alone,
-    which ``_compare_reference`` folds from per-case verdicts.
+    slice verdict and the spec's gate texts it reads the regression policy and
+    the comparison, which ``_compare_reference`` folds from per-case verdicts.
     """
 
     if partial:
@@ -621,7 +677,9 @@ def _reference_gate(
         return False
     bounds_ok = slice_result.verdict
     comparison_refused = comparison.outcome in {"other-version", "malformed"}
-    gate_verdict = bounds_ok and not comparison.regressed and not comparison_refused
+    gate_verdict = bounds_ok and not comparison_refused and not (
+        slice_spec.regression_fails_gate and comparison.regressed
+    )
 
     bounds_detail = slice_spec.gate_pass if bounds_ok else slice_spec.gate_fail
     if slice_result.gated_cases is not None:
@@ -633,6 +691,8 @@ def _reference_gate(
         reference_version=reference_version,
         run_id=run_id,
         written=written,
+        regression_fails_gate=slice_spec.regression_fails_gate,
+        rerecord_generation=rerecord_generation,
     )
     fixes: list[str] = []
     if not bounds_ok:
@@ -642,6 +702,7 @@ def _reference_gate(
         run_id=run_id,
         written=written,
         record_root_fix=record_root_fix,
+        regression_fails_gate=slice_spec.regression_fails_gate,
     )
     if reference_fix:
         fixes.append(reference_fix)
@@ -670,6 +731,7 @@ def _decision_gate(
     run_id: str,
     written: bool,
     record_root_fix: str,
+    rerecord_generation: bool = False,
 ) -> bool:
     """Print the gate of a decision run: bounds, reference, decision, completion.
 
@@ -684,7 +746,8 @@ def _decision_gate(
 
     bounds_ok = slice_result.verdict
     reference_ok = comparison is None or (
-        not comparison.regressed and comparison.outcome not in {"other-version", "malformed"}
+        comparison.outcome not in {"other-version", "malformed"}
+        and not (slice_spec.regression_fails_gate and comparison.regressed)
     )
     loses = paired.verdict == decision_stats.LOSES
     gate_verdict = bounds_ok and reference_ok and not loses and not run_result.partial
@@ -702,6 +765,8 @@ def _decision_gate(
             reference_version=reference_version,
             run_id=run_id,
             written=written,
+            regression_fails_gate=slice_spec.regression_fails_gate,
+            rerecord_generation=rerecord_generation,
         )
     detail = f"{bounds_detail}; {reference_detail}; decision {paired.verdict}"
     if run_result.partial:
@@ -718,6 +783,7 @@ def _decision_gate(
             run_id=run_id,
             written=written,
             record_root_fix=record_root_fix,
+            regression_fails_gate=slice_spec.regression_fails_gate,
         )
     elif loses:
         fix = _LOSES_FIX
@@ -1255,16 +1321,16 @@ def _research_preconditions(
     expected_hash = _prepare_research(request, seams, slice_spec, resolved, retrieval_overrides, profile_name=profile_name)
     if isinstance(expected_hash, Problem):
         return expected_hash
-    facts: dict[str, object] = {**door_overrides, "door": "turn", "config_hash": expected_hash}
+    facts: dict[str, object] = {**door_overrides, DOOR_KEY: "turn", CONFIG_HASH_KEY: expected_hash}
     turn_overrides: Mapping[str, JSONValue] | None = retrieval_overrides
     if request.baseline is not None:
         facts["baseline"] = request.baseline
     if request.thinking_budget is not None:
         turn_overrides = {**(retrieval_overrides or {}), THINKING_BUDGET: request.thinking_budget}
     if turn_overrides is not None:
-        facts["turn_overrides"] = dict(turn_overrides)
+        facts[TURN_OVERRIDES_KEY] = dict(turn_overrides)
     if slice_spec.required_overrides:
-        facts["required_overrides"] = sorted(slice_spec.required_overrides)
+        facts[REQUIRED_OVERRIDES_KEY] = sorted(slice_spec.required_overrides)
     baseline_overrides = {} if request.baseline is None else baselines.BASELINES[request.baseline]
     override_keys = tuple(key for key in retrieval_overrides or () if key not in baseline_overrides)
     label = baselines.baseline_label(request.baseline, override_keys)
@@ -1286,7 +1352,7 @@ def _prepare_research_step(
     door_overrides = overrides.get(key, {})
     assert isinstance(door_overrides, Mapping)
     if slice_spec.door_definition_id is not None:
-        door_overrides = {**door_overrides, "definition": slice_spec.door_definition_id}
+        door_overrides = {**door_overrides, DEFINITION_KEY: slice_spec.door_definition_id}
     research = _research_preconditions(
         request, seams, slice_spec, resolved, door_overrides, profile_name=profile_name,
     )
@@ -1631,7 +1697,7 @@ def _prepare_on_box(
             return None
         turn_overrides, expected_config_hash, door_detail, overrides, override_keys = research
     if slice_spec.accepts_selection or request.thinking_budget is not None:
-        selection_facts: dict[str, object] = {"definition": research_qa_slice.DEFINITION_ID}
+        selection_facts: dict[str, object] = {DEFINITION_KEY: research_qa_slice.DEFINITION_ID}
         if request.unsigned:
             selection_facts["unsigned"] = True
         if request.tuning:
@@ -1747,7 +1813,7 @@ def _prepare_ranked(
         )
         return ranked_result.ranked, {
             "judgments": {
-                "definition": rankmetrics2.DEFINITION_ID,
+                DEFINITION_KEY: rankmetrics2.DEFINITION_ID,
                 "ranked_sha256": ranked_result.sha256,
             }
         }
@@ -2169,12 +2235,15 @@ def _run_body(
 
     comparison: reference.Comparison | None = None
     reference_version = ""
+    generation_mismatch = False
     if slice_spec.compares_reference:
-        comparison, reference_version = _compare_reference(
+        comparison, reference_version, generation_mismatch = _compare_reference(
             loaded,
             slice_name,
             slice_result,
             slice_spec,
+            request=request,
+            prepared=prepared,
             checkout=seams.checkout,
             host=seams.host,
         )
@@ -2196,7 +2265,7 @@ def _run_body(
     # new set version unrecordable, and that run is the writer's own input.
     recorded_verdict = (
         slice_result.verdict
-        and not (comparison is not None and comparison.regressed)
+        and not (slice_spec.regression_fails_gate and comparison is not None and comparison.regressed)
         and not (paired is not None and paired.verdict == decision_stats.LOSES)
         and not run_result.partial
     )
@@ -2216,6 +2285,12 @@ def _run_body(
         decision_json=None if paired is None else decision_stats.to_json(paired),
     )
     record_root_fix = request.record_root_fix(slice_spec)
+    rerecord_generation = (
+        generation_mismatch and not run_result.partial and request.paths.name == PRODUCTION_STACK
+        and prepared.generation is not None and prepared.generation.state == "live"
+        # The writer refuses a dirty checkout's run, so its command is offered to a clean one alone.
+        and prepared.record is not None and prepared.record.git_dirty is False
+    )
     if request.mode.pairs:
         assert paired is not None
         gate_ok = _decision_gate(
@@ -2230,6 +2305,7 @@ def _run_body(
             run_id=pass_value.run_id,
             written=recorded.written,
             record_root_fix=record_root_fix,
+            rerecord_generation=rerecord_generation,
         )
     elif comparison is None:
         gate_ok = _gate(slice_result, slice_spec, partial=run_result.partial)
@@ -2245,6 +2321,7 @@ def _run_body(
             written=recorded.written,
             record_root_fix=record_root_fix,
             partial=run_result.partial,
+            rerecord_generation=rerecord_generation,
         )
     return _RunBodyOutcome(
         0 if gate_ok and recorded.ok else 1,

@@ -47,18 +47,19 @@ class TurnPanel(unittest.TestCase):
                     self.assertTrue(paragraph)
                     self.assertNotRegex(paragraph, r"^\d+\.")
 
-    def test_a_citing_opinion_uses_the_same_short_name_as_the_risk_parenthetical(self) -> None:
+    def test_a_citing_opinion_keeps_its_whole_party_beside_the_reduced_risk_parenthetical(self) -> None:
         opinion = self.opinions["lantern"]
         assert opinion.name is not None
-        name = citation.short_name(opinion.name)
-        self.assertNotEqual(name, citation.source_party(opinion.name))
+        name, reduced = citation.short_name(opinion.name), citation.source_party(opinion.name)
+        self.assertNotEqual(name, reduced)
         inputs = self.inputs("list entries and ordered groups")
         signal = next(item for item in inputs.signals if item.opinion is opinion and item.state == "negative")
         parenthetical = citation.render_risk(citation.RiskSignal(
             signal.state, signal.source, signal.signal, signal.qualifier, opinion.name, opinion.court_form, opinion.year,
         ))
         rendered = panel.build_panel(inputs, self.date)
-        self.assertIn(name, parenthetical)
+        self.assertIn(f" {reduced}, ", parenthetical)
+        self.assertNotIn(name, parenthetical)
         self.assertTrue(any(f"{name} (" in paragraph for paragraph in rendered.paragraphs))
 
     def test_names_and_rendered_text_stay_out_of_reprs(self) -> None:

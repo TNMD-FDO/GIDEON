@@ -48,8 +48,9 @@ ANALYSIS_LABEL: Final = "[analysis]"
 RemovalReason = Literal[
     "cited_without_passage", "case_without_passage", "figure_without_passage", "quote_without_passage",
     "source_not_found", "quote_not_in_passage", "detail_not_in_question", "citation_written_out",
-    "case_only_mentioned", "figure_not_in_passage",
+    "case_only_mentioned", "figure_not_in_passage", "leaned_on_removed",
 ]
+LEANED_ON_REMOVED: Final[RemovalReason] = "leaned_on_removed"
 
 _REMOVAL_PHRASES: Final[dict[RemovalReason, str]] = {
     "cited_without_passage": "cited a case without pointing to a passage it found",
@@ -62,6 +63,7 @@ _REMOVAL_PHRASES: Final[dict[RemovalReason, str]] = {
     "citation_written_out": "wrote out a citation itself instead of pointing to a passage",
     "case_only_mentioned": "named a case that the cited opinion only mentions",
     "figure_not_in_passage": "gave a date or number that is not in the passage it cited",
+    LEANED_ON_REMOVED: "depended on a sentence Legal removed",
 }
 
 _REMOVAL_REASONS: Final[dict[tuple[str, str | None], RemovalReason]] = {

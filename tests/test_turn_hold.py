@@ -6,6 +6,7 @@ import unittest
 from collections.abc import Iterable, Sequence
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import TypedDict
 from unittest.mock import Mock, patch
 
@@ -20,7 +21,7 @@ from test_turn_legs import turn_fixture
 
 from gideon import guardrail
 from gideon.casecite.found import FoundCitation
-from gideon.turn import citation, details, events, freeform, hold, kinds, notice
+from gideon.turn import citation, details, events, freeform, hold, kinds, lean, notice
 from gideon.turn.answer import _sentence_payloads
 from gideon.turn.history import USER_ROLE, HistoryEntry
 from gideon.turn.objects import CitationReading
@@ -968,6 +969,39 @@ class ParagraphHold(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported release_unit"):
             hold.ParagraphHold(self.hits, dict(RESEARCH_CONFIG, release_unit="fictitious_unit"), **citation_inputs())
 
+    def test_lean_report_counts_cascaded_removals_past_the_entry_limit(self) -> None:
+        following = hold.HOLD_ENTRY_LIMIT + 1
+        draft = (
+            "The lantern room is lit [SRC:1].\n\n"
+            "The clerk kept a list [SRC:?].\n"
+            + "In other words, the clerk wrote a list.\n" * following
+            + "1. Check the lantern.\n2. Shut the door.\n"
+            "First, lock the door.\nSecond, hang up the key.\n"
+            "Put differently, the clerk put the key away [SRC:9].\n"
+            "The clerk closed the log.\nThat is, the log was put away.\n\n"
+        )
+        opening, release = self.feed(draft)
+        self.assertEqual(opening.report.lean_rule, lean.LEAN_RULE)
+        zeros = dict.fromkeys(lean.LEAN_SHAPES, 0)
+        self.assertEqual((opening.report.lean.read, opening.report.lean.removed), (zeros, zeros))
+        reads = {"restatement": following + 2, "list_item": 2, "ordinal": 2}
+        self.assertEqual((release.report.lean.read, release.report.lean.removed), (reads, zeros))
+        self.assertEqual(self.finish(), ())
+
+        final = self.hold.resolve()
+        assert final is not None
+        report = final.report
+        removals = {"restatement": following, "list_item": 2, "ordinal": 2}
+        self.assertEqual(report.lean_rule, lean.LEAN_RULE)
+        self.assertEqual((report.lean.read, report.lean.removed), (reads, removals))
+        self.assertEqual(sum(removals.values()), sum(span.reason == notice.LEANED_ON_REMOVED for span in final.sentences))
+        self.assertEqual(report.sentences, hold.CheckCounts(2, 0, 2))
+        self.assertEqual(report.entries, tuple(replace(entry, end="removed") for entry in release.report.entries))
+        self.assertFalse(report.entries_truncated)
+        self.assertEqual(release.report.lean.removed, zeros)
+        self.assertIsInstance(report.lean.read, MappingProxyType)
+        self.assertIsInstance(report.lean.removed, MappingProxyType)
+
     def test_analysis_removal_waits_for_the_latch_and_records_one_reason_at_every_split(self) -> None:
         broken = "The fictitious log gave $1,725 and cited Rule 77.\n\n"
         passed = "The passage supports this [SRC:1].\n\n"
@@ -1010,6 +1044,292 @@ class ParagraphHold(unittest.TestCase):
         self.assertEqual(release.report.kinds, {"source_claim": 0, "user_fact": 0, "analysis": 2})
         self.assertEqual(self.hold.held_sentences, ())
         self.assertEqual(self.hold.resolve(), hold.HoldResult(expected, "complete", release.report, sentences=release.sentences))
+
+    def test_restatement_is_removed_after_a_removed_sentence_across_a_paragraph_break(self) -> None:
+        supported = "The passage describes the lantern [SRC:1].\n\n"
+        draft = (
+            "The fictitious ledger lists 19 lanterns.\n\n"
+            "In other words, the ledger lists lanterns.\n"
+            "The lantern was missing [SRC:9].\n" + supported
+        )
+        removed = notice.REMOVAL_NOTICE
+        prefix = f"{removed}\n\n{removed}\n"
+        shown = supported.replace(" [SRC:1]", "")
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                screened: list[str] = []
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs())
+                first, second = self.feed(draft[:offset]) + self.feed(draft[offset:])
+                self.assertEqual(first.text, f"{removed}\n\n")
+                self.assertEqual(second.text, f"{removed}\n{notice.VERIFYING_PLACEHOLDER}\n{shown}")
+                self.assertEqual(screened, [
+                    f"{prefix}{notice.VERIFYING_PLACEHOLDER}\n{supported}",
+                    f"{prefix}{removed}\n{supported}",
+                ])
+                span = second.sentences[0]
+                self.assertEqual((span.shown, span.reason, span.citations, span.quotations), (
+                    "removed", notice.LEANED_ON_REMOVED, (), (),
+                ))
+                self.assertEqual(self.finish(), ())
+                final = self.hold.resolve()
+                assert final is not None
+                self.assertEqual(screened[-1], f"{prefix}{removed}\n{supported}")
+                self.assertEqual((final.end, final.text), ("complete", f"{prefix}{removed}\n{shown}"))
+                self.assertEqual(final.sentences[1].reason, notice.LEANED_ON_REMOVED)
+                tripped = self.hold.trip("Fictitious refusal.", separator="\n")
+                self.assertEqual((tripped.text, tripped.sentences), (final.text, final.sentences))
+
+    def test_restatement_after_a_kept_sentence_is_shown(self) -> None:
+        restatement = "That is, the room has light."
+        draft = "The lantern room is lit [SRC:1]. " + restatement
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
+                (release,) = self.finish()
+                span = release.sentences[1]
+                self.assertEqual(release.text[span.start:span.end], restatement)
+                self.assertEqual((span.shown, span.reason), ("sentence", None))
+
+    def test_removed_restatement_keeps_its_own_failure_reason_and_takes_no_repair_slot(self) -> None:
+        draft = (
+            "The fictitious ledger lists 19 lanterns. "
+            "Put differently, the ledger lists lanterns [SRC:9]. "
+            "The lantern room is lit [SRC:1]."
+        )
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
+                (release,) = self.finish()
+                self.assertEqual(self.hold.held_sentences, ())
+                self.assertEqual(self.hold.repairable_sentences, ())
+                span = release.sentences[1]
+                self.assertEqual((span.shown, span.reason), ("removed", "source_not_found"))
+                entry = release.report.entries[1]
+                self.assertEqual((entry.position, entry.check, entry.end), (hold.Position(1, 2), self.check, "removed"))
+                self.assertEqual(span.reason, notice.removal_reason(entry.check, entry.reason))
+
+    def test_answer_with_only_a_lean_removed_source_claim_resolves_unverified(self) -> None:
+        draft = (
+            "The fictitious ledger lists 19 lanterns.\n\n"
+            "Stated differently, the ledger lists lanterns [SRC:1].\n\n"
+        )
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                screened: list[str] = []
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs())
+                self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
+                self.assertEqual(self.finish(), ())
+                self.assertEqual(self.hold.held_sentences, ())
+                self.assertEqual(screened, [])
+                final = self.hold.resolve()
+                assert final is not None
+                self.assertEqual((final.end, final.text, final.releases, final.sentences), (
+                    "unverified", notice.NOTHING_SURVIVES_NOTICE, (), (),
+                ))
+                self.assertEqual(screened, [notice.NOTHING_SURVIVES_NOTICE])
+                self.assertEqual((final.report.source_claims, final.report.source_claims_shown), (1, 0))
+
+    def test_waiting_restatement_chain_follows_the_held_sentence_at_resolution(self) -> None:
+        supported = "The lantern room is lit [SRC:1].\n\n"
+        restatement = "In other words, the clerk listed the lanterns [SRC:1]."
+        follow_on = "That is, the list records the lanterns."
+        draft = f"The clerk listed the lanterns [SRC:9].\n{restatement} {follow_on}\n{supported}"
+        rewrite = "The clerk kept a list [SRC:1]."
+        placeholder, removed = notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE
+        pending = f"{placeholder}\n{placeholder} {placeholder}\n"
+        gone = f"{removed}\n{removed} {removed}\n"
+        shown_support = supported.replace(" [SRC:1]", "")
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                screened: list[str] = []
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs())
+                (release,) = self.feed(draft[:offset]) + self.feed(draft[offset:])
+                self.assertEqual(release.text, pending + shown_support)
+                self.assertEqual(screened, [pending + supported, gone + supported])
+                for span in release.sentences[1:3]:
+                    self.assertEqual((span.shown, span.reason, span.citations, span.quotations), ("placeholder", None, (), ()))
+                (held,) = self.hold.held_sentences
+                self.assertEqual(self.hold.repairable_sentences, (held,))
+                self.assertEqual(held.sentence.position, hold.Position(1, 1))
+                self.assertEqual(self.finish(), ())
+
+                final = self.hold.resolve()
+                assert final is not None
+                self.assertEqual((final.end, final.text), ("complete", gone + shown_support))
+                self.assertEqual(screened[-1], gone + supported)
+                self.assertEqual(tuple((span.shown, span.reason) for span in final.sentences[1:3]), (
+                    ("removed", notice.LEANED_ON_REMOVED), ("removed", notice.LEANED_ON_REMOVED),
+                ))
+
+                final = self.hold.resolve({held.sentence.position: self.rewrite(rewrite)})
+                assert final is not None
+                repaired = f"{rewrite}\n{restatement} {follow_on}\n{supported}"
+                self.assertEqual((final.end, final.text), ("complete", repaired.replace(" [SRC:1]", "")))
+                self.assertEqual(screened[-1], repaired)
+                self.assertEqual(tuple((span.shown, span.reason) for span in final.sentences[1:3]), (
+                    ("sentence", None), ("sentence", None),
+                ))
+                self.assertEqual(final.sentences[1].citations[0].form, "short")
+
+    def test_held_restatement_loses_its_accepted_rewrite_and_keeps_its_own_reason(self) -> None:
+        draft = (
+            "The fictitious clerk kept a list [SRC:?]. "
+            "Put another way, the clerk recorded the lanterns [SRC:9]. "
+            "The lantern room is lit [SRC:1]."
+        )
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
+                (release,) = self.finish()
+                antecedent, dependent = self.hold.repairable_sentences
+                self.assertEqual(release.sentences[1].shown, "placeholder")
+                rewrite, accepted = self.hold.check_rewrite("The clerk recorded the lanterns [SRC:1].", held=dependent)
+                self.assertTrue(accepted)
+                final = self.hold.resolve({antecedent.sentence.position: None, dependent.sentence.position: rewrite})
+                assert final is not None
+                removed = notice.REMOVAL_NOTICE
+                self.assertEqual(final.text, f"{removed} {removed} The lantern room is lit.")
+                self.assertEqual((final.sentences[1].shown, final.sentences[1].reason), ("removed", "source_not_found"))
+                self.assertEqual(final.report.entries[1].end, "removed")
+
+    def test_waiting_source_claim_releases_only_after_its_antecedent_is_repaired(self) -> None:
+        question = "I waited 14 days."
+        restatement = "Stated differently, the ledger records the wait [SRC:1]."
+        draft = f"I waited 14 days and paid $750.\n\n{restatement}\n\n"
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                screened: list[str] = []
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs(messages=(question,)))
+                self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
+                self.assertEqual(self.finish(), ())
+                self.assertEqual(screened, [])
+                (held,) = self.hold.repairable_sentences
+                self.assertEqual(held.kind, "user_fact")
+                final = self.hold.resolve()
+                assert final is not None
+                self.assertEqual((final.end, final.text, final.releases), ("unverified", notice.NOTHING_SURVIVES_NOTICE, ()))
+
+                final = self.hold.resolve({held.sentence.position: self.rewrite(question)})
+                assert final is not None
+                screened_answer = f"{question}\n\n{restatement}\n\n"
+                self.assertEqual(screened, [notice.NOTHING_SURVIVES_NOTICE, screened_answer])
+                self.assertEqual((final.end, final.text), ("complete", screened_answer.replace(" [SRC:1]", "")))
+                first, second = final.releases
+                self.assertEqual(first.text + second.text, final.text)
+                (span,) = second.sentences
+                self.assertEqual((span.shown, span.reason, span.citations[0].form), ("sentence", None, "full"))
+
+    def test_trip_removes_a_released_waiting_restatement(self) -> None:
+        supported = "The lantern room is lit [SRC:1].\n\n"
+        draft = f"{supported}The ledger was misplaced [SRC:?].\nThat is, the clerk lost the ledger.\n\n"
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                first, second = self.feed(draft[:offset]) + self.feed(draft[offset:])
+                placeholder = notice.VERIFYING_PLACEHOLDER
+                self.assertEqual(second.text, f"{placeholder}\n{placeholder}\n\n")
+                tripped = self.hold.trip("Fictitious refusal.", separator="\n")
+                removed = notice.REMOVAL_NOTICE
+                self.assertEqual(tripped.text, f"{first.text}{removed}\n{removed}\n\n")
+                self.assertEqual((tripped.sentences[-1].shown, tripped.sentences[-1].reason), ("removed", notice.LEANED_ON_REMOVED))
+
+    def test_items_are_removed_when_their_lead_in_is_removed_at_release(self) -> None:
+        lead = "The fictitious ledger lists 19 lanterns.\n\n"
+        supported = "The lantern room is lit [SRC:1].\n\n"
+        for items in (("1. Check the lantern.", "2. Shut the door.", "3. Hang up the key."), ("First, check the lantern.",)):
+            draft = lead + "\n".join(items) + "\n\n" + supported
+            for offset in range(len(draft) + 1):
+                with self.subTest(items=items, offset=offset):
+                    self.reader = citation.TagReader(self.hits)
+                    self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                    first, listing, last = self.feed(draft[:offset]) + self.feed(draft[offset:])
+                    removed = notice.REMOVAL_NOTICE
+                    self.assertEqual(first.text, f"{removed}\n\n")
+                    self.assertEqual(listing.text, "\n".join([removed] * len(items)) + "\n\n")
+                    self.assertEqual(tuple((span.shown, span.reason) for span in listing.sentences), (
+                        ("removed", notice.LEANED_ON_REMOVED),
+                    ) * len(items))
+                    self.assertEqual(last.text, supported.replace(" [SRC:1]", ""))
+                    self.assertEqual(self.hold.held_sentences, ())
+                    self.assertEqual(self.finish(), ())
+
+    def test_items_follow_a_held_lead_in_at_resolution(self) -> None:
+        lead = "The clerk listed the lanterns [SRC:9].\n\n"
+        supported = "The lantern room is lit [SRC:1].\n\n"
+        rewrite = "The clerk kept a list [SRC:1]."
+        for item in ("1. Check the lantern.", "First, check the lantern."):
+            draft = f"{lead}{item}\n\n{supported}"
+            for offset in range(len(draft) + 1):
+                with self.subTest(item=item, offset=offset):
+                    self.reader = citation.TagReader(self.hits)
+                    self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                    first, listing, last = self.feed(draft[:offset]) + self.feed(draft[offset:])
+                    self.assertEqual((first.text, listing.text), (f"{notice.VERIFYING_PLACEHOLDER}\n\n",) * 2)
+                    (span,) = listing.sentences
+                    self.assertEqual((span.shown, span.reason), ("placeholder", None))
+                    (held,) = self.hold.repairable_sentences
+                    self.assertEqual(held.sentence.position, hold.Position(1, 1))
+                    self.assertEqual(self.finish(), ())
+
+                    final = self.hold.resolve()
+                    assert final is not None
+                    self.assertEqual(final.text, f"{notice.REMOVAL_NOTICE}\n\n" * 2 + last.text)
+                    self.assertEqual((final.sentences[1].shown, final.sentences[1].reason), ("removed", notice.LEANED_ON_REMOVED))
+
+                    final = self.hold.resolve({held.sentence.position: self.rewrite(rewrite)})
+                    assert final is not None
+                    self.assertEqual(final.text, f"{rewrite.replace(' [SRC:1]', '')}\n\n{item}\n\n{last.text}")
+                    self.assertEqual((final.sentences[1].shown, final.sentences[1].reason), ("sentence", None))
+
+    def test_second_ordinal_survives_a_removed_follow_on_sentence(self) -> None:
+        lead = "The clerk checked the lanterns.\n"
+        first = "First, the lanterns were indoors."
+        second = "Second, the doors were locked."
+        supported = "The passage describes the room [SRC:1].\n\n"
+        draft = f"{lead}{first} The ledger lists 19 lanterns.\n{second}\n{supported}"
+        expected = f"{lead}{first} {notice.REMOVAL_NOTICE}\n{second}\n" + supported.replace(" [SRC:1]", "")
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                (release,) = self.feed(draft[:offset]) + self.feed(draft[offset:])
+                self.assertEqual(release.text, expected)
+                follow_on, later = release.sentences[2:4]
+                self.assertEqual((follow_on.shown, follow_on.reason), ("removed", "figure_without_passage"))
+                self.assertEqual((later.shown, later.reason), ("sentence", None))
+                self.assertEqual(self.finish(), ())
+                final = self.hold.resolve()
+                assert final is not None
+                self.assertEqual((final.end, final.text, final.sentences), ("complete", expected, release.sentences))
+
+    def test_list_under_a_kept_lead_in_is_shown_as_checked(self) -> None:
+        lead = "The clerk listed the closing tasks [SRC:1].\n\n"
+        listing = "1. Check the lantern.\n2. Shut the door.\n\n"
+        draft = lead + listing
+        expected = lead.replace(" [SRC:1]", "") + listing
+        for offset in range(len(draft) + 1):
+            with self.subTest(offset=offset):
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                first, second = self.feed(draft[:offset]) + self.feed(draft[offset:])
+                self.assertEqual(first.text + second.text, expected)
+                self.assertEqual(tuple((span.shown, span.reason) for span in second.sentences), (("sentence", None),) * 2)
+                self.assertEqual(self.hold.held_sentences, ())
+                self.assertEqual(self.finish(), ())
+                final = self.hold.resolve()
+                assert final is not None
+                self.assertEqual((final.end, final.text, final.releases), ("complete", expected, ()))
 
     def test_analysis_repair_on_holds_each_analysis_rule_reason_for_the_release(self) -> None:
         """Hold each analysis-rule break as the placeholder at its paragraph's release under E57."""

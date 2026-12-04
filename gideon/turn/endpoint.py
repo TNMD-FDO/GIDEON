@@ -108,7 +108,7 @@ from gideon.turn.research import (
 )
 from gideon.turn.scope import LockfileOutsideRelease
 from gideon.turn.states import LegWord, State, TurnFailure
-from gideon.turn.tier import AuthorityTier, Jurisdiction, authority_tier
+from gideon.turn.tier import Jurisdiction, authority_tier
 from gideon.turn.turnlog import (
     AbstentionMiss,
     AttemptCounters,
@@ -466,9 +466,10 @@ class TurnEndpoint:
                         else:
                             if frozen is None:
                                 assert generation is not None
-                                answer_evidence = await self._read_answer_evidence(
+                                final_set, answer_evidence = await self._read_answer_evidence(
                                     generation, retrieval, turn_log, case_law_date=searched_corpus.case_law_date,
                                 )
+                                turn_log.evidence = final_set.hits
                             stream = await self._prepare_answer(
                                 request, turn.message, answer_evidence, final_set, retrieval_detail,
                                 started, send_message, turn_log,
@@ -861,7 +862,7 @@ class TurnEndpoint:
 
     async def _read_answer_evidence(
         self, generation: PinnedGeneration, retrieval: _Retrieval, turn_log: TurnLog, *, case_law_date: str,
-    ) -> _AnswerEvidence:
+    ) -> tuple[finalset.FinalSet, _AnswerEvidence]:
         settings = self._settings
         opinions_started = self._clock()
         try:
@@ -901,13 +902,15 @@ class TurnEndpoint:
         finally:
             turn_log.timings_ms["canonical"] = (self._clock() - canonical_started) * 1000
 
+        hits = []
         prompt_hits = []
         citation_hits = []
         treatment_panels = []
         for hit, passage in zip(retrieval.final_set.hits, retrieval.selected, strict=True):
             header = evidence_record.headers[hit.doc_id]
             treatment_panels.append(panels_by_cluster.get(header.cluster_id))
-            tier = cast(AuthorityTier, hit.authority_tier)
+            tier = authority_tier(TURN_COLLECTION, header.court_id, header.precedential, self._jurisdiction)
+            hits.append(replace(hit, authority_tier=tier))
             citation_risk = None
             if (signal := signals.get(header.cluster_id)) is not None:
                 court_form = self._court_file.find_citation_form(signal.court_id) if signal.court_id is not None else None
@@ -930,7 +933,8 @@ class TurnEndpoint:
                 authority_tier=tier, precedential=header.precedential, risk=citation_risk,
                 span=canonical.spans[hit.chunk_id], page_facts=canonical.page_facts[hit.chunk_id],
             ))
-        return _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), retrieval.selected, tuple(treatment_panels))
+        final_set = replace(retrieval.final_set, hits=tuple(hits))
+        return final_set, _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), retrieval.selected, tuple(treatment_panels))
 
     def _frozen_answer_evidence(
         self, frozen: FrozenEvidence, config: RetrievalConfig,

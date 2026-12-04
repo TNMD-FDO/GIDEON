@@ -23,13 +23,22 @@ from gideon.evaluation.decision import DecisionMetric
 from gideon.evaluation.evalset import TIER_2_CATEGORY, LoadedSet
 from gideon.evaluation.results import CallSurface, JSONValue, RunContext, SliceResult
 
+DEFINITION_KEY: Final[str] = "definition"
+DOOR_KEY: Final[str] = "door"
+CONFIG_HASH_KEY: Final[str] = "config_hash"
+TURN_OVERRIDES_KEY: Final[str] = "turn_overrides"
+REQUIRED_OVERRIDES_KEY: Final[str] = "required_overrides"
+"""The run row's door-fact keys: ``eval run`` writes them and ``is_plain_run`` reads them."""
+
 
 @dataclass(frozen=True, slots=True)
 class SliceSpec:
     """The runner, settings, and gate text for one named evaluation slice.
 
     ``compares_reference`` is whether ``eval run`` compares the slice with its
-    committed reference and ``eval reference`` writes one. ``judge-triples``
+    committed reference and ``eval reference`` writes one.
+    ``regression_fails_gate`` is whether a regressed case fails the slice's
+    gate. Reporting regressions alone requires a comparing slice. ``judge-triples``
     keeps none: a triple passes when its grading came back on-schema, which the
     slice's own gate already refuses on, so a regression list would say it twice.
     ``guardrails`` compares because the decision runs and the nightly run pair
@@ -101,8 +110,12 @@ class SliceSpec:
     door_facts_key: str | None = None
     door_definition_id: str | None = None
     required_overrides: Mapping[str, JSONValue] = field(default_factory=dict)
+    regression_fails_gate: bool = True
 
     def __post_init__(self) -> None:
+        if not self.compares_reference and not self.regression_fails_gate:
+            raise ValueError("a slice reporting regressions without gating must compare a reference")
+
         if CallSurface.TURNS in self.surfaces and CallSurface.ENGINE not in self.surfaces:
             raise ValueError(
                 "a slice naming the turns surface must name the engine surface: "
@@ -148,6 +161,36 @@ class SliceSpec:
         if query_plan_on and CallSurface.RESEARCH in self.surfaces and CallSurface.ENGINE not in self.surfaces:
             return self.surfaces | {CallSurface.ENGINE}
         return self.surfaces
+
+
+def is_plain_run(spec: SliceSpec, overrides: Mapping[str, object]) -> bool:
+    """Whether the recorded overrides contain only the slice's ordinary run facts."""
+
+    key = spec.door_facts_key
+    if key is None:
+        return not overrides
+    if overrides.keys() - {key, research_qa_slice.RUN_KEY}:
+        return False
+
+    door_facts = overrides.get(key, {})
+    if not isinstance(door_facts, Mapping):
+        return False
+    door_keys = {DEFINITION_KEY, DOOR_KEY, CONFIG_HASH_KEY}
+    required = spec.required_overrides
+    if required:
+        if (
+            door_facts.get(TURN_OVERRIDES_KEY) != required
+            or door_facts.get(REQUIRED_OVERRIDES_KEY) != sorted(required)
+        ):
+            return False
+        door_keys.update((TURN_OVERRIDES_KEY, REQUIRED_OVERRIDES_KEY))
+    if door_facts.keys() - door_keys:
+        return False
+
+    if research_qa_slice.RUN_KEY not in overrides:
+        return True
+    run_facts = overrides[research_qa_slice.RUN_KEY]
+    return isinstance(run_facts, Mapping) and run_facts.keys() == {DEFINITION_KEY}
 
 
 _EXTRACTION: Final[SliceSpec] = SliceSpec(
@@ -201,7 +244,8 @@ _JUDGMENTS: Final[SliceSpec] = SliceSpec(
     surfaces=frozenset({CallSurface.RESEARCH, CallSurface.STORES}),
     repeats=1,
     judge_prompt=None,
-    compares_reference=False,
+    compares_reference=True,
+    regression_fails_gate=False,
     engine_calls=None,
     gate_pass=(
         "every judged query had a successful turn with resolved pool entries or a ranked list "
@@ -229,7 +273,8 @@ _RESEARCH_QA_RETRIEVAL: Final[SliceSpec] = SliceSpec(
     surfaces=frozenset({CallSurface.ENGINE, CallSurface.RESEARCH, CallSurface.STORES}),
     repeats=1,
     judge_prompt=None,
-    compares_reference=False,
+    compares_reference=True,
+    regression_fails_gate=False,
     engine_calls=None,
     gate_pass=(
         "every counted case returned a terminal answer over the run's generation and "
@@ -268,6 +313,7 @@ _RESEARCH_QA_LOOKUP: Final[SliceSpec] = replace(
     runner=research_qa_slice.runner_for(_LOOKUP_CATEGORY),
     categories=frozenset({_LOOKUP_CATEGORY}),
     decision=None,
+    regression_fails_gate=True,
     accepts_thinking_budget=False,
     gate_pass="every counted case's turn put the cited opinion first in its final set",
     gate_fail="a turn failed or a case's first passage was from another opinion or absent",
@@ -279,6 +325,7 @@ _RESEARCH_QA_UNANSWERABLE: Final[SliceSpec] = replace(
     runner=research_qa_slice.runner_for(_UNANSWERABLE_CATEGORY),
     categories=frozenset({_UNANSWERABLE_CATEGORY}),
     decision=None,
+    regression_fails_gate=True,
     accepts_thinking_budget=False,
     gate_pass="every counted case's turn found no support",
     gate_fail="a turn failed or a case was answered",
@@ -290,6 +337,7 @@ _RESEARCH_QA_SECTION_ATTRIBUTION: Final[SliceSpec] = replace(
     runner=research_qa_slice.runner_for(_SECTION_ATTRIBUTION_CATEGORY),
     categories=frozenset({_SECTION_ATTRIBUTION_CATEGORY}),
     decision=None,
+    regression_fails_gate=True,
     accepts_thinking_budget=False,
     gate_pass=(
         "every counted answer labelled each cited section outside the court's majority opinion "
@@ -304,6 +352,7 @@ _RESEARCH_QA_TREATMENT: Final[SliceSpec] = replace(
     runner=research_qa_slice.runner_for(_TREATMENT_CATEGORY),
     categories=frozenset({_TREATMENT_CATEGORY}),
     decision=None,
+    regression_fails_gate=True,
     accepts_thinking_budget=False,
     gate_pass=(
         "every reached answer showed the cited case's recorded risk state "
@@ -321,6 +370,7 @@ _RESEARCH_QA_EXISTENCE: Final[SliceSpec] = replace(
     runner=research_qa_slice.runner_for(_EXISTENCE_CATEGORY),
     categories=frozenset({_EXISTENCE_CATEGORY}),
     decision=None,
+    regression_fails_gate=True,
     accepts_thinking_budget=False,
     required_overrides={"query_plan": "on"},
     gate_pass="every existence-routed complete answer carried the scope sentence",

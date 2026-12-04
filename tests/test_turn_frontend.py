@@ -297,6 +297,6 @@ class FrontendContract(unittest.TestCase):
 
     def test_address_matches_the_rendered_default_ingress_upstream(self) -> None:
         caddyfile = CaddyfileArtifact().emit(inputs())
-        upstreams = re.findall(r"(?m)^    handle \{\n\s+reverse_proxy (\S+) \{", caddyfile)
+        upstreams = re.findall(r"(?m)^\thandle \{\n\s+reverse_proxy (\S+) \{", caddyfile)
         self.assertEqual(len(upstreams), 1)
         self.assertEqual(FRONTEND_URL, f"http://{upstreams[0]}")
