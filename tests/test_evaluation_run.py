@@ -2953,8 +2953,8 @@ class SliceRegistry(unittest.TestCase):
                 ))
 
     def test_report_readings_advance_both_research_definition_ids(self) -> None:
-        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@5")
-        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@3")
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@6")
+        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@4")
         names = tuple(SLICE_RUNNERS)
         position = names.index(SECTION_ATTRIBUTION)
         self.assertEqual(names[position:position + 2], (SECTION_ATTRIBUTION, TREATMENT))

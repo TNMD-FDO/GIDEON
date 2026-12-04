@@ -1,11 +1,10 @@
 """Read section attribution and treatment from the answer and gate report.
 
 A citation tail is a run of flat parenthesized or bracketed groups separated
-by single spaces and ending in a numbered marker; a footnote badge's own
-label may carry one bracketed pair, read whole. Each tail counts at most
-once per section type. Labels in loose prose do not count. A label in a tail
-counts even when the marker is within a quotation. A parenthetical containing
-another parenthesis is unread.
+by single spaces and ending in a numbered marker. A footnote badge is a flat
+bracketed group. Each tail counts at most once per section type. Labels in
+loose prose do not count. A label in a tail counts even when the marker is
+within a quotation. A parenthetical containing another parenthesis is unread.
 
 A case passes when its report is present, every non-body section has at least
 as many labels as the report counts, and a displayed hit belongs to a must-cite
@@ -62,8 +61,7 @@ NAMED_SECTIONS: Final[Mapping[str, str]] = MappingProxyType({
 })
 FOOTNOTE_OPENING: Final = "[fn"
 
-# A source's own footnote label may carry one bracketed pair, as `[fn [18]]`.
-_FOOTNOTE_GROUP: Final = r"\[fn(?: (?:[^()[\]\r\n]|\[[^()[\]\r\n]*\])+)?\]"
+_FOOTNOTE_GROUP: Final = r"\[fn(?: [^()[\]\r\n]+)?\]"
 _TAIL_GROUP = re.compile(
     rf"\[(?P<number>[1-9][0-9]*)\]|{_FOOTNOTE_GROUP}|\([^()[\]\r\n]*\)|\[[^()[\]\r\n]*\]"
 )

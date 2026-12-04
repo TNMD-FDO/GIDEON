@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "bracket_gap_limit": 100,
   "cases": [
     {
@@ -283,11 +283,99 @@
       ]
     },
     {
-      "name": "bare numeric brackets are alterations",
+      "name": "digits-only bracket standing for words fails",
       "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
       "sentence": "The panel wrote \"Fictitious lantern [3] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "digits-only bracket after a space is cut",
+      "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern stayed lit. After."}},
+      "sentence": "The panel wrote \"Fictitious lantern [2] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null}
+      ]
+    },
+    {
+      "name": "digits-only bracket abutting a word is cut",
+      "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern stayed lit. After."}},
+      "sentence": "The panel wrote \"Fictitious lantern[2] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 50, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null}
+      ]
+    },
+    {
+      "name": "leading digits-only bracket is cut",
+      "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern stayed lit. After."}},
+      "sentence": "The panel wrote \"[2] Fictitious lantern stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null}
+      ]
+    },
+    {
+      "name": "trailing digits-only bracket is cut",
+      "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern stayed lit. After."}},
+      "sentence": "The panel wrote \"Fictitious lantern stayed lit [2]\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null}
+      ]
+    },
+    {
+      "name": "nested digits-only brackets are cut",
+      "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern stayed lit. After."}},
+      "sentence": "The panel wrote \"Fictitious lantern [2 [7]] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 55, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null}
+      ]
+    },
+    {
+      "name": "digits-only bracket alone fails",
+      "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern stayed lit. After."}},
+      "sentence": "The panel wrote \"[2]\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 21, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "digits-only bracket beside a word alteration is cut",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [2] [glowed] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 60, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+      ]
+    },
+    {
+      "name": "bracket with a digit and a letter stays an alteration",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [1a] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 52, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+      ]
+    },
+    {
+      "name": "quotation with the passage's own marker covers it in one canonical range",
+      "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern\n [18] stayed lit. After."}},
+      "sentence": "The panel wrote \"Fictitious lantern [18] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 52, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 254]], "reason": null}
+      ]
+    },
+    {
+      "name": "quotation without the passage's own marker covers it in one canonical range",
+      "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern\n [18] stayed lit. After."}},
+      "sentence": "The panel wrote \"Fictitious lantern stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 47, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 254]], "reason": null}
+      ]
+    },
+    {
+      "name": "quotation starts after the passage's leading bracket label",
+      "spans": {"1": {"start": 211, "text": "[18] Fictitious lantern stayed lit."}},
+      "sentence": "The panel wrote \"Fictitious lantern stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 47, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[216, 245]], "reason": null}
       ]
     },
     {
@@ -301,6 +389,22 @@
     {
       "name": "bracket one code point past the bound",
       "spans": {"1": {"start": 211, "text": "Fictitious lantern ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "bracket_too_wide"}
+      ]
+    },
+    {
+      "name": "bracket at the canonical bound counts the passage's own marker",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern [18] ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [329, 339]], "reason": null}
+      ]
+    },
+    {
+      "name": "bracket one code point past the canonical bound counts the passage's own marker",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern [18] éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé stayed lit"}},
       "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
       "entries": [
         {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "bracket_too_wide"}

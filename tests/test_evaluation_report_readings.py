@@ -42,8 +42,11 @@ class TextReader(TestCase):
         self.assertEqual(readings.read_text('“Fictitious citation (appendix) [17]”').label_counts, {"appendix": 1})
         self.assertEqual(readings.read_text("(appendix) (appendix) [17]").label_counts, {"appendix": 1})
         bracketed = readings.read_text("Fictitious (overruled by Fiction) [fn [18]] [persuasive] [1].")
-        self.assertEqual(bracketed.label_counts, {"footnote": 1})
-        self.assertEqual(bracketed.risk_forms, {1: readings.RiskForms(negative=True, by_form=True)})
+        self.assertEqual(bracketed.label_counts, {})
+        self.assertEqual(bracketed.risk_forms, {18: readings.RiskForms(), 1: readings.RiskForms()})
+        unbracketed = readings.read_text("Fictitious (overruled by Fiction) [fn 18] [persuasive] [1].")
+        self.assertEqual(unbracketed.label_counts, {"footnote": 1})
+        self.assertEqual(unbracketed.risk_forms, {1: readings.RiskForms(negative=True, by_form=True)})
 
     def test_every_rendered_risk_form_is_read_by_hit_number(self) -> None:
         variants: tuple[tuple[citation.RiskState, Literal["pattern", "list"]], ...] = (

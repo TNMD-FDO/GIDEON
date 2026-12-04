@@ -323,7 +323,7 @@ class FreeCitationHold(unittest.TestCase):
 
     def test_passed_quote_and_computed_citations_hold_nothing(self) -> None:
         quoted = f"See {self.reporter} and {self.short} [7] {notice.UNPINCITEABLE_LINE}"
-        passage = quoted.replace("[7]", "in the fictitious register")
+        passage = quoted.replace(" [7]", "")
         hit = fictitious_hit()
         span = citation.CanonicalSpan(hit.chunk_id, hit.doc_id, 0, len(passage), passage)
         hit = replace(hit, span=span)
@@ -1477,6 +1477,56 @@ class QuotationHold(unittest.TestCase):
                     f"{first_screen}{notice.REMOVAL_NOTICE}\n\n",
                     f"{first_screen}{rewrite_screen}\n\n",
                 ])
+
+    def test_quoted_marker_standing_for_words_holds_under_both_checks_at_every_split(self) -> None:
+        opening = "The fictitious register begins here"
+        model = f"{opening} [SRC:1].\n\nThe keeper wrote “The lantern [7] lit” [SRC:1]."
+        repaired_claim = "The keeper wrote “The lantern stayed lit”"
+        prose_rewrite = "The lantern lit when the keeper wrote “The fictitious pier opened” [SRC:1]."
+        standalone, _ = self.finish_draft(prose_rewrite)
+        self.assertEqual(standalone.held_sentences, ())
+        self.assertEqual(standalone.report.tallies["quote_verbatim"]["passed"], 1)
+
+        for split in range(len(model) + 1):
+            with self.subTest(split=split):
+                paragraph_hold, (first, second) = self.finish_draft(model[:split], model[split:])
+                self.assertEqual(first.text, f"{opening}.\n\n")
+                self.assertEqual(second.text, notice.VERIFYING_PLACEHOLDER)
+                (held,) = paragraph_hold.held_sentences
+                self.assertEqual(held.failures, {
+                    "quote_verbatim": (hold.CheckFailure("not_in_passage", (1,), 1),),
+                    "free_citation": (hold.CheckFailure("bare_marker", ()),),
+                })
+                report = second.report.citations
+                self.assertEqual((report.bare_markers, report.bare_markers_removed), (1, 0))
+
+                self.assertFalse(paragraph_hold.check_rewrite(prose_rewrite, held=held)[1])
+                pieces, passes = paragraph_hold.check_rewrite(f"{repaired_claim} [SRC:1].", held=held)
+                self.assertTrue(passes)
+                final = paragraph_hold.resolve({held.sentence.position: pieces})
+                assert final is not None
+                self.assertEqual(final.text, f"{first.text}{repaired_claim}.")
+                for check in held.failures:
+                    self.assertEqual(final.report.checks[check], hold.CheckCounts(1, 1, 0))
+
+    def test_quotation_across_a_passage_marker_releases_the_same_span(self) -> None:
+        passage = "The fictitious pier [18] opened."
+        hit, _ = self.hits
+        self.hits = (replace(hit, span=citation.CanonicalSpan(hit.chunk_id, hit.doc_id, 0, len(passage), passage)),)
+        shown_quote = "“The fictitious pier opened”"
+        shown = f"The keeper wrote {shown_quote}."
+        start = shown.index(shown_quote)
+        expected = (hold.QuotationSpan(start, start + len(shown_quote), False),)
+
+        for quoted, markers in (("The fictitious pier opened", 0), ("The fictitious pier [18] opened", 1)):
+            with self.subTest(quoted=quoted):
+                paragraph_hold, (release,) = self.finish_draft(f"The keeper wrote “{quoted}” [SRC:1].")
+                self.assertEqual(paragraph_hold.held_sentences, ())
+                self.assertEqual(release.text, shown)
+                (sentence,) = release.sentences
+                self.assertEqual(sentence.quotations, expected)
+                report = release.report.citations
+                self.assertEqual((report.bare_markers, report.bare_markers_removed), (markers, markers))
 
     def test_trip_keeps_the_stripped_release_at_every_split(self) -> None:
         hit, marker_hit = self.hits

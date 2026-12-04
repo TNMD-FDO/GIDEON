@@ -79,7 +79,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/corpus.json":
-    sha256: "4eeca3e3c0ccdcceb53fe3d313a7c19f0db56c88bf947e08efb747e1df059dda"
+    sha256: "1f02932479cfb2cad91900b9bc9095b9b01194d8375d94d2de948f4a04665882"
     mode: "0644"
     owners:
       - "grafana"

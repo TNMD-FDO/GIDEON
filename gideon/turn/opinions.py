@@ -1,4 +1,4 @@
-"""Read opinion headers and section attribution for a turn from the corpus record."""
+"""Read opinion headers, footnote labels, and section authors for a turn from the corpus record."""
 
 import asyncio
 from collections.abc import Iterable, Mapping, Sequence
@@ -25,7 +25,11 @@ _OPINIONS_SQL: Final = (
     "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, "
     "reporter_cites, cluster_id, author, en_banc FROM public.opinions WHERE doc_id = ANY(%s)"
 )
-_SECTIONS_SQL: Final = "SELECT section_id, label, typed_by FROM public.sections WHERE section_id = ANY(%s)"
+_SECTIONS_SQL: Final = (
+    "SELECT s.section_id, s.label, s.typed_by, sa.author FROM public.sections AS s "
+    "LEFT JOIN public.section_authors AS sa ON sa.section_id = s.section_id AND sa.pipeline = s.pipeline "
+    "WHERE s.section_id = ANY(%s)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,17 +50,23 @@ class OpinionHeader:
 
 @dataclass(frozen=True, slots=True)
 class EvidenceRecord:
-    """The turn's headers by document id and attribution facts by section id."""
+    """Opinion headers by document id and footnote labels, typing sources, and authors by section id."""
 
     headers: Mapping[str, OpinionHeader]
     footnote_labels: Mapping[str, str | None] = field(repr=False)
     typed_by: Mapping[str, str]
+    section_authors: Mapping[str, str] = field(repr=False)
 
     def section_author(self, doc_id: str, section_id: str, section_type: str) -> str | None:
-        """Return the opinion author for a separate writing typed by its own row."""
+        """Return a separate writing's author from the opinion header or section record."""
 
-        if section_type in NAMED_SECTIONS and self.typed_by.get(section_id) == "row":
+        if section_type not in NAMED_SECTIONS:
+            return None
+        source = self.typed_by.get(section_id)
+        if source == "row":
             return self.headers[doc_id].author
+        if source == "line":
+            return self.section_authors.get(section_id)
         return None
 
 
@@ -98,24 +108,28 @@ def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[st
 
 def _sections(
     rows: Sequence[tuple[object, ...]], requested: set[str],
-) -> tuple[dict[str, str | None], dict[str, str]]:
+) -> tuple[dict[str, str | None], dict[str, str], dict[str, str]]:
     labels: dict[str, str | None] = {}
     typed_by: dict[str, str] = {}
+    authors: dict[str, str] = {}
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 3:
+        if not isinstance(row, tuple) or len(row) != 4:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-        section_id, label, source = row
+        section_id, label, source, author = row
         if not (
             isinstance(section_id, str) and section_id in requested and section_id not in labels
             and (label is None or isinstance(label, str))
             and isinstance(source, str) and source in TYPED_BY
+            and (author is None or isinstance(author, str))
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
         labels[section_id] = label
         typed_by[section_id] = source
+        if author:
+            authors[section_id] = author
     if labels.keys() != requested:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-    return labels, typed_by
+    return labels, typed_by, authors
 
 
 async def _fetch_rows(cursor: AsyncCursor[tuple[object, ...]]) -> list[tuple[object, ...]]:
@@ -146,13 +160,16 @@ async def read_opinions(
         )
         labels: dict[str, str | None] = {}
         typed_by: dict[str, str] = {}
+        authors: dict[str, str] = {}
         async with connection.cursor() as cursor:
             await cursor.execute(_OPINIONS_SQL, (ids,))
             headers = _headers(await _fetch_rows(cursor), set(ids))
             if distinct_section_ids:
                 await cursor.execute(_SECTIONS_SQL, (distinct_section_ids,))
-                labels, typed_by = _sections(await _fetch_rows(cursor), set(distinct_section_ids))
-        return EvidenceRecord(MappingProxyType(headers), MappingProxyType(labels), MappingProxyType(typed_by))
+                labels, typed_by, authors = _sections(await _fetch_rows(cursor), set(distinct_section_ids))
+        return EvidenceRecord(
+            MappingProxyType(headers), MappingProxyType(labels), MappingProxyType(typed_by), MappingProxyType(authors),
+        )
 
     task = asyncio.create_task(read_rows())
     try:

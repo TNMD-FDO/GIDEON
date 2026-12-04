@@ -53,6 +53,7 @@ SELECTED = (
     "test_render_ci",
     "test_render_consumers",
     "test_render_grafana",
+    "test_render_grafana_boards",
     "test_render_model_servers",
     "test_render_owui",
     "test_render_searxng",

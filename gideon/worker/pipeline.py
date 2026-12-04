@@ -9,6 +9,7 @@ different values. E11's arms are registered beside the release's version, sharin
 its pins, and stay registered after the decision whatever it is.
 A segmenter change registers a new version beside the old, whose entry stays
 while a committed lockfile or a recorded generation names it.
+An output that leaves every boundary and chunk alone is no new version.
 """
 
 import re

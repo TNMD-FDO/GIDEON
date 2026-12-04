@@ -1,4 +1,4 @@
-"""The turn's opinion and footnote reads, refusals, and connection cleanup."""
+"""The turn's opinion and section reads, refusals, and connection cleanup."""
 
 import asyncio
 import tempfile
@@ -30,7 +30,11 @@ _OPINIONS_QUERY = (
     "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, "
     "reporter_cites, cluster_id, author, en_banc FROM public.opinions WHERE doc_id = ANY(%s)"
 )
-_SECTIONS_QUERY = "SELECT section_id, label, typed_by FROM public.sections WHERE section_id = ANY(%s)"
+_SECTIONS_QUERY = (
+    "SELECT s.section_id, s.label, s.typed_by, sa.author FROM public.sections AS s "
+    "LEFT JOIN public.section_authors AS sa ON sa.section_id = s.section_id AND sa.pipeline = s.pipeline "
+    "WHERE s.section_id = ANY(%s)"
+)
 
 
 class TurnOpinions(unittest.IsolatedAsyncioTestCase):
@@ -63,6 +67,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             blank: OpinionHeader(None, court, None, None, "unpublished", (), None, other_cluster, author=None, en_banc=None),
         })
         self.assertEqual(record.footnote_labels, {})
+        self.assertEqual(record.section_authors, {})
         for value in (name, docket, author, *cites):
             self.assertNotIn(value, repr(record))
         self.assertNotIn(author, repr(record.headers[doc_id]))
@@ -79,7 +84,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
     async def test_distinct_footnotes_use_a_second_statement_on_the_same_connection(self) -> None:
         unnumbered = "fixture-unnumbered-section"
         label = "Fictitious private label"
-        self.cursor.fetchall.side_effect = ([_ROW], [(unnumbered, None, "markup"), (_SECTION, label, "markup")])
+        self.cursor.fetchall.side_effect = ([_ROW], [(unnumbered, None, "markup", None), (_SECTION, label, "markup", None)])
 
         record = await read_opinions(self.record, (_DOCUMENT,), (_SECTION, unnumbered, _SECTION), connect=self.connect)
 
@@ -95,16 +100,23 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cursor.fetchall.await_count, 2)
         self.connection.close.assert_awaited_once()
 
-    async def test_separate_sections_supply_an_author_only_when_typed_by_row(self) -> None:
+    async def test_separate_section_authors_follow_the_typing_source(self) -> None:
         self.assertEqual(TYPED_BY, sections.TYPED_BY)
         section_sources = {f"fixture-separate-{source}": source for source in sections.TYPED_BY}
+        empty, absent = "fixture-empty-section-author", "fixture-absent-section-author"
+        section_sources.update({empty: "line", absent: "line"})
+        section_name = "Fictitiousquillwhistle"
+        saved_authors = {f"fixture-separate-{source}": section_name for source in ("row", "line", "element")}
         self.cursor.fetchall.side_effect = ([_ROW], [
-            (section_id, None, source) for section_id, source in section_sources.items()
+            (section_id, None, source, "" if section_id == empty else saved_authors.get(section_id))
+            for section_id, source in section_sources.items()
         ])
 
         record = await read_opinions(self.record, (_DOCUMENT,), section_sources, connect=self.connect)
 
         self.assertEqual(record.typed_by, section_sources)
+        self.assertEqual(record.section_authors, saved_authors)
+        self.assertNotIn(section_name, repr(record))
         self.assertEqual(self.cursor.execute.await_args_list, [
             call(_OPINIONS_QUERY, ([_DOCUMENT],)),
             call(_SECTIONS_QUERY, (list(section_sources),)),
@@ -114,8 +126,12 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             ("majority", False), ("footnote", False),
         ):
             for section_id, source in section_sources.items():
-                with self.subTest(section_type=section_type, source=source):
-                    expected = _AUTHOR if named and source == "row" else None
+                with self.subTest(section_type=section_type, section_id=section_id):
+                    expected = None
+                    if named and source == "row":
+                        expected = _AUTHOR
+                    elif named and source == "line":
+                        expected = saved_authors.get(section_id)
                     self.assertEqual(record.section_author(_DOCUMENT, section_id, section_type), expected)
 
     def assert_refusal(self, failure: TurnFailure, state: State, status: HTTPStatus) -> None:
@@ -146,12 +162,13 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
                 self.connection.close.assert_awaited_once()
 
-    async def test_missing_duplicate_extra_and_malformed_footnote_rows_all_refuse(self) -> None:
-        footnote = (_SECTION, "1", "markup")
+    async def test_missing_duplicate_extra_and_malformed_section_rows_all_refuse(self) -> None:
+        footnote = (_SECTION, "1", "markup", None)
         for rows in (
-            [], [footnote, footnote], [footnote, ("fixture-extra-section", "2", "markup")],
-            [list(footnote)], [footnote[:-1]], [(123, "1", "markup")], [(_SECTION, 1, "markup")],
-            [(_SECTION, "1", "fictitious source")], [(_SECTION, "1", None)],
+            [], [footnote, footnote], [footnote, ("fixture-extra-section", "2", "markup", None)],
+            [list(footnote)], [footnote[:-1]], [(*footnote, None)], [(123, "1", "markup", None)],
+            [(_SECTION, 1, "markup", None)], [(_SECTION, "1", "fictitious source", None)],
+            [(_SECTION, "1", None, None)], [(_SECTION, None, "line", 123)],
         ):
             with self.subTest(rows=rows):
                 self.cursor.fetchall.side_effect = ([_ROW], rows)

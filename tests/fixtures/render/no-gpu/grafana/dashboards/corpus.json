@@ -907,6 +907,270 @@
       "type": "table"
     },
     {
+      "id": 21,
+      "description": "This shows the recorded treatment of cases in each generation that is not retired. State rows count cases, including cases with no signal as unchecked. Source and signal rows count the signals kept. Outside counts signals naming a case the generation does not hold. No-state rows count pattern signals that set no state. The card is empty for a generation whose newest report recorded no treatment. Scroll inside the card to see a second generation. Follow docs/runbooks/observability.md §3.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "gideon-rows"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lockfile"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 150
+              },
+              {
+                "id": "displayName",
+                "value": "Lockfile"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "group_name"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              },
+              {
+                "id": "displayName",
+                "value": "Group"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "name"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 180
+              },
+              {
+                "id": "displayName",
+                "value": "Name"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "count"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              },
+              {
+                "id": "displayName",
+                "value": "Count"
+              },
+              {
+                "id": "unit",
+                "value": "locale"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "share"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              },
+              {
+                "id": "displayName",
+                "value": "Share"
+              },
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 17,
+        "w": 12,
+        "x": 0,
+        "y": 48
+      },
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "gideon-rows"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "WITH newest AS (\n    SELECT DISTINCT ON (r.gen_id) r.gen_id, r.treatment\n    FROM build_reports r\n    JOIN index_generations g USING (gen_id)\n    WHERE g.state <> 'retired'\n    ORDER BY r.gen_id, r.written_at DESC\n)\nSELECT split_part(r.gen_id, '__', 2) AS lockfile, distribution.group_name,\n       distribution.name, measure.count,\n       CASE WHEN distribution.group_name = 'state'\n            THEN measure.count::numeric / NULLIF((r.treatment->>'clusters')::bigint, 0)\n       END AS share\nFROM newest r\nCROSS JOIN (VALUES\n    (1, 'state', 'negative', 'by_state'),\n    (2, 'state', 'caution', 'by_state'),\n    (3, 'state', 'unchecked', 'by_state'),\n    (4, 'source', 'pattern', 'by_source'),\n    (5, 'source', 'list', 'by_source'),\n    (6, 'outside', 'outside', NULL),\n    (7, 'signal', 'overruled', 'by_signal'),\n    (8, 'signal', 'abrogated', 'by_signal'),\n    (9, 'signal', 'superseded', 'by_signal'),\n    (10, 'signal', 'reversed', 'by_signal'),\n    (11, 'signal', 'vacated', 'by_signal'),\n    (12, 'signal', 'disapproved', 'by_signal'),\n    (13, 'no state', 'non_holding', 'by_no_state_reason'),\n    (14, 'no state', 'lineage_unverified', 'by_no_state_reason'),\n    (15, 'no state', 'unresolved', 'by_no_state_reason')\n) AS distribution(ordinal, group_name, name, bucket)\nCROSS JOIN LATERAL (\n    SELECT COALESCE((CASE WHEN distribution.bucket IS NULL\n                          THEN r.treatment->>distribution.name\n                          ELSE r.treatment->distribution.bucket->>distribution.name\n                     END)::bigint, 0) AS count\n) AS measure\nWHERE r.treatment IS NOT NULL\nORDER BY lockfile DESC, r.gen_id, distribution.ordinal",
+          "refId": "A"
+        }
+      ],
+      "title": "Risk states",
+      "type": "table"
+    },
+    {
+      "id": 22,
+      "description": "This shows clusters of near-identical chunks in each generation that is not retired; they are not the cases the risk card counts. The totals are the counts recorded for the generation. Each band counts clusters by the number of opinions they span, and a cluster spanning 25 or more opinions is flagged as boilerplate. A generation being clustered again shows its totals alone until the clustering finishes. The card is empty for a generation never clustered. Follow docs/runbooks/observability.md §3.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "gideon-rows"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lockfile"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 150
+              },
+              {
+                "id": "displayName",
+                "value": "Lockfile"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "group_name"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              },
+              {
+                "id": "displayName",
+                "value": "Group"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "name"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 180
+              },
+              {
+                "id": "displayName",
+                "value": "Name"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "count"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              },
+              {
+                "id": "displayName",
+                "value": "Count"
+              },
+              {
+                "id": "unit",
+                "value": "locale"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "share"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              },
+              {
+                "id": "displayName",
+                "value": "Share"
+              },
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 17,
+        "w": 12,
+        "x": 12,
+        "y": 48
+      },
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "gideon-rows"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "WITH generations AS (\n    SELECT gen_id, counts, clustered_at\n    FROM index_generations\n    WHERE state <> 'retired' AND counts->'cluster_chunks' IS NOT NULL\n), clustered AS (\n    SELECT gen_id FROM generations WHERE clustered_at IS NOT NULL\n), cluster_sizes AS (\n    SELECT g.gen_id, sizes.opinion_count, sizes.clusters\n    FROM clustered g\n    CROSS JOIN LATERAL (\n        SELECT c.opinion_count, count(*) AS clusters\n        FROM dupe_clusters c\n        WHERE c.gen_id = g.gen_id\n        GROUP BY c.opinion_count\n    ) AS sizes\n), measures AS (\n    SELECT g.gen_id, metric.ordinal, 'total' AS group_name, metric.name, recorded.count,\n           recorded.count::numeric / NULLIF((g.counts->>metric.share_key)::bigint, 0) AS share\n    FROM generations g\n    CROSS JOIN (VALUES\n        (1, 'clusters', 'cluster_clusters', NULL),\n        (2, 'grouped chunks', 'cluster_grouped', 'cluster_chunks'),\n        (3, 'chunks', 'cluster_chunks', NULL),\n        (4, 'near-duplicate texts', 'cluster_members', 'cluster_texts'),\n        (5, 'texts', 'cluster_texts', NULL),\n        (6, 'boilerplate clusters', 'cluster_boilerplate', NULL),\n        (7, 'flagged chunks', 'cluster_flagged', 'cluster_chunks')\n    ) AS metric(ordinal, name, count_key, share_key)\n    CROSS JOIN LATERAL (\n        SELECT COALESCE((g.counts->>metric.count_key)::bigint, 0) AS count\n    ) AS recorded\n    UNION ALL\n    SELECT g.gen_id, band.lower_edge, 'band', band.name,\n           COALESCE(sum(s.clusters), 0)::bigint,\n           COALESCE(sum(s.clusters), 0)\n               / NULLIF(sum(sum(s.clusters)) OVER (PARTITION BY g.gen_id), 0)\n    FROM clustered g\n    CROSS JOIN (VALUES\n        ('1', 1, 1),\n        ('2 to 4', 2, 4),\n        ('5 to 9', 5, 9),\n        ('10 to 24', 10, 24),\n        ('25 or more', 25, NULL)\n    ) AS band(name, lower_edge, upper_edge)\n    LEFT JOIN cluster_sizes s ON s.gen_id = g.gen_id\n        AND s.opinion_count >= band.lower_edge\n        AND (band.upper_edge IS NULL OR s.opinion_count <= band.upper_edge)\n    GROUP BY g.gen_id, band.lower_edge, band.name\n    UNION ALL\n    SELECT g.gen_id, 1, 'largest', 'opinions', max(s.opinion_count), NULL::numeric\n    FROM clustered g\n    LEFT JOIN cluster_sizes s USING (gen_id)\n    GROUP BY g.gen_id\n)\nSELECT split_part(gen_id, '__', 2) AS lockfile, group_name, name, count, share\nFROM measures\nORDER BY lockfile DESC, gen_id,\n         CASE group_name WHEN 'total' THEN 1 WHEN 'band' THEN 2 ELSE 3 END, ordinal",
+          "refId": "A"
+        }
+      ],
+      "title": "Near-duplicate clusters",
+      "type": "table"
+    },
+    {
       "id": 7,
       "description": "This shows command and indexing times, failure details, and whether the newest report of each generation that is not retired covers a whole build. Large run or indexing times can mean slow work; a failed stage names where it stopped. Lifecycle is the span from creation to built, including gaps between commands, and is never a build duration. Follow docs/runbooks/observability.md §3.",
       "datasource": {
@@ -1102,7 +1366,7 @@
         "h": 7,
         "w": 24,
         "x": 0,
-        "y": 48
+        "y": 65
       },
       "options": {
         "cellHeight": "sm",
@@ -1374,7 +1638,7 @@
         "h": 6,
         "w": 24,
         "x": 0,
-        "y": 55
+        "y": 72
       },
       "options": {
         "cellHeight": "sm",
@@ -1430,7 +1694,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 61
+        "y": 78
       },
       "targets": [
         {
@@ -1473,7 +1737,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 61
+        "y": 78
       },
       "targets": [
         {
@@ -1506,7 +1770,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 68
+        "y": 85
       },
       "targets": [
         {
@@ -1539,7 +1803,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 68
+        "y": 85
       },
       "targets": [
         {
@@ -1600,7 +1864,7 @@
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 68
+        "y": 85
       },
       "targets": [
         {
@@ -1660,7 +1924,7 @@
         "h": 12,
         "w": 12,
         "x": 0,
-        "y": 75
+        "y": 92
       },
       "options": {
         "legend": {
@@ -1716,7 +1980,7 @@
         "h": 12,
         "w": 12,
         "x": 12,
-        "y": 75
+        "y": 92
       },
       "options": {
         "legend": {
@@ -1777,7 +2041,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 87
+        "y": 104
       },
       "options": {
         "legend": {
@@ -1836,7 +2100,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 87
+        "y": 104
       },
       "options": {
         "showValue": "auto",
@@ -1972,7 +2236,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 94
+        "y": 111
       },
       "options": {
         "legend": {
@@ -2104,7 +2368,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 94
+        "y": 111
       },
       "options": {
         "legend": {
@@ -2160,7 +2424,7 @@
         "h": 4,
         "w": 24,
         "x": 0,
-        "y": 101
+        "y": 118
       },
       "targets": [
         {

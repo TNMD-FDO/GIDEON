@@ -4,9 +4,11 @@ import json
 import math
 import re
 import unittest
-from itertools import combinations, pairwise
+from dataclasses import replace
+from itertools import combinations, groupby, pairwise
 from typing import Any
 
+import test_index_inventory
 import test_render
 import yaml  # type: ignore[import-untyped]
 from test_render_grafana import EXAMPLE, ROOT, SECOND, _datasource_uids, inputs
@@ -16,6 +18,8 @@ from gideon.evaluation import bound, guardrails_slice
 from gideon.evaluation.evalset import SHAPE_REGISTRY, TIER_2_CATEGORY
 from gideon.evaluation.window import QUIET_WINDOW_END_HOUR
 from gideon.host.index.generations import COLLECTIONS
+from gideon.host.index.treatment import BY_SOURCE_KEYS, DISTRIBUTION_KEYS, RISK_STATES
+from gideon.host.models import load_models_lock
 from gideon.host.render import ARTIFACTS, VerbatimArtifact, render_all
 from gideon.host.render.api import API_METRICS_JOB_NAME
 from gideon.host.render.engine import ENGINE_JOB_NAME
@@ -38,10 +42,12 @@ from gideon.host.render.grafana import (
     turn_slo_share_expression,
 )
 from gideon.host.render.systemd import NIGHTLY_CALENDAR
+from gideon.host.render.worker import NO_STATE_REASONS, TREATMENT_SIGNALS
 from gideon.host.site import FIELD_REGISTRY
 from gideon.improvement import tally
 from gideon.improvement.triggers import load_trigger_registry, render_errors
 from gideon.turn import measures
+from gideon.worker.dupes import BOILERPLATE_OPINIONS, DUPES_COUNT_KEYS
 from gideon.worker.metrics import KNOWN_QUEUES
 from tools.boards.page import GRID_CELL_HEIGHT, GRID_CELL_MARGIN, VIEWPORT_WIDTH
 
@@ -1434,7 +1440,7 @@ class CorpusBoard(unittest.TestCase):
                 widths = table_column_widths(panel, columns, viewport=1280)
                 self.assertLessEqual(sum(widths.values()), table_inner_width(panel, viewport=1280))
 
-    def test_distribution_rows_hold_two_generations_in_paired_cards(self) -> None:
+    def test_distribution_rows_fit_in_paired_cards(self) -> None:
         board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
         panels = {panel["title"]: panel for panel in board["panels"]}
         # 2026-10-16 record readings: a two-court generation has eight text-source
@@ -1442,6 +1448,7 @@ class CorpusBoard(unittest.TestCase):
         for left_title, right_title, whole_rows in (
             ("Documents by status", "Documents by text source", 16),
             ("Documents by precedential status", "Failures by reason", 10),
+            ("Risk states", "Near-duplicate clusters", 15),
         ):
             with self.subTest(left=left_title, right=right_title):
                 left = panels[left_title]
@@ -1454,6 +1461,124 @@ class CorpusBoard(unittest.TestCase):
                 self.assertEqual((a["y"], a["h"]), (b["y"], b["h"]))
                 self.assertEqual(b["x"], a["x"] + a["w"])
                 self.assertEqual(a["w"] + b["w"], GRID_COLUMNS)
+
+    def test_risk_states_card_fits_one_generation_and_shows_counts_and_shares(self) -> None:
+        board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
+        panels = {panel["title"]: panel for panel in board["panels"]}
+        risk = panels["Risk states"]
+        self.assertEqual(risk["gridPos"], {"h": 17, "w": 12, "x": 0, "y": 48})
+        self.assertEqual(panels["Build wall clock"]["gridPos"]["y"], 65)
+        self.assertEqual(panels["Embedding progress"]["gridPos"]["y"], 72)
+        self.assertEqual(risk["options"], {
+            "cellHeight": "sm", "footer": {"show": False}, "showHeader": True,
+        })
+        rows_per_generation = len(RISK_STATES) + len(BY_SOURCE_KEYS) + 1 + len(TREATMENT_SIGNALS) + len(NO_STATE_REASONS)
+        self.assertEqual(table_whole_rows(risk), rows_per_generation)
+        self.assertEqual(
+            outer_select_columns(risk["targets"][0]["rawSql"]),
+            ["lockfile", "group_name", "name", "count", "share"],
+        )
+        columns = column_overrides(risk)
+        self.assertEqual(columns["count"]["unit"], "locale")
+        self.assertEqual((columns["share"]["unit"], columns["share"]["decimals"]), ("percentunit", 2))
+
+    def test_risk_states_query_copies_the_treatment_vocabulary(self) -> None:
+        board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
+        panel = next(panel for panel in board["panels"] if panel["title"] == "Risk states")
+        sql = panel["targets"][0]["rawSql"]
+        values = re.search(r"CROSS JOIN \(VALUES\n(.*?)\n\) AS distribution", sql, re.DOTALL)
+        assert values is not None
+        rows = re.findall(r"\((\d+), '([^']+)', '([^']+)', (?:'([^']+)'|NULL)\)", values[1])
+        self.assertEqual(len(rows), len(values[1].splitlines()))
+        self.assertEqual([int(ordinal) for ordinal, _, _, _ in rows], list(range(1, len(rows) + 1)))
+        groups = [(group, list(entries)) for group, entries in groupby(rows, key=lambda row: row[1])]
+        expected = (
+            ("state", "by_state", RISK_STATES),
+            ("source", "by_source", BY_SOURCE_KEYS),
+            ("outside", "", ("outside",)),
+            ("signal", "by_signal", TREATMENT_SIGNALS),
+            ("no state", "by_no_state_reason", NO_STATE_REASONS),
+        )
+        self.assertEqual([group for group, _ in groups], [group for group, _, _ in expected])
+        for (group, entries), (_, path, names) in zip(groups, expected, strict=True):
+            with self.subTest(group=group):
+                self.assertEqual({entry[3] for entry in entries}, {path})
+                actual = [entry[2] for entry in entries]
+                if group == "source":
+                    self.assertCountEqual(actual, names)
+                else:
+                    self.assertEqual(tuple(actual), names)
+        paths = {bucket or name for _, _, name, bucket in rows}
+        paths.update(re.findall(r"\btreatment\s*->>?\s*'([^']+)'", sql))
+        self.assertLessEqual(paths, DISTRIBUTION_KEYS)
+
+    def test_cluster_card_matches_risk_states_columns_and_units(self) -> None:
+        board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
+        panels = {panel["title"]: panel for panel in board["panels"]}
+        clusters = panels["Near-duplicate clusters"]
+        risk = panels["Risk states"]
+        self.assertEqual(
+            outer_select_columns(clusters["targets"][0]["rawSql"]),
+            outer_select_columns(risk["targets"][0]["rawSql"]),
+        )
+        self.assertEqual(column_overrides(clusters), column_overrides(risk))
+        self.assertEqual(clusters["options"], risk["options"])
+
+    def test_cluster_totals_follow_the_inventory_clustering_line(self) -> None:
+        board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
+        panel = next(panel for panel in board["panels"] if panel["title"] == "Near-duplicate clusters")
+        sql = panel["targets"][0]["rawSql"]
+        keys = re.findall(r"\(\d+, '[^']+', '(cluster_\w+)', (?:'cluster_\w+'|NULL)\)", sql)
+        self.assertLessEqual(set(keys), set(DUPES_COUNT_KEYS))
+
+        # Distinct fictitious counts let the printed values identify their keys.
+        counts = {key: value for value, key in enumerate(DUPES_COUNT_KEYS, 10_001)}
+        host = test_index_inventory.FakeHost()
+        host.generation_rows = (replace(test_index_inventory.live_for(), counts=counts),)
+        code, out, err = test_index_inventory.run_report(host)
+        self.assertEqual((code, err), (0, ""))
+        line = next(line for line in out.splitlines() if line.startswith("clustering:"))
+        count_keys = {str(value): key for key, value in counts.items()}
+        values = re.findall(r"\b\d+\b", line.partition("; seconds ")[0])
+        # The report repeats the chunk count as the flagged share's denominator.
+        reported = dict.fromkeys(count_keys[value] for value in values if value in count_keys)
+        self.assertEqual(keys, list(reported))
+
+    def test_cluster_bands_cover_opinion_counts_and_end_at_the_boilerplate_bound(self) -> None:
+        board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
+        panel = next(panel for panel in board["panels"] if panel["title"] == "Near-duplicate clusters")
+        sql = panel["targets"][0]["rawSql"]
+        edges = [
+            (int(lower), None if upper == "NULL" else int(upper))
+            for lower, upper in re.findall(r"\('[^']+', (\d+), (\d+|NULL)\)", sql)
+        ]
+        self.assertEqual(len(edges), 5)
+        self.assertEqual(edges[0][0], 1)
+        self.assertEqual(edges[-1], (BOILERPLATE_OPINIONS, None))
+        for (lower, upper), (next_lower, _) in pairwise(edges):
+            assert upper is not None
+            self.assertLessEqual(lower, upper)
+            self.assertEqual(next_lower, upper + 1)
+        self.assertIn(f"spanning {BOILERPLATE_OPINIONS} or more", panel["description"])
+
+    def test_cluster_bands_and_largest_read_only_completed_clustering(self) -> None:
+        board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
+        panel = next(panel for panel in board["panels"] if panel["title"] == "Near-duplicate clusters")
+        sql = panel["targets"][0]["rawSql"]
+        generations, clustered, sizes, measures = sql.split("\n), ", 3)
+        totals, bands, largest = measures.split("\n    UNION ALL\n")
+        self.assertIn("FROM index_generations", generations)
+        self.assertIn("state <> 'retired' AND counts->'cluster_chunks' IS NOT NULL", generations)
+        self.assertNotIn("clustered_at IS NOT NULL", generations)
+        self.assertIn("FROM generations WHERE clustered_at IS NOT NULL", clustered)
+        self.assertIn("FROM clustered g", sizes)
+        self.assertIn("FROM dupe_clusters c\n        WHERE c.gen_id = g.gen_id", sizes)
+        self.assertEqual(re.findall(r"\bdupe_clusters\b", sql), ["dupe_clusters"])
+        self.assertIn("FROM generations g", totals)
+        self.assertNotRegex(totals, r"\b(?:clustered|cluster_sizes|clustered_at)\b")
+        for part in (bands, largest):
+            self.assertIn("FROM clustered g", part)
+            self.assertIn("LEFT JOIN cluster_sizes", part)
 
     def test_generation_tables_name_lockfile_and_space_without_collection(self) -> None:
         board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
@@ -1660,7 +1785,7 @@ class CorpusBoard(unittest.TestCase):
         })
         rate = panels["Documents indexed per second"]["gridPos"]
         band = panel["gridPos"]
-        self.assertEqual((rate["x"], rate["y"], rate["w"], rate["h"]), (0, 87, 12, 7))
+        self.assertEqual((rate["x"], rate["y"], rate["w"], rate["h"]), (0, 104, 12, 7))
         self.assertEqual((band["y"], band["w"], band["h"]), (rate["y"], rate["w"], rate["h"]))
         self.assertEqual(band["x"], rate["x"] + rate["w"])
         self.assertEqual(rate["w"] + band["w"], GRID_COLUMNS)
@@ -1722,7 +1847,7 @@ class CorpusBoard(unittest.TestCase):
                 )
                 self.assertIn(GrafanaCorpusArtifact.relative_path, render_all(site_inputs).by_path)
 
-    def test_twenty_panels_cover_the_record_embed_stores_and_worker(self) -> None:
+    def test_panels_keep_their_ids_and_cover_the_record_embed_stores_and_worker(self) -> None:
         board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
         eval_board = json.loads(GrafanaEvalArtifact.emit(inputs()))
         self.assertEqual(board["uid"], "gideon-corpus")
@@ -1733,36 +1858,43 @@ class CorpusBoard(unittest.TestCase):
         self.assertEqual(board["schemaVersion"], eval_board["schemaVersion"])
         self.assertEqual(board["refresh"], eval_board["refresh"])
         self.assertEqual(
-            [panel["title"] for panel in board["panels"]],
+            [(panel["title"], panel["id"]) for panel in board["panels"]],
             [
-                "Generations",
-                "Documents by status",
-                "Documents by text source",
-                "Documents by precedential status",
-                "Failures by reason",
-                "Anchors, agreement, and the accounted gate",
-                "Build wall clock",
-                "Embedding progress",
-                "Embedding requests waiting and in inference",
-                "Tokens embedded per second",
-                "Embedding requests per second",
-                "Embedding request latency",
-                "Store memory",
-                "Collections",
-                "Store work in flight",
-                "Documents indexed per second",
-                "Lexical indexing throttled",
-                "Worker jobs waiting",
-                "Worker jobs running",
-                "Worker heartbeat and slots",
+                ("Generations", 1),
+                ("Documents by status", 2),
+                ("Documents by text source", 3),
+                ("Documents by precedential status", 4),
+                ("Failures by reason", 5),
+                ("Anchors, agreement, and the accounted gate", 6),
+                ("Risk states", 21),
+                ("Near-duplicate clusters", 22),
+                ("Build wall clock", 7),
+                ("Embedding progress", 8),
+                ("Embedding requests waiting and in inference", 9),
+                ("Tokens embedded per second", 10),
+                ("Embedding requests per second", 11),
+                ("Embedding request latency", 12),
+                ("Store memory", 13),
+                ("Collections", 14),
+                ("Store work in flight", 15),
+                ("Documents indexed per second", 16),
+                ("Lexical indexing throttled", 17),
+                ("Worker jobs waiting", 18),
+                ("Worker jobs running", 19),
+                ("Worker heartbeat and slots", 20),
             ],
         )
-        self.assertEqual([panel["id"] for panel in board["panels"]], list(range(1, 21)))
 
     def test_rows_panels_read_only_recorded_counts_and_ids(self) -> None:
         board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
         panels = [panel for panel in board["panels"] if panel["datasource"]["uid"] == "gideon-rows"]
-        self.assertEqual(len(panels), 8)
+        self.assertEqual(len(panels), 10)
+        exact_sources = {
+            "Risk states": {"build_reports", "index_generations", "newest"},
+            "Near-duplicate clusters": {
+                "index_generations", "dupe_clusters", "generations", "clustered", "cluster_sizes", "measures",
+            },
+        }
         for panel in panels:
             with self.subTest(panel=panel["title"]):
                 self.assertEqual(panel["type"], "table")
@@ -1773,8 +1905,11 @@ class CorpusBoard(unittest.TestCase):
                 self.assertEqual(target["format"], "table")
                 sql = target["rawSql"]
                 sources = set(re.findall(r"\b(?:FROM|JOIN)\s+(?!LATERAL\b)(\w+)", sql, re.IGNORECASE))
-                self.assertTrue(sources & {"build_reports", "index_generations"})
-                self.assertTrue(sources <= {"build_reports", "index_generations", "newest"})
+                if panel["title"] in exact_sources:
+                    self.assertEqual(sources, exact_sources[panel["title"]])
+                else:
+                    self.assertTrue(sources & {"build_reports", "index_generations"})
+                    self.assertTrue(sources <= {"build_reports", "index_generations", "newest"})
                 self.assertNotRegex(sql, r"(?i)\b(?:text|caption|cites|slice|content)\b")
                 self.assertNotIn("AT TIME ZONE", sql.upper())
 
@@ -1848,8 +1983,8 @@ class CorpusBoard(unittest.TestCase):
             "properties": [{"id": "decimals", "value": 1}],
         }, waiting["fieldConfig"]["overrides"])
         tokens = next(panel for panel in board["panels"] if panel["title"] == "Tokens embedded per second")
-        self.assertEqual(waiting["gridPos"], {"h": 7, "w": 12, "x": 0, "y": 61})
-        self.assertEqual(tokens["gridPos"], {"h": 7, "w": 12, "x": 12, "y": 61})
+        self.assertEqual(waiting["gridPos"], {"h": 7, "w": 12, "x": 0, "y": 78})
+        self.assertEqual(tokens["gridPos"], {"h": 7, "w": 12, "x": 12, "y": 78})
         for panel in board["panels"]:
             with self.subTest(panel=panel["title"]):
                 self.assertNotRegex(panel["description"].lower(), r'five-minute|five minutes')
@@ -2124,7 +2259,7 @@ class GpuBoard(unittest.TestCase):
                     )
         self.assertEqual(
             [panels[title]["gridPos"] for title in engine_titles],
-            [{"h": 8, "w": 8, "x": x, "y": 16} for x in (0, 8, 16)],
+            [{"h": 8, "w": 8, "x": x, "y": 19} for x in (0, 8, 16)],
         )
         speed = panels["Answer speed"]
         self.assertEqual(speed["type"], "stat")
@@ -2190,6 +2325,38 @@ class GpuBoard(unittest.TestCase):
                 self.assertIn("bytes", rows[field][1])
                 self.assertEqual(target["expr"], f"max by (gpu) ({field}) / 1073741824")
 
+    def test_gpu_memory_legend_fits_the_phone_cap_and_grid_tiles_in_screen_order(self) -> None:
+        """Show every GPU memory series on a phone and keep the dashboard rows aligned."""
+
+        dashboard = json.loads(GrafanaGpuArtifact.emit(inputs()))
+        panels = dashboard["panels"]
+        by_title = {panel["title"]: panel for panel in panels}
+        memory = by_title["GPU memory"]
+        utilization = by_title["GPU utilization"]
+        result = load_models_lock(ROOT / "models.lock")
+        assert result.lock is not None, result.errors
+        gpu_count = max(profile.requires.gpu.count for profile in result.lock.profiles)
+        entries = len(memory["targets"]) * gpu_count
+        cap = LEGEND_BOTTOM_CAP_FRACTION * chart_inner_height(memory)
+        self.assertLessEqual((entries + 1) * LEGEND_TABLE_ROW_PITCH, cap)
+        self.assertEqual(memory["gridPos"]["y"], 0)
+        self.assertEqual(utilization["gridPos"]["y"], 0)
+        self.assertEqual(utilization["gridPos"]["h"], memory["gridPos"]["h"])
+
+        next_y = 0
+        positions = (panel["gridPos"] for panel in panels)
+        for y, row in groupby(positions, key=lambda pos: pos["y"]):
+            self.assertEqual(y, next_y)
+            next_x = 0
+            row_height = 0
+            for pos in row:
+                self.assertEqual(pos["x"], next_x)
+                self.assertGreater(pos["w"], 0)
+                self.assertGreater(pos["h"], 0)
+                next_x += pos["w"]
+                row_height = max(row_height, pos["h"])
+            self.assertEqual(next_x, GRID_COLUMNS)
+            next_y += row_height
 
     def test_gpu_board_temperature_limit_is_dashed(self) -> None:
         dashboard = json.loads(

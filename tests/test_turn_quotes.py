@@ -56,6 +56,22 @@ class QuoteRule(unittest.TestCase):
                             if hit.span is not None:
                                 self.assertNotIn(hit.span.text, representation)
 
+    def test_folded_quotation_pieces_read_failed_quotations_as_shown(self) -> None:
+        hit = fictitious_hit()
+        passage = "Fictitious lantern above the imaginary pier stayed lit"
+        hit = replace(hit, span=CanonicalSpan(hit.chunk_id, hit.doc_id, 0, len(passage), passage))
+
+        for interior, expected in (
+            ("Fictitious lantern [3] stayed lit", ("Fictitious lantern stayed lit",)),
+            ("[3]", ()),
+        ):
+            with self.subTest(interior=interior):
+                reader = TagReader((hit,))
+                pieces = reader.feed(f'The panel wrote "{interior}" [SRC:1].') + reader.finish()
+                entry, = quotes.read_quotations(pieces, {hit.number: hit})
+                self.assertEqual(entry.verdict, "failed")
+                self.assertEqual(quotes.folded_quotation_pieces(pieces, entry), expected)
+
     def test_quotes_imports_only_the_standard_library_and_citation(self) -> None:
         source = Path(quotes.__file__).read_text(encoding="utf-8")
         for node in ast.walk(ast.parse(source)):

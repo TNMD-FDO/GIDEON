@@ -79,7 +79,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/gpu.json":
-    sha256: "0927491d557ee3b17ace2a36e6863607591315c18db0143b7a89377018a72c8f"
+    sha256: "a6aeb9e3a36dfb32d83ff57db2e55e325295840f3d358a6ca1610f7c5cca5e2a"
     mode: "0644"
     owners:
       - "grafana"
@@ -99,7 +99,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/corpus.json":
-    sha256: "4eeca3e3c0ccdcceb53fe3d313a7c19f0db56c88bf947e08efb747e1df059dda"
+    sha256: "1f02932479cfb2cad91900b9bc9095b9b01194d8375d94d2de948f4a04665882"
     mode: "0644"
     owners:
       - "grafana"

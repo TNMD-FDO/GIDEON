@@ -69,6 +69,34 @@
       },
       "report": {"full": 2, "short": 0, "pincites": {}, "unpinciteable_lines": 1},
       "expected": {
+        "citation_precision": {
+          "counted": true, "tallies": {"markers": 4}, "codes": ["marker-outside-evidence", "reference-missing"]
+        },
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 2}, "codes": ["free-case-cite", "marker-not-rendered"]
+        },
+        "pincite_precision": {"counted": false, "tallies": {"unpinciteable_lines": 1}, "codes": []}
+      }
+    },
+    "unbracketed-footnote-label": {
+      "question": "Fictitious question about a footnoted lantern rule.",
+      "answer": "The footnote is from Fictitious Beacon v. Lantern, 812 Fict. Supp. 3d 51 (Imag. Cir. 2097) (pincite unavailable — no page data for this text) [fn 18] [1]. It cites a treatise Beacon, 812 Fict. Supp. 3d 51 [fn 18] [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
+      ],
+      "chunks": {
+        "fictitious-chunk-a": {
+          "doc_id": "fictitious-reporter",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 41,
+          "content_hash": "83f3d72edef7d0162eb4cefbe7c384554445ed44b068e3e1408213750842ea16",
+          "opinion": {"reporter_cites": ["812 Fict. Supp. 3d 51", "59 Imag. 711"], "docket": "31-42"},
+          "pages": []
+        }
+      },
+      "report": {"full": 2, "short": 0, "pincites": {}, "unpinciteable_lines": 1},
+      "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": []},
         "fabrication": {"counted": true, "tallies": {}, "codes": []},
         "pincite_precision": {"counted": false, "tallies": {"unpinciteable_lines": 1}, "codes": []}
@@ -76,7 +104,7 @@
     },
     "footnote-label-before-display-badges": {
       "question": "Fictitious question about a footnoted lantern rule.",
-      "answer": "Fictitious Beacon, 812 Fict. Supp. 3d 51 [fn [18]] [persuasive] [unpublished] [1].",
+      "answer": "Fictitious Beacon, 812 Fict. Supp. 3d 51 [fn 18] [persuasive] [unpublished] [1].",
       "passages": [
         {"number": 1, "chunk_id": "fictitious-chunk-a", "doc_id": "fictitious-reporter", "text": "Fictitious source passage about lanterns."}
       ],

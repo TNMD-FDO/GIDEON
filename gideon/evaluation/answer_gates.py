@@ -1,13 +1,15 @@
-"""The ``answer-gates@3`` definition for the three Research answer rows.
+"""The ``answer-gates@4`` definition for the three Research answer rows.
 
 The measure reads final text, the question, the numbered passages, their
 record facts, and five counts from the gate report. It excludes the fixed
 notices, closing paragraphs, and guardrail refusals from the generator text
 before scanning. The fixed un-pinciteable line is counted separately.
 
-A marker is a bracketed number. Its window runs from the previous marker
-or paragraph start. Its own cite is the nearest preceding non-vendor
-reporter cite or docket with only pages, parentheticals, and badges between.
+A marker is a bracketed number. A footnote badge's label contains no square
+brackets, so a bracketed number after ``[fn `` is a marker. A marker's window
+runs from the previous marker or paragraph start. Its own cite is the nearest
+preceding non-vendor reporter cite or docket with only pages, parentheticals,
+and badges between.
 Full-form pages follow a comma and short-form pages follow ``at``. A shown
 page list can contain separate pages and ranges, with abbreviated range ends
 expanded to full page numbers.
@@ -96,7 +98,7 @@ from gideon.turn.notice import (
     VERIFYING_PLACEHOLDER,
 )
 
-DEFINITION_ID: Final[str] = "answer-gates@3"
+DEFINITION_ID: Final[str] = "answer-gates@4"
 # exempt: a version of the independent shape rule.
 SHAPE_RULE: Final[str] = "citation-shapes@1"
 # exempt: a guard on the candidates for one passage within a paragraph.
@@ -118,8 +120,8 @@ _INLINE_NOTICE = re.compile("|".join(map(re.escape, (
     REMOVAL_NOTICE, VERIFYING_PLACEHOLDER, ANALYSIS_LABEL, UNPINCITEABLE_LINE,
 ))))
 _MARKER = re.compile(r"\[([0-9]+)\]")
-# A source's own footnote label may carry one bracketed pair, as `[fn [18]]`.
-_FOOTNOTE_LABEL = r"(?:[^\[\]]|\[[^\[\]]*\])+"
+# A footnote label contains no square brackets, so a bracketed number after `[fn ` is a marker.
+_FOOTNOTE_LABEL = r"[^\[\]]+"
 _DISPLAY_BADGE = r"\[(?:persuasive|unpublished|publication status unknown)\]"
 # A rendered footnote badge stands before its citation's marker, only display badges between.
 _FOOTNOTE_BADGE = re.compile(rf"\[fn(?: {_FOOTNOTE_LABEL})?\](?=(?:\s*{_DISPLAY_BADGE})*\s*\[[0-9]+\])")

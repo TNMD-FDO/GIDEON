@@ -35,6 +35,7 @@ from gideon.worker import (
     logs,
     opiniontext,
     pipeline,
+    sectionauthors,
     sections,
     settings,
     staging,
@@ -125,6 +126,7 @@ class _Row:
     ingested_at: datetime | None = None
     anchored_at: datetime | None = None
     sections: dict[str, tuple[caselaw.NewSection, ...]] = field(default_factory=dict)
+    section_authors: dict[str, tuple[sectionauthors.SectionAuthorRow, ...]] = field(default_factory=dict)
     anchors: dict[str, tuple[caselaw.NewAnchor, ...]] = field(default_factory=dict)
     citations: dict[str, tuple[citations.NewCitation, ...]] = field(default_factory=dict)
     cited_at: datetime | None = None
@@ -267,6 +269,10 @@ class _Record:
                 row.per_curiam is not None,
                 row.author is not None,
                 row.en_banc is not None,
+                bool({
+                    section.section_id for section in row.sections.get(pipeline_version, ())
+                    if section.typed_by == "line" and section.section_type in {"concurrence", "dissent", "concurrence_dissent"}
+                } - {author.section_id for author in row.section_authors.get(pipeline_version, ())}),
             )
             for opinion_id, row in self.rows.items()
             if row.document.source == source
@@ -314,6 +320,23 @@ class _Record:
         row.en_banc = en_banc
         self._check(row)
         self.events.append(("en_banc", doc_id))
+
+    def read_court_authors(self, court: str) -> tuple[str, ...]:
+        self.events.append(("read_court_authors", court))
+        return tuple(sorted({row.author for row in self.rows.values() if row.court == court and row.author}))
+
+    def write_section_authors(
+        self, doc_id: str, pipeline: str, rows: tuple[sectionauthors.SectionAuthorRow, ...],
+    ) -> None:
+        row = self._row(doc_id)
+        assert row.status == "ready" and pipeline not in row.section_authors
+        section_ids = {section.section_id for section in row.sections[pipeline]}
+        assert rows and len({section.section_id for section in rows}) == len(rows)
+        assert all(section.section_id in section_ids for section in rows)
+        assert all(section.author == " ".join(section.author.split()) and section.basis in sectionauthors.BASES
+                   for section in rows)
+        row.section_authors[pipeline] = rows
+        self.events.append(("section_authored", doc_id))
 
     def retry(self, doc_id: str) -> None:
         row = self._row(doc_id)
@@ -597,6 +620,21 @@ class WorkerCaselaw(unittest.TestCase):
         self.record._check(row)
         return row
 
+    def _ready_without_section_authors(self, *opinion_ids: int) -> tuple[_Row, ...]:
+        self.stage(opinions=[
+            _opinion(str(opinion_id), "100", type="020lead", author_str="Quillwhistle", plain_text=(
+                "Fictitious majority.\n\nQUILLWHISTLE, J., dissenting.\n\nFictitious dissent."
+                f"\n\nCONCURRENCE\n\nFictitious concurrence from opinion {opinion_id}."
+            ))
+            for opinion_id in opinion_ids
+        ])
+        self.assertEqual(self.run_ingest().section_authored, len(opinion_ids))
+        rows = tuple(self.record.rows[opinion_id] for opinion_id in opinion_ids)
+        for row in rows:
+            row.section_authors.clear()
+        self.record.events.clear()
+        return rows
+
     def _stage_two_pipelines(self) -> tuple[str, str]:
         current = caselaw.PIPELINES[self.pipeline]
         other = replace(current, version="1000.0.0")
@@ -805,6 +843,39 @@ class WorkerCaselaw(unittest.TestCase):
                 assert row.opinion is not None
                 self.assertEqual(row.opinion.author, expected)
                 self.assertEqual(row.author, expected)
+
+    def test_new_document_section_authors_use_the_courts_record_after_the_stream(self) -> None:
+        name = "Quillwhistle"
+        self.stage(opinions=[
+            _opinion("1", "100", type="020lead", plain_text=(
+                f"Fictitious court reasoning.\n\n{name.upper()}, J., dissenting.\n\nFictitious dissent."
+                "\n\nCONCURRENCE\n\nFictitious concurrence."
+            )),
+            _opinion("2", "100", type="040dissent", author_str=name, plain_text="Fictitious row dissent."),
+            _opinion("3", "100", plain_text="Justice Mosswicket, concurring.\n\nFictitious reasoning."),
+        ])
+        counts = self.run_ingest()
+        self.assertEqual((counts.ready, counts.section_authored, counts.section_author_mismatched), (3, 2, 0))
+        first, second, third = (self.record.rows[opinion_id] for opinion_id in (1, 2, 3))
+        majority, dissent, concurrence = first.sections[self.pipeline]
+        self.assertEqual((majority.typed_by, dissent.typed_by, concurrence.typed_by), ("row", "line", "line"))
+        self.assertEqual(first.section_authors[self.pipeline], (
+            sectionauthors.SectionAuthorRow(dissent.section_id, name, "recorded"),
+            sectionauthors.SectionAuthorRow(concurrence.section_id, "", "no_author_line"),
+        ))
+        self.assertEqual(second.section_authors, {})
+        third_section, = third.sections[self.pipeline]
+        self.assertEqual(third.section_authors[self.pipeline], (
+            sectionauthors.SectionAuthorRow(third_section.section_id, "Mosswicket", "written"),
+        ))
+        self.assertEqual(self.record.events, [
+            ("begin", first.document.doc_id), ("ready", first.document.doc_id),
+            ("begin", second.document.doc_id), ("ready", second.document.doc_id),
+            ("begin", third.document.doc_id), ("ready", third.document.doc_id),
+            ("read_court_authors", self.court), ("section_authored", first.document.doc_id),
+            ("section_authored", third.document.doc_id),
+        ])
+        self.assertEqual(self.record.closed, 1)
 
     def test_unauthored_ready_row_is_authored_without_store_reads_or_an_attempt(self) -> None:
         for value, expected in (("  Fictícia  ", "Fictícia"), (" \t ", "")):
@@ -1321,6 +1392,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(counts, caselaw.IngestCounts(
             5, 0, 1, 4, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         self.assertEqual(self.record.present_calls, [(self.source, self.snapshot_date, self.court, self.pipeline)])
         self.assertEqual(self.record.closed, 1)
@@ -1430,6 +1502,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         self.assertEqual(self.record.events, events)
 
@@ -1441,6 +1514,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(counts, caselaw.IngestCounts(
             1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         row = self.record.rows[1]
         self.assertEqual((row.status, row.failure_reason, row.canonical_text_sha256),
@@ -1532,6 +1606,7 @@ class WorkerCaselaw(unittest.TestCase):
             self.assertEqual(counts, caselaw.IngestCounts(
                 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
                 en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+                section_authored=0, section_author_mismatched=0,
             ))
             self.assertEqual(row.case_name, "Fictitious Case")
             self.assertEqual(self.record.events, [("named", row.document.doc_id)])
@@ -1539,6 +1614,7 @@ class WorkerCaselaw(unittest.TestCase):
             self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
                 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+                section_authored=0, section_author_mismatched=0,
             ))
         self.assertEqual(self.record.events, [])
         self.assertEqual((row.status, row.attempts, row.sha256, row.canonical_text_sha256),
@@ -1607,6 +1683,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(counts, caselaw.IngestCounts(
             3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         self.assertEqual(self.record.events, [])
         self.assertEqual(self._objects(), set())
@@ -1665,6 +1742,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         self.assertEqual(
             (row.status, row.attempts, row.sha256, row.canonical_text_sha256),
@@ -1677,6 +1755,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         self.assertEqual(self.record.events, events)
 
@@ -1691,6 +1770,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(counts, caselaw.IngestCounts(
             1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         for token in ("anchored=1", "pgmap_checked=1", "pgmap_disagreeing=1"):
             self.assertIn(token, logged.output[-1])
@@ -1704,6 +1784,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         self.assertEqual(self.record.events, [("anchored", row.document.doc_id),
                                               ("chunked", row.document.doc_id)])
@@ -1721,6 +1802,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         self.assertEqual((row.status, row.attempts, row.sha256, row.canonical_text_sha256),
                          original_state)
@@ -1745,12 +1827,15 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         self.assertEqual(self.record.events, [("walked", row.document.doc_id)])
 
     def test_ready_backfill_writes_sections_and_anchors_from_one_parse(self) -> None:
-        raw = '<opinion><p>A<page-number>*8</page-number>B</p></opinion>'
+        raw = ('<opinion><p>A<page-number>*8</page-number>B</p>'
+               '<p>QUILLWHISTLE, J., dissenting.</p></opinion>')
         row = self._ready_from_original(raw, column="xml_harvard", anchored=False)
+        row.author = "Quillwhistle"
         original_state = (row.status, row.attempts, row.sha256, row.canonical_text_sha256)
         with patch.object(opiniontext, "walk", wraps=opiniontext.walk) as walk:
             counts = self.run_ingest()
@@ -1758,19 +1843,95 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(counts, caselaw.IngestCounts(
             1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=1, section_author_mismatched=0,
         ))
         self.assertEqual((row.status, row.attempts, row.sha256, row.canonical_text_sha256),
                          original_state)
         self.assertTrue(row.sections.get(self.pipeline, ()))
         self.assertTrue(row.anchors.get(self.pipeline, ()))
         self.assertEqual(row.anchored_at, self.now)
-        events = ["walked"]
-        self.assertEqual([event for event, _ in self.record.events], events)
+        self.assertEqual(row.section_authors[self.pipeline], (
+            sectionauthors.SectionAuthorRow(row.sections[self.pipeline][-1].section_id, "Quillwhistle", "recorded"),
+        ))
+        events = [("walked", row.document.doc_id), ("read_court_authors", self.court),
+                  ("section_authored", row.document.doc_id)]
+        self.assertEqual(self.record.events, events)
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
-        self.assertEqual([event for event, _ in self.record.events], events)
+        self.assertEqual(self.record.events, events)
+
+    def test_section_author_backfill_writes_from_the_stage_and_recounts_only_the_mismatch(self) -> None:
+        ready, mismatched = self._ready_without_section_authors(1, 2)
+        mismatched.canonical_text_sha256 = hashlib.sha256(b"Fictitious different recorded text.").hexdigest()
+        attempts = (ready.attempts, mismatched.attempts)
+        with (
+            patch.object(cas, "get", side_effect=AssertionError("no store object read")) as get,
+            patch.object(opiniontext, "walk", wraps=opiniontext.walk) as walk,
+            self.assertLogs(caselaw.logger, level="INFO") as logged,
+        ):
+            first = self.run_ingest()
+            self.assertEqual(walk.call_count, 2)
+            walk.reset_mock()
+            second = self.run_ingest()
+            self.assertEqual(walk.call_count, 1)
+            self.assertIn("opinion 2.", walk.call_args.args[1])
+        get.assert_not_called()
+        self.assertEqual((ready.attempts, mismatched.attempts), attempts)
+        self.assertEqual((first.present, first.retried, first.section_authored, first.section_author_mismatched), (2, 0, 1, 1))
+        self.assertEqual((second.present, second.retried, second.section_authored, second.section_author_mismatched), (2, 0, 0, 1))
+        _, dissent, concurrence = ready.sections[self.pipeline]
+        self.assertEqual(ready.section_authors[self.pipeline], (
+            sectionauthors.SectionAuthorRow(dissent.section_id, "Quillwhistle", "recorded"),
+            sectionauthors.SectionAuthorRow(concurrence.section_id, "", "no_author_line"),
+        ))
+        self.assertEqual(mismatched.section_authors, {})
+        self.assertEqual(self.record.events, [("read_court_authors", self.court), ("section_authored", ready.document.doc_id)])
+        ends = [line for line in logged.output if "action=caselaw_end " in line]
+        self.assertEqual(len(ends), 2)
+        for line, count in zip(ends, (1, 0), strict=True):
+            self.assertIn(f"section_authored={count} section_author_mismatched=1", line)
+
+    def test_section_author_backfill_counts_every_section_comparison_mismatch(self) -> None:
+        row, = self._ready_without_section_authors(1)
+        first, dissent, concurrence = row.sections[self.pipeline]
+        end = first.char_end - 1
+        moved = replace(first, char_end=end, section_id=caselaw._section_id(
+            row.document.doc_id, self.pipeline, first.char_start, end,
+        ))
+        for mismatch, recorded in (
+            ("boundary", (moved, dissent, concurrence)),
+            ("type", (replace(first, section_type="plurality"), dissent, concurrence)),
+            ("typing source", (first, replace(dissent, typed_by="element"), concurrence)),
+            ("order", (first, concurrence, dissent)),
+            ("length", (first, dissent)),
+        ):
+            with self.subTest(mismatch=mismatch), patch.object(self.record, "read_sections", return_value=recorded):
+                counts = self.run_ingest()
+                self.assertEqual((counts.present, counts.retried, counts.section_authored, counts.section_author_mismatched), (1, 0, 0, 1))
+                self.assertEqual(row.section_authors, {})
+                self.assertEqual(self.record.events, [])
+
+    def test_section_author_backfill_counts_a_text_source_mismatch_before_the_walk(self) -> None:
+        row, = self._ready_without_section_authors(1)
+        row.document = replace(row.document, text_source="html")
+        with patch.object(opiniontext, "walk", side_effect=AssertionError("walk after source mismatch")) as walk:
+            counts = self.run_ingest()
+        walk.assert_not_called()
+        self.assertEqual((counts.present, counts.retried, counts.section_authored, counts.section_author_mismatched), (1, 0, 0, 1))
+        self.assertEqual(row.section_authors, {})
+        self.assertEqual(self.record.events, [])
+
+    def test_section_author_backfill_counts_a_raising_walk_as_a_mismatch(self) -> None:
+        row, = self._ready_without_section_authors(1)
+        with patch.object(opiniontext, "walk", side_effect=RecursionError("fictitious walk error")) as walk:
+            counts = self.run_ingest()
+        walk.assert_called_once()
+        self.assertEqual((counts.present, counts.retried, counts.section_authored, counts.section_author_mismatched), (1, 0, 0, 1))
+        self.assertEqual(row.section_authors, {})
+        self.assertEqual(self.record.events, [])
 
     def test_backfill_refuses_text_mismatch_and_missing_original(self) -> None:
         row = self._ready_from_original("Fictitious original opinion.")
@@ -1822,6 +1983,18 @@ class WorkerCaselaw(unittest.TestCase):
         self.assert_failure(refused.exception)
         self.assertEqual((backfill.status, backfill.attempts, backfill.sections.get(self.pipeline, ())),
                          ("ready", 1, ()))
+        self.assertEqual(self.record.events, [])
+
+    def test_section_author_backfill_keeps_a_segmenter_exception_as_a_job_failure(self) -> None:
+        row, = self._ready_without_section_authors(1)
+        attempts = row.attempts
+        with (patch.object(sections, "segment", side_effect=RuntimeError("fictitious segmenter error")),
+              self.assertRaises(caselaw.CaselawFailure) as raised):
+            self.run_ingest()
+        self.assertEqual((raised.exception.reason, raised.exception.error), ("segmenter", "RuntimeError"))
+        self.assert_failure(raised.exception)
+        self.assertEqual(row.attempts, attempts)
+        self.assertEqual(row.section_authors, {})
         self.assertEqual(self.record.events, [])
 
     def test_anchorer_exception_refuses_before_writes_and_gives_back_attempt(self) -> None:
@@ -1883,6 +2056,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(counts, caselaw.IngestCounts(
             3, 0, 2, 1, 2, 1, 0, 2, 0, 0, 2, 2, 0, 2, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         self.assertEqual([(self.record.rows[index].status, self.record.rows[index].attempts)
                           for index in (1, 2)], [("ready", 1), ("ready", 2)])
@@ -1911,6 +2085,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(self.run_ingest(), caselaw.IngestCounts(
             1, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         self.assertEqual((first.status, first.attempts), ("ready", 1))
         self.assertEqual([event for event, _ in self.record.events],
@@ -1923,12 +2098,14 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(self.run_ingest(limit=2), caselaw.IngestCounts(
             2, 0, 2, 0, 0, 0, 0, 2, 0, 0, 2, 2, 0, 2, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         names = self._objects()
         events = list(self.record.events)
         self.assertEqual(self.run_ingest(limit=2), caselaw.IngestCounts(
             2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
+            section_authored=0, section_author_mismatched=0,
         ))
         self.assertEqual(self._objects(), names)
         self.assertEqual(self.record.events, events)
@@ -2118,6 +2295,7 @@ class WorkerCaselaw(unittest.TestCase):
     def test_logs_exclude_opinion_docket_citation_author_and_en_banc_field_text(self) -> None:
         sentinel = "PRIVATE_CASELAW_SENTINEL"
         author_sentinel = "PRIVATE_CASELAW_AUTHOR_SENTINEL"
+        section_author_sentinel = "FictitiousQuillwhistle"
         en_banc_sentinel = "PRIVATE_CASELAW_EN_BANC_SENTINEL"
         self.stage(
             dockets=[{"id": "10", "docket_number": sentinel, "court_id": self.court}],
@@ -2127,7 +2305,10 @@ class WorkerCaselaw(unittest.TestCase):
             )],
             citations=[{"id": "1", "cluster_id": "100", "volume": "1",
                         "reporter": sentinel, "page": "2"}],
-            opinions=[_opinion("1", "100", plain_text=sentinel, author_str=author_sentinel)],
+            opinions=[_opinion(
+                "1", "100", plain_text=f"Justice {section_author_sentinel}, dissenting.\n\n{sentinel}",
+                author_str=author_sentinel,
+            )],
         )
         output = io.StringIO()
         root_logger = logging.getLogger()
@@ -2150,11 +2331,13 @@ class WorkerCaselaw(unittest.TestCase):
         lines = output.getvalue().splitlines()
         self.assertTrue(any("action=caselaw_progress" in line for line in lines))
         self.assertIn("action=caselaw_end", lines[-1])
-        self.assertIn("en_banc_backfilled=0 en_banc_true=1 en_banc_by_rule=headmatter_phrase=1", lines[-1])
+        self.assertIn("en_banc_backfilled=0 section_authored=1 section_author_mismatched=0 "
+                      "en_banc_true=1 en_banc_by_rule=headmatter_phrase=1", lines[-1])
         self.assertTrue(any("en_banc_true=0 en_banc_by_rule=-" in line for line in lines))
         for line in lines:
             self.assertNotIn(sentinel, line)
             self.assertNotIn(author_sentinel, line)
+            self.assertNotIn(section_author_sentinel, line)
             self.assertNotIn(en_banc_sentinel, line)
             self.assertIn("sectioned=", line)
             self.assertIn("anchored=", line)
@@ -2165,11 +2348,15 @@ class WorkerCaselaw(unittest.TestCase):
             self.assertIn("signalled=", line)
             self.assertIn("named=", line)
             self.assertRegex(line, r"\bflagged=\d+ authored=\d+\b")
-            self.assertRegex(line, r"\ben_banc_backfilled=\d+ en_banc_true=\d+ en_banc_by_rule=\S+")
+            self.assertRegex(line, r"\ben_banc_backfilled=\d+ section_authored=\d+ section_author_mismatched=\d+ "
+                             r"en_banc_true=\d+ en_banc_by_rule=\S+")
             self.assertIn(f"en_banc_rule={enbanc.EN_BANC_RULE} ", line)
             self.assertIn("ambiguous=", line)
         self.assertEqual(self.record.rows[1].citations[self.pipeline][0].raw_cite, sentinel)
         self.assertEqual(self.record.rows[1].case_name, sentinel)
+        section_author, = self.record.rows[1].section_authors[self.pipeline]
+        self.assertEqual(section_author.author, section_author_sentinel)
+        self.assertNotIn(section_author_sentinel, repr(self.record.rows[1]))
         opinion = self.record.rows[1].opinion
         assert opinion is not None
         self.assertEqual(opinion.author, author_sentinel)
@@ -2259,7 +2446,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
         )
         self.connection.rows = [(
             91, document.doc_id, "processing", 0, "plain_text", None, None, False, False,
-            False, None, None, False, True, True, False, False,
+            False, None, None, False, True, True, False, False, False,
         )]
         section = caselaw.NewSection(
             "d" * 64, document.doc_id, 0, "footnote", "markup", 4, 9,
@@ -2299,7 +2486,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
                                         version), {
             91: caselaw.PresentRow(
                 document.doc_id, "processing", 0, "plain_text", None, None, False, False,
-                False, None, None, False, True, True, False, False,
+                False, None, None, False, True, True, False, False, False,
             ),
         })
         record.begin(document, opinion)
@@ -2340,7 +2527,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
             **settings.connection_kwargs(self.configuration), "autocommit": False,
         })
         self.assertEqual(self.connection.statements, [
-            (caselaw.PRESENT_SQL, (version, version,
+            (caselaw.PRESENT_SQL, (version, version, version,
                                    document.source, snapshot, opinion.court)),
             (caselaw.BEGIN_DOCUMENT_SQL, (
                 document.doc_id, document.profile, document.source, snapshot,
@@ -2471,10 +2658,17 @@ class PsycopgDocumentRecord(unittest.TestCase):
         self.assertEqual(caselaw.FLAG_SQL, "UPDATE opinions SET per_curiam = %s WHERE doc_id = %s")
         self.assertIn("o.per_curiam IS NOT NULL AS flagged", caselaw.PRESENT_SQL)
         self.assertEqual(caselaw.EN_BANC_SQL, "UPDATE opinions SET en_banc = %s WHERE doc_id = %s")
-        self.assertIn("o.en_banc IS NOT NULL AS en_banc_read FROM opinions AS o", caselaw.PRESENT_SQL)
+        self.assertIn("o.en_banc IS NOT NULL AS en_banc_read, EXISTS", caselaw.PRESENT_SQL)
         self.assertIn("per_curiam, author, en_banc) VALUES (", caselaw.BEGIN_OPINION_SQL)
         self.assertEqual(caselaw.BEGIN_OPINION_SQL.count("%s"), 15)
         self.assertEqual(caselaw.PRESENT_SQL.count("AND pipeline = %s"), 2)
+        self.assertIn(
+            "EXISTS (SELECT 1 FROM sections AS s WHERE s.doc_id = d.doc_id AND s.pipeline = %s "
+            "AND s.typed_by = 'line' AND s.section_type IN ('concurrence', 'dissent', 'concurrence_dissent') "
+            "AND NOT EXISTS (SELECT 1 FROM section_authors AS sa WHERE sa.section_id = s.section_id "
+            "AND sa.pipeline = s.pipeline)) AS section_authors_missing FROM opinions AS o",
+            self.connection.statements[0][0],
+        )
         for statement in (caselaw.READ_SECTIONS_SQL, caselaw.READ_CITATIONS_SQL):
             self.assertIn("WHERE doc_id = %s AND pipeline = %s", statement)
         for statement in (caselaw.MARK_TREATED_SQL, caselaw.FINISH_READY_SQL):
@@ -2489,17 +2683,51 @@ class PsycopgDocumentRecord(unittest.TestCase):
                 columns = statement.split("(", 1)[1].split(")", 1)[0].split(", ")
                 self.assertEqual(columns[position], "pipeline")
 
+    def test_section_author_statements_bind_the_court_and_commit_once_per_document(self) -> None:
+        record = caselaw.PsycopgRecord(connect=self.connect, worker_settings=self.configuration)
+        self.addCleanup(record.close)
+        author = "Quillwhistle"
+        court = "court1"
+        self.connection.rows = [(author,), (author.upper(),)]
+        self.assertEqual(record.read_court_authors(court), (author, author.upper()))
+        self.assertEqual(self.connection.commits, 1)
+
+        doc_id = "a" * 64
+        version = "1000.0.0"
+        first = sectionauthors.SectionAuthorRow("b" * 64, author, "recorded")
+        second = sectionauthors.SectionAuthorRow("c" * 64, "", "two_judges")
+        record.write_section_authors(doc_id, version, (first, second))
+        insert = "INSERT INTO section_authors (section_id, doc_id, pipeline, author, basis) VALUES (%s, %s, %s, %s, %s)"
+        self.assertEqual(self.connection.statements, [
+            ("SELECT DISTINCT author FROM opinions WHERE court = %s AND author <> ''", (court,)),
+            (insert, (first.section_id, doc_id, version, first.author, first.basis)),
+            (insert, (second.section_id, doc_id, version, second.author, second.basis)),
+        ])
+        self.assertEqual((self.connection.commits, self.connection.rollbacks), (2, 0))
+
+        with (
+            patch.object(self.connection, "execute", side_effect=[None, psycopg.errors.UniqueViolation(author)]),
+            self.assertRaises(caselaw.CaselawFailure) as raised,
+        ):
+            record.write_section_authors(doc_id, version, (first, second))
+        self.assertEqual((raised.exception.reason, raised.exception.error), ("database", "UniqueViolation"))
+        self.assertNotIn(author, str(raised.exception))
+        self.assertEqual((self.connection.commits, self.connection.rollbacks), (2, 1))
+
     def test_presence_decodes_the_treatment_pipeline_and_metadata_bits(self) -> None:
         """The stored set, pipeline, and metadata presence survive reads."""
 
         version = pipeline.PIPELINE_VERSION
         record = caselaw.PsycopgRecord(connect=self.connect, worker_settings=self.configuration)
         self.addCleanup(record.close)
-        for flagged, en_banc_read in ((False, False), (False, True), (True, False), (True, True)):
-            with self.subTest(flagged=flagged, en_banc_read=en_banc_read):
+        for flagged, en_banc_read, section_authors_missing in (
+            (False, False, True), (False, True, False), (True, False, False), (True, True, True),
+        ):
+            with self.subTest(flagged=flagged, en_banc_read=en_banc_read, section_authors_missing=section_authors_missing):
                 self.connection.rows = [(
                     91, "a" * 64, "ready", 1, "plain_text", "b" * 64, "c" * 64,
                     True, True, True, treatment.PATTERN_SET_ID, version, True, True, flagged, not flagged, en_banc_read,
+                    section_authors_missing,
                 )]
                 present = record.present("fictional-dump", date(2099, 1, 2), "court1", version)[91]
                 self.assertEqual(present.treated_pipeline, version)
@@ -2508,6 +2736,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
                 self.assertIs(present.flagged, flagged)
                 self.assertIs(present.authored, not flagged)
                 self.assertIs(present.en_banc_read, en_banc_read)
+                self.assertIs(present.section_authors_missing, section_authors_missing)
                 self.assertFalse(replace(present, treated_under="fictional-older-set").treated_at(version))
 
     def test_footnote_parent_with_higher_ordinal_is_written_first(self) -> None:

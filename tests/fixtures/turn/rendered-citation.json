@@ -1,5 +1,5 @@
 {
-  "citation_format": 5,
+  "citation_format": 6,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -196,6 +196,18 @@
     },
     "overlong footnote label": {
       "hit": {"section_type": "footnote", "footnote_label": "abcdefghijklmnopqrstuvwxyz"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn] [1]"
+    },
+    "bracket-labelled footnote": {
+      "hit": {"section_type": "footnote", "footnote_label": "[18]"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn 18] [1]"
+    },
+    "footnote with a bracketed symbol": {
+      "hit": {"section_type": "footnote", "footnote_label": "[*]"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn *] [1]"
+    },
+    "footnote label with a stray bracket": {
+      "hit": {"section_type": "footnote", "footnote_label": "[1"},
       "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn] [1]"
     },
     "persuasive published opinion": {

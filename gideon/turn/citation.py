@@ -15,7 +15,7 @@ from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
-CITATION_FORMAT: Final = 5
+CITATION_FORMAT: Final = 6
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -437,7 +437,11 @@ def render_risk(risk: RiskSignal) -> str:
 
 
 def _bounded_footnote_label(label: str | None) -> str | None:
-    return label if label and len(label) <= FOOTNOTE_LABEL_LIMIT else None
+    if label and label.startswith("[") and label.endswith("]"):
+        label = label[1:-1]
+    if not label or "[" in label or "]" in label:
+        return None
+    return label if len(label) <= FOOTNOTE_LABEL_LIMIT else None
 
 
 def single_name(value: str | None) -> str | None:

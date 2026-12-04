@@ -197,6 +197,24 @@
     "line": null,
     "badge_keys": []
   },
+  "bracket-labelled footnote": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn 18]",
+    "line": null,
+    "badge_keys": []
+  },
+  "footnote with a bracketed symbol": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn *]",
+    "line": null,
+    "badge_keys": []
+  },
+  "footnote label with a stray bracket": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn]",
+    "line": null,
+    "badge_keys": []
+  },
   "persuasive published opinion": {
     "form": "full",
     "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",

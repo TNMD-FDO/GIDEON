@@ -62,6 +62,7 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0038_opinions_author.sql": (ROOT / "migrations/0038_opinions_author.sql").read_text(),
     f"{ROOT}/migrations/0039_turn_reader_treatment.sql": (ROOT / "migrations/0039_turn_reader_treatment.sql").read_text(),
     f"{ROOT}/migrations/0040_opinions_en_banc.sql": (ROOT / "migrations/0040_opinions_en_banc.sql").read_text(),
+    f"{ROOT}/migrations/0041_section_authors.sql": (ROOT / "migrations/0041_section_authors.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -223,6 +224,7 @@ class Converge(unittest.TestCase):
                 "0038_opinions_author",
                 "0039_turn_reader_treatment",
                 "0040_opinions_en_banc",
+                "0041_section_authors",
             ),
         )
 
@@ -479,6 +481,7 @@ class Converge(unittest.TestCase):
                 "0038_opinions_author",
                 "0039_turn_reader_treatment",
                 "0040_opinions_en_banc",
+                "0041_section_authors",
             ),
         )
 
@@ -1051,3 +1054,37 @@ class Migration0040(unittest.TestCase):
         for forbidden in ("DEFAULT", "NOT NULL", "GRANT", "schema_migrations"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, text)
+
+
+class Migration0041(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0041_section_authors.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+    def test_columns_keys_and_document_index(self) -> None:
+        for clause in (
+            "CREATE TABLE section_authors (",
+            "section_id text NOT NULL,",
+            "pipeline text NOT NULL,",
+            "doc_id text NOT NULL REFERENCES documents(doc_id),",
+            "author text NOT NULL CHECK",
+            "basis text NOT NULL CHECK (basis IN (",
+            "PRIMARY KEY (section_id, pipeline),",
+            "FOREIGN KEY (section_id, pipeline) REFERENCES sections (section_id, pipeline),",
+            "CREATE INDEX section_authors_doc_id_idx ON section_authors (doc_id);",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, self.sql)
+
+    def test_author_is_collapsed_and_present_exactly_for_the_naming_bases(self) -> None:
+        self.assertIn("CHECK (author = btrim(regexp_replace(author, '[[:space:]]+', ' ', 'g')))", self.sql)
+        self.assertIn("CHECK ((author <> '') = (basis IN ('written', 'recorded', 'surname')))", self.sql)
+
+    def test_grants_allow_worker_inserts_and_reader_selects(self) -> None:
+        self.assertCountEqual(re.findall(r"\bGRANT [^;]+;", self.sql), [
+            "GRANT SELECT, INSERT ON TABLE section_authors TO gideon_worker;",
+            "GRANT SELECT ON TABLE section_authors TO gideon_ro_turn;",
+            "GRANT SELECT ON TABLE section_authors TO gideon_ro_metrics;",
+            "GRANT SELECT ON TABLE section_authors TO gideon_ro_session;",
+        ])
+        self.assertNotRegex(self.sql, r"\b(?:UPDATE|DELETE)\b")

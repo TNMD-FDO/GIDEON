@@ -1334,7 +1334,7 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(context.started, datetime.fromisoformat(_binding(write_sql, "run_started_at")))
                 overrides = json.loads(_binding(write_sql, "overrides"))
                 self.assertEqual(overrides["research"], {"door": "turn", "config_hash": expected_hash})
-                self.assertEqual(overrides[research_qa_slice.RUN_KEY], {"definition": "research-qa@5"})
+                self.assertEqual(overrides[research_qa_slice.RUN_KEY], {"definition": "research-qa@6"})
                 self.assertEqual(context.served_model_name, target.served_model_name)
                 self.assertEqual(context.judge_prompt_id, prompt_id)
                 if prompt_id is not None:

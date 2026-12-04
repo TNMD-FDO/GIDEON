@@ -37,6 +37,10 @@ class Segment(unittest.TestCase):
     def kinds(self, result: tuple[sections.Section, ...]) -> list[tuple[str, str]]:
         return [(section.section_type, section.typed_by) for section in result]
 
+    def spans(self, result: tuple[sections.Section, ...]) -> list[tuple[str, str, int, int]]:
+        return [(section.section_type, section.typed_by, section.char_start, section.char_end)
+                for section in result]
+
     def test_vocabulary(self) -> None:
         self.assertEqual(sections.SECTION_TYPES, (
             "syllabus", "headmatter", "majority", "plurality", "per_curiam",
@@ -109,39 +113,67 @@ class Segment(unittest.TestCase):
 
     def test_author_line_shapes_and_disposition_precedence(self) -> None:
         cases = (
-            ("Example, C. J.", "unknown", "none"),
-            ("Sample, J., dissenting.", "dissent", "line"),
+            ("Example, C. J.", "unknown", "none", None),
+            ("Sample, J., dissenting.", "dissent", "line", "Sample"),
             ("Example, J., with whom Sample, J., joins, concurring in part and dissenting in part.",
-             "concurrence_dissent", "line"),
-            ("SAMPLE, Chief Judge.", "unknown", "none"),
-            ("EXAMPLE, Circuit Judge, dissenting.", "dissent", "line"),
-            ("FICTION, J., concurring in the judgment.", "concurrence", "line"),
-            ("JUSTICE FICTION delivered the opinion of the Court.", "majority", "line"),
-            ("Mr. Justice Example delivered the opinion of the Court.", "majority", "line"),
-            ("JUSTICE FICTION, concurring.", "concurrence", "line"),
+             "concurrence_dissent", "line", "Example"),
+            ("SAMPLE, Chief Judge.", "unknown", "none", None),
+            ("EXAMPLE, Circuit Judge, dissenting.", "dissent", "line", "EXAMPLE"),
+            ("FICTION, J., concurring in the judgment.", "concurrence", "line", "FICTION"),
+            ("JUSTICE FICTION delivered the opinion of the Court.", "majority", "line", None),
+            ("Mr. Justice Example delivered the opinion of the Court.", "majority", "line", None),
+            ("JUSTICE FICTION, concurring.", "concurrence", "line", "FICTION"),
             ("CHIEF JUSTICE SAMPLE announced the judgment of the Court and delivered the "
-             "opinion of the Court with respect to Parts I and II", "majority", "line"),
+             "opinion of the Court with respect to Parts I and II", "majority", "line", None),
             ("CHIEF JUSTICE SAMPLE announced the judgment of the Court and delivered an "
-             "opinion.", "plurality", "line"),
-            ("PER CURIAM:", "per_curiam", "line"),
-            ("EXAMPLE, J., dissenting in part.", "concurrence_dissent", "line"),
+             "opinion.", "plurality", "line", None),
+            ("PER CURIAM:", "per_curiam", "line", None),
+            ("EXAMPLE, J., dissenting in part.", "concurrence_dissent", "line", "EXAMPLE"),
             ("EXAMPLE, J., concurring in part and dissenting in part, per curiam.",
-             "per_curiam", "line"),
-            ("MR. JUSTICE EXAMPLE, whom MR. JUSTICE SAMPLE joins, dissenting.", "dissent", "line"),
+             "per_curiam", "line", None),
+            ("MR. JUSTICE EXAMPLE, whom MR. JUSTICE SAMPLE joins, dissenting.", "dissent", "line", "EXAMPLE"),
             ("MR. JUSTICE EXAMPLE, with whom THE CHIEF JUSTICE concurred, dissenting.",
-             "dissent", "line"),
+             "dissent", "line", "EXAMPLE"),
             ("MR. JUSTICE EXAMPLE, after making the foregoing statement, delivered the opinion "
-             "of the court.", "majority", "line"),
+             "of the court.", "majority", "line", None),
             ("JUSTICE EXAMPLE, with whom JUSTICE SAMPLE concurred, concurring in the judgment.",
-             "concurrence", "line"),
-            ("EXAMPLE, J., dissenting in part, concurring in part.", "concurrence_dissent", "line"),
+             "concurrence", "line", "EXAMPLE"),
+            ("EXAMPLE, J., dissenting in part, concurring in part.", "concurrence_dissent", "line", "EXAMPLE"),
         )
-        for line, kind, typed_by in cases:
+        for line, kind, typed_by, author in cases:
             for column in ("plain_text", "html"):
                 with self.subTest(line=line, column=column):
                     raw = line if column == "plain_text" else f"<p>{line}</p>"
                     _, result = self.parsed_sections(column, raw)
                     self.assertEqual(self.kinds(result), [(kind, typed_by)])
+                    self.assertEqual(result[0].author, author)
+                    self.assertEqual(result[0].author_basis, "author_line" if author is not None else None)
+
+    def test_joint_bylines_leave_the_author_empty(self) -> None:
+        for line in (
+            "Quillwhistle, J., and Mosswicket, J., dissenting.",
+            "Justice Quillwhistle and Mosswicket, J., dissenting.",
+            "Quillwhistle, J., and Justice Mosswicket, dissenting.",
+            "Justice Quillwhistle and Justice Mosswicket, dissenting.",
+            "justice Quillwhistle and justice Mosswicket, dissenting.",
+            "Quillwhistle, JJ., dissenting.",
+            "QUILLWHISTLE, JR., JJ., dissenting.",
+            "JUSTICE QUILLWHISTLE AND JUSTICE MOSSWICKET, dissenting.",
+        ):
+            with self.subTest(line=line):
+                _, result = self.parsed_sections("plain_text", line)
+                self.assertEqual(self.kinds(result), [("dissent", "line")])
+                self.assertEqual((result[0].author, result[0].author_basis), (None, "two_judges"))
+
+    def test_middle_initial_and_whitespace_keep_the_whole_name(self) -> None:
+        _, result = self.parsed_sections(
+            "plain_text", "NETTLE\t  J.\n QUILLWHISTLE, Circuit Judge, dissenting.",
+        )
+        self.assertEqual(self.kinds(result), [("dissent", "line")])
+        author = "NETTLE J. QUILLWHISTLE"
+        self.assertEqual((result[0].author, result[0].author_basis), (author, "author_line"))
+        self.assertNotIn(author, repr(result[0]))
+        self.assertNotIn("author", repr(result[0]))
 
     def test_byline_prefixes_type_only_the_prefix(self) -> None:
         cases = (
@@ -294,6 +326,9 @@ class Segment(unittest.TestCase):
                 self.assertEqual([section.char_start for section in result], [
                     0, parsed.text.index("DISSENT"), parsed.text.index(bare),
                 ])
+                self.assertEqual([(section.author, section.author_basis) for section in result], [
+                    (None, None), (None, "no_author_line"), ("SAMPLE", "author_line"),
+                ])
 
     def test_circuit_footnote_resumption_keeps_the_opening_judge(self) -> None:
         first = "JUSTICE EXAMPLE delivered the opinion of the Court."
@@ -332,6 +367,52 @@ class Segment(unittest.TestCase):
         self.assertEqual([section.char_start for section in result], [
             0, parsed.text.index("[1] A fictional footnote."),
             parsed.text.index(resumed), parsed.text.index(bare),
+        ])
+
+    def test_separate_writing_keeps_its_author_through_page_resumption(self) -> None:
+        header = "No. 00-0000 Example v. Fiction Page"
+        raw = "\n\n".join((
+            f"{header} 1", "Justice Quillwhistle, dissenting.", "Fictional dissent.", "1", "A fictional footnote.",
+            f"{header} 2", "Fictional dissent resumes.", "2", "A second fictional footnote.", f"{header} 3",
+            "DISSENT", "Fictional dissent continues.",
+        ))
+        parsed, result = self.parsed_sections("plain_text", raw)
+        self.assertEqual(self.kinds(result), [
+            ("unknown", "none"), ("dissent", "line"), ("footnote", "line"),
+            ("dissent", "line"), ("footnote", "line"), ("dissent", "line"),
+        ])
+        self.assertEqual(result[3].char_start, parsed.text.index("Fictional dissent resumes."))
+        self.assertEqual(result[5].char_start, parsed.text.index("DISSENT"))
+        self.assertEqual([(section.author, section.author_basis) for section in result], [
+            (None, None), ("Quillwhistle", "author_line"), (None, None),
+            ("Quillwhistle", "author_line"), (None, None), (None, "no_author_line"),
+        ])
+
+    def test_separate_writing_keeps_its_author_across_footnote_and_headmatter_runs(self) -> None:
+        raw = (
+            '<p>Justice Quillwhistle, dissenting.</p><p>Fictional dissent.</p>'
+            '<div class="footnote"><p>[1] A fictional footnote.</p></div><p>Fictional dissent resumes.</p>'
+            '<p>MOSSWICKET, J., with whom QUILLWHISTLE, J., joined.</p><p>Fictional dissent continues.</p>'
+        )
+        _, result = self.parsed_sections("html", raw)
+        self.assertEqual(self.kinds(result), [
+            ("dissent", "line"), ("footnote", "markup"), ("dissent", "line"),
+            ("headmatter", "line"), ("dissent", "line"),
+        ])
+        self.assertEqual([(section.author, section.author_basis) for section in result], [
+            ("Quillwhistle", "author_line"), (None, None), ("Quillwhistle", "author_line"),
+            (None, None), ("Quillwhistle", "author_line"),
+        ])
+
+    def test_new_opinion_run_uses_its_own_type_and_author(self) -> None:
+        raw = (
+            '<casebody><opinion><p>Justice Quillwhistle, dissenting.</p><p>Fictional dissent.</p></opinion>'
+            '<opinion type="dissent"><p>Justice Mosswicket:</p><p>Fictional second dissent.</p></opinion></casebody>'
+        )
+        _, result = self.parsed_sections("xml_harvard", raw)
+        self.assertEqual(self.kinds(result), [("dissent", "line"), ("dissent", "element")])
+        self.assertEqual([(section.author, section.author_basis) for section in result], [
+            ("Quillwhistle", "author_line"), (None, None),
         ])
 
     def test_panel_line_arms_the_first_bare_byline(self) -> None:
@@ -473,6 +554,7 @@ class Segment(unittest.TestCase):
             ("EXAMPLE, Circuit Judge, dissenting.", False, ("dissent", "line")),
             ("Fictional introductory prose.", False, ("unknown", "none")),
             ("EXAMPLE, Circuit Judge.", True, ("majority", "line")),
+            ("EXAMPLE, Circuit Judge, dissenting.", True, ("dissent", "line")),
         ):
             with self.subTest(closing=closing, footnote=footnote):
                 raw = (
@@ -489,6 +571,9 @@ class Segment(unittest.TestCase):
                 self.assertEqual(self.kinds(result), [*expected_kinds, expected])
                 self.assertEqual(result[-1].char_start, parsed.text.index("Fictional body reasoning."))
                 self.assertIn(closing, parsed.text[result[0].char_start:result[0].char_end])
+                self.assertTrue(all(section.author is None and section.author_basis is None for section in result[:-1]))
+                author = ("EXAMPLE", "author_line") if expected[0] == "dissent" else (None, None)
+                self.assertEqual((result[-1].author, result[-1].author_basis), author)
 
     def test_prelims_closing_participation_line_cues_nothing(self) -> None:
         byline = "SAMPLE, J."
@@ -671,21 +756,21 @@ class Segment(unittest.TestCase):
 
     def test_separate_opinion_byline_shapes_open_at_their_paragraph(self) -> None:
         first = "JUSTICE FICTION delivered the opinion of the Court."
-        for line, kind in (
-            ("JUSTICE EXAMPLE dissented.", "dissent"),
-            ("JUSTICE EXAMPLE dissents.", "dissent"),
-            ("JUSTICE EXAMPLE concurred.", "concurrence"),
+        for line, kind, author in (
+            ("JUSTICE EXAMPLE dissented.", "dissent", "EXAMPLE"),
+            ("JUSTICE EXAMPLE dissents.", "dissent", "EXAMPLE"),
+            ("JUSTICE EXAMPLE concurred.", "concurrence", "EXAMPLE"),
             ("JUSTICE EXAMPLE, with whom concurred the CHIEF JUSTICE and Mr. Justice SAMPLE, "
-             "dissenting.", "dissent"),
+             "dissenting.", "dissent", "EXAMPLE"),
             ("MR. CHIEF JUSTICE EXAMPLE, with whom concurred MR. JUSTICE SAMPLE, dissenting.",
-             "dissent"),
-            ("MR. JUSTICE EXAMPLE, concurring specially:", "concurrence"),
+             "dissent", "EXAMPLE"),
+            ("MR. JUSTICE EXAMPLE, concurring specially:", "concurrence", "EXAMPLE"),
             ("Mr. Justice EXAMPLE and Mr. Justice SAMPLE dissenting. "
-             "For dissenting opinion, see 000 U.S. 000.", "dissent"),
-            ("R. GUY EXAMPLE, JR., Circuit Judge, dissenting.", "dissent"),
-            ("EXAMPLE, Sr., Circuit Judge, concurring.", "concurrence"),
-            ("EXAMPLE, Circuit Judge (dissenting).", "dissent"),
-            ("SAMPLE, Circuit Judge (concurring).", "concurrence"),
+             "For dissenting opinion, see 000 U.S. 000.", "dissent", None),
+            ("R. GUY EXAMPLE, JR., Circuit Judge, dissenting.", "dissent", "R. GUY EXAMPLE"),
+            ("EXAMPLE, Sr., Circuit Judge, concurring.", "concurrence", "EXAMPLE"),
+            ("EXAMPLE, Circuit Judge (dissenting).", "dissent", "EXAMPLE"),
+            ("SAMPLE, Circuit Judge (concurring).", "concurrence", "SAMPLE"),
         ):
             for column in ("plain_text", "html"):
                 with self.subTest(line=line, column=column):
@@ -696,6 +781,8 @@ class Segment(unittest.TestCase):
                     parsed, result = self.parsed_sections(column, raw)
                     self.assertEqual(self.kinds(result), [("majority", "line"), (kind, "line")])
                     self.assertEqual(result[1].char_start, parsed.text.index(line))
+                    self.assertEqual(result[1].author, author)
+                    self.assertEqual(result[1].author_basis, "author_line" if author is not None else "two_judges")
 
     def test_parenthesised_dispositions_follow_a_panel_and_bare_court_byline(self) -> None:
         panel = "Before EXAMPLE, SAMPLE, and FICTION, Circuit Judges."
@@ -1172,6 +1259,89 @@ class Segment(unittest.TestCase):
         parsed, result = self.parsed_sections("plain_text", raw, opinion_type="020lead")
         self.assertEqual(self.kinds(result), [("majority", "row"), ("concurrence", "line")])
         self.assertEqual(result[1].char_start, parsed.text.index("SAMPLE [Justice]"))
+        self.assertEqual((result[1].author, result[1].author_basis), (None, "no_author_line"))
+
+    def test_a_page_headed_by_another_judges_writing_clears_the_carried_author(self) -> None:
+        for head, expected in (
+            ("QUILLWHISTLE, J., dissenting.", (None, "no_author_line")),
+            ("Opinion of QUILLWHISTLE, J.", (None, "no_author_line")),
+            ("MOSSWICKET, J., dissenting.", ("Mosswicket", "author_line")),
+        ):
+            with self.subTest(head=head):
+                raw = ("Cite as: 999 U. S. 100 (2099)\nOpinion of the Court\n\nFictional court reasoning.\n\n"
+                       "Justice Mosswicket, dissenting.\n\nFictional dissent.\n\n—————\n\n1 A fictional footnote.\n\n"
+                       f"Cite as: 999 U. S. 100 (2099) 3\n{head}\n\nUnlabelled dissent resumes.")
+                parsed, result = self.parsed_sections("plain_text", raw, opinion_type="020lead")
+                self.assertEqual(self.kinds(result), [
+                    ("majority", "row"), ("dissent", "line"), ("footnote", "line"), ("dissent", "line"),
+                ])
+                self.assertEqual(result[3].char_start, parsed.text.index("Unlabelled dissent resumes."))
+                self.assertEqual((result[1].author, result[1].author_basis), ("Mosswicket", "author_line"))
+                self.assertEqual((result[3].author, result[3].author_basis), expected)
+
+    def test_a_section_running_on_into_another_judges_page_names_no_author(self) -> None:
+        for head, expected in (
+            ("QUILLWHISTLE, J., dissenting.", (None, "two_judges")),
+            ("Opinion of NETTLE AND MOSSWICKET, JJ.", (None, "two_judges")),
+            ("Opinion of MOSSWICKET, J.", ("Mosswicket", "author_line")),
+        ):
+            with self.subTest(head=head):
+                raw = ("Cite as: 999 U. S. 100 (2099)\nOpinion of the Court\n\nFictional court reasoning.\n\n"
+                       "Justice Mosswicket, dissenting.\n\nFictional dissent.\n\n"
+                       f"Cite as: 999 U. S. 100 (2099) 3\n{head}\n\nUnlabelled text continues.")
+                _, result = self.parsed_sections("plain_text", raw, opinion_type="020lead")
+                self.assertEqual(self.kinds(result), [("majority", "row"), ("dissent", "line")])
+                self.assertEqual((result[1].author, result[1].author_basis), expected)
+
+    def test_a_section_ending_at_another_judges_author_line_keeps_its_author(self) -> None:
+        byline = "Justice Quillwhistle, dissenting."
+        raw = ("Cite as: 999 U. S. 100 (2099)\nOpinion of the Court\n\nFictional court reasoning.\n\n"
+               "Justice Mosswicket, dissenting.\n\nFictional dissent.\n\n"
+               f"Cite as: 999 U. S. 100 (2099) 3\nQUILLWHISTLE, J., dissenting.\n\n{byline}\n\nSecond dissent.")
+        parsed, result = self.parsed_sections("plain_text", raw, opinion_type="020lead")
+        self.assertEqual(self.kinds(result), [("majority", "row"), ("dissent", "line"), ("dissent", "line")])
+        self.assertEqual(result[2].char_start, parsed.text.index(byline))
+        self.assertEqual([(section.author, section.author_basis) for section in result[1:]], [
+            ("Mosswicket", "author_line"), ("Quillwhistle", "author_line"),
+        ])
+
+    def test_a_joint_opinion_head_after_a_footnote_clears_the_carried_author(self) -> None:
+        raw = ("Cite as: 999 U. S. 100 (2099)\nOpinion of the Court\n\nFictional court reasoning.\n\n"
+               "Justice Mosswicket, dissenting.\n\nFictional dissent.\n\n—————\n\n1 A fictional footnote.\n\n"
+               "Cite as: 999 U. S. 100 (2099) 3\nOpinion of NETTLE AND MOSSWICKET, JJ.\n\nUnlabelled dissent resumes.")
+        _, result = self.parsed_sections("plain_text", raw, opinion_type="020lead")
+        self.assertEqual(self.kinds(result), [
+            ("majority", "row"), ("dissent", "line"), ("footnote", "line"), ("dissent", "line"),
+        ])
+        self.assertEqual([(section.author, section.author_basis) for section in result[1::2]], [
+            ("Mosswicket", "author_line"), (None, "no_author_line"),
+        ])
+
+    def test_a_bare_bylines_closing_period_stays_out_of_the_author(self) -> None:
+        for line, author in (("Mr. Justice Quillwhistle.", "Quillwhistle"), ("JUSTICE QUILLWHISTLE.", "QUILLWHISTLE")):
+            with self.subTest(line=line):
+                raw = f"Fictional court reasoning.\n\nDISSENT\n\n{line}\n\nFictional dissent."
+                parsed, result = self.parsed_sections("plain_text", raw, opinion_type="020lead")
+                self.assertEqual(self.kinds(result), [("majority", "row"), ("dissent", "line"), ("dissent", "line")])
+                self.assertEqual(result[2].char_start, parsed.text.index(line))
+                self.assertEqual((result[2].author, result[2].author_basis), (author, "author_line"))
+
+    def test_page_switch_clears_the_author_and_a_body_byline_at_the_same_offset_wins(self) -> None:
+        byline = "Justice Mosswicket, dissenting."
+        raw = ("Cite as: 999 U. S. 100 (2099)\nOpinion of the Court\n\nFictional court reasoning.\n\n"
+               "Justice Quillwhistle, dissenting.\n\nFictional dissent.\n\n"
+               "Cite as: 999 U. S. 100 (2099) 3\nMOSSWICKET, J., concurring.\n\nUnlabelled concurrence.\n\n"
+               "Cite as: 999 U. S. 100 (2099) 5\nQUILLWHISTLE, J., dissenting.\n\n"
+               f"{byline}\n\nFictional dissent.")
+        parsed, result = self.parsed_sections("plain_text", raw, opinion_type="020lead")
+        self.assertEqual(self.kinds(result), [
+            ("majority", "row"), ("dissent", "line"), ("concurrence", "line"), ("dissent", "line"),
+        ])
+        self.assertEqual(result[2].char_start, parsed.text.index("Unlabelled concurrence."))
+        self.assertEqual(result[3].char_start, parsed.text.index(byline))
+        self.assertEqual([(section.author, section.author_basis) for section in result], [
+            (None, None), ("Quillwhistle", "author_line"), (None, "no_author_line"), ("Mosswicket", "author_line"),
+        ])
 
     def test_a_byline_after_a_closing_formula_opens_at_its_paragraph(self) -> None:
         for closing in ("It is so ordered.", "So ordered."):
@@ -1221,7 +1391,7 @@ class Segment(unittest.TestCase):
                 self.assertEqual(self.kinds(result), [("unknown", "none"), (kind, "line")])
                 self.assertEqual(result[1].char_start, parsed.text.index("CHIEF JUSTICE EXAMPLE"))
 
-    def test_sixth_circuit_cap_combined_and_slip_opinion_shapes(self) -> None:
+    def test_multisection_opinion_fixtures_keep_their_types_sources_and_boundaries(self) -> None:
         sixth = (
             "<div><p>SAMPLE, C. J., delivered the opinion of the court, in which "
             "EXAMPLE, J., joined. FICTION, J., delivered a separate dissenting opinion.</p>"
@@ -1229,23 +1399,23 @@ class Segment(unittest.TestCase):
             "<h2>DISSENT</h2><p>FICTION, Circuit Judge, dissenting.</p></div>"
         )
         _, result = self.parsed_sections("html", sixth)
-        self.assertEqual(self.kinds(result), [
-            ("headmatter", "line"), ("majority", "line"), ("majority", "line"),
-            ("dissent", "line"), ("dissent", "line"),
+        self.assertEqual(self.spans(result), [
+            ("headmatter", "line", 0, 136), ("majority", "line", 136, 145), ("majority", "line", 145, 189),
+            ("dissent", "line", 189, 198), ("dissent", "line", 198, 233),
         ])
         _, cap = self.parsed_sections(
             "xml_harvard", '<opinion type="majority"><p>Opening text.</p>'
             '<author>EXAMPLE, C. J.</author><p>Fictional reasoning.</p></opinion>',
         )
-        self.assertEqual(self.kinds(cap), [("majority", "element"), ("majority", "element")])
+        self.assertEqual(self.spans(cap), [("majority", "element", 0, 15), ("majority", "element", 15, 51)])
         _, slip = self.parsed_sections(
             "plain_text", "Syllabus\n\nFictional summary.\n\nJUSTICE EXAMPLE delivered the "
             "opinion of the Court.\n\nFictional reasoning.\n\nJUSTICE SAMPLE, concurring."
             "\n\nJUSTICE FICTION, dissenting.",
         )
-        self.assertEqual(self.kinds(slip), [
-            ("syllabus", "line"), ("majority", "line"),
-            ("concurrence", "line"), ("dissent", "line"),
+        self.assertEqual(self.spans(slip), [
+            ("syllabus", "line", 0, 30), ("majority", "line", 30, 105),
+            ("concurrence", "line", 105, 134), ("dissent", "line", 134, 162),
         ])
 
     def test_lawbox_notes_and_continued_footnote_body(self) -> None:
@@ -1256,9 +1426,9 @@ class Segment(unittest.TestCase):
             "<p>[2] Second note.</p>"
         )
         parsed, result = self.parsed_sections("html_lawbox", raw)
-        self.assertEqual(self.kinds(result), [
-            ("headmatter", "markup"), ("unknown", "none"),
-            ("footnote", "markup"), ("footnote", "markup"),
+        self.assertEqual(self.spans(result), [
+            ("headmatter", "markup", 0, 20), ("unknown", "none", 20, 49),
+            ("footnote", "markup", 49, 83), ("footnote", "markup", 83, 99),
         ])
         self.assertEqual([section.label for section in result[2:]], ["[1]", "[2]"])
         self.assertIn("Continued note.", parsed.text[result[2].char_start:result[2].char_end])
@@ -1282,6 +1452,7 @@ class Segment(unittest.TestCase):
         ):
             with self.subTest(column=column):
                 parsed, result = self.parsed_sections(column, raw)
+                self.assertEqual(self.spans(result), [("unknown", "none", 0, 7), ("footnote", "markup", 7, 12)])
                 footnote = next(section for section in result if section.section_type == "footnote")
                 self.assertEqual(footnote.label, "1")
                 self.assertEqual(footnote.ref_offset, parsed.text.index("Body") + len("Body"))

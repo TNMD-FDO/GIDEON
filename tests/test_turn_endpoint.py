@@ -114,7 +114,7 @@ from gideon.turn.hold import CHECKS, HOLD_ENTRY_LIMIT, SENTENCE_RULE, ParagraphH
 from gideon.turn.instruction import INSTRUCTED_FORM, RETRIEVAL_INSTRUCTION
 from gideon.turn.kinds import KIND_RULE
 from gideon.turn.objects import CaseExtractor, CitationFinder
-from gideon.turn.opinions import read_opinions
+from gideon.turn.opinions import _SECTIONS_SQL, read_opinions
 from gideon.turn.pincite import PINCITE_RULE
 from gideon.turn.prompt import (
     SECTION_LABELS,
@@ -356,7 +356,9 @@ class TurnEndpointFixture(unittest.TestCase):
         self.opinion_en_banc: bool | None = None
         self.opinion_cursor: AsyncMock
         self.canonical_cursor: AsyncMock
-        self.section_rows: Sequence[tuple[str, str | None, str]] = [(passage_docs[2]["_source"]["section_id"], None, "row")]
+        self.section_rows: Sequence[tuple[str, str | None, str, str | None]] = [
+            (passage_docs[2]["_source"]["section_id"], None, "row", None),
+        ]
         treatment = turn_fixture("cluster-treatment.json")
         self.treatment_pipeline: str = treatment["pipeline"]
         self.treatment_pattern_set: str | None = treatment["pattern_set"]
@@ -604,7 +606,7 @@ class TurnEndpointFixture(unittest.TestCase):
 
             async def execute_record_read(query: str, params: tuple[Any, ...]) -> None:
                 nonlocal chunks
-                if "FROM public.sections " in query:
+                if query == _SECTIONS_SQL:
                     cursor.fetchall.return_value = self.section_rows
                 elif query == risk._COUNTS_SQL:
                     cursor.fetchall.return_value = [
@@ -2568,7 +2570,7 @@ class TurnEndpoint(TurnEndpointFixture):
 
     def test_missing_and_repeated_footnote_rows_are_refused_under_opinions(self) -> None:
         self.passage_doc = turn_fixture("passages-mget.json")["docs"][1]
-        footnote = (self.passage_doc["_source"]["section_id"], "7", "markup")
+        footnote = (self.passage_doc["_source"]["section_id"], "7", "markup", None)
         for rows in ([], [footnote, footnote]):
             with self.subTest(rows=rows):
                 self.section_rows = rows
@@ -5165,12 +5167,12 @@ class TurnEndpoint(TurnEndpointFixture):
         section_id = self.passage_doc["_source"]["section_id"]
         for label, mark in (("7", "[fn 7]"), (None, "[fn]")):
             with self.subTest(label=label):
-                self.section_rows = [(section_id, label, "markup")]
+                self.section_rows = [(section_id, label, "markup", None)]
                 self.completions = [completion(FixtureStream(sse(payload({"content": "[SRC:1]"}, finish_reason="stop"))))]
                 emitted = self.read_events(self.request(payload=FULL_TURN))
                 self.assertEqual(self.opinion_cursor.execute.await_count, 2)
                 self.assertEqual(self.opinion_cursor.execute.await_args_list[1].args, (
-                    "SELECT section_id, label, typed_by FROM public.sections WHERE section_id = ANY(%s)", ([section_id],),
+                    _SECTIONS_SQL, ([section_id],),
                 ))
                 bare = f"{self.opinion_name} {self.full_date_parenthetical()} {mark}"
                 rendered = f"{bare} [1]"
@@ -5181,7 +5183,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 row = self.assert_answer_row(emitted, "complete")
                 self.assert_first_hit_report(row, footnotes_unnumbered=int(label is None))
 
-    def test_dissent_citation_names_only_a_row_typed_single_author(self) -> None:
+    def test_dissent_citation_uses_the_header_or_section_author_from_the_record(self) -> None:
         fixture = turn_fixture("rendered-citation.json")
         example = fixture["examples"]["named dissent with a pincite and persuasive badge"]
         facts, rendered = example["hit"], example["expected"]
@@ -5219,24 +5221,26 @@ class TurnEndpoint(TurnEndpointFixture):
         claim = f'The dissent says “{passage.removesuffix(".")}”'
         stream = sse(payload({"content": f"{claim} [SRC:{number}]."}, finish_reason="stop"))
 
-        named_label = "(Lee, J., dissenting)"
+        fixture_author = facts["section_author"]
+        named_label = f"({fixture_author}, J., dissenting)"
         unnamed_label = "(dissenting opinion)"
         sentinel = "Fictitiousauthorprivacy"
-        for typed_by, author, label in (
-            ("row", facts["section_author"], named_label),
-            ("line", facts["section_author"], unnamed_label),
-            ("row", None, unnamed_label),
-            ("row", "Rowan Finch", unnamed_label),
-            ("row", sentinel, f"({sentinel}, J., dissenting)"),
+        for typed_by, opinion_author, section_author, label in (
+            ("row", fixture_author, None, named_label),
+            ("line", sentinel, fixture_author, named_label),
+            ("line", fixture_author, None, unnamed_label),
+            ("line", fixture_author, "", unnamed_label),
+            ("row", None, None, unnamed_label),
+            ("row", "Rowan Finch", None, unnamed_label),
+            ("row", sentinel, None, f"({sentinel}, J., dissenting)"),
         ):
-            with self.subTest(typed_by=typed_by, author=author):
-                self.section_rows = [(section_id, None, typed_by)]
-                self.opinion_authors[doc_id] = author
+            with self.subTest(typed_by=typed_by, opinion_author=opinion_author, section_author=section_author):
+                self.section_rows = [(section_id, None, typed_by, section_author)]
+                self.opinion_authors[doc_id] = opinion_author
                 self.completions = [completion(FixtureStream(stream))]
+                author_values = tuple(value for value in (opinion_author, section_author) if value)
                 with patch.object(endpoint.chip, "build_chips", wraps=endpoint.chip.build_chips) as build_chips:
-                    response = self.request(
-                        settings=settings, payload=FULL_TURN, answer_values=(author,) if author else (),
-                    )
+                    response = self.request(settings=settings, payload=FULL_TURN, answer_values=author_values)
                 emitted = self.read_events(response)
 
                 row = self.assert_answer_row(emitted, "complete")
@@ -5255,7 +5259,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual(json.loads(row["gate_report"])["citations"]["pincite_hits"], [
                     {"number": number, "chunk_id": chunk_id, "pincites": {"pinned": 1}},
                 ])
-                if author:
+                for author in author_values:
                     self.assertNotIn(author, repr(build_chips.call_args.args[2]))
                     self.assertNotIn(author, repr(self.audit_row()))
                     self.assertNotIn(author, self.legal_request_messages()[-1]["content"])

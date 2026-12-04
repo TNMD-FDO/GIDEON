@@ -9,9 +9,19 @@ from dataclasses import dataclass, field
 from typing import Final, Literal
 from unicodedata import normalize
 
-from gideon.turn.citation import CitationHit, FailedTag, Piece, ResolvedTag, TextPiece
+from gideon.turn.citation import (
+    BARE_MARKER,
+    CitationHit,
+    FailedTag,
+    MarkerCut,
+    Piece,
+    ResolvedTag,
+    TextPiece,
+    TextRun,
+    remove_bare_markers,
+)
 
-QUOTE_RULE: Final = 1
+QUOTE_RULE: Final = 2
 # E51: a starting bound in canonical code points, read by the bracket_too_wide count.
 BRACKET_GAP_LIMIT: Final = 100
 
@@ -143,6 +153,12 @@ def _quotation_ranges(pieces: Sequence[Piece]) -> Iterator[tuple[int, int, bool]
     return quotation_ranges(opaque_sentence_text(pieces))
 
 
+def _cut_bare_markers(text: str) -> MarkerCut:
+    """Apply the renderer's marker cut to tag-free text."""
+
+    return remove_bare_markers(TextRun(text, tuple(match.span() for match in BARE_MARKER.finditer(text))))
+
+
 @dataclass(frozen=True, slots=True)
 class _Folded:
     text: str = field(repr=False)
@@ -227,7 +243,7 @@ def folded_quotation_pieces(pieces: Sequence[Piece], entry: QuotationEntry) -> t
         interior = text[start:entry.start]
     else:
         interior = text[entry.start + 1:entry.end if entry.reason == "unclosed" else entry.end - 1]
-    interior = interior.replace(_TAG_PLACEHOLDER, " ")
+    interior = _cut_bare_markers(interior.replace(_TAG_PLACEHOLDER, " ")).text
     for candidate in (interior, interior.replace("[", "").replace("]", "")):
         # Bracketed words alone still name the text a rewrite must not leave as prose.
         pattern = _pattern(candidate)
@@ -332,11 +348,28 @@ def _read_quote(
 
     def fold_span(hit: CitationHit) -> _Folded:
         assert hit.span is not None
-        if hit.number not in folded_spans:
-            folded_spans[hit.number] = _fold(hit.span.text)
-        return folded_spans[hit.number]
+        if hit.number in folded_spans:
+            return folded_spans[hit.number]
 
-    pattern = _pattern(sentence[start + 1:end - 1])
+        cut = _cut_bare_markers(hit.span.text)
+        folded = _fold(cut.text)
+        if cut.removed:
+            kept_offsets: list[int] = []
+            offset = 0
+            for segment in cut.segments:
+                if isinstance(segment, int):
+                    offset += segment
+                else:
+                    segment_end = offset + len(segment)
+                    kept_offsets.extend(range(offset, segment_end))
+                    offset = segment_end
+            # A folded token can span a cut, so map both of its kept endpoints.
+            origins = tuple((kept_offsets[first], kept_offsets[last - 1] + 1) for first, last in folded.origins)
+            folded = _Folded(folded.text, origins)
+        folded_spans[hit.number] = folded
+        return folded
+
+    pattern = _pattern(_cut_bare_markers(sentence[start + 1:end - 1]).text)
     reason: QuoteFailureReason = "not_in_passage"
     if all(map(_has_word, pattern.pieces)):
         for hit in hits.values():

@@ -1,4 +1,4 @@
-"""The ``research-qa@5`` definition over a Research turn.
+"""The ``research-qa@6`` definition over a Research turn.
 
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
@@ -47,7 +47,7 @@ carry the sentence, and the slice fails when the rule reads no case.
 
 A slice passes when at least one counted case ran, every counted case is
 free of problems, and every counted answer passes the rows defined by
-``answer-gates@3``. The zero-tolerance slices, lookup, unanswerable,
+``answer-gates@4``. The zero-tolerance slices, lookup, unanswerable,
 section attribution, treatment, and existence, also require every counted
 case to pass its category rule. Treatment reports its reached cases as the
 gated count, and existence the cases its scope rule read. The other
@@ -103,7 +103,7 @@ from gideon.host.report import Problem
 from gideon.turn.events import EndWord
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@5"
+DEFINITION_ID: Final[str] = "research-qa@6"
 RUN_KEY: Final[str] = "research-qa"
 # exempt: the depth named by recall@10 is a constant of the definition.
 RECALL_DEPTH_10: Final[int] = 10

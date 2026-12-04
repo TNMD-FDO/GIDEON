@@ -521,7 +521,7 @@
         {"start": 13, "end": 25, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null},
         {"start": 54, "end": 66, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
       ],
-      "passages": {"1": "The first lantern was blue.", "2": "999 F.3d 246 and two were listed"},
+      "passages": {"1": "The first lantern was blue.", "2": "999 F.3d 246 and were listed"},
       "expected": [
         {
           "sentence": "The first [SRC:1] “999 F.3d 246 and [2] were listed” [SRC:2], but 999 F.3d 246 was missing.",

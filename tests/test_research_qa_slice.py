@@ -2406,7 +2406,7 @@ class ExistingReports(unittest.TestCase):
                 self.assertEqual(result.gated_cases, 1 if name in (LOOKUP, UNANSWERABLE) else None)
                 self.assertEqual(result.report, "\n".join((
                     f"{name}: 1 counted, 1 tuning, no held-out list, 0 unsigned excluded, "
-                    f"definition research-qa@5, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
+                    f"definition research-qa@6, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
                     f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped",
                     "recall@10 1/1",
                     "recall@50 1/1",

@@ -67,7 +67,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 5)
+        self.assertEqual(citation.CITATION_FORMAT, 6)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -138,11 +138,33 @@ class RenderedCitation(unittest.TestCase):
             "unidentified section",
             "numbered footnote",
             "unnumbered footnote",
+            "bracket-labelled footnote",
+            "footnote with a bracketed symbol",
+            "footnote label with a stray bracket",
         ):
             with self.subTest(name=name):
                 parts = self.parts(name)
                 self.assertTrue(parts.section)
                 self.assertEqual(parts.bare, f"{parts.lead} {parts.section}")
+
+    def test_shown_footnote_label(self) -> None:
+        hit = self.hit("numbered footnote")
+        at_limit = "x" * citation.FOOTNOTE_LABEL_LIMIT
+        for stored, shown in (
+            ("[18]", "18"),
+            ("[*]", "*"),
+            ("18", "18"),
+            ("*", "*"),
+            ("[1", None),
+            ("1]", None),
+            ("[]", None),
+            ("[[2]]", None),
+            (at_limit + "x", None),
+            (f"[{at_limit}]", at_limit),
+            ("[ 18 ]", " 18 "),
+        ):
+            with self.subTest(stored=stored):
+                self.assertEqual(citation.shown_section_attribution(replace(hit, footnote_label=stored)), (shown, None))
 
     def test_named_full_and_short_parts(self) -> None:
         for name, separator in (("en banc with a pincite", ", "), ("short with a pincite", " at ")):
@@ -729,15 +751,19 @@ class ReleaseCitations(unittest.TestCase):
             self.footnote, number=3, chunk_id="fictitious-overlong",
             footnote_label="x" * (citation.FOOTNOTE_LABEL_LIMIT + 1),
         )
-        self.reader = citation.TagReader((numbered, overlong))
+        bracketed = replace(self.footnote, number=4, chunk_id="fictitious-bracketed", footnote_label="[18]")
+        stray = replace(self.footnote, number=5, chunk_id="fictitious-stray", footnote_label="[1")
+        self.reader = citation.TagReader((numbered, overlong, bracketed, stray))
         self.assertEqual(
-            self.release("[SRC:2][SRC:3]").inline(),
+            self.release("[SRC:2][SRC:3][SRC:4][SRC:5]").inline(),
             "Fictitious Harbor v. Beacon, 999 F.3d 42 (6th Cir. 2020) [fn 8] [persuasive] [unpublished] [2]; "
-            "Fictitious Harbor, 999 F.3d 42 [fn] [persuasive] [unpublished] [3]",
+            "Fictitious Harbor, 999 F.3d 42 [fn] [persuasive] [unpublished] [3]; "
+            "Fictitious Harbor, 999 F.3d 42 [fn 18] [persuasive] [unpublished] [4]; "
+            "Fictitious Harbor, 999 F.3d 42 [fn] [persuasive] [unpublished] [5]",
         )
         report = self.renderer.report(self.tags)
-        self.assertEqual(report.sections, {"footnote": 2})
-        self.assertEqual(report.footnotes_unnumbered, 1)
+        self.assertEqual(report.sections, {"footnote": 4})
+        self.assertEqual(report.footnotes_unnumbered, 2)
 
     def test_entry_limit_preserves_order_and_keeps_counting(self) -> None:
         limit = citation.TAG_ENTRY_LIMIT

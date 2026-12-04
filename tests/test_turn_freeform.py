@@ -306,6 +306,20 @@ class SourceCitationSpans(unittest.TestCase):
         self.assertEqual(records[4].values, frozenset())
         self.assertEqual(records[4].names, frozenset())
 
+    def test_record_facts_read_the_shown_footnote_label(self) -> None:
+        base = replace(
+            fictitious_hit(), case_name=None, court_form=None, decided_date=None,
+            section_type="footnote", footnote_label="[268]",
+        )
+        stray = replace(base, number=2, footnote_label="[313")
+        evidence = freeform.build_citation_evidence((), read_user_details(""), hits=((base, ()), (stray, ())))
+
+        records = evidence.detail_evidence.records
+        self.assertEqual(citation.shown_section_attribution(base), ("268", None))
+        self.assertEqual(records[1].values, {NumberValue(Decimal(268))})
+        self.assertEqual(citation.shown_section_attribution(stray), (None, None))
+        self.assertEqual(records[2].values, frozenset())
+
 
 try:
     importlib.import_module("eyecite")
