@@ -52,7 +52,7 @@ LegWord = Literal["dense", "lexical", "objects", "controlling"]
 ReasonWord = Literal["generation", "repository", "width", "listing"]
 RequestWord = Literal[
     "message", "message_id", "history", "kb_ids", "session_token", "stop_after", "evidence", "overrides", "generation",
-    "thinking_budget", "repair_thinking",
+    "thinking_budget", "repair_thinking", "analysis_repair",
     "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling",
     "rrf.k", "collapse", "boilerplate_weight", "query_plan",
     "rerank.stage1", "rerank.stage2", "stage2_depth", "rerank.semaphore", "rerank.timeout_s", "final_k",

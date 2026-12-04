@@ -11,11 +11,13 @@ from gideon.turn import frozen
 from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_config
 from gideon.turn.history import HISTORY_ROLES, HistoryEntry
 from gideon.turn.research import (
+    ANALYSIS_REPAIR,
     REPAIR_THINKING,
     THINKING_BUDGET,
     ThinkingArm,
     effective_research_config,
     thinking_arm,
+    valid_analysis_repair,
     valid_thinking_budget,
 )
 from gideon.turn.states import RequestWord, State, TurnFailure
@@ -165,7 +167,7 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
     """Validate the overrides and requested stage after caller admission."""
     overrides = dict(request.overrides or {})
     research_overrides: dict[RequestWord, object] = {
-        key: overrides.pop(key) for key in (THINKING_BUDGET, REPAIR_THINKING) if key in overrides
+        key: overrides.pop(key) for key in (THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR) if key in overrides
     }
     evidence = request.evidence
     if evidence is not _MISSING_EVIDENCE:
@@ -185,14 +187,24 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
         raise TurnFailure(State.INVALID_REQUEST, "evidence")
     if request.kb_ids:
         raise TurnFailure(State.KB_IDS_NOT_BUILT, "kb_ids")
+    analysis_repair = None
     thinking_overrides: dict[RequestWord, ThinkingArm] = {}
-    for key, budget in research_overrides.items():
-        if request.stop_after == "retrieve" or not valid_thinking_budget(budget):
+    for key, value in research_overrides.items():
+        if request.stop_after == "retrieve":
             raise TurnFailure(State.OVERRIDE_INVALID, key)
-        thinking_overrides[key] = budget
+        if key == ANALYSIS_REPAIR:
+            if not valid_analysis_repair(value):
+                raise TurnFailure(State.OVERRIDE_INVALID, key)
+            analysis_repair = value
+        elif valid_thinking_budget(value):
+            thinking_overrides[key] = value
+        else:
+            raise TurnFailure(State.OVERRIDE_INVALID, key)
     override = thinking_overrides.get(THINKING_BUDGET)
     return SettledTurn(
         config,
-        effective_research_config(override, repair_thinking=thinking_overrides.get(REPAIR_THINKING)),
+        effective_research_config(
+            override, repair_thinking=thinking_overrides.get(REPAIR_THINKING), analysis_repair=analysis_repair,
+        ),
         thinking_arm(override),
     )

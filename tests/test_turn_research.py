@@ -6,6 +6,7 @@ from types import MappingProxyType
 from gideon.turn.config import RETRIEVAL_CONFIG, config_hash
 from gideon.turn.research import (
     ADMITTED_VALUES,
+    ANALYSIS_REPAIR,
     REPAIR_THINKING,
     RESEARCH_CONFIG,
     THINKING_BUDGET,
@@ -13,6 +14,7 @@ from gideon.turn.research import (
     effective_research_config,
     thinking_arm,
     turn_hash,
+    valid_analysis_repair,
     valid_thinking_budget,
 )
 
@@ -24,6 +26,7 @@ class TurnResearch(unittest.TestCase):
         self.assertEqual(set(RESEARCH_CONFIG), {
             "tag_grammar", "release_unit", "repair_bound", "max_tokens", "evidence_order",
             "history_form", "analysis_marker", "chip_document", "nested_citations", "thinking_budget", "repair_thinking",
+            ANALYSIS_REPAIR,
         })
         self.assertIsInstance(RESEARCH_CONFIG, MappingProxyType)
         self.assertEqual(ADMITTED_VALUES.keys(), RESEARCH_CONFIG.keys())
@@ -32,7 +35,7 @@ class TurnResearch(unittest.TestCase):
             with self.subTest(key=key):
                 value = RESEARCH_CONFIG[key]
                 if callable(admitted):
-                    self.assertIn(key, {"max_tokens", THINKING_BUDGET, REPAIR_THINKING})
+                    self.assertIn(key, {"max_tokens", THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR})
                     self.assertTrue(admitted(value))
                 else:
                     self.assertEqual(admitted, (value,))
@@ -93,6 +96,18 @@ class TurnResearch(unittest.TestCase):
         self.assertEqual(thinking_arm(1), 1)
         self.assertEqual(thinking_arm("off"), "off")
 
+    def test_analysis_repair_ships_off_and_admits_only_off_and_on(self) -> None:
+        """Hold the research config and override to E57's two arms."""
+        self.assertEqual(RESEARCH_CONFIG[ANALYSIS_REPAIR], "off")
+        for arm in ("off", "on"):
+            with self.subTest(arm=arm):
+                self.assertTrue(valid_analysis_repair(arm))
+                self.assertIsNone(check_research_config({**RESEARCH_CONFIG, ANALYSIS_REPAIR: arm}))
+        for value in (True, False, None, "fixture-arm"):
+            with self.subTest(value=value):
+                self.assertFalse(valid_analysis_repair(value))
+                self.assertEqual(check_research_config({**RESEARCH_CONFIG, ANALYSIS_REPAIR: value}), ANALYSIS_REPAIR)
+
     def test_effective_research_config_applies_only_the_admitted_override(self) -> None:
         self.assertIs(effective_research_config(None), RESEARCH_CONFIG)
         for arm in (1, "off"):
@@ -104,6 +119,14 @@ class TurnResearch(unittest.TestCase):
         self.assertEqual(
             effective_research_config("off", repair_thinking=1),
             {**RESEARCH_CONFIG, THINKING_BUDGET: "off", REPAIR_THINKING: 1},
+        )
+
+    def test_effective_research_config_merges_analysis_repair_alone_and_with_thinking(self) -> None:
+        """Apply E57 independently of the two thinking overrides."""
+        self.assertEqual(effective_research_config(None, analysis_repair="on"), {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "on"})
+        self.assertEqual(
+            effective_research_config("off", repair_thinking=1, analysis_repair="on"),
+            {**RESEARCH_CONFIG, THINKING_BUDGET: "off", REPAIR_THINKING: 1, ANALYSIS_REPAIR: "on"},
         )
 
     def test_turn_hash_covers_both_artifacts_and_each_research_key(self) -> None:
@@ -133,6 +156,6 @@ class TurnResearch(unittest.TestCase):
             - {
                 "tag_grammar", "release_unit", "repair_bound", "max_tokens",
                 "history_form", "evidence_order", "chip_document", "analysis_marker", THINKING_BUDGET,
-                REPAIR_THINKING, "nested_citations",
+                REPAIR_THINKING, "nested_citations", ANALYSIS_REPAIR,
             },
         )

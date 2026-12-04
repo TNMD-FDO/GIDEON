@@ -9,6 +9,7 @@ A major release note carries a `## Breaking` section. When an upgrade crosses
 a major version, `gideon upgrade <tag>` prints that section before refusing
 to proceed without `--acknowledge-breaking`.
 
+- [v0.4.23](docs/release-notes/v0.4.23.md) — 2026-12-04 — more court decisions among a Legal answer's sources are named by a party's surname, as a brief writes them
 - [v0.4.22](docs/release-notes/v0.4.22.md) — 2026-12-03 — a dissent opened inside an opinion names its judge; footnote badges and quotations read as shown; Corpus board tables
 - [v0.4.21](docs/release-notes/v0.4.21.md) — 2026-12-03 — a Legal answer shows as source cards with a treatment panel, prints (en banc), and copies as clean text
 - [v0.4.20](docs/release-notes/v0.4.20.md) — 2026-12-03 — a number the model types in brackets leaves a Legal answer; testing measures research answers' citations

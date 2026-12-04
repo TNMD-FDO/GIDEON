@@ -134,6 +134,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "w3c.github.io",
     "westlaw.com",
     "whatwg.org",
+    "wustl.edu",
     "yaml.org",
 )
 # The export tree holds about five hundred files; a glob

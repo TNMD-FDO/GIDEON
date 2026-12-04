@@ -126,7 +126,12 @@ from gideon.turn.prompt import (
     stated_scope_line,
 )
 from gideon.turn.quotes import QUOTE_RULE
-from gideon.turn.research import REPAIR_THINKING, RESEARCH_CONFIG, turn_hash
+from gideon.turn.research import (
+    ANALYSIS_REPAIR,
+    REPAIR_THINKING,
+    RESEARCH_CONFIG,
+    turn_hash,
+)
 from gideon.turn.scope import SearchedCorpus, read_court_file
 from gideon.turn.states import RequestWord, State, TurnFailure
 from gideon.turn.tier import Jurisdiction, authority_tier
@@ -2969,14 +2974,14 @@ class TurnEndpoint(TurnEndpointFixture):
                 response = self.request(payload={**body, key: value})
                 self.assert_frozen_admission_refused(response, State.INVALID_REQUEST, "evidence")
 
-    def test_frozen_evidence_refuses_every_non_thinking_override(self) -> None:
+    def test_frozen_evidence_refuses_every_override_outside_the_allowed_keys(self) -> None:
         body = {**FULL_TURN, "evidence": frozen_evidence_fixture()}
-        thinking = {research.THINKING_BUDGET: "off", REPAIR_THINKING: "off"}
+        allowed = {research.THINKING_BUDGET: "off", REPAIR_THINKING: "off", ANALYSIS_REPAIR: "off"}
         overrides = {**RETRIEVAL_CONFIG, **RESEARCH_CONFIG, "fixture-unknown": True}
-        for key in overrides.keys() - thinking.keys():
+        for key in overrides.keys() - allowed.keys():
             with self.subTest(override=key):
                 value = overrides[key]
-                supplied = {**thinking, key: dict(value) if isinstance(value, Mapping) else value}
+                supplied = {**allowed, key: dict(value) if isinstance(value, Mapping) else value}
                 response = self.request(payload={**body, "overrides": supplied})
                 self.assert_frozen_admission_refused(response, State.OVERRIDE_NOT_ALLOWED, "overrides")
 
@@ -5402,6 +5407,29 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assert_refused(response, 400, "override_invalid", REPAIR_THINKING)
                 self.assert_no_turn_work()
 
+    def test_user_claim_cannot_override_analysis_repair(self) -> None:
+        """Refuse the override before checking the user's session or starting turn work."""
+        token = "fixture.session.analysis-repair"
+        body = {**FULL_TURN, "session_token": token, "overrides": {ANALYSIS_REPAIR: "on"}}
+        response = self.request(payload=body, eval_caller=False, private_values=(token,))
+        self.assert_refused(response, 403, "eval_only_field", "overrides")
+        self.assertEqual(self.frontend_requests, [])
+        self.audit_connect.assert_not_called()
+        self.assert_no_turn_work()
+
+    def test_invalid_analysis_repair_refusals_name_the_override_key(self) -> None:
+        """Refuse malformed analysis repair arms and either arm on a retrieve-only turn."""
+        private_arm = "Fictitious private analysis repair arm"
+        invalid = [{**FULL_TURN, "overrides": {ANALYSIS_REPAIR: value}} for value in (None, True, False, 1, private_arm)]
+        invalid.extend({**RETRIEVE, "overrides": {ANALYSIS_REPAIR: arm}} for arm in ("off", "on"))
+        for body in invalid:
+            with self.subTest(body=body):
+                response = self.request(payload=body, private_values=(private_arm,))
+                self.assert_refused(response, 400, "override_invalid", ANALYSIS_REPAIR)
+                self.assertEqual(self.frontend_requests, [])
+                self.audit_connect.assert_not_called()
+                self.assert_no_turn_work()
+
     def test_complete_and_truncated_answers_close_with_the_pinned_corpus_reach(self) -> None:
         labels = list(turn_fixture("courts.json")["lockfiles"])
         self.assertEqual(len(labels), 2)
@@ -5581,6 +5609,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "equivalence_list": details.EQUIVALENCE_LIST,
             "hold": {
                 "release_unit": RESEARCH_CONFIG["release_unit"],
+                ANALYSIS_REPAIR: RESEARCH_CONFIG[ANALYSIS_REPAIR],
                 "paragraphs_released": 1, "sentences_checked": 1, "source_claims": 1, "source_claims_shown": 1,
                 "kinds": {"source_claim": 1, "user_fact": 0, "analysis": 0},
                 "sentences": {"held": 0, "repaired": 0, "removed": 0},
@@ -6252,6 +6281,33 @@ class TurnEndpoint(TurnEndpointFixture):
                 (entry,) = report["hold"]["entries"]
                 self.assertEqual(entry["end"], "removed" if removed else "repaired")
 
+    def test_eval_analysis_repair_holds_a_break_and_records_the_rewrite(self) -> None:
+        """Send the repair phase before releasing an untagged answer held for an analysis-rule break."""
+        rewrite = f"{REPAIR_REWRITE}."
+        stream = FixtureStream(sse(payload({"content": UNSUPPORTED_CHARGE}, finish_reason="stop")))
+        self.completions = [completion(stream), repair_response(rewrite)]
+        overrides = {ANALYSIS_REPAIR: "on"}
+        emitted = self.read_events(self.request(
+            payload={**FULL_TURN, "overrides": overrides}, private_values=(UNSUPPORTED_CHARGE,), answer_values=(rewrite,),
+        ))
+
+        self.assertEqual(
+            [(kind, body) for kind, body in emitted if kind == "text" or body.get("stage") == "repair"],
+            [
+                ("phase", {"stage": "repair", "sent": 1, "line": REPAIR_ONE_LINE}),
+                ("text", {"text": rewrite, "sentences": [sentence_payload(rewrite)]}),
+            ],
+        )
+        self.assert_answer_close(emitted[-1][1], rewrite)
+        row = self.assert_answer_row(emitted, "complete")
+        self.assertEqual(row["source"], "eval")
+        self.assertEqual(json.loads(row["overrides"]), overrides)
+        report = json.loads(row["gate_report"])
+        self.assertEqual(report["hold"][ANALYSIS_REPAIR], "on")
+        self.assertEqual(report["hold"]["checks"], {
+            **expected_hold_checks(), "analysis_rule": {"held": 1, "repaired": 1, "removed": 0},
+        })
+
     def test_passing_rewrite_releases_the_whole_answer_when_nothing_was_shown(self) -> None:
         """A passing rewrite opens the latch and the released text includes the splice."""
 
@@ -6563,6 +6619,7 @@ class TurnEndpoint(TurnEndpointFixture):
         })
         self.assertEqual(report["hold"], {
             "release_unit": RESEARCH_CONFIG["release_unit"],
+            ANALYSIS_REPAIR: RESEARCH_CONFIG[ANALYSIS_REPAIR],
             "paragraphs_released": 0, "sentences_checked": 3, "source_claims": 2, "source_claims_shown": 0,
             "kinds": {"source_claim": 0, "user_fact": 0, "analysis": 0},
             "sentences": {"held": 2, "repaired": 0, "removed": 2},
@@ -7205,6 +7262,7 @@ class TurnEndpoint(TurnEndpointFixture):
             self.assertEqual((report["citations"]["full"], report["citations"]["short"]), (1, count - 1))
             self.assertEqual(report["hold"], {
                 "release_unit": RESEARCH_CONFIG["release_unit"],
+                ANALYSIS_REPAIR: RESEARCH_CONFIG[ANALYSIS_REPAIR],
                 "paragraphs_released": count, "sentences_checked": count + 1,
                 "source_claims": count + 1, "source_claims_shown": count,
                 "kinds": {"source_claim": count + 1, "user_fact": 0, "analysis": 0},

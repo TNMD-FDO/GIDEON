@@ -6,6 +6,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import fields
 
+from test_turn_frozen import frozen_evidence_fixture
+
 from gideon.turn.admission import (
     _GENERATION_NAME_LIMIT,
     _KB_IDS_LIMIT,
@@ -18,6 +20,7 @@ from gideon.turn.admission import (
 from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.history import HistoryEntry
 from gideon.turn.research import (
+    ANALYSIS_REPAIR,
     REPAIR_THINKING,
     RESEARCH_CONFIG,
     THINKING_BUDGET,
@@ -245,6 +248,42 @@ class Admission(unittest.TestCase):
                     settle(request, reranker=True)
                 error = refused.exception.to_body()["error"]
                 self.assertEqual((error["code"], error["param"]), ("override_invalid", REPAIR_THINKING))
+
+    def test_analysis_repair_changes_only_the_eval_turns_research_config_and_hash(self) -> None:
+        """Admit E57 for the eval identity beside retrieved or frozen evidence."""
+        for body in (MESSAGE, {**MESSAGE, "evidence": frozen_evidence_fixture()}):
+            with self.subTest(frozen="evidence" in body):
+                baseline = settle(read_evidence(_request(body)), reranker=True)
+                overrides = {ANALYSIS_REPAIR: "on"}
+                request = _request({**body, "overrides": overrides})
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                settled = settle(read_evidence(request), reranker=True)
+                self.assertEqual(request.overrides, overrides)
+                self.assertEqual(settled.thinking_arm, baseline.thinking_arm)
+                self.assertEqual(settled.retrieval_config, baseline.retrieval_config)
+                self.assertEqual(settled.research_config, {**baseline.research_config, **overrides})
+                self.assertNotEqual(
+                    turn_hash(settled.retrieval_config, settled.research_config),
+                    turn_hash(baseline.retrieval_config, baseline.research_config),
+                )
+
+    def test_user_claim_cannot_override_analysis_repair(self) -> None:
+        """Reserve E57's per-turn override for the eval identity."""
+        request = _request({**MESSAGE, "overrides": {ANALYSIS_REPAIR: "on"}})
+        with self.assert_refused("eval_only_field", "overrides"):
+            claim(request, ("reader@example.invalid",), IDENTITY)
+
+    def test_analysis_repair_refuses_malformed_values_and_retrieve_under_its_key(self) -> None:
+        """Name E57's key in an override refusal."""
+        for value, stop in ((None, None), (True, None), (1, None), ("fixture-arm", None), ("on", "retrieve")):
+            with self.subTest(value=value, stop=stop):
+                stage = {} if stop is None else {"stop_after": stop}
+                request = _request({**MESSAGE, **stage, "overrides": {ANALYSIS_REPAIR: value}})
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                with self.assertRaises(TurnFailure) as refused:
+                    settle(request, reranker=True)
+                error = refused.exception.to_body()["error"]
+                self.assertEqual((error["code"], error["param"]), ("override_invalid", ANALYSIS_REPAIR))
 
     def test_repr_has_no_fields_and_the_copy_has_no_token(self) -> None:
         token = "fixture.session.token"

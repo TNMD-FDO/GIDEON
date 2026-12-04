@@ -1,6 +1,6 @@
 """Vocabulary for reading party names from case captions.
 
-The lists were read from the live generation's own case captions.
+The lists were read from both sides of the live generation's case captions.
 """
 
 import re
@@ -104,13 +104,18 @@ ENTITY_WORDS: Final = frozenset((
     "orphans", "constr", "const", "elec", "dev", "svc", "svcs", "sav", "distrib", "bldg", "mach",
     "mut", "nat", "fin", "tel", "publ", "hosp", "educ", "sch", "cty", "twp", "assoc", "amer", "mun",
     "prop", "props", "ret", "grp", "hldgs", "pharm", "lab", "envtl", "mktg",
+    "cemetery", "honda", "chevrolet", "toyota", "oldsmobile", "buick", "cadillac", "nissan", "volkswagen",
+    "mazda", "subaru", "hyundai", "accessories", "fabrics", "library", "corrections", "correctional",
+    "facility", "gardens", "jewelers", "stables", "brands", "toys", "trucks", "imports", "aerospace",
+    "police", "memorial", "residences", "fireworks", "diamonds", "distributing", "photography", "etc",
+    "elsevier", "dupont", "charter", "list",
 ))
 
 # Company designators with periods and spaces removed.
 DESIGNATORS: Final = frozenset({
     "inc", "incorporated", "corp", "corporation", "co", "company", "llc", "llp", "lp", "ltd",
     "limited", "plc", "pc", "pllc", "na", "sa", "spa", "gmbh", "ag", "nv", "bv", "srl", "pty",
-    "psc", "apc",
+    "psc", "apc", "chartered", "chtd",
 })
 
 # Words that begin a description of the person named before the comma.
@@ -126,6 +131,19 @@ ROLE_WORDS: Final = frozenset({
 # Titles that mark the name after them as a person's name.
 TITLES: Final = frozenset({
     "dr", "mr", "mrs", "ms", "miss", "rev", "sir", "imam", "rabbi", "pastor",
+})
+
+# Spelled-out ranks and offices that can open a person's name.
+RANKS_AND_OFFICES: Final = frozenset({
+    "detective", "sergeant", "lieutenant", "captain", "corporal", "officer", "patrolman", "trooper",
+    "inspector", "honorable", "professor", "colonel", "chaplain", "nurse", "doctor",
+})
+
+# Abbreviated titles, which mark a person only when written with their period: without
+# it the same letters are another word (``Hon Yip``, ``Det Forenede Dampskibs Selskab``).
+DOTTED_TITLES: Final = frozenset({
+    "det", "sgt", "lt", "capt", "cpl", "ofc", "ptl", "tpr", "insp", "cmdr", "hon", "prof", "supt",
+    "maj", "col", "sen", "rep", "gov", "adm", "atty", "bro",
 })
 
 # Family names that appear before a given name.
@@ -152,7 +170,7 @@ FAMILY_BEFORE: Final = frozenset({
     "zuniga", "hurtado", "alvarado", "arias", "bautista", "bravo", "calderon", "camacho", "cano",
     "carrasco", "cordova", "correa", "davila", "duran", "enriquez", "franco", "fernandez", "galvan",
     "guerrero", "lara", "macias", "marin", "meza", "nava", "olvera", "pineda", "ponce", "robles",
-    "rocha", "rosario", "salinas", "serrano", "tovar", "varela", "villa", "zavala",
+    "rocha", "rosario", "salinas", "serrano", "tovar", "varela", "villa", "zavala", "ojeda",
 })
 
 # Family names whose bearers' middle names read as particles.
@@ -165,7 +183,7 @@ FAMILY_AFTER_MIDDLE: Final = frozenset({
 # Words that begin a descriptive party name.
 DESCRIPTIVE_FIRST: Final = frozenset({
     "good", "bad", "little", "big", "lone", "red", "yellow", "black", "white", "blue", "gray",
-    "grey", "standing", "sitting", "running", "spotted",
+    "grey", "standing", "sitting", "running", "spotted", "loud",
 })
 
 # Words that follow a surname as part of it.
@@ -290,6 +308,20 @@ GIVEN_NAMES: Final = frozenset({
     "wiley", "wilford", "wilfred", "will", "willard", "william", "willie", "willis", "wilma",
     "wilton", "winnie", "winston", "woodrow", "wyatt", "xavier", "yahya", "yolanda", "yousef",
     "zachary", "zane",
+    "adela", "adrienne", "agnes", "aleksander", "alexis", "amir", "angelina", "armond", "artis",
+    "ashraf", "aziz", "bahaa", "baljit", "beatriz", "becky", "bonita", "brittany", "brooke",
+    "buford", "candice", "catarina", "cathy", "cecile", "cecilia", "charley", "christa", "claire",
+    "cleve", "colleen", "collin", "conrado", "danielle", "darren", "darvin", "dave", "delmer",
+    "doreen", "doug", "earline", "eliseo", "elisha", "elton", "erin", "ethan", "ezekiel",
+    "ferdinand", "fermin", "francisca", "georgianna", "gina", "gonzalo", "grover", "gussie",
+    "gustavo", "hannah", "harriet", "hattie", "hilda", "hilma", "isiah", "jerald", "jess", "jill",
+    "jodi", "joni", "karim", "kayla", "krispen", "kristina", "lamarr", "laurence", "laverne",
+    "lazaro", "leander", "levon", "lindell", "lon", "lorene", "lorna", "lou", "luella", "luke",
+    "lynda", "madeline", "mae", "marcos", "marian", "marla", "marva", "maxie", "megan", "melinda",
+    "melody", "merle", "michele", "moussa", "nanette", "napoleon", "natalie", "natasha", "nell",
+    "nikki", "nikolay", "norm", "osman", "otha", "otie", "oumar", "pam", "patrice", "patti",
+    "pete", "ramona", "rebekah", "robbie", "robyn", "rochelle", "roxanne", "sebastian", "sergey",
+    "shari", "sheri", "syed", "tim", "traci", "vicky", "violet", "yusuf",
 })
 
 # First words of organization-shaped parties.

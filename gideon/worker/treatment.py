@@ -2,16 +2,18 @@
 
 import hashlib
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
 
 from gideon.worker.citations import NewCitation, SectionSpan
 
-PATTERN_SET_ID: Final = "treatment/patterns@3"
+PATTERN_SET_ID: Final = "treatment/patterns@4"
 # On: the shipped rules signal 284 of 285 edge-level predictions correctly
 # (precision 0.996) on the CaseHOLD overruling sentences, measured by
-# `python3 -m tools.treatment measure`; the switch needs 0.95.
+# `python3 -m tools.treatment measure`; the switch needs 0.95. Recording the
+# acting citation moved no detection rule, and the 2026-12-03 reading under
+# this id returned the same 284 of 285.
 SIGNAL_PATTERN: Final = True
 TREATMENT_SIGNALS: Final = (
     "overruled", "abrogated", "superseded", "reversed", "vacated", "disapproved",
@@ -66,6 +68,16 @@ _DIRECTION = re.compile(
     r"\s+(?:(?:in\s+part|on\s+other\s+grounds)\s+(?:by|in)|"
     r"by|in(?!\s+part\b))\b",
     re.IGNORECASE,
+)
+PASSIVE_AGENT: Final[re.Pattern[str]] = _DIRECTION
+# exempt: the comma form names an actor and never decides whether a signal fires.
+COMMA_DIRECTION: Final[re.Pattern[str]] = re.compile(
+    r"(?:\s+(?:in\s+part|on\s+other\s+grounds))?\s*,\s+",
+    re.IGNORECASE,
+)
+# exempt: starting non-case agent words, corrected by the batches.
+NON_CASE_AGENTS: Final[tuple[str, ...]] = (
+    "statute", "act", "rule", "rules", "amendment", "regulation", "regulations", "constitution", "legislation",
 )
 _ABBREVIATION_REACH: Final = max(len(item) for item in ABBREVIATIONS) + 1
 _BASE_FORMS = frozenset(("overrule", "abrogate", "supersede", "disapprove"))
@@ -150,6 +162,7 @@ class NewSignal:
     no_state_reason: str | None
     char_start: int
     char_end: int
+    actor_citation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +173,15 @@ class Occurrence:
     qualifier: str
     start: int
     end: int
+
+
+@dataclass(frozen=True, slots=True)
+class Agent:
+    """A sentence's treatment actor state and resolved citation coordinates."""
+
+    state: str
+    cluster: int | None = None
+    span: tuple[int, int] | None = None
 
 
 def parse_geography(value: object) -> Geography:
@@ -235,6 +257,50 @@ def sentence(
                 right = point + 1
                 break
     return left, right
+
+
+def direction_phrase(
+    sentence: str, verb_end: int, cites: Iterable[tuple[int, int, int | None]],
+) -> int | None:
+    """Find a by/in phrase or a comma form immediately followed by a case cite."""
+
+    phrase = PASSIVE_AGENT.match(sentence, verb_end)
+    if phrase is not None:
+        return phrase.end()
+    phrase = COMMA_DIRECTION.match(sentence, verb_end)
+    if phrase is not None and any(start == phrase.end() for start, _, _ in cites):
+        return phrase.end()
+    return None
+
+
+def reported_agent(
+    sentence: str, verb_end: int, cited_cluster: int,
+    cites: Iterable[tuple[int, int, int | None]], drawn: tuple[int, int],
+) -> Agent:
+    """Resolve a direction phrase's first following case citation as the actor."""
+
+    cites = tuple(cites)
+    if all((start, end) != drawn for start, end, _ in cites):
+        cites = (*cites, (*drawn, cited_cluster))
+    phrase = direction_phrase(sentence, verb_end, cites)
+    if phrase is None:
+        return Agent("performed")
+    following = min(
+        (cite for cite in cites if phrase <= cite[0] < len(sentence) and cite[1] <= len(sentence)),
+        key=lambda cite: cite[0], default=None,
+    )
+    if following is None:
+        return Agent("unresolved")
+    start, end, cluster = following
+    if (start, end) == drawn:
+        return Agent("actor-drawn")
+    gap = sentence[phrase:start]
+    if (
+        cluster is None or cluster == cited_cluster or ";" in gap
+        or any(word in NON_CASE_AGENTS for word in re.findall(r"\b\w+\b", gap.casefold()))
+    ):
+        return Agent("unresolved")
+    return Agent("reported", cluster, (start, end))
 
 
 def _procedural_object(fragment: str, before: list[re.Match[str]], verb_end: int) -> bool:
@@ -408,13 +474,32 @@ def signals(
                     reason = "unresolved"
                 else:
                     state = "negative" if binds(citing, cited) else "caution"
+            actor_citation_id = None
+            if row.to_cluster is not None:
+                fragment_cites = tuple(
+                    candidate for candidate in case_rows
+                    if first <= candidate.char_start < candidate.char_end <= last
+                )
+                triples = (
+                    (candidate.char_start - first, candidate.char_end - first, candidate.to_cluster)
+                    for candidate in fragment_cites
+                )
+                agent = reported_agent(
+                    fragment, occurrence.end, row.to_cluster, triples,
+                    (row.char_start - first, row.char_end - first),
+                )
+                if agent.state == "reported":
+                    actor_citation_id = next(
+                        candidate.citation_id for candidate in fragment_cites
+                        if (candidate.char_start - first, candidate.char_end - first) == agent.span
+                    )
             signal_id = hashlib.sha256(
                 f"{row.citation_id}\npattern\n{PATTERN_SET_ID}".encode()
             ).hexdigest()
             rows.append(NewSignal(
                 signal_id, row.citation_id, doc_id, "pattern", PATTERN_SET_ID,
                 occurrence.signal, occurrence.qualifier, standing, state, reason,
-                start, end,
+                start, end, actor_citation_id,
             ))
             break
     return tuple(rows)

@@ -78,10 +78,11 @@ PARTY_READINGS: Final = (
     "long", "family name first", "descriptive first word", "particle after two names", "second name",
     "no given name", "one word", "surname alone", "reduced", "suffix dropped",
     "reduced, a title first", "reduced, the United States opposite", "first named, alias",
-    "first named, inverted", "first named, comma", "first named, and",
+    "first named, inverted", "first named, comma", "first named, and", "first named, docket numbers",
+    "first named, lost commas", "first named, ampersand",
 )
 _PARTICLE_WORDS: Final = frozenset(word for particle in partynames.PARTICLES for word in particle)
-_SPLITTABLE: Final = frozenset({"alias", "mark or digit", "comma", "connective"})
+_SPLITTABLE: Final = frozenset({"alias", "mark or digit", "comma", "connective", "ampersand"})
 _EDGE: Final = ".,;:()[]'\"’“”"
 _INITIAL: Final = re.compile(r"(?:[A-Z]\.){1,3}")
 _CONTRACTION: Final = re.compile(r"^[^\W\d_]{2,}['’][a-z]{1,3}\.?$")
@@ -94,6 +95,12 @@ _ALIAS_SPLIT: Final = re.compile(
     r"(?:,\s*|\s+)(?:a/k/a|aka|d/b/a|dba|f/k/a|fka|n/k/a|nka|also known as|alias)(?=[\s,]|$)",
     re.IGNORECASE,
 )
+# Parenthesized docket numbers can close a party in a consolidated caption.
+_DOCKETS: Final = re.compile(
+    r"\(\s*(?:Nos?\.?\s*)?\d{2}-\d{2,5}(?:\s*[/,;&]\s*(?:\d{2}-)?\d{2,5})*\s*\)", re.IGNORECASE,
+)
+# A generational suffix can stand inside a run of names as a word of its own.
+_SUFFIX_WORD: Final = re.compile(r"(?:Jr\.?|Sr\.?|II|III|IV),?", re.IGNORECASE)
 _INVERTED: Final = re.compile(r"([^()]+?)\s*\(([^()]*)\)")
 _SUFFIX_NEXT: Final = re.compile(r"\s*(?:Jr\.?|Sr\.?|II|III|IV)\s*(?:,|$)", re.IGNORECASE)
 _AND_SPLIT: Final = re.compile(r"\s+(?:and|et)\s+", re.IGNORECASE)
@@ -239,16 +246,39 @@ def short_name(name: str) -> str:
 def read_party(party: str, united_states: bool) -> tuple[str, str]:
     """Return the party as shown in a source name and the reason for that reading."""
 
+    return _read_party(party, united_states, stripped=False)
+
+
+def _read_party(party: str, united_states: bool, *, stripped: bool) -> tuple[str, str]:
     kept, evidence = _guard(party, united_states)
     if kept is None:
         return _reduce(party, evidence)
-    if kept in _SPLITTABLE and (found := _first_named(party)) is not None:
-        head, kind = found
+    docket = _DOCKETS.search(party) if not stripped else None
+    if docket is not None and kept in {"ampersand", "alias", "mark or digit"}:
+        # The first docket number closes the first-named party, which is read by itself.
+        first = party[:docket.start()].strip(" ,")
+        if first:
+            shown, why = _read_party(first, united_states, stripped=True)
+            if why.startswith(("reduced", "first named", "suffix dropped")) or why in {"one word", "surname alone"}:
+                return shown, "first named, docket numbers"
+    if kept in _SPLITTABLE and (found := _first_named(party, kept == "ampersand")) is not None:
+        head, kind, after = found
         head_kept, _ = _guard(head, united_states)
         if head_kept is None:
             result, why = _reduce(head, "reduced")
-            if kind != "and" or why in {"reduced", "suffix dropped"}:
+            if kept == "ampersand":
+                if why in {"reduced", "suffix dropped"} or len(head.split()) == 1:
+                    return result, "first named, ampersand"
+            elif kind != "and" or why in {"reduced", "suffix dropped"}:
                 return result, f"first named, {kind}"
+        elif head_kept in {"long", "second name"}:
+            person = _leading_person(head, after if kind == "comma" else None, united_states)
+            if person is not None:
+                return _reduce(person, "reduced")[0], "first named, lost commas"
+    if kept in {"long", "second name"}:
+        person = _leading_person(partynames.SUFFIX.sub("", party), None, united_states)
+        if person is not None:
+            return _reduce(person, "reduced")[0], "first named, lost commas"
     return party, kept
 
 
@@ -262,6 +292,23 @@ def source_party(case_name: str) -> str:
 
 def _fold(word: str) -> str:
     return word.casefold().strip(_EDGE)
+
+
+def _title(word: str) -> bool:
+    fold = _fold(word)
+    if fold in partynames.TITLES:
+        return True
+    return fold in partynames.RANKS_AND_OFFICES or (fold in partynames.DOTTED_TITLES and word.endswith("."))
+
+
+def _given(fold: str) -> bool:
+    return fold in partynames.GIVEN_NAMES
+
+
+def _starts(word: str) -> bool:
+    """Say whether a given name, initial, or title can open a person's name."""
+
+    return _given(_fold(word)) or bool(_INITIAL.fullmatch(word)) or _title(word)
 
 
 def _spaced_designator(words: list[str]) -> bool:
@@ -280,10 +327,10 @@ def _spaced_designator(words: list[str]) -> bool:
     return False
 
 
-def _first_named(party: str) -> tuple[str, str] | None:
-    """Return the first-named party's text and the split's kind, or None."""
+def _first_named(party: str, ampersand: bool) -> tuple[str, str, list[str]] | None:
+    """Return the first-named party's text, the split's kind, and the words after it, or None."""
 
-    if "&" in party or any(mark.isdigit() for mark in party):
+    if ("&" in party and not ampersand) or any(mark.isdigit() for mark in party):
         return None
     found = _ALIAS_SPLIT.search(party)
     if found is not None:
@@ -309,11 +356,37 @@ def _first_named(party: str) -> tuple[str, str] | None:
         return None
     if kind == "and" and any(_fold(word) in partynames.ENTITY_WORDS for word in after):
         return None
-    if kind == "comma" and len(partynames.SUFFIX.sub("", head).split()) == 1:
-        first = after[0] if after else ""
-        if not (first[:1].islower() or _fold(first) in partynames.ROLE_WORDS or _fold(first) in partynames.GIVEN_NAMES):
+    first = after[0] if after else ""
+    fold = _fold(first)
+    single = len(partynames.SUFFIX.sub("", head).split()) == 1
+    if "&" in party:
+        # A comma must separate the first name from the ampersand list. One word
+        # needs a role word after it. Several words can also precede a description or another name.
+        if kind != "comma" or "&" in head:
             return None
-    return head, kind
+        if single and fold not in partynames.ROLE_WORDS:
+            return None
+        if not single and not (
+            first[:1].islower() or fold in partynames.ROLE_WORDS or _starts(first)
+        ):
+            return None
+    elif kind == "comma" and single and not (first[:1].islower() or fold in partynames.ROLE_WORDS or _given(fold)):
+        return None
+    return head, kind, after
+
+
+def _after_title(party: str, words: list[str], united_states: bool) -> bool:
+    """Say whether the words after a title are one person's name."""
+
+    rest = words[1:]
+    if len(rest) > partynames.HEAD_LIMIT or any(
+        _title(word) or _fold(word) in partynames.ROLE_WORDS for word in rest
+    ):
+        return False
+    if len(rest) == 1:
+        return not _given(_fold(rest[0]))
+    kept, _ = _guard(party.split(None, 1)[1], united_states)
+    return kept is None or (kept == "no given name" and len(rest) == 2)
 
 
 def _guard(party: str, united_states: bool) -> tuple[str | None, str]:
@@ -350,6 +423,8 @@ def _guard(party: str, united_states: bool) -> tuple[str | None, str]:
         return "contraction or possessive", ""
     if len(words) > 1 and (words[-1].endswith(".") or len(words[-1].strip(_EDGE)) < 2):
         return "abbreviated last word", ""
+    if len(words) > 1 and _title(words[0]) and _after_title(party, words, united_states):
+        return None, "reduced, a title first"
     take = _particle(words)
     head = words[:-take]
     if len(head) > partynames.HEAD_LIMIT:
@@ -368,12 +443,15 @@ def _guard(party: str, united_states: bool) -> tuple[str | None, str]:
     if not head:
         return None, "reduced"
     named = [
-        fold in partynames.GIVEN_NAMES or bool(_INITIAL.fullmatch(word))
+        _given(fold) or bool(_INITIAL.fullmatch(word))
         for word, fold in zip(head, folds, strict=False)
     ]
     if len(head) > 2 and folds[0] in _PARTICLE_WORDS and named[1]:
         named[0] = True
     if len(head) == partynames.HEAD_LIMIT and not named[1]:
+        return "second name", ""
+    if len(head) == partynames.HEAD_LIMIT and all(_given(fold) for fold in folds[:len(head)]):
+        # Three given names before the last word may be two people since a given name can be a surname.
         return "second name", ""
     if named[0] or bare != party or (
         len(head) < partynames.HEAD_LIMIT and any(_INITIAL.fullmatch(word) for word in head)
@@ -384,6 +462,58 @@ def _guard(party: str, united_states: bool) -> tuple[str | None, str]:
     if united_states and folds[0] not in partynames.ORGANIZATION_FIRST:
         return None, "reduced, the United States opposite"
     return "no given name", ""
+
+
+def _leading_person(head: str, tail: list[str] | None, united_states: bool) -> str | None:
+    """Return the first person of a run of names written without commas, or None.
+
+    A title, given names or initials, and a surname with its particle can make one name.
+    The next word must open another name. A four-word run needs additional evidence,
+    such as a recurring surname, a marked initial or title, or a further person after the comma.
+    """
+
+    words = head.split()
+    count = len(words)
+    titled = 1 if _title(words[0]) else 0
+    run = 0
+    while titled + run < count and run <= partynames.HEAD_LIMIT - 1 and (
+        _given(_fold(words[titled + run])) or _INITIAL.fullmatch(words[titled + run])
+    ):
+        run += 1
+    if count == 4 and run and not titled and _fold(words[1]) == _fold(words[3]) and _starts(words[2]):
+        # A repeated surname in the second and fourth positions identifies two people.
+        person = " ".join(words[:2])
+        return person if _guard(person, united_states)[0] is None else None
+    if count < 4 or run > partynames.HEAD_LIMIT - 1 or not (titled or run):
+        return None
+    end = titled + run + 1
+    for particle in partynames.PARTICLES:
+        size = len(particle)
+        if tuple(word.casefold() for word in words[end - 1:end - 1 + size]) == particle:
+            end += size
+            break
+    start = end + 1 if end < count and _SUFFIX_WORD.fullmatch(words[end]) else end
+    if start > count - 2:
+        return None
+    opener = words[start]
+    # A lone initial opens a second person only after a first person written with an initial.
+    initial = _INITIAL.fullmatch(opener)
+    plain = bool(initial) and len(opener) == 2 and not _INITIAL.fullmatch(words[titled])
+    # After an initial and a given name, the next word may be the second person's given name.
+    doubtful = bool(initial) and run == 2 and not _INITIAL.fullmatch(words[titled + 1])
+    marked = (bool(initial) and not plain and not doubtful) or _title(opener)
+    if not (marked or _given(_fold(opener))) or (not run and _INITIAL.fullmatch(opener)):
+        return None
+    later = {_fold(word) for word in words[start + 1:]}
+    if not marked and _fold(opener) in later:
+        return None
+    further = tail is not None and bool(tail) and (
+        _starts(tail[0]) or (len(tail) > 1 and bool(_SUFFIX_WORD.fullmatch(tail[0])) and _starts(tail[1]))
+    )
+    if not (_fold(words[end - 1]) in later or marked or count > partynames.HEAD_LIMIT + 1 or further):
+        return None
+    person = " ".join(words[:end])
+    return person if _guard(person, united_states)[0] is None else None
 
 
 def _particle(words: list[str]) -> int:

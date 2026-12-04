@@ -59,7 +59,13 @@ from gideon.turn.quotes import (
     read_quotations,
     tag_runs,
 )
-from gideon.turn.research import RESEARCH_CONFIG
+from gideon.turn.research import (
+    ANALYSIS_REPAIR,
+    ANALYSIS_REPAIR_ARMS,
+    RESEARCH_CONFIG,
+    AnalysisRepairArm,
+    valid_analysis_repair,
+)
 
 SENTENCE_RULE: Final = 3
 # exempt: bounds the row's held-sentence entries.
@@ -542,6 +548,7 @@ def _case_names(evidence: Evidence) -> tuple[str, ...]:
 
 def _classify_line(
     atoms: list[_Atom], paragraph: int, first_sentence: int, evidence: Evidence, quote_open: bool,
+    *, analysis_repair: bool = False,
 ) -> Iterator[CheckedSentence]:
     start = 0
     sentences = []
@@ -562,21 +569,24 @@ def _classify_line(
             sentence = replace(
                 sentence, details=_read_details(sentence, reading, evidence.citation_evidence, case_names, quote_open),
             )
-        yield _check_sentence(sentence, evidence, quote_open, classification, reading)
+        yield _check_sentence(
+            sentence, evidence, quote_open, classification, reading, analysis_repair=analysis_repair,
+        )
         quote_open = classification.quote_open
 
 
 def _check_sentence(
     sentence: Sentence, evidence: Evidence, quote_start: bool, classification: Classification,
-    reading: freeform.SentenceReading,
+    reading: freeform.SentenceReading, *, analysis_repair: bool = False,
 ) -> CheckedSentence:
     failures: dict[str, tuple[CheckFailure, ...]] = {}
     failure_end: CheckEnd | None = None
     for check in CHECKS:
         if failed := check.run(sentence, evidence, classification, reading):
             failures[check.id] = failed
-            if failure_end is None or check.end == "repair":
-                failure_end = check.end
+            end = "repair" if analysis_repair and check.id == "analysis_rule" else check.end
+            if failure_end is None or end == "repair":
+                failure_end = end
     tallies = {
         check.id: MappingProxyType(dict(check.tally(sentence, evidence, reading)))
         for check in CHECKS if check.tally is not None
@@ -588,7 +598,7 @@ def _check_sentence(
 
 
 def _classify_rewrite(
-    pieces: Sequence[Piece], evidence: Evidence, quote_open: bool,
+    pieces: Sequence[Piece], evidence: Evidence, quote_open: bool, *, analysis_repair: bool = False,
 ) -> Iterator[CheckedSentence]:
     paragraph, number = 1, 1
     leading: list[_Atom] = []
@@ -603,7 +613,7 @@ def _classify_rewrite(
             quote_open = False
         # Keep blank lines in the splice while classifying only its sentences.
         atoms, leading = leading + atoms, []
-        for checked in _classify_line(atoms, paragraph, number, evidence, quote_open):
+        for checked in _classify_line(atoms, paragraph, number, evidence, quote_open, analysis_repair=analysis_repair):
             yield checked
             quote_open = checked.quote_end
             number += 1
@@ -647,6 +657,7 @@ class HoldReport:
     detail_rule: int = field(default=details.DETAIL_RULE, kw_only=True)
     equivalence_list: int = field(default=details.EQUIVALENCE_LIST, kw_only=True)
     release_unit: Literal["paragraph"]
+    analysis_repair: AnalysisRepairArm = field(default=ANALYSIS_REPAIR_ARMS[0], kw_only=True)
     paragraphs_released: int
     sentences_checked: int
     source_claims: int
@@ -661,8 +672,11 @@ class HoldReport:
 
 
 class _Progress:
-    def __init__(self, release_unit: Literal["paragraph"], hits: Mapping[int, CitationHit]) -> None:
+    def __init__(
+        self, release_unit: Literal["paragraph"], hits: Mapping[int, CitationHit], *, analysis_repair: AnalysisRepairArm,
+    ) -> None:
         self.release_unit = release_unit
+        self.analysis_repair = analysis_repair
         self.renderer = CitationRenderer()
         self.tags = TagTally({number: hit.chunk_id for number, hit in hits.items()})
         self.paragraphs = 0
@@ -732,6 +746,7 @@ class _Progress:
                 for check in CHECKS
             }),
             tuple(self.entries), self.entries_truncated, self.renderer.report(self.tags),
+            analysis_repair=self.analysis_repair,
             sentences=CheckCounts(self.held_sentences, self.repaired_sentences, self.removed_sentences),
             tallies=MappingProxyType({
                 check.id: MappingProxyType({word: self.tallies[check.id][word] for word in check.tally_words})
@@ -957,10 +972,14 @@ class ParagraphHold[RefusalToken]:
             raise ValueError("unsupported analysis_marker")
         if config.get("nested_citations") != "strict":
             raise ValueError("unsupported nested_citations")
+        analysis_repair = config.get(ANALYSIS_REPAIR)
+        if not valid_analysis_repair(analysis_repair):
+            raise ValueError("unsupported analysis_repair")
+        self._analysis_repair = analysis_repair == ANALYSIS_REPAIR_ARMS[1]
         self._evidence = Evidence(
             MappingProxyType({hit.number: hit for hit in hits}), citation_evidence, finder,
         )
-        self._delivery = _Progress("paragraph", self._evidence.hits)
+        self._delivery = _Progress("paragraph", self._evidence.hits, analysis_repair=analysis_repair)
         self._lines = _LineReader()
         self._leading = ""
         self._quote_open = False
@@ -986,12 +1005,22 @@ class ParagraphHold[RefusalToken]:
 
     @property
     def repairable_sentences(self) -> tuple[CheckedSentence, ...]:
-        """Return the held sentences a rewrite could replace, in model order.
+        """Return other held sentences first, then analysis-rule breaks, each in model order.
 
+        A sentence failing only the analysis rule takes a slot only if the other held sentences leave one.
         A sentence holding part of a citation the sentence rule cut is only removed, so it takes no repair slot.
         """
 
-        return tuple(held for held in self._held.values() if not held.reading.cut_citation)
+        other_holds: list[CheckedSentence] = []
+        breaks: list[CheckedSentence] = []
+        for held in self._held.values():
+            if held.reading.cut_citation:
+                continue
+            if held.failures.keys() == {"analysis_rule"}:
+                breaks.append(held)
+            else:
+                other_holds.append(held)
+        return (*other_holds, *breaks)
 
     @property
     def report(self) -> HoldReport:
@@ -1068,7 +1097,7 @@ class ParagraphHold[RefusalToken]:
         if held.reading.cut_citation:
             return None
         sentences = []
-        for checked in _classify_rewrite(pieces, self._evidence, held.quote_start):
+        for checked in _classify_rewrite(pieces, self._evidence, held.quote_start, analysis_repair=self._analysis_repair):
             if checked.failures:
                 return None
             sentences.append(checked)
@@ -1100,7 +1129,10 @@ class ParagraphHold[RefusalToken]:
                 checked.sentence.pieces, quote_open, self._evidence.citation_evidence.user_details, case_names,
                 reading=checked.reading,
             )
-            again = _check_sentence(checked.sentence, self._evidence, quote_open, classification, checked.reading)
+            again = _check_sentence(
+                checked.sentence, self._evidence, quote_open, classification, checked.reading,
+                analysis_repair=self._analysis_repair,
+            )
             if (again.kind, dict(again.failures), again.failure_end, again.quote_end, again.quote_mark) != (
                 checked.kind, dict(checked.failures), checked.failure_end, checked.quote_end, checked.quote_mark,
             ):
@@ -1147,7 +1179,9 @@ class ParagraphHold[RefusalToken]:
             if self.refusal is not None:
                 return None
 
-        progress = _Progress(self._delivery.release_unit, self._evidence.hits)
+        progress = _Progress(
+            self._delivery.release_unit, self._evidence.hits, analysis_repair=self._delivery.analysis_repair,
+        )
         paragraphs: list[_Rendered] = []
         releases: list[Release] = []
         for paragraph in self._paragraphs:
@@ -1203,7 +1237,9 @@ class ParagraphHold[RefusalToken]:
         # In an untagged sentence the kind rule reads an exact object or caption, under its citation and case reasons.
         return any(
             check in ("free_citation", "nested_citation", "details") or failure.reason in ("citation", "case")
-            for checked in _classify_rewrite(pieces, self._evidence, segment[0].quote_start)
+            for checked in _classify_rewrite(
+                pieces, self._evidence, segment[0].quote_start, analysis_repair=self._analysis_repair,
+            )
             for check, failures in checked.failures.items()
             for failure in failures
         )
@@ -1219,7 +1255,9 @@ class ParagraphHold[RefusalToken]:
         self._quote_open = False
         self._held.clear()
         self._checked_rewrites.clear()
-        progress = _Progress(self._delivery.release_unit, self._evidence.hits)
+        progress = _Progress(
+            self._delivery.release_unit, self._evidence.hits, analysis_repair=self._delivery.analysis_repair,
+        )
         prefix = _joined(self._render(paragraph, progress, ends={}) for paragraph in self._paragraphs)
         displayed_refusal = separator + refusal if has_shown_content(prefix) else refusal
         return HoldResult(
@@ -1251,6 +1289,7 @@ class ParagraphHold[RefusalToken]:
         self._lines_read += 1
         for checked in _classify_line(
             atoms, len(self._paragraphs) + 1, len(self._draft) + 1, self._evidence, self._quote_open,
+            analysis_repair=self._analysis_repair,
         ):
             checked = replace(checked, line=self._lines_read)
             self._quote_open = checked.quote_end

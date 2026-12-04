@@ -635,19 +635,25 @@ class WorkerCaselaw(unittest.TestCase):
         self.record.events.clear()
         return rows
 
-    def _stage_two_pipelines(self) -> tuple[str, str]:
+    def _stage_two_pipelines(
+        self, *, opinion: dict[str, str] | None = None,
+        clusters: list[dict[str, str]] | None = None,
+        citations: list[dict[str, str]] | None = None,
+    ) -> tuple[str, str]:
         current = caselaw.PIPELINES[self.pipeline]
         other = replace(current, version="1000.0.0")
         registry = patch.object(caselaw, "PIPELINES", {**caselaw.PIPELINES, other.version: other})
         registry.start()
         self.addCleanup(registry.stop)
-        self.stage(opinions=[_opinion(
-            "1", "100", type="020lead", xml_harvard=(
-                '<opinion><p><page-number>*8</page-number>'
-                'We overruled 1 Example 2<footnotemark>1</footnotemark>.</p>'
-                '<footnote label="1"><p>Fictitious note.</p></footnote></opinion>'
-            ),
-        )])
+        if opinion is None:
+            opinion = _opinion(
+                "1", "100", type="020lead", xml_harvard=(
+                    '<opinion><p><page-number>*8</page-number>'
+                    'We overruled 1 Example 2<footnotemark>1</footnotemark>.</p>'
+                    '<footnote label="1"><p>Fictitious note.</p></footnote></opinion>'
+                ),
+            )
+        self.stage(opinions=[opinion], clusters=clusters, citations=citations)
         return current.version, other.version
 
     def test_two_pipeline_walks_are_whole_isolated_and_have_distinct_ids(self) -> None:
@@ -745,9 +751,27 @@ class WorkerCaselaw(unittest.TestCase):
     def test_new_pattern_set_covers_both_versions_and_replay_inserts_no_signals(self) -> None:
         """Treatment completion belongs to both a set and a pipeline."""
 
-        versions = self._stage_two_pipelines()
+        actor_reporter_cite = "3 Example 4"
+        versions = self._stage_two_pipelines(
+            opinion=_opinion("1", "100", type="020lead", plain_text=(
+                f"Fictitious Quillwhistle, 1 Example 2 was overruled by Imaginary Moonquill, {actor_reporter_cite}."
+            )),
+            clusters=[_cluster(), _cluster(id="101", case_name="Imaginary Moonquill")],
+            citations=[
+                {"id": "1", "cluster_id": "100", "volume": "1", "reporter": "Example", "page": "2"},
+                {"id": "2", "cluster_id": "101", "volume": "3", "reporter": "Example", "page": "4"},
+            ],
+        )
+
+        def find(text: str) -> tuple[FoundCitation, ...]:
+            start = text.index(actor_reporter_cite)
+            return (*_walk_citations(text), FoundCitation(
+                start, start + len(actor_reporter_cite), "full", "case", 1,
+                "3", "Example", "4", actor_reporter_cite, None,
+            ))
+
         for version in versions:
-            self.run_ingest(pipeline_version=version, find=_walk_citations)
+            self.run_ingest(pipeline_version=version, find=find)
         row = self.record.rows[1]
         original_signals = dict(row.signals)
         self.assertTrue(all(original_signals.values()))
@@ -767,9 +791,11 @@ class WorkerCaselaw(unittest.TestCase):
                     self.assertEqual(row.treated_pipeline, version)
                     self.assertEqual(row.treatment_pattern_set, new_set)
                     self.assertEqual(row.signals[version][:-1], original_signals[version])
-                    self.assertEqual(row.signals[version][-1].pattern_set, new_set)
-                    self.assertEqual(row.signals[version][-1].citation_id,
-                                     row.citations[version][0].citation_id)
+                    signal = row.signals[version][-1]
+                    cited, acting = row.citations[version]
+                    self.assertEqual(signal.pattern_set, new_set)
+                    self.assertEqual(signal.citation_id, cited.citation_id)
+                    self.assertEqual(signal.actor_citation_id, acting.citation_id)
             before_replay = dict(row.signals)
             self.assertFalse(self.record.present(
                 self.source, self.snapshot_date, self.court, versions[0],
@@ -2473,6 +2499,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
         )
         backfilled_signal = replace(
             signal, signal_id="4" * 64, citation_id=backfilled_citation.citation_id,
+            actor_citation_id=citation.citation_id,
         )
         chunk = chunker.NewChunk(
             "5" * 64, document.doc_id, version, 0,
@@ -2569,7 +2596,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
                 signal.signal_id, signal.citation_id, document.doc_id, version,
                 signal.signal_source, signal.pattern_set, signal.treatment_signal,
                 signal.qualifier, signal.effective_section, signal.state,
-                signal.no_state_reason, signal.char_start, signal.char_end, now,
+                signal.no_state_reason, signal.char_start, signal.char_end, now, None,
             )),
             (caselaw.CHUNK_SQL, (
                 chunk.chunk_id, document.doc_id, chunk.pipeline, chunk.ordinal,
@@ -2600,7 +2627,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
                 backfilled_signal.pattern_set, backfilled_signal.treatment_signal,
                 backfilled_signal.qualifier, backfilled_signal.effective_section,
                 backfilled_signal.state, backfilled_signal.no_state_reason,
-                backfilled_signal.char_start, backfilled_signal.char_end, now,
+                backfilled_signal.char_start, backfilled_signal.char_end, now, citation.citation_id,
             )),
             (caselaw.CHUNK_SQL, (
                 backfilled_chunk.chunk_id, document.doc_id, backfilled_chunk.pipeline,
@@ -2637,7 +2664,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
                 backfilled_signal.pattern_set, backfilled_signal.treatment_signal,
                 backfilled_signal.qualifier, backfilled_signal.effective_section,
                 backfilled_signal.state, backfilled_signal.no_state_reason,
-                backfilled_signal.char_start, backfilled_signal.char_end, now,
+                backfilled_signal.char_start, backfilled_signal.char_end, now, citation.citation_id,
             )),
             (caselaw.MARK_TREATED_SQL, (treatment.PATTERN_SET_ID, now, version, document.doc_id)),
             (caselaw.CHUNK_SQL, (
@@ -2675,6 +2702,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
             self.assertIn("treated_pipeline = %s", statement)
         self.assertIn("ON CONFLICT (citation_id, signal_source, pattern_set) DO NOTHING",
                       caselaw.SIGNAL_SQL)
+        self.assertIn("found_at, actor_citation_id) VALUES (", caselaw.SIGNAL_SQL)
         for statement, position in (
             (caselaw.SECTION_SQL, 2), (caselaw.ANCHOR_SQL, 2), (caselaw.CITATION_SQL, 2),
             (caselaw.SIGNAL_SQL, 3), (caselaw.CHUNK_SQL, 2),

@@ -25,7 +25,7 @@ from gideon.turn.answer import _sentence_payloads
 from gideon.turn.history import USER_ROLE, HistoryEntry
 from gideon.turn.objects import CitationReading
 from gideon.turn.prompt import repair_messages
-from gideon.turn.research import RESEARCH_CONFIG
+from gideon.turn.research import ANALYSIS_REPAIR, RESEARCH_CONFIG
 
 FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "sentence-rule.json"
 TREATMENT = citation.RiskSignal("negative", "pattern", "overruled", "in_part", "Fictitious Lantern v. Quay", None, None)
@@ -129,9 +129,9 @@ class DetailHold(unittest.TestCase):
 
         def capture(
             sentence: hold.Sentence, evidence: hold.Evidence, quote_start: bool, classification: kinds.Classification,
-            reading: freeform.SentenceReading,
+            reading: freeform.SentenceReading, *, analysis_repair: bool = False,
         ) -> hold.CheckedSentence:
-            item = check_sentence(sentence, evidence, quote_start, classification, reading)
+            item = check_sentence(sentence, evidence, quote_start, classification, reading, analysis_repair=analysis_repair)
             checked.append(item)
             return item
 
@@ -1010,6 +1010,112 @@ class ParagraphHold(unittest.TestCase):
         self.assertEqual(release.report.kinds, {"source_claim": 0, "user_fact": 0, "analysis": 2})
         self.assertEqual(self.hold.held_sentences, ())
         self.assertEqual(self.hold.resolve(), hold.HoldResult(expected, "complete", release.report, sentences=release.sentences))
+
+    def test_analysis_repair_on_holds_each_analysis_rule_reason_for_the_release(self) -> None:
+        """Hold each analysis-rule break as the placeholder at its paragraph's release under E57."""
+        breaks = {
+            "figure": "The fictitious log charged $719.",
+            "quotation": "The fictitious log quoted “a dusty lantern” from memory.",
+            "citation": "The fictitious log cites Rule 77.",
+            "case": "Under Fictitious Brass v. Lantern, the watch can end.",
+        }
+        placeholder = notice.VERIFYING_PLACEHOLDER
+        for reason, broken in breaks.items():
+            with self.subTest(reason=reason):
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "on"}, **citation_inputs())
+                self.assertEqual(self.feed(broken + "\n\n"), ())
+                (pending,) = self.hold.held_sentences
+                self.assertEqual(pending.failures, {"analysis_rule": (hold.CheckFailure(reason, ()),)})
+
+                release, supported = self.feed("The passage supports this [SRC:1].\n\n")
+                self.assertEqual(release.text, placeholder + "\n\n")
+                self.assertEqual(release.sentences, (hold.SentenceSpan(0, len(placeholder), "analysis", "placeholder"),))
+                self.assertEqual(release.report.analysis_repair, "on")
+                self.assertEqual(release.report.checks["analysis_rule"], hold.CheckCounts(1, 0, 0))
+                self.assertEqual(release.report.entries, (
+                    hold.HoldEntry(hold.Position(1, 1), "analysis_rule", reason, (), (), None),
+                ))
+                self.assertEqual(supported.text, "The passage supports this.\n\n")
+
+    def test_analysis_repair_on_releases_an_untagged_answer_at_resolution(self) -> None:
+        """Release an untagged answer holding an E57 break at its resolution, by the rewrite checks."""
+        broken = "The fictitious log charged $719."
+        cases = (
+            ("tagged", "The passage describes the charge [SRC:1].", f"The passage describes the charge {self.full}."),
+            ("clean untagged", "The fictitious log describes a charge.", "The fictitious log describes a charge."),
+            ("empty", "", None),
+            ("detail retained", broken, None),
+        )
+        for label, text, expected in cases:
+            with self.subTest(rewrite=label):
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(self.hits, {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "on"}, **citation_inputs())
+                self.assertEqual(self.feed(broken), ())
+                self.assertEqual(self.finish(), ())
+                (pending,) = self.hold.held_sentences
+                position = pending.sentence.position
+                pieces, accepted = self.hold.check_rewrite(text, held=pending)
+                self.assertEqual(accepted, expected is not None)
+                if not accepted and text:
+                    with self.assertRaisesRegex(ValueError, "rewrite that did not pass the gate"):
+                        self.hold.resolve({position: pieces})
+                    final = self.hold.resolve({position: None})
+                else:
+                    final = self.hold.resolve({position: pieces})
+                assert final is not None
+                (release,) = final.releases
+                shown = expected if expected is not None else notice.REMOVAL_NOTICE
+                self.assertEqual((final.end, composed_text(final), composed_text(release)), ("complete", shown, shown))
+                self.assertEqual((final.report.analysis_repair, release.report.analysis_repair), ("on", "on"))
+                self.assertEqual(final.report.checks["analysis_rule"], hold.CheckCounts(1, int(accepted), int(not accepted)))
+                (entry,) = final.report.entries
+                self.assertEqual((entry.reason, entry.end), ("figure", "repaired" if accepted else "removed"))
+                (span,) = final.sentences
+                self.assertEqual(span.reason, None if accepted else "figure_without_passage")
+
+    def test_analysis_repair_off_removes_the_same_break_at_finish(self) -> None:
+        """Keep the at-once removal and the finish's release under E57's off arm."""
+        self.hold = hold.ParagraphHold(self.hits, {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "off"}, **citation_inputs())
+        self.assertEqual(self.feed("The fictitious log charged $719."), ())
+        (release,) = self.finish()
+        self.assertEqual(self.hold.held_sentences, ())
+        self.assertEqual(release.text, notice.REMOVAL_NOTICE)
+        self.assertEqual(release.sentences, (hold.SentenceSpan(
+            0, len(notice.REMOVAL_NOTICE), "analysis", "removed", reason="figure_without_passage",
+        ),))
+        self.assertEqual(release.report.analysis_repair, "off")
+        self.assertEqual(release.report.checks["analysis_rule"], hold.CheckCounts(0, 0, 1))
+        self.assertEqual(release.report.entries, (
+            hold.HoldEntry(hold.Position(1, 1), "analysis_rule", "figure", (), (), "removed"),
+        ))
+        self.assertEqual(self.hold.resolve(), hold.HoldResult(
+            release.text, "complete", release.report, sentences=release.sentences,
+        ))
+
+    def test_analysis_repair_requires_an_admitted_arm(self) -> None:
+        """Refuse missing and unsupported values of E57's research setting."""
+        missing = {key: value for key, value in RESEARCH_CONFIG.items() if key != ANALYSIS_REPAIR}
+        for config in (missing, {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "fixture-arm"}):
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "unsupported analysis_repair"):
+                hold.ParagraphHold(self.hits, config, **citation_inputs())
+
+    def test_analysis_rule_only_holds_follow_other_holds_in_model_order(self) -> None:
+        """Keep a sentence with a citation failure ahead of holds for the analysis rule alone."""
+        draft = (
+            "The fictitious log charged $719.",
+            "The fictitious ledger is open [SRC:?].",
+            "The fictitious log quoted “a dusty lantern” from memory.",
+            "The fictitious lantern rule took 14 days [3].",
+        )
+        self.hold = hold.ParagraphHold(self.hits, {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "on"}, **citation_inputs())
+        self.assertEqual(self.feed("\n".join(draft)), ())
+        self.assertEqual(self.finish(), ())
+        held = self.hold.held_sentences
+        self.assertEqual(tuple(entry.sentence.text.strip() for entry in held), draft)
+        first_break, tag_failure, second_break, mixed_failure = held
+        self.assertEqual(mixed_failure.failures.keys(), {"analysis_rule", "free_citation"})
+        self.assertEqual(self.hold.repairable_sentences, (tag_failure, mixed_failure, first_break, second_break))
 
     def test_the_users_abbreviated_date_passes_whole_as_one_sentence(self) -> None:
         answer = "The hearing was Jan. 3."

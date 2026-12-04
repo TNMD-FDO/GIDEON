@@ -30,6 +30,7 @@ from gideon.turn import (
 )
 from gideon.turn.finalset import SUPPORT_LEVELS, FinalHit, SupportLevel
 from gideon.turn.provenance import plan_provenance
+from gideon.turn.research import ANALYSIS_REPAIR, AnalysisRepairArm
 
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATION = ROOT / "migrations/0034_turn_log.sql"
@@ -276,6 +277,7 @@ class TurnLog(unittest.TestCase):
             "equivalence_list": details.EQUIVALENCE_LIST,
             "hold": {
                 "release_unit": None,
+                ANALYSIS_REPAIR: "off",
                 "paragraphs_released": None, "sentences_checked": 3, "source_claims": 2, "source_claims_shown": None,
                 "kinds": {"source_claim": 2},
                 "sentences": {"held": 3, "repaired": None, "removed": None},
@@ -471,6 +473,20 @@ class TurnLog(unittest.TestCase):
         )
         self.assertNotIn(SENTINEL, repr(kept))
 
+    def test_gate_report_keeps_only_admitted_analysis_repair_arms(self) -> None:
+        """Keep E57's arm as a vocabulary word in the turn's row."""
+        report = hold.ParagraphHold[object]((), **citation_inputs()).report
+        self.turn.outcome = "complete"
+        self.turn.support_level = "ok"
+        for value, expected in (("off", "off"), ("on", "on"), (SENTINEL, None), (True, None), (None, None)):
+            with self.subTest(value=value):
+                self.turn.gate_report = replace(report, analysis_repair=cast(AnalysisRepairArm, value))
+                kept = turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+                assert kept is not None
+                projected = cast(dict[str, dict[str, object]], kept["gate_report"])
+                self.assertEqual(projected["hold"][ANALYSIS_REPAIR], expected)
+                self.assertNotIn(SENTINEL, repr(projected))
+
     def test_removal_misses_and_hold_entries_share_the_row_bound(self) -> None:
         limit = hold.HOLD_ENTRY_LIMIT
         check = hold.CHECKS[0].id
@@ -653,6 +669,7 @@ class Imports(unittest.TestCase):
                             "gideon.turn.quotes.QUOTE_RULE",
                             "gideon.turn.repair.RepairOutcome", "gideon.turn.repair.RepairWord",
                             "gideon.turn.repair.RewriteTagCounts", "gideon.turn.research.valid_thinking_budget",
+                            "gideon.turn.research.ANALYSIS_REPAIR_ARMS",
                             "gideon.turn.tier.AUTHORITY_TIERS",
                         },
                     )

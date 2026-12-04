@@ -42,11 +42,14 @@ EXCLUDED_PREFIXES = (
     "tools/archi.py",  # the architecture index check
     "tools/settings.py",  # the settings board
     "tools/settings_registry.py",  # the settings board's registry
+    "tools/upstream",  # the upstream registry tool and its artifacts
     "tests/test_tracker.py",  # the tracker board's tests
     "tests/test_cycles.py",  # the cycles record's tests
     "tests/test_proofs.py",  # the proofs queue's tests
     "tests/test_archi.py",  # the architecture index check's tests
     "tests/test_settings.py",  # the settings board's tests
+    "tests/test_upstream.py",  # the upstream registry tool's tests
+    "tests/fixtures/upstream",  # the upstream registry tool's test fixtures
     "tests/test_skills_tree.py",  # the skills tree and its upstream license notice
     "tests/test_evidence_hygiene.py",  # the tracker assets' secret check
     "tests/test_release_git.py",  # bin/release-git's tests

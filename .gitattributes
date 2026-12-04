@@ -27,11 +27,14 @@ tools/proofs.py export-ignore
 tools/archi.py export-ignore
 tools/settings.py export-ignore
 tools/settings_registry.py export-ignore
+tools/upstream/ export-ignore
 tests/test_tracker.py export-ignore
 tests/test_cycles.py export-ignore
 tests/test_proofs.py export-ignore
 tests/test_archi.py export-ignore
 tests/test_settings.py export-ignore
+tests/test_upstream.py export-ignore
+tests/fixtures/upstream/ export-ignore
 tests/test_skills_tree.py export-ignore
 tests/test_evidence_hygiene.py export-ignore
 tests/test_release_git.py export-ignore

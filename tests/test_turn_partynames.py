@@ -11,7 +11,8 @@ from test_host_import_boundary import absolute_targets
 from gideon.turn import partynames
 
 STRIPPED_WORD_LISTS = (
-    "CONNECTIVES", "ENTITY_WORDS", "DESIGNATORS", "ROLE_WORDS", "TITLES", "FAMILY_FIRST",
+    "CONNECTIVES", "ENTITY_WORDS", "DESIGNATORS", "ROLE_WORDS", "TITLES", "RANKS_AND_OFFICES",
+    "DOTTED_TITLES", "FAMILY_FIRST",
     "FAMILY_BEFORE", "FAMILY_AFTER_MIDDLE", "DESCRIPTIVE_FIRST", "SURNAME_TAILS",
     "GIVEN_NAMES", "ORGANIZATION_FIRST",
 )
@@ -58,12 +59,17 @@ class PartyNameVocabulary(unittest.TestCase):
                 self.assertEqual(len(mark), 1)
                 self.assertEqual(mark, mark.casefold())
 
-    def test_given_names_are_disjoint_from_other_first_words(self) -> None:
-        for name in ("ORGANIZATION_FIRST", "FAMILY_FIRST", "FAMILY_BEFORE", "TITLES"):
+    def test_given_names_are_disjoint_from_the_other_word_lists(self) -> None:
+        for name in STRIPPED_WORD_LISTS:
+            if name == "GIVEN_NAMES":
+                continue
             with self.subTest(vocabulary=name):
                 self.assertEqual(partynames.GIVEN_NAMES & getattr(partynames, name), set())
         particle_words = {word for particle in partynames.PARTICLES for word in particle}
         self.assertEqual(partynames.GIVEN_NAMES & particle_words, set())
+
+    def test_titles_have_the_closed_vocabulary_for_the_title_fallback(self) -> None:
+        self.assertEqual(partynames.TITLES, {"dr", "mr", "mrs", "ms", "miss", "rev", "sir", "imam", "rabbi", "pastor"})
 
     def test_vocabulary_imports_only_the_standard_library(self) -> None:
         assert partynames.__file__ is not None

@@ -33,7 +33,7 @@ from gideon.turn.kinds import SentenceKind
 from gideon.turn.pincite import PINCITE_RULE
 from gideon.turn.quotes import QUOTE_RULE
 from gideon.turn.repair import RepairOutcome, RepairWord, RewriteTagCounts
-from gideon.turn.research import valid_thinking_budget
+from gideon.turn.research import ANALYSIS_REPAIR_ARMS, valid_thinking_budget
 from gideon.turn.tier import AUTHORITY_TIERS
 
 TURN_LOG_TABLE: Final[str] = "turn_log"
@@ -423,6 +423,7 @@ def _gate_report(
         "equivalence_list": _positive_int(report.equivalence_list),
         "hold": {
             "release_unit": _word(report.release_unit, ("paragraph",)),
+            "analysis_repair": _word(report.analysis_repair, ANALYSIS_REPAIR_ARMS),
             "paragraphs_released": _nonnegative_int(report.paragraphs_released),
             "sentences_checked": _nonnegative_int(report.sentences_checked),
             "source_claims": _nonnegative_int(report.source_claims),

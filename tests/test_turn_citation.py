@@ -358,11 +358,105 @@ class SourceParty(unittest.TestCase):
             "first named, inverted": ("John Beacon (Jack)", False, "Beacon"),
             "first named, comma": ("Beacon, John", False, "Beacon"),
             "first named, and": ("John Beacon and Mary Lantern", False, "Beacon"),
+            "first named, docket numbers": ("John Beacon (98-4242) & Mary Lantern", False, "Beacon"),
+            "first named, lost commas": ("John Beacon Mary Beacon", False, "Beacon"),
+            "first named, ampersand": ("Beacon, Warden & Mary Lantern", False, "Beacon"),
         }
         self.assertEqual(citation.PARTY_READINGS, tuple(cases))
         for reason, (party, united_states, shown) in cases.items():
             with self.subTest(reason=reason):
                 self.assertEqual(citation.read_party(party, united_states), (shown or party, reason))
+
+    def test_rank_or_dotted_title_requires_one_person_after_it(self) -> None:
+        for party, shown, reason in (
+            ("Captain Mary Lantern", "Lantern", "reduced, a title first"),
+            ("Det. John Beacon", "Beacon", "reduced, a title first"),
+            ("Det John Beacon", None, "no given name"),
+            ("Captain Beacon Mary Lantern", None, "second name"),
+            ("Captain Clerk Lantern", None, "no given name"),
+            ("Captain Mary", None, "no given name"),
+        ):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (shown or party, reason))
+
+    def test_docket_number_closes_the_first_named_party(self) -> None:
+        for party, shown, reason in (
+            ("John Beacon (98-4242) & Mary Lantern (98-4243)", "Beacon", "first named, docket numbers"),
+            (
+                "John Beacon, Mary Lantern (98-4242), Jack Harbor (98-4243)",
+                "Beacon",
+                "first named, docket numbers",
+            ),
+            ("Mary Lantern, (98-4242) John Beacon, (98-4243)", "Lantern", "first named, docket numbers"),
+            ("Beacon Works (No. 98-4242)", None, "mark or digit"),
+        ):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (shown or party, reason))
+
+    def test_ampersand_list_takes_a_person_before_a_comma(self) -> None:
+        for party, shown, reason in (
+            ("Beacon, Governor & Mary Lantern", "Beacon", "first named, ampersand"),
+            ("John Q. Beacon, Officer in Charge, Beacon & Lantern", "Beacon", "first named, ampersand"),
+            ("Beacon, Lantern & Harbor", None, "ampersand"),
+            ("John Beacon, Mary Lantern & Jack Harbor, Chtd.", None, "ampersand"),
+        ):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (shown or party, reason))
+
+    def test_names_without_commas_take_the_first_person_on_evidence(self) -> None:
+        for party, shown in (
+            ("Capt. Beacon Mary Beacon", "Beacon"),
+            ("John Beacon Captain Lantern", "Beacon"),
+            ("John Beacon J.K. Lantern", "Beacon"),
+            ("John Beacon Mary Q. Lantern", "Beacon"),
+            ("John Beacon Mary Lantern, Jack Harbor", "Beacon"),
+            ("John Beacon J. Beacon", "Beacon"),
+        ):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (shown, "first named, lost commas"))
+
+    def test_names_without_commas_stay_whole_when_the_split_is_uncertain(self) -> None:
+        for party, reason in (
+            ("John Beacon J. Lantern", "second name"),
+            ("John Paul Mary Beacon Jack Lantern", "long"),
+            ("John Beacon Mary Lantern Mary Harbor", "long"),
+            ("Jack Lantern John Beacon", "second name"),
+            ("John Paul Mary Beacon", "second name"),
+        ):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (party, reason))
+
+    def test_vocabulary_distinguishes_people_from_other_parties(self) -> None:
+        for party, shown, reason in (
+            ("Adela Lantern", "Lantern", "reduced"),
+            ("John Imports", None, "entity word"),
+            ("John Q. Beacon, Chartered", None, "comma"),
+            ("Loud Lantern", None, "descriptive first word"),
+            ("John Ojeda Lantern", None, "family name first"),
+        ):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (shown or party, reason))
+
+    def test_reads_both_nongovernment_parties_of_recorded_captions(self) -> None:
+        cases = {
+            "federal caption with lost commas": ("first named, lost commas", None),
+            "federal caption with consolidated dockets": ("first named, docket numbers", None),
+            "federal caption with a family name before the surname": ("family name first", None),
+            "private parties with given names": ("reduced", ("Stafford", "reduced")),
+            "private party opposite a city": ("reduced", ("City of Brunswick", "connective")),
+            "suffix opposite an abbreviated title": ("reduced", ("Vernier", "reduced, a title first")),
+        }
+        names = json.loads(FIXTURE.read_text(encoding="utf-8"))["names"]
+        for form, (reason, other) in cases.items():
+            example = names[form]
+            caption = example["hit"]["case_name"]
+            shown = example["expected"].partition(" (")[0]
+            selected, united_states = citation._split_party(caption)
+            with self.subTest(caption=caption, side="selected"):
+                self.assertEqual(citation.read_party(selected, united_states), (shown, reason))
+            if other is not None:
+                with self.subTest(caption=caption, side="other"):
+                    self.assertEqual(citation.read_party(caption.partition(" v. ")[2], False), other)
 
     def test_source_party_selects_the_party_and_applies_federal_evidence(self) -> None:
         for caption, shown in (

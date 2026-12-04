@@ -63,6 +63,9 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0039_turn_reader_treatment.sql": (ROOT / "migrations/0039_turn_reader_treatment.sql").read_text(),
     f"{ROOT}/migrations/0040_opinions_en_banc.sql": (ROOT / "migrations/0040_opinions_en_banc.sql").read_text(),
     f"{ROOT}/migrations/0041_section_authors.sql": (ROOT / "migrations/0041_section_authors.sql").read_text(),
+    f"{ROOT}/migrations/0042_citation_signals_actor.sql": (
+        ROOT / "migrations/0042_citation_signals_actor.sql"
+    ).read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -225,6 +228,7 @@ class Converge(unittest.TestCase):
                 "0039_turn_reader_treatment",
                 "0040_opinions_en_banc",
                 "0041_section_authors",
+                "0042_citation_signals_actor",
             ),
         )
 
@@ -482,6 +486,7 @@ class Converge(unittest.TestCase):
                 "0039_turn_reader_treatment",
                 "0040_opinions_en_banc",
                 "0041_section_authors",
+                "0042_citation_signals_actor",
             ),
         )
 

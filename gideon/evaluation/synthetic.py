@@ -33,6 +33,9 @@ from gideon.host.render.engine import GENERATOR
 from gideon.host.sysio import Host, PathLike
 from gideon.worker import treatment
 from gideon.worker.citations import NewCitation, SectionSpan
+from gideon.worker.treatment import Agent as Agent
+from gideon.worker.treatment import direction_phrase as direction_phrase
+from gideon.worker.treatment import reported_agent as reported_agent
 
 SYNTHETIC_ORIGIN: Final[str] = "synthetic"
 CLOSED_BOOK_LABEL: Final[str] = "closed-book-answerable"
@@ -85,16 +88,9 @@ NAME_STOPWORDS: Final[tuple[str, ...]] = (
 )
 PRODUCTION_CATEGORIES: Final[tuple[str, ...]] = ("treatment", "trap")
 PASSIVE_AUXILIARIES: Final[tuple[str, ...]] = ("is", "are", "was", "were", "be", "been", "being")
-PASSIVE_AGENT: Final[re.Pattern[str]] = re.compile(
-    r"\s+(?:(?:in\s+part|on\s+other\s+grounds)\s+(?:by|in)|"
-    r"by|in(?!\s+part\b))\b",
-    re.IGNORECASE,
-)
-# exempt: the sentence pass's own comma direction form, never the worker's.
-COMMA_DIRECTION: Final[re.Pattern[str]] = re.compile(
-    r"(?:\s+(?:in\s+part|on\s+other\s+grounds))?\s*,\s+",
-    re.IGNORECASE,
-)
+PASSIVE_AGENT: Final[re.Pattern[str]] = treatment.PASSIVE_AGENT
+# exempt: the comma direction form lives in the worker's treatment module.
+COMMA_DIRECTION: Final[re.Pattern[str]] = treatment.COMMA_DIRECTION
 TREATMENT_KINDS: Final[tuple[str, ...]] = ("negative", "caution", "none")
 ATTRIBUTION_KINDS: Final[tuple[str, ...]] = ("holding", "separate")
 NO_STATE: Final[str] = "none"
@@ -188,10 +184,8 @@ PROCEDURAL_DISPOSITIONS: Final[tuple[str, ...]] = (
 CONDITIONAL_MODALS: Final[tuple[str, ...]] = ("would", "should", "could", "might", "may", "must")
 # exempt: starting conditional words, corrected by the batches.
 CONDITIONAL_WORDS: Final[tuple[str, ...]] = ("if", "unless")
-# exempt: starting non-case agent words, corrected by the batches.
-NON_CASE_AGENTS: Final[tuple[str, ...]] = (
-    "statute", "act", "rule", "rules", "amendment", "regulation", "regulations", "constitution", "legislation",
-)
+# exempt: the non-case agent words live in the worker's treatment module.
+NON_CASE_AGENTS: Final[tuple[str, ...]] = treatment.NON_CASE_AGENTS
 # exempt: starting performed-form adverbs, alongside any word ending in ly.
 PERFORMED_ADVERBS: Final[tuple[str, ...]] = (
     "now", "today", "hereby", "therefore", "thus", "accordingly", "also", "expressly", "specifically",
@@ -813,15 +807,6 @@ class DrawDocument:
     near: str = ""
 
 
-@dataclass(frozen=True, slots=True)
-class Agent:
-    """A sentence's treatment actor state and resolved citation coordinates."""
-
-    state: str
-    cluster: int | None = None
-    span: tuple[int, int] | None = None
-
-
 class SectionLike(Protocol):
     """A recorded section's identity, type, and canonical-text bounds."""
 
@@ -1212,50 +1197,6 @@ def conditional_verb(sentence: str, verb_start: int) -> bool:
         or (word.start() < verb_start and word.group().casefold() in CONDITIONAL_MODALS)
         for word in re.finditer(r"\b\w+\b", sentence)
     )
-
-
-def direction_phrase(
-    sentence: str, verb_end: int, cites: Iterable[tuple[int, int, int | None]],
-) -> int | None:
-    """Find a by/in phrase or a comma form immediately followed by a case cite."""
-
-    phrase = PASSIVE_AGENT.match(sentence, verb_end)
-    if phrase is not None:
-        return phrase.end()
-    phrase = COMMA_DIRECTION.match(sentence, verb_end)
-    if phrase is not None and any(start == phrase.end() for start, _, _ in cites):
-        return phrase.end()
-    return None
-
-
-def reported_agent(
-    sentence: str, verb_end: int, cited_cluster: int,
-    cites: Iterable[tuple[int, int, int | None]], drawn: tuple[int, int],
-) -> Agent:
-    """Resolve a direction phrase's first following case citation as the actor."""
-
-    cites = tuple(cites)
-    if all((start, end) != drawn for start, end, _ in cites):
-        cites = (*cites, (*drawn, cited_cluster))
-    phrase = direction_phrase(sentence, verb_end, cites)
-    if phrase is None:
-        return Agent("performed")
-    following = min(
-        (cite for cite in cites if phrase <= cite[0] < len(sentence) and cite[1] <= len(sentence)),
-        key=lambda cite: cite[0], default=None,
-    )
-    if following is None:
-        return Agent("unresolved")
-    start, end, cluster = following
-    if (start, end) == drawn:
-        return Agent("actor-drawn")
-    gap = sentence[phrase:start]
-    if (
-        cluster is None or cluster == cited_cluster or ";" in gap
-        or any(word in NON_CASE_AGENTS for word in re.findall(r"\b\w+\b", gap.casefold()))
-    ):
-        return Agent("unresolved")
-    return Agent("reported", cluster, (start, end))
 
 
 def performed_read(sentence: str, verb_start: int, verb_end: int, standing: str) -> bool:

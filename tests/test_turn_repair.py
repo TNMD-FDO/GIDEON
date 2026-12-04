@@ -24,7 +24,7 @@ from gideon.turn.citation import CanonicalSpan, TagReader, render_citation
 from gideon.turn.generator import GeneratorSampling
 from gideon.turn.history import USER_ROLE
 from gideon.turn.hold import CheckCounts, ParagraphHold
-from gideon.turn.research import REPAIR_THINKING, RESEARCH_CONFIG
+from gideon.turn.research import ANALYSIS_REPAIR, REPAIR_THINKING, RESEARCH_CONFIG
 
 QUESTION = "What did the fictitious harbor board require?"
 CHAT_ID = "fixture-repair-chat"
@@ -50,9 +50,11 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         self.trips: list[guardrail.TripRow] = []
         self.enterContext(patch.object(guardrail.writer, "dispatch_trip_row", self.trips.append))
 
-    def finished_hold(self, text: str, *, messages: tuple[str, ...] = ()) -> ParagraphHold[object]:
+    def finished_hold(
+        self, text: str, *, messages: tuple[str, ...] = (), config: Mapping[str, object] = RESEARCH_CONFIG,
+    ) -> ParagraphHold[object]:
         reader = TagReader(self.hits)
-        hold = ParagraphHold[object](self.hits, **citation_inputs(messages=messages))
+        hold = ParagraphHold[object](self.hits, config, **citation_inputs(messages=messages))
         hold.feed(reader.feed(text) + reader.finish())
         hold.finish()
         return hold
@@ -275,6 +277,36 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         final = hold.resolve(result.ends)
         assert final is not None
         self.assertEqual(final.text.count(notice.REMOVAL_NOTICE), 1)
+
+    async def test_analysis_breaks_take_only_the_slots_left_by_other_holds(self) -> None:
+        """Number the request by repair priority and restore each rewrite to its original place."""
+        limit = repair.REPAIR_SENTENCE_LIMIT
+        claims = tuple(f"The fictitious ledger misplaced entry {number} [SRC:?]." for number in range(1, limit))
+        first_break = "The fictitious log charged $719."
+        unsent_breaks = ("The fictitious log charged $723.", "The fictitious log charged $751.")
+        draft = "\n\n".join((first_break, *claims, *unsent_breaks))
+        config = {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "on"}
+        hold = self.finished_hold(draft, config=config)
+        self.assertEqual(len(hold.held_sentences), len(claims) + 1 + len(unsent_breaks))
+
+        repaired_claims = tuple(f"The fictitious ledger kept entry {'x' * number}." for number in range(1, limit))
+        repaired_break = "The fictitious log describes a charge."
+        rewrites = tuple(f"{claim.removesuffix('.')} [SRC:1]." for claim in repaired_claims) + (repaired_break,)
+        result = await self.call(hold, httpx.Response(200, content=self.completion(*rewrites)), config=config)
+        self.assertEqual((result.outcome, result.sent), ("complete", limit))
+
+        (request,) = self.requests
+        instruction = json.loads(request.content)["messages"][-1]["content"]
+        self.assertEqual(
+            [line for line in instruction.splitlines() if line.partition(". ")[0].isdigit()],
+            [f"{slot}. {sentence}" for slot, sentence in enumerate((*claims, first_break), 1)],
+        )
+
+        final = hold.resolve(result.ends)
+        assert final is not None
+        removals = (notice.REMOVAL_NOTICE,) * len(unsent_breaks)
+        self.assertEqual(final.text, "\n\n".join((repaired_break, *repaired_claims, *removals)))
+        self.assertEqual(final.report.checks["analysis_rule"], CheckCounts(len(unsent_breaks) + 1, 1, len(unsent_breaks)))
 
     async def test_fragments_of_a_cut_citation_take_no_repair_slot(self) -> None:
         cut = " ".join(["The fictitious filing fell under Fed. R. Civ. P. 12."] * 3)

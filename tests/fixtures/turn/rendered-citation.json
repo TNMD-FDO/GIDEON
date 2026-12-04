@@ -716,6 +716,32 @@
     "unrecognized second name (second name)": {
       "hit": {"case_name": "John Beacon Mary Lantern"},
       "expected": "John Beacon Mary Lantern (6th Cir. 2020) [1]"
+    },
+    "federal caption with lost commas": {
+      "hit": {"case_name": "United States v. Kevin McClain George Brandt, III Jason Davis"},
+      "expected": "McClain (6th Cir. 2020) [1]"
+    },
+    "federal caption with consolidated dockets": {
+      "hit": {
+        "case_name": "United States v. Francisco Sangineto-Miranda, (87-5667) Luray Betts, (87-5668) Enrique Vargas, (87-5711) & Benjamin Nelson, (87-5712)"
+      },
+      "expected": "Sangineto-Miranda (6th Cir. 2020) [1]"
+    },
+    "federal caption with a family name before the surname": {
+      "hit": {"case_name": "United States v. Lorenzo Cortez Colbert"},
+      "expected": "Lorenzo Cortez Colbert (6th Cir. 2020) [1]"
+    },
+    "private parties with given names": {
+      "hit": {"case_name": "Christa Walters v. Chad Stafford"},
+      "expected": "Walters (6th Cir. 2020) [1]"
+    },
+    "private party opposite a city": {
+      "hit": {"case_name": "Emil Ewolski v. City of Brunswick"},
+      "expected": "Ewolski (6th Cir. 2020) [1]"
+    },
+    "suffix opposite an abbreviated title": {
+      "hit": {"case_name": "Kirk Alford, Sr. v. Det. James Vernier"},
+      "expected": "Alford (6th Cir. 2020) [1]"
     }
   },
   "reserved": {

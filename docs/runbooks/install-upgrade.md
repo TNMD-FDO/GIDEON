@@ -230,6 +230,8 @@ Record the start and end in office time with `gideon window set --start "<YYYY-M
 
 At least one working day before the window, send the release's note from `docs/release-notes/<tag>.md` to the users and inform the supervisor. The release note's `## Breaking` section is what the `version` stage below prints. A model upgrade's proof window precedes its tag. Announce it under `docs/runbooks/model-upgrade.md` §4, then send the release's note with the tag.
 
+A release's tag and note can be published before its maintenance window, and a single upgrade to the newest tag carries every release since the installed one, so read each release's note before upgrading.
+
 | Stage | What happens | Fix on a refusal |
 |---|---|---|
 | `preconditions` | The command requires root, a valid site file, Docker Compose answering, and a checkout that is a git work tree with a clean status. It resolves the owner from the directory. | Commit or stash as the owner, then re-run. |

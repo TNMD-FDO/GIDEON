@@ -149,8 +149,8 @@ READ_CITATIONS_SQL: Final = (
 SIGNAL_SQL: Final = (
     "INSERT INTO citation_signals (signal_id, citation_id, doc_id, pipeline, signal_source, "
     "pattern_set, treatment_signal, qualifier, effective_section, state, "
-    "no_state_reason, char_start, char_end, found_at) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+    "no_state_reason, char_start, char_end, found_at, actor_citation_id) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
     "ON CONFLICT (citation_id, signal_source, pattern_set) DO NOTHING"
 )
 CHUNK_SQL: Final = (
@@ -415,7 +415,7 @@ def _signal_statements(
             row.signal_id, row.citation_id, doc_id, pipeline, row.signal_source,
             row.pattern_set, row.treatment_signal, row.qualifier,
             row.effective_section, row.state, row.no_state_reason,
-            row.char_start, row.char_end, at,
+            row.char_start, row.char_end, at, row.actor_citation_id,
         ))
         for row in rows
     )

@@ -6,8 +6,10 @@ import unittest
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
+from gideon.evaluation import synthetic
 from gideon.host.courts import CIRCUITS, STATE_CODES
 from gideon.host.courts import LEVELS as HOST_LEVELS
+from gideon.worker import treatment
 from gideon.worker.citations import NewCitation
 from gideon.worker.treatment import (
     CIRCUIT_PATTERN,
@@ -18,6 +20,7 @@ from gideon.worker.treatment import (
     RULES_1,
     STATE_PATTERN,
     Geography,
+    NewSignal,
     Occurrence,
     PatternRules,
     binds,
@@ -106,7 +109,7 @@ def findings(
     citing: Geography = SAME_CIRCUIT,
     cited: Geography | None = SAME_CIRCUIT,
     rules: PatternRules = RULES_1,
-) -> tuple:
+) -> tuple[NewSignal, ...]:
     sections = sections or (Section("body", "majority", 0, len(text)),)
     rows = rows if rows is not None else (citation(text, section=sections[0]),)
     return signals(
@@ -115,6 +118,10 @@ def findings(
         lambda court: cited if court == "fictional-court" else None,
         rules,
     )
+
+
+def signal_without_actor_or_set(row: NewSignal) -> NewSignal:
+    return replace(row, actor_citation_id=None, signal_id="", pattern_set="")
 
 
 class RuleChoices(unittest.TestCase):
@@ -253,7 +260,7 @@ class ShippedSet(unittest.TestCase):
         self.assertEqual(RULES, replace(
             RULES_1, hyphenated=True, procedural_objects=True, procedural_before=True,
         ))
-        self.assertEqual(PATTERN_SET_ID, "treatment/patterns@3")
+        self.assertEqual(PATTERN_SET_ID, "treatment/patterns@4")
 
     def test_procedural_words_and_phrases_before_performed_verbs(self) -> None:
         previous_rules = replace(RULES, procedural_before=False)
@@ -381,6 +388,117 @@ class ShippedSet(unittest.TestCase):
                 self.assertEqual(
                     tuple(item.signal for item in occurrences(text)), expected,
                 )
+
+
+class ReportedAgent(unittest.TestCase):
+    cited_case = "Fictitious Quillwhistle, 11 Example 22"
+    acting_case = "Imaginary Moonquill, 33 Example 44"
+
+    def test_synthetic_uses_worker_objects(self) -> None:
+        self.assertIs(synthetic.direction_phrase, treatment.direction_phrase)
+        self.assertIs(synthetic.reported_agent, treatment.reported_agent)
+        self.assertIs(synthetic.Agent, treatment.Agent)
+        self.assertIs(synthetic.PASSIVE_AGENT, treatment.PASSIVE_AGENT)
+        self.assertIs(synthetic.COMMA_DIRECTION, treatment.COMMA_DIRECTION)
+        self.assertIs(synthetic.NON_CASE_AGENTS, treatment.NON_CASE_AGENTS)
+
+    def test_by_and_in_forms_record_the_acting_citation(self) -> None:
+        for phrase in ("by", "in", "in part by", "in part in", "on other grounds by", "on other grounds in"):
+            with self.subTest(phrase=phrase):
+                text = f"{self.cited_case} was overruled {phrase} {self.acting_case}."
+                cited = citation(text, self.cited_case)
+                acting = citation(text, self.acting_case, cluster=2, ordinal=1)
+                result = findings(text, (cited, acting), rules=RULES)
+                self.assertEqual(
+                    tuple((row.citation_id, row.actor_citation_id) for row in result),
+                    ((cited.citation_id, acting.citation_id),),
+                )
+
+    def test_comma_form_records_the_actor_and_keeps_both_signals(self) -> None:
+        text = f"{self.cited_case} was overruled, {self.acting_case}."
+        cited = citation(text, self.cited_case)
+        acting = citation(text, self.acting_case, cluster=2, ordinal=1)
+        result = findings(text, (cited, acting), rules=RULES)
+        self.assertEqual(tuple(row.actor_citation_id for row in result), (acting.citation_id, None))
+        start = text.index("overruled")
+        self.assertEqual(tuple(map(signal_without_actor_or_set, result)), (
+            NewSignal("", cited.citation_id, DOC_ID, "pattern", "", "overruled", "none",
+                      "majority", "negative", None, start, start + len("overruled")),
+            NewSignal("", acting.citation_id, DOC_ID, "pattern", "", "overruled", "none",
+                      "majority", None, "unresolved", start, start + len("overruled")),
+        ))
+
+    def test_gap_and_cluster_exclusions_leave_the_actor_null(self) -> None:
+        for gap, acting_cluster in (
+            ("the prior panel; consider ", 2),
+            ("the statute discussed in ", 2),
+            ("the rule discussed in ", 2),
+            ("", None),
+            ("", 1),
+        ):
+            with self.subTest(gap=gap, acting_cluster=acting_cluster):
+                text = f"{self.cited_case} was overruled by {gap}{self.acting_case}."
+                cited = citation(text, self.cited_case)
+                acting = citation(text, self.acting_case, cluster=acting_cluster, ordinal=1)
+                result = findings(text, (cited, acting), rules=RULES)
+                self.assertEqual(
+                    tuple((row.citation_id, row.actor_citation_id) for row in result),
+                    ((cited.citation_id, None),),
+                )
+
+    def test_performed_treatment_has_no_actor_citation(self) -> None:
+        text = f"We overrule {self.cited_case}."
+        cited = citation(text, self.cited_case)
+        result = findings(text, (cited,), rules=RULES)
+        self.assertEqual(tuple((row.citation_id, row.actor_citation_id) for row in result),
+                         ((cited.citation_id, None),))
+
+    def test_unresolved_cited_case_has_no_actor_citation(self) -> None:
+        text = f"{self.cited_case} was overruled by {self.acting_case}."
+        cited = citation(text, self.cited_case, cluster=None)
+        acting = citation(text, self.acting_case, cluster=2, ordinal=1)
+        result = findings(text, (cited, acting), rules=RULES)
+        self.assertEqual(tuple((row.citation_id, row.no_state_reason, row.actor_citation_id) for row in result),
+                         ((cited.citation_id, "unresolved", None),))
+
+    def test_multiple_cited_cases_share_the_acting_citation(self) -> None:
+        other_case = "Pretend Pebblewing, 55 Example 66"
+        text = f"{self.cited_case} and {other_case} were overruled by {self.acting_case}."
+        cited = citation(text, self.cited_case)
+        other = citation(text, other_case, cluster=3, ordinal=1)
+        acting = citation(text, self.acting_case, cluster=2, ordinal=2)
+        result = findings(text, (cited, other, acting), rules=RULES)
+        self.assertEqual(tuple((row.citation_id, row.actor_citation_id) for row in result), (
+            (cited.citation_id, acting.citation_id),
+            (other.citation_id, acting.citation_id),
+        ))
+
+    def test_fragment_whitespace_preserves_the_actor(self) -> None:
+        text = f"{self.cited_case} was overruled by {self.acting_case}."
+        leading = " \t"
+        padded = f"{leading}{text}\t \n"
+        cited = citation(text, self.cited_case)
+        acting = citation(text, self.acting_case, cluster=2, ordinal=1)
+        result = findings(text, (cited, acting), rules=RULES)
+        padded_result = findings(padded, (
+            citation(padded, self.cited_case),
+            citation(padded, self.acting_case, cluster=2, ordinal=1),
+        ), rules=RULES)
+        self.assertEqual(tuple(row.actor_citation_id for row in padded_result), (acting.citation_id,))
+        self.assertEqual(tuple(replace(row, char_start=row.char_start - len(leading),
+                                       char_end=row.char_end - len(leading)) for row in padded_result), result)
+
+    def test_footnote_without_state_records_the_actor(self) -> None:
+        text = f"{self.cited_case} was overruled by {self.acting_case}."
+        note = Section("note", "footnote", 0, len(text))
+        cited = citation(text, self.cited_case, section=note)
+        acting = citation(text, self.acting_case, section=note, cluster=2, ordinal=1)
+        result = findings(text, (cited, acting), (note,), rules=RULES)
+        self.assertEqual(
+            tuple((row.citation_id, row.effective_section, row.state,
+                   row.no_state_reason, row.actor_citation_id) for row in result),
+            ((cited.citation_id, "footnote", None, "non_holding", acting.citation_id),),
+        )
 
 
 class SentenceRule(unittest.TestCase):
@@ -587,27 +705,27 @@ class SignalRows(unittest.TestCase):
             "Bricker, 1 U.S. 2 is overruled.",
         )
         cases = (
-            (Geography("circuit", "ca6", None), "majority", 1, "negative", None),
-            (Geography("circuit", "ca5", None), "majority", 1, "caution", None),
-            (Geography("circuit", "ca6", None), "dissent", 1, None, "non_holding"),
-            (Geography("circuit", "ca6", None), "majority", 1, None,
+            (Geography("circuit", "ca6", None), "majority", 1, "overruled", "negative", None),
+            (Geography("circuit", "ca5", None), "majority", 1, "abrogated", "caution", None),
+            (Geography("circuit", "ca6", None), "dissent", 1, "overruled", None, "non_holding"),
+            (Geography("circuit", "ca6", None), "majority", 1, "reversed", None,
              "lineage_unverified"),
-            (Geography("circuit", "ca6", None), "majority", None, None, "unresolved"),
+            (Geography("circuit", "ca6", None), "majority", None, "overruled", None, "unresolved"),
         )
-        for text, (citing, kind, cluster, state, reason) in zip(texts, cases, strict=True):
-            section = Section("body", kind, 0, len(text))
-            row = citation(text, section=section, cluster=cluster)
-            result = findings(text, (row,), (section,), citing)[0]
-            self.assertEqual((result.state, result.no_state_reason), (state, reason))
-            self.assertEqual(text[result.char_start:result.char_end],
-                             text[result.char_start:result.char_end].lower())
-            self.assertIn(text[result.char_start:result.char_end],
-                          ("overruled", "abrogated", "reversed"))
-            self.assertEqual(result.signal_id, hashlib.sha256(
-                f"{row.citation_id}\npattern\n{PATTERN_SET_ID}".encode()
-            ).hexdigest())
-            self.assertEqual(result.citation_id, row.citation_id)
-            self.assertEqual(result.doc_id, DOC_ID)
+        for text, (citing, kind, cluster, verb, state, reason) in zip(texts, cases, strict=True):
+            with self.subTest(text=text, citing=citing, kind=kind, cluster=cluster):
+                section = Section("body", kind, 0, len(text))
+                row = citation(text, section=section, cluster=cluster)
+                result = findings(text, (row,), (section,), citing, rules=RULES)
+                start = text.index(verb)
+                self.assertEqual(tuple(map(signal_without_actor_or_set, result)), (
+                    NewSignal("", row.citation_id, DOC_ID, "pattern", "", verb, "none",
+                              kind, state, reason, start, start + len(verb)),
+                ))
+                self.assertEqual(result[0].pattern_set, PATTERN_SET_ID)
+                self.assertEqual(result[0].signal_id, hashlib.sha256(
+                    f"{row.citation_id}\npattern\n{PATTERN_SET_ID}".encode()
+                ).hexdigest())
         text = "We overruled Bricker, 1 U.S. 2 and Hall, 3 U.S. 4."
         rows = (citation(text, "Bricker, 1 U.S. 2", ordinal=1),
                 citation(text, "Hall, 3 U.S. 4", ordinal=0))
