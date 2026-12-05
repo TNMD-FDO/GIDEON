@@ -78,7 +78,7 @@ def _check(
             f"recorded run names slice {run.slice!r}, which the loaded eval set does not hold",
             _READER_FIX,
         )
-    research = slice_spec is not None and slice_spec.door_facts_key is not None
+    research_reference = slice_spec is not None and slice_spec.research_reference
     plain = not run.overrides if slice_spec is None else is_plain_run(slice_spec, run.overrides)
     if not plain:
         return Problem("recorded run has overrides", _OVERRIDES_FIX)
@@ -91,7 +91,7 @@ def _check(
         )
     if run.set_digest != loaded.digest:
         return Problem("recorded run has a different eval-set digest", _READER_FIX)
-    if research:
+    if research_reference:
         if run.generation_id is None:
             return Problem("recorded run has no generation id", _LIVE_GENERATION_FIX)
         if run.generation_id != live_generation:
@@ -143,7 +143,10 @@ def _check(
             _UNSIGNED_FIX,
         )
     previous = reference_result.reference
-    if research and previous is not None and previous.files and previous.files[0].eval_set_version == loaded.version:
+    if (
+        research_reference and previous is not None
+        and previous.files and previous.files[0].eval_set_version == loaded.version
+    ):
         previous_generation = reference.reference_generation(previous)
         if previous_generation is not None and previous_generation != run.generation_id:
             return run.slice, current, reference.UNCOMPARED
@@ -281,7 +284,7 @@ def run_reference(
         )
     slice_spec = None if run.slice is None else SLICE_RUNNERS.get(run.slice)
     live_generation = None
-    if slice_spec is not None and slice_spec.door_facts_key is not None:
+    if slice_spec is not None and slice_spec.research_reference:
         resolved = generation.resolve_generation(
             io, rendered_dir, None, stack_name=PRODUCTION_STACK,
             retry_command=command(f"eval reference --run {run_id}"),

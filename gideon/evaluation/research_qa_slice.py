@@ -105,6 +105,8 @@ from gideon.turn.research import THINKING_BUDGET
 
 DEFINITION_ID: Final[str] = "research-qa@6"
 RUN_KEY: Final[str] = "research-qa"
+# exempt: derived from one answer, its length retry, and one repair.
+FULL_TURN_ENGINE_CALLS: Final[int] = 3
 # exempt: the depth named by recall@10 is a constant of the definition.
 RECALL_DEPTH_10: Final[int] = 10
 PROBLEMS: Final[frozenset[str]] = frozenset({
@@ -1059,6 +1061,19 @@ def _run(
         results + (unsigned_results or ()),
         gated_cases=gated_cases,
     )
+
+
+def turn_calls(eval_set: LoadedSet, slice_name: str) -> int:
+    """Bound engine calls for the counted full turns under the shipped configuration.
+
+    Each turn can request an answer, retry once with thinking off if that
+    answer was empty at the length limit, and make one repair call. A turn
+    ending at support level ``none`` makes fewer calls, never more. A turn
+    under the query plan makes one more, its plan request, which this bound
+    leaves out: every slice registered with it runs with the plan off.
+    """
+
+    return len(select_cases(eval_set, slice_name).counted) * FULL_TURN_ENGINE_CALLS
 
 
 def runner_for(category: tuple[str, str]) -> Callable[[LoadedSet, str, RunContext], SliceResult]:

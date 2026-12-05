@@ -301,13 +301,13 @@ All nine `research-qa` slices also read each answer before it is dropped, with c
 
 `general-smoke` runs General's smoke set through the frontend as the eval identity twice in the quiet window to show determinism, reporting pass or fail without grading answers.
 
-`smoke` can run at any hour: it runs twelve engine calls, the guardrails sample through the service and frontend, extraction whole, and the CI sample's gold-drop check. Its gate fails on a zero-tolerance failure, a failed gold-drop check, or a regression against its reference.
+`smoke` checks every push to `main` and can run at any hour, because its engine calls stay inside the any-hour allowance. It runs the guardrails sample through the service and frontend, extraction whole, the CI sample's gold-drop check, and two full Research turns from each zero-tolerance `research-qa` category whose cases pass on the CI sample, now `lookup`, `unanswerable`, and `section-attribution`, each judged by its own slice's gate and answer rows. A category joins once a case of it passes there. Its gate fails on a zero-tolerance failure, a failed gold-drop check, a failed Research case, or a regression against its reference. It runs only under the shipped configuration, so `--baseline` and `--override` are refused for it, and when a release records its reference, it does so from a run on the CI sample at the release's tag rather than on production's live generation.
 
 `gold-drop --generation <name>` reads a generation's manifest for the set's gold documents, failing on any dropped zero-tolerance case or more than 5% of gold dropped; the run records the generation and corpus lockfile. Without a name, it reads production's live generation or, with `--stack ci`, the newest committed lockfile's sample generation on the selected hardware profile's line.
 
 `count-gates --generation <name>` checks the newest build report against the committed lockfile's courts and fails by court: every court must be staged, recorded counts must reach staged counts, processing must finish, and every failure must be named.
 
-`--stack ci` selects the CI sibling for evaluations that drive turns, read the judge, or read stores, though the judge still calls production's engine. `--kind` names the run's purpose on its record, and `--set <dir>` loads a set outside the release and records nothing.
+`--stack ci` selects the CI sibling for evaluations that drive turns, read the judge, or read stores, though the judge still calls production's engine. A Research run there without `--generation` reads the same sample `gold-drop` does and names it to the turn service, while on production an unnamed run needs a live generation. `--kind` names the run's purpose on its record, and `--set <dir>` loads a set outside the release and records nothing.
 
 `--challenger --stack ci` runs the experiment in `config/challenger.yaml` beside the release configuration on the build box and records paired runs, or prints `skipped` when no challenger is set.
 

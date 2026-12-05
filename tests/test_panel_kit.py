@@ -1,0 +1,859 @@
+"""The synthesis panel kit over invented kept answers and a fake record."""
+
+import ast
+import json
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass, fields, replace
+from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
+from importlib.util import resolve_name
+from io import StringIO
+from pathlib import Path
+from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
+from typing import Any
+from unittest import TestCase
+from unittest.mock import patch
+from uuid import UUID
+
+from test_evaluation_record import PSQL, READER_PSQL, FakeHost, read_psql_set
+
+from gideon.evaluation import judge, kept_answers, panel_record
+from gideon.host.sysio import Command, PathLike
+from tools import panel
+from tools.panel import intake, packets
+
+ROOT = Path(__file__).resolve().parents[1]
+RUN = "11111111-2222-4333-8444-555555555555"
+START = datetime(2026, 11, 10, 12, tzinfo=UTC)
+RECORDED = START + timedelta(days=28)
+SAT_ON = date(2026, 12, 5)
+VERSION = "0.0.0-fictitious-panel"
+SLICE = "research-qa-synthesis"
+READER = "CHU-attorney-1"
+PROMPT = judge.PROMPT_REGISTRY["synthesis@1"].id
+SEED = 3
+SENTINEL = "FICTITIOUS_PANEL_TEXT"
+
+
+def _text(kind: str, number: int, repeat: int) -> str:
+    return f"{SENTINEL}_{kind}_{number}_{repeat}"
+
+
+def _answer(number: int, repeat: int, grade: int | None) -> kept_answers.KeptAnswer:
+    if grade is None:
+        grading = judge.Grading(PROMPT, failure=judge.Failure("request-failed", _text("failure", number, repeat)))
+    else:
+        grading = judge.Grading(PROMPT, verdict=judge.Verdict({
+            "score": grade, "failure_modes": [] if grade == 3 else [judge.FAILURE_MODES[0]],
+            "reason": _text("reason", number, repeat) + " </script><img src='fictitious'>",
+        }))
+    return kept_answers.KeptAnswer(
+        f"research-qa-{number:03d}", repeat, f"fictitious-message-{number}-{repeat}",
+        _text("question", number, repeat), _text("reference", number, repeat), _text("answer", number, repeat),
+        (kept_answers.KeptPassage(1, f"fictitious-chunk-{number}", f"fictitious-document-{number}",
+                                  _text("caption", number, repeat), _text("passage", number, repeat)),),
+        judge.render_judge(grading),
+    )
+
+
+class PanelHost(FakeHost):
+    """Serve the record's two reads and apply inserts at the transaction boundary."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        migration = (ROOT / "migrations/0043_panel_grades.sql").read_text(encoding="utf-8")
+        key = re.search(r"PRIMARY KEY \(([^)]+)\)", migration)
+        assert key is not None
+        self.key_columns = tuple(key[1].split(", "))
+        self.run_row: dict[str, Any] = {}
+        self.uid = 0
+        self.rows: list[dict[str, str]] = []
+        self.attempts: list[list[dict[str, str]]] = []
+        self.events: list[str] = []
+        self.before_write: Callable[[], None] | None = None
+        self.fail_write = False
+
+    def geteuid(self) -> int:
+        return self.uid
+
+    def _read(self, sql: str) -> str:
+        binding, statement = sql.split("\n", 1)
+        [key] = json.loads(read_psql_set(binding, "v_ids"))
+        if "FROM public.eval_runs" in statement:
+            self.events.append("run")
+            return json.dumps(self.run_row) if self.run_row["run_id"] == key else ""
+        assert "FROM public.panel_grades" in statement, statement
+        self.events.append("sitting")
+        rows = [row for row in self.rows if row["packet_digest"] == key]
+        if not rows:
+            return ""
+        grade_keys = {field.name for field in fields(panel_record.PanelGrade)}
+        grades = [
+            {name: int(value) if name in ("ordinal", "repeat", "reader_grade", "judge_grade") else value
+             for name, value in row.items() if name in grade_keys}
+            for row in sorted(rows, key=lambda row: int(row["ordinal"]))
+        ]
+        metadata = {name: value for name, value in rows[0].items() if name not in grade_keys}
+        return json.dumps({**metadata, "at": RECORDED.isoformat(), "grades": grades})
+
+    def _write(self, sql: str) -> int:
+        variables: dict[str, str] = {}
+        rows: list[dict[str, str]] = []
+        for block in re.split(r"(INSERT INTO public\.panel_grades \(.*?\);)", sql, flags=re.S):
+            if block.startswith("INSERT INTO"):
+                columns, _, values = block.partition(") VALUES (")
+                names = re.findall(r"\b[a-z_]+\b", columns.removeprefix("INSERT INTO public.panel_grades ("))
+                bindings = re.findall(r":'([a-z_]+)'", values)
+                rows.append(dict(zip(names, (variables[name] for name in bindings), strict=True)))
+            else:
+                for line in block.splitlines():
+                    if line.startswith("\\set "):
+                        name = line.split(" ", 2)[1]
+                        variables[name] = read_psql_set(line, name)
+        assert rows, sql
+        self.events.append("write")
+        self.attempts.append(rows)
+        first = self.before_write
+        self.before_write = None
+        if first is not None:
+            first()
+
+        keys = {tuple(row[column] for column in self.key_columns) for row in self.rows}
+        new_keys = {tuple(row[column] for column in self.key_columns) for row in rows}
+        if self.fail_write or keys & new_keys or len(new_keys) != len(rows):
+            return 3
+        self.rows.extend(rows)
+        return 0
+
+    def run(
+        self, argv: Command, *, check: bool = False, input: str | None = None, cwd: PathLike | None = None,
+        env: Mapping[str, str] | None = None, timeout: float | None = None, passthrough: bool = False,
+    ) -> CompletedProcess[str]:
+        self.calls.append((tuple(argv), input))
+        assert input is not None
+        if tuple(argv) == READER_PSQL:
+            return CompletedProcess(argv, 0, self._read(input), "")
+        assert tuple(argv) == PSQL, argv
+        status = self._write(input)
+        return CompletedProcess(argv, status, "", f"{SENTINEL}_database_diagnostic" if status else "")
+
+
+@dataclass(frozen=True)
+class RunResult:
+    code: int
+    stdout: str
+    stderr: str
+
+    @property
+    def streams(self) -> str:
+        return self.stdout + self.stderr
+
+
+class PanelFixture:
+    """Temporary inputs and both in-process kit commands."""
+
+    def __init__(self, case: TestCase) -> None:
+        self.directory = Path(case.enterContext(TemporaryDirectory()))
+        self.checkout = self.directory / "checkout"
+        self.checkout.mkdir()
+        self.host = PanelHost()
+        self.header = kept_answers.KeptHeader(kept_answers.FORMAT, RUN, SLICE, PROMPT, VERSION)
+        self.kept = self.directory / "answers.jsonl"
+        self.output = self.directory / "packet"
+        self.manifest_path = self.output / "manifest.json"
+        case.enterContext(patch.object(packets.ownership, "sudo_ids", return_value=None))
+        self.answers = tuple(_answer(*entry) for entry in (
+            (1, 1, 3), (2, 1, 0), (3, 1, 1), (4, 1, 2), (5, 1, 0), (5, 2, 1), (6, 1, None),
+        ))
+        self.record_answers(self.answers)
+
+    def rewrite_kept(
+        self, header: kept_answers.KeptHeader, answers: Iterable[kept_answers.KeptAnswer],
+    ) -> kept_answers.KeptPin:
+        """Replace the kept file on purpose, as a planted mismatch does; the writer never replaces one."""
+
+        self.kept.unlink(missing_ok=True)
+        return kept_answers.write(self.kept, header, answers)
+
+    def record_answers(self, answers: Sequence[kept_answers.KeptAnswer]) -> None:
+        pin = self.rewrite_kept(self.header, answers)
+        self.host.run_row = {
+            "run_id": self.header.run_id, "slice": self.header.slice, "stack": "ci",
+            "product_version": self.header.product_version, "started_at": START.isoformat(),
+            "kept_lines": pin.lines, "kept_sha256": pin.sha256,
+            "gradings": [
+                {"case_id": answer.case_id, "repeat": answer.repeat, "prompt": answer.judge["prompt"],
+                 "score": answer.judge.get("score"), "failed": "failed" in answer.judge}
+                for answer in answers
+            ],
+        }
+
+    def unpin(self) -> None:
+        self.host.run_row.update(kept_lines=None, kept_sha256=None)
+
+    def build(
+        self, *flags: str, kept: Path | None = None, out: Path | None = None, run: str = RUN, reader: str = READER,
+        random: int = 2, enriched: int = 2,
+    ) -> RunResult:
+        stdout, stderr = StringIO(), StringIO()
+        code = packets.main([
+            str(self.kept if kept is None else kept), "--run", run, "--reader", reader, "--seed", str(SEED),
+            "--random", str(random), "--enriched", str(enriched), "--out", str(self.output if out is None else out), *flags,
+        ], root=self.checkout, host=self.host, stdout=stdout, stderr=stderr)
+        return RunResult(code, stdout.getvalue(), stderr.getvalue())
+
+    def manifest(self, out: Path | None = None) -> dict[str, Any]:
+        return json.loads(((self.output if out is None else out) / "manifest.json").read_text(encoding="utf-8"))
+
+    def grades_file(
+        self, manifest: Mapping[str, Any], grades: Mapping[int, int] | None = None, *,
+        sat_on: date = SAT_ON, name: str = "grades.txt",
+    ) -> Path:
+        path = self.directory / name
+        prefix = manifest["digest"][:panel.DIGEST_PREFIX_LENGTH]
+        lines = [f"panel: {manifest['reader']} {prefix} {sat_on.isoformat()}"]
+        for item in manifest["items"]:
+            ordinal = item["ordinal"]
+            grade = item["judge_grade"] if grades is None else grades[ordinal]
+            lines.append(f"{ordinal} {grade}")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def take(self, grades: Path, *flags: str, manifest: Path | None = None) -> RunResult:
+        stdout, stderr = StringIO(), StringIO()
+        code = intake.main([str(self.manifest_path if manifest is None else manifest), str(grades), *flags],
+                           root=self.checkout, host=self.host, stdout=stdout, stderr=stderr)
+        return RunResult(code, stdout.getvalue(), stderr.getvalue())
+
+
+class KitTestCase(TestCase):
+    def setUp(self) -> None:
+        self.fixture = PanelFixture(self)
+
+    def assert_success(self, result: RunResult) -> None:
+        self.assertEqual(result.code, 0, result.streams)
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn(SENTINEL, result.streams)
+
+    def assert_refusal(self, result: RunResult, problem: str, fix: str, *, code: int = 1) -> None:
+        self.assertEqual(result.code, code, result.streams)
+        self.assertIn(problem, result.streams)
+        self.assertIn("Fix: " + fix, result.streams)
+        self.assertNotIn(SENTINEL, result.streams)
+        self.assertNotIn("internal error", result.streams)
+
+    def build(self, *flags: str) -> dict[str, Any]:
+        self.assert_success(self.fixture.build(*flags))
+        return self.fixture.manifest()
+
+
+class DrawAndBlindness(KitTestCase):
+    def test_builds_are_byte_identical_and_draw_and_display_use_separate_orders(self) -> None:
+        fixture = self.fixture
+        manifest = self.build()
+        second = fixture.directory / "second"
+        self.assert_success(fixture.build(out=second))
+        for name in ("packet.html", "manifest.json"):
+            self.assertEqual((fixture.output / name).read_bytes(), (second / name).read_bytes())
+
+        def order(answer: kept_answers.KeptAnswer, *prefix: str) -> str:
+            value = json.dumps([*prefix, SEED, answer.case_id, answer.repeat], separators=(",", ":"))
+            return sha256(value.encode()).hexdigest()
+
+        scored = sorted((answer for answer in fixture.answers if "score" in answer.judge), key=order)
+        asked = manifest["asked"]
+        cutoff = asked[panel_record.RANDOM]
+        random = scored[:cutoff]
+        enriched = [answer for answer in scored[cutoff:] if answer.judge["score"] in (0, 1)][:asked[panel_record.FAILURE_ENRICHED]]
+        self.assertTrue(enriched)
+        expected = sorted([*random, *enriched], key=lambda answer: order(answer, "display"))
+        self.assertNotEqual(expected, [*random, *enriched])
+        self.assertEqual([
+            (item["ordinal"], item["case_id"], item["repeat"], item["part"], item["judge_grade"])
+            for item in manifest["items"]
+        ], [
+            (ordinal, answer.case_id, answer.repeat, panel_record.RANDOM if answer in random else panel_record.FAILURE_ENRICHED,
+             answer.judge["score"])
+            for ordinal, answer in enumerate(expected, 1)
+        ])
+        self.assertEqual(manifest["drawn"], {panel_record.RANDOM: len(random), panel_record.FAILURE_ENRICHED: len(enriched)})
+
+    def test_shuffling_unpinned_rehearsal_lines_preserves_the_packet(self) -> None:
+        fixture = self.fixture
+        fixture.unpin()
+        self.build("--rehearsal")
+        original = fixture.kept.read_bytes()
+        fixture.rewrite_kept(fixture.header, reversed(fixture.answers))
+        self.assertNotEqual(fixture.kept.read_bytes(), original)
+        second = fixture.directory / "shuffled"
+        self.assert_success(fixture.build("--rehearsal", out=second))
+        for name in ("packet.html", "manifest.json"):
+            self.assertEqual((fixture.output / name).read_bytes(), (second / name).read_bytes())
+
+    def test_short_parts_and_failed_gradings_are_counted(self) -> None:
+        fixture = self.fixture
+        requested = len(fixture.answers)
+        result = fixture.build(random=1, enriched=requested)
+        self.assert_success(result)
+        manifest = fixture.manifest()
+        drawn = manifest["drawn"][panel_record.FAILURE_ENRICHED]
+        self.assertGreater(drawn, 0)
+        self.assertLess(drawn, requested)
+        self.assertIn(f"failure-enriched {drawn}/{requested}", result.stdout)
+        self.assertIn("failed gradings 1", result.stdout)
+        failed = fixture.answers[-1]
+        self.assertNotIn(failed.case_id, {item["case_id"] for item in manifest["items"]})
+
+        scored = [answer for answer in fixture.answers if "score" in answer.judge]
+        fixture.record_answers(tuple(replace(answer, judge={**answer.judge, "score": 3, "failure_modes": []}) for answer in scored))
+        empty = fixture.directory / "no-low-scores"
+        result = fixture.build(random=requested, enriched=2, out=empty)
+        self.assert_success(result)
+        self.assertIn(f"random {len(scored)}/{requested}, failure-enriched 0/2, failed gradings 0", result.stdout)
+        self.assertEqual(fixture.manifest(empty)["drawn"], {panel_record.RANDOM: len(scored), panel_record.FAILURE_ENRICHED: 0})
+
+    def test_page_exposes_only_reader_material_and_holds_the_judge_data_in_json(self) -> None:
+        manifest = self.build()
+        source = (self.fixture.output / "packet.html").read_text(encoding="utf-8")
+        data_blocks = list(re.finditer(r'<script type="application/json"[^>]*>(.*?)</script>', source, re.S))
+        self.assertEqual(len(data_blocks), 1)
+        block = data_blocks[0]
+        outside = source[:block.start()] + source[block.end():]
+        visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", outside, flags=re.S)
+        self.assertNotRegex(visible, r'<(?:link|iframe|img|embed|object|base)\b|\b(?:src|href|srcset|action|poster)\s*=')
+        self.assertNotRegex(outside, r'https?://|\bfetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon|@import|\burl\s*\(')
+        self.assertNotRegex(visible, r"Judge’s (?:grade|reason|failure modes)|\bdata-judge|failure-enriched|fictitious-(?:message|chunk|document)")
+        self.assertNotIn(judge.FAILURE_MODES[0], outside)
+        self.assertIn("<h3>Reference answer</h3>", visible)
+        answers = {(answer.case_id, answer.repeat): answer for answer in self.fixture.answers}
+        expected_judge = []
+        for item in manifest["items"]:
+            answer = answers[item["case_id"], item["repeat"]]
+            passage = answer.passages[0]
+            for text in (answer.question, answer.reference, answer.answer, passage.caption, passage.text):
+                self.assertIn(text, visible)
+            self.assertIn(f"<h2>Item {item['ordinal']}</h2>", visible)
+            self.assertNotIn(answer.case_id, visible)
+            self.assertNotIn(str(answer.judge["reason"]).split()[0], outside)
+            expected_judge.append({"grade": answer.judge["score"], "failure_modes": answer.judge["failure_modes"],
+                                   "reason": answer.judge["reason"]})
+        self.assertEqual(json.loads(block[1]), expected_judge)
+        self.assertNotIn(SENTINEL, self.fixture.manifest_path.read_text(encoding="utf-8"))
+
+    def test_finish_freezes_and_offers_the_file_and_only_the_save_confirmation_reveals(self) -> None:
+        self.build()
+        source = (self.fixture.output / "packet.html").read_text(encoding="utf-8")
+        script = re.findall(r"<script>(.*?)</script>", source, re.S)[0]
+
+        def handler(control: str) -> str:
+            start = script.index(f'{control}.addEventListener("click"')
+            return script[start:script.index("});", start)]
+
+        self.assertIn('id="download-again"', source)
+        self.assertIn('id="reveal"', source)
+        self.assertNotIn("reveal()", handler("finish"))
+        self.assertIn("offerDownload()", handler("finish"))
+        self.assertIn("offerDownload()", handler("downloadAgain"))
+        self.assertIn("reveal()", handler("confirmSaved"))
+        # Outside the handlers, only a page restored after a confirmed save reveals.
+        self.assertEqual(script.count("reveal();"), 2)
+        self.assertIn("if (revealed) {\n        reveal();", script)
+
+    def test_page_lists_grades_in_the_selected_prompt_order(self) -> None:
+        fixture = self.fixture
+        for prompt, order in (("synthesis@1", [3, 2, 1, 0]), ("synthesis@2", [0, 1, 2, 3])):
+            with self.subTest(prompt=prompt):
+                prompt_id = judge.PROMPT_REGISTRY[prompt].id
+                fixture.header = replace(fixture.header, judge_prompt=prompt_id)
+                fixture.record_answers(tuple(replace(answer, judge={**answer.judge, "prompt": prompt_id})
+                                             for answer in fixture.answers))
+                output = fixture.directory / prompt
+                self.assert_success(fixture.build(out=output))
+                source = (output / "packet.html").read_text(encoding="utf-8")
+                fieldsets = re.findall(r"<fieldset>(.*?)</fieldset>", source, re.S)
+                self.assertEqual(len(fieldsets), len(fixture.manifest(output)["items"]))
+                for fieldset in fieldsets:
+                    self.assertEqual([int(value) for value in re.findall(r'<input type="radio"[^>]+value="(\d)"', fieldset)], order)
+                if prompt == "synthesis@2":
+                    self.assertIn("with the lowest score cap governing", source)
+
+
+class BuilderRefusals(KitTestCase):
+    def test_set_and_score_holds_see_the_changed_case_in_an_unpinned_rehearsal(self) -> None:
+        fixture = self.fixture
+        fixture.unpin()
+        low = next(answer for answer in fixture.answers if answer.judge.get("score") == 0)
+        extra = replace(low, case_id="research-qa-777", message_id="fictitious-extra-turn")
+        failing = fixture.answers[-1]
+        changed_score = replace(low, judge={**low.judge, "score": 1})
+        for label, answers, detail, item in (
+            ("removed", tuple(answer for answer in fixture.answers if answer != low), "1 missing", low),
+            ("added", (*fixture.answers, extra), "1 extra", extra),
+            ("changed", tuple(changed_score if answer == low else answer for answer in fixture.answers), "1 gradings differ", low),
+            ("failed removed", fixture.answers[:-1], "1 missing", failing),
+        ):
+            with self.subTest(label=label):
+                fixture.rewrite_kept(fixture.header, answers)
+                result = fixture.build("--rehearsal")
+                self.assert_refusal(result, "record: refused", "Use the original kept answers file")
+                self.assertIn(detail, result.stdout)
+                self.assertIn(item.case_id, result.stdout)
+                self.assertFalse(fixture.output.exists())
+
+    def test_pin_mismatch_refuses_both_kinds_and_correct_pin_passes_rehearsal(self) -> None:
+        fixture = self.fixture
+        stored = fixture.host.run_row["kept_sha256"]
+        fixture.host.run_row["kept_sha256"] = sha256(b"fictitious different kept answers").hexdigest()
+        for flags in ((), ("--rehearsal",)):
+            with self.subTest(flags=flags):
+                result = fixture.build(*flags)
+                self.assert_refusal(result, "kept file does not match the recorded pin", "Use the original kept answers file")
+                self.assertIn("record: refused", result.stdout)
+                self.assertFalse(fixture.output.exists())
+        fixture.host.run_row["kept_sha256"] = stored
+        result = fixture.build("--rehearsal")
+        self.assert_success(result)
+        self.assertIn("kept pin matches", result.stdout)
+        kept_pin = kept_answers.pin(fixture.kept.read_bytes())
+        self.assertEqual(fixture.manifest()["kept_pin"], {"lines": kept_pin.lines, "sha256": kept_pin.sha256})
+
+    def test_unpinned_run_requires_rehearsal(self) -> None:
+        fixture = self.fixture
+        fixture.unpin()
+        refusal = fixture.build()
+        self.assert_refusal(refusal, "record: refused", "Use a pinned run or pass --rehearsal")
+        self.assertFalse(fixture.output.exists())
+        result = fixture.build("--rehearsal")
+        self.assert_success(result)
+        self.assertIn("unpinned rehearsal", result.stdout)
+        self.assertIsNone(fixture.manifest()["kept_pin"])
+        self.assertIn("<h1>Synthesis panel rehearsal</h1>", (fixture.output / "packet.html").read_text(encoding="utf-8"))
+
+    def test_build_refusals_stop_at_the_first_bad_input_and_leave_outputs_alone(self) -> None:
+        fixture = self.fixture
+        inside = fixture.checkout / "kept.jsonl"
+        inside.write_bytes(fixture.kept.read_bytes())
+        nonempty = fixture.directory / "nonempty"
+        nonempty.mkdir()
+        existing = nonempty / "keep.txt"
+        existing.write_text("fictitious pre-existing file", encoding="utf-8")
+        for attempt, problem, fix in (
+            (lambda: fixture.build(kept=inside), "kept file is inside the checkout", "Move the kept file outside the checkout"),
+            (lambda: fixture.build(kept=fixture.directory / "missing"), "kept: refused", "Use the original kept answers file"),
+            (lambda: fixture.build(out=nonempty), "output directory is not empty", "Choose an empty output directory"),
+            (lambda: fixture.build(out=fixture.checkout / "out"), "output is inside the checkout", "Choose an empty output directory"),
+            (lambda: fixture.build(reader=f"{SENTINEL}_reader"), "reader is not an attorney", "Use a CHU or TRAD attorney role id"),
+            (lambda: fixture.build(enriched=-1), "draw counts cannot be negative", "Set --random and --enriched to non-negative counts"),
+            (lambda: fixture.build(run=str(UUID(int=7))), "kept header does not name", "Use the id of the recorded synthesis run"),
+        ):
+            with self.subTest(problem=problem):
+                result = attempt()
+                self.assert_refusal(result, problem, fix)
+                self.assertFalse(fixture.output.exists())
+        self.assertEqual(fixture.host.events, [])
+        self.assertEqual(list(fixture.checkout.iterdir()), [inside])
+        self.assertEqual(list(nonempty.iterdir()), [existing])
+        self.assertEqual(existing.read_text(encoding="utf-8"), "fictitious pre-existing file")
+
+        fixture.host.uid = 1
+        self.assert_refusal(fixture.build(), "root privileges are required", "Run sudo python3 -B -m tools.panel.packets")
+        self.assertEqual(fixture.host.events, [])
+        fixture.host.uid = 0
+        self.assert_refusal(fixture.build(random=0), "draw: refused", "Ask for at least one random item")
+        self.assertFalse(fixture.output.exists())
+        fixture.host.run_row["slice"] = "fictitious-other-slice"
+        self.assert_refusal(fixture.build(), "record: refused", "Use the id of the recorded synthesis run")
+        self.assertFalse(fixture.output.exists())
+
+    def test_a_failed_file_write_publishes_neither_file(self) -> None:
+        fixture = self.fixture
+        real_write = packets.kits.write_atomic
+
+        def fail_manifest(path: Path, payload: bytes, **kwargs: Any) -> None:
+            if path.name == fixture.manifest_path.name:
+                raise OSError(f"{SENTINEL}_write_diagnostic")
+            real_write(path, payload, **kwargs)
+
+        before = set(fixture.directory.iterdir())
+        with patch.object(packets.kits, "write_atomic", side_effect=fail_manifest):
+            result = fixture.build()
+        self.assert_refusal(result, "write: refused", "Choose a writable, empty output directory")
+        self.assertEqual(set(fixture.directory.iterdir()), before)
+
+    def test_malformed_kept_file_and_unknown_prompt_refuse_before_the_record(self) -> None:
+        fixture = self.fixture
+        malformed = fixture.directory / "malformed.jsonl"
+        malformed.write_text(f"{SENTINEL}_malformed\n", encoding="utf-8")
+        self.assert_refusal(fixture.build(kept=malformed), "kept: refused", "Use the original kept answers file")
+        unknown = replace(fixture.header, judge_prompt="fictitious-prompt@1")
+        fixture.rewrite_kept(unknown, tuple(
+            replace(answer, judge={**answer.judge, "prompt": unknown.judge_prompt}) for answer in fixture.answers
+        ))
+        self.assert_refusal(fixture.build(), "judge prompt has no packet grading scale", "Use a kept run with a supported")
+        self.assertEqual(fixture.host.events, [])
+        self.assertFalse(fixture.output.exists())
+
+
+class Digest(KitTestCase):
+    def test_digest_moves_for_each_bound_field_in_the_loaded_manifest(self) -> None:
+        manifest = self.build()
+        original = manifest["digest"]
+        self.assertEqual(panel.packet_digest(manifest), original)
+        pin = manifest["kept_pin"]
+        different_hash = sha256(b"fictitious replacement content").hexdigest()
+        changes = {
+            "packet_format": manifest["packet_format"] + 1,
+            "kind": panel_record.REHEARSAL,
+            "run_id": str(UUID(int=2)),
+            "run_started_at": (START + timedelta(seconds=1)).isoformat(),
+            "product_version": "0.0.0-fictitious-other-version",
+            "stack": "production",
+            "judge_prompt": next(key for key in judge.PROMPT_REGISTRY if key.startswith("synthesis@") and key != PROMPT),
+            "reader": "TRAD-attorney-2",
+            "seed": manifest["seed"] + 1,
+        }
+        self.assertEqual(set(changes), set(panel.MANIFEST_KEYS) - {"kept_pin", "items", "asked", "drawn", "digest"})
+        for key, value in changes.items():
+            with self.subTest(key=key):
+                self.assertNotEqual(panel.packet_digest({**manifest, key: value}), original)
+        for changed_pin in ({**pin, "lines": pin["lines"] + 1}, {**pin, "sha256": different_hash}, None):
+            with self.subTest(kept_pin=changed_pin):
+                self.assertNotEqual(panel.packet_digest({**manifest, "kept_pin": changed_pin}), original)
+        first, *rest = manifest["items"]
+        fields_to_change = {
+            "ordinal": len(manifest["items"]) + 1,
+            "case_id": "research-qa-777",
+            "repeat": first["repeat"] + 1,
+            "part": panel_record.RANDOM if first["part"] == panel_record.FAILURE_ENRICHED else panel_record.FAILURE_ENRICHED,
+            "judge_grade": (first["judge_grade"] + 1) % 4,
+            "content_hash": different_hash,
+        }
+        self.assertEqual(set(fields_to_change), set(panel.ITEM_KEYS))
+        for key, value in fields_to_change.items():
+            with self.subTest(item_key=key):
+                self.assertNotEqual(panel.packet_digest({**manifest, "items": [{**first, key: value}, *rest]}), original)
+
+    def test_each_reader_text_changes_its_content_hash_without_a_kept_pin(self) -> None:
+        fixture = self.fixture
+        fixture.unpin()
+        manifest = self.build("--rehearsal")
+        first = manifest["items"][0]
+        answer = next(answer for answer in fixture.answers if (answer.case_id, answer.repeat) == (first["case_id"], first["repeat"]))
+        passage = answer.passages[0]
+        variants = {
+            "question": replace(answer, question=answer.question + " revised"),
+            "reference": replace(answer, reference=answer.reference + " revised"),
+            "answer": replace(answer, answer=answer.answer + " revised"),
+            "caption": replace(answer, passages=(replace(passage, caption=passage.caption + " revised"),)),
+            "passage": replace(answer, passages=(replace(passage, text=passage.text + " revised"),)),
+            "reason": replace(answer, judge={**answer.judge, "reason": f"{SENTINEL}_revised_reason"}),
+            "failure_modes": replace(answer, judge={**answer.judge, "failure_modes": [judge.FAILURE_MODES[-1]]}),
+        }
+        for key, changed in variants.items():
+            with self.subTest(key=key):
+                fixture.rewrite_kept(fixture.header, (changed if item == answer else item for item in fixture.answers))
+                out = fixture.directory / f"revised-{key}"
+                self.assert_success(fixture.build("--rehearsal", out=out))
+                revised = fixture.manifest(out)
+                self.assertNotEqual(revised["items"][0]["content_hash"], first["content_hash"])
+                expected = deepcopy(manifest)
+                expected["digest"] = revised["digest"]
+                expected["items"][0]["content_hash"] = revised["items"][0]["content_hash"]
+                self.assertEqual(revised, expected)
+                self.assertNotEqual(revised["digest"], manifest["digest"])
+
+    def test_intake_recomputes_the_digest_and_refuses_moved_ordinals_and_changed_parts(self) -> None:
+        fixture = self.fixture
+        manifest = self.build()
+        grades = fixture.grades_file(manifest)
+        original = fixture.manifest_path.read_bytes()
+        tampered = fixture.directory / "tampered.json"
+        original_events = fixture.host.events.copy()
+        for change in ("ordinal", "part"):
+            with self.subTest(change=change):
+                mutated = deepcopy(manifest)
+                first, second = mutated["items"][:2]
+                if change == "ordinal":
+                    first["ordinal"], second["ordinal"] = second["ordinal"], first["ordinal"]
+                else:
+                    first["part"] = panel_record.RANDOM if first["part"] == panel_record.FAILURE_ENRICHED else panel_record.FAILURE_ENRICHED
+                tampered.write_text(json.dumps(mutated), encoding="utf-8")
+                result = fixture.take(grades, manifest=tampered)
+                self.assert_refusal(result, "manifest: refused — packet digest does not match", "Use the original manifest")
+                self.assertEqual(fixture.host.events, original_events)
+        self.assertEqual(fixture.host.rows, [])
+        self.assertEqual(fixture.manifest_path.read_bytes(), original)
+
+
+class IntakeRefusals(KitTestCase):
+    def test_manifest_format_precedes_shape_and_rehearsal_must_match_both_ways(self) -> None:
+        fixture = self.fixture
+        manifest = self.build()
+        grades = fixture.grades_file(manifest)
+        bad = fixture.directory / "bad-manifest.json"
+        before = fixture.host.events.copy()
+        for text, problem in (
+            ("fictitious malformed json", "manifest is not JSON"),
+            (json.dumps({"packet_format": manifest["packet_format"] + 1}), "unsupported packet format"),
+            (json.dumps({"packet_format": manifest["packet_format"]}), "invalid packet shape"),
+        ):
+            with self.subTest(problem=problem):
+                bad.write_text(text, encoding="utf-8")
+                self.assert_refusal(fixture.take(grades, manifest=bad), problem, "Use the original manifest")
+        self.assert_refusal(fixture.take(grades, manifest=bad.with_name("missing.json")),
+                            "manifest cannot be read", "Use the original manifest")
+        self.assert_refusal(fixture.take(grades, "--rehearsal"), "manifest: refused", "Remove --rehearsal")
+        self.assertEqual(fixture.host.events, before)
+        rehearsal = fixture.directory / "rehearsal"
+        self.assert_success(fixture.build("--rehearsal", out=rehearsal))
+        before = fixture.host.events.copy()
+        self.assert_refusal(fixture.take(grades, manifest=rehearsal / "manifest.json"), "manifest: refused", "Pass --rehearsal")
+        self.assertEqual(fixture.host.events, before)
+        self.assertEqual(fixture.host.rows, [])
+
+    def test_all_grade_findings_are_reported_before_any_record_access(self) -> None:
+        fixture = self.fixture
+        manifest = self.build()
+        grades = fixture.directory / "invalid-grades.txt"
+        outside = len(manifest["items"]) + 1
+        grades.write_text(
+            f"panel: {SENTINEL}_reader {SENTINEL}_prefix 2026-02-30\n"
+            f"1 4\n1 2\n{outside} 3\n{SENTINEL}_ordinal 0\n", encoding="utf-8",
+        )
+        before = fixture.host.events.copy()
+        result = fixture.take(grades)
+        self.assert_refusal(result, "grades: refused", "Use this packet's grades file")
+        findings = (
+            "header reader differs", "header digest prefix differs", "header date is not a valid YYYY-MM-DD date",
+            "ordinal 1 has an invalid grade", "ordinal 1 appears more than once", f"ordinal {outside} is outside this packet",
+            "line 5 has an invalid ordinal", *(f"ordinal {item['ordinal']} is missing" for item in manifest["items"][1:]),
+        )
+        self.assertEqual(sum(line.startswith("grades: refused") for line in result.stdout.splitlines()), 1)
+        self.assertIn(f"{len(findings)} findings", result.stdout)
+        for finding in findings:
+            with self.subTest(finding=finding):
+                self.assertIn(finding, result.stdout)
+        self.assert_refusal(fixture.take(grades.with_name("missing.txt")), "grades file cannot be read", "Use this packet's grades file")
+        self.assertEqual(fixture.host.events, before)
+        self.assertEqual(fixture.host.rows, [])
+
+    def test_short_grades_file_refuses_the_whole_sitting(self) -> None:
+        fixture = self.fixture
+        manifest = self.build()
+        grades = fixture.grades_file(manifest)
+        lines = grades.read_text(encoding="utf-8").splitlines()
+        grades.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+        before = fixture.host.events.copy()
+        result = fixture.take(grades)
+        self.assert_refusal(result, "grades: refused", "Use this packet's grades file")
+        self.assertIn(f"ordinal {manifest['items'][-1]['ordinal']} is missing", result.stdout)
+        self.assertEqual(fixture.host.events, before)
+        self.assertEqual(fixture.host.rows, [])
+
+    def test_run_identity_mismatch_refuses_before_sitting_reads_or_writes(self) -> None:
+        fixture = self.fixture
+        manifest = self.build()
+        grades = fixture.grades_file(manifest)
+        for key, different in (
+            ("run_id", str(UUID(int=3))), ("started_at", (START + timedelta(seconds=1)).isoformat()),
+            ("product_version", "0.0.0-fictitious-other-version"), ("stack", "production"),
+        ):
+            with self.subTest(key=key):
+                before = len(fixture.host.events)
+                with patch.dict(fixture.host.run_row, {key: different}):
+                    result = fixture.take(grades)
+                self.assert_refusal(result, "record: refused", "Use the packet and grades for a run present")
+                self.assertEqual(fixture.host.events[before:], ["run"])
+        self.assertEqual(fixture.host.rows, [])
+
+    def test_a_non_root_intake_refuses_before_reading_the_manifest(self) -> None:
+        fixture = self.fixture
+        fixture.host.uid = 1
+        result = fixture.take(fixture.directory / "missing-grades.txt")
+        self.assert_refusal(result, "root privileges are required", "Run sudo python3 -B -m tools.panel.intake")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(fixture.host.events, [])
+        self.assertEqual(fixture.host.rows, [])
+
+
+class RoundTrip(KitTestCase):
+    def test_grades_round_trip_to_rows_and_the_random_part_supplies_m18(self) -> None:
+        fixture = self.fixture
+        manifest = self.build()
+        random = [item for item in manifest["items"] if item["part"] == panel_record.RANDOM]
+        enriched = [item for item in manifest["items"] if item["part"] == panel_record.FAILURE_ENRICHED]
+        self.assertEqual((len(random), len(enriched)), (2, 2))
+        cross_by_two = {0: 2, 1: 3, 2: 0, 3: 1}
+        same_side_by_one = {0: 1, 1: 0, 2: 3, 3: 2}
+        grades = {item["ordinal"]: 3 for item in enriched}
+        grades[random[0]["ordinal"]] = cross_by_two[random[0]["judge_grade"]]
+        grades[random[1]["ordinal"]] = same_side_by_one[random[1]["judge_grade"]]
+        grades_path = fixture.grades_file(manifest, grades)
+        fixture.kept.unlink()
+        (fixture.output / "packet.html").unlink()
+        before = len(fixture.host.events)
+        with patch.object(intake, "uuid4", wraps=intake.uuid4) as mint:
+            result = fixture.take(grades_path)
+        self.assert_success(result)
+        mint.assert_called_once_with()
+        self.assertEqual(fixture.host.events[before:], ["run", "sitting", "write", "sitting"])
+        self.assertEqual([line.split(":", 1)[0] for line in result.stdout.splitlines()[:5]],
+                         ["manifest", "grades", "record", "write", "read-back"])
+        self.assertIn("random → 2 items, 1 disagreements, 2 differing, 1 two or more apart", result.stdout)
+        self.assertIn("failure-enriched → 2 items, 2 disagreements, 2 differing, 2 two or more apart", result.stdout)
+        self.assertIn("M18: 50.0% (1/2), 95% Wilson interval 9.5% to 90.5%", result.stdout.splitlines())
+        for part, items in ((panel_record.RANDOM, random), (panel_record.FAILURE_ENRICHED, enriched)):
+            pairs = [(grades[item["ordinal"]], item["judge_grade"]) for item in items]
+            # Each reader has one grade across both items and the judge grades differ, so chance equals observed.
+            self.assertEqual(len({reader for reader, _ in pairs}), 1)
+            self.assertEqual(len({judge_grade for _, judge_grade in pairs}), 2)
+            self.assertIn(f"summary: {part} quadratic-weighted κ → 0.000", result.stdout.splitlines())
+            table = [f"summary: {part} reader {reader} → "
+                     + " ".join(str(pairs.count((reader, judge_grade))) for judge_grade in range(4))
+                     + " (judge 0–3)" for reader in range(4)]
+            self.assertEqual([line for line in result.stdout.splitlines() if line.startswith(f"summary: {part} reader ")], table)
+
+        rows = fixture.host.rows
+        sitting = rows[0]["sitting"]
+        self.assertEqual(UUID(sitting).version, 4)
+        self.assertEqual(rows, [
+            {
+                "sitting": sitting, "kind": manifest["kind"], "sat_on": SAT_ON.isoformat(),
+                "packet_digest": manifest["digest"], "run_id": manifest["run_id"], "run_started_at": manifest["run_started_at"],
+                "product_version": manifest["product_version"], "stack": manifest["stack"],
+                "reader": manifest["reader"], "judge_prompt": manifest["judge_prompt"],
+                **{key: str(item[key]) for key in ("ordinal", "case_id", "repeat", "part", "judge_grade")},
+                "reader_grade": str(grades[item["ordinal"]]),
+            }
+            for item in manifest["items"]
+        ])
+        self.assertNotIn(SENTINEL, repr(rows))
+        self.assertNotIn(SENTINEL, repr(fixture.host.calls))
+        self.assertNotIn(SENTINEL, fixture.manifest_path.read_text(encoding="utf-8"))
+
+    def test_dry_run_stops_after_the_record_checks_and_marks_the_summary_proposed(self) -> None:
+        fixture = self.fixture
+        fixture.unpin()
+        manifest = self.build("--rehearsal")
+        grades = fixture.grades_file(manifest)
+        before = len(fixture.host.events)
+        with patch.object(intake, "uuid4", wraps=intake.uuid4) as mint:
+            result = fixture.take(grades, "--rehearsal", "--dry-run")
+        self.assert_success(result)
+        mint.assert_not_called()
+        self.assertEqual(fixture.host.events[before:], ["run", "sitting"])
+        self.assertIn("summary: proposed random", result.stdout)
+        count = manifest["drawn"][panel_record.RANDOM]
+        self.assertIn(f"M18: proposed 0.0% (0/{count}), 95% Wilson interval 0.0% to 65.8%", result.stdout.splitlines())
+        for part in (panel_record.RANDOM, panel_record.FAILURE_ENRICHED):
+            self.assertIn(f"summary: proposed {part} quadratic-weighted κ → 1.000", result.stdout.splitlines())
+            self.assertEqual(re.findall(rf"^summary: proposed {part} reader (\d) →", result.stdout, re.M), list("0123"))
+            self.assertNotRegex(result.stdout, rf"(?m)^summary: {part} ")
+        self.assertIn("rehearsal, no reading counts it", result.stdout)
+        self.assertNotRegex(result.stdout, r"(?m)^(?:write|read-back):")
+        self.assertEqual(fixture.host.rows, [])
+
+    def test_empty_failure_part_reports_undefined_kappa_and_four_zero_rows(self) -> None:
+        fixture = self.fixture
+        self.assert_success(fixture.build(enriched=0))
+        result = fixture.take(fixture.grades_file(fixture.manifest()))
+        self.assert_success(result)
+        part = panel_record.FAILURE_ENRICHED
+        self.assertIn(f"summary: {part} quadratic-weighted κ → not measurable", result.stdout.splitlines())
+        self.assertEqual([line for line in result.stdout.splitlines() if line.startswith(f"summary: {part} reader ")], [
+            f"summary: {part} reader {reader} → 0 0 0 0 (judge 0–3)" for reader in range(4)
+        ])
+
+    def test_second_intake_refuses_at_record_without_another_write(self) -> None:
+        fixture = self.fixture
+        grades = fixture.grades_file(self.build())
+        self.assert_success(fixture.take(grades))
+        before = len(fixture.host.events)
+        rows = fixture.host.rows.copy()
+        result = fixture.take(grades)
+        self.assert_refusal(result, "record: refused — packet is already recorded", "Use the existing record")
+        self.assertEqual(fixture.host.events[before:], ["run", "sitting"])
+        self.assertEqual(fixture.host.rows, rows)
+
+    def test_an_overlapping_intake_loses_at_the_key_with_the_same_or_a_different_date(self) -> None:
+        fixture = self.fixture
+        manifest = self.build()
+        grades = fixture.grades_file(manifest)
+        another_day = SAT_ON + timedelta(days=1)
+        another_file = fixture.grades_file(manifest, sat_on=another_day, name="another-date.txt")
+        for winner_file, winner_day in ((grades, SAT_ON), (another_file, another_day)):
+            with self.subTest(winner_day=winner_day):
+                fixture.host.rows.clear()
+                fixture.host.attempts.clear()
+                before = len(fixture.host.events)
+                winners: list[RunResult] = []
+                fixture.host.before_write = lambda path=winner_file, results=winners: results.append(fixture.take(path))
+                loser = fixture.take(grades)
+                [winner] = winners
+                self.assert_success(winner)
+                self.assert_refusal(loser, "write: refused — packet is already recorded", "Use the existing record")
+                self.assertIn("record: ok", loser.stdout)
+                self.assertNotIn("read-back:", loser.stdout)
+                self.assertEqual(fixture.host.events[before:],
+                                 ["run", "sitting", "write", "run", "sitting", "write", "sitting", "sitting"])
+                rejected, accepted = fixture.host.attempts
+                self.assertEqual(len(rejected), len(manifest["items"]))
+                self.assertEqual({row["sat_on"] for row in rejected}, {SAT_ON.isoformat()})
+                self.assertEqual({row["sat_on"] for row in fixture.host.rows}, {winner_day.isoformat()})
+                self.assertEqual(fixture.host.rows, accepted)
+                self.assertNotEqual(rejected[0]["sitting"], accepted[0]["sitting"])
+
+    def test_other_write_failure_retains_its_exit_status_and_leaves_no_rows(self) -> None:
+        fixture = self.fixture
+        grades = fixture.grades_file(self.build())
+        fixture.host.fail_write = True
+        before = len(fixture.host.events)
+        result = fixture.take(grades)
+        self.assert_refusal(result, "write: refused — panel write failed (exit 3)", "Run docker compose")
+        self.assertEqual(fixture.host.events[before:], ["run", "sitting", "write", "sitting"])
+        self.assertEqual(fixture.host.rows, [])
+
+
+class KitContracts(TestCase):
+    def test_every_registered_synthesis_prompt_has_its_own_prompt_words(self) -> None:
+        synthesis = {name: prompt for name, prompt in judge.PROMPT_REGISTRY.items() if name.startswith("synthesis@")}
+        self.assertEqual(set(packets._RUBRICS), set(synthesis))
+        score_order = {"synthesis@1": [3, 2, 1, 0], "synthesis@2": [0, 1, 2, 3]}
+        for name, prompt in synthesis.items():
+            system_text = " ".join(prompt.system.casefold().split())
+            choices = packets._RUBRICS[name].choices
+            self.assertEqual([grade for grade, _ in choices], score_order[name])
+            for grade, words in choices:
+                with self.subTest(prompt=name, grade=grade):
+                    normalized = " ".join(words.casefold().split())
+                    self.assertTrue(normalized)
+                    self.assertIn(normalized, system_text)
+
+    def test_imports_keep_the_panel_independent_of_the_other_attorney_kits(self) -> None:
+        forbidden = tuple(f"tools.{name}" for name in ("judgments", "signoffs"))
+        for module in (panel, packets, intake):
+            assert module.__file__ is not None
+            tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+            imports: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imports.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    source = resolve_name("." * node.level + (node.module or ""), module.__package__)
+                    imports.add(source)
+                    imports.update(f"{source}.{alias.name}" for alias in node.names)
+            with self.subTest(module=module.__name__):
+                self.assertEqual({name for name in imports if any(name == prefix or name.startswith(prefix + ".")
+                                                                  for prefix in forbidden)}, set())
+
+    def test_required_arguments_have_usage_and_a_fix(self) -> None:
+        for command in (packets.main, intake.main):
+            with self.subTest(command=command.__module__):
+                stdout, stderr = StringIO(), StringIO()
+                self.assertEqual(command([], stdout=stdout, stderr=stderr), 2)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("usage: panel", stderr.getvalue())
+                self.assertIn("Fix: Run sudo python3 -B -m", stderr.getvalue())

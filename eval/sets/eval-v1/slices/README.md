@@ -134,17 +134,27 @@ with its cases and changes only by append, with a superseding case appended
 after its predecessor. The case file's `synthetic-existence.held-out.ids`
 sidecar defines the held-out split.
 
-The `smoke` slice is the push gate's, with one list per source list. Its
-guardrails lists name the frontend sample's six cases, each run at the service
-door and through the frontend. Its two extraction lists mirror `extraction`'s
-and change with them. Every list changes only by append; a successor to a
-superseded sample case is appended to the lists and named in the runner's
+The push gate runs the `smoke` slice. Its guardrail lists name the frontend
+sample's six cases, each run at the service door and through the frontend.
+Its two extraction lists mirror `extraction`'s and change with them.
+`harvest.ids` leaves at the export boundary with its cases.
+
+The `lookup.ids`, `unanswerable.ids`, and `section-attribution.ids` lists
+run full Research turns. Each list starts with the first two qualifying cases,
+or the only qualifying case, in its category's `synthetic.ids` order. The
+selection comes from a run of the whole category on the CI sibling's sample
+generation. A qualifying case is counted by that run, sits outside its case
+file's held-out list, passes with no problem code, and fails none of its
+citation precision, fabrication, and pincite precision rows.
+A treatment case must also reach the treatment check. A category with no
+qualifying case can join by appending a list once a case qualifies.
+
+Each Research part owns its category in `smoke`. The `gold-drop` part owns
+no categories and runs in every smoke over the sibling's sample generation.
+Its verdict gates smoke. Every list changes only by append. Append a successor
+to a superseded guardrail sample case and name it in the runner's
 `FRONTEND_SAMPLE` constant in `gideon/evaluation/guardrails_slice.py` in the
-same release. The `gold-drop` part has no list: it runs in every smoke over
-the sibling's sample generation, and its verdict is smoke's. When the research-qa
-lists join at sign-off intake, the Research QA runners take ownership of their
-categories in `smoke` from `gold-drop`. `harvest.ids` leaves at the export
-boundary with its cases.
+same release.
 
 The `segmenter-300` slice has one list, `segmenter-300/sample.ids`, with every
 drawn case id, a superseding case's appended after it. A case without a checked

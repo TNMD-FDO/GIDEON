@@ -947,13 +947,16 @@ class ServiceDoor(unittest.TestCase):
 
     def test_service_guard_counts_stream_as_one_call_per_case(self) -> None:
         # The door makes one call per case whichever way the answer is
-        # delivered, so the two runs are refused at the same count.
+        # delivered, so the two runs are refused at the same count, one past
+        # the any-hour allowance.
+        sessions = 3
+        repeats = run_module.SMOKE_TURNS // sessions + 1
         for streamed in (False, True):
             with self.subTest(stream=streamed), tempfile.TemporaryDirectory() as directory:
                 cases_path = Path(directory) / "cases.yaml"
                 _case_file(cases_path, [{"id": "one", "prompt": "plain", "expect": "answered"}])
                 host = FakeHost()
-                arguments = ["--service", "--repeat", "5", "--concurrent", "3"]
+                arguments = ["--service", "--repeat", str(repeats), "--concurrent", str(sessions)]
                 if streamed:
                     arguments.insert(1, "--stream")
                 code, stdout, stderr = _run_service(
@@ -961,7 +964,9 @@ class ServiceDoor(unittest.TestCase):
                 )
                 self.assertEqual(code, 1)
                 self.assertEqual(stderr, "")
-                self.assertIn("15 turns (3 sessions) during office hours", stdout)
+                self.assertIn(
+                    f"{repeats * sessions} turns ({sessions} sessions) during office hours", stdout
+                )
                 self.assertEqual(host.exec_inputs, [])
 
     def test_streamed_row_keeps_ordered_deltas_and_first_offset_in_record(self) -> None:

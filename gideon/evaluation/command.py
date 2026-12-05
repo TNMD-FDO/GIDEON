@@ -523,8 +523,7 @@ def _compare_reference(
     by case and repeat, with the registry's ceiling cases counted separately.
     """
 
-    research = slice_spec.door_facts_key is not None
-    if research and not is_plain_run(slice_spec, prepared.overrides):
+    if slice_spec.door_facts_key is not None and not is_plain_run(slice_spec, prepared.overrides):
         print("reference: uncompared")
         print(f"reference reason: {_reference_arm_reason(request)}")
         return reference.UNCOMPARED, "", False
@@ -541,7 +540,10 @@ def _compare_reference(
     reference_version = reference_files[0].eval_set_version if reference_files else ""
     reference_generation = (
         reference.reference_generation(loaded_reference)
-        if research and reference_result.ok and loaded_reference is not None and reference_version == loaded.version
+        if (
+            slice_spec.research_reference and reference_result.ok
+            and loaded_reference is not None and reference_version == loaded.version
+        )
         else None
     )
     run_generation = None if prepared.generation is None else prepared.generation.name
@@ -1023,10 +1025,15 @@ def _baseline_flag_problem(
     if arm_flags:
         for name in names:
             spec = SLICE_RUNNERS.get(name)
-            if spec is None or CallSurface.RESEARCH not in spec.run_surfaces(has_ranked=False, query_plan_on=False):
+            if spec is None or not spec.research_reference:
                 verb = "is" if len(given) == 1 else "are"
+                reason = (
+                    "which runs under the shipped configuration"
+                    if spec is not None and CallSurface.RESEARCH in spec.surfaces
+                    else "which does not call /turn"
+                )
                 return Problem(
-                    f"{arm} {verb} not valid for slice {name!r}, which does not call /turn",
+                    f"{arm} {verb} not valid for slice {name!r}, {reason}",
                     fix("", None),
                 )
         if getattr(args, "ranked", None) is not None:
@@ -1262,6 +1269,14 @@ def _generation_detail(resolved: GenerationAccess | None, *, named_to_turn: bool
     return detail + (", named to /turn" if named_to_turn else "")
 
 
+def _turn_generation(request: _Request, resolved: GenerationAccess | None) -> str | None:
+    """Name an explicit generation or the CI sibling's resolved default to /turn."""
+
+    if request.generation_name is None and request.paths.name == CI_STACK and resolved is not None:
+        return resolved.name
+    return cast(str | None, request.generation_name)
+
+
 def _prepare_research(
     request: _Request, seams: _Seams, slice_spec: SliceSpec, resolved: GenerationAccess | None,
     retrieval_overrides: Mapping[str, JSONValue] | None, *, profile_name: str,
@@ -1271,7 +1286,10 @@ def _prepare_research(
     if nogpu.is_no_gpu_host(seams.host):
         # A host without GPUs runs no gideon-api, so no /turn answers there.
         return Problem("this host carries the no-GPU marker and serves no /turn", _NO_GPU_FIX)
-    if request.generation_name is None and resolved is not None and resolved.state != "live":
+    if (
+        request.paths.name == PRODUCTION_STACK and request.generation_name is None
+        and resolved is not None and resolved.state != "live"
+    ):
         promote = report.command(f"index promote {resolved.name}")
         fix = f"Run {promote}, then retry."
         if request.thinking_budget is not None:
@@ -1442,7 +1460,7 @@ def _prepare_on_box(
     door_detail = ""
     turn_overrides: Mapping[str, JSONValue] | None = None
     override_keys: tuple[str, ...] = ()
-    turn_generation = cast(str | None, request.generation_name) if CallSurface.RESEARCH in surfaces else None
+    turn_generation: str | None = None
     expected_config_hash: str | None = None
     if CallSurface.ENGINE not in surfaces:
         if request.paths.name == CI_STACK and CallSurface.STORES in surfaces:
@@ -1465,6 +1483,7 @@ def _prepare_on_box(
                 print_stage(StageResult("preconditions", False, research.problem, research.fix))
                 return None
             turn_overrides, expected_config_hash, door_detail, overrides, override_keys = research
+            turn_generation = _turn_generation(request, resolved_generation)
         elif CallSurface.RANKED_FILE in surfaces:
             door_detail = ", door ranked-file"
         record_facts = _on_box_record_facts(request, seams, config.hardware_profile)
@@ -1696,6 +1715,7 @@ def _prepare_on_box(
             print_stage(StageResult("preconditions", False, research.problem, research.fix))
             return None
         turn_overrides, expected_config_hash, door_detail, overrides, override_keys = research
+        turn_generation = _turn_generation(request, resolved_generation)
     if slice_spec.accepts_selection or request.thinking_budget is not None:
         selection_facts: dict[str, object] = {DEFINITION_KEY: research_qa_slice.DEFINITION_ID}
         if request.unsigned:

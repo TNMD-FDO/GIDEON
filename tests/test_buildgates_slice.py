@@ -1,6 +1,7 @@
 """Build-gates routing, reports, frozen lists, and recorded command outcomes."""
 
 import ast
+import inspect
 import json
 import sys
 import unittest
@@ -29,6 +30,12 @@ from gideon.evaluation.slices import BUILD_GATES_PARTS, SLICE_RUNNERS, SliceSpec
 from tools.exportboundary import absent_from_export
 
 PRIVATE = "[FICTIONAL TEST ONLY: build-gates question and answer]"
+
+
+def _registered_composite() -> smoke_slice.Composite:
+    runner = SLICE_RUNNERS["build-gates"].runner
+    assert inspect.ismethod(runner) and isinstance(runner.__self__, smoke_slice.Composite)
+    return runner.__self__
 
 
 def _parts(
@@ -77,9 +84,9 @@ class BuildGatesFixture(test_golddrop_slice.GoldDropFixture):
         self, *, loaded: LoadedSet | None = None, failed: str | None = None,
         parts: Mapping[str, SliceSpec] | None = None,
     ) -> SliceResult:
-        composite = smoke_slice.Composite(
-            _parts(self.calls, failed=failed) if parts is None else parts,
-            report=buildgates_slice.report,
+        composite = replace(
+            _registered_composite(),
+            parts=_parts(self.calls, failed=failed) if parts is None else parts,
         )
         return composite.run(
             self.loaded if loaded is None else loaded, "build-gates",
@@ -130,7 +137,7 @@ class Routing(BuildGatesFixture):
             ),
         )
 
-    def test_stores_parts_run_even_when_no_case_routes_to_them(self) -> None:
+    def test_registered_listless_parts_run_even_when_no_case_routes_to_them(self) -> None:
         counted = select_cases(self.loaded, "build-gates").counted
         stores_categories = frozenset().union(*(
             spec.categories for spec in BUILD_GATES_PARTS.values()
@@ -152,6 +159,18 @@ class Routing(BuildGatesFixture):
                 with self.subTest(part=name):
                     self.assertEqual(select_cases(narrowed, "build-gates").counted, ())
         self.assertCountEqual((row.case_id for row in result.results), kept)
+
+    def test_explicit_listless_names_control_which_unrouted_parts_run(self) -> None:
+        loaded = replace(self.loaded, slices={**self.loaded.slices, "build-gates": ()})
+        composite = replace(
+            _registered_composite(), parts=_parts(self.calls), listless=frozenset({"extraction"}),
+        )
+        result = composite.run(loaded, "build-gates", test_golddrop_slice._context(self.host))
+        self.assertEqual([name for name, _narrowed in self.calls], ["extraction"])
+        self.assertIn("  extraction pass\n", result.report)
+        self.assertIn("  count-gates not run\n", result.report)
+        self.assertFalse(result.verdict)
+        self.assertEqual(result.results, ())
 
     def test_each_failing_part_fails_the_suite_by_name(self) -> None:
         for name in BUILD_GATES_PARTS:
@@ -257,6 +276,10 @@ class RegistryAndLists(unittest.TestCase):
         self.assertFalse(spec.compares_reference)
         self.assertEqual(spec.categories, frozenset())
         self.assertIsNone(spec.engine_calls)
+        self.assertEqual(
+            _registered_composite().listless,
+            frozenset(name for name, part in BUILD_GATES_PARTS.items() if CallSurface.STORES in part.surfaces),
+        )
 
     def test_committed_lists_load_and_mirror_parts_with_no_gold_drop_list(self) -> None:
         loaded = _load(ROOT / SET_ROOT)
@@ -291,7 +314,9 @@ class Command(BuildGatesFixture):
                 row = _generation_row(state="built")
                 host.generation_output = json.dumps(row) + "\n"
                 self.calls.clear()
-                composite = smoke_slice.Composite(_parts(self.calls, failed=failed), report=buildgates_slice.report)
+                composite = replace(
+                    _registered_composite(), parts=_parts(self.calls, failed=failed),
+                )
                 registry = {**SLICE_RUNNERS, "build-gates": replace(SLICE_RUNNERS["build-gates"], runner=composite.run)}
                 with (
                     patch.object(command, "SLICE_RUNNERS", registry),

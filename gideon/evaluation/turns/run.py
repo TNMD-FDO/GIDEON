@@ -41,12 +41,14 @@ STOP_SWEEP_SECONDS: Final[float] = 60.0
 # limit rather than the frontend's logs.
 CUT_AT: Final[str] = f"cut at {TURN_TIMEOUT_SECONDS:.0f} s"
 # A handful of engine calls may run at any hour, a longer run only in the
-# quiet window or on a weekend; this is the handful — a starting value, moved
-# from eight to twelve by the push smoke's measured need of twelve calls. The
-# harness's daytime guard and eval run's window waiver both read it. A
-# browser turn counts BROWSER_ENGINE_CALLS_PER_TURN engine calls, a Legal turn
+# quiet window or on a weekend; this is the handful, the push smoke's counted
+# need, so a hand-started run may make as many calls as smoke does. It moved
+# from twelve to thirty when smoke's six Research cases, three engine calls
+# each, joined the guardrail sample's twelve. The harness's daytime guard and
+# eval run's window waiver both read it. A browser turn counts
+# BROWSER_ENGINE_CALLS_PER_TURN engine calls, a Legal turn
 # LEGAL_ENGINE_CALLS_PER_TURN.
-SMOKE_TURNS: Final[int] = 12
+SMOKE_TURNS: Final[int] = 30
 # A frontend page's turn sends the answer, then the page's title and tag tasks
 # (follow-ups are rendered off in render/owui.py); the API mode's managed turn
 # sends no background tasks. The starting value reflects 65 engine calls for

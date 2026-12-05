@@ -89,6 +89,7 @@ from gideon.evaluation import (
     results,
     sampling,
     signoffs,
+    smoke_slice,
     stacks,
     window,
 )
@@ -1706,6 +1707,7 @@ def _invoke_engine_command(
     verdicts: Mapping[str, bool] | None = None,
     run_id_factory: Callable[[], str] | None = None,
     flags: tuple[str, ...] = (),
+    research_probe: Mock | None = None,
 ) -> tuple[int, str, str, dict[str, list[Any]]]:
     observed: dict[str, list[Any]] = {
         "contexts": [],
@@ -1776,6 +1778,10 @@ def _invoke_engine_command(
         patch.object(command.access, "read_eval_password", return_value="fictitious-password"),
         patch.object(command.access, "make_client_factory", side_effect=make_client),
         patch.object(command.door, "probe", side_effect=probe_door),
+        patch.object(
+            command.research_door, "probe",
+            new=Mock(return_value=None) if research_probe is None else research_probe,
+        ),
         patch.object(command, "SLICE_RUNNERS", replacement),
         patch.object(command.stacks.secrets, "select_directory") as select_directory,
     ):
@@ -1812,12 +1818,11 @@ class ResearchReferences(unittest.TestCase):
         stack_name: str = PRODUCTION_STACK, bounds_ok: bool = True,
     ) -> tuple[int, str, str]:
         result = SliceResult(bounds_ok, "Fictitious Research results\n", rows)
-        with patch.object(command.research_door, "probe", return_value=None):
-            code, stdout, stderr, _ = _invoke_engine_command(
-                host, slice_name=slice_name, stack_name=stack_name, kind="manual",
-                checkout=self.checkout, flags=flags, on_run=lambda _context: result,
-                generation_reply=json.dumps(self.live if row is None else row) + "\n",
-            )
+        code, stdout, stderr, _ = _invoke_engine_command(
+            host, slice_name=slice_name, stack_name=stack_name, kind="manual",
+            checkout=self.checkout, flags=flags, on_run=lambda _context: result,
+            generation_reply=json.dumps(self.live if row is None else row) + "\n",
+        )
         return code, stdout, stderr
 
     def test_plain_run_compares_on_its_generation_and_with_a_legacy_reference(self) -> None:
@@ -1828,6 +1833,20 @@ class ResearchReferences(unittest.TestCase):
                 self.assertEqual((code, stderr), (0, ""), stdout)
                 _assert_comparison_lines(self, stdout, "current", "pass")
                 self.assertNotIn("reference reason:", stdout)
+
+    def test_smoke_reference_regresses_across_generations(self) -> None:
+        case_id = self.plant_reference("smoke", generation_id=self.live["gen_id"])
+        sample = _sibling_row(self.checkout)
+        self.assertNotEqual(sample["gen_id"], self.live["gen_id"])
+        code, stdout, stderr = self.run_slice(
+            "smoke", EvalHost(), (CaseResult(case_id, 1, "fail", {}),),
+            stack_name=CI_STACK, row=sample,
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        _assert_comparison_lines(self, stdout, "regressed", "pass")
+        self.assertIn(f"regressed {case_id}", stdout.splitlines())
+        self.assertIn("gate: refuse", stdout)
+        self.assertNotIn("reference reason:", stdout)
 
     def test_arm_and_selection_skip_the_reference_read(self) -> None:
         self.plant_reference(LOOKUP, generation_id=self.live["gen_id"])
@@ -3003,8 +3022,16 @@ class SliceRegistry(unittest.TestCase):
         self.assertIsNone(spec.engine_calls)
         self.assertIsNone(spec.turn_calls)
         self.assertIsNone(spec.decision)
-        self.assertIs(SMOKE_PARTS["gold-drop"], spec)
-        self.assertEqual(tuple(SMOKE_PARTS), ("guardrails", "extraction", "gold-drop"))
+        self.assertEqual(SMOKE_PARTS["gold-drop"], replace(spec, categories=frozenset()))
+        self.assertIs(BUILD_GATES_PARTS["gold-drop"], spec)
+
+    def test_smoke_research_parts_are_registered_entries_in_order(self) -> None:
+        research_parts = (LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT)
+        self.assertEqual(smoke_slice.RESEARCH_PART_ORDER, research_parts)
+        self.assertEqual(tuple(SMOKE_PARTS), ("guardrails", "extraction", "gold-drop", *research_parts))
+        for name in research_parts:
+            with self.subTest(name=name):
+                self.assertIs(SMOKE_PARTS[name], SLICE_RUNNERS[name])
 
     def test_research_qa_entries_settings(self) -> None:
         for category, prompt, reported, metric_name, metric in (
@@ -3103,10 +3130,14 @@ class SliceRegistry(unittest.TestCase):
                 self.assertFalse(spec.accepts_thinking_budget)
                 self.assertEqual(spec.door_facts_key, "research")
                 self.assertEqual(spec.judge_prompt, prompt_id)
-                for field in ("decision", "engine_calls", "turn_calls", "ceiling_cases", "door_definition_id"):
+                for field in ("decision", "engine_calls", "ceiling_cases", "door_definition_id"):
                     with self.subTest(field=field):
                         self.assertIsNone(getattr(spec, field))
-                self.assertNotIn(name, SMOKE_PARTS)
+                if name in (LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT):
+                    self.assertIs(spec.turn_calls, research_qa_slice.turn_calls)
+                else:
+                    self.assertIsNone(spec.turn_calls)
+                    self.assertNotIn(name, SMOKE_PARTS)
                 self.assertNotIn(name, BUILD_GATES_PARTS)
                 self.assertEqual((spec.gate_pass, spec.gate_fail, spec.gate_fix), (
                     gate_pass + self.answer_gate_pass, gate_fail + self.answer_gate_fail, self.answer_gate_fix + gate_fix,
@@ -3116,13 +3147,19 @@ class SliceRegistry(unittest.TestCase):
         report_only = {"judgments", RETRIEVAL, SYNTHESIS, *REPORTED_SLICES}
         gated = {LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT, EXISTENCE}
         self.assertEqual({
-            name for name, spec in SLICE_RUNNERS.items() if spec.door_facts_key is not None
+            name for name, spec in SLICE_RUNNERS.items() if spec.research_reference
         }, report_only | gated)
         for name, spec in SLICE_RUNNERS.items():
             with self.subTest(name=name):
                 if name in report_only | gated:
                     self.assertTrue(spec.compares_reference)
                 self.assertEqual(spec.regression_fails_gate, name not in report_only)
+
+    def test_research_reference_requires_surface_and_comparison(self) -> None:
+        with self.assertRaisesRegex(ValueError, "must name the Research surface"):
+            replace(SLICE_RUNNERS["extraction"], research_reference=True)
+        with self.assertRaisesRegex(ValueError, "must compare a reference"):
+            replace(SLICE_RUNNERS[LOOKUP], compares_reference=False)
 
     def test_report_readings_advance_both_research_definition_ids(self) -> None:
         self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@6")
@@ -3201,9 +3238,12 @@ class SliceRegistry(unittest.TestCase):
     def test_smoke_surfaces_are_the_union_of_its_parts(self) -> None:
         self.assertIs(CallSurface, results.CallSurface)
         self.assertEqual(CallSurface.__module__, "gideon.evaluation.results")
-        self.assertIn(CallSurface.STORES, SLICE_RUNNERS["smoke"].surfaces)
+        smoke = SLICE_RUNNERS["smoke"]
+        self.assertIn(CallSurface.STORES, smoke.surfaces)
+        self.assertIn(CallSurface.RESEARCH, smoke.surfaces)
+        self.assertEqual(smoke.door_facts_key, SLICE_RUNNERS[LOOKUP].door_facts_key)
         self.assertEqual(
-            SLICE_RUNNERS["smoke"].surfaces,
+            smoke.surfaces,
             frozenset(surface for part in SMOKE_PARTS.values() for surface in part.surfaces),
         )
 
@@ -3269,10 +3309,10 @@ class SliceRegistry(unittest.TestCase):
             {"smoke"},
         )
 
-    def test_turn_count_is_set_only_for_guardrails(self) -> None:
+    def test_turn_count_is_set_only_for_guardrails_and_the_four_smoke_research_parts(self) -> None:
         self.assertEqual(
             {name for name, spec in SLICE_RUNNERS.items() if spec.turn_calls is not None},
-            {"guardrails"},
+            {"guardrails", LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT},
         )
 
     def test_decision_slices_run_one_repeat_per_call(self) -> None:
@@ -3693,6 +3733,20 @@ class NightlySuites(unittest.TestCase):
 
 
 class BaselineFlags(unittest.TestCase):
+    def test_smoke_refuses_retrieval_arms_before_any_stage(self) -> None:
+        for flag, value in (("--baseline", "plan-on"), ("--override", "query_plan=on")):
+            with self.subTest(flag=flag):
+                host = EvalHost()
+                code, stdout, stderr = _invoke(
+                    ["eval", "run", "--slice", "smoke", "--stack", CI_STACK, flag, value],
+                    **_run_kwargs(host),
+                )
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(f"{flag} is not valid for slice 'smoke', which runs under the shipped configuration", stderr)
+                self.assertIn(report.command("eval run --slice smoke --stack ci"), stderr)
+                self.assertEqual(host.calls, [])
+                self.assertEqual(host.lock_records, [])
+
     def test_each_incompatible_flag_refuses_before_rows_and_prints_a_parseable_fix(self) -> None:
         cases = (
             (

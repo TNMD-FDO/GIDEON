@@ -14,7 +14,7 @@ import yaml  # type: ignore[import-untyped]
 from test_render_grafana import EXAMPLE, ROOT, SECOND, _datasource_uids, inputs
 from test_render_grafana_runbook import render_tile_facts
 
-from gideon.evaluation import bound, guardrails_slice
+from gideon.evaluation import bound, guardrails_slice, panel_record
 from gideon.evaluation.evalset import SHAPE_REGISTRY, TIER_2_CATEGORY
 from gideon.evaluation.window import QUIET_WINDOW_END_HOUR
 from gideon.host.index.generations import COLLECTIONS
@@ -64,6 +64,7 @@ HEADER_TEXT_INSET = 13  # a header cell's 6 px padding each side and its right b
 KIOSK_SIDE_PADDING = 32  # the kiosk page's 16 px padding on each side
 GRID_COLUMNS = 24  # the dashboard grid's columns
 HEADER_CHAR_WIDTH_BOUND = 9  # an upper bound per header character, not a glyph metric
+M18_TITLE = "Judge and panel disagreement by release"
 GPU_AGGREGATED_FIELD = re.compile(r"max by \(gpu\) \((DCGM_FI_[A-Z0-9_]+)\)(?: / 1073741824)?")
 
 # The time series legend note's bottom cap applies below 992 px, even when
@@ -808,7 +809,7 @@ class EvalBoard(unittest.TestCase):
                 custom = panel["fieldConfig"]["defaults"].get("custom", {})
                 self.assertEqual(
                     custom.get("wrapHeaderText", False),
-                    title == "Guardrails: gate counts per family",
+                    title in {"Guardrails: gate counts per family", M18_TITLE},
                 )
                 remainder = remainders.get(title)
                 if remainder is not None:
@@ -857,6 +858,7 @@ class EvalBoard(unittest.TestCase):
             ("Guardrails: gate counts per family", 6),
             ("False refusal: harness and judge", 6),
             ("Failed cases of newest nightly runs", 4),
+            (M18_TITLE, 6),
         ):
             with self.subTest(panel=title):
                 panel = panels[title]
@@ -928,7 +930,7 @@ class EvalBoard(unittest.TestCase):
             ).by_path,
         )
 
-    def test_nine_panels_show_only_recorded_fields(self) -> None:
+    def test_ten_panels_show_only_recorded_fields(self) -> None:
         board = json.loads(GrafanaEvalArtifact.emit(inputs()))
         gpu_board = json.loads(GrafanaGpuArtifact.emit(inputs()))
         self.assertEqual(board["uid"], "gideon-eval")
@@ -950,8 +952,10 @@ class EvalBoard(unittest.TestCase):
                 "Proposals waiting",
                 "User-turn latency: eval hours and normal hours",
                 "Last eval trip",
+                M18_TITLE,
             },
         )
+        self.assertEqual(len(board["panels"]), 10)
         self.assertEqual(len(panels), len(board["panels"]))
         for panel in board["panels"][:6]:
             title = panel["title"]
@@ -1004,9 +1008,9 @@ class EvalBoard(unittest.TestCase):
             self.assertIn(column, failed)
 
         trip = panels["Last eval trip"]
-        self.assertEqual(board["panels"][-1], trip)
+        self.assertEqual(board["panels"][-2:], [trip, panels[M18_TITLE]])
         self.assertEqual(trip["type"], "stat")
-        self.assertEqual(trip["gridPos"], {"h": 5, "w": 8, "x": 16, "y": 56})
+        self.assertEqual(trip["gridPos"], {"h": 5, "w": 8, "x": 16, "y": 61})
         self.assertEqual(trip["options"]["colorMode"], "none")
         self.assertEqual(
             trip["targets"][0]["rawSql"],
@@ -1078,6 +1082,92 @@ class EvalBoard(unittest.TestCase):
                 self.assertLessEqual(len(name) * TITLE_CHAR_WIDTH_BOUND, room)
         self.assertIn("M17", panel["description"])
         self.assertIn("docs/runbooks/observability.md §3", panel["description"])
+
+    def test_m18_shows_the_standing_sitting_and_keeps_its_two_parts_separate(self) -> None:
+        board = json.loads(GrafanaEvalArtifact.emit(inputs()))
+        panel = next(panel for panel in board["panels"] if panel["title"] == M18_TITLE)
+        self.assertEqual(panel["type"], "table")
+        self.assertEqual(panel["datasource"], {"type": "postgres", "uid": "gideon-rows"})
+        target, = panel["targets"]
+        self.assertEqual(target["datasource"], panel["datasource"])
+        self.assertEqual(target["format"], "table")
+        self.assertIs(target["rawQuery"], True)
+        sql = " ".join(target["rawSql"].split())
+
+        ctes = set(re.findall(r"(?:\bWITH|,)\s+(\w+)\s+AS\s*\(", sql, re.IGNORECASE))
+        sources = set(re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql, re.IGNORECASE))
+        self.assertEqual(sources - ctes, {"panel_grades"})
+        self.assertNotRegex(sql, r"(?i)\$__|\bnow\s*\(|\binterval\b|\b(?:at|sat_on)\s*(?:[<>]|\bBETWEEN\b)")
+        self.assertNotRegex(sql, r"(?i)\b(?:question|answer|passage|reason|judge_prompt)\b")
+        kind = f"'{panel_record.SITTING}'"
+        self.assertIn(f"FROM panel_grades CROSS JOIN definition WHERE kind = {kind}", sql)
+        self.assertEqual(sql.count(kind), 1)
+        self.assertNotIn(f"'{panel_record.REHEARSAL}'", sql)
+        self.assertIn(f"SELECT {panel_record.RIGHT_FLOOR} AS right_floor", sql)
+        self.assertIn(f", {panel_record.WILSON_Z} AS wilson_z", sql)
+        self.assertEqual(sql.count(str(panel_record.WILSON_Z)), 1)
+        self.assertIn("(reader_grade >= right_floor) <> (judge_grade >= right_floor) AS disagrees", sql)
+        self.assertIn("abs(reader_grade - judge_grade) AS grade_distance", sql)
+        self.assertIn("FROM items GROUP BY product_version, sitting, at, sat_on, stack", sql)
+        self.assertIn(
+            "SELECT DISTINCT ON (product_version) per_sitting.*, count(*) OVER (PARTITION BY product_version) - 1 AS superseded "
+            "FROM per_sitting ORDER BY product_version, at DESC, sitting DESC",
+            sql,
+        )
+        self.assertIn("to_char(sat_on, 'YYYY-MM-DD') AS sat_on", sql)
+        self.assertTrue(sql.endswith(
+            "FROM wilson ORDER BY regexp_match(product_version, '^([0-9]+)[.]([0-9]+)[.]([0-9]+)$')::numeric[] "
+            "DESC NULLS LAST, product_version DESC"
+        ))
+        for label, part, share in (
+            ("random", panel_record.RANDOM, "m18"),
+            ("enriched", panel_record.FAILURE_ENRICHED, "enriched_share"),
+        ):
+            with self.subTest(part=part):
+                for column, condition in (
+                    ("items", ""), ("disagreements", " AND disagrees"), ("differing", " AND grade_distance > 0"),
+                    ("two_apart", " AND grade_distance >= 2"),
+                ):
+                    self.assertIn(f"count(*) FILTER (WHERE part = '{part}'{condition}) AS {label}_{column}", sql)
+                self.assertIn(f"{label}_disagreements::numeric / NULLIF({label}_items, 0) AS {share}", sql)
+        for expression in (
+            "NULLIF(random_items, 0) AS n", "wilson_z * wilson_z AS z_squared",
+            "(m18 + z_squared / (2 * n)) / (1 + z_squared / n) AS wilson_center",
+            "wilson_z * sqrt((m18 * (1 - m18) + z_squared / (4 * n)) / n) / (1 + z_squared / n) AS wilson_radius",
+            "CASE WHEN m18 = 0 THEN 0 ELSE wilson_center - wilson_radius END AS m18_low",
+            "CASE WHEN m18 = 1 THEN 1 ELSE wilson_center + wilson_radius END AS m18_high",
+        ):
+            with self.subTest(expression=expression):
+                self.assertIn(expression, sql)
+
+        columns = outer_select_columns(sql)
+        self.assertEqual(columns, [
+            "product_version", "sat_on", "stack", "random_items", "random_disagreements", "m18", "m18_low", "m18_high",
+            "random_differing", "random_two_apart", "enriched_items", "enriched_disagreements", "enriched_share",
+            "enriched_differing", "enriched_two_apart", "superseded",
+        ])
+        overrides = column_overrides(panel)
+        self.assertEqual(list(overrides), columns)
+        for share in ("m18", "m18_low", "m18_high", "enriched_share"):
+            with self.subTest(share=share):
+                self.assertEqual(overrides[share]["unit"], "percentunit")
+                self.assertEqual(overrides[share]["decimals"], 1)
+        self.assertEqual(overrides["m18_low"]["displayName"], "M18 low")
+        self.assertEqual(overrides["m18_high"]["displayName"], "M18 high")
+        description = panel["description"]
+        self.assertTrue(description.startswith("M18 is the random part's share of disagreements"))
+        for phrase in (
+            "Each release's newest recorded sitting stands",
+            "M18 low and M18 high give its 95% Wilson interval",
+            "Version identifies the release", "Sat on gives the reading date", "Stack names the run's stack",
+            "item count, disagreement count, and disagreement share",
+            "Enr. labels the failure-enriched part, which never enters M18",
+            "Differing counts grades that differ by any amount", "2+ counts grades two or more points apart in each part",
+            "Superseded counts older sittings for the release",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, description)
+        self.assertTrue(description.endswith("See docs/runbooks/observability.md §3."))
 
     def test_last_run_bound_requires_a_passing_run_and_positive_count(self) -> None:
         board = json.loads(GrafanaEvalArtifact.emit(inputs()))
@@ -1279,6 +1369,7 @@ class EvalBoard(unittest.TestCase):
         proposals = by_title["Proposals waiting"]
         latency = by_title["User-turn latency: eval hours and normal hours"]
         trip = by_title["Last eval trip"]
+        m18 = by_title[M18_TITLE]
         self.assertEqual(last["y"], 0)
         self.assertEqual(nightly["y"], last["y"] + last["h"])
         self.assertEqual((nightly["y"], nightly["h"]), (duration["y"], duration["h"]))
@@ -1294,6 +1385,8 @@ class EvalBoard(unittest.TestCase):
         self.assertEqual(latency["x"], 0)
         self.assertEqual(trip["x"], latency["w"])
         self.assertEqual(latency["w"] + trip["w"], GRID_COLUMNS)
+        self.assertEqual((m18["x"], m18["w"]), (0, GRID_COLUMNS))
+        self.assertEqual(m18["y"], trip["y"] + trip["h"])
         self.assertEqual(
             [panel["title"] for panel in panels],
             [panel["title"] for panel in sorted(panels, key=lambda panel: (panel["gridPos"]["y"], panel["gridPos"]["x"]))],

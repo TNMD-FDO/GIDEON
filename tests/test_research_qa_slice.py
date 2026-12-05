@@ -1,4 +1,13 @@
-"""Research question scoring over encoded turns and metrics-role record reads."""
+"""Research question scoring over encoded turns and metrics-role record reads.
+
+The cases: gold in the evidence, the pool alone, and absent at each depth's
+edge; dropped and changed hashes; each problem code; a refused pool read
+keeping earlier codes; unsigned rows; truncated and tripped answers; an exempt
+empty result; each decision metric; each reading failing a planted case, its
+bound, the premise tally, and the turn-call bound; the answer rows, each
+failing its planted case by id; gradings in ``judge`` alone, failures by cause;
+tuning per category; the head line's thinking arm; the document-level sign-off.
+"""
 
 import json
 import subprocess
@@ -1905,6 +1914,15 @@ class PremiseCorrection(unittest.TestCase):
 
 class CaseSelection(unittest.TestCase):
     """The runner's selection controls requests, measurements, and record rows."""
+
+    def test_turn_call_ceiling_counts_three_per_case_and_excludes_unsigned(self) -> None:
+        first, second, unsigned = (_case(index, category="lookup") for index in (1, 2, 3))
+        unsigned_id = cast(str, unsigned["id"])
+        loaded = _set(first, second, unsigned, unsigned=frozenset({unsigned_id}), slice_name=LOOKUP)
+        selection = select_cases(loaded, LOOKUP)
+        self.assertEqual(selection.counted, (first["id"], second["id"]))
+        self.assertEqual(selection.unsigned, (unsigned_id,))
+        self.assertEqual(research_qa_slice.turn_calls(loaded, LOOKUP), len(selection.counted) * 3)
 
     def test_unsigned_turns_follow_counted_turns_with_their_own_verdicts(self) -> None:
         for slice_name in (RETRIEVAL, SYNTHESIS):

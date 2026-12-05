@@ -4306,15 +4306,19 @@ class TurnHarness(TestCase):
         timezone_name = cast(dict[str, str], site_document["office"])["timezone"]
         zone = ZoneInfo(timezone_name)
         tuesday = datetime(2026, 9, 8, 14, 0, tzinfo=zone).astimezone(UTC)
-        text = _cases_file("one", "two", "three", "four", "five")
+        sessions = 3
+        cases_per_session = run.SMOKE_TURNS // sessions + 1
+        total = cases_per_session * sessions
+        text = _cases_file(*(f"fictitious-{index}" for index in range(cases_per_session)))
+        concurrent = ["--concurrent", str(sessions)]
 
         frontend = Frontend(self.guardrail, {})
-        code, stdout, _ = _run_file(frontend, text, now=lambda: tuesday, args=["--concurrent", "3"])
+        code, stdout, _ = _run_file(frontend, text, now=lambda: tuesday, args=concurrent)
         self.assertEqual(code, 1)
-        self.assertIn("15 turns (3 sessions)", stdout)
+        self.assertIn(f"{total} turns ({sessions} sessions)", stdout)
         self.assertEqual(frontend.calls, [])
 
-        for clock, args in ((tuesday, ["--concurrent", "3", "--force"]), (FIXED_NOW, ["--concurrent", "3"])):
+        for clock, args in ((tuesday, [*concurrent, "--force"]), (FIXED_NOW, concurrent)):
             with self.subTest(clock=clock, args=args):
                 code, stdout, _ = _run_file(
                     Frontend(self.guardrail, {}),
@@ -4323,7 +4327,7 @@ class TurnHarness(TestCase):
                     args=args,
                 )
                 self.assertEqual(code, 0)
-                self.assertIn("summary: ok — 15 turns", stdout)
+                self.assertIn(f"summary: ok — {total} turns", stdout)
 
         code, stdout, _ = _run_file(
             Frontend(self.guardrail, {"one": "answered"}),
@@ -4572,7 +4576,8 @@ class TurnHarness(TestCase):
             self.assertIn(expected, loaded.problem)
 
     def test_searched_cases_count_and_carry_features_only_on_managed_turns(self) -> None:
-        text = _cases_file("one", "searched", "three", "four", "five", searched="searched")
+        case_ids = ("one", "searched", "three", "four", "five")
+        text = _cases_file(*case_ids, searched="searched")
         frontend = Frontend(self.guardrail, {})
         with TemporaryDirectory() as directory:
             output = Path(directory) / "out"
@@ -4605,9 +4610,14 @@ class TurnHarness(TestCase):
 
         tuesday = datetime(2026, 9, 8, 14, 0, tzinfo=ZoneInfo("America/Chicago")).astimezone(UTC)
         frontend = Frontend(self.guardrail, {})
-        code, stdout, _ = _run_file(frontend, text, now=lambda: tuesday, args=["--concurrent", "3"])
+        sessions = 3
+        calls_per_repeat = sessions * (len(case_ids) + 1)
+        repeats = run.SMOKE_TURNS // calls_per_repeat + 1
+        code, stdout, _ = _run_file(
+            frontend, text, now=lambda: tuesday, args=["--concurrent", str(sessions), "--repeat", str(repeats)],
+        )
         self.assertEqual(code, 1)
-        self.assertIn("18 engine calls (2 per searched case)", stdout)
+        self.assertIn(f"{calls_per_repeat * repeats} engine calls (2 per searched case)", stdout)
         self.assertEqual(frontend.calls, [])
 
         frontend = Frontend(self.guardrail, {})

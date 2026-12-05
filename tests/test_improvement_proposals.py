@@ -16,12 +16,21 @@ from unittest.mock import patch
 
 from gideon import cli
 from gideon.evaluation import challenger, evalset, judgments, record
+from gideon.evaluation.command import git_argv
 from gideon.host import owui, report, secrets, stack
 from gideon.host.nogpu import BUILD_BOX_PATH, NO_GPU_PATH
 from gideon.host.render.owui import FEEDBACK_LIST_ROUTE
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
-from gideon.improvement import demand, proposals, tally, triggers, upstream, watch
+from gideon.improvement import (
+    demand,
+    omissionruns,
+    proposals,
+    tally,
+    triggers,
+    upstream,
+    watch,
+)
 from gideon.improvement.feedback import FeedbackReading, FeedbackRecord
 from gideon.improvement.sections import (
     Context,
@@ -37,6 +46,7 @@ IMPROVEMENT = ROOT / "gideon" / "improvement"
 # The CLI cases hold the triggers section alone; the feedback cases below bring its read.
 TRIGGERS_ONLY = (watch.TRIGGERS_SECTION,)
 REGISTRY_PATH = ROOT / "config" / "triggers.yaml"
+OMISSION_RUNS_PATH = ROOT / "tests/fixtures/improvement/omission-runs.txt"
 RENDERED = Path("/etc/gideon/rendered")
 DIAGNOSTIC = "FICTIONAL_DATABASE_DIAGNOSTIC"
 QUERY = "SELECT 'fictional query';\n"
@@ -65,6 +75,10 @@ def _reader_argv(rendered_dir: PathLike = RENDERED) -> tuple[str, ...]:
     )
 
 
+def _tag_argv() -> tuple[str, ...]:
+    return tuple(git_argv(ROOT, *omissionruns.TAG_ARGS))
+
+
 class ReadOnlyHost:
     """Dict-backed Host that records reads and rejects every write method."""
 
@@ -88,6 +102,7 @@ class ReadOnlyHost:
         self.run_stdout_by_sql = dict(run_stdout_by_sql or {})
         self.run_stderr = run_stderr
         self.run_error = run_error
+        self.tag_stdout: str | None = None
         self.calls: list[tuple[tuple[str, ...], str | None]] = []
         self.write_attempted = False
 
@@ -105,6 +120,8 @@ class ReadOnlyHost:
         del check, cwd, env, timeout, passthrough
         command = tuple(argv)
         self.calls.append((command, input))
+        if command == _tag_argv() and input is None and self.tag_stdout is not None:
+            return subprocess.CompletedProcess(list(command), 0, self.tag_stdout, "")
         if not command or command[0] != "docker":
             raise AssertionError(f"unexpected command: {command}")
         if self.run_error is not None:
@@ -282,8 +299,11 @@ class ReportCase(unittest.TestCase):
         expected = _reader_argv()
         for host in self.hosts:
             self.assertFalse(host.write_attempted)
-            for argv, _stdin in host.calls:
-                self.assertEqual(argv, expected)
+            for argv, stdin in host.calls:
+                if argv == _tag_argv():
+                    self.assertIsNone(stdin)
+                else:
+                    self.assertEqual(argv, expected)
 
     def _host(
         self,
@@ -331,7 +351,12 @@ class ReportCase(unittest.TestCase):
         return loaded.registry
 
     def test_committed_registry_runs_through_cli_on_the_build_box(self) -> None:
-        host = self._host(build_box=True)
+        run_line = OMISSION_RUNS_PATH.read_text(encoding="utf-8").splitlines()[0]
+        columns = run_line.split("|")
+        slice_name, version, sha, recorded_verdict = columns[2:6]
+        self.assertEqual(slice_name, "judgments")
+        host = self._host(build_box=True, run_stdout_by_sql={"FROM eval_runs AS run": run_line})
+        host.tag_stdout = f"v{version}\tcommit\t{sha}\t\t\n"
         registry = self._registry(host)
         code, stdout, stderr = self._cli(host, ["proposals"])
 
@@ -339,6 +364,10 @@ class ReportCase(unittest.TestCase):
         self.assertEqual(stderr, "")
         figures = {
             "eval-set": {"judged_queries": (0,), "held_out_ids": (0,)},
+            "omission": {
+                "judgments_gate_failed": (int(recorded_verdict == "fail"),),
+                "judgments_gold_beyond_depth": (int(columns[-2]),),
+            },
         }
         verdicts = tuple(
             watch.evaluate_trigger(
@@ -366,6 +395,9 @@ class ReportCase(unittest.TestCase):
             stdout.count("\n  "),
             len(registry.watching),
         )
+        self.assertEqual(len(host.calls), 2)
+        self.assertIn("FROM eval_runs AS run", host.calls[0][1] or "")
+        self.assertEqual(host.calls[1], (_tag_argv(), None))
         self.assertTrue(
             stdout.rstrip().endswith(
                 f"proposals: {fired} fired, {len(TRIGGERS_ONLY)} sections, 0 skipped"
@@ -602,6 +634,7 @@ triggers:
             IMPROVEMENT / "trips.py",
             IMPROVEMENT / "demand.py",
             IMPROVEMENT / "pairs.py",
+            IMPROVEMENT / "omissionruns.py",
         }
         self.assertTrue(new_modules.issubset(set(IMPROVEMENT.rglob("*.py"))))
         for path in sorted(IMPROVEMENT.rglob("*.py")):

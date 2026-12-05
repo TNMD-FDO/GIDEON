@@ -157,18 +157,19 @@ class CommittedArtifact(unittest.TestCase):
         assert result.registry is not None
         self.assertEqual(result.registry.version, 1)
         self.assertEqual(
-            [trigger.id for trigger in result.registry.triggers],
-            ["judge-fallback", "learned-components", "slip-path"],
-        )
-        self.assertEqual(
             [
-                (trigger.state, trigger.measure, trigger.register)
+                (trigger.id, trigger.state, trigger.measure, trigger.register)
                 for trigger in result.registry.triggers
             ],
             [
-                ("watching", "unavailable", "M18"),
-                ("watching", "eval-set", "E20"),
-                ("watching", "unavailable", "M20"),
+                ("judge-fallback", "watching", "unavailable", "M18"),
+                ("learned-components", "watching", "eval-set", "E20"),
+                ("slip-path", "watching", "unavailable", "M20"),
+                ("hyde", "watching", "unavailable", None),
+                ("re-plan", "watching", "omission", None),
+                ("support-check", "watching", "unavailable", None),
+                ("stage-1-reranker", "watching", "omission", "E5"),
+                ("embed-bulk", "watching", "unavailable", "E7"),
             ],
         )
         self.assertEqual(
@@ -212,6 +213,22 @@ class CommittedArtifact(unittest.TestCase):
             "The slip path may be proposed when users cite at least 10 cases "
             "newer than the snapshot in each of two 30-day windows running.",
         )
+
+        cases = {
+            "hyde": (Clause("dense_recall_deficit", "above", 0, runs=2),),
+            "re-plan": (Clause("false_abstentions_absent_from_pool", "above", 1, runs=2),),
+            "support-check": (Clause("unsupported_claim_share", "above", 0, runs=2),),
+            "stage-1-reranker": (
+                Clause("judgments_gate_failed", "at-least", 1),
+                Clause("judgments_gold_beyond_depth", "at-least", 1),
+            ),
+            "embed-bulk": (Clause("query_embed_p95_ms_during_build", "above", 300),),
+        }
+        for name, clauses in cases.items():
+            with self.subTest(trigger=name):
+                trigger = result.registry.by_id[name]
+                self.assertEqual(trigger.condition, Condition(clauses))
+                self.assertEqual(trigger.baseline, 1 if name == "re-plan" else None)
 
     def test_only_watching_entries_carry_a_condition(self) -> None:
         result = load_trigger_registry(ARTIFACT)
@@ -449,6 +466,14 @@ class Validation(unittest.TestCase):
         for overrides, path in cases:
             with self.subTest(path=path):
                 self.assert_document_errors(_entry_document(**overrides), path)
+
+    def test_register_accepts_one_or_two_digits_and_refuses_other_shapes(self) -> None:
+        for register in ("E9", "M9", "E99", "M99"):
+            with self.subTest(register=register):
+                self.assertEqual(validate_trigger_registry(_entry_document(register=register)), [])
+        for register in ("E999", "M999", "E-9", "M-99"):
+            with self.subTest(register=register):
+                self.assert_document_errors(_entry_document(register=register), "triggers[0].register")
 
     def test_measure_figure_mismatch_is_reported(self) -> None:
         self.assert_document_errors(

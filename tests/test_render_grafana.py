@@ -946,7 +946,12 @@ class Overview(unittest.TestCase):
             ],
             "30d",
         )
-        self.assertEqual(evaluation["panels"][-1]["options"]["colorMode"], "none")
+        self.assertEqual(
+            next(panel for panel in evaluation["panels"] if panel["title"] == "Last eval trip")[
+                "options"
+            ]["colorMode"],
+            "none",
+        )
 
     def test_verbatim_artifact_emits_its_template_without_expansion(self) -> None:
         artifact = VerbatimArtifact(

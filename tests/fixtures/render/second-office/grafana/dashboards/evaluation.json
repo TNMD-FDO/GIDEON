@@ -321,7 +321,7 @@
         ]
       },
       "gridPos": {
-        "h": 6,
+        "h": 11,
         "w": 24,
         "x": 0,
         "y": 50
@@ -353,7 +353,7 @@
           {"matcher": {"id": "byName", "options": "normal_turns"}, "properties": [{"id": "displayName", "value": "Normal turns"}]}
         ]
       },
-      "gridPos": {"h": 5, "w": 16, "x": 0, "y": 56},
+      "gridPos": {"h": 5, "w": 16, "x": 0, "y": 61},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "none", "graphMode": "none", "textMode": "value_and_name", "text": {"valueSize": 28, "titleSize": 14}},
       "targets": [
         {
@@ -371,11 +371,49 @@
       "description": "This shows time since the last deliberate guardrail check, from its recorded trip. A recent value after engine verification is good; a stale value may mean the trip writer stopped. Check docs/runbooks/guardrail.md §2.",
       "datasource": {"type": "postgres", "uid": "gideon-rows"},
       "fieldConfig": {"defaults": {"unit": "dtdurations", "decimals": 1}, "overrides": []},
-      "gridPos": {"h": 5, "w": 8, "x": 16, "y": 56},
+      "gridPos": {"h": 5, "w": 8, "x": 16, "y": 61},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "none", "graphMode": "none", "textMode": "auto"},
       "targets": [{"format": "table", "rawSql": "SELECT EXTRACT(EPOCH FROM (now() - max(at))) AS age_seconds FROM guardrail_trips WHERE source = 'eval'", "refId": "A"}],
       "title": "Last eval trip",
       "type": "stat"
+    },
+    {
+      "description": "M18 is the random part's share of disagreements on whether an answer is right. M18 low and M18 high give its 95% Wilson interval. Each release's newest recorded sitting stands. Version identifies the release. Sat on gives the reading date and Stack names the run's stack. Both parts show their item count, disagreement count, and disagreement share. Enr. labels the failure-enriched part, which never enters M18. Differing counts grades that differ by any amount and 2+ counts grades two or more points apart in each part. Superseded counts older sittings for the release. An empty panel means no sitting is recorded. See docs/runbooks/observability.md §3.",
+      "datasource": {"type": "postgres", "uid": "gideon-rows"},
+      "fieldConfig": {
+        "defaults": {"unit": "none", "decimals": 0, "custom": {"wrapHeaderText": true}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "product_version"}, "properties": [{"id": "displayName", "value": "Version"}, {"id": "custom.width", "value": 82}]},
+          {"matcher": {"id": "byName", "options": "sat_on"}, "properties": [{"id": "displayName", "value": "Sat on"}, {"id": "custom.width", "value": 104}]},
+          {"matcher": {"id": "byName", "options": "stack"}, "properties": [{"id": "displayName", "value": "Stack"}, {"id": "custom.width", "value": 103}]},
+          {"matcher": {"id": "byName", "options": "random_items"}, "properties": [{"id": "displayName", "value": "Random items"}, {"id": "custom.width", "value": 70}]},
+          {"matcher": {"id": "byName", "options": "random_disagreements"}, "properties": [{"id": "displayName", "value": "Random disagree"}, {"id": "custom.width", "value": 85}]},
+          {"matcher": {"id": "byName", "options": "m18"}, "properties": [{"id": "displayName", "value": "M18"}, {"id": "custom.width", "value": 68}, {"id": "unit", "value": "percentunit"}, {"id": "decimals", "value": 1}]},
+          {"matcher": {"id": "byName", "options": "m18_low"}, "properties": [{"id": "displayName", "value": "M18 low"}, {"id": "custom.width", "value": 68}, {"id": "unit", "value": "percentunit"}, {"id": "decimals", "value": 1}]},
+          {"matcher": {"id": "byName", "options": "m18_high"}, "properties": [{"id": "displayName", "value": "M18 high"}, {"id": "custom.width", "value": 68}, {"id": "unit", "value": "percentunit"}, {"id": "decimals", "value": 1}]},
+          {"matcher": {"id": "byName", "options": "random_differing"}, "properties": [{"id": "displayName", "value": "Random differ"}, {"id": "custom.width", "value": 70}]},
+          {"matcher": {"id": "byName", "options": "random_two_apart"}, "properties": [{"id": "displayName", "value": "Random 2+"}, {"id": "custom.width", "value": 68}]},
+          {"matcher": {"id": "byName", "options": "enriched_items"}, "properties": [{"id": "displayName", "value": "Enr. items"}, {"id": "custom.width", "value": 58}]},
+          {"matcher": {"id": "byName", "options": "enriched_disagreements"}, "properties": [{"id": "displayName", "value": "Enr. disagree"}, {"id": "custom.width", "value": 85}]},
+          {"matcher": {"id": "byName", "options": "enriched_share"}, "properties": [{"id": "displayName", "value": "Enr. %"}, {"id": "custom.width", "value": 68}, {"id": "unit", "value": "percentunit"}, {"id": "decimals", "value": 1}]},
+          {"matcher": {"id": "byName", "options": "enriched_differing"}, "properties": [{"id": "displayName", "value": "Enr. differ"}, {"id": "custom.width", "value": 68}]},
+          {"matcher": {"id": "byName", "options": "enriched_two_apart"}, "properties": [{"id": "displayName", "value": "Enr. 2+"}, {"id": "custom.width", "value": 58}]},
+          {"matcher": {"id": "byName", "options": "superseded"}, "properties": [{"id": "displayName", "value": "Superseded"}, {"id": "custom.width", "value": 103}]}
+        ]
+      },
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 66},
+      "options": {"enablePagination": true},
+      "targets": [
+        {
+          "datasource": {"type": "postgres", "uid": "gideon-rows"},
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "WITH definition AS (\n    SELECT 2 AS right_floor, 1.96 AS wilson_z\n), items AS (\n    SELECT product_version, sitting, at, sat_on, stack, part,\n           (reader_grade >= right_floor) <> (judge_grade >= right_floor) AS disagrees,\n           abs(reader_grade - judge_grade) AS grade_distance\n    FROM panel_grades\n    CROSS JOIN definition\n    WHERE kind = 'sitting'\n), per_sitting AS (\n    SELECT product_version, sitting, at, sat_on, stack,\n           count(*) FILTER (WHERE part = 'random') AS random_items,\n           count(*) FILTER (WHERE part = 'random' AND disagrees) AS random_disagreements,\n           count(*) FILTER (WHERE part = 'random' AND grade_distance > 0) AS random_differing,\n           count(*) FILTER (WHERE part = 'random' AND grade_distance >= 2) AS random_two_apart,\n           count(*) FILTER (WHERE part = 'failure-enriched') AS enriched_items,\n           count(*) FILTER (WHERE part = 'failure-enriched' AND disagrees) AS enriched_disagreements,\n           count(*) FILTER (WHERE part = 'failure-enriched' AND grade_distance > 0) AS enriched_differing,\n           count(*) FILTER (WHERE part = 'failure-enriched' AND grade_distance >= 2) AS enriched_two_apart\n    FROM items\n    GROUP BY product_version, sitting, at, sat_on, stack\n), standing AS (\n    SELECT DISTINCT ON (product_version) per_sitting.*,\n           count(*) OVER (PARTITION BY product_version) - 1 AS superseded\n    FROM per_sitting\n    ORDER BY product_version, at DESC, sitting DESC\n), proportions AS (\n    SELECT standing.*, random_disagreements::numeric / NULLIF(random_items, 0) AS m18,\n           NULLIF(random_items, 0) AS n, wilson_z, wilson_z * wilson_z AS z_squared\n    FROM standing\n    CROSS JOIN definition\n), wilson AS (\n    SELECT proportions.*,\n           (m18 + z_squared / (2 * n)) / (1 + z_squared / n) AS wilson_center,\n           wilson_z * sqrt((m18 * (1 - m18) + z_squared / (4 * n)) / n) / (1 + z_squared / n) AS wilson_radius\n    FROM proportions\n)\nSELECT product_version, to_char(sat_on, 'YYYY-MM-DD') AS sat_on, stack,\n       random_items, random_disagreements, m18,\n       CASE WHEN m18 = 0 THEN 0 ELSE wilson_center - wilson_radius END AS m18_low,\n       CASE WHEN m18 = 1 THEN 1 ELSE wilson_center + wilson_radius END AS m18_high,\n       random_differing, random_two_apart,\n       enriched_items, enriched_disagreements, enriched_disagreements::numeric / NULLIF(enriched_items, 0) AS enriched_share,\n       enriched_differing, enriched_two_apart, superseded\nFROM wilson\nORDER BY regexp_match(product_version, '^([0-9]+)[.]([0-9]+)[.]([0-9]+)$')::numeric[] DESC NULLS LAST, product_version DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Judge and panel disagreement by release",
+      "type": "table"
     }
   ],
   "refresh": "30s",

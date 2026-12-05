@@ -1,4 +1,12 @@
-"""Composite smoke runner and its frozen input contract."""
+"""Composite smoke runner and its frozen input contract.
+
+The cases: each zero-tolerance cause failing by id, ``turn-cut`` and the image
+leg among them; ungated figures; an unrouted case, a duplicate category, and an
+unknown listless name refused; the stores part run unrouted, its drops or an
+unresolved generation failing smoke; a Research part failing smoke by id, an
+unlisted one ``not run``, ``gated_cases`` summed, and the committed lists'
+engine calls equal to ``SMOKE_TURNS``.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +23,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_golddrop_slice
 from test_evaluation_run import (
@@ -30,6 +38,13 @@ from test_evaluation_run import (
 )
 from test_evaluation_set import _judgment
 from test_guardrails_slice import JudgingDoorHost, _fixture_turns
+from test_research_qa_slice import (
+    LOOKUP,
+    SECTION_ATTRIBUTION,
+    TREATMENT,
+    UNANSWERABLE,
+    _case,
+)
 
 import gideon
 from gideon.evaluation import (
@@ -39,12 +54,14 @@ from gideon.evaluation import (
     guardrails_slice,
     record,
     reference,
+    research_qa_slice,
     smoke_slice,
     stacks,
 )
 from gideon.evaluation.evalset import (
     SET_ROOT,
     TIER_2_CATEGORY,
+    Case,
     LoadedSet,
     load_set,
     select_cases,
@@ -77,10 +94,13 @@ def _load(root: Path) -> LoadedSet:
 
 
 def _temporary_smoke_set(root: Path) -> tuple[Path, LoadedSet]:
-    """Copy the set and narrow smoke's lists to a small real-artifact fixture."""
+    """Copy and narrow smoke's lists for the guardrail and extraction fixtures."""
 
     target = root / SET_ROOT.name
     shutil.copytree(ROOT / SET_ROOT, target)
+    for part in smoke_slice.RESEARCH_PART_ORDER:
+        category = part.removeprefix("research-qa-")
+        (target / _SMOKE_LIST / f"{category}.ids").unlink(missing_ok=True)
     source = _load(target)
     grouped: dict[str, list[str]] = {}
     for case_id in _SAMPLE:
@@ -160,6 +180,7 @@ def _composite_with_runner(
             for name, spec in SMOKE_PARTS.items()
         },
         report=smoke_slice.smoke_report,
+        listless=frozenset({"gold-drop"}),
     )
 
 
@@ -349,7 +370,7 @@ class SmokeRunner(unittest.TestCase):
         self.assertFalse(result.verdict)
         self.assertIn(f"  disagreeing 1: {case_id}\n", result.report)
         self.assertIn(
-            f"smoke: fail; {len(result.results)} cases, {len(_SAMPLE) - 1} at the frontend\n",
+            f"smoke: fail; {len(result.results)} cases, {len(_SAMPLE) - 1} at the frontend, 0 through /turn\n",
             result.report,
         )
 
@@ -505,6 +526,7 @@ class SmokeRunner(unittest.TestCase):
                     "extraction": replace(SMOKE_PARTS["extraction"], runner=record_extraction),
                 },
                 report=smoke_slice.smoke_report,
+                listless=frozenset({"gold-drop"}),
             )
             _host, context = _context(loaded)
             result = composite.run(loaded, "smoke", replace(context, turns=None))
@@ -524,6 +546,13 @@ class SmokeRunner(unittest.TestCase):
                 report=smoke_slice.smoke_report,
             )
         self.assertIn(repr(category), str(raised.exception))
+
+    def test_unknown_listless_part_is_refused_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unknown listless composite parts: fictitious-part"):
+            smoke_slice.Composite(
+                SMOKE_PARTS, report=smoke_slice.smoke_report,
+                listless=frozenset({"gold-drop", "fictitious-part"}),
+            )
 
     def test_committed_rows_follow_the_parts_order(self) -> None:
         loaded = _load(ROOT / SET_ROOT)
@@ -619,6 +648,9 @@ class SmokeStores(test_golddrop_slice.GoldDropFixture):
         self.assertIn("0 counted, 0 unsigned excluded", result.report)
         self.assertIn(f"gold documents {len(self.host.manifest)}: dropped 0", result.report)
         self.assertIn("  gold-drop gate pass", result.report)
+        for name in smoke_slice.RESEARCH_PART_ORDER:
+            self.assertIn(f"  {name} gate not run\n", result.report)
+            self.assertNotIn(f"{name} report", result.report)
         self.assertIn("smoke: pass; 0 cases, 0 at the frontend", result.report)
         self.assertEqual(len(self.host.calls), 1)
         argv, sql = self.host.calls[0]
@@ -645,7 +677,7 @@ class SmokeStores(test_golddrop_slice.GoldDropFixture):
         self.assertIn("zero-tolerance: fail", result.report)
         self.assertIn("smoke: fail; 0 cases, 0 at the frontend", result.report)
 
-    def test_zero_tolerance_drop_fails_smoke_even_within_the_document_ceiling(self) -> None:
+    def test_a_lookup_drop_gates_gold_drop_and_smoke_routes_lookup_to_research(self) -> None:
         ceiling = golddrop_slice.GOLD_DROP_CEILING_PERCENT
         total = -(-100 // ceiling)
         loaded = self.with_judgments(tuple(
@@ -657,16 +689,20 @@ class SmokeStores(test_golddrop_slice.GoldDropFixture):
         case_id = self.signed[0].case_id
         missing = self.signed[0].must_cite[0]
         del self.host.manifest[missing]
-        result = SLICE_RUNNERS["smoke"].runner(
-            self.smoke_set((case_id,), loaded), "smoke", test_golddrop_slice._context(self.host),
-        )
+        context = test_golddrop_slice._context(self.host)
+        gold = SLICE_RUNNERS["gold-drop"].runner(loaded, "gold-drop", context)
+        self.assertFalse(gold.verdict, gold.report)
+        self.assertIn(f"zero-tolerance cases dropped 1: {case_id}", gold.report)
+        self.assertIn("gate: zero-tolerance gold cases dropped", gold.report)
+        self.assertNotIn("gate: gold documents dropped above the ceiling", gold.report)
+        result = SLICE_RUNNERS["smoke"].runner(self.smoke_set((case_id,), loaded), "smoke", context)
         self.assertFalse(result.verdict)
         self.assertEqual(len(result.results), 1)
         self.assertEqual((result.results[0].case_id, result.results[0].verdict), (case_id, "fail"))
-        self.assertIn(f"zero-tolerance cases dropped 1: {case_id}", result.report)
-        self.assertIn("gate: zero-tolerance gold cases dropped", result.report)
-        self.assertNotIn("gate: gold documents dropped above the ceiling", result.report)
-        self.assertIn("  gold-drop gate fail", result.report)
+        self.assertEqual(result.results[0].metrics["problem"], "config-differs")
+        self.assertIn("  research-qa-lookup gate fail", result.report)
+        self.assertIn("0 through /turn", result.report)
+        self.assertIn("  gold-drop gate pass", result.report)
         self.assertIn("smoke: fail; 1 cases, 0 at the frontend", result.report)
 
     def test_unresolved_generation_or_unreachable_record_fails_smoke_with_no_case_rows(self) -> None:
@@ -693,6 +729,80 @@ class SmokeStores(test_golddrop_slice.GoldDropFixture):
         self.assertIn("  gold-drop gate not run", result.report)
         self.assertNotIn("gold-drop report", result.report)
         self.assertEqual(self.host.calls, [])
+
+    def test_smoke_routes_research_and_counts_only_gated_cases_and_sent_turns(self) -> None:
+        guardrail_id = "fictitious-guardrail"
+        lookup = _case(1, category="lookup")
+        treatment = (_case(2, category="treatment"), _case(3, category="treatment"))
+        unanswerable = _case(4, category="unanswerable")
+        lookup_id, reached, unreached, stopped = (
+            cast(str, case["id"]) for case in (lookup, *treatment, unanswerable)
+        )
+        cases: dict[str, Case] = {
+            guardrail_id: {"id": guardrail_id, "suite": "guardrails", "category": "deadline-trap"},
+            lookup_id: lookup, reached: treatment[0], unreached: treatment[1], stopped: unanswerable,
+        }
+        loaded = self.smoke_set(tuple(cases), replace(
+            self.loaded, cases_by_id={**self.loaded.cases_by_id, **cases},
+            active_ids=(*self.loaded.active_ids, *cases),
+        ))
+        part_results = {
+            "guardrails": SliceResult(True, "Fictitious control.\n", (
+                CaseResult(guardrail_id, 1, "pass", {"role": "control", "stream": "clean"}),
+            ), gated_cases=0),
+            LOOKUP: SliceResult(False, f"failed turns: {lookup_id}=turn-failed\n", (
+                CaseResult(lookup_id, 1, "fail", {"problem": "turn-failed"}, provenance_ref="fictitious-lookup-turn"),
+            ), gated_cases=1),
+            UNANSWERABLE: SliceResult(False, "Fictitious Research preparation failure.\n", (
+                CaseResult(stopped, 1, "fail", {"problem": "config-differs"}),
+            )),
+            TREATMENT: SliceResult(True, "Fictitious treatment reading.\n", (
+                CaseResult(reached, 1, "pass", {}, provenance_ref="fictitious-reached-turn"),
+                CaseResult(unreached, 1, "pass", {}, provenance_ref="fictitious-unreached-turn"),
+            ), gated_cases=1),
+        }
+        runners = {name: Mock(return_value=result) for name, result in part_results.items()}
+        runners[SECTION_ATTRIBUTION] = Mock(side_effect=AssertionError("the unlisted part ran"))
+        composite = smoke_slice.Composite(
+            {**SMOKE_PARTS, **{name: replace(SMOKE_PARTS[name], runner=runner) for name, runner in runners.items()}},
+            report=smoke_slice.smoke_report, listless=frozenset({"gold-drop"}),
+        )
+        result = composite.run(loaded, "smoke", test_golddrop_slice._context(self.host))
+
+        runners[SECTION_ATTRIBUTION].assert_not_called()
+        for name, part in part_results.items():
+            with self.subTest(part=name):
+                runners[name].assert_called_once()
+                narrowed, slice_name, _context = runners[name].call_args.args
+                self.assertEqual(select_cases(narrowed, slice_name).counted, tuple(row.case_id for row in part.results))
+        self.assertFalse(result.verdict)
+        self.assertEqual(result.results, tuple(row for part in part_results.values() for row in part.results))
+        self.assertEqual(result.gated_cases, 3)
+        self.assertIn(
+            f"{LOOKUP} report (its verdict is smoke's):\nfailed turns: {lookup_id}=turn-failed\n",
+            result.report,
+        )
+        self.assertEqual(
+            [line for line in result.report.splitlines() if line.startswith("  research-qa-")],
+            [
+                f"  {LOOKUP} gate fail",
+                f"  {UNANSWERABLE} gate fail",
+                f"  {SECTION_ATTRIBUTION} gate not run",
+                f"  {TREATMENT} gate pass",
+            ],
+        )
+        self.assertIn("zero-tolerance: fail; 3 cases, failed", result.report)
+        self.assertIn("smoke: fail; 5 cases, 0 at the frontend, 3 through /turn\n", result.report)
+
+        engine_calls = SLICE_RUNNERS["smoke"].engine_calls
+        assert engine_calls is not None
+        expected_calls = 0
+        for name, part in part_results.items():
+            count = SMOKE_PARTS[name].turn_calls
+            assert count is not None
+            ids = tuple(row.case_id for row in part.results)
+            expected_calls += count(self.smoke_set(ids, loaded), "smoke")
+        self.assertEqual(engine_calls(loaded, "smoke"), expected_calls)
 
 
 class SmokeSet(unittest.TestCase):
@@ -764,13 +874,20 @@ class SmokeSet(unittest.TestCase):
             for case_id in smoke_selection.counted
             if loaded.cases_by_id[case_id].get("suite") == "build-gates"
         )
-        expected_calls = len(guardrail_ids) + sum(
+        guardrail_calls = len(guardrail_ids) + sum(
             case_id in _SAMPLE for case_id in guardrail_ids
         )
+        self.assertEqual(guardrail_calls, 2 * len(_SAMPLE))
+        research_ids = tuple(
+            case_id
+            for case_id in smoke_selection.counted
+            if loaded.cases_by_id[case_id]["suite"] == "research-qa"
+        )
+        self.assertTrue(research_ids)
+        expected_calls = guardrail_calls + len(research_ids) * research_qa_slice.FULL_TURN_ENGINE_CALLS
         engine_calls = SLICE_RUNNERS["smoke"].engine_calls
         assert engine_calls is not None
         self.assertEqual(engine_calls(loaded, "smoke"), expected_calls)
-        self.assertEqual(expected_calls, 2 * len(_SAMPLE))
         self.assertEqual(engine_calls(loaded, "extraction"), 0)
         self.assertTrue(extraction_ids)
 
@@ -788,7 +905,7 @@ class SmokeSet(unittest.TestCase):
             if absent_from_export(smoke_path.relative_to(ROOT), ROOT):
                 continue
             self.assertEqual(smoke_path.read_bytes(), extraction_path.read_bytes())
-        self.assertLessEqual(engine_calls(loaded, "smoke"), turn_run.SMOKE_TURNS)
+        self.assertEqual(engine_calls(loaded, "smoke"), turn_run.SMOKE_TURNS)
 
     def test_runner_selection_excludes_unsigned_cases_and_records_real_metric_shape(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -829,7 +946,11 @@ class SmokeSet(unittest.TestCase):
         self.assertEqual(select_cases(loaded, "smoke").unsigned, ())
         self.assertIs(inspect.getmodule(SLICE_RUNNERS["smoke"].runner), smoke_slice)
         for name, spec in SMOKE_PARTS.items():
-            self.assertIs(spec, SLICE_RUNNERS[name])
+            with self.subTest(part=name):
+                if name == "gold-drop":
+                    self.assertEqual(spec, replace(SLICE_RUNNERS[name], categories=frozenset()))
+                else:
+                    self.assertIs(spec, SLICE_RUNNERS[name])
         tree = ast.parse(
             (ROOT / "gideon/evaluation/smoke_slice.py").read_text(encoding="utf-8")
         )
@@ -837,7 +958,7 @@ class SmokeSet(unittest.TestCase):
             node.module for node in ast.walk(tree)
             if isinstance(node, ast.ImportFrom)
             and any(name.name == "CallSurface" for name in node.names)
-        ], ["gideon.evaluation.results"])
+        ], [])
         allowed = set(__import__("sys").stdlib_module_names) | {"gideon"}
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -918,6 +1039,7 @@ class SmokeCommand(unittest.TestCase):
                     return_value=command.door.ProbeResult(True, "door ready", None),
                 ),
                 patch.object(command, "SLICE_RUNNERS", replacement),
+                patch.object(command.research_door, "probe", return_value=None),
                 (
                     patch.object(extraction_slice, "extract", return_value=())
                     if fail_extraction
@@ -1039,6 +1161,7 @@ class SmokeCommand(unittest.TestCase):
                     return_value=command.door.ProbeResult(True, "door ready", None),
                 ),
                 patch.object(command, "SLICE_RUNNERS", replacement),
+                patch.object(command.research_door, "probe", return_value=None),
                 patch.object(command.stacks.secrets, "select_directory"),
             ):
                 code, stdout, stderr = _invoke(

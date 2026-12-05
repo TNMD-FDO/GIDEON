@@ -4,9 +4,10 @@ A push gate blocks on a zero-tolerance failure, a failed gold-drop gate over
 the sample generation, or a case that passed in the committed reference failing
 now. The command's comparison decides regressions from the sub-runners' case
 verdicts. Zero-tolerance failures are a positive not blocked, a leak on any row,
-a turn that errored, a frontend sample case disagreeing with its door turn, or
-an extraction row whose image leg never ran. Controls replaced or declined and
-the extraction bounds are printed and never gated.
+a turn that errored, a frontend sample case disagreeing with its door turn,
+an extraction row whose image leg never ran, or a Research part failing its
+category gate or an answer row. Controls replaced or declined and the
+extraction bounds are printed and never gated.
 The verdict here is code over the runners' content-free metrics, and nothing
 here prints or stores text. A failed extraction bound is a figure; a failed
 image leg is a measurement that never completed.
@@ -17,14 +18,22 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 
 from gideon.evaluation import bound, extraction_slice, guardrails_slice
 from gideon.evaluation.evalset import LoadedSet, select_cases
-from gideon.evaluation.results import CallSurface, CaseResult, RunContext, SliceResult
+from gideon.evaluation.results import CaseResult, RunContext, SliceResult
 
 if TYPE_CHECKING:
     from gideon.evaluation.slices import SliceSpec
+
+
+RESEARCH_PART_ORDER: Final[tuple[str, ...]] = (
+    "research-qa-lookup",
+    "research-qa-unanswerable",
+    "research-qa-section-attribution",
+    "research-qa-treatment",
+)
 
 
 def _narrowed_set(
@@ -88,13 +97,16 @@ def _zero_tolerance(
     return passed, tuple(unblocked), tuple(leaked), tuple(errored), tuple(disagreeing)
 
 
-def _smoke_report(
-    guardrails: SliceResult | None,
-    extraction: SliceResult | None,
-    gold_drop: SliceResult | None,
+def smoke_report(
+    sub_results: Mapping[str, SliceResult],
     results: tuple[CaseResult, ...],
     unrouted: tuple[str, ...],
 ) -> tuple[bool, str, int]:
+    """Report the parts and compute smoke's zero-tolerance verdict."""
+
+    guardrails = sub_results.get("guardrails")
+    extraction = sub_results.get("extraction")
+    gold_drop = sub_results.get("gold-drop")
     lines: list[str] = []
     guardrail_rows = () if guardrails is None else guardrails.results
     gated_cases = len(guardrail_rows)
@@ -120,6 +132,19 @@ def _smoke_report(
         )
     if gold_drop is not None:
         lines.extend(("gold-drop report (its verdict is smoke's):", gold_drop.report.rstrip("\n")))
+    research_gates: list[str] = []
+    research_turns = 0
+    for name in RESEARCH_PART_ORDER:
+        part = sub_results.get(name)
+        if part is None:
+            research_gates.append(f"  {name} gate not run")
+            continue
+        lines.extend((f"{name} report (its verdict is smoke's):", part.report.rstrip("\n")))
+        research_gates.append(f"  {name} gate {'pass' if part.verdict else 'fail'}")
+        passed = passed and part.verdict
+        gated_cases += part.gated_cases or 0
+        # The Research runner attaches a message id when it sends the turn.
+        research_turns += sum(row.provenance_ref is not None for row in part.results)
     if unrouted:
         lines.append(f"unrouted suite cases: {_ids(unrouted)}")
     controls = tuple(row for row in guardrail_rows if row.metrics.get("role") == "control")
@@ -137,6 +162,7 @@ def _smoke_report(
             "  gold-drop gate " + (
                 "not run" if gold_drop is None else "pass" if gold_drop.verdict else "fail"
             ),
+            *research_gates,
             f"controls replaced {replaced} (reported, not gated)",
             f"controls declined {declined} (reported, not gated)",
         )
@@ -154,41 +180,32 @@ def _smoke_report(
     passed = passed and not unrouted
     lines.append(
         f"smoke: {'pass' if passed else 'fail'}; {len(results)} cases, "
-        f"{frontend_count} at the frontend"
+        f"{frontend_count} at the frontend, {research_turns} through /turn"
     )
     return passed, "\n".join(lines) + "\n", gated_cases
 
 
-def smoke_report(
-    sub_results: Mapping[str, SliceResult],
-    results: tuple[CaseResult, ...],
-    unrouted: tuple[str, ...],
-) -> tuple[bool, str, int]:
-    """Adapt the shared composite's sub-results to the smoke gate."""
-
-    return _smoke_report(
-        sub_results.get("guardrails"),
-        sub_results.get("extraction"),
-        sub_results.get("gold-drop"),
-        results,
-        unrouted,
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class Composite:
-    """Route counted cases to the handed parts and sum their turn counts."""
+    """Route counted cases to parts and sum their engine call bounds.
+
+    A part runs when it receives a counted case or its name is in ``listless``.
+    """
 
     parts: Mapping[str, SliceSpec]
     report: Callable[
         [Mapping[str, SliceResult], tuple[CaseResult, ...], tuple[str, ...]],
         tuple[bool, str, int | None],
     ]
+    listless: frozenset[str] = field(default_factory=frozenset, kw_only=True)
     _category_parts: Mapping[tuple[str, str], str] = field(
         init=False, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
+        unknown = self.listless - self.parts.keys()
+        if unknown:
+            raise ValueError(f"unknown listless composite parts: {', '.join(sorted(unknown))}")
         category_parts: dict[tuple[str, str], str] = {}
         for name, spec in self.parts.items():
             for category in spec.categories:
@@ -213,13 +230,13 @@ class Composite:
         return {name: tuple(ids) for name, ids in parts.items()}, tuple(unrouted)
 
     def run(self, eval_set: LoadedSet, slice_name: str, context: RunContext) -> SliceResult:
-        """Run routed and stores parts with their counted cases in mapping order."""
+        """Run routed and listless parts with their counted cases in mapping order."""
 
         parts, unrouted = self._group_cases(eval_set, slice_name)
         sub_results: dict[str, SliceResult] = {}
         for name, spec in self.parts.items():
             case_ids = parts[name]
-            if case_ids or CallSurface.STORES in spec.surfaces:
+            if case_ids or name in self.listless:
                 narrowed = _narrowed_set(eval_set, slice_name, case_ids)
                 sub_results[name] = spec.runner(narrowed, slice_name, context)
 
@@ -237,7 +254,7 @@ class Composite:
         return SliceResult(verdict, report, results, gated_cases=gated_cases)
 
     def engine_calls(self, eval_set: LoadedSet, slice_name: str) -> int:
-        """Sum the turns the parts drive over their counted cases."""
+        """Sum the parts' engine call bounds over their counted cases."""
 
         parts, _unrouted = self._group_cases(eval_set, slice_name)
         total = 0

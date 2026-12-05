@@ -17,6 +17,7 @@ from gideon.evaluation.evalset import (
     HELD_OUT_SUFFIX,
     SET_ROOT,
     SHAPE_REGISTRY,
+    held_out_path,
     load_set,
 )
 from gideon.host.corpus.lockfile import load_lockfile
@@ -385,8 +386,11 @@ class SyntheticSetContract(TestCase):
                         tuple(case["id"] for case in result.loaded.cases_by_file[path.relative_to(SET_ROOT).as_posix()]),
                         tuple(case["id"] for case in self.cases[category]),
                     )
+                    smoke_list = SET_ROOT / "slices" / "smoke" / f"{category}.ids"
+                    if (ROOT / smoke_list).is_file():
+                        self.assertEqual((export_root / smoke_list).read_bytes(), (ROOT / smoke_list).read_bytes())
 
-    def test_synthetic_cases_appear_only_in_their_category_synthetic_list(self) -> None:
+    def test_synthetic_cases_appear_only_in_their_category_synthetic_and_smoke_lists(self) -> None:
         slices = ROOT / SET_ROOT / "slices"
         paths = sorted(slices.rglob("*.ids"))
         self.assertTrue(paths)
@@ -398,8 +402,29 @@ class SyntheticSetContract(TestCase):
             elif category in {"section-attribution", "treatment"}:
                 self.assertEqual(allowed.read_bytes(), "".join(f"{case['id']}\n" for case in cases).encode("utf-8"))
             for path in paths:
-                if path == allowed:
+                if path in {allowed, slices / "smoke" / f"{category}.ids"}:
                     continue
                 with self.subTest(category=category, path=path.relative_to(ROOT)):
                     listed = set(path.read_text(encoding="utf-8").splitlines())
                     self.assertFalse(case_ids & listed)
+
+    def test_smoke_research_lists_are_short_ordered_and_outside_held_out(self) -> None:
+        slices = ROOT / SET_ROOT / "slices"
+        smoke_lists = {
+            category: path for category in self.paths
+            if (path := slices / "smoke" / f"{category}.ids").is_file()
+        }
+        self.assertTrue({"lookup", "unanswerable", "section-attribution"} <= smoke_lists.keys())
+        for category, path in smoke_lists.items():
+            with self.subTest(category=category):
+                ids = path.read_text(encoding="utf-8").splitlines()
+                self.assertGreaterEqual(len(ids), 1)
+                self.assertLessEqual(len(ids), 2)
+                selected = set(ids)
+                self.assertTrue(selected <= {case["id"] for case in self.cases[category]})
+                source = slices / f"research-qa-{category}" / "synthetic.ids"
+                source_ids = source.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(ids, [case_id for case_id in source_ids if case_id in selected])
+                sidecar = held_out_path(ROOT / self.paths[category])
+                if sidecar.is_file():
+                    self.assertTrue(selected.isdisjoint(sidecar.read_text(encoding="utf-8").splitlines()))

@@ -2,7 +2,9 @@
 # entries are watching, acted, or retired. Conditions use above,
 # at-least, or below, and `runs` counts a measure's successive values the
 # clause must hold in a row: releases for an eval measure, 30-day windows for
-# the demand map.
+# the demand map. For omission, each slice contributes its newest reading per
+# release, with the newest readings forming the first value and the preceding
+# readings forming the second, so `runs: 2` compares those two totals.
 # Thresholds are starting values; the format is the loader's,
 # gideon/improvement/triggers.py, and a refusal names
 # docs/runbooks/release-files.md §7.
@@ -47,3 +49,63 @@ triggers:
       value: 10
       runs: 2
     says: The slip path may be proposed when users cite at least 10 cases newer than the snapshot in each of two 30-day windows running.
+
+  - id: hyde
+    reopens: §11.3
+    measure: unavailable
+    state: watching
+    condition:
+      figure: dense_recall_deficit
+      op: above
+      value: 0
+      runs: 2
+    says: HyDE may be proposed when the dense leg's recall trails the lexical leg's on two releases running.
+
+  - id: re-plan
+    reopens: §12.7
+    measure: omission
+    state: watching
+    condition:
+      figure: false_abstentions_absent_from_pool
+      op: above
+      value: 1
+      runs: 2
+    baseline: 1
+    says: The single bounded re-plan may be proposed when more than one abstained turn had at least one held gold passage absent from the candidate pool in each of the Research suites' two newest readings.
+
+  - id: support-check
+    reopens: §13.3
+    measure: unavailable
+    state: watching
+    condition:
+      figure: unsupported_claim_share
+      op: above
+      value: 0
+      runs: 2
+    says: The support check may be proposed when any source claim on an answerable category reads unsupported on two full runs running.
+
+  - id: stage-1-reranker
+    reopens: §12.4
+    register: E5
+    measure: omission
+    state: watching
+    condition:
+      all:
+        - figure: judgments_gate_failed
+          op: at-least
+          value: 1
+        - figure: judgments_gold_beyond_depth
+          op: at-least
+          value: 1
+    says: The stage-1 reranker may be proposed when the judgment set fails its gate and held gold sits beyond the stage-2 depth.
+
+  - id: embed-bulk
+    reopens: §6.5
+    register: E7
+    measure: unavailable
+    state: watching
+    condition:
+      figure: query_embed_p95_ms_during_build
+      op: above
+      value: 300
+    says: The bulk embedding server may be proposed when query embedding's p95 passes 300 ms while a corpus build runs.

@@ -94,7 +94,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/evaluation.json":
-    sha256: "132880f96e27e53932c01a6e3048179337c42aff3f01419b2553e96d9cc2086c"
+    sha256: "91c333e67993789be522b2f0b9196fa6025983a64d8a7b92b8208aad56a50420"
     mode: "0644"
     owners:
       - "grafana"

@@ -494,11 +494,10 @@ class Reader(unittest.TestCase):
 
 
 class CommittedReferences(unittest.TestCase):
-    """The files under eval/reference/ are a contract, not a convenience.
+    """Check the headers, coverage, and bytes of committed reference files.
 
-    A kept file's absence is never tolerated. Only the harvest reference may
-    be missing in an export tree, where it leaves with the id list and the
-    cases it names.
+    A reference with files must cover every list. In the export tree the
+    harvest reference leaves with its id list and the cases it names.
     """
 
     def _loaded(self) -> LoadedSet:
@@ -528,7 +527,9 @@ class CommittedReferences(unittest.TestCase):
                     ROOT, directory.name, loaded.slice_lists[directory.name], loaded.version,
                 )
                 self.assertEqual(result.findings, ())
-                assert result.reference is not None
+                if result.reference is None:
+                    self.assertEqual(tuple(directory.glob("*.json")), ())
+                    continue
                 for value in result.reference.files:
                     path = directory / f"{value.list}.json"
                     text = path.read_text(encoding="utf-8")

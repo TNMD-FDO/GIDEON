@@ -36,7 +36,7 @@ from test_research_qa_slice import (
 )
 
 from gideon import guardrail
-from gideon.evaluation import command, judge
+from gideon.evaluation import command, judge, smoke_slice
 from gideon.evaluation.assessments import Assessments
 from gideon.evaluation.evalset import (
     SET_ROOT,
@@ -47,7 +47,7 @@ from gideon.evaluation.evalset import (
     select_cases,
 )
 from gideon.evaluation.rankmetrics import RELEVANT_GRADE
-from gideon.evaluation.results import RunContext, SliceResult
+from gideon.evaluation.results import CaseResult, RunContext, SliceResult
 from gideon.evaluation.slices import (
     BUILD_GATES_PARTS,
     SLICE_RUNNERS,
@@ -318,6 +318,30 @@ def _metric_offenders(value: object) -> tuple[str, ...]:
 
 class Invariance(unittest.TestCase):
     """Every registered runner keeps judge-derived variation inside judge."""
+
+    def test_smoke_sums_gated_cases_independently_of_planted_judge_fields(self) -> None:
+        control = CaseResult("fictitious-control", 1, "pass", {"role": "control", "stream": "clean"})
+        lookup = CaseResult("fictitious-lookup", 1, "pass", {}, provenance_ref="fictitious-lookup-turn")
+        treatment = (
+            CaseResult("fictitious-reached", 1, "pass", {}, provenance_ref="fictitious-reached-turn"),
+            CaseResult("fictitious-unreached", 1, "pass", {}, provenance_ref="fictitious-unreached-turn"),
+        )
+        baseline = None
+        for score in (0, 3):
+            with self.subTest(score=score):
+                judged = replace(control, judge={"score": score})
+                parts = {
+                    "guardrails": SliceResult(True, "Fictitious guardrail reading.\n", (judged,), gated_cases=0),
+                    LOOKUP: SliceResult(True, "Fictitious lookup reading.\n", (lookup,), gated_cases=1),
+                    TREATMENT: SliceResult(True, "Fictitious treatment reading.\n", treatment, gated_cases=1),
+                }
+                outcome = smoke_slice.smoke_report(parts, (judged, lookup, *treatment), ())
+                self.assertTrue(outcome[0], outcome[1])
+                self.assertEqual(outcome[2], 3)
+                if baseline is None:
+                    baseline = outcome
+                else:
+                    self.assertEqual(outcome, baseline)
 
     def test_judgments_verdict_holds_when_each_ranking_figure_changes(self) -> None:
         """Both lists are covered and held, so their verdicts are equal whatever the figures."""

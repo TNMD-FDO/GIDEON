@@ -66,6 +66,7 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0042_citation_signals_actor.sql": (
         ROOT / "migrations/0042_citation_signals_actor.sql"
     ).read_text(),
+    f"{ROOT}/migrations/0043_panel_grades.sql": (ROOT / "migrations/0043_panel_grades.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -229,6 +230,7 @@ class Converge(unittest.TestCase):
                 "0040_opinions_en_banc",
                 "0041_section_authors",
                 "0042_citation_signals_actor",
+                "0043_panel_grades",
             ),
         )
 
@@ -487,6 +489,7 @@ class Converge(unittest.TestCase):
                 "0040_opinions_en_banc",
                 "0041_section_authors",
                 "0042_citation_signals_actor",
+                "0043_panel_grades",
             ),
         )
 
@@ -1093,3 +1096,66 @@ class Migration0041(unittest.TestCase):
             "GRANT SELECT ON TABLE section_authors TO gideon_ro_session;",
         ])
         self.assertNotRegex(self.sql, r"\b(?:UPDATE|DELETE)\b")
+
+
+class Migration0043(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0043_panel_grades.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+    def test_panel_grades_keys_and_values(self) -> None:
+        for clause in (
+            "CREATE TABLE IF NOT EXISTS panel_grades (",
+            "sitting uuid NOT NULL,",
+            "kind text NOT NULL CHECK (kind IN ('sitting', 'rehearsal'))",
+            "at timestamptz NOT NULL DEFAULT now(),",
+            "sat_on date NOT NULL,",
+            "packet_digest text NOT NULL,",
+            "ordinal integer NOT NULL CHECK (ordinal >= 1)",
+            "run_id uuid NOT NULL,",
+            "run_started_at timestamptz NOT NULL,",
+            "product_version text NOT NULL,",
+            "stack text NOT NULL CHECK (stack IN ('production', 'ci'))",
+            "case_id text NOT NULL,",
+            "repeat integer NOT NULL CHECK (repeat >= 1)",
+            "part text NOT NULL CHECK (part IN ('random', 'failure-enriched'))",
+            "reader text NOT NULL,",
+            "reader_grade integer NOT NULL CHECK (reader_grade BETWEEN 0 AND 3)",
+            "judge_grade integer NOT NULL CHECK (judge_grade BETWEEN 0 AND 3)",
+            "judge_prompt text NOT NULL,",
+            "PRIMARY KEY (packet_digest, ordinal, run_started_at) ) PARTITION BY RANGE (run_started_at);",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, self.sql)
+        self.assertNotRegex(self.sql, r"\b(?:question|answer|passage|reason|detail)\b")
+
+    def test_partition_function_follows_eval_results_months_and_has_minimal_grants(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0004_eval_runs.sql"]
+        _, _, function = previous.partition("CREATE OR REPLACE FUNCTION eval_results_ensure_partition")
+        for clause in (
+            "CREATE OR REPLACE FUNCTION panel_grades_ensure_partition(moment timestamptz)",
+            "SECURITY DEFINER SET search_path = pg_catalog, public AS $function$",
+            "format('panel_grades_%s', to_char(month_start, 'YYYYMM'));",
+            "CREATE TABLE IF NOT EXISTS public.%I PARTITION OF public.panel_grades",
+            "'FOR VALUES FROM (%L) TO (%L)', partition_name, month_start, month_end",
+            "ALTER FUNCTION panel_grades_ensure_partition(timestamptz) OWNER TO gideon;",
+            "REVOKE ALL ON FUNCTION panel_grades_ensure_partition(timestamptz) FROM PUBLIC;",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, self.sql)
+        bounds = function.split("DECLARE", 1)[1].split("partition_name", 1)[0]
+        self.assertIn("DECLARE " + " ".join(bounds.split()), self.sql)
+        self.assertCountEqual(re.findall(r"\bGRANT [^;]+;", self.sql), [
+            "GRANT EXECUTE ON FUNCTION panel_grades_ensure_partition(timestamptz) TO gideon_eval;",
+            "GRANT INSERT ON TABLE panel_grades TO gideon_eval;",
+            "GRANT SELECT ON TABLE panel_grades TO gideon_ro_metrics;",
+            "GRANT SELECT ON TABLE panel_grades TO gideon_ro_session;",
+        ])
+        self.assertNotRegex(self.sql, r"\b(?:UPDATE|DELETE|schema_migrations)\b")
+
+    def test_kept_pin_columns_are_nullable_without_defaults(self) -> None:
+        self.assertIn(
+            "ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS kept_lines integer, "
+            "ADD COLUMN IF NOT EXISTS kept_sha256 text;",
+            self.sql,
+        )

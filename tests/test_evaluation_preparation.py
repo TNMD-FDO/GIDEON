@@ -56,6 +56,9 @@ from test_research_qa_slice import (
     RETRIEVAL,
     SYNTHESIS,
     UNANSWERABLE,
+    ResearchQAHost,
+    _case,
+    _set,
 )
 
 from gideon.cli import build_parser
@@ -73,7 +76,7 @@ from gideon.evaluation.assessments import (
     ASSESSMENTS_LABEL,
     Assessments,
 )
-from gideon.evaluation.evalset import SET_ROOT, LoadedSet
+from gideon.evaluation.evalset import SET_ROOT, EvalSetLoadResult, LoadedSet
 from gideon.evaluation.rankmetrics import RELEVANT_GRADE
 from gideon.evaluation.results import RunContext, SliceResult
 from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface, SliceSpec, is_plain_run
@@ -158,7 +161,7 @@ class SliceSurfaces(unittest.TestCase):
 
     def test_reporting_regressions_requires_a_reference_at_construction(self) -> None:
         with self.assertRaisesRegex(ValueError, "must compare a reference"):
-            replace(SLICE_RUNNERS[RETRIEVAL], compares_reference=False)
+            replace(SLICE_RUNNERS[RETRIEVAL], compares_reference=False, research_reference=False)
 
     def test_query_plan_adds_the_engine_only_to_judgments_using_research(self) -> None:
         judgments = SLICE_RUNNERS["judgments"]
@@ -266,6 +269,7 @@ def _judgments_with_surfaces(surfaces: frozenset[CallSurface], use_ranked: bool)
     has_research = CallSurface.RESEARCH in surfaces
     return replace(
         spec, surfaces=surfaces, accepts_ranked=use_ranked,
+        research_reference=has_research,
         door_facts_key=spec.door_facts_key if has_research else None,
         door_definition_id=spec.door_definition_id if has_research else None,
     )
@@ -1521,20 +1525,79 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertTrue(preconditions.startswith("preconditions: refuse — root privileges are required"), stdout)
 
     def test_ci_with_a_reranker_prepares_the_shipped_hash(self) -> None:
+        _copy_sibling_artifacts(self.checkout)
         self.assertTrue(self.production_reranker)
         expected_hash = baselines.expected_config_hash(None, reranker=self.production_reranker)
         assert isinstance(expected_hash, str)
-        row = _generation_row()
+        row = _sibling_row(self.checkout)
         with patch.object(baselines, "expected_config_hash", wraps=baselines.expected_config_hash) as config_hash:
             (code, stdout, stderr), contexts, _ = _invoke_planted(
                 EvalHost(), self.checkout, self.checkout / "fictitious-ranked.json",
                 _ENGINE_RESEARCH_SURFACES - {CallSurface.ENGINE},
-                site_path=self.site_path, stack_name=CI_STACK, generation_name=row["gen_id"],
+                site_path=self.site_path, stack_name=CI_STACK,
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
         config_hash.assert_called_once_with(None, reranker=self.production_reranker, thinking_budget=None)
         context, = contexts
         self.assertEqual(context.expected_config_hash, expected_hash)
+        self.assertEqual(context.turn_generation, row["gen_id"])
+        self.assertIn(
+            f"generation {row['gen_id']} ({row['corpus_lockfile']}, {row['state']}), named to /turn",
+            _summary_line(stdout, "preconditions: ok"),
+        )
+
+    def test_ci_default_is_named_on_research_and_smoke_turns(self) -> None:
+        _copy_sibling_artifacts(self.checkout)
+        sample = _sibling_row(self.checkout)
+        expected_hash = baselines.expected_config_hash(None, reranker=self.production_reranker)
+        assert isinstance(expected_hash, str)
+        case = _case(1, category="lookup")
+        for slice_name in (LOOKUP, "smoke"):
+            with self.subTest(slice=slice_name):
+                loaded = _set(case, slice_name=slice_name)
+                host = EvalHost()
+                research = ResearchQAHost()
+                probe = Mock(return_value=None)
+
+                def run_lookup(
+                    context: RunContext, *, slice_name: str = slice_name,
+                    loaded: LoadedSet = loaded, research: ResearchQAHost = research,
+                ) -> SliceResult:
+                    assert context.generation is not None
+                    research.generation = context.generation
+                    research.turns_dir = Path(context.turns_dir)
+                    research.production_dir = Path(context.production_dir)
+                    research.config_hash = expected_hash
+                    research.queue_gold_turn(case)
+                    return SLICE_RUNNERS[LOOKUP].runner(loaded, slice_name, replace(context, host=research))
+
+                with patch.object(
+                    command, "load_set_with_courts", return_value=EvalSetLoadResult(loaded=loaded),
+                ):
+                    code, stdout, stderr, observed = _invoke_engine_command(
+                        host, slice_name=slice_name, checkout=self.checkout, stack_name=CI_STACK,
+                        kind="manual", on_run=run_lookup, research_probe=probe,
+                    )
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                preconditions = _summary_line(stdout, "preconditions: ok")
+                self.assertIn(
+                    f"generation {sample['gen_id']} ({sample['corpus_lockfile']}, {sample['state']}), named to /turn",
+                    preconditions,
+                )
+                context, = observed["contexts"]
+                probe.assert_called_once_with(host, Path(command.stacks.CI_ROOT), sibling=True)
+                self.assertEqual(context.turn_generation, sample["gen_id"])
+                request, = research.requests
+                self.assertEqual(cast(Mapping[str, object], request["body"])["generation"], sample["gen_id"])
+                sql = _write_sql(host)
+                self.assertEqual(_binding(sql, "generation_id"), sample["gen_id"])
+                facts = json.loads(_binding(sql, "overrides"))
+                spec = SLICE_RUNNERS[slice_name]
+                door_facts = {slices.DOOR_KEY: "turn", slices.CONFIG_HASH_KEY: expected_hash}
+                self.assertEqual(facts[spec.door_facts_key], door_facts)
+                self.assertTrue(is_plain_run(spec, facts))
+                if slice_name == "smoke":
+                    self.assertEqual(facts, {spec.door_facts_key: door_facts})
 
     def site_without_reranker(self) -> Path:
         profile = next(profile for profile in self.profiles if profile.model(RERANK.role) is None)
@@ -1658,19 +1721,17 @@ class ResearchPreparation(unittest.TestCase):
         _copy_sibling_artifacts(self.checkout)
         host = EvalHost()
         row = _sibling_row(self.checkout)
-        name = row["gen_id"]
-        host.generation_output = json.dumps(row) + "\n"
-        flags = ("--stack", CI_STACK, "--baseline", "off")
-        with (
-            patch.object(command.research_door, "probe") as probe,
-            patch.object(command.stacks.secrets, "select_directory"),
-        ):
+        built = _generation_row(state="built")
+        name = built["gen_id"]
+        host.generation_output = json.dumps(built) + "\n"
+        flags = ("--baseline", "off")
+        with patch.object(command.research_door, "probe") as probe:
             code, stdout, stderr = self.run_judgments(host, *flags)
         probe.assert_not_called()
         self.assertEqual((code, stderr), (1, ""), stdout)
         self.assertIn(f"generation {name} is built and /turn requires a live generation", stdout)
         self.assertIn(report.command(f"index promote {name}"), stdout)
-        self.assertIn(report.command(f"eval run --slice judgments --ranked <file> --stack {CI_STACK}"), stdout)
+        self.assertIn(report.command("eval run --slice judgments --ranked <file>"), stdout)
         self.assertNotIn("--baseline", stdout)
         self.assertNotIn("--generation", stdout)
         self.assertEqual([line.split(":", 1)[0] for line in stdout.splitlines()], ["load", "preconditions"])
@@ -1678,27 +1739,25 @@ class ResearchPreparation(unittest.TestCase):
         self.assertFalse(any(argv[0] == "git" for argv, _ in host.calls))
 
         host.generation_code = 23
+        sample = row["gen_id"]
+        host.generation_output = json.dumps(row) + "\n"
         with patch.object(command.stacks.secrets, "select_directory"):
-            code, stdout, stderr = self.run_judgments(host, *flags, "--generation", name)
+            code, stdout, stderr = self.run_judgments(host, *flags, "--stack", CI_STACK, "--generation", sample)
         self.assertEqual((code, stderr), (1, ""), stdout)
-        retry = report.command(f"eval run --slice judgments --baseline off --stack {CI_STACK} --generation {name}")
+        retry = report.command(f"eval run --slice judgments --baseline off --stack {CI_STACK} --generation {sample}")
         self.assertIn(retry + " again.", stdout)
 
-    def test_forced_planned_judgments_on_ci_prints_an_admissible_ranked_retry(self) -> None:
-        _copy_sibling_artifacts(self.checkout)
-        row = _sibling_row(self.checkout)
+    def test_forced_planned_production_judgments_prints_an_admissible_ranked_retry(self) -> None:
+        row = _generation_row(state="built")
         ranked_path, _ = _ranked_file(str(self.checkout.parent), {1: (1,)})
         target = command.engine.EngineTarget(self.hardware_profile, "fictitious-model", 1)
-        with (
-            patch.object(command.engine, "resolve_engine_target", return_value=target),
-            patch.object(command.stacks.secrets, "select_directory"),
-        ):
+        with patch.object(command.engine, "resolve_engine_target", return_value=target):
             for extra in ((), ("--override", "stage2_depth=2")):
                 with self.subTest(extra=extra):
                     host = EvalHost()
                     host.generation_output = json.dumps(row) + "\n"
                     code, stdout, stderr = self.run_judgments(
-                        host, "--stack", CI_STACK, "--baseline", "plan-on", *extra, "--force",
+                        host, "--baseline", "plan-on", *extra, "--force",
                     )
                     self.assertEqual((code, stderr), (1, ""), stdout)
                     preconditions = _summary_line(stdout, "preconditions: refuse")
@@ -1711,7 +1770,6 @@ class ResearchPreparation(unittest.TestCase):
                     self.assertTrue({"--force", "--baseline", "--override"}.isdisjoint(argv), argv)
                     argv[argv.index("<file>")] = str(ranked_path)
                     ranked_host = _judgments_host((1,))
-                    ranked_host.generation_output = host.generation_output
                     code, stdout, stderr = _invoke(
                         argv, **_run_kwargs(ranked_host, checkout=self.checkout, court_path=self.checkout / "courts.yaml"),
                     )

@@ -7,14 +7,18 @@ from collections.abc import Mapping
 from pathlib import Path
 from unittest.mock import patch
 
+from test_improvement_omissionruns import fixture_readings, reader_context, tag_listing
+from test_improvement_proposals import REGISTRY_PATH, ReadOnlyHost
+
 from gideon.evaluation import evalset, judgments
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
 from gideon.improvement import triggers
 from gideon.improvement.feedback import FeedbackReading
 from gideon.improvement.measures import READERS
-from gideon.improvement.sections import Context
+from gideon.improvement.sections import Context, SectionReport
 from gideon.improvement.watch import (
+    TRIGGERS_SECTION,
     evaluate_clause,
     evaluate_trigger,
     render_row,
@@ -288,6 +292,56 @@ class ReaderVocabulary(unittest.TestCase):
         for measure, reader in READERS.items():
             with self.subTest(measure=measure):
                 self.assertEqual(reader.figures, triggers.MEASURES[measure])
+
+
+class CommittedOmissionTriggers(unittest.TestCase):
+    def setUp(self) -> None:
+        loaded = triggers.load_trigger_registry(REGISTRY_PATH)
+        assert loaded.registry is not None
+        self.registry = loaded.registry
+
+    def test_missing_readings_never_fire_a_committed_trigger(self) -> None:
+        newest, preceding = fixture_readings()
+        replan = self.registry.by_id["re-plan"]
+        assert replan.condition is not None
+        above_line = int(replan.condition.clauses[0].value) + 1
+        newest = tuple(
+            f"{line.rsplit('|', 1)[0]}|{above_line}"
+            if line.split("|")[2] == "research-qa-treatment" else line
+            for line in newest
+        )
+        tags = tag_listing(newest + preceding)
+        for lines, replan_readings in (
+            ((), 0),
+            (newest, 1),
+            (newest + preceding[:-1], 1),
+        ):
+            with self.subTest(runs=len(lines)):
+                host = ReadOnlyHost(run_stdout="\n".join(lines))
+                host.tag_stdout = tags
+                result = TRIGGERS_SECTION.render(reader_context(host, self.registry))
+                self.assertIsInstance(result, SectionReport)
+                assert isinstance(result, SectionReport)
+                self.assertNotIn("fired", {row.state for row in result.rows})
+                by_id = {row.name: row for row in result.rows}
+                for trigger in self.registry.watching:
+                    if trigger.measure == "omission":
+                        self.assertIn(by_id[trigger.id].state, ("not yet measurable", "not fired"))
+                self.assertEqual(by_id[replan.id].state, "not yet measurable")
+                self.assertIn(f"{replan_readings} of 2 measured", by_id[replan.id].detail)
+
+    def test_all_condition_renders_both_figures_in_clause_order(self) -> None:
+        trigger = self.registry.by_id["stage-1-reranker"]
+        row = render_row(evaluate_trigger(trigger, {
+            "judgments_gate_failed": (0,),
+            "judgments_gold_beyond_depth": (4,),
+        }))
+        self.assertEqual(row.state, "not fired")
+        self.assertEqual(
+            row.detail,
+            "judgments_gate_failed 0 at-least 1; judgments_gold_beyond_depth 4 at-least 1; "
+            f"reopens {trigger.reopens} ({trigger.register})",
+        )
 
 
 if __name__ == "__main__":

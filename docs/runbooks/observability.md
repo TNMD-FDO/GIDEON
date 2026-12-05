@@ -67,7 +67,9 @@ Every board's header lists the other GIDEON boards, the Overview among them. Eve
 
   Below it, *Last eval trip* shows the age of the eval identity's last deliberate guardrail trip, which every `engine verify` refreshes. The eval identity is the account GIDEON's own test turns sign in as.
 
-  M17 shows p95 latency and the number of answered user turns in eval hours and normal hours over the selected range. An eval hour is a clock hour that any evaluation run on either stack overlaps. Every other hour is normal. Each turn counts once, even when multiple runs overlap its hour. M18 has no panel yet.
+  M17 shows p95 latency and the number of answered user turns in eval hours and normal hours over the selected range. An eval hour is a clock hour that any evaluation run on either stack overlaps. Every other hour is normal. Each turn counts once, even when multiple runs overlap its hour.
+
+  *Judge and panel disagreement by release* shows one row per release from its newest recorded sitting. M18 is the share of random items where the reader and judge disagree on whether the answer is right. M18 low and M18 high give the bounds of its 95% Wilson interval. The failure-enriched part has its own counts and share. Superseded counts the release's earlier sittings. An empty panel means no sitting is recorded.
 
 - **Corpus.** On every host, the board has tables of the newest build report of each generation not retired: documents per court by status, source text column, and precedential status; failures by reason; anchored documents, agreement counts, and the accounted gate; and the build's wall clock. Failures or a failed gate need investigation.
 

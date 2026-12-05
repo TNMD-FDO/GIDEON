@@ -498,6 +498,49 @@ class Writing(unittest.TestCase):
                     result = reference.read_reference(checkout, "extraction", loaded.slice_lists["extraction"], loaded.version)
                     self.assertEqual(result.findings, ())
 
+    def test_plain_sibling_smoke_writes_its_sample_without_a_live_generation_read(self) -> None:
+        checkout = _checkout(self.enterContext(tempfile.TemporaryDirectory()))
+        source = _loaded(checkout)
+        counted = set(select_cases(source, "research-qa-lookup").counted)
+        case_id = next(
+            case_id for case_id in source.slice_lists["research-qa-lookup"]["synthetic"]
+            if case_id in counted
+        )
+        slice_name = "smoke"
+        (checkout / SET_ROOT / "slices" / slice_name / "lookup.ids").write_text(f"{case_id}\n", encoding="utf-8")
+        loaded = _loaded(checkout)
+        label = "corpus-2099-01-03"
+        sample = sample_name(generation_name(COLLECTION, label, "fictitious-embedding"))
+        previous = sample_name(generation_name(COLLECTION, "corpus-2099-01-02", "fictitious-embedding"))
+        _write_references(checkout, loaded, {case_id: "pass"}, slice_name=slice_name, generation_id=previous)
+        key = slices.SLICE_RUNNERS[slice_name].door_facts_key
+        assert key is not None
+        host = WriterHost(_document(
+            loaded, slice=slice_name, generation_id=sample, corpus_lockfile=label,
+            overrides={key: {slices.DOOR_KEY: "turn", slices.CONFIG_HASH_KEY: "fictitious-config-hash"}},
+            results=[{"case_id": case_id, "repeat": 1, "verdict": "pass"}],
+        ))
+
+        code, stdout, stderr = _invoke(host, checkout)
+
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn("check: ok — reference current", stdout)
+        self.assertIn("; written", stdout)
+        (argv, sql), = [(argv, sql) for argv, sql in host.calls if argv[0] == "docker"]
+        self.assertEqual(argv, tuple(record.reader_argv("/etc/gideon/rendered")))
+        self.assertIn("FROM eval_runs", sql or "")
+        self.assertEqual(set(host.writes), {
+            checkout / reference.REFERENCE_ROOT / slice_name / f"{name}.json"
+            for name in loaded.slice_lists[slice_name]
+        })
+        read = reference.read_reference(checkout, slice_name, loaded.slice_lists[slice_name], loaded.version)
+        self.assertEqual(read.findings, ())
+        assert read.reference is not None
+        self.assertEqual(reference.reference_generation(read.reference), sample)
+        self.assertEqual({case_id: verdict for file in read.reference.files for case_id, verdict in file.cases.items()}, {
+            case_id: "pass",
+        })
+
     def test_malformed_reference_requires_removal_then_writes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             checkout = _checkout(directory)

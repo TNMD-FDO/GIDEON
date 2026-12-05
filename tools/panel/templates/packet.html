@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$TITLE</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #202834; background: #f4f6f8; }
+    body { max-width: 60rem; margin: 0 auto; padding: clamp(1rem, 4vw, 2.5rem); line-height: 1.55; }
+    h1, h2, h3 { line-height: 1.25; margin: 0 0 .5rem; }
+    h2 { font-size: 1.12rem; }
+    h3 { font-size: 1rem; }
+    header { margin-bottom: 1.5rem; }
+    .item { margin-bottom: 1.25rem; padding: clamp(1rem, 3vw, 1.75rem); background: #fff; border: 1px solid #c8d0d8; border-radius: .5rem; }
+    .text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 1.25rem; }
+    .reference, .comparison { padding: 1rem; margin-bottom: 1.25rem; background: #edf2f7; border-radius: .25rem; }
+    .reference .text, .passage .text, .comparison .text { margin-bottom: 0; }
+    .passage { margin-bottom: 1.25rem; padding-left: 1rem; border-left: .2rem solid #71869c; }
+    fieldset { min-width: 0; padding: .5rem 0 0; border: 0; }
+    legend { font-weight: 700; }
+    label { display: flex; align-items: baseline; gap: .65rem; padding: .25rem 0; }
+    input { accent-color: #264d72; }
+    .comparison { margin: 1rem 0 0; }
+    .comparison p { margin: 0 0 .5rem; }
+    button { font: inherit; font-weight: 700; padding: .55rem 1rem; border: 1px solid #264d72; border-radius: .3rem; background: #264d72; color: white; }
+    button:enabled { cursor: pointer; }
+    button:disabled { background: #e0e5eb; color: #47576a; border-color: #bcc7d1; }
+    :focus-visible { outline: 3px solid #286793; outline-offset: 3px; }
+    pre { overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>$TITLE</h1>
+    <p>Grade each answer against its reference. Finish freezes your grades and downloads them; once you confirm the file is saved, the judge’s reading appears.</p>
+    <p>$GUIDANCE</p>
+  </header>
+  <main>
+    $ITEMS
+  </main>
+  <footer>
+    <p id="progress" aria-live="polite">Graded 0 of $ITEM_COUNT</p>
+    <button id="finish" type="button" disabled>Finish</button>
+    <button id="download-again" type="button" hidden>Download the grades file again</button>
+    <button id="reveal" type="button" hidden>I have saved the grades file: show the judge’s reading</button>
+    <p id="finish-status" role="status"></p>
+    <noscript>
+      <p>Type one line per item and return the completed file as <code>panel-grades.txt</code>.</p>
+      <pre>panel: $READER $PREFIX &lt;YYYY-MM-DD&gt;
+&lt;ordinal&gt; &lt;grade from 0 to 3&gt;</pre>
+    </noscript>
+  </footer>
+  <script type="application/json" id="judge-readings">$JUDGE_JSON</script>
+  <script>
+    (() => {
+      "use strict";
+      const storageKey = "synthesis-panel-$DIGEST";
+      const items = Array.from(document.querySelectorAll(".item"));
+      const fields = items.map(item => item.querySelector("fieldset"));
+      const finish = document.getElementById("finish");
+      const progress = document.getElementById("progress");
+      const status = document.getElementById("finish-status");
+      const downloadAgain = document.getElementById("download-again");
+      const confirmSaved = document.getElementById("reveal");
+      let grades = Array(items.length).fill(null);
+      let savedDate = null;
+      let revealed = false;
+
+      function isGrade(value) {
+        return Number.isInteger(value) && value >= 0 && value <= 3;
+      }
+
+      function restore() {
+        try {
+          const saved = JSON.parse(window.localStorage.getItem(storageKey));
+          if (!saved || !Array.isArray(saved.grades) || saved.grades.length !== items.length ||
+              !saved.grades.every(grade => grade === null || isGrade(grade))) {
+            return;
+          }
+          grades = saved.grades;
+          if (grades.every(isGrade) && typeof saved.date === "string" && /^\d{4}-\d{2}-\d{2}$$/.test(saved.date)) {
+            savedDate = saved.date;
+            revealed = saved.revealed === true;
+          }
+        } catch (error) {
+          // The grading page also works when storage is unavailable.
+        }
+      }
+
+      function remember() {
+        try {
+          window.localStorage.setItem(storageKey, JSON.stringify({grades, date: savedDate, revealed}));
+        } catch (error) {
+          // The current page still holds the grades.
+        }
+      }
+
+      function refresh() {
+        const count = grades.filter(isGrade).length;
+        progress.textContent = "Graded " + count + " of " + items.length;
+        finish.disabled = savedDate !== null || count !== items.length;
+        downloadAgain.hidden = savedDate === null;
+        confirmSaved.hidden = savedDate === null || revealed;
+        fields.forEach((field, index) => {
+          field.disabled = savedDate !== null;
+          field.querySelectorAll("input").forEach(input => {
+            input.checked = Number(input.value) === grades[index];
+          });
+        });
+      }
+
+      function localDate() {
+        const now = new Date();
+        const pad = value => String(value).padStart(2, "0");
+        return now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate());
+      }
+
+      function download(date) {
+        const header = "panel: $READER $PREFIX " + date;
+        const lines = [header, ...grades.map((grade, index) => (index + 1) + " " + grade)];
+        const blob = new Blob([lines.join("\n") + "\n"], {type: "text/plain;charset=utf-8"});
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = "panel-grades.txt";
+        try {
+          link.click();
+        } finally {
+          window.setTimeout(() => URL.revokeObjectURL(link.href), 0);
+        }
+      }
+
+      function reveal() {
+        const readings = JSON.parse(document.getElementById("judge-readings").textContent);
+        items.forEach((item, index) => {
+          const reading = readings[index];
+          const comparison = document.createElement("aside");
+          comparison.className = "comparison";
+          const scores = document.createElement("p");
+          scores.textContent = "Your grade: " + grades[index] + " · Judge’s grade: " + reading.grade;
+          const modes = document.createElement("p");
+          modes.textContent = "Judge’s failure modes: " + (reading.failure_modes.join(", ") || "None");
+          const reason = document.createElement("p");
+          reason.className = "text";
+          reason.textContent = "Judge’s reason: " + reading.reason;
+          comparison.append(scores, modes, reason);
+          item.append(comparison);
+        });
+        status.textContent = "Grades frozen. Return the grades file from your downloads.";
+      }
+
+      function offerDownload() {
+        try {
+          download(savedDate);
+          status.textContent = "Grades frozen. Save the grades file, then confirm to see the judge’s reading.";
+        } catch (error) {
+          status.textContent = "Could not download the grades. Use Download the grades file again.";
+        }
+      }
+
+      fields.forEach((field, index) => {
+        field.addEventListener("change", event => {
+          if (savedDate === null && event.target.checked) {
+            grades[index] = Number(event.target.value);
+            remember();
+            refresh();
+          }
+        });
+      });
+      finish.addEventListener("click", () => {
+        if (finish.disabled) {
+          return;
+        }
+        // The grades freeze here and stay blind until the reader confirms the file is saved,
+        // since a page cannot tell a saved download from a cancelled one.
+        savedDate = localDate();
+        remember();
+        refresh();
+        offerDownload();
+      });
+      downloadAgain.addEventListener("click", () => {
+        if (savedDate !== null) {
+          offerDownload();
+        }
+      });
+      confirmSaved.addEventListener("click", () => {
+        if (savedDate === null || revealed) {
+          return;
+        }
+        revealed = true;
+        remember();
+        refresh();
+        reveal();
+      });
+
+      restore();
+      refresh();
+      if (revealed) {
+        reveal();
+      } else if (savedDate !== null) {
+        status.textContent = "Grades frozen. Download the grades file again if it was not saved, then confirm.";
+      }
+    })();
+  </script>
+</body>
+</html>
+
+<!-- row:item -->
+<section class="item">
+  <h2>Item $ORDINAL</h2>
+  <h3>Question</h3>
+  <p class="text">$QUESTION</p>
+  <div class="reference">
+    <h3>Reference answer</h3>
+    <p class="text">$REFERENCE</p>
+  </div>
+  <h3>Answer</h3>
+  <p class="text">$ANSWER</p>
+  $PASSAGES
+  <fieldset>
+    <legend>Your grade</legend>
+    $GRADES
+  </fieldset>
+</section>
+<!-- end-row:item -->
+
+<!-- row:passage -->
+<section class="passage">
+  <h3>Passage $NUMBER · $CAPTION</h3>
+  <p class="text">$TEXT</p>
+</section>
+<!-- end-row:passage -->
+
+<!-- row:grade -->
+<label><input type="radio" name="grade-$ORDINAL" value="$GRADE"><span><strong>$GRADE</strong> $WORDS</span></label>
+<!-- end-row:grade -->

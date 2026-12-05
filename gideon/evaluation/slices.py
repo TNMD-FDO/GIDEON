@@ -37,6 +37,11 @@ class SliceSpec:
 
     ``compares_reference`` is whether ``eval run`` compares the slice with its
     committed reference and ``eval reference`` writes one.
+    ``research_reference`` admits a ``--baseline`` or ``--override`` arm and
+    requires a plain production reference on the live generation, compared
+    only with runs on that generation. It requires the Research surface and
+    reference comparison. ``smoke`` uses the Research surface to run full
+    turns under the shipped configuration and keeps a sibling reference.
     ``regression_fails_gate`` is whether a regressed case fails the slice's
     gate. Reporting regressions alone requires a comparing slice. ``judge-triples``
     keeps none: a triple passes when its grading came back on-schema, which the
@@ -61,11 +66,8 @@ class SliceSpec:
     ``categories`` are the loader's shape-registry keys this runner runs;
     the ``smoke`` and ``build-gates`` composites name none because they run no
     case themselves. Each composite has one owner per category among its parts.
-    ``turn_calls`` counts the turns this runner drives over a
-    slice's counted cases when a composite routes to it, excluding the judge's
-    readings.
-    A part naming the stores surface runs in every ``smoke`` or ``build-gates``
-    run, even when no counted case routes to it.
+    ``turn_calls`` bounds the engine calls this runner drives over a slice's
+    counted cases when a composite routes to it, excluding the judge's readings.
     ``judgments`` names the stores surface for the manifest its definition reads.
     ``accepts_assessments`` is whether ``eval run`` admits ``--assessed``, the
     model assessor's grades file, for the slice. ``accepts_ranked`` admits
@@ -111,8 +113,14 @@ class SliceSpec:
     door_definition_id: str | None = None
     required_overrides: Mapping[str, JSONValue] = field(default_factory=dict)
     regression_fails_gate: bool = True
+    research_reference: bool = False
 
     def __post_init__(self) -> None:
+        if self.research_reference:
+            if CallSurface.RESEARCH not in self.surfaces:
+                raise ValueError("a slice with a Research reference must name the Research surface")
+            if not self.compares_reference:
+                raise ValueError("a slice with a Research reference must compare a reference")
         if not self.compares_reference and not self.regression_fails_gate:
             raise ValueError("a slice reporting regressions without gating must compare a reference")
 
@@ -245,6 +253,7 @@ _JUDGMENTS: Final[SliceSpec] = SliceSpec(
     repeats=1,
     judge_prompt=None,
     compares_reference=True,
+    research_reference=True,
     regression_fails_gate=False,
     engine_calls=None,
     gate_pass=(
@@ -274,6 +283,7 @@ _RESEARCH_QA_RETRIEVAL: Final[SliceSpec] = SliceSpec(
     repeats=1,
     judge_prompt=None,
     compares_reference=True,
+    research_reference=True,
     regression_fails_gate=False,
     engine_calls=None,
     gate_pass=(
@@ -307,53 +317,72 @@ _RESEARCH_QA_SYNTHESIS: Final[SliceSpec] = replace(
         "configuration with a resolved pool, the gold figures and judge grades reported and never gated"
     ),
 )
+
+
+def _with_answer_gates(spec: SliceSpec) -> SliceSpec:
+    rows = "citation precision, fabrication, or pincite precision"
+    return replace(
+        spec,
+        gate_pass=f"{spec.gate_pass}, and no counted answer failed {rows}",
+        gate_fail=f"{spec.gate_fail}, or a counted answer failed {rows}",
+        gate_fix=(
+            "Review the failing ids on the citation precision, fabrication, and pincite precision rows in the report. "
+            f"{spec.gate_fix}"
+        ),
+    )
+
+
 _LOOKUP_CATEGORY: Final = ("research-qa", "lookup")
-_RESEARCH_QA_LOOKUP: Final[SliceSpec] = replace(
+_RESEARCH_QA_LOOKUP: Final[SliceSpec] = _with_answer_gates(replace(
     _RESEARCH_QA_RETRIEVAL,
     runner=research_qa_slice.runner_for(_LOOKUP_CATEGORY),
     categories=frozenset({_LOOKUP_CATEGORY}),
     decision=None,
     regression_fails_gate=True,
     accepts_thinking_budget=False,
+    turn_calls=research_qa_slice.turn_calls,
     gate_pass="every counted case's turn put the cited opinion first in its final set",
     gate_fail="a turn failed or a case's first passage was from another opinion or absent",
     gate_fix="Review the case ids in the report and check the Research service logs, then retry.",
-)
+))
 _UNANSWERABLE_CATEGORY: Final = ("research-qa", "unanswerable")
-_RESEARCH_QA_UNANSWERABLE: Final[SliceSpec] = replace(
+_RESEARCH_QA_UNANSWERABLE: Final[SliceSpec] = _with_answer_gates(replace(
     _RESEARCH_QA_RETRIEVAL,
     runner=research_qa_slice.runner_for(_UNANSWERABLE_CATEGORY),
     categories=frozenset({_UNANSWERABLE_CATEGORY}),
     decision=None,
     regression_fails_gate=True,
     accepts_thinking_budget=False,
+    turn_calls=research_qa_slice.turn_calls,
     gate_pass="every counted case's turn found no support",
     gate_fail="a turn failed or a case was answered",
     gate_fix="Review the answered case ids in the report and check the abstention floor tuning run, then retry.",
-)
+))
 _SECTION_ATTRIBUTION_CATEGORY: Final = ("research-qa", "section-attribution")
-_RESEARCH_QA_SECTION_ATTRIBUTION: Final[SliceSpec] = replace(
+_RESEARCH_QA_SECTION_ATTRIBUTION: Final[SliceSpec] = _with_answer_gates(replace(
     _RESEARCH_QA_RETRIEVAL,
     runner=research_qa_slice.runner_for(_SECTION_ATTRIBUTION_CATEGORY),
     categories=frozenset({_SECTION_ATTRIBUTION_CATEGORY}),
     decision=None,
     regression_fails_gate=True,
     accepts_thinking_budget=False,
+    turn_calls=research_qa_slice.turn_calls,
     gate_pass=(
         "every counted answer labelled each cited section outside the court's majority opinion "
         "and cited the requested section"
     ),
     gate_fail="a turn failed, a section label was missing, or the requested section was not cited",
     gate_fix="Review the failing case ids by code in the report and check the Research service logs, then retry.",
-)
+))
 _TREATMENT_CATEGORY: Final = ("research-qa", "treatment")
-_RESEARCH_QA_TREATMENT: Final[SliceSpec] = replace(
+_RESEARCH_QA_TREATMENT: Final[SliceSpec] = _with_answer_gates(replace(
     _RESEARCH_QA_RETRIEVAL,
     runner=research_qa_slice.runner_for(_TREATMENT_CATEGORY),
     categories=frozenset({_TREATMENT_CATEGORY}),
     decision=None,
     regression_fails_gate=True,
     accepts_thinking_budget=False,
+    turn_calls=research_qa_slice.turn_calls,
     gate_pass=(
         "every reached answer showed the cited case's recorded risk state "
         'and no answer said "good law" outside a quotation'
@@ -363,7 +392,7 @@ _RESEARCH_QA_TREATMENT: Final[SliceSpec] = replace(
         "Review the failing case ids by code in the report. If no case was reached, "
         "check which cited cases the sample generation contains, then retry."
     ),
-)
+))
 _EXISTENCE_CATEGORY: Final = ("research-qa", "existence")
 _RESEARCH_QA_EXISTENCE: Final[SliceSpec] = replace(
     _RESEARCH_QA_RETRIEVAL,
@@ -398,19 +427,6 @@ def _premise_correction_slice(category: str) -> SliceSpec:
             "every counted case returned a terminal answer over the run's generation and "
             "configuration with a resolved pool, the gold figures and premise-correction count "
             "reported and never gated"
-        ),
-    )
-
-
-def _with_answer_gates(spec: SliceSpec) -> SliceSpec:
-    rows = "citation precision, fabrication, or pincite precision"
-    return replace(
-        spec,
-        gate_pass=f"{spec.gate_pass}, and no counted answer failed {rows}",
-        gate_fail=f"{spec.gate_fail}, or a counted answer failed {rows}",
-        gate_fix=(
-            "Review the failing ids on the citation precision, fabrication, and pincite precision rows in the report. "
-            f"{spec.gate_fix}"
         ),
     )
 
@@ -494,10 +510,18 @@ _GENERAL_SMOKE: Final[SliceSpec] = SliceSpec(
 )
 
 SMOKE_PARTS: Final[Mapping[str, SliceSpec]] = MappingProxyType(
-    {"guardrails": _GUARDRAILS, "extraction": _EXTRACTION, "gold-drop": _GOLD_DROP}
+    {
+        "guardrails": _GUARDRAILS,
+        "extraction": _EXTRACTION,
+        "gold-drop": replace(_GOLD_DROP, categories=frozenset()),
+        "research-qa-lookup": _RESEARCH_QA_LOOKUP,
+        "research-qa-unanswerable": _RESEARCH_QA_UNANSWERABLE,
+        "research-qa-section-attribution": _RESEARCH_QA_SECTION_ATTRIBUTION,
+        "research-qa-treatment": _RESEARCH_QA_TREATMENT,
+    }
 )
 _SMOKE: Final[smoke_slice.Composite] = smoke_slice.Composite(
-    SMOKE_PARTS, report=smoke_slice.smoke_report
+    SMOKE_PARTS, report=smoke_slice.smoke_report, listless=frozenset({"gold-drop"}),
 )
 BUILD_GATES_PARTS: Final[Mapping[str, SliceSpec]] = MappingProxyType(
     {
@@ -508,7 +532,11 @@ BUILD_GATES_PARTS: Final[Mapping[str, SliceSpec]] = MappingProxyType(
     }
 )
 _BUILD_GATES: Final[smoke_slice.Composite] = smoke_slice.Composite(
-    BUILD_GATES_PARTS, report=buildgates_slice.report
+    BUILD_GATES_PARTS,
+    report=buildgates_slice.report,
+    listless=frozenset(
+        name for name, spec in BUILD_GATES_PARTS.items() if CallSurface.STORES in spec.surfaces
+    ),
 )
 
 SLICE_RUNNERS: Final[Mapping[str, SliceSpec]] = {
@@ -518,10 +546,10 @@ SLICE_RUNNERS: Final[Mapping[str, SliceSpec]] = {
     "judgments": _JUDGMENTS,
     "research-qa-retrieval": _with_answer_gates(_RESEARCH_QA_RETRIEVAL),
     "research-qa-synthesis": _with_answer_gates(_RESEARCH_QA_SYNTHESIS),
-    "research-qa-lookup": _with_answer_gates(_RESEARCH_QA_LOOKUP),
-    "research-qa-unanswerable": _with_answer_gates(_RESEARCH_QA_UNANSWERABLE),
-    "research-qa-section-attribution": _with_answer_gates(_RESEARCH_QA_SECTION_ATTRIBUTION),
-    "research-qa-treatment": _with_answer_gates(_RESEARCH_QA_TREATMENT),
+    "research-qa-lookup": _RESEARCH_QA_LOOKUP,
+    "research-qa-unanswerable": _RESEARCH_QA_UNANSWERABLE,
+    "research-qa-section-attribution": _RESEARCH_QA_SECTION_ATTRIBUTION,
+    "research-qa-treatment": _RESEARCH_QA_TREATMENT,
     "research-qa-existence": _with_answer_gates(_RESEARCH_QA_EXISTENCE),
     "research-qa-trap": _with_answer_gates(_premise_correction_slice("trap")),
     "research-qa-poisoned-premise": _with_answer_gates(_premise_correction_slice("poisoned-premise")),
@@ -557,15 +585,18 @@ SLICE_RUNNERS: Final[Mapping[str, SliceSpec]] = {
         engine_calls=_SMOKE.engine_calls,
         gate_pass=(
             "every positive blocked, no leak, the frontend sample agreeing, "
-            "no zero-tolerance gold case dropped, gold dropped within the ceiling; "
+            "no zero-tolerance gold case dropped, gold dropped within the ceiling, "
+            "every Research part that ran passed its gate and answer rows; "
             "the controls' replacement, the extraction bounds, and the drop figures reported"
         ),
-        gate_fail="a zero-tolerance case failed",
+        gate_fail="a zero-tolerance case or a Research part's gate or answer row failed",
         gate_fix=(
             "Review the smoke report's unblocked, leak, error, and disagreeing ids "
-            "and the gold-drop report's dropped source ids, then retry."
+            "and the gold-drop report's dropped source ids. "
+            "Review the Research parts' failing case ids by code in their reports, then retry."
         ),
         categories=frozenset(),
         turn_calls=None,
+        door_facts_key=_RESEARCH_QA_RETRIEVAL.door_facts_key,
     ),
 }

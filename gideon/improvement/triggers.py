@@ -10,10 +10,13 @@ and ``baseline`` are optional in the shape; ``condition`` is required for a
 A condition is one clause or an ``all`` mapping of non-empty clause lists. A
 clause has ``figure``, ``op``, and ``value``, with optional ``runs``. The
 allowed operations are ``above``, ``at-least``, and ``below``. The measure
-vocabulary is ``unavailable`` and ``eval-set``; the latter supplies
-``judged_queries`` and ``held_out_ids``. A clause under ``unavailable`` may
-name any well-formed figure because that measure has no figures yet. Every
-finding carries the one fix: edit the file and consult the improvement leaf.
+vocabulary is ``unavailable``, ``eval-set``, and ``omission``. The ``eval-set``
+measure supplies ``judged_queries`` and ``held_out_ids``. The ``omission``
+measure supplies ``false_abstentions_absent_from_pool``,
+``judgments_gate_failed``, and ``judgments_gold_beyond_depth``. A clause under
+``unavailable`` may name any well-formed figure because that measure has no
+figures yet. Every finding directs the reader to edit the file and consult
+the improvement leaf.
 """
 
 import difflib
@@ -30,7 +33,7 @@ from gideon.host.sysio import Host, PathLike, RealHost
 
 type TriggerState = Literal["watching", "acted", "retired"]
 type TriggerOp = Literal["above", "at-least", "below"]
-type TriggerMeasure = Literal["unavailable", "eval-set"]
+type TriggerMeasure = Literal["unavailable", "eval-set", "omission"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,11 +153,16 @@ OPS: Final[tuple[TriggerOp, ...]] = ("above", "at-least", "below")
 MEASURES: Final[Mapping[TriggerMeasure, tuple[str, ...]]] = {
     "unavailable": (),
     "eval-set": ("judged_queries", "held_out_ids"),
+    "omission": (
+        "false_abstentions_absent_from_pool",
+        "judgments_gate_failed",
+        "judgments_gold_beyond_depth",
+    ),
 }
 ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 FIGURE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]*$")
 SECTION_PATTERN: Final[re.Pattern[str]] = re.compile(r"^§[0-9]+(?:\.[0-9]+)?$")
-REGISTER_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[EM][0-9]{2}$")
+REGISTER_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[EM][0-9]{1,2}$")
 RULED_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2} \S+$")
 SCHEMA_VERSION: Final[int] = 1
 

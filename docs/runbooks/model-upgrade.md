@@ -90,13 +90,29 @@ Failure: Once this step exists, a failed cross-judge keeps the bump waiting.
 
 The release that brings Research must add the outgoing model's grading of the incoming model's recorded answers on the incoming model's first release. Until that mechanism arrives, the readings in section 8 come from the incoming model and audit nothing.
 
-## 10. The synthesis panel — arriving with Research
+## 10. The synthesis panel
 
-Who: An attorney.\
-Command: No command exists yet.\
-Failure: Once this step exists, the bump waits for the developer's ruling with the panel record in hand.
+Who: An attorney grades the packet. A CSA builds the packet and takes in the grades.\
+Command: Run the packet builder and intake from the checkout on the GPU host.\
+Failure: Stop on a refusal or nonzero exit and follow its fix. Keep the bump waiting for the developer's ruling with the panel record in hand.
 
-The release that brings Research must add a per-release sitting over a sample of judge-graded answers and the judge's reasons, with disagreements recorded. No panel kit or Research answers exist for this step yet.
+Hold a sitting for each release that changes Research behavior, the judge, or the evidence Research uses. Repeat the audit periodically between such releases. The developer approves the reader request and its cost before the CSA sends it.
+
+For a counted sitting, use a recorded synthesis run that kept its answers and recorded their file pin. The evaluation run option to keep answers is still pending. Use the run ID, the approved reader's role ID and sample counts, and an integer seed. Keep the answers file and the empty output directory outside the checkout.
+
+```sh
+sudo python3 -B -m tools.panel.packets "<kept file>" --run "<run id>" \
+  --reader "<role id>" --random "<random count>" --enriched "<enriched count>" \
+  --seed "<seed>" --out "<output directory>"
+```
+
+Keep `manifest.json` and give the attorney `packet.html`. The attorney grades each answer against its reference and evidence before seeing the judge's grade and reason. Finish freezes the grades, downloads `panel-grades.txt`, and then reveals the judge's reading. Take in the returned grades file with its matching manifest.
+
+```sh
+sudo python3 -B -m tools.panel.intake "<output directory>/manifest.json" "<grades file>"
+```
+
+Check that intake reads back the recorded grades and reports M18. A later sitting for the same release replaces the earlier sitting's figure on the Eval board. To try the kit, add `--rehearsal` to both commands. Rehearsal grades never count toward M18.
 
 ## 11. Merge and tag
 
