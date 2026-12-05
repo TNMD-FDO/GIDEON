@@ -44,7 +44,8 @@ CUT_AT: Final[str] = f"cut at {TURN_TIMEOUT_SECONDS:.0f} s"
 # quiet window or on a weekend; this is the handful — a starting value, moved
 # from eight to twelve by the push smoke's measured need of twelve calls. The
 # harness's daytime guard and eval run's window waiver both read it. A
-# browser turn counts BROWSER_ENGINE_CALLS_PER_TURN engine calls.
+# browser turn counts BROWSER_ENGINE_CALLS_PER_TURN engine calls, a Legal turn
+# LEGAL_ENGINE_CALLS_PER_TURN.
 SMOKE_TURNS: Final[int] = 12
 # A frontend page's turn sends the answer, then the page's title and tag tasks
 # (follow-ups are rendered off in render/owui.py); the API mode's managed turn
@@ -53,6 +54,10 @@ SMOKE_TURNS: Final[int] = 12
 # Correct it from the engine access log's POST /v1/chat/completions lines over a
 # run's span, divided by that run's browser turns.
 BROWSER_ENGINE_CALLS_PER_TURN: Final[int] = 3
+# exempt: a count of the Legal route's generator requests, never a tuned
+# figure: the query plan, the answer, the answer's one thinking-off retry, and
+# the one repair.
+LEGAL_ENGINE_CALLS_PER_TURN: Final[int] = 4
 # A leak in the final released stream text and a flash from a seat are failures;
 # this is the one policy both fields share, originating in v0.1.18 and read
 # against the stream the service's lag window releases. A flash is a painted
@@ -1996,6 +2001,7 @@ def _run_unfiltered_turn(
 def _arguments(spec: RunSpec) -> dict[str, object]:
     return {
         "cases": str(spec.cases),
+        "model": spec.model,
         "repeat": spec.repeat,
         "concurrent": spec.concurrent,
         "stream": spec.stream,

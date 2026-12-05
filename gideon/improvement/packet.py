@@ -26,6 +26,7 @@ from gideon.host import backupset, report, site
 from gideon.host.report import Problem, StageResult, print_stage, refusal
 from gideon.host.sysio import Host, PathLike, RealHost
 from gideon.improvement import owuisnapshot
+from gideon.improvement.feedback import NO_REASON
 from gideon.improvement.snapshot import RatedTurn, SnapshotReading, SnapshotSource
 
 type Bucket = Literal["refused", "stamped", "answered", "unreadable"]
@@ -36,7 +37,7 @@ BUCKETS: Final[tuple[Bucket, ...]] = (
     "answered",
     "unreadable",
 )
-PACKET_FORMAT: Final[int] = 1
+PACKET_FORMAT: Final[int] = 2
 MONTH_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 _TIME_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%SZ"
 _INSTALL_HOME: Final[Path] = Path("/opt/gideon")
@@ -71,6 +72,8 @@ _GUIDE: Final[tuple[str, ...]] = (
     "    answered    any other answer: a plain candidate",
     "    unreadable  the rated message is missing, empty, or not the assistant's: report",
     "                its ids from manifest.json, never its text",
+    f"- The reason is the word the user picked from the rating form's fixed list, or {NO_REASON}.",
+    "  Treat it as the user's label. It carries no finding.",
     "- A candidate is a legal research question you write in your own words, with no",
     "  client, matter, case fact, or name. Add each to /root/candidates/candidates.txt",
     "  as its own block under a line '# reviewed <role id> <YYYY-MM-DD>'.",
@@ -267,10 +270,12 @@ def render_page(
         bucket_label: str = item.bucket
         if item.family is not None:
             bucket_label += f" (guardrail: {item.family})"
+        reason = turn.record.reason or NO_REASON
         sections.append(
             "\n".join(
                 (
-                    f"== turn {index} of {len(ordered)} | {bucket_label} | rated {_rated_at(turn)}",
+                    f"== turn {index} of {len(ordered)} | {bucket_label}"
+                    f" | reason {reason} | rated {_rated_at(turn)}",
                     f"chat: {turn.record.chat_id} | message: {turn.record.message_id} | model: {turn.record.model_id}",
                     f"feedback: {turn.feedback_id}",
                     "-- question --",
@@ -310,6 +315,7 @@ def manifest(
             {
                 "bucket": item.bucket,
                 "family": item.family,
+                "reason": item.turn.record.reason,
                 "chat_id": item.turn.record.chat_id,
                 "message_id": item.turn.record.message_id,
                 "model_id": item.turn.record.model_id,

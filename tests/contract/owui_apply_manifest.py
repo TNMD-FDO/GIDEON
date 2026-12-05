@@ -77,7 +77,7 @@ from gideon.host.report import Problem
 from gideon.host.site import group_name, load_site
 from gideon.host.sysio import RealHost
 from gideon.improvement import owuifeedback
-from gideon.improvement.feedback import FeedbackReading
+from gideon.improvement.feedback import DOWN_REASONS, FeedbackReading
 
 MANIFEST = ROOT / "tests/fixtures/render/example/open-webui/manifest.yaml"
 COMPOSE_TEMPLATE = ROOT / "tests/contract/compose.yaml"
@@ -876,8 +876,8 @@ class ApplyManifestContract(FrontendContract):
         self.assertEqual(cleared.removed_banners, (_BANNER.id,))
         self._assert_banner_list(admin.request("GET", BANNERS_ROUTE), ())
 
-    def test_rating_round_trip_reads_ids_alone_and_the_export_is_refused(self) -> None:
-        """The adapter reads a user's rating as five fields; the key reaches no export."""
+    def test_rating_round_trip_reads_the_reason_and_the_export_is_refused(self) -> None:
+        """Read the six rating fields and hold the export route closed."""
 
         # Sorted after the hand-added case, whose first bootstrap asserts the
         # mint; converged again here so the case also runs alone.
@@ -891,6 +891,7 @@ class ApplyManifestContract(FrontendContract):
         user = client_factory(token=token)
         chat_id = "fictional-feedback-chat"
         message_id = "fictional-feedback-message"
+        reason = DOWN_REASONS[0]
         posted = user.request(
             "POST",
             "/api/v1/evaluations/feedback",
@@ -899,6 +900,7 @@ class ApplyManifestContract(FrontendContract):
                 "data": {
                     "rating": -1,
                     "model_id": GENERAL_MODEL_ID,
+                    "reason": reason,
                     "comment": sentinel,
                     "tags": [sentinel],
                 },
@@ -935,8 +937,9 @@ class ApplyManifestContract(FrontendContract):
                 record.message_id,
                 record.model_id,
                 record.created_at,
+                record.reason,
             ),
-            ("down", chat_id, message_id, GENERAL_MODEL_ID, created_at),
+            ("down", chat_id, message_id, GENERAL_MODEL_ID, created_at, reason),
         )
         self.assertNotIn(sentinel, repr(reading))
 

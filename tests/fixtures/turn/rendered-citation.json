@@ -1,5 +1,5 @@
 {
-  "citation_format": 7,
+  "citation_format": 8,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -638,6 +638,10 @@
     "government first party": {
       "hit": {"number": 3, "case_name": "United States v. Burris", "decided_date": "2019-01-10"},
       "expected": "Burris (6th Cir. 2019) [3]"
+    },
+    "government first party with an unlisted given name": {
+      "hit": {"case_name": "United States v. Van Geffrey Williams"},
+      "expected": "Williams (6th Cir. 2020) [1]"
     },
     "whole private first party": {
       "hit": {"case_name": "  Fictitious Beacon and Lantern Works v. State"},

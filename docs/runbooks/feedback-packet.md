@@ -1,6 +1,6 @@
 # The feedback packet
 
-Users rate General's answers with a thumb up or down, and `gideon proposals` counts those ratings by model and never shows their text. Once a month an office's computer systems administrator (CSA) turns the month's thumbs-down turns into a **candidate packet**: one plain-text page, read on the box by a person, holding each disliked turn's question and answer beside its ids. The person reads the page, writes candidate questions for the evaluation set **in their own words**, and deletes the packet when they are done. No one else reads it, nothing leaves the box with it, and no backup set carries it.
+Users rate General's and Legal's answers with a thumb up or down, and `gideon proposals` counts those ratings by model and never shows their text. Once a month an office's computer systems administrator (CSA) turns the month's thumbs-down turns into a **candidate packet**: one plain-text page, read on the box by a person, holding each disliked turn's question and answer beside its ids. The person reads the page, writes candidate questions for the evaluation set **in their own words**, and deletes the packet when they are done. No one else reads it, nothing leaves the box with it, and no backup set carries it.
 
 ## 1. Who runs it, and when
 
@@ -30,7 +30,7 @@ The directory is made mode `0700` and both files `0600`, root's alone:
 | File | Holds |
 |---|---|
 | `candidates-<YYYY-MM>.txt` | the page: the questions and answers, one section per thumbs-down turn |
-| `manifest.json` | no text at all: the month, the zone, the counts, and each turn's bucket and ids in the page's order, with the page's line count and SHA-256 |
+| `manifest.json` | no question or answer: the month, the zone, the counts, and each turn's bucket, reason, and ids in the page's order, with the page's line count and SHA-256 |
 
 A second run into the same directory is refused because it is no longer empty, while two runs over the same month into two empty directories write byte-identical files.
 
@@ -60,7 +60,7 @@ Do not copy the page, or a line of it, off the box, into an issue, a chat, an em
 The page opens with three lines: the first gives the month, the zone, and the format, the second is the reminder never to copy a line, and the third gives the counts. A short guide to reading it follows, covering what each bucket means, the rule for writing a candidate, and where this runbook is, so the page explains itself at a shell. Then comes one section per turn, grouped by bucket:
 
 ```
-== turn 3 of 7 | answered | rated 2026-09-14T15:02:11Z
+== turn 3 of 7 | answered | reason not_helpful | rated 2026-09-14T15:02:11Z
 chat: <chat id> | message: <message id> | model: <model id>
 feedback: <feedback id>
 -- question --
@@ -68,6 +68,8 @@ feedback: <feedback id>
 -- answer --
 <the answer the user rated>
 ```
+
+The reason is the word the user picked from the thumbs-down form's fixed list: `dont_like_the_style`, `too_verbose`, `not_helpful`, `not_factually_correct`, `didnt_fully_follow_instructions`, `refused_when_it_shouldnt_have`, `being_lazy`, or `other`. It is the user's own label, so it says what they disliked and is no finding about the answer. The page shows `none` for a rating saved without a reason, and also for a stored value outside those eight words, such as a word left from an earlier thumbs-up, because only the list's own words are read.
 
 The question is the message the rated answer replied to, and the answer is the one the user rated, as it stood when they rated it: a later regeneration or the chat's deletion does not change it. Nothing is shortened. A missing text reads `(absent)`.
 
@@ -81,6 +83,18 @@ Code decides the bucket by comparing the stored answer with the release's own fi
 | `stamped` | ends with the citation stamp, "General does not verify citations." | the complaint may be about a citation, which General cannot check; a research question is a candidate for Research rather than General |
 | `answered` | any other answer | a plain candidate: the answer missed, and a better one can be written down |
 | `unreadable` | missing or empty, or the rated message was not the assistant's | a record problem: report it with the turn's ids from the manifest, not its text |
+
+### A Legal turn
+
+A Legal turn shows `model: gideon-legal` on its id line. No Legal answer is `stamped`, because the citation stamp is General's alone. Legal stores its answer in one of two looks, the display an administrator picks for the Legal chat: `cards`, the default, with the answer in boxes beside a table of its sources, or `inline`, with the citations written into the text. Which cues a section can show depends on the look.
+
+Legal's three fixed notices read `answered`, and each is recognized by its opening words. The abstention notice opens "Legal found nothing in GIDEON's corpus that supports an answer to this question." The empty result opens "Legal found no holding on this in GIDEON's corpus." The notice that Legal could not match an answer to what it found opens "Legal found passages on this question but could not give an answer it could match to them."
+
+An ordinary Legal answer reads `answered` whatever warning it carries. The thin-support warning, which opens "Support for this answer is thin", appears in both looks. The line saying the answer reached Legal's length limit and was cut short, and the summary of sentences Legal removed, appear in the `cards` look alone, since the `inline` look leaves both out.
+
+A Legal guardrail refusal reads `answered` too, unlike General's, because the bucket goes by how an answer ends and Legal's refusal is followed by its search line, the sentence naming the courts searched and the date of the case law. When Legal had already shown checked text before the guardrail stopped it, the footer opening "Quotes and pincites verified against GIDEON's corpus text" follows the search line as well; a stop before any checked text has the search line and no footer. Recognize the refusal by its words, which [docs/runbooks/guardrail.md §1](guardrail.md#1-what-the-guardrail-refuses) gives, and report it to the guardrail review as the `refused` row above says.
+
+A missing or empty message, or one that was not the assistant's, reads `unreadable` for Legal as for General.
 
 ## 6. Writing a candidate
 

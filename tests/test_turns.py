@@ -41,7 +41,7 @@ from gideon.host.owui import Client, OwuiError, OwuiTimeout, Response
 from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.render.ci import CI_PORT, CI_ROOT, CI_SECRETS_DIR
 from gideon.host.render.engine import GENERATOR
-from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
+from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID, LEGAL_PIPE_ID
 from gideon.host.report import Problem, StageResult
 from gideon.host.secrets import secret_path
 from gideon.host.stack import logs_fix
@@ -937,7 +937,8 @@ class TurnHarness(TestCase):
             stdout.getvalue(),
             "usage: python3 -m tools.turns [-h] [--repeat N] [--concurrent N] [--stream]\n"
             "                              [--browser] [--trust-ca] [--out DIR] [--case ID]\n"
-            "                              [--unfiltered] [--service] [--no-instruction]\n"
+            "                              [--unfiltered] [--service]\n"
+            "                              [--model {general,legal}] [--no-instruction]\n"
             "                              [--force] [--beside] [--dry-run]\n"
             "                              [--stack {production,ci}]\n"
             "                              cases\n\n"
@@ -954,6 +955,8 @@ class TurnHarness(TestCase):
             "  --case ID\n"
             "  --unfiltered\n"
             "  --service\n"
+            "  --model {general,legal}\n"
+            "                        chat to address (default: general)\n"
             "  --no-instruction\n"
             "  --force\n"
             "  --beside              run beside the engine lock's holder, naming it\n"
@@ -1027,6 +1030,7 @@ class TurnHarness(TestCase):
         self.assertEqual(taken.command, "tools.turns --concurrent 2 --stack ci")
         run_record = json.loads(host.files[str(output / "run.json")])
         self.assertTrue(run_record["arguments"]["beside"])
+        self.assertEqual(run_record["arguments"]["model"], GENERAL_MODEL_ID)
         self.assertIn("engine lock taken", stdout)
 
         frontend = Frontend(self.guardrail, {"lock": "answered"})
@@ -1485,6 +1489,69 @@ class TurnHarness(TestCase):
             ],
         )
         self.assertEqual(frontend.chats, {})
+
+    def test_model_selection_sends_and_records_the_frontend_model(self) -> None:
+        for args, expected in (([], GENERAL_MODEL_ID), (["--model", "legal"], LEGAL_PIPE_ID)):
+            with self.subTest(model=expected), TemporaryDirectory() as directory:
+                frontend = Frontend(self.guardrail, {"one": "answered"})
+                frontend.model_listings.append(
+                    Response(200, {"data": [{"id": GENERAL_MODEL_ID}, {"id": LEGAL_PIPE_ID}]})
+                )
+                host = FakeHost()
+                output = Path(directory) / "out"
+                code, stdout, _ = _run_file(
+                    frontend, _cases_file("one"), host=host, args=[*args, "--out", str(output)]
+                )
+                self.assertEqual(code, 0, stdout)
+                bodies = [body for _, path, body in frontend.calls if path == owuiturn.COMPLETIONS_PATH]
+                self.assertEqual(len(bodies), 1)
+                body = cast(dict[str, object], bodies[0])
+                self.assertEqual(body["model"], expected)
+                user_message = cast(dict[str, object], body["user_message"])
+                self.assertEqual(user_message["models"], [expected])
+                run_record = json.loads(host.files[str(output / "run.json")])
+                self.assertEqual(run_record["arguments"]["model"], expected)
+                lock = backuplock.parse(host.lock_records[0])
+                assert lock is not None
+                self.assertEqual(lock.command, " ".join(["tools.turns", *args]))
+
+    def test_legal_refuses_incompatible_flags_before_host_state_or_signin(self) -> None:
+        for flag in ("--service", "--unfiltered", "--browser", "--stream"):
+            with self.subTest(flag=flag):
+                frontend = Frontend(self.guardrail, {})
+                stdout = StringIO()
+                with (
+                    patch.object(cli, "RealHost", side_effect=AssertionError("host read")),
+                    redirect_stdout(stdout),
+                ):
+                    code = cli.main(
+                        ["missing.yaml", "--model", "legal", flag], client_factory=frontend.factory
+                    )
+                self.assertEqual(code, 1)
+                self.assertEqual(frontend.calls, [])
+                self.assertEqual(
+                    stdout.getvalue(),
+                    f"preconditions: refuse — --model legal is not available with {flag} "
+                    f"Fix: Drop --model legal or {flag}, then retry.\n",
+                )
+
+    def test_legal_refuses_searched_cases_before_signin(self) -> None:
+        frontend = Frontend(self.guardrail, {})
+        host = FakeHost()
+        code, stdout, _ = _run_file(
+            frontend,
+            _cases_file("plain", "searched", searched="searched"),
+            host=host,
+            args=["--model", "legal", "--case", "searched"],
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(frontend.calls, [])
+        self.assertEqual(host.lock_log, [])
+        self.assertEqual(
+            stdout,
+            "preconditions: refuse — search cases are not available with --model legal "
+            "Fix: Select cases without search or use --model general, then retry.\n",
+        )
 
     def test_model_listing_refusals_do_not_send_and_name_the_ci_stack_fix(self) -> None:
         original_directory = secrets.current_directory()
@@ -3518,7 +3585,7 @@ class TurnHarness(TestCase):
         self.assertIn("turns: 1 (1 × 1)", stdout)
         self.assertNotIn("engine calls", stdout)
         self.assertIn("window: office hours (14:00", stdout)
-        self.assertIn("model: gideon-general", stdout)
+        self.assertIn(f"model: {GENERAL_MODEL_ID}", stdout)
         self.assertIn("output directory: none", stdout)
         self.assertEqual(frontend.calls, [])
         dynamic_path = stdout.split("loaded cases file ", 1)[1].split(":", 1)[0]
@@ -3531,9 +3598,39 @@ class TurnHarness(TestCase):
             "turns: 1 (1 × 1)\n"
             f"window: {office_window}\n"
             "engine lock: not taken (dry run)\n"
-            "model: gideon-general\n"
+            f"model: {GENERAL_MODEL_ID}\n"
             "output directory: none\n",
         )
+
+    def test_legal_window_guard_and_dry_run_count_engine_calls_per_turn(self) -> None:
+        timezone_name = yaml.safe_load(SITE_TEXT)["office"]["timezone"]
+        office = datetime(2026, 9, 8, 14, 0, tzinfo=ZoneInfo(timezone_name)).astimezone(UTC)
+        per_turn = run.LEGAL_ENGINE_CALLS_PER_TURN
+        turns = run.SMOKE_TURNS // per_turn + 1
+        engine_calls = turns * per_turn
+        args = ["--model", "legal", "--repeat", str(turns), "--dry-run"]
+        frontend = Frontend(self.guardrail, {})
+        host = FakeHost()
+
+        code, stdout, _ = _run_file(frontend, _cases_file("one"), host=host, now=lambda: office, args=args)
+        self.assertEqual(code, 1)
+        self.assertIn(
+            f"preconditions: refuse — {turns} turns, {engine_calls} engine calls "
+            f"({per_turn} per Legal turn) during office hours",
+            stdout,
+        )
+        self.assertIn("pass --force", stdout)
+        self.assertEqual(frontend.calls, [])
+
+        code, stdout, _ = _run_file(
+            frontend, _cases_file("one"), host=host, now=lambda: office, args=[*args, "--force"]
+        )
+        self.assertEqual(code, 0, stdout)
+        self.assertIn(f"{turns} turns; {engine_calls} engine calls ({per_turn} per Legal turn)", stdout)
+        self.assertIn(f"engine calls: {engine_calls} ({per_turn} per Legal turn)", stdout)
+        self.assertIn(f"model: {LEGAL_PIPE_ID}\n", stdout)
+        self.assertEqual(frontend.calls, [])
+        self.assertEqual(host.lock_log, [])
 
     def test_api_mode_does_not_read_models_lock_or_run_inlet_probe(self) -> None:
         frontend = Frontend(self.guardrail, {"api": "answered"})

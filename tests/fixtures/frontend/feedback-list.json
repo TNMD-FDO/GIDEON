@@ -69,7 +69,96 @@
         "updated_at": 1700000002,
         "created_at": 1600000000
       }
+    },
+    {
+      "id": "fictional-listed-1",
+      "type": "rating",
+      "data": {"rating": -1, "model_id": "fictional-model-z", "reason": "dont_like_the_style"},
+      "meta": {"chat_id": "fictional-chat-id", "message_id": "fictional-listed-message-1"},
+      "created_at": 1700000003
+    },
+    {
+      "id": "fictional-listed-2",
+      "type": "rating",
+      "data": {"rating": -1, "model_id": "fictional-model-z", "reason": "too_verbose"},
+      "meta": {"chat_id": "fictional-chat-id", "message_id": "fictional-listed-message-2"},
+      "created_at": 1700000004
+    },
+    {
+      "id": "fictional-listed-3",
+      "type": "rating",
+      "data": {"rating": -1, "model_id": "fictional-model-z", "reason": "not_helpful"},
+      "meta": {"chat_id": "fictional-chat-id", "message_id": "fictional-listed-message-3"},
+      "created_at": 1700000005
+    },
+    {
+      "id": "fictional-listed-4",
+      "type": "rating",
+      "data": {"rating": -1, "model_id": "fictional-model-z", "reason": "not_factually_correct"},
+      "meta": {"chat_id": "fictional-chat-id", "message_id": "fictional-listed-message-4"},
+      "created_at": 1700000006
+    },
+    {
+      "id": "fictional-listed-5",
+      "type": "rating",
+      "data": {
+        "rating": -1,
+        "model_id": "fictional-model-z",
+        "reason": "didnt_fully_follow_instructions"
+      },
+      "meta": {"chat_id": "fictional-chat-id", "message_id": "fictional-listed-message-5"},
+      "created_at": 1700000007
+    },
+    {
+      "id": "fictional-listed-6",
+      "type": "rating",
+      "data": {
+        "rating": -1,
+        "model_id": "fictional-model-z",
+        "reason": "refused_when_it_shouldnt_have"
+      },
+      "meta": {"chat_id": "fictional-chat-id", "message_id": "fictional-listed-message-6"},
+      "created_at": 1700000008
+    },
+    {
+      "id": "fictional-listed-7",
+      "type": "rating",
+      "data": {"rating": -1, "model_id": "fictional-model-z", "reason": "being_lazy"},
+      "meta": {"chat_id": "fictional-chat-id", "message_id": "fictional-listed-message-7"},
+      "created_at": 1700000009
+    },
+    {
+      "id": "fictional-listed-8",
+      "type": "rating",
+      "data": {"rating": -1, "model_id": "fictional-model-z", "reason": "other"},
+      "meta": {"chat_id": "fictional-chat-id", "message_id": "fictional-listed-message-8"},
+      "created_at": 1700000010
+    },
+    {
+      "id": "fictional-flipped-rating",
+      "type": "rating",
+      "data": {"rating": -1, "model_id": "fictional-model-z", "reason": "accurate_information"},
+      "meta": {"chat_id": "fictional-chat-id", "message_id": "fictional-flipped-message"},
+      "created_at": 1700000011
+    },
+    {
+      "id": "fictional-non-string-reason",
+      "type": "rating",
+      "data": {
+        "rating": -1,
+        "model_id": "fictional-model-z",
+        "reason": {"text": "FICTIONAL_FEEDBACK_SENTINEL_7Q"}
+      },
+      "meta": {"chat_id": "fictional-chat-id", "message_id": "fictional-non-string-message"},
+      "created_at": 1700000012
+    },
+    {
+      "id": "fictional-up-with-reason",
+      "type": "rating",
+      "data": {"rating": 1, "model_id": "fictional-model-a", "reason": "other"},
+      "meta": {"chat_id": "fictional-chat-id", "message_id": "fictional-up-message"},
+      "created_at": 1700000013
     }
   ],
-  "total": 2
+  "total": 13
 }

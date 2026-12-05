@@ -9,6 +9,7 @@ A major release note carries a `## Breaking` section. When an upgrade crosses
 a major version, `gideon upgrade <tag>` prints that section before refusing
 to proceed without `--acknowledge-breaking`.
 
+- [v0.4.26](docs/release-notes/v0.4.26.md) — 2026-12-05 — more cited decisions in the Legal chat name a person by surname, and a down rating keeps the reason the user picked
 - [v0.4.25](docs/release-notes/v0.4.25.md) — 2026-12-04 — a failed web search no longer writes the words searched for into the frontend's log
 - [v0.4.24](docs/release-notes/v0.4.24.md) — 2026-12-04 — cited cases read as a brief writes them, Federal Appendix opinions read unpublished, and web-page fetches are off
 - [v0.4.23](docs/release-notes/v0.4.23.md) — 2026-12-04 — more court decisions among a Legal answer's sources are named by a party's surname, as a brief writes them

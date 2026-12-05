@@ -3,6 +3,7 @@
 import json
 import unittest
 from dataclasses import FrozenInstanceError, asdict, fields
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -11,7 +12,12 @@ from gideon.host.render.owui import ALLOWED_ENDPOINTS, FEEDBACK_LIST_ROUTE
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 from gideon.improvement import owuifeedback, ratings
-from gideon.improvement.feedback import FeedbackReading, FeedbackRecord
+from gideon.improvement.feedback import (
+    DOWN_REASONS,
+    NO_REASON,
+    FeedbackReading,
+    FeedbackRecord,
+)
 from gideon.improvement.sections import Context, once
 from gideon.improvement.triggers import TriggerRegistry
 
@@ -107,16 +113,17 @@ def _admitted(path: str, endpoint: str) -> bool:
 
 
 class FeedbackBoundary(unittest.TestCase):
-    def test_record_is_five_field_frozen_slotted_and_excludes_frontend_text(self) -> None:
+    def test_record_is_six_field_frozen_slotted_and_excludes_frontend_text(self) -> None:
         self.assertEqual(
             tuple(field.name for field in fields(FeedbackRecord)),
-            ("rating", "chat_id", "message_id", "model_id", "created_at"),
+            ("rating", "chat_id", "message_id", "model_id", "created_at", "reason"),
         )
         self.assertEqual(
             FeedbackRecord.__slots__,
-            ("rating", "chat_id", "message_id", "model_id", "created_at"),
+            ("rating", "chat_id", "message_id", "model_id", "created_at", "reason"),
         )
         record = FeedbackRecord("up", "fictional-chat", "fictional-message", "fictional-model", 7)
+        self.assertIsNone(record.reason)
         with self.assertRaises(FrozenInstanceError):
             record.rating = "down"  # type: ignore[misc]
         with self.assertRaises((AttributeError, TypeError)):
@@ -168,16 +175,18 @@ class FeedbackBoundary(unittest.TestCase):
         reading = owuifeedback.decode_page(page)
         self.assertIsInstance(reading, FeedbackReading)
         assert isinstance(reading, FeedbackReading)
-        by_model = {record.model_id: record.rating for record in reading.records}
+        self.assertEqual(reading.skipped, 0)
         items = page["items"]
         assert isinstance(items, list)
-        self.assertEqual(
-            by_model,
-            {
-                item["data"]["model_id"]: owuifeedback.RATING_VALUES[item["data"]["rating"]]
-                for item in items
-            },
-        )
+        for item, record in zip(items, reading.records, strict=True):
+            with self.subTest(item=item["id"]):
+                data = item["data"]
+                self.assertEqual(record.model_id, data["model_id"])
+                self.assertEqual(record.rating, owuifeedback.RATING_VALUES[data["rating"]])
+                if item["id"].startswith("fictional-listed-"):
+                    self.assertEqual(record.reason, data["reason"])
+                else:
+                    self.assertIsNone(record.reason)
         self.assertEqual(FEEDBACK_LIST_ROUTE, "/api/v1/evaluations/feedbacks/list")
         self.assertEqual(owuifeedback.FEEDBACK_LIST_ROUTE, FEEDBACK_LIST_ROUTE)
         self.assertTrue(any(_admitted(FEEDBACK_LIST_ROUTE, endpoint) for endpoint in ALLOWED_ENDPOINTS))
@@ -185,6 +194,41 @@ class FeedbackBoundary(unittest.TestCase):
             _admitted("/api/v1/evaluations/feedbacks/all/export", endpoint)
             for endpoint in ALLOWED_ENDPOINTS
         ))
+
+    def test_reason_vocabulary_and_decoder(self) -> None:
+        items = _page()["items"]
+        assert isinstance(items, list)
+        # The fixture lists the ticket's eight down reasons in frontend order.
+        listed = tuple(
+            item["data"]["reason"] for item in items if item["id"].startswith("fictional-listed-")
+        )
+        self.assertEqual(
+            DOWN_REASONS,
+            (
+                "dont_like_the_style", "too_verbose", "not_helpful", "not_factually_correct",
+                "didnt_fully_follow_instructions", "refused_when_it_shouldnt_have", "being_lazy", "other",
+            ),
+        )
+        self.assertEqual(DOWN_REASONS, listed)
+        reading = owuifeedback.decode_page(_page())
+        assert isinstance(reading, FeedbackReading)
+        self.assertNotIn(SENTINEL, repr(reading))
+        self.assertEqual(NO_REASON, "none")
+        for reason in listed:
+            with self.subTest(reason=reason):
+                self.assertEqual(owuifeedback.decode_reason("down", reason), reason)
+                self.assertIsNone(owuifeedback.decode_reason("up", reason))
+
+        up_reason = next(
+            item["data"]["reason"] for item in items if item["id"] == "fictional-flipped-rating"
+        )
+        invalid_reasons: tuple[object, ...] = (
+            None, True, False, 1, 1.5, [], {}, "", NO_REASON, up_reason, SENTINEL,
+            listed[0].upper(), f" {listed[0]} ",
+        )
+        for invalid in invalid_reasons:
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(owuifeedback.decode_reason("down", invalid))
 
     def test_walk_reads_two_pages_honours_total_and_drops_repeated_ids(self) -> None:
         source = _page()
@@ -300,8 +344,32 @@ class RatingsSectionCase(unittest.TestCase):
         self.assertEqual(report.detail, "3 ratings in the last 30 days, 5 listed, 1 unreadable")
         self.assertEqual(tuple(row.name for row in report.rows), ("fictional-model-a", "fictional-model-z"))
         self.assertEqual(report.rows[0].state, "rated")
-        self.assertEqual(report.rows[0].detail, "up 0, down 1, newest 1970-02-19T23:59:50Z")
+        self.assertEqual(report.rows[0].detail, "up 0, down 1 [none 1], newest 1970-02-19T23:59:50Z")
         self.assertEqual(report.rows[1].detail, "up 2, down 0, newest 1970-02-19T23:59:58Z")
+
+    def test_down_reasons_are_counted_and_rendered_in_frontend_order(self) -> None:
+        page = owuifeedback.decode_page(_page())
+        assert isinstance(page, FeedbackReading)
+        now = max(record.created_at for record in page.records)
+        # Put reasons in reverse order and repeat one to exercise its count.
+        repeated = next(record for record in page.records if record.reason == DOWN_REASONS[0])
+        reading = FeedbackReading((*reversed(page.records), repeated), page.skipped)
+        summary = ratings.summarise(reading, now)[repeated.model_id]
+
+        counts = dict.fromkeys((*DOWN_REASONS, NO_REASON), 1)
+        counts[DOWN_REASONS[0]] = 2
+        counts[NO_REASON] = 3
+        self.assertEqual(dict(summary.down_by_reason), counts)
+        self.assertEqual(sum(count for _, count in summary.down_by_reason), summary.down)
+
+        report = ratings.FEEDBACK_SECTION.render(_context(reading, now))
+        assert not isinstance(report, Problem)
+        row = next(row for row in report.rows if row.name == repeated.model_id)
+        reason_detail = ", ".join(f"{reason} {count}" for reason, count in counts.items())
+        newest = max(record.created_at for record in page.records if record.model_id == row.name)
+        stamp = datetime.fromtimestamp(newest, UTC).strftime(ratings.TIME_FORMAT)
+        self.assertEqual(row.detail, f"up 0, down {sum(counts.values())} [{reason_detail}], newest {stamp}")
+        self.assertNotIn(SENTINEL, repr(report))
 
     def test_empty_reading_and_problem_passthrough(self) -> None:
         empty = ratings.FEEDBACK_SECTION.render(_context(FeedbackReading((), 0), 7))

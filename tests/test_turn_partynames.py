@@ -68,6 +68,15 @@ class PartyNameVocabulary(unittest.TestCase):
         particle_words = {word for particle in partynames.PARTICLES for word in particle}
         self.assertEqual(partynames.GIVEN_NAMES & particle_words, set())
 
+    def test_a_word_that_opens_a_company_named_for_a_person_is_no_given_name(self) -> None:
+        self.assertNotIn("eli", partynames.GIVEN_NAMES)
+
+    def test_words_lifted_from_the_bar_are_on_neither_list(self) -> None:
+        for word in ("van", "mitchell"):
+            with self.subTest(word=word):
+                self.assertNotIn(word, partynames.ORGANIZATION_FIRST)
+                self.assertNotIn(word, partynames.GIVEN_NAMES)
+
     def test_titles_have_the_closed_vocabulary_for_the_title_fallback(self) -> None:
         self.assertEqual(partynames.TITLES, {"dr", "mr", "mrs", "ms", "miss", "rev", "sir", "imam", "rabbi", "pastor"})
 

@@ -3975,13 +3975,17 @@ class SelectionFlags(unittest.TestCase):
     def run_results(
         self, host: EvalHost, result: SliceResult, *flags: str,
     ) -> tuple[int, str, str, dict[str, list[Any]]]:
+        # The fictitious set's lists are not the committed reference's, so a plain run reads an absent one.
         with (
+            tempfile.TemporaryDirectory() as directory,
             patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=self.loaded)),
             patch.object(command.research_door, "probe", return_value=None),
         ):
+            checkout = _reference_checkout(directory)
+            shutil.copy2(ROOT / "models.lock", checkout / "models.lock")
             return _invoke_engine_command(
                 host, slice_name=self.slice_name, stack_name=PRODUCTION_STACK, kind="manual",
-                on_run=lambda _context: result, flags=flags,
+                checkout=checkout, on_run=lambda _context: result, flags=flags,
             )
 
     def assert_no_record(self, host: EvalHost, stdout: str) -> None:

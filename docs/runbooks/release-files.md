@@ -346,7 +346,7 @@ After a total-loss recovery by `docs/runbooks/backup-restore.md §5`, the corpus
 
 ## 12. `config/release-signers`
 
-This allowed-signers file contains the public keys trusted to sign release tags. It ships with the release and its public export; it is not an office setting. `upgrade` runs `git verify-tag` as the checkout's owner against the installed tree's copy, never the fetched tag's copy, before checking anything out. A lightweight, unsigned, foreign-key, or unverifiable tag refuses.
+This allowed-signers file contains the public keys trusted to sign release tags. It ships with the release and its public export; it is not an office setting. `upgrade` runs `git verify-tag` as the checkout's owner against the installed tree's copy, never the fetched tag's copy, before checking anything out. A lightweight, unsigned, foreign-key, or unverifiable tag refuses. Every tag on the public repository, `v0.2.0` and `v0.3.0` included, is an annotated tag signed with a release key and verified against this file when it was signed. After a key rotation removes that key's line, a tag it signed no longer verifies against a later copy of this file. The public history begins at `v0.2.0`.
 
 The release maintainer changes this file at a key rotation. Add the new key's line in a release signed by the old key; sign the next release with the new key; remove the old line one release later. The release note names the rotation. This overlap lets a box one release behind verify the next tag. An office whose installed release does not yet trust the new key upgrades first to the release that adds it.
 

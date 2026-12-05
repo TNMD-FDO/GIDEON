@@ -15,7 +15,10 @@ from gideon.improvement.feedback import FeedbackRecord
 
 @dataclass(frozen=True, slots=True)
 class RatedTurn:
-    """A rating and its two associated texts, withheld in representations."""
+    """A rating with its optional reason in the record and two associated texts.
+
+    Representations withhold the texts.
+    """
 
     record: FeedbackRecord
     feedback_id: str

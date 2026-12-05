@@ -15,6 +15,7 @@ from gideon.evaluation import stacks, window
 from gideon.evaluation.turns import access, browser, cases, chromium
 from gideon.evaluation.turns.run import (
     BROWSER_ENGINE_CALLS_PER_TURN,
+    LEGAL_ENGINE_CALLS_PER_TURN,
     SMOKE_TURNS,
     TURN_TIMEOUT_SECONDS,
     BrowserSetup,
@@ -25,7 +26,7 @@ from gideon.evaluation.turns.run import (
 from gideon.host import backuplock, models, nogpu, owui, site
 from gideon.host.engine import CONCURRENT_SESSIONS_CEILING
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK, STACKS
-from gideon.host.render.owui import GENERAL_MODEL_ID
+from gideon.host.render.owui import GENERAL_MODEL_ID, LEGAL_PIPE_ID
 from gideon.host.report import Problem, StageResult, print_stage
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 from tools.ownership import restore_ownership, sudo_ids
@@ -83,6 +84,9 @@ _NO_INSTRUCTION_FIX: Final[str] = (
 _DIRECT_SEARCH_FIX: Final[str] = (
     "Select cases without search, then retry."
 )
+_LEGAL_SEARCH_FIX: Final[str] = (
+    "Select cases without search or use --model general, then retry."
+)
 _DIRECT_SOURCES_FIX: Final[str] = (
     "Select cases without a sources expectation, then retry."
 )
@@ -139,6 +143,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--case", action="append", default=[], metavar="ID")
     parser.add_argument("--unfiltered", action="store_true")
     parser.add_argument("--service", action="store_true")
+    parser.add_argument(
+        "--model", choices=("general", "legal"), default="general",
+        help="chat to address (default: general)",
+    )
     parser.add_argument("--no-instruction", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument(
@@ -222,8 +230,29 @@ def _service_refusal(options: argparse.Namespace) -> StageResult | None:
     return None
 
 
+def _model_refusal(options: argparse.Namespace) -> StageResult | None:
+    """Refuse modes incompatible with Legal before reading host state."""
+
+    if options.model != "legal":
+        return None
+    for present, flag in (
+        (options.service, "--service"),
+        (options.unfiltered, "--unfiltered"),
+        (options.browser, "--browser"),
+        (options.stream, "--stream"),
+    ):
+        if present:
+            return StageResult(
+                "preconditions",
+                False,
+                f"--model legal is not available with {flag}",
+                f"Drop --model legal or {flag}, then retry.",
+            )
+    return None
+
+
 def _lock_command(options: argparse.Namespace) -> str:
-    """Name this run in the engine lock's record: its mode, sessions, and stack."""
+    """Name the run's mode, sessions, stack, and Legal selection in the engine lock."""
 
     words = ["tools.turns"]
     for present, flag in (
@@ -237,6 +266,8 @@ def _lock_command(options: argparse.Namespace) -> str:
         words.extend(("--concurrent", str(options.concurrent)))
     if options.stack == CI_STACK:
         words.extend(("--stack", CI_STACK))
+    if options.model == "legal":
+        words.extend(("--model", "legal"))
     return " ".join(words)
 
 
@@ -255,9 +286,9 @@ def main(
     """Parse the command, judge the preconditions as one row, then run the cases."""
 
     options = _parser().parse_args(argv)
-    refused_direct_flag = _service_refusal(options)
-    if refused_direct_flag is not None:
-        print_stage(refused_direct_flag)
+    refusal = _model_refusal(options) or _service_refusal(options)
+    if refusal is not None:
+        print_stage(refusal)
         return 1
     if options.stack == CI_STACK and options.browser:
         print_stage(
@@ -372,9 +403,10 @@ def main(
         )
         return 1
 
-    # The model a run addresses: General's id, or the engine's served name when
-    # --unfiltered asks the engine directly.
-    run_model = GENERAL_MODEL_ID
+    # The model a run addresses: General's id or Legal's, or the engine's served
+    # name when --unfiltered asks the engine directly.
+    legal = options.model == "legal"
+    run_model = LEGAL_PIPE_ID if legal else GENERAL_MODEL_ID
     if options.unfiltered:
         models_result = models.load_models_lock(root / "models.lock", host=io)
         if models_result.errors or models_result.lock is None:
@@ -483,6 +515,16 @@ def main(
             )
             return 1
         loaded_cases = selected_cases
+    if legal and loaded_cases.searched:
+        print_stage(
+            StageResult(
+                "preconditions",
+                False,
+                "search cases are not available with --model legal",
+                _LEGAL_SEARCH_FIX,
+            )
+        )
+        return 1
     if options.browser and loaded_cases.searched:
         print_stage(
             StageResult(
@@ -530,20 +572,19 @@ def main(
     selected_now = now or _utc_now
     stream_turns = 1 if options.service else (2 if options.stream else 1)
     turns = len(case_values) * options.repeat * options.concurrent * stream_turns
-    if options.browser:
-        engine_calls = turns * BROWSER_ENGINE_CALLS_PER_TURN
-    elif options.service:
-        engine_calls = turns
-    else:
-        engine_calls = turns + loaded_cases.searched * options.repeat * options.concurrent
+    engine_calls = turns
     engine_call_fragment = ""
     if options.browser:
+        engine_calls *= BROWSER_ENGINE_CALLS_PER_TURN
         engine_call_fragment = f" ({BROWSER_ENGINE_CALLS_PER_TURN} per browser turn)"
+    elif legal:
+        engine_calls *= LEGAL_ENGINE_CALLS_PER_TURN
+        engine_call_fragment = f" ({LEGAL_ENGINE_CALLS_PER_TURN} per Legal turn)"
     elif loaded_cases.searched:
+        engine_calls += loaded_cases.searched * options.repeat * options.concurrent
         engine_call_fragment = " (2 per searched case)"
     engine_call_detail = f"{engine_calls} engine calls{engine_call_fragment}"
-    # The engine-call count is named only when it differs from the turns.
-    shows_calls = options.browser or bool(loaded_cases.searched)
+    shows_calls = bool(engine_call_fragment)
     turns_detail = f"{turns} turns" + (
         f" ({options.concurrent} sessions)" if options.concurrent > 1 else ""
     )
@@ -641,7 +682,7 @@ def main(
                 )
                 print(f"model: {run_model} (instruction: {instruction_state})")
             else:
-                print(f"model: {GENERAL_MODEL_ID}")
+                print(f"model: {run_model}")
             print(f"output directory: {output if output is not None else 'none'}")
             if options.browser:
                 print("mode: browser")

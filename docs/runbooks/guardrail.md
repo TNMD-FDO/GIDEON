@@ -37,7 +37,7 @@ Below the header come two kinds of row, holding ids and figures only:
 
 No row is ever `fired`, so neither the report's closing count nor `gideon status` treats the section as waiting on anyone; the review is this monthly step.
 
-For each report, an office's computer systems administrator (CSA) reads the rated turn in the month's feedback packet, which `gideon eval candidates` writes and [`docs/runbooks/feedback-packet.md`](feedback-packet.md) describes. The turn appears there under the same chat and message ids, most often in the `refused` bucket.
+For each report, an office's computer systems administrator (CSA) reads the rated turn in the month's feedback packet, which `gideon eval candidates` writes and [`docs/runbooks/feedback-packet.md`](feedback-packet.md) describes. The turn appears there under the same chat and message ids, most often in the `refused` bucket, while a Legal chat's turn appears under `answered` for the reason [docs/runbooks/feedback-packet.md §5](feedback-packet.md#a-legal-turn) gives.
 
 On the build box, the CSA investigates incidents involving real chats outside the agent session and shares only IDs and counts with the session.
 

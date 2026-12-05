@@ -67,7 +67,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 7)
+        self.assertEqual(citation.CITATION_FORMAT, 8)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -424,6 +424,8 @@ class SourceParty(unittest.TestCase):
         for party, shown, reason in (
             ("Beacon, Governor & Mary Lantern", "Beacon", "first named, ampersand"),
             ("John Q. Beacon, Officer in Charge, Beacon & Lantern", "Beacon", "first named, ampersand"),
+            ("Abigail Beacon, Warden & Mary Lantern", "Beacon", "first named, ampersand"),
+            ("Abigail Beacon, Secretary of Health, Education & Welfare", "Beacon", "first named, ampersand"),
             ("Beacon, Lantern & Harbor", None, "ampersand"),
             ("John Beacon, Mary Lantern & Jack Harbor, Chtd.", None, "ampersand"),
         ):
@@ -456,13 +458,67 @@ class SourceParty(unittest.TestCase):
     def test_vocabulary_distinguishes_people_from_other_parties(self) -> None:
         for party, shown, reason in (
             ("Adela Lantern", "Lantern", "reduced"),
+            ("Abigail Lantern", "Lantern", "reduced"),
+            ("Caspar Beacon", "Beacon", "reduced"),
             ("John Imports", None, "entity word"),
+            ("Abigail Assembly", None, "entity word"),
+            ("Caspar Resort", None, "entity word"),
+            ("Adolfo Hermanos", None, "entity word"),
             ("John Q. Beacon, Chartered", None, "comma"),
             ("Loud Lantern", None, "descriptive first word"),
             ("John Ojeda Lantern", None, "family name first"),
+            ("Adolfo Aguiluz Lantern", None, "family name first"),
         ):
             with self.subTest(party=party):
                 self.assertEqual(citation.read_party(party, False), (shown or party, reason))
+
+    def test_unlisted_given_names_stay_whole(self) -> None:
+        for example, party in (
+            ("frequent family name", "Blaine Lantern"),
+            ("ambiguous name order", "Mei Lantern"),
+            ("company or place word", "Mercedes Beacon"),
+            ("ordinary word", "Jasmine Lantern"),
+            ("possible first family name", "Palma Lantern"),
+            ("no observed change", "Belkis Beacon"),
+            ("dropped on its sample", "Chuck Lantern"),
+            ("opens a company named for a person", "Eli Lantern"),
+        ):
+            with self.subTest(example=example, party=party):
+                self.assertEqual(citation.read_party(party, False), (party, "no given name"))
+
+    def test_a_word_lifted_from_the_bar_reduces_opposite_the_united_states_alone(self) -> None:
+        party = "Mitchell Lantern"
+        self.assertEqual(citation.read_party(party, True), ("Lantern", "reduced, the United States opposite"))
+        self.assertEqual(citation.read_party(party, False), (party, "no given name"))
+        for barred in ("Long Lantern", "Young Lantern"):
+            with self.subTest(party=barred):
+                self.assertEqual(citation.read_party(barred, True), (barred, "no given name"))
+
+    def test_a_united_states_caption_names_the_surname_in_its_caption_and_alert(self) -> None:
+        case_name = "United States v. Van Geffrey Williams"
+        party = case_name.partition(" v. ")[2]
+        self.assertEqual(citation.read_party(party, True), ("Williams", "reduced, the United States opposite"))
+        self.assertEqual(citation.read_party(party, False), (party, "no given name"))
+        self.assertEqual(citation.source_party(case_name), "Williams")
+        self.assertEqual(citation._read_caption(case_name), ("United States v. Williams", "Williams"))
+        risk = citation.RiskSignal(
+            state="negative", source="pattern", signal="reversed", qualifier="none",
+            name=case_name, court_form=None, year=None,
+        )
+        self.assertEqual(citation.render_risk(risk), "(reversed — see Williams)")
+
+    def test_private_caption_keeps_the_organization_whole(self) -> None:
+        for party in ("Olive Garden", "Eli Lilly"):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (party, "no given name"))
+        self.assertEqual(
+            citation._read_caption("Norma Jean Harris v. Olive Garden, et al"),
+            ("Harris v. Olive Garden, et al", "Harris"),
+        )
+        self.assertEqual(
+            citation._read_caption("Doyle et al v. Eli Lilly"),
+            ("Doyle et al v. Eli Lilly", "Doyle et al"),
+        )
 
     def test_reads_both_nongovernment_parties_of_recorded_captions(self) -> None:
         cases = {

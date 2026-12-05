@@ -345,7 +345,7 @@ Eval candidates produces the material for candidate evaluation questions: it wri
 
 ### gideon proposals
 
-Proposals reads waiting proposals, trigger measurements, feedback counts, guardrail trips, upstream notices, the Legal chat's counts of what users asked for that the corpus lacks, and the build box's challenger pairs, and a CSA runs it when reviewing proposals; the feedback read needs root. The daily tally uses `--record`, while an ordinary report writes nothing and exits 1 only when a section cannot be read.
+Proposals reads waiting proposals, trigger measurements, feedback counts by model with down ratings counted by reason, guardrail trips, upstream notices, the Legal chat's counts of what users asked for that the corpus lacks, and the build box's challenger pairs. A CSA runs it when reviewing proposals, and the feedback read needs root. The daily tally uses `--record`, while an ordinary report writes nothing and exits 1 only when a section cannot be read.
 
 **Command.** `gideon proposals [--record]`.\
 **Steps.** [docs/runbooks/release-files.md §7](runbooks/release-files.md); for testing the tally, [docs/runbooks/observability.md §7](runbooks/observability.md).
@@ -412,9 +412,9 @@ This tool operates `gideon-ci`, a separate project with its own stores, frontend
 
 ### The turn harness
 
-The turn harness runs cases through the frontend, General's service with `--service`, the engine with `--unfiltered`, or a browser with `--browser`, printing each case's class. A developer runs long sets in the quiet window or on weekends. The harness takes the engine lock, and `--beside` runs it beside the lock's holder, which is kept for deliberate overlap; `--stack ci` selects the sibling, and browser mode needs a users-group seat.
+The turn harness runs cases through the frontend, General's service with `--service`, the engine with `--unfiltered`, or a browser with `--browser`, printing each case's class. Through the frontend it addresses the General chat, or the Legal chat with `--model legal`, which counts each turn as the several engine calls a Legal answer makes. A developer runs long sets in the quiet window or on weekends. The harness takes the engine lock, and `--beside` runs it beside the lock's holder, which is kept for deliberate overlap; `--stack ci` selects the sibling, and browser mode needs a users-group seat.
 
-**Command.** `sudo python3 -m tools.turns <cases> [--case <id>] [--stream] --out <dir> [--stack ci]`.
+**Command.** `sudo python3 -m tools.turns <cases> [--case <id>] [--stream | --model legal] --out <dir> [--stack ci]`.
 
 `sudo python3 -m tools.turns --service <cases> [--stream] --out <dir> [--stack ci]`.
 

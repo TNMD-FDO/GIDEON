@@ -218,7 +218,7 @@ As before a restore, run `sudo python3 -m tools.cistack down` first while the `g
 
 **Recovery point** is the newest archive boundary, or the archive end, a failure's recovery reaches, stated as the worst-case committed work lost; **recovery time** is the time from the first recovery command to the first answered turn.
 
-The figures below are what the design delivers today, each proven by a dated record or named unproven with its drill, and a tighter target needs a separate change. Detection is outside every recovery time, and no outside check yet pages when the box stops. Every record names its date, size, and release, since a figure is read against its size.
+The figures below are what the design delivers today, each proven by a dated record or named unproven with its drill, and a tighter target needs a separate change. Detection is outside every recovery time, and no outside check pages when the box stops. Every record names its date, size, and release, since a figure is read against its size.
 
 | Failure | Recovery point | Recovery time | Procedure | Proof |
 |---|---|---|---|---|

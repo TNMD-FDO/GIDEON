@@ -515,6 +515,15 @@ class CommittedReferences(unittest.TestCase):
             if not directory.is_dir():
                 continue
             with self.subTest(slice=directory.name):
+                if directory.name not in loaded.slice_lists:
+                    # An export tree keeps the empty directory of a reference
+                    # whose files leave with the slice's id lists (.gitattributes).
+                    self.assertTrue(
+                        absent_from_export(SET_ROOT / "slices" / directory.name, ROOT),
+                        directory.name,
+                    )
+                    self.assertEqual(tuple(directory.iterdir()), (), directory.name)
+                    continue
                 result = reference.read_reference(
                     ROOT, directory.name, loaded.slice_lists[directory.name], loaded.version,
                 )

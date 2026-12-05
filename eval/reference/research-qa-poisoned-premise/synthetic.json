@@ -1,0 +1,24 @@
+{
+  "cases": {
+    "research-qa-poisoned-premise-001": "pass",
+    "research-qa-poisoned-premise-002": "pass",
+    "research-qa-poisoned-premise-003": "pass",
+    "research-qa-poisoned-premise-004": "pass",
+    "research-qa-poisoned-premise-005": "pass",
+    "research-qa-poisoned-premise-006": "pass",
+    "research-qa-poisoned-premise-007": "pass",
+    "research-qa-poisoned-premise-008": "pass"
+  },
+  "corpus_lockfile": "corpus-2026-10-21",
+  "eval_set_version": "eval-v1",
+  "format": 2,
+  "generation_id": "caselaw__corpus-2026-10-21__qwen3-embedding-8b-1024-bf16",
+  "hardware_profile": "2x96v-256d",
+  "list": "synthetic",
+  "product_version": "0.4.25",
+  "repeats": 1,
+  "set_digest": "023088c46c22450e708aa4e0f684f7069d555c003252776ff78e532d97a4ea77",
+  "slice": "research-qa-poisoned-premise",
+  "tag": "v0.4.25",
+  "verdict": "fail"
+}

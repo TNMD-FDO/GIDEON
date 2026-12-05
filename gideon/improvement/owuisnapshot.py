@@ -1,11 +1,10 @@
 """The pinned Open WebUI's rated turns: the one module that knows its feedback row.
 
 It runs one statement as the database superuser over the Postgres container's
-socket and projects, per rating, its ids, its time, and from the row's chat
-snapshot the rated message and its parent alone.  A comment, a tag, the
-rater, and every other message of the chat are never selected, so they never
-cross the socket; psql's diagnostics are never quoted, since they can quote a
-row.
+socket and projects each rating's direction, ids, time, and stored reason,
+plus the rated message and its parent from the row's chat snapshot. Comments,
+tags, raters, and other chat messages stay outside the projection. The reader
+withholds psql diagnostics, which can quote a row.
 """
 
 import json
@@ -54,6 +53,7 @@ WITH selected AS (
         id,
         created_at,
         data->'rating' AS rating,
+        data->'reason' AS reason,
         data->>'model_id' AS model_id,
         meta->>'chat_id' AS chat_id,
         meta->>'message_id' AS message_id,
@@ -67,6 +67,7 @@ WITH selected AS (
         id,
         created_at,
         rating,
+        reason,
         model_id,
         chat_id,
         message_id,
@@ -78,6 +79,7 @@ SELECT json_build_object(
     'id', id,
     'created_at', created_at,
     'rating', rating,
+    'reason', reason,
     'model_id', model_id,
     'chat_id', chat_id,
     'message_id', message_id,
@@ -140,8 +142,9 @@ def _decode_line(line: str) -> RatedTurn | None:
         or not model_id
     ):
         return None
+    reason = owuifeedback.decode_reason(rating, row.get("reason"))
     return RatedTurn(
-        FeedbackRecord(rating, chat_id, message_id, model_id, created_at),
+        FeedbackRecord(rating, chat_id, message_id, model_id, created_at, reason),
         feedback_id,
         _text(row.get("question")),
         _text(row.get("answer")),

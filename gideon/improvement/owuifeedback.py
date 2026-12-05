@@ -1,15 +1,14 @@
 """The pinned Open WebUI's feedback source: the one module that knows its shape.
 
-It reads the admin list route with the break-glass key, page by page, and
-copies five values from each rating — nothing of a comment, a tag, a rater,
-or a chat. The admin ``/feedbacks/list`` route returns 30 rows per page and
-includes the rater's name and email; this reader copies only five values.
+It reads the admin ``/feedbacks/list`` route with the break-glass key, 30 rows
+per page, and copies six values from each rating. The optional reason is one
+word from a closed list. Comments, tags, raters, and chats are excluded.
 """
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 from gideon.host import owui, report, secrets, site, tls
 from gideon.host.render.owui import FEEDBACK_LIST_ROUTE
@@ -17,6 +16,8 @@ from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 from gideon.improvement import sections
 from gideon.improvement.feedback import (
+    DOWN_REASONS,
+    DownReason,
     FeedbackReading,
     FeedbackRecord,
     FeedbackSource,
@@ -58,6 +59,14 @@ def decode_rating(value: object) -> Rating | None:
     return RATING_VALUES.get(value)
 
 
+def decode_reason(rating: Rating, value: object) -> DownReason | None:
+    """Return the stored reason when it is a listed word on a down rating."""
+
+    if rating == "down" and isinstance(value, str) and value in DOWN_REASONS:
+        return cast(DownReason, value)
+    return None
+
+
 def _record(item: object) -> FeedbackRecord | None:
     if not isinstance(item, Mapping) or item.get("type") != RATING_TYPE:
         return None
@@ -77,7 +86,8 @@ def _record(item: object) -> FeedbackRecord | None:
     model_id = _text(data.get("model_id"))
     if chat_id is None or message_id is None or model_id is None:
         return None
-    return FeedbackRecord(rating, chat_id, message_id, model_id, created_at)
+    reason = decode_reason(rating, data.get("reason"))
+    return FeedbackRecord(rating, chat_id, message_id, model_id, created_at, reason)
 
 
 def decode_items(items: Sequence[object]) -> FeedbackReading:
@@ -99,7 +109,7 @@ def _envelope(body: object) -> tuple[Sequence[object], int] | Problem:
 
 
 def decode_page(body: object) -> FeedbackReading | Problem:
-    """Decode one list response over the six fields a record is read from."""
+    """Decode the rating records from one list response."""
 
     envelope = _envelope(body)
     if isinstance(envelope, Problem):

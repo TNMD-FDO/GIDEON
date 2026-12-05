@@ -14,19 +14,25 @@ from typing import cast
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+import test_legal_pipe
+from test_turn_legs import turn_fixture
+
 from gideon import guardrail
 from gideon.api import stamp
 from gideon.cli import main
 from gideon.evaluation import record
 from gideon.host import backupset, report, stores
+from gideon.host.render.owui import LEGAL_PIPE_ID
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, CompletedText, Host, PathLike
 from gideon.improvement import owuisnapshot, packet
-from gideon.improvement.feedback import FeedbackRecord
+from gideon.improvement.feedback import NO_REASON, FeedbackRecord
 from gideon.improvement.snapshot import RatedTurn, SnapshotReading, SnapshotSource
+from gideon.turn import notice
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "tests/fixtures/frontend/feedback-snapshot.jsonl"
+REASON_SENTINEL = "FICTIONAL_STORED_REASON_SENTINEL"
 SITE_PATH = Path("/etc/gideon/site.yaml")
 OUTPUT_PATH = Path("/tmp/fictional-packet/output")
 SITE_TEXT = (ROOT / "config/site.example.yaml").read_text(encoding="utf-8")
@@ -44,9 +50,10 @@ def _turn(
     answer_role: str | None = "assistant",
     question: str | None = "FICTIONAL_QUESTION_SENTINEL_unit",
     identifier: str = "fictional-message-unit",
+    model_id: str = "fictional-model",
 ) -> RatedTurn:
     return RatedTurn(
-        FeedbackRecord("down", "fictional-chat-unit", identifier, "fictional-model", 7),
+        FeedbackRecord("down", "fictional-chat-unit", identifier, model_id, 7),
         f"fictional-feedback-{identifier}",
         question,
         answer,
@@ -229,6 +236,67 @@ class BucketsAndMonths(unittest.TestCase):
         self.assertEqual(packet.default_month(ZONE, january_local), "2023-12")
 
 
+class LegalBuckets(unittest.IsolatedAsyncioTestCase):
+    async def test_stored_legal_looks_and_runbook_cues_by_bucket(self) -> None:
+        looks = turn_fixture("answer-looks.json")
+        for name, cue in (("cited", "removals"), ("thin", "thin_support"), ("cut-short", "cut_short")):
+            case = looks[name]
+            text = next(part["text"] for part in case["answer"]["parts"] if part["kind"] == cue)
+            for look in test_legal_pipe.LOOKS:
+                with self.subTest(case=name, look=look):
+                    stored = case[look]["stored"]
+                    self.assertEqual(packet.bucket_for(_turn(stored, model_id=LEGAL_PIPE_ID)), ("answered", None))
+                    self.assertEqual(text in stored, cue == "thin_support" or look == "cards")
+
+        calls = test_legal_pipe.Calls()
+        calls.setUp()
+        self.addCleanup(calls.doCleanups)
+        corpus = SimpleNamespace(court_names=("Fictitious Circuit",), case_law_date="2023-11-14")
+        search = notice.searched_sentence(corpus.court_names, corpus.case_law_date)
+        for name, text in (
+            ("replaced-abstained", notice.abstention_notice(corpus, ())),
+            ("replaced-complete", notice.empty_result(corpus, ())),
+            ("replaced-unverified", notice.NOTHING_SURVIVES_NOTICE),
+        ):
+            case = looks[name]
+            answer = case["answer"] | {"text": text}
+            if name == "replaced-unverified":
+                answer["parts"] = [{"kind": "reach", "text": search}]
+            frames = test_legal_pipe.answer_look_frames(case | {"answer": answer})
+            for look in test_legal_pipe.LOOKS:
+                with self.subTest(case=name, look=look):
+                    stored, = await calls.invoke(*frames, look=look)
+                    self.assertIn(text.splitlines()[0], stored)
+                    self.assertEqual(packet.bucket_for(_turn(stored, model_id=LEGAL_PIPE_ID)), ("answered", None))
+
+        case = looks["refusal"]
+        for family, refusal in guardrail.REFUSAL_BY_FAMILY.items():
+            self.assertEqual(packet.bucket_for(_turn(refusal, model_id=LEGAL_PIPE_ID)), ("refused", family))
+            for checked_text in (False, True):
+                parts = notice.closing_parts(
+                    corpus, ("corpus-2099-01-01",), checked_text=checked_text,
+                    support_level="adequate", refusal=refusal,
+                )
+                answer = case["answer"] | {
+                    "parts": [{"kind": part.kind, "text": part.text} for part in parts],
+                }
+                if not checked_text:
+                    answer.update(text="", sentences=[])
+                frames = test_legal_pipe.answer_look_frames(case | {
+                    "answer": answer, "texts": case["texts"] if checked_text else [],
+                })
+                for look in test_legal_pipe.LOOKS:
+                    with self.subTest(family=family, checked_text=checked_text, look=look):
+                        stored, = await calls.invoke(*frames, look=look)
+                        self.assertEqual(packet.bucket_for(_turn(stored, model_id=LEGAL_PIPE_ID)), ("answered", None))
+                        self.assertLess(stored.index(refusal), stored.index(search))
+                        if checked_text:
+                            footer = next(part.text for part in parts if part.kind == "footer")
+                            self.assertLess(stored.index(search), stored.index(footer))
+                        else:
+                            self.assertNotRegex(stored, notice.FOOTER_PATTERN)
+
+
 class OutputPath(unittest.TestCase):
     def setUp(self) -> None:
         self.host = FakeHost()
@@ -348,6 +416,8 @@ class SnapshotAdapter(unittest.TestCase):
         sql = owuisnapshot.statement(100, 200)
         for selected in (
             "data->'rating'",
+            "data->'reason' AS reason",
+            "'reason', reason",
             "data->>'model_id'",
             "meta->>'chat_id'",
             "meta->>'message_id'",
@@ -358,7 +428,7 @@ class SnapshotAdapter(unittest.TestCase):
         ):
             with self.subTest(selected=selected):
                 self.assertIn(selected, sql)
-        for excluded in ("comment", "tags", "user_id", "reason", "message_index", "sibling_model_ids"):
+        for excluded in ("comment", "tags", "user_id", "message_index", "sibling_model_ids"):
             with self.subTest(excluded=excluded):
                 self.assertNotIn(excluded, sql)
         self.assertNotIn("data->>'reason'", sql)
@@ -376,6 +446,13 @@ class SnapshotAdapter(unittest.TestCase):
         decoded = owuisnapshot.decode_lines(lines)
         self.assertEqual(decoded.skipped, 2)
         self.assertEqual(len(decoded.turns), len(lines) - decoded.skipped)
+        raw = {row["id"]: row for row in map(json.loads, lines)}
+        reasons = {turn.feedback_id: turn.record.reason for turn in decoded.turns}
+        self.assertEqual(reasons["fictional-feedback-plain"], raw["fictional-feedback-plain"]["reason"])
+        self.assertEqual(raw["fictional-feedback-stamped"]["reason"], REASON_SENTINEL)
+        for identifier in ("fictional-feedback-stamped", "fictional-feedback-absent", "fictional-feedback-up"):
+            with self.subTest(identifier=identifier):
+                self.assertIsNone(reasons[identifier])
 
         frontend_database = next(
             database for database in stores.DATABASE_SPECS if database.owner == "openwebui"
@@ -403,6 +480,10 @@ class PageAndManifest(unittest.TestCase):
             json.dumps(reversed_metadata, sort_keys=True, indent=2),
         )
         self.assertNotIn("fictional-feedback-outside", page)
+        self.assertTrue(page.splitlines()[0].endswith(" | format 2"))
+        self.assertEqual(metadata["packet_format"], 2)
+        self.assertIn(f"the rating form's fixed list, or {NO_REASON}.", page)
+        self.assertIn("Treat it as the user's label. It carries no finding.", page)
         self.assertEqual(metadata["ratings"], len(reading.turns))
         self.assertEqual(metadata["skipped"], reading.skipped)
         page_details = cast(dict[str, object], metadata["page"])
@@ -412,21 +493,27 @@ class PageAndManifest(unittest.TestCase):
         heading_lines = [line for line in page.splitlines() if line.startswith("== turn ")]
         actual_order: list[tuple[str, str]] = []
         page_lines = page.splitlines()
-        for heading in heading_lines:
+        expected_reasons = {item.turn.record.message_id: item.turn.record.reason for item in turns}
+        for index, heading in enumerate(heading_lines, start=1):
             section_index = page_lines.index(heading)
-            bucket = heading.split("|")[1].strip().split()[0]
+            turn_label, bucket_label, reason_label, time_label = heading.split(" | ")
+            self.assertEqual(turn_label, f"== turn {index} of {len(turns)}")
+            bucket = bucket_label.split()[0]
             message = next(
                 part.strip().removeprefix("message: ")
                 for part in page_lines[section_index + 1].split("|")
                 if part.strip().startswith("message:")
             )
             actual_order.append((bucket, message))
-            rated = heading.rsplit("rated ", 1)[1]
+            self.assertEqual(reason_label, f"reason {expected_reasons[message] or NO_REASON}")
+            self.assertTrue(time_label.startswith("rated "))
+            rated = time_label.removeprefix("rated ")
             self.assertTrue(rated.endswith("Z"))
             self.assertRegex(rated, r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
         order = {bucket: index for index, bucket in enumerate(packet.BUCKETS)}
         self.assertEqual(actual_order, sorted(actual_order, key=lambda item: (order[item[0]], item[1])))
-        self.assertTrue(all(" of " in line for line in heading_lines))
+        manifest_turns = cast(list[dict[str, object]], metadata["turns"])
+        self.assertEqual({item["message_id"]: item["reason"] for item in manifest_turns}, expected_reasons)
 
         rendered_manifest = json.dumps(metadata, sort_keys=True, indent=2)
         visible_texts: list[str] = []
@@ -456,14 +543,15 @@ class PageAndManifest(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(stderr.getvalue(), "")
         unselected = str(rows[0]["unselected"])
-        sentinels = [unselected, *(text.split()[0] for text in visible_texts if "SENTINEL_" in text)]
+        hidden = (unselected, REASON_SENTINEL)
+        sentinels = [*hidden, *(text.split()[0] for text in visible_texts if "SENTINEL_" in text)]
         for sentinel in sentinels:
             with self.subTest(sentinel=sentinel):
                 self.assertNotIn(sentinel, rendered_manifest)
                 self.assertNotIn(sentinel, stdout.getvalue())
                 self.assertNotIn(sentinel, stderr.getvalue())
                 self.assertTrue(all(sentinel not in rendered for rendered in representations))
-                if sentinel == unselected:
+                if sentinel in hidden:
                     self.assertNotIn(sentinel, page)
 
 
@@ -541,6 +629,7 @@ class CandidateCommand(unittest.TestCase):
                 self.assertIn("FICTIONAL_QUESTION_SENTINEL_", page)
                 self.assertIn("FICTIONAL_ANSWER_SENTINEL_", page)
                 self.assertNotIn("FICTIONAL_UNSELECTED_SENTINEL", page + serialized + stdout + stderr)
+                self.assertNotIn(REASON_SENTINEL, page + serialized + stdout + stderr)
                 self.assertNotIn("fictional-feedback-outside", page + serialized)
                 for sentinel in (
                     "FICTIONAL_QUESTION_SENTINEL_",

@@ -1,24 +1,39 @@
 """The content-free feedback seam: a user's rating of one answer, by id.
 
-A record carries five fields and never text: no comment, no tag, no message,
-no chat.  This module names no frontend, route, or key; a
+A record carries six fields and never a user's text: its one optional reason
+is a fixed word from a closed list. Comments, tags, raters, messages, and
+chats stay outside the seam. This module names no frontend, route, or key; a
 frontend swap keeps it and the section and replaces only the adapter.
 """
 
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Final, Literal, Protocol, get_args
 
 from gideon.host.report import Problem
 
 type Rating = Literal["up", "down"]
 
+# The pinned frontend's thumbs-down form offers these eight words, in this order.
+type DownReason = Literal[
+    "dont_like_the_style",
+    "too_verbose",
+    "not_helpful",
+    "not_factually_correct",
+    "didnt_fully_follow_instructions",
+    "refused_when_it_shouldnt_have",
+    "being_lazy",
+    "other",
+]
+DOWN_REASONS: Final[tuple[DownReason, ...]] = get_args(DownReason.__value__)
+NO_REASON: Final = "none"
+
 
 @dataclass(frozen=True, slots=True)
 class FeedbackRecord:
-    """One rating: its direction, its three ids, and its epoch-second time.
+    """One rating with its direction, three ids, epoch-second time, and optional reason.
 
-    It never gains a field that carries text — a comment, a tag, a reason, a
-    rater, a message, or a chat.
+    A reason is one fixed word from the closed down-rating list. Comments,
+    tags, raters, messages, and chats are excluded.
     """
 
     rating: Rating
@@ -26,6 +41,7 @@ class FeedbackRecord:
     message_id: str
     model_id: str
     created_at: int
+    reason: DownReason | None = None
 
 
 @dataclass(frozen=True, slots=True)

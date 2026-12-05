@@ -10,7 +10,7 @@ waiving all copyright and related rights you hold in it, worldwide.** This term 
 
 ## How contributions are accepted
 
-Contribution is by invitation: request access through the [access-request form](https://github.com/TNMD-FDO/GIDEON/issues/new?template=access-request.yml), and the maintainers review each request. This public repository receives one commit per release, so pull requests opened here are not merged.
+Contribution is by invitation: request access through the [access-request form](https://github.com/TNMD-FDO/GIDEON/issues/new?template=access-request.yml), and the maintainers review each request. This public repository receives one commit per release, so pull requests opened here are not merged. Its history begins at `v0.2.0`, with one commit for each of the minor releases `v0.2.0` and `v0.3.0` and one for every release from `v0.4.0`, and each commit carries its release's signed tag.
 
 `main` is always deployable, and feature branches are short-lived. Dependency pins change only through pull requests, which the pin watch opens on `pin-watch/*` branches. A person merges each one, because a merge is a release decision.
 
