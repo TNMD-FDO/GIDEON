@@ -1,12 +1,14 @@
 """Prove the search sentinel does not enter the stack's retained logs.
 
-This self-hosted contract builds a throwaway Postgres, Open WebUI, SearXNG,
-and standard-library stub stack from the image mirror. It checks the frontend's
-image policy, the loaded engines, and the absence of plugins and rule-list
-fetches, with controls for the engine and plugin checks. It then drives seven
-ordered managed turns with fresh sentinels and counts matches in every
-container journal and the frontend audit file. It runs with the system Python
-and redirects only the product secret directory into the temporary stack.
+This self-hosted contract builds a throwaway Postgres, Open WebUI, Caddy,
+SearXNG, and standard-library stub stack from the image mirror. It checks the
+frontend's image policy, the loaded engines, and the absence of plugins and
+rule-list fetches, with controls for the engine and plugin checks. Nine ordered managed
+turns exercise search through the hop and a direct failure control with fresh
+sentinels. The contract counts matches in the Caddy, frontend, both SearXNG,
+Postgres, and stub logs and the frontend audit file. Run from the checkout with
+``sudo python3 -B tests/contract/search_sentinel.py``. The contract redirects
+the product secret directory into the temporary stack.
 The run takes the shared contract lock (bounded by ``GIDEON_CONTRACT_LOCK_WAIT``),
 clears both throwaway projects before startup, and holds the lock through teardown.
 """
@@ -25,7 +27,7 @@ import unittest
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -40,6 +42,7 @@ from gideon.host.images import load_image_lock, parse_registry, reference
 from gideon.host.lock import load_host_lock
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
 from gideon.host.render import ARTIFACTS, RenderInputs
+from gideon.host.render.caddy import render_search_hop
 from gideon.host.render.facts import HostFacts
 from gideon.host.render.owui import (
     ALLOWED_ENDPOINTS,
@@ -58,6 +61,7 @@ from gideon.host.render.searxng import (
     searxng_query_url,
     searxng_secret_environment,
     searxng_settings_document,
+    searxng_upstream_address,
 )
 from gideon.host.render.services import declared_sources
 from gideon.host.render.services.open_webui import OWUI_COMMAND
@@ -75,7 +79,9 @@ PORT = int(os.environ.get("GIDEON_CONTRACT_PORT", "18081"))
 BASE_URL = f"http://127.0.0.1:{PORT}"
 HEALTHY_ATTEMPTS = 60
 READY_ATTEMPTS = 90
-FRONTEND_STANDIN_URL = "http://stub:8000/searxng/search"
+STUB_ADDRESS = "stub:8000"
+FRONTEND_STANDIN_URL = f"http://{STUB_ADDRESS}/searxng/search"
+SEARCH_ERROR = "[ERROR: Something went wrong while searching the web.]"
 CONTROL_LOG_LEVEL = "WARNING"
 RULE_LIST_MARKER = "TRACKER_PATTERNS"
 REMOVER_PLUGIN_ID = "tracker_url_remover"
@@ -126,6 +132,7 @@ FRONTEND_ENV_KEYS: tuple[str, ...] = (
 # path, so the enumeration has one representation for every retained source.
 LOG_SOURCES: tuple[tuple[str, str, str | None], ...] = (
     ("open-webui", "open-webui", None),
+    ("caddy", "caddy", None),
     ("searxng", "searxng", None),
     ("searxng-rendered", "searxng-rendered", None),
     ("postgres", "postgres", None),
@@ -244,7 +251,7 @@ def _stub_settings_document(inputs: RenderInputs) -> dict[str, object]:
             "engine": "json_engine",
             "shortcut": "sj",
             "enable_http": True,
-            "search_url": "http://stub:8000/json?q={query}",
+            "search_url": f"http://{STUB_ADDRESS}/json?q={{query}}",
             "url_query": "url",
             "title_query": "title",
             "content_query": "content",
@@ -254,7 +261,7 @@ def _stub_settings_document(inputs: RenderInputs) -> dict[str, object]:
             "engine": "bing",
             "shortcut": "bi",
             "enable_http": True,
-            "base_url": "http://stub:8000",
+            "base_url": f"http://{STUB_ADDRESS}",
         },
     ]
     return document
@@ -277,7 +284,7 @@ def _brave_settings_text(inputs: RenderInputs) -> str:
             "categories": ["general", "web"],
             "brave_category": "search",
             "enable_http": True,
-            "base_url": "http://stub:8000/brave/",
+            "base_url": f"http://{STUB_ADDRESS}/brave/",
         },
     ]
     return dump(document)
@@ -338,6 +345,7 @@ class SentinelStack:
         self._write_secrets()
         self._write_frontend_env_file()
         self._write_searxng_files()
+        self.write_caddyfile(searxng_upstream_address())
         self._write_environment()
         shutil.copy2(COMPOSE_TEMPLATE, self.compose_file)
         shutil.copy2(STUB_TEMPLATE, self.directory / "stub.py")
@@ -375,11 +383,15 @@ class SentinelStack:
         self.control_logging_file.write_text(_control_logging_text())
         self.engine_control_logging_file.write_text(_engine_control_logging_text())
 
+    def write_caddyfile(self, upstream: str) -> None:
+        (self.directory / "Caddyfile").write_text(render_search_hop(self.inputs, upstream))
+
     def _write_environment(self) -> None:
         frontend = dict(owui_environment(self.inputs))
         self.rendered = frontend
         images = image_references()
         values = {
+            "CADDY_IMAGE": images["caddy"],
             "POSTGRES_IMAGE": images["postgres"],
             "OPEN_WEBUI_IMAGE": images["open-webui"],
             "SEARXNG_IMAGE": images["searxng"],
@@ -445,7 +457,7 @@ class SentinelStack:
     def logs(self, service: str) -> str:
         result = self.compose("logs", "--no-color", service)
         self.require_success(result, f"docker compose logs {service}")
-        return result.stdout
+        return f"{result.stdout}\n{result.stderr}"
 
     def audit(self, path: str) -> str:
         result = self.compose("exec", "-T", "open-webui", "cat", path)
@@ -553,6 +565,12 @@ def is_frontend_residual(line: str) -> bool:
     )
 
 
+def is_frontend_disconnect(line: str) -> bool:
+    """Recognize aiohttp's URL-free traceback line when the hop closes."""
+
+    return "aiohttp.client_exceptions.ServerDisconnectedError:" in line and "url=" not in line
+
+
 def mint_sentinel() -> str:
     """Mint the twelve-hex-character marker used by one run."""
 
@@ -568,7 +586,7 @@ def client_factory(
 
 
 class SearchSentinelContract(unittest.TestCase):
-    """Check the image policy, engines, and plugin absence before seven ordered log runs.
+    """Check the image policy, engines, and plugin absence before nine ordered log runs.
 
     The engine and plugin checks each have a control on the rendered service.
     """
@@ -599,14 +617,14 @@ class SearchSentinelContract(unittest.TestCase):
             if converged.applied_migrations != expected_migrations:
                 raise AssertionError("store convergence applied an unexpected migration set")
 
-            # The stub and SearXNG start before the frontend: the frontend
+            # The search services and stub start before the frontend: the frontend
             # discovers General from the stub's listing, and bootstrap's
             # live-listing step holds its attachment list on that row.
-            search = cls.stack.compose("up", "-d", "searxng", "searxng-rendered", "stub")
-            cls.stack.require_success(search, "docker compose up searxng searxng-rendered stub")
-            cls.stack.wait_healthy("searxng")
-            cls.stack.wait_healthy("searxng-rendered")
-            cls.stack.wait_healthy("stub")
+            search_services = ("searxng", "searxng-rendered", "stub", "caddy")
+            search = cls.stack.compose("up", "-d", *search_services)
+            cls.stack.require_success(search, f"docker compose up {' '.join(search_services)}")
+            for service in search_services:
+                cls.stack.wait_healthy(service)
 
             frontend = cls.stack.compose("up", "-d", "open-webui")
             cls.stack.require_success(frontend, "docker compose up open-webui")
@@ -768,6 +786,12 @@ class SearchSentinelContract(unittest.TestCase):
         self.stack.require_success(searxng, "docker compose up searxng")
         self.stack.wait_healthy("searxng")
 
+    def recreate_caddy(self, upstream: str) -> None:
+        self.stack.write_caddyfile(upstream)
+        result = self.stack.compose("up", "-d", "--force-recreate", "caddy")
+        self.stack.require_success(result, "docker compose up caddy")
+        self.stack.wait_healthy("caddy")
+
     def searxng_errors(self) -> Mapping[str, object]:
         result = self.stack.compose(
             "exec", "-T", "searxng", "wget", "-q", "-O", "-",
@@ -863,6 +887,12 @@ class SearchSentinelContract(unittest.TestCase):
         self.managed_turn(sentinel)
         observed = enumerate_logs(self.stack, sentinel)
         self.assert_zero_counts(observed)
+        hop_host = urlsplit(searxng_query_url()).netloc
+        redacted_access = sum(
+            hop_host in line and "q=redacted" in line
+            for line in self.stack.logs("caddy").splitlines()
+        )
+        self.assertGreater(redacted_access, 0, "caddy: expected a redacted search access line")
         evidence = self.stack.logs("stub")
         for marker in (
             "POST /v1/chat/completions status=200",
@@ -956,7 +986,53 @@ class SearchSentinelContract(unittest.TestCase):
             self.stack.logging_file.write_text(SearxngLoggingArtifact().emit(self.stack.inputs))
             self.recreate_searxng()
 
+    def assert_search_hop_closes(self, *, mode: str, path: str, status: int) -> None:
+        sentinel = self.prepare_run(mode=mode)
+        self.recreate_caddy(STUB_ADDRESS)
+        self.stack.replace_env("SEARXNG_QUERY_URL", urljoin(searxng_query_url(), path))
+        self.recreate_frontend()
+        stored = self.managed_turn(sentinel)
+        self.assert_zero_counts(enumerate_logs(self.stack, sentinel))
+
+        requests = self.stack.logs("stub").count(f"GET {path} status={status} sentinel=yes")
+        self.assertGreater(requests, 0, f"stub: expected a marked request answered with {status}")
+        frontend = self.stack.logs("open-webui")
+        self.assertTrue(
+            "Web search failed" in frontend, "open-webui: expected a web search failure line",
+        )
+        self.assertFalse("ClientResponseError" in frontend, "open-webui: found a response error")
+        self.assertTrue(
+            any(is_frontend_disconnect(line) for line in frontend.splitlines()),
+            "open-webui: expected a ServerDisconnectedError traceback line without a URL",
+        )
+
+        assistant = stored.assistant
+        assert assistant is not None  # managed_turn requires a stored assistant message
+        history = assistant.get("statusHistory")
+        self.assertTrue(
+            isinstance(history, list) and any(
+                isinstance(row, Mapping)
+                and row.get("action") == "web_search"
+                and row.get("done") is True
+                and row.get("error") is True
+                and row.get("description") == SEARCH_ERROR
+                for row in history
+            ),
+            "stored assistant message: expected a finished web search with the fixed error",
+        )
+        self.assertFalse(
+            bool(assistant.get("sources")), "stored assistant message: found search sources",
+        )
+
     def test_3_frontend_searxng_error(self) -> None:
+        self.assert_search_hop_closes(
+            mode="engine-error", path=urlsplit(FRONTEND_STANDIN_URL).path, status=500,
+        )
+
+    def test_3a_frontend_searxng_non_json(self) -> None:
+        self.assert_search_hop_closes(mode="ok", path="/search", status=200)
+
+    def test_3b_frontend_searxng_direct_control(self) -> None:
         sentinel = self.prepare_run(mode="engine-error")
         self.stack.replace_env("SEARXNG_QUERY_URL", FRONTEND_STANDIN_URL)
         self.recreate_frontend()
@@ -977,6 +1053,7 @@ class SearchSentinelContract(unittest.TestCase):
 
     def test_4_searxng_control(self) -> None:
         sentinel = self.prepare_run(mode="engine-error")
+        self.recreate_caddy(searxng_upstream_address())
         self.stack.replace_env("SEARXNG_QUERY_URL", searxng_query_url())
         self.stack.replace_env("GLOBAL_LOG_LEVEL", self.stack.rendered["GLOBAL_LOG_LEVEL"])
         self.recreate_frontend()

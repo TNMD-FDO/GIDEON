@@ -562,11 +562,7 @@ class Environment(unittest.TestCase):
             web=replace(second.site.web, search="on"),
         )
         searching = owui_environment(replace(second, site=searching_site))
-        self.assertTrue(
-            searching["NO_PROXY"].endswith(
-                ",caddy,postgres,open-webui,gideon-api,searxng,qdrant"
-            )
-        )
+        self.assertEqual(searching["NO_PROXY"], env["NO_PROXY"])
         without_store = owui_environment(second, store=False)["NO_PROXY"]
         self.assertNotIn(QDRANT_SERVICE_NAME, without_store.split(","))
 

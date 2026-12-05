@@ -6,6 +6,7 @@ in ``render/owui.py``, and the probe in ``render/prometheus.py``; they live
 here so those modules name the service without importing the document
 builder. All three artifacts exist only while ``web.search`` is on — the
 office's kill switch — and follow that key alone, GPU host or not.
+The frontend reaches SearXNG through an internal site on Caddy.
 The logging file keeps granian's own loggers and raises ``searx.network`` to
 ERROR, so the one application warning carrying a query URL is dropped before a
 handler sees it, and sets each allowed engine's own logger to CRITICAL, so an
@@ -25,6 +26,9 @@ from gideon.host.site import WEB_ENGINE_VALUES, SiteConfig
 
 SEARXNG_SERVICE_NAME: Final[str] = "searxng"
 SEARXNG_PORT: Final[int] = 8080
+SEARCH_HOP_HOST: Final[str] = "caddy"
+# The hop's port is reachable on the Compose network alone. exempt: no figure.
+SEARCH_HOP_PORT: Final[int] = 2021
 SEARXNG_SECRET_NAME: Final[str] = "searxng_secret_key"
 SEARXNG_JOB_NAME: Final[str] = "search"
 SEARXNG_SETTINGS_PATH: Final[str] = "/etc/searxng/settings.yml"
@@ -55,9 +59,15 @@ def search_enabled(inputs: RenderInputs) -> bool:
 
 
 def searxng_query_url() -> str:
-    """Return the bare query endpoint used by Open WebUI."""
+    """Return the hop endpoint through which Open WebUI reaches SearXNG."""
 
-    return f"http://{SEARXNG_SERVICE_NAME}:{SEARXNG_PORT}/search"
+    return f"http://{SEARCH_HOP_HOST}:{SEARCH_HOP_PORT}/search"
+
+
+def searxng_upstream_address() -> str:
+    """Return SearXNG's Compose address for the search hop."""
+
+    return f"{SEARXNG_SERVICE_NAME}:{SEARXNG_PORT}"
 
 
 def searxng_health_url() -> str:

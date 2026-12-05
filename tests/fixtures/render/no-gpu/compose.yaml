@@ -290,7 +290,7 @@ services:
       QDRANT_PREFER_GRPC: "false"
       ENABLE_WEB_SEARCH: "true"
       WEB_SEARCH_ENGINE: "searxng"
-      SEARXNG_QUERY_URL: "http://searxng:8080/search"
+      SEARXNG_QUERY_URL: "http://caddy:2021/search"
       WEB_SEARCH_RESULT_COUNT: "3"
       WEB_LOADER_ENGINE: "safe_web"
       USER_AGENT: "GIDEON (+https://github.com/TNMD-FDO/gideon)"

@@ -1,6 +1,38 @@
 {
 	auto_https disable_certs
 	metrics
+	# No user text in a proxy warning: when an upstream's answer stops part
+	# way, the proxy's warning carries the request URI and its Referer, so its
+	# lines leave the default log for this one, which replaces in both the six
+	# parameters the ingress's access line replaces. The warning stays readable.
+	log default {
+		exclude http.handlers.reverse_proxy
+	}
+	log proxy {
+		include http.handlers.reverse_proxy
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace q redacted
+					replace shared redacted
+					replace redirect redacted
+					replace load-url redacted
+					replace youtube redacted
+					replace v redacted
+				}
+				request>headers>Referer query {
+					replace q redacted
+					replace shared redacted
+					replace redirect redacted
+					replace load-url redacted
+					replace youtube redacted
+					replace v redacted
+				}
+			}
+		}
+	}
 }
 
 https://gideon.example.org {
@@ -77,4 +109,37 @@ https://gideon.example.org {
 
 http://:2020 {
 	metrics
+}
+
+http://:2021 {
+	# The frontend sends searches through this site on the Compose network.
+	# The port is unpublished and the access line replaces q with "redacted".
+	# A failed call closes the connection so the frontend logs a disconnect
+	# without the query URL. Recheck this behavior at a frontend or Caddy bump.
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace q redacted
+				}
+			}
+		}
+	}
+	reverse_proxy searxng:8080 {
+		@pass {
+			status 2xx
+			header Content-Type application/json*
+		}
+		handle_response @pass {
+			copy_response
+		}
+		handle_response {
+			abort
+		}
+	}
+	handle_errors {
+		abort
+	}
 }

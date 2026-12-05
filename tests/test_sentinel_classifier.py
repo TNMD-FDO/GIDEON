@@ -48,6 +48,17 @@ class SentinelClassifierTests(unittest.TestCase):
             )
         )
 
+    def test_only_the_url_free_disconnect_traceback_line_is_recognised(self) -> None:
+        disconnect = "open-webui-1  | aiohttp.client_exceptions.ServerDisconnectedError: Server disconnected"
+        self.assertTrue(CONTRACT.is_frontend_disconnect(disconnect))
+        for line in (
+            disconnect + " url=URL('http://example.invalid/search')",
+            "aiohttp.client_exceptions.ClientResponseError: 500, message='Internal Server Error'",
+            "DEBUG routers.retrieval queries=['fictitious search']",
+        ):
+            with self.subTest(line=line):
+                self.assertFalse(CONTRACT.is_frontend_disconnect(line))
+
     def test_sentinel_has_the_fixed_prefix_and_twelve_hex_characters(self) -> None:
         sentinel = CONTRACT.mint_sentinel()
         self.assertRegex(sentinel, re.compile(r"^gideon-sentinel-[0-9a-f]{12}$"))

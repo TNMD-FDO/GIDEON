@@ -127,8 +127,15 @@ from gideon.host.render.routeguard import (
     route_guard_mount,
 )
 from gideon.host.render.scoretemplate import SCORE_TEMPLATE_PATH
-from gideon.host.render.searxng import SEARXNG_JOB_NAME, searxng_health_url
+from gideon.host.render.searxng import (
+    SEARCH_HOP_PORT,
+    SEARXNG_JOB_NAME,
+    SEARXNG_SERVICE_NAME,
+    searxng_health_url,
+    searxng_upstream_address,
+)
 from gideon.host.render.services import declared_sources
+from gideon.host.render.services.caddy import CaddyService
 from gideon.host.render.services.generator import (
     ENGINE_ACCESS_LOG_EXCLUDED_PATHS,
     ENGINE_HEALTHCHECK,
@@ -154,6 +161,7 @@ EXAMPLE = ROOT / "config/site.example.yaml"
 EGRESS = ROOT / "config/egress.yaml"
 SECOND = ROOT / "tests/fixtures/site/second-office.yaml"
 TEMPLATE = "caddy/Caddyfile.tmpl"
+HOP_TEMPLATE = "caddy/search-hop.caddyfile.tmpl"
 PROMETHEUS_TEMPLATE = "prometheus/prometheus.yml.tmpl"
 PERMISSIONS_TEMPLATE = "open-webui/permissions.yaml"
 SERVICE_TEMPLATE = "systemd/gideon-users-reconcile.service.tmpl"
@@ -1246,7 +1254,9 @@ class Engine(unittest.TestCase):
 
 class Caddyfile(unittest.TestCase):
     def test_hostname_is_the_only_substitution(self) -> None:
-        text = CaddyfileArtifact().emit(inputs())
+        base = inputs()
+        off = replace(base, site=replace(base.site, web=replace(base.site.web, search="off")))
+        text = CaddyfileArtifact().emit(off)
         self.assertIn("https://gideon.example.org {", text)
         self.assertNotIn("$", text)
         self.assertIn("auto_https disable_certs", text)
@@ -1263,6 +1273,68 @@ class Caddyfile(unittest.TestCase):
         self.assertIn("flush_interval -1", text)
         self.assertNotIn("503", text)
         self.assertNotIn(":80\n", text)
+
+    def test_search_hop_follows_ingress_and_passes_only_successful_json(self) -> None:
+        address = f"http://:{SEARCH_HOP_PORT} {{"
+        expected_hop = f"""{address}
+\tlog {{
+\t\toutput stdout
+\t\tformat filter {{
+\t\t\twrap json
+\t\t\tfields {{
+\t\t\t\trequest>uri query {{
+\t\t\t\t\treplace q redacted
+\t\t\t\t}}
+\t\t\t}}
+\t\t}}
+\t}}
+\treverse_proxy {searxng_upstream_address()} {{
+\t\t@pass {{
+\t\t\tstatus 2xx
+\t\t\theader Content-Type application/json*
+\t\t}}
+\t\thandle_response @pass {{
+\t\t\tcopy_response
+\t\t}}
+\t\thandle_response {{
+\t\t\tabort
+\t\t}}
+\t}}
+\thandle_errors {{
+\t\tabort
+\t}}
+}}
+"""
+        for site_path in (EXAMPLE, SECOND):
+            with self.subTest(site=site_path.name):
+                base = inputs(site_path)
+                enabled = replace(base.site, web=replace(base.site.web, search="on"))
+                text = CaddyfileArtifact().emit(replace(base, site=enabled))
+                self.assertNotIn("$", text)
+                self.assertEqual(text.count(f"\n{address}\n"), 1)
+                self.assertEqual(text.count(f"reverse_proxy {searxng_upstream_address()}"), 1)
+                main, _, hop_body = text.partition(f"\n{address}\n")
+                self.assertEqual(main, base.templates[TEMPLATE].replace("$hostname", base.site.hostname))
+                hop_lines = [line for line in hop_body.splitlines() if not line.lstrip().startswith("#")]
+                self.assertEqual("\n".join([address, *hop_lines]) + "\n", expected_hop)
+
+    def test_search_off_renders_the_main_template_alone(self) -> None:
+        base = inputs(SECOND)
+        text = CaddyfileArtifact().emit(base)
+        self.assertEqual(text, base.templates[TEMPLATE].replace("$hostname", base.site.hostname))
+        self.assertNotIn(f":{SEARCH_HOP_PORT}", text)
+        self.assertNotIn(SEARXNG_SERVICE_NAME, text)
+
+    def test_search_hop_port_is_not_published(self) -> None:
+        services = service_blocks(inputs())
+        caddy = services[CaddyService.name]
+        assert isinstance(caddy, Mapping)
+        self.assertEqual(caddy["ports"], ["0.0.0.0:443:443"])
+        for service, block in services.items():
+            assert isinstance(block, Mapping)
+            for port in block.get("ports", ()):
+                ports = port.split("/", 1)[0].split(":")[-2:]
+                self.assertNotIn(str(SEARCH_HOP_PORT), ports, service)
 
     def test_filter_encoder_redacts_prompt_parameters_on_all_logged_url_fields(self) -> None:
         parameters = ("q", "shared", "redirect", "load-url", "youtube", "v")
@@ -1293,6 +1365,41 @@ class Caddyfile(unittest.TestCase):
                             lines[field_index + 1 : field_end],
                             [f"\t\t\t\t\treplace {name} redacted" for name in parameters],
                         )
+
+    def test_proxy_warnings_leave_the_default_log_for_a_redacting_one(self) -> None:
+        parameters = ("q", "shared", "redirect", "load-url", "youtube", "v")
+        expected = [
+            "\tlog default {",
+            "\t\texclude http.handlers.reverse_proxy",
+            "\t}",
+            "\tlog proxy {",
+            "\t\tinclude http.handlers.reverse_proxy",
+            "\t\toutput stderr",
+            "\t\tformat filter {",
+            "\t\t\twrap json",
+            "\t\t\tfields {",
+            "\t\t\t\trequest>uri query {",
+            *(f"\t\t\t\t\treplace {name} redacted" for name in parameters),
+            "\t\t\t\t}",
+            "\t\t\t\trequest>headers>Referer query {",
+            *(f"\t\t\t\t\treplace {name} redacted" for name in parameters),
+            "\t\t\t\t}",
+            "\t\t\t}",
+            "\t\t}",
+            "\t}",
+        ]
+        for site_path in (EXAMPLE, SECOND):
+            with self.subTest(site=site_path.name):
+                text = CaddyfileArtifact().emit(inputs(site_path))
+                global_block = text[: text.index("\n}\n") + len("\n}\n")]
+                lines = [
+                    line for line in global_block.splitlines() if not line.lstrip().startswith("#")
+                ]
+                self.assertEqual(lines[0], "{")
+                self.assertEqual(lines[-1], "}")
+                start = lines.index("\tlog default {")
+                self.assertEqual(lines[start : start + len(expected)], expected)
+                self.assertEqual(text.count("http.handlers.reverse_proxy"), 2)
 
     def test_refuses_only_caller_url_fetch_paths_before_the_frontend_proxy(self) -> None:
         paths = (
@@ -1346,14 +1453,25 @@ class Caddyfile(unittest.TestCase):
                     self.assertEqual(line, line.rstrip(), f"line {number}")
 
     def test_missing_template_refuses_naming_it(self) -> None:
-        with self.assertRaises(ValueError) as ctx:
-            CaddyfileArtifact().emit(inputs(templates={}))
-        self.assertIn(TEMPLATE, str(ctx.exception))
+        base = inputs()
+        for path in (TEMPLATE, HOP_TEMPLATE):
+            with self.subTest(template=path):
+                templates = dict(base.templates)
+                del templates[path]
+                with self.assertRaises(ValueError) as ctx:
+                    CaddyfileArtifact().emit(replace(base, templates=templates))
+                self.assertEqual(str(ctx.exception), f"Render template {path} is missing.")
 
     def test_unfilled_placeholder_is_named(self) -> None:
-        with self.assertRaises(ValueError) as ctx:
-            CaddyfileArtifact().emit(inputs(templates={TEMPLATE: "https://$hostname { $upstream }"}))
-        self.assertIn("upstream", str(ctx.exception))
+        base = inputs()
+        for path in (TEMPLATE, HOP_TEMPLATE):
+            with self.subTest(template=path):
+                templates = {**base.templates, path: "$unexpected"}
+                with self.assertRaises(ValueError) as ctx:
+                    CaddyfileArtifact().emit(replace(base, templates=templates))
+                self.assertEqual(
+                    str(ctx.exception), f"Render template {path} has an unfilled placeholder: unexpected."
+                )
 
 
 class PrometheusConfig(unittest.TestCase):

@@ -109,7 +109,7 @@ files:
     owners:
       - "postgres"
   "caddy/Caddyfile":
-    sha256: "ee86d63023dc0190abf88483e76c341a175beeda342540c28581c279c9c6925a"
+    sha256: "d363c84ab598ed2eeceacd9da6967deb1bf93ac3bd3b8e4b63673cb5b6bbc3de"
     mode: "0644"
     owners:
       - "caddy"

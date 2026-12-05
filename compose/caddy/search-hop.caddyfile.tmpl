@@ -1,0 +1,32 @@
+http://:$port {
+	# The frontend sends searches through this site on the Compose network.
+	# The port is unpublished and the access line replaces q with "redacted".
+	# A failed call closes the connection so the frontend logs a disconnect
+	# without the query URL. Recheck this behavior at a frontend or Caddy bump.
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace q redacted
+				}
+			}
+		}
+	}
+	reverse_proxy $upstream {
+		@pass {
+			status 2xx
+			header Content-Type application/json*
+		}
+		handle_response @pass {
+			copy_response
+		}
+		handle_response {
+			abort
+		}
+	}
+	handle_errors {
+		abort
+	}
+}

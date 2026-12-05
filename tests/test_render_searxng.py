@@ -11,6 +11,7 @@ import unittest
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml  # type: ignore[import-untyped]
 from test_render import render_templates, trial_inputs
@@ -37,12 +38,15 @@ from gideon.host.render.engine import EMBED, ENGINE_SERVICE_NAME, MODEL_SERVERS
 from gideon.host.render.facts import HostFacts
 from gideon.host.render.grafana import PUBLIC_REPOSITORY_URL
 from gideon.host.render.searxng import (
+    SEARCH_HOP_HOST,
+    SEARCH_HOP_PORT,
     SEARXNG_CONTACT_URL,
     SEARXNG_ENGINE_LOG_LEVEL,
     SEARXNG_ENGINE_LOGGER_PREFIX,
     SEARXNG_LOGGING_PATH,
     SEARXNG_NETWORK_LOG_LEVEL,
     SEARXNG_NETWORK_LOGGER,
+    SEARXNG_PORT,
     SEARXNG_SECRET_NAME,
     SEARXNG_SERVICE_NAME,
     SEARXNG_SETTINGS_PATH,
@@ -55,8 +59,10 @@ from gideon.host.render.searxng import (
     searxng_query_url,
     searxng_secret_environment,
     searxng_settings_document,
+    searxng_upstream_address,
 )
 from gideon.host.render.services import declared_sources
+from gideon.host.render.services.caddy import CaddyService
 from gideon.host.render.services.searxng import SEARXNG_HEALTHCHECK
 from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.host.site import WEB_ENGINE_VALUES, load_site
@@ -379,8 +385,14 @@ class Service(unittest.TestCase):
         self.assertNotIn(SEARXNG_SECRET_NAME, secrets)
 
     def test_the_urls_name_the_service_and_port(self) -> None:
-        self.assertEqual(searxng_query_url(), "http://searxng:8080/search")
+        query = urlsplit(searxng_query_url())
+        self.assertEqual(SEARCH_HOP_HOST, CaddyService.name)
+        self.assertEqual(query.scheme, "http")
+        self.assertEqual(query.netloc, f"{CaddyService.name}:{SEARCH_HOP_PORT}")
+        self.assertEqual(query.path, "/search")
+        self.assertEqual(query.query, "")
         self.assertEqual(searxng_health_url(), "http://searxng:8080/healthz")
+        self.assertEqual(searxng_upstream_address(), f"{SEARXNG_SERVICE_NAME}:{SEARXNG_PORT}")
 
 
 class Flip(unittest.TestCase):
@@ -405,6 +417,7 @@ class Flip(unittest.TestCase):
             render_all(off), self.applied(on), service_names(off), compose_digests(off)
         )
         self.assertNotIn(SEARXNG_SERVICE_NAME, recreated)
+        self.assertIn(CaddyService.name, recreated)
         self.assertIn("open-webui", recreated)
         self.assertIn("prometheus", recreated)
 
@@ -415,6 +428,7 @@ class Flip(unittest.TestCase):
             render_all(on), self.applied(off), service_names(on), compose_digests(on)
         )
         self.assertIn(SEARXNG_SERVICE_NAME, recreated)
+        self.assertIn(CaddyService.name, recreated)
         self.assertIn("prometheus", recreated)
         self.assertIn("open-webui", recreated)
 

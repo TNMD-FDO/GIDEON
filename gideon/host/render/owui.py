@@ -34,11 +34,7 @@ from gideon.host.render.qdrant import (
     QDRANT_SERVICE_NAME,
     qdrant_rest_url,
 )
-from gideon.host.render.searxng import (
-    SEARXNG_SERVICE_NAME,
-    search_enabled,
-    searxng_query_url,
-)
+from gideon.host.render.searxng import search_enabled, searxng_query_url
 from gideon.host.render.yamlout import dump
 from gideon.host.site import group_name
 
@@ -598,7 +594,7 @@ def owui_environment(
                 # opens.
                 "ENABLE_WEB_SEARCH": "true",
                 "WEB_SEARCH_ENGINE": "searxng",
-                # The frontend client builds its own query string.
+                # The frontend adds its query string to the Caddy hop's URL.
                 "SEARXNG_QUERY_URL": searxng_query_url(),
                 # Return three results per query.
                 "WEB_SEARCH_RESULT_COUNT": str(WEB_SEARCH_RESULT_COUNT),
@@ -700,13 +696,11 @@ def owui_environment(
         )
     environment.update(_permission_environment(permission_tree(inputs)))
     if inputs.site.egress_proxy:
-        # The frontend's HTTP client reads the proxy variables unconditionally,
-        # so the service's name keeps the connection on the Compose network.
+        # The frontend's HTTP client reads the proxy variables unconditionally.
+        # Including caddy keeps the search hop on the Compose network.
         no_proxy = f"{NO_PROXY_LOCAL},caddy,postgres,open-webui"
         if connected:
             no_proxy += f",{API_SERVICE_NAME}"
-        if searching:
-            no_proxy += f",{SEARXNG_SERVICE_NAME}"
         if store:
             no_proxy += f",{QDRANT_SERVICE_NAME}"
         environment["NO_PROXY"] = no_proxy
