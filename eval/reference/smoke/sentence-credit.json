@@ -1,0 +1,18 @@
+{
+  "cases": {
+    "sentence-credit/ask-01": "pass",
+    "sentence-credit/release-01": "pass"
+  },
+  "corpus_lockfile": "corpus-2026-10-21",
+  "eval_set_version": "eval-v1",
+  "format": 2,
+  "generation_id": "caselaw__corpus-2026-10-21__qwen3-embedding-8b-1024-bf16__sample",
+  "hardware_profile": "2x96v-256d",
+  "list": "sentence-credit",
+  "product_version": "0.4.27",
+  "repeats": 1,
+  "set_digest": "8cfe40cfe3ae60b66d1ea006329c6dfae6b73df6ffe1b9def33f5aa08808e8b3",
+  "slice": "smoke",
+  "tag": "v0.4.27",
+  "verdict": "pass"
+}

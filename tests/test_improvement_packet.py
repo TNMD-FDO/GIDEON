@@ -248,9 +248,10 @@ class LegalBuckets(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(packet.bucket_for(_turn(stored, model_id=LEGAL_PIPE_ID)), ("answered", None))
                     self.assertEqual(text in stored, cue == "thin_support" or look == "cards")
 
+        # The borrowed case never runs, so its own cleanups cannot restore the environment it clears.
+        self.enterContext(patch.dict(os.environ))
         calls = test_legal_pipe.Calls()
         calls.setUp()
-        self.addCleanup(calls.doCleanups)
         corpus = SimpleNamespace(court_names=("Fictitious Circuit",), case_law_date="2023-11-14")
         search = notice.searched_sentence(corpus.court_names, corpus.case_law_date)
         for name, text in (
