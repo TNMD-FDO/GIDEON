@@ -4,7 +4,7 @@ inputs:
   site_sha256: "3032cbc05ff6133992600e2f7b9f12e8488f068b2a747e88a45159753d250cb1"
   host_lock_sha256: "99baf749923f5eaa8253f40a5435ff6ed66e9a4a43e828d65c6b9571c15ce24f"
   models_lock_sha256: "9579dcddec1e1d0755c7e921a7ee1aea8aa0f4713b996df25fbfb0e68c4f73d8"
-  egress_sha256: "e22abee0f29547aedd38bb2ca9ca9f0d2cd3dc4b28c9d6df72ae4fad53d0d3af"
+  egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
   source_digests:
@@ -119,7 +119,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "cafa02e469c1d0050b6dc21096d068d98a8bb172c52802f87f0b9d5fcb796919"
+    sha256: "ccc061a1915ef995a11c16de26c5e582e484a1ed8815e6487000326d87c6bf30"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":

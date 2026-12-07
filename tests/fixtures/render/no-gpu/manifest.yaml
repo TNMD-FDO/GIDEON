@@ -4,7 +4,7 @@ inputs:
   site_sha256: "13541215f4769fd486db56ad34afeb167fd60cce1af8b9b058a28413cfa396a2"
   host_lock_sha256: "99baf749923f5eaa8253f40a5435ff6ed66e9a4a43e828d65c6b9571c15ce24f"
   models_lock_sha256: "9579dcddec1e1d0755c7e921a7ee1aea8aa0f4713b996df25fbfb0e68c4f73d8"
-  egress_sha256: "e22abee0f29547aedd38bb2ca9ca9f0d2cd3dc4b28c9d6df72ae4fad53d0d3af"
+  egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
   source_digests:

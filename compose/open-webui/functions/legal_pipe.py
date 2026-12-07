@@ -525,6 +525,15 @@ def _card_names(passages: Mapping[int, _Passage]) -> dict[_SourceKey, str]:
     return {key: first[key].name if counts[name] > 1 else name for key, name in names.items()}
 
 
+def _shown_names(
+    spans: list[_CheckedSpan], passages: Mapping[int, _Passage], names: Mapping[_SourceKey, str],
+) -> dict[_SourceKey, str]:
+    # A stored header counts only the sources the answer shows, so its pill is one a card or table row carries;
+    # a source left uncited keeps its streamed name for the alert text that never shows.
+    cited = sorted({citation.passage for span in spans if span.shown == "sentence" for citation in span.citations})
+    return {**names, **_card_names({number: passages[number] for number in cited})}
+
+
 def _source_card(subject: str, body: str) -> str:
     subject = _LINE_BREAK.sub(" ", subject).replace('"', "'")
     subject = re.sub(r"\{(?=\{)", "{ ", subject)
@@ -742,6 +751,7 @@ def _cards_answer(
     if end in ("abstained", "unverified") or (end == "complete" and not saw_generate):
         return _alert(_NOTE, text.strip(), parts.get("reach", ""))
 
+    names = _shown_names(spans, passages, names)
     body, _ = _cards_body(text, spans, passages, names)
     closing = (
         _alert(_CAUTION, parts["refusal"]) if "refusal" in parts else _alert(_WARNING, parts.get("cut_short", ""))

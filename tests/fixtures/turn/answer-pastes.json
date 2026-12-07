@@ -19,6 +19,16 @@
       "plain": "The western fictitious entry names the gate Fictitious western folio (overruled in part — see Fictitious Grove) [1]. The eastern fictitious entry names the pier Fictitious eastern folio (negative cite: Fictitious Orchard — check) [2]. Both fictitious entries list a bell Fictitious Twin [1]; Fictitious Twin [2]. The fictitious majority mentions the dock Fictitious ruling folio [3]. The fictitious dissent describes the ferry Fictitious dissent folio [4]."
     }
   },
+  "shown-names": {
+    "cards": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Fictitious Harbor.</b> The fictitious harbor log names the quay.[1]</p><p><b>Warning:</b> Fictitious Harbor: treatment signal (negative cite: Fictitious Orchard — check).</p><p><b>Fictitious Beacon [3].</b> The western fictitious beacon log names the lamp.[3]</p><p><b>Fictitious Beacon [5].</b> The eastern fictitious beacon log names the bell.[5]</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[1]</td><td>Fictitious Harbor</td><td>Published</td></tr><tr><td>[3]</td><td>Fictitious western beacon folio</td><td>Published</td></tr><tr><td>[5]</td><td>Fictitious eastern beacon folio</td><td>Published</td></tr></tbody></table></div>",
+      "plain": "Fictitious Harbor. The fictitious harbor log names the quay.[1]\n\nWarning:\n    Fictitious Harbor: treatment signal (negative cite: Fictitious Orchard — check).\n\nFictitious Beacon [3]. The western fictitious beacon log names the lamp.[3]\n\nFictitious Beacon [5]. The eastern fictitious beacon log names the bell.[5]\n\nSources\n[1] Fictitious Harbor. Published.\n[3] Fictitious western beacon folio. Published.\n[5] Fictitious eastern beacon folio. Published."
+    },
+    "inline": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious harbor log names the quay Fictitious Harbor [1]. The western fictitious beacon log names the lamp Fictitious western beacon folio [3]. The eastern fictitious beacon log names the bell Fictitious Beacon [5].</p></div>",
+      "plain": "The fictitious harbor log names the quay Fictitious Harbor [1]. The western fictitious beacon log names the lamp Fictitious western beacon folio [3]. The eastern fictitious beacon log names the bell Fictitious Beacon [5]."
+    }
+  },
   "thin": {
     "cards": {
       "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Warning:</b> The fictitious search found little support.</p><p><b>Fictitious Lantern.</b> The fictitious record lists a departure.[1]</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[1]</td><td>Fictitious Lantern, folio 3</td><td>Published</td></tr></tbody></table><p><b>Note:</b> The fictitious search covered the pier logs.</p><p><b>Important:</b> The fictitious records describe the dock only.</p></div>",

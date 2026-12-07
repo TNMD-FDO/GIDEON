@@ -9,6 +9,7 @@ from gideon.host.egress import (
     render_errors,
     validate_egress_allowlist,
 )
+from gideon.host.steps import docker as docker_step
 
 ARTIFACT = Path("config/egress.yaml")
 
@@ -70,6 +71,27 @@ class CommittedArtifact(unittest.TestCase):
         self.assertIn("production.cloudfront.docker.com", hosts)
         self.assertIn("cloud-images.ubuntu.com", hosts)
         self.assertIn("objects.githubusercontent.com", hosts)
+
+    def test_ubuntu_probes_read_the_pinned_suite_index(self) -> None:
+        """Canonical's mirrors answer 403 to a directory, 200 to a suite index."""
+
+        result = load_egress_allowlist(ARTIFACT)
+        assert result.allowlist is not None
+        group = result.allowlist.group("host-provisioning")
+        assert group is not None
+        entries = {entry.host: entry for entry in group.hosts}
+        self.assertEqual(
+            (
+                entries["archive.ubuntu.com"].probe_url,
+                entries["security.ubuntu.com"].probe_url,
+            ),
+            (
+                f"https://archive.ubuntu.com/ubuntu/dists/{docker_step._SUITE}/InRelease",
+                f"https://security.ubuntu.com/ubuntu/dists/{docker_step._SUITE}-security/InRelease",
+            ),
+        )
+        self.assertEqual(entries["archive.ubuntu.com"].expect, ())
+        self.assertEqual(entries["security.ubuntu.com"].expect, ())
 
     def test_image_build_group_holds_the_build_hosts(self) -> None:
         """The hosts used for packages and the OpenSearch plugin zip."""

@@ -7,10 +7,14 @@ version: 8
 
 groups:
   host-provisioning:
+    # Canonical's mirrors answer 403 to every directory, the archive root and
+    # dists/ alike (live-verified 2026-12-07), so each probe reads the suite
+    # index apt itself fetches, which answers 200. The suite is the pinned
+    # release's codename, the Docker step's, and moves with host.lock's os_lts.
     - host: archive.ubuntu.com
-      probe_url: https://archive.ubuntu.com/ubuntu/
+      probe_url: https://archive.ubuntu.com/ubuntu/dists/resolute/InRelease
     - host: security.ubuntu.com
-      probe_url: https://security.ubuntu.com/ubuntu/
+      probe_url: https://security.ubuntu.com/ubuntu/dists/resolute-security/InRelease
     - host: developer.download.nvidia.com
       probe_url: https://developer.download.nvidia.com/compute/cuda/repos/
     - host: download.docker.com

@@ -1179,6 +1179,247 @@
       "history": "Fictitious Twin [1]. The western fictitious entry names the gate.[1]\n\nFictitious Twin [2]. The eastern fictitious entry names the pier.[2]\n\nFictitious Twin [1]; Fictitious Twin [2]. Both fictitious entries list a bell.[1] [2]\n\nFictitious Marker [3]. The fictitious majority mentions the dock.[3]\n\nFictitious Marker [4]. The fictitious dissent describes the ferry.[4]\n"
     }
   },
+  "shown-names": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-harbor-chunk-1",
+        "pool_rank": 1,
+        "name": "Fictitious Harbor [1]",
+        "citation": "Fictitious harbor folio (negative cite: Fictitious Orchard — check) [1]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": "caution",
+        "risk_parenthetical": "(negative cite: Fictitious Orchard — check)",
+        "badges": [],
+        "bare_citation": "",
+        "payload": {
+          "doc_id": "fictitious-harbor",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-harbor-chunk-2",
+        "pool_rank": 2,
+        "name": "Fictitious Harbor [2]",
+        "citation": "Fictitious harbor bench folio (negative cite: Fictitious Orchard — check) [2]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": "caution",
+        "risk_parenthetical": "(negative cite: Fictitious Orchard — check)",
+        "badges": [],
+        "bare_citation": "Fictitious harbor bench folio",
+        "payload": {
+          "doc_id": "fictitious-harbor",
+          "section_type": "per_curiam"
+        }
+      },
+      {
+        "number": 3,
+        "chunk_id": "fictitious-beacon-west-chunk-3",
+        "pool_rank": 3,
+        "name": "Fictitious Beacon [3]",
+        "citation": "Fictitious western beacon folio [3]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious western beacon folio",
+        "payload": {
+          "doc_id": "fictitious-beacon-west",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 4,
+        "chunk_id": "fictitious-beacon-east-chunk-4",
+        "pool_rank": 4,
+        "name": "Fictitious Beacon [4]",
+        "citation": "Fictitious eastern beacon folio [4]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious eastern beacon folio",
+        "payload": {
+          "doc_id": "fictitious-beacon-east",
+          "section_type": "majority"
+        }
+      },
+      {
+        "number": 5,
+        "chunk_id": "fictitious-beacon-east-chunk-5",
+        "pool_rank": 5,
+        "name": "Fictitious Beacon [5]",
+        "citation": "Fictitious eastern beacon folio [5]",
+        "document": "Fictitious material from the dock record.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious eastern beacon folio",
+        "payload": {
+          "doc_id": "fictitious-beacon-east",
+          "section_type": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious harbor log names the quay.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 41,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 40,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Harbor [1]",
+                "form": "short",
+                "bare_text": "",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The western fictitious beacon log names the lamp. The eastern fictitious beacon log names the bell.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 50,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 49,
+                "passage": 3,
+                "before": " ",
+                "text": "Fictitious western beacon folio [3]",
+                "form": "full",
+                "bare_text": "Fictitious western beacon folio",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 51,
+            "end": 100,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 99,
+                "passage": 5,
+                "before": " ",
+                "text": "Fictitious Beacon [5]",
+                "form": "short",
+                "bare_text": "Fictitious eastern beacon folio",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious harbor log names the quay. The western fictitious beacon log names the lamp. The eastern fictitious beacon log names the bell.",
+      "end": "complete",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 41,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 40,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Harbor [1]",
+              "form": "short",
+              "bare_text": "",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 42,
+          "end": 91,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 90,
+              "passage": 3,
+              "before": " ",
+              "text": "Fictitious western beacon folio [3]",
+              "form": "full",
+              "bare_text": "Fictitious western beacon folio",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 92,
+          "end": 141,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 140,
+              "passage": 5,
+              "before": " ",
+              "text": "Fictitious Beacon [5]",
+              "form": "short",
+              "bare_text": "Fictitious eastern beacon folio",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious harbor log names the quay Fictitious Harbor [1].",
+        " The western fictitious beacon log names the lamp Fictitious western beacon folio [3]. The eastern fictitious beacon log names the bell Fictitious Beacon [5]."
+      ],
+      "stored": "The fictitious harbor log names the quay Fictitious Harbor [1]. The western fictitious beacon log names the lamp Fictitious western beacon folio [3]. The eastern fictitious beacon log names the bell Fictitious Beacon [5].",
+      "history": "The fictitious harbor log names the quay Fictitious Harbor [1]. The western fictitious beacon log names the lamp Fictitious western beacon folio [3]. The eastern fictitious beacon log names the bell Fictitious Beacon [5]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Harbor [1]\"}\nThe fictitious harbor log names the quay.[1]\n:::\n\n> [!WARNING]\n> Fictitious Harbor [1]: treatment signal (negative cite: Fictitious Orchard — check).",
+        "\n\n:::source{subject=\"Fictitious Beacon [3]\"}\nThe western fictitious beacon log names the lamp.[3]\n:::\n\n:::source{subject=\"Fictitious Beacon [4]\"}\nThe eastern fictitious beacon log names the bell.[5]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Harbor\"}\nThe fictitious harbor log names the quay.[1]\n:::\n\n> [!WARNING]\n> Fictitious Harbor: treatment signal (negative cite: Fictitious Orchard — check).\n\n:::source{subject=\"Fictitious Beacon [3]\"}\nThe western fictitious beacon log names the lamp.[3]\n:::\n\n:::source{subject=\"Fictitious Beacon [5]\"}\nThe eastern fictitious beacon log names the bell.[5]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Harbor | Published |\n| [3] | Fictitious western beacon folio | Published |\n| [5] | Fictitious eastern beacon folio | Published |",
+      "history": "Fictitious Harbor. The fictitious harbor log names the quay.[1]\n\nFictitious Beacon [3]. The western fictitious beacon log names the lamp.[3]\n\nFictitious Beacon [5]. The eastern fictitious beacon log names the bell.[5]\n"
+    }
+  },
   "thin": {
     "generate": true,
     "passages": [
