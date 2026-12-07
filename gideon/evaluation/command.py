@@ -798,7 +798,9 @@ def _decision_gate(
     return gate_verdict
 
 
-def _git_fix(checkout: str) -> str:
+def git_fix(checkout: str) -> str:
+    """Show how to read git provenance as the checkout owner."""
+
     return (
         f"Run git -c safe.directory={checkout} -C {checkout} rev-parse HEAD and "
         f"git -c safe.directory={checkout} -C {checkout} status --porcelain as the checkout owner, then retry."
@@ -819,7 +821,7 @@ def git_argv(checkout: PathLike, *arguments: str) -> list[str]:
     ]
 
 
-def _provenance(
+def provenance(
     io: Host, checkout: Path
 ) -> tuple[tuple[str | None, bool | None] | None, str | None]:
     """Read commit and dirty state, or return a record-stage refusal."""
@@ -830,16 +832,16 @@ def _provenance(
             return (None, None), None
         commit = io.run(git_argv(checkout, "rev-parse", "HEAD"))
     except (OSError, subprocess.SubprocessError):
-        return None, _git_fix(checkout_text)
+        return None, git_fix(checkout_text)
     if commit.returncode != 0 or not commit.stdout.strip():
-        return None, _git_fix(checkout_text)
+        return None, git_fix(checkout_text)
 
     try:
         status = io.run(git_argv(checkout, "status", "--porcelain"))
     except (OSError, subprocess.SubprocessError):
-        return None, _git_fix(checkout_text)
+        return None, git_fix(checkout_text)
     if status.returncode != 0:
-        return None, _git_fix(checkout_text)
+        return None, git_fix(checkout_text)
     return (commit.stdout.strip(), bool(status.stdout.splitlines())), None
 
 
@@ -1387,11 +1389,11 @@ def _on_box_record_facts(
 
     if request.supplied_set:
         return None
-    resolved_provenance, provenance_fix = _provenance(seams.host, seams.checkout)
+    resolved_provenance, provenance_fix = provenance(seams.host, seams.checkout)
     if resolved_provenance is None:
         return StageResult(
             "preconditions", False, "git provenance could not be read",
-            provenance_fix or _git_fix(str(seams.checkout)),
+            provenance_fix or git_fix(str(seams.checkout)),
         )
     probe_problem = record.probe(seams.host, seams.rendered_dir)
     if probe_problem is not None:

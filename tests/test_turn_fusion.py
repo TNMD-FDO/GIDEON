@@ -3,6 +3,7 @@
 import unittest
 from dataclasses import replace
 
+from gideon.turn.config import OverrideRefusal, effective_config
 from gideon.turn.fusion import LegHit, PinnedHit, fuse
 from gideon.turn.tier import Jurisdiction, authority_tier
 
@@ -25,6 +26,36 @@ def tier_for(hit: LegHit) -> str:
 
 
 class Fusion(unittest.TestCase):
+    def test_release_pool_keeps_all_pins_at_the_object_cap_and_all_controlling_seats(self) -> None:
+        config = effective_config(reranker=True)
+        assert not isinstance(config, OverrideRefusal)
+        cap = config["exact_object_cap"]
+        reservation = config["reservations.exact_object"]
+        controlling_reservation = config["reservations.controlling"]
+        pins = [
+            PinnedHit(LegHit(
+                f"fixture-pin-{index}-{rank}", rank, f"fixture-pin-cluster-{index}-{rank}", False,
+                "fixture-other", "published",
+            ), index)
+            for index in range(cap) for rank in range(1, reservation + 1)
+        ]
+        controlling = [
+            LegHit(f"fixture-controlling-{rank}", rank, f"fixture-controlling-cluster-{rank}", False,
+                   "fixture-scotus", "published")
+            for rank in range(1, controlling_reservation + 1)
+        ]
+
+        result = fuse(
+            {}, tier_for=tier_for, rrf_k=config["rrf.k"], boilerplate_weight=config["boilerplate_weight"],
+            collapse=config["collapse"] == "on", pool_cap=config["pool_cap"], pins=pins, reservation=reservation,
+            controlling_hits=controlling, controlling_reservation=controlling_reservation,
+        )
+
+        self.assertLessEqual(cap * reservation + controlling_reservation, config["pool_cap"])
+        self.assertEqual(result.counts["pinned"], len(pins))
+        self.assertEqual(result.counts["reserved"], len(controlling))
+        self.assertEqual(result.counts["cut"], 0)
+
     def test_equal_voice_and_one_entry_for_a_chunk_returned_by_both_legs(self) -> None:
         shared = LegHit("fixture-shared", 2, "fixture-shared-cluster", False, "fixture-scotus", "published")
         result = fuse({

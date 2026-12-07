@@ -1,6 +1,7 @@
 """Fixed turn notices and their no-green-state assertion."""
 
 import ast
+import re
 import sys
 import unittest
 from itertools import product
@@ -12,6 +13,24 @@ from test_host_import_boundary import absolute_targets
 from gideon.turn import notice
 from gideon.turn.hold import CHECKS
 from gideon.turn.scope import SearchedCorpus
+
+OVERFLOW_FORMS = tuple(
+    (notice.OverflowCounts(searched, skipped, unseated), past_cap, left_out)
+    for (searched, skipped, past_cap), (unseated, left_out) in product(
+        (
+            (0, 0, ""), (5, 0, ""),
+            (1, 1, "Legal searched for the first reference in your question by name and not the one after it."),
+            (1, 2, "Legal searched for the first reference in your question by name and not the 2 after it."),
+            (5, 1, "Legal searched for the first 5 different references in your question by name and not the one after them."),
+            (5, 2, "Legal searched for the first 5 different references in your question by name and not the 2 after them."),
+        ), (
+            (0, ""),
+            (1, "Legal found passages for one reference in your question that were too long to include."),
+            (2, "Legal found passages for 2 references in your question that were too long to include."),
+        ),
+    )
+    if unseated <= searched
+)
 
 
 def assert_no_green_state(case: unittest.TestCase, text: str) -> None:
@@ -70,25 +89,25 @@ class TurnNotice(unittest.TestCase):
             ("scope", " Not finding a holding here is not evidence that none exists."),
             ("every_instance", " A case missing from this answer is not evidence that no such case exists."),
         )
-        for (courts, searched), checked, support_level, (choice, sentence) in product(
-            searched_forms, (False, True), ("ok", "thin"), choices,
+        for (courts, searched), checked, support_level, (choice, sentence), (overflow, past_cap, unseated) in product(
+            searched_forms, (False, True), ("ok", "thin"), choices, OVERFLOW_FORMS,
         ):
-            with self.subTest(courts=courts, checked=checked, support_level=support_level, choice=choice):
-                reach = f"{searched} {bounded}{sentence}" if searched else bounded + sentence
-                paragraphs = (reach, footer) if checked else (searched,)
+            with self.subTest(courts=courts, checked=checked, support_level=support_level, choice=choice, overflow=overflow):
+                reach = " ".join(filter(None, (searched, past_cap, unseated, bounded + sentence if checked else "")))
+                paragraphs = (reach, footer) if checked else (reach,)
                 if checked and support_level == "thin":
                     paragraphs = (thin, *paragraphs)
                 text = notice.closing_block(
                     SearchedCorpus(courts, "2099-09-07"), labels,
-                    checked_text=checked, support_level=support_level, closing_sentence=choice,
+                    checked_text=checked, support_level=support_level, closing_sentence=choice, overflow=overflow,
                 )
                 self.assertEqual(text, "\n\n".join(paragraphs))
                 self._assert_notice_constraints(text)
                 parts = notice.closing_parts(
                     SearchedCorpus(courts, "2099-09-07"), labels,
-                    checked_text=checked, support_level=support_level, closing_sentence=choice,
+                    checked_text=checked, support_level=support_level, closing_sentence=choice, overflow=overflow,
                 )
-                kinds = ("reach", "footer") if checked else ("reach",) if searched else ()
+                kinds = ("reach", "footer") if checked else ("reach",) if reach else ()
                 if checked and support_level == "thin":
                     kinds = ("thin_support", *kinds)
                 self.assertEqual(tuple(part.kind for part in parts), kinds)
@@ -96,11 +115,24 @@ class TurnNotice(unittest.TestCase):
                 for part in parts:
                     self.assertEqual(part.counts, ())
                     self.assertNotIn(part.text, repr(part))
+                    if part.kind == "reach":
+                        self.assertIsNotNone(re.fullmatch(notice.REACH_PATTERN, part.text))
                 refusal = "Fictitious refusal."
                 self.assertEqual(notice.closing_parts(
                     SearchedCorpus(courts, "2099-09-07"), labels, checked_text=checked, support_level=support_level,
-                    closing_sentence=choice, refusal=refusal,
+                    closing_sentence=choice, refusal=refusal, overflow=overflow,
                 ), (notice.ClosingPart("refusal", refusal), *parts))
+
+    def test_reach_pattern_refuses_invalid_counts_wording_and_sentence_order(self) -> None:
+        _, past_cap, unseated = next(form for form in OVERFLOW_FORMS if form[0] == notice.OverflowCounts(5, 2, 2))
+        for text in (
+            "", f"Fictitious prefix. {past_cap}", f"{past_cap} Fictitious suffix.", f"{unseated} {past_cap}",
+            f"{past_cap}\n{unseated}", f"{past_cap} {past_cap}", f"{past_cap} {notice.EXISTENCE_SCOPE}",
+            past_cap.replace("after them", "after it"), past_cap.replace("the 2", "the 1"),
+            past_cap.replace("first 5", "first 01"), unseated.replace("2 references", "1 references"),
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(re.fullmatch(notice.REACH_PATTERN, text))
 
     def test_abstention_and_empty_result_paragraphs_with_and_without_searched_courts(self) -> None:
         names = ("Northern Court of Example", "Southern Court of Example")
@@ -117,12 +149,13 @@ class TurnNotice(unittest.TestCase):
                 "Not finding a holding here is not evidence that none exists.",
             ),
         ):
-            for courts, search_paragraphs in ((names, (searched,)), ((), ())):
-                for named, warnings in (((), ()), (outside, outside_paragraphs)):
-                    with self.subTest(render=render.__name__, courts=courts, named=named):
-                        text = render(SearchedCorpus(courts, "2099-09-07"), named)
-                        self.assertEqual(text, "\n\n".join((opening, *search_paragraphs, *warnings, closing)))
-                        self._assert_notice_constraints(text)
+            for (courts, search), (named, warnings), (overflow, past_cap, _) in product(
+                ((names, searched), ((), "")), (((), ()), (outside, outside_paragraphs)), OVERFLOW_FORMS,
+            ):
+                with self.subTest(render=render.__name__, courts=courts, named=named, overflow=overflow):
+                    text = render(SearchedCorpus(courts, "2099-09-07"), named, overflow=overflow)
+                    self.assertEqual(text, "\n\n".join(filter(None, (opening, search, *warnings, past_cap, closing))))
+                    self._assert_notice_constraints(text)
 
     def test_every_gate_failure_maps_to_a_removal_reason(self) -> None:
         expected: dict[str, str | dict[str, str]] = {

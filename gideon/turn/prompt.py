@@ -175,6 +175,13 @@ _OBJECT_STATUS: Final[Mapping[str, str]] = MappingProxyType({
 })
 _CITING_PASSAGE_LINE: Final = " At least one passage in the evidence cites it."
 _OUT_OF_CORPUS_COURT_LINE: Final = "The court you named, {name}, is outside GIDEON's corpus."
+_UNSEARCHED_OBJECT_LINE: Final = (
+    "The {label} identified as object {number} in the question was not searched for by name, "
+    "because the question names more references than Legal searches for by name."
+)
+_UNSEATED_OBJECT_LINE: Final = (
+    "Passages were found for the {label} identified as object {number} in the question, but none fit in the evidence."
+)
 _STATED_SCOPE_LINE: Final = "The courts named in the question were {named}. {search}"
 _SEARCHED_COURTS_LINE: Final = "The courts searched within that scope were {searched}."
 _NO_NAMED_COURTS_LINE: Final = "No named court is in GIDEON's corpus."
@@ -196,11 +203,17 @@ class EvidenceHit:
 
 
 @dataclass(frozen=True, slots=True)
-class OutOfCorpusObject:
-    """An unresolved object indexed by its position in the question's objects."""
+class ObjectReference:
+    """An object identified by type and its position among the question's objects."""
 
     index: int
     object_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class OutOfCorpusObject(ObjectReference):
+    """An unresolved object and whether evidence cites it."""
+
     resolved: str
     has_citing_passage: bool
 
@@ -215,13 +228,15 @@ class OutOfCorpusCourt:
 
 @dataclass(frozen=True, slots=True)
 class PromptProvenance:
-    """The searched snapshots, filters, and unresolved references for the prompt."""
+    """The searched snapshots, filters, and reference outcomes for the prompt."""
 
     lockfiles: Sequence[str]
     plan_mode: str
     filter_lines: Sequence[str] = field(default=(), repr=False)
     out_of_corpus_objects: Sequence[OutOfCorpusObject] = ()
     out_of_corpus_courts: Sequence[OutOfCorpusCourt] = ()
+    unsearched_objects: Sequence[ObjectReference] = ()
+    unseated_objects: Sequence[ObjectReference] = ()
 
 
 def stated_scope_line(named_courts: Sequence[str], searched_courts: Sequence[str]) -> str:
@@ -259,6 +274,13 @@ def _evidence_block(hits: Sequence[EvidenceHit]) -> str:
     return "\n\n".join(("Evidence", *blocks)) if blocks else ""
 
 
+def _object_label(entry: ObjectReference, kind: str) -> str:
+    label = OBJECT_LABELS.get(entry.object_type)
+    if label is None:
+        raise ValueError(f"unsupported {kind} object type at index {entry.index}")
+    return label
+
+
 def _provenance_block(provenance: PromptProvenance) -> str:
     plan_line = _PLAN_LINES.get(provenance.plan_mode)
     if plan_line is None:
@@ -270,9 +292,7 @@ def _provenance_block(provenance: PromptProvenance) -> str:
         *provenance.filter_lines,
     ]
     for entry in provenance.out_of_corpus_objects:
-        label = OBJECT_LABELS.get(entry.object_type)
-        if label is None:
-            raise ValueError(f"unsupported out-of-corpus object type at index {entry.index}")
+        label = _object_label(entry, "out-of-corpus")
         status = _OBJECT_STATUS.get(entry.resolved)
         if status is None:
             raise ValueError(f"unsupported resolved word at object index {entry.index}")
@@ -281,6 +301,11 @@ def _provenance_block(provenance: PromptProvenance) -> str:
             line += _CITING_PASSAGE_LINE
         lines.append(line)
     lines.extend(_OUT_OF_CORPUS_COURT_LINE.format(name=court.name) for court in provenance.out_of_corpus_courts)
+    for entries, kind, template in (
+        (provenance.unsearched_objects, "unsearched", _UNSEARCHED_OBJECT_LINE),
+        (provenance.unseated_objects, "unseated", _UNSEATED_OBJECT_LINE),
+    ):
+        lines.extend(template.format(label=_object_label(entry, kind), number=entry.index + 1) for entry in entries)
     return "\n".join(lines)
 
 

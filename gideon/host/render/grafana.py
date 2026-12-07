@@ -61,6 +61,9 @@ API_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/api-probe-rule.yaml.tm
 TURN_RULES_TEMPLATE: Final = "grafana/provisioning/alerting/turn-rules.yaml.tmpl"
 NIGHTLY_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/nightly-run-rules.yaml.tmpl"
 ARCHIVE_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/archive-push-rule.yaml.tmpl"
+UPSTREAM_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/upstream-watch-rule.yaml.tmpl"
+UPSTREAM_DELETE_TEMPLATE: Final = "grafana/provisioning/alerting/upstream-watch-delete.yaml.tmpl"
+UPSTREAM_RULE_UID: Final = "gideon-upstream-watch-notice"
 CONFLICTS_WALL_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/conflicts-wall-rule.yaml.tmpl"
 # The local break-glass administrator; the password is the generated
 # print-once secret `grafana_admin_password`.
@@ -354,6 +357,8 @@ class GrafanaRulesArtifact(Artifact):
         TURN_RULES_TEMPLATE,
         NIGHTLY_RULE_TEMPLATE,
         ARCHIVE_RULE_TEMPLATE,
+        UPSTREAM_RULE_TEMPLATE,
+        UPSTREAM_DELETE_TEMPLATE,
         CONFLICTS_WALL_RULE_TEMPLATE,
         PROFILE_FLOOR_RULE_TEMPLATE,
     )
@@ -367,6 +372,8 @@ class GrafanaRulesArtifact(Artifact):
         # The nightly run's rules render where its unit does, on a GPU host,
         # each query enumerating the unit's suites so one that never ran
         # still has a series.
+        # The upstream rule belongs to the build box. Other hosts delete it
+        # explicitly because file provisioning retains omitted rules.
         # The incident rule renders where gideon-api does since only its turns write the rows.
         # Target down's exclusion of the engine job is one text on every host,
         # inert where no engine job exists.
@@ -461,6 +468,14 @@ class GrafanaRulesArtifact(Artifact):
             if inputs.build_box
             else ""
         )
+        upstream_rules = (
+            substitute_template(
+                inputs, UPSTREAM_RULE_TEMPLATE,
+                {"upstream_uid": UPSTREAM_RULE_UID, "upstream_notice_days": UPSTREAM_NOTICE_DAYS},
+            ).removesuffix("\n")
+            if inputs.build_box
+            else ""
+        )
         incident_rules = (
             substitute_template(
                 inputs,
@@ -474,7 +489,7 @@ class GrafanaRulesArtifact(Artifact):
             if api_enabled(inputs.no_gpu)
             else ""
         )
-        return substitute_template(
+        rules = substitute_template(
             inputs,
             RULES_TEMPLATE,
             {
@@ -489,14 +504,19 @@ class GrafanaRulesArtifact(Artifact):
                 "turn_rules": turn_rules,
                 "gpu_rules": engine_rule + driver_rule + profile_rules,
                 "host_unit_rules": host_unit_rule,
+                "upstream_rules": upstream_rules,
                 "nightly_rules": nightly_rules,
                 "archive_rules": archive_rules,
                 "incident_rules": incident_rules,
                 "engine_job": ENGINE_JOB_NAME,
                 "opensearch_job": OPENSEARCH_JOB_NAME,
-                "upstream_notice_days": UPSTREAM_NOTICE_DAYS,
             },
         )
+        if not inputs.build_box:
+            rules += substitute_template(
+                inputs, UPSTREAM_DELETE_TEMPLATE, {"upstream_uid": UPSTREAM_RULE_UID},
+            )
+        return rules
 
 
 class GrafanaOverviewArtifact(Artifact):

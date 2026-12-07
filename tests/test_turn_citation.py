@@ -67,7 +67,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 8)
+        self.assertEqual(citation.CITATION_FORMAT, 9)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -357,6 +357,7 @@ class SourceParty(unittest.TestCase):
     def test_reading_words_are_closed_and_reachable(self) -> None:
         unlisted_name = "Fictitious Lantern"
         cases = {
+            "company named for a person": ("Eli Lilly", False, None),
             "proceeding": ("In re Beacon", False, None),
             "ampersand": ("Beacon & Lantern", False, None),
             "alias": ("Beacon Works a/k/a Lantern Works", False, None),
@@ -481,7 +482,6 @@ class SourceParty(unittest.TestCase):
             ("possible first family name", "Palma Lantern"),
             ("no observed change", "Belkis Beacon"),
             ("dropped on its sample", "Chuck Lantern"),
-            ("opens a company named for a person", "Eli Lantern"),
         ):
             with self.subTest(example=example, party=party):
                 self.assertEqual(citation.read_party(party, False), (party, "no given name"))
@@ -508,9 +508,9 @@ class SourceParty(unittest.TestCase):
         self.assertEqual(citation.render_risk(risk), "(reversed — see Williams)")
 
     def test_private_caption_keeps_the_organization_whole(self) -> None:
-        for party in ("Olive Garden", "Eli Lilly"):
+        for party, reason in (("Olive Garden", "no given name"), ("Eli Lilly", "company named for a person")):
             with self.subTest(party=party):
-                self.assertEqual(citation.read_party(party, False), (party, "no given name"))
+                self.assertEqual(citation.read_party(party, False), (party, reason))
         self.assertEqual(
             citation._read_caption("Norma Jean Harris v. Olive Garden, et al"),
             ("Harris v. Olive Garden, et al", "Harris"),
@@ -519,6 +519,74 @@ class SourceParty(unittest.TestCase):
             citation._read_caption("Doyle et al v. Eli Lilly"),
             ("Doyle et al v. Eli Lilly", "Doyle et al"),
         )
+
+    def test_companies_named_for_people_stay_whole_with_or_without_the_united_states_opposite(self) -> None:
+        for party in ("Eli Lilly", "Merrill Lynch"):
+            for united_states in (False, True):
+                with self.subTest(party=party, united_states=united_states):
+                    self.assertEqual(citation.read_party(party, united_states), (party, "company named for a person"))
+
+    def test_a_united_states_caption_names_the_whole_company_in_its_source_caption_and_alert(self) -> None:
+        case_name = "United States v. Eli Lilly"
+        self.assertEqual(citation.source_party(case_name), "Eli Lilly")
+        self.assertEqual(citation._read_caption(case_name), (case_name, "Eli Lilly"))
+        risk = citation.RiskSignal(
+            state="negative", source="pattern", signal="reversed", qualifier="none",
+            name=case_name, court_form=None, year=None,
+        )
+        self.assertEqual(citation.render_risk(risk), "(reversed — see Eli Lilly)")
+
+    def test_eli_starts_a_persons_name(self) -> None:
+        for united_states in (False, True):
+            with self.subTest(united_states=united_states):
+                self.assertEqual(citation.read_party("Eli Williams", united_states), ("Williams", "reduced"))
+        self.assertEqual(citation.read_party("Eli Lantern", False), ("Lantern", "reduced"))
+        self.assertEqual(
+            citation.read_party("Eli De Paunto, Alias R. E. Lipscomb", False), ("De Paunto", "first named, alias"),
+        )
+
+    def test_ford_parties_without_designators_follow_the_other_party_rules(self) -> None:
+        # The generation names these parties with no designator.
+        for party, shown, reason in (
+            ("Don Hinds Ford", "Ford", "reduced"),
+            ("John Hancox Ford", "Ford", "reduced"),
+            ("Gene Reed Ford Chuck Mims", "Gene Reed Ford Chuck Mims", "long"),
+        ):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (shown, reason))
+
+    def test_listed_company_phrases_keep_the_whole_party(self) -> None:
+        for party in ("Dayton Hudson", "Morgan Stanley Smith Barney", "Midwest Pride IV", "John Wanamaker, NY"):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (party, "company named for a person"))
+
+    def test_parties_with_dropped_company_phrases_still_reduce(self) -> None:
+        for party, shown, reason, drop_reason in (
+            ("John Hancock", "Hancock", "reduced", "a person bears it"),
+            ("Gary Fishback, E.F. Hutton", "Fishback", "first named, comma", "a person is named first"),
+            ("E.F. Hutton", "Hutton", "reduced", "a person is named first"),
+            ("Matthew Bender", "Bender", "reduced", "the caption does not say"),
+            ("Bennie M. Brown", "Brown", "reduced", "an initial and one name"),
+            ("Mary McBride", "McBride", "reduced", "a run cut at an entity word"),
+            ("R. J. Reynolds", "Reynolds", "reduced", "a run cut at an entity word"),
+        ):
+            with self.subTest(party=party, drop_reason=drop_reason):
+                self.assertEqual(citation.read_party(party, False), (shown, reason))
+
+    def test_company_phrases_match_in_capitals_and_with_edge_punctuation(self) -> None:
+        for party in ("ELI LILLY", "Eli Lilly,"):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (party, "company named for a person"))
+
+    def test_company_phrases_take_precedence_over_designators_party_lists_and_proceedings(self) -> None:
+        for party in ("Eli Lilly and Company", "John Beacon, Eli Lilly", "In re Eli Lilly"):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (party, "company named for a person"))
+
+    def test_company_phrases_require_consecutive_whole_words(self) -> None:
+        for party, shown in (("Eli Q. Lilly", "Lilly"), ("Eli Lillyman", "Lillyman")):
+            with self.subTest(party=party):
+                self.assertEqual(citation.read_party(party, False), (shown, "reduced"))
 
     def test_reads_both_nongovernment_parties_of_recorded_captions(self) -> None:
         cases = {

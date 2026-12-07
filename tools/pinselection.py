@@ -81,6 +81,7 @@ EXCLUDED = {
     "test_corpus_cut": "The module reads a pin file as one input of a command test.",
     "test_corpus_install": "The module reads a pin file as one input of a command test.",
     "test_corpus_install_build": "The module reads a pin file as one input of a command test.",
+    "test_evaluation_cross_judge_command": "The module reads a pin file as one input of a command test.",
     "test_evaluation_preparation": "The module reads a pin file as one input of a command test.",
     "test_evaluation_run": "The module reads a pin file as one input of a command test.",
     "test_evaluation_sampling": "The module names a fictitious pin file as one input of the sampling hold.",

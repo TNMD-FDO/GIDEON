@@ -1903,7 +1903,7 @@ class PreparationBoundaries(unittest.TestCase):
             node for node in tree.body
             if isinstance(node, ast.FunctionDef) and node.name == "_record"
         )
-        forbidden = {"load_site", "_provenance", "probe"}
+        forbidden = {"load_site", command.provenance.__name__, "probe"}
         calls = []
         for node in ast.walk(record_function):
             if not isinstance(node, ast.Call):

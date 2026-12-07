@@ -72,6 +72,7 @@ _KINDS: Final[frozenset[str]] = frozenset(
         "candidate",
         "engine-verify",
         "manual",
+        "cross-judge",
     }
 )
 

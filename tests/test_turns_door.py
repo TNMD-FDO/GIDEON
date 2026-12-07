@@ -30,6 +30,7 @@ from gideon.evaluation.turns import run as run_module
 from gideon.evaluation.turns.cases import Case
 from gideon.host import backuplock, models, report, secrets, site
 from gideon.host.render.api import (
+    API_CHAT_HEADER,
     API_SECRET_NAME,
     API_USER_EMAIL_HEADER,
     API_USER_NAME_HEADER,
@@ -1358,7 +1359,22 @@ class ServiceDoor(unittest.TestCase):
 
 
 class DoorBody(unittest.TestCase):
-    """The unfiltered helper can instruct; the service door sends the prompt."""
+    """The service door sends the prompt and optional chat attribution."""
+
+    def test_request_forwards_chat_header_only_when_supplied(self) -> None:
+        host = FakeHost()
+        body = door.completion_body(model=GENERAL_MODEL_ID, prompt="Fictitious question.", instruction=None, stream=False)
+        for chat_id in (None, "fictitious-chat-123"):
+            with self.subTest(chat_id=chat_id):
+                reply = door.request(
+                    host, RENDERED_COMPOSE.parent, url="http://fixture.invalid/completions",
+                    body=body, max_time=1.0, chat_id=chat_id,
+                )
+                self.assertIsNone(reply.problem)
+                headers = door.identity_headers()
+                if chat_id is not None:
+                    headers[API_CHAT_HEADER] = chat_id
+                self.assertEqual(host.exec_inputs[-1], json.dumps({"headers": headers, "body": body}))
 
     def test_instruction_rides_as_the_system_message_and_one_flag_drops_it(self) -> None:
         instructed = door.completion_body(

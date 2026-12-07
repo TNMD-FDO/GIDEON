@@ -8,7 +8,7 @@ from pathlib import Path
 
 from test_host_import_boundary import absolute_targets
 
-from gideon.turn import partynames
+from gideon.turn import citation, partynames
 
 STRIPPED_WORD_LISTS = (
     "CONNECTIVES", "ENTITY_WORDS", "DESIGNATORS", "ROLE_WORDS", "TITLES", "RANKS_AND_OFFICES",
@@ -68,8 +68,19 @@ class PartyNameVocabulary(unittest.TestCase):
         particle_words = {word for particle in partynames.PARTICLES for word in particle}
         self.assertEqual(partynames.GIVEN_NAMES & particle_words, set())
 
-    def test_a_word_that_opens_a_company_named_for_a_person_is_no_given_name(self) -> None:
-        self.assertNotIn("eli", partynames.GIVEN_NAMES)
+    def test_eli_is_a_given_name_and_eli_lilly_is_a_company_phrase(self) -> None:
+        self.assertIn("eli", partynames.GIVEN_NAMES)
+        self.assertIn("eli lilly", partynames.COMPANY_PHRASES)
+
+    def test_company_phrases_hold_two_or_more_folded_words_separated_by_single_spaces(self) -> None:
+        self.assertTrue(partynames.COMPANY_PHRASES)
+        for phrase in partynames.COMPANY_PHRASES:
+            with self.subTest(phrase=phrase):
+                words = phrase.split()
+                self.assertGreaterEqual(len(words), 2)
+                self.assertEqual(phrase, " ".join(words))
+                for word in words:
+                    self.assertEqual(word, citation._fold(word))
 
     def test_words_lifted_from_the_bar_are_on_neither_list(self) -> None:
         for word in ("van", "mitchell"):

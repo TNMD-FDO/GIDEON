@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import builtins
-from collections import Counter
-from collections.abc import Mapping, Sequence, Set
+from collections import Counter, deque
+from collections.abc import Iterator, Mapping, Sequence, Set
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args
+from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, get_args
 
 from gideon.turn.tier import AUTHORITY_TIERS, CONTROLLING_TIERS
 
@@ -77,19 +77,73 @@ def support_exemption(route: PlanIntent | None, final_set: FinalSet) -> SupportE
     return None
 
 
+def emptied_by_scope(final_set: FinalSet) -> FinalSet:
+    """Remove all evidence while retaining the selection's floor and candidate facts."""
+
+    object_seats = cast(Mapping[int, int], final_set.counts["object_seats"])
+    counts = {
+        **final_set.counts,
+        "size": 0,
+        "pinned": 0,
+        "object_seats": dict.fromkeys(object_seats, 0),
+        "controlling_seated": 0,
+        "by_tier": {},
+        "tokens": 0,
+        "budget_dropped": 0,
+        "objects_unseated": [],
+        "scope_dropped": len(final_set.hits),
+    }
+    return FinalSet((), counts, "none", final_set.floor_dropped)
+
+
+def _raw_score(entry: PoolEntry) -> float:
+    score = entry.stage2_score
+    assert score is not None
+    return score
+
+
+def _deal_pins(
+    candidates: Sequence[PoolEntry], held_chunk_ids: Mapping[int, Set[str]], found_chunk_ids: Mapping[int, Set[str]],
+    seats: int, *, stage_scored: bool,
+) -> tuple[set[str], dict[int, str]]:
+    """Deal unique pin seats in object order and return each object's protected pin."""
+
+    seated: set[str] = set()
+    protected: dict[int, str] = {}
+    if not seats:
+        return seated, protected
+
+    pins = [entry for entry in candidates if entry.pinned]
+    if stage_scored:
+        # A stable sort keeps pool rank and chunk id as the tie-breakers.
+        pins.sort(key=_raw_score, reverse=True)
+
+    turns: deque[Iterator[str]] = deque()
+    for index in sorted(found_chunk_ids):
+        found = [pin.chunk_id for pin in pins if pin.chunk_id in found_chunk_ids[index]]
+        if not found:
+            continue
+        held = held_chunk_ids.get(index, frozenset())
+        best = next((chunk_id for chunk_id in found if chunk_id in held), found[0])
+        protected[index] = best
+        found.remove(best)
+        turns.append(iter([best, *found]))
+
+    while turns and len(seated) < seats:
+        pins_for_object = turns.popleft()
+        chunk_id = next((chunk_id for chunk_id in pins_for_object if chunk_id not in seated), None)
+        if chunk_id is not None:
+            seated.add(chunk_id)
+            turns.append(pins_for_object)
+    return seated, protected
+
+
 def choose(
     entries: Sequence[PoolEntry], passages: Mapping[str, _PassageMetadata], config: RetrievalConfig,
-    held_chunk_ids: Mapping[int, Set[str]], *, stage_scored: bool, route: PlanIntent | None = None,
+    held_chunk_ids: Mapping[int, Set[str]], found_chunk_ids: Mapping[int, Set[str]], *,
+    stage_scored: bool, route: PlanIntent | None = None,
 ) -> FinalSet:
-    """Select from the candidates whose passages were read.
-
-    Held chunk ids are grouped by the reporter cite that returned them.
-    """
-
-    def raw_score(entry: PoolEntry) -> float:
-        score = entry.stage2_score
-        assert score is not None
-        return score
+    """Select from read passages, with held and found chunk ids grouped by object."""
 
     candidates = sorted(
         (entry for entry in entries if entry.chunk_id in passages), key=lambda entry: (entry.pool_rank, entry.chunk_id),
@@ -100,12 +154,16 @@ def choose(
     if stage_scored:
         eligible: list[PoolEntry] = []
         for entry in candidates:
-            if not entry.pinned and raw_score(entry) < floor:
+            if not entry.pinned and _raw_score(entry) < floor:
                 under_floor.append(entry)
             else:
                 eligible.append(entry)
         candidates = eligible
-        under_floor.sort(key=lambda entry: (-raw_score(entry), entry.chunk_id))
+        under_floor.sort(key=lambda entry: (-_raw_score(entry), entry.chunk_id))
+
+    pin_seats, protected = _deal_pins(
+        candidates, held_chunk_ids, found_chunk_ids, config["final_reserved_exact_object"], stage_scored=stage_scored,
+    )
 
     cap = config["per_document_cap"]
     exempt_documents: set[str] = set()
@@ -123,9 +181,11 @@ def choose(
     else:
         document_cap_exemption = "none"
 
-    unpinned = [entry for entry in candidates if not entry.pinned]
+    score_candidates = [entry for entry in candidates if entry.chunk_id not in pin_seats]
     if stage_scored:
-        unpinned.sort(key=raw_score, reverse=True)
+        score_candidates.sort(key=_raw_score, reverse=True)
+    else:
+        score_candidates.sort(key=lambda entry: entry.pinned)
 
     document_counts: Counter[str] = Counter()
     capped: set[str] = set()
@@ -139,7 +199,7 @@ def choose(
         return True
 
     chosen: set[str] = set()
-    for entry in unpinned:
+    for entry in score_candidates:
         if len(chosen) == config["final_k"]:
             break
         if cap_admits(entry.chunk_id):
@@ -149,11 +209,11 @@ def choose(
     mode = config["hierarchy.mode"]
     seated: set[str] = set()
     if mode != "off":
-        controlling = [entry for entry in unpinned if entry.authority_tier in CONTROLLING_TIERS]
+        controlling = [entry for entry in score_candidates if entry.authority_tier in CONTROLLING_TIERS]
         needed = config["final_reserved_controlling"] - sum(entry.chunk_id in chosen for entry in controlling)
         if needed > 0:
             replaceable = [
-                entry for entry in reversed(unpinned)
+                entry for entry in reversed(score_candidates)
                 if entry.chunk_id in chosen and entry.authority_tier not in CONTROLLING_TIERS
             ]
             for victim in replaceable[:needed]:
@@ -176,29 +236,21 @@ def choose(
     } if stage_scored and mode == "lexicographic" else {}
 
     def final_priority(entry: PoolEntry) -> tuple[int, float, int, str]:
-        score = raw_score(entry) if stage_scored else 0.0
+        if not stage_scored and entry.pinned and entry.chunk_id not in pin_seats:
+            return 1, 0.0, entry.pool_rank, entry.chunk_id
+        score = _raw_score(entry) if stage_scored else 0.0
         if stage_scored and mode == "weighted":
             score *= weights[entry.authority_tier]
         # The ranked pool's rank breaks a tie, so a zero weight keeps the stage's own order.
         return tier_ranks.get(entry.authority_tier, 0), -score, entry.rank, entry.chunk_id
 
-    ordered = sorted((entry for entry in candidates if entry.pinned or entry.chunk_id in chosen), key=final_priority)
+    selected = pin_seats | chosen
+    ordered = sorted((entry for entry in candidates if entry.chunk_id in selected), key=final_priority)
     budget = config["context_budget_tokens"]
     tokens = sum(passages[entry.chunk_id].token_count for entry in ordered)
-    protected: dict[int, str] = {}
     dropped: set[str] = set()
     if tokens > budget:
-        pins = [entry for entry in candidates if entry.pinned and entry.object is not None]
-        if stage_scored:
-            pins.sort(key=raw_score, reverse=True)
-        for pin in pins:
-            assert pin.object is not None
-            best = protected.setdefault(pin.object, pin.chunk_id)
-            held = held_chunk_ids.get(pin.object)
-            if held is not None and pin.chunk_id in held and best not in held:
-                protected[pin.object] = pin.chunk_id
-
-        protected_ids = set(protected.values())
+        protected_ids = pin_seats.intersection(protected.values())
         # The stable partition keeps each group's bottom-to-top order.
         bottom_up = list(reversed(ordered))
         bottom_up.sort(key=lambda entry: entry.chunk_id in protected_ids)
@@ -208,21 +260,26 @@ def choose(
             if tokens <= budget:
                 break
 
-    survivors = (entry for entry in ordered if entry.chunk_id not in dropped)
+    surviving_ids = selected - dropped
+    surviving_pins = pin_seats - dropped
+    survivors = (entry for entry in ordered if entry.chunk_id in surviving_ids)
     hits: list[FinalHit] = []
     for number, entry in enumerate(survivors, start=1):
         passage = passages[entry.chunk_id]
         hits.append(FinalHit(
             number=number, chunk_id=entry.chunk_id, pool_rank=entry.pool_rank, rank=entry.rank,
             stage2_score=entry.stage2_score if stage_scored else None, authority_tier=entry.authority_tier,
-            seat="pin" if entry.pinned else "controlling" if entry.chunk_id in seated else "score", object=entry.object,
+            seat="pin" if entry.chunk_id in pin_seats else "controlling" if entry.chunk_id in seated else "score",
+            object=entry.object,
             doc_id=passage.doc_id, tokens=passage.token_count,
         ))
     size = len(hits)
     return FinalSet(tuple(hits), {
         "candidates": candidate_count,
         "size": size,
-        "pinned": sum(hit.seat == "pin" for hit in hits),
+        "pinned": len(surviving_pins),
+        "pins_past_share": sum(entry.pinned for entry in candidates) - len(pin_seats),
+        "object_seats": {index: len(surviving_pins & found_chunk_ids[index]) for index in protected},
         "controlling_seated": sum(hit.seat == "controlling" for hit in hits),
         "by_tier": dict(Counter(hit.authority_tier for hit in hits)),
         "tokens": tokens,
@@ -230,8 +287,12 @@ def choose(
         "document_cap_exemption": document_cap_exemption,
         "exempt_documents": len(exempt_documents),
         "budget_dropped": len(dropped),
-        "objects_unseated": sorted(index for index, chunk_id in protected.items() if chunk_id in dropped),
+        "scope_dropped": 0,
+        "objects_unseated": [
+            index for index in protected
+            if not pin_seats.isdisjoint(found_chunk_ids[index]) and surviving_ids.isdisjoint(found_chunk_ids[index])
+        ],
         "floor": floor,
         "floor_dropped": len(under_floor),
-        "best_under_floor": raw_score(under_floor[0]) if under_floor else None,
+        "best_under_floor": _raw_score(under_floor[0]) if under_floor else None,
     }, support_level(size, config["abstention.thin_below"]), tuple(entry.chunk_id for entry in under_floor))

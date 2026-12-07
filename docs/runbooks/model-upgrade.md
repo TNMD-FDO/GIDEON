@@ -56,9 +56,9 @@ Bring the box to its newest tag first. Fetch the proposal and make a separate ch
 
 Begin before the nightly timer's 21:00 office hour, or after that night's run has ended. If `apply` refuses because an evaluation holds the engine lock, read the named holder and wait for it to finish. Do not stop a run in flight.
 
-Run every Python command from the proposal checkout with `-B`, including the two commands above, so root leaves no bytecode cache there. The preview's `Services apply would recreate:` row must name exactly `gideon-generator` and `gideon-api`: the engine's Compose command contains the pinned `--revision`, and `gideon-api` has a read-only mount of the applying checkout. If the row names another service, upgrade the box to the newest tag and reassess before applying this branch.
+Run every Python command from the proposal checkout with `-B`, including the two commands above, so root leaves no bytecode cache there. The preview's `Services apply would recreate:` row must name exactly `gideon-generator`, `gideon-api`, `gideon-worker`, and `gideon-egress`. The generator's Compose command contains the pinned `--revision`. The API, worker, and egress services each mount the applying checkout's `gideon` package read-only, so all three mount paths change on the swap. If the row names another service, upgrade the box to the newest tag and reassess before applying this branch.
 
-The `models` stage of `apply` fetches and verifies the new files before `start` recreates the engine. Judge every stage by the command's exit code and its rows. The first banner sync after a successful apply raises the announcement described in `docs/runbooks/model-upgrade.md` §4. **After** a successful apply, stop `gideon-eval-nightly.timer` with `sudo systemctl stop gideon-eval-nightly.timer`, then confirm `systemctl is-active gideon-eval-nightly.service` reports `inactive`. Apply's `timers` stage enables and starts every rendered timer, so stopping this timer earlier would be undone. If the service is active, wait for its run to finish before continuing.
+The `models` stage of `apply` fetches and verifies the new files before `start` recreates the engine. Judge every stage by the command's exit code and its rows. The first banner sync after a successful apply raises the announcement described in `docs/runbooks/model-upgrade.md` §4. **After** a successful apply, stop `gideon-eval-nightly.timer` with `sudo systemctl stop gideon-eval-nightly.timer`, then confirm `systemctl is-active gideon-eval-nightly.service` reports `inactive`. Apply's `timers` stage keeps a stopped timer stopped and names its resume command in its row, so the stop lasts through every later apply until the closing step starts it. If the service is active, wait for its run to finish before continuing.
 
 ## 7. Engine verification
 
@@ -80,15 +80,22 @@ The nightly timer remains stopped throughout, the silence of section 4 covering 
 
 The `record` row, `run <run id> recorded (…)`, supplies the decision run's id. The `gate` row and command exit code decide: zero requires the zero-tolerance bounds on **every** repeat, no regression against the reference, a paired verdict other than `loses`, and a complete run. `undecided` passes this gate. A run cut off at the window's end is recorded as partial and fails even if completed repeats passed.
 
-The judge readings are from the incoming model itself at this stage; treat them as reported readings, not an independent audit or a separate gate.
+The judge readings at this stage come from the incoming model and set no separate gate. The cross-judge in `docs/runbooks/model-upgrade.md` §9 uses a different judge to grade the incoming model's kept synthesis answers.
 
-## 9. The cross-judge — arriving with Research
+## 9. The cross-judge
 
 Who: The developer.\
-Command: No command exists yet.\
-Failure: Once this step exists, a failed cross-judge keeps the bump waiting.
+Command: `gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from the install directory, inside the sequence below.\
+Failure: Keep the bump waiting if a step fails. A cross-judge fails when the run does not complete.
 
-The release that brings Research must add the outgoing model's grading of the incoming model's recorded answers on the incoming model's first release. Until that mechanism arrives, the readings in section 8 come from the incoming model and audit nothing.
+After the decision run, use this sequence for the incoming model's first release. The sequence adds two generator recreates and one more verification of the incoming engine within the announced weekend span. The outgoing tag must carry `eval cross-judge` because the installed command runs the checkout at that tag.
+
+1. Keep the incoming model's synthesis answers from the proposal checkout. The base command is `sudo python3 -B -m gideon eval run --slice research-qa-synthesis`. The option to keep answers is still pending. This step needs that option to produce the kept file and record its line count and SHA-256. Take the run ID from the `record` row and keep the file outside backup roots, the install directory, and every checkout.
+2. Return to the outgoing model from the install directory using the three commands in `docs/runbooks/model-upgrade.md` §12. For this intermediate return, apply's `timers` row names the nightly timer as stopped with its resume command; do not resume it. Before engine verification, run `sudo systemctl stop gideon-eval-nightly.timer` if the timer is active, and check that `systemctl is-active gideon-eval-nightly.service` reports `inactive`. If the service is active, wait for it to finish, so no nightly run claims the engine during cross-judging.
+3. From the install directory, run `gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"`. Use the incoming synthesis run's ID and kept file, and name the outgoing model's repository. The install directory's `models.lock` pins the outgoing model, and the command checks that pin against the running judge. The outgoing model usually belongs to the same family as the incoming model, so its grades give a weaker check on self-preference than grades from another family. Where a judge from another family is served from a comparison checkout, run `sudo python3 -B -m gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from that checkout, whose `models.lock` pins that judge, naming its repository, and keep both recorded runs.
+4. Restore the incoming model from the proposal checkout with `sudo python3 -B -m gideon apply`. After it succeeds, its `timers` row again names the nightly timer as stopped; run `sudo systemctl stop gideon-eval-nightly.timer` if the timer is active, and confirm that `systemctl is-active gideon-eval-nightly.service` reports `inactive`. If it is active, wait for its run to finish. From the proposal checkout, verify the restored engine with `sudo python3 -B -m gideon engine verify`. The timer stays stopped until `docs/runbooks/model-upgrade.md` §11 starts it after the closing upgrade.
+
+The incoming model's own grades provide one side of the comparison printed by the cross-judge command. The developer reads both sets of grades and the comparison. They set no release gate.
 
 ## 10. The synthesis panel
 
@@ -114,6 +121,8 @@ sudo python3 -B -m tools.panel.intake "<output directory>/manifest.json" "<grade
 
 Check that intake reads back the recorded grades and reports M18. A later sitting for the same release replaces the earlier sitting's figure on the Eval board. To try the kit, add `--rehearsal` to both commands. Rehearsal grades never count toward M18.
 
+Once the panel packet is built and every judge has graded the answers, remove the kept file with `gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from the install directory. The command checks the kept file against its recorded pin before removing it.
+
 ## 11. Merge and tag
 
 Who: The developer merges and tags; the CSAs coordinate the closing window and receiving offices.\
@@ -124,7 +133,7 @@ Confirm that the pull request still names the exact revision and commit measured
 
 Move the separate checkout to the new tag, then run the preview there. Read its `Services apply would recreate:` row **at the tag**: it must not name `gideon-generator`. A row naming the engine says the tag would serve something other than the measured revision; stop for the developer's ruling. The install directory still holds the outgoing pin, so its preview is not the closing preview.
 
-Confirm `gideon-eval-nightly.service` is inactive before upgrading from the install directory, as in `docs/runbooks/install-upgrade.md` §2. Read the upgrade's `recreate` and `start` rows: `gideon-api` moves from the proposal checkout mount to the install directory mount, which the tag preview cannot show. The upgrade's `timers` stage re-enables the nightly timer, and the rendered units again name the install directory. A receiving office takes the model with `upgrade <tag>` in its own announced window; its `engine-verify` stage is the gate there, with no decision run repeated.
+Confirm `gideon-eval-nightly.service` is inactive before upgrading from the install directory, as in `docs/runbooks/install-upgrade.md` §2. Read the upgrade's `recreate` and `start` rows for `gideon-api`, `gideon-worker`, and `gideon-egress`, which move from mounting the proposal checkout to mounting the install directory. The tag preview runs from the proposal checkout and cannot show that mount change. The rendered units again name the install directory, and the upgrade's `timers` row names the nightly timer as stopped with its resume command. Once the upgrade passes, start it with `sudo systemctl start gideon-eval-nightly.timer` and confirm `systemctl is-active gideon-eval-nightly.timer` reports `active`. A receiving office takes the model with `upgrade <tag>` in its own announced window; its `engine-verify` stage is the gate there, with no decision run repeated.
 
 ## 12. Returning to the outgoing model
 
@@ -138,8 +147,8 @@ gideon apply
 gideon engine verify
 ```
 
-The preview's `Services apply would recreate:` row should name `gideon-generator` and `gideon-api`. Apply's `models` stage can reuse the outgoing files: the pull record retains the previous complete set. Check the actual stage result; a refusal includes its fix. The closing `timers` stage resumes the nightly, and the first banner sync after apply removes the model-under-test announcement described in `docs/runbooks/model-upgrade.md` §4. Keep the proposal open and add one comment naming the failed step, run id, and figures, without prompts or answers. Remove the separate checkout only after the rendered units again name the install directory.
+The preview's `Services apply would recreate:` row should name exactly `gideon-generator`, `gideon-api`, `gideon-worker`, and `gideon-egress`. The generator's Compose command changes to the outgoing `--revision`. The API, worker, and egress services each switch their read-only mount of the `gideon` package back to the install directory. Apply's `models` stage can reuse the outgoing files because the pull record retains the previous complete set. Check the actual stage result. A refusal includes its fix. Apply's `timers` row names the stopped nightly timer and its resume command. When this return closes the swap, start it once `engine verify` passes with `sudo systemctl start gideon-eval-nightly.timer` and confirm `systemctl is-active gideon-eval-nightly.timer` reports `active`; `docs/runbooks/model-upgrade.md` §9's intermediate return leaves it stopped. The first banner sync after apply removes the model-under-test announcement described in `docs/runbooks/model-upgrade.md` §4. Keep the proposal open and add one comment naming the failed step, run ID, and figures, without prompts or answers. Remove the separate checkout only after the rendered units again name the install directory.
 
 ## 13. The record
 
-Keep the decision run's id and verdict from its recorded row, the `engine_verify` event, the pull request's comments recording the applied commit and any failure by id and figures, and the release note. Record classes, counts, and figures only; do not put prompts or answers in a pull request comment or operational record.
+Keep the decision run's ID and verdict from its recorded row, each cross-judge run's ID, the `engine_verify` event, the pull request's comments recording the applied commit and any failure by ID and figures, and the release note. Record IDs, classes, counts, and figures only; do not put prompts or answers in a pull request comment or operational record.

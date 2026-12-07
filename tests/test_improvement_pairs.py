@@ -10,7 +10,7 @@ from uuid import UUID
 
 from test_improvement_proposals import RENDERED, ROOT, ReadOnlyHost, _reader_argv
 
-from gideon.evaluation import challenger, decision, evalset
+from gideon.evaluation import challenger, cross_judge, decision, evalset
 from gideon.evaluation.results import JSONValue
 from gideon.host.report import Problem
 from gideon.host.sysio import Host
@@ -186,6 +186,8 @@ class StatementsAndParsers(unittest.TestCase):
             pairs.parse_pairs((_pair_line(pair), _pair_line(_pair(partner=False)))),
             (pair, _pair(partner=False)),
         )
+        cross = replace(_pair(partner=False), kind=cross_judge.KIND)
+        self.assertEqual(pairs.parse_pairs((_pair_line(cross),)), (cross,))
         valid = _pair_line(pair).split("|")
         changes = (
             (0, "FICTIONAL_BAD_UUID"),

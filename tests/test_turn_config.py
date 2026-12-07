@@ -19,11 +19,13 @@ from gideon.turn.tier import AUTHORITY_TIERS
 class Config(unittest.TestCase):
     def test_release_config_has_exactly_the_retrieval_keys(self) -> None:
         self.assertEqual(set(RETRIEVAL_CONFIG), {
-            "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "rrf.k", "collapse",
+            "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "exact_object_cap",
+            "rrf.k", "collapse",
             "boilerplate_weight", "query_plan", "rerank.stage1", "rerank.stage2", "stage2_depth",
             "rerank.semaphore", "rerank.timeout_s", "final_k",
-            "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "per_document_cap", "per_hit_chunks",
-            "context_budget_tokens", "abstention.floor", "abstention.thin_below",
+            "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_exact_object",
+            "per_document_cap", "per_hit_chunks",
+            "context_budget_tokens", "abstention.floor", "abstention.out_of_corpus_scope", "abstention.thin_below",
         })
         self.assertEqual(RETRIEVAL_CONFIG["abstention.floor"], 0.5)
         self.assertIs(type(RETRIEVAL_CONFIG["abstention.floor"]), float)
@@ -44,6 +46,16 @@ class Config(unittest.TestCase):
         assert not isinstance(enabled, OverrideRefusal)
         self.assertEqual(enabled, {**RETRIEVAL_CONFIG, "query_plan": "on"})
         self.assertNotEqual(config_hash(enabled), config_hash(RETRIEVAL_CONFIG))
+
+    def test_out_of_corpus_scope_is_on_in_the_release_and_stage2_off_leaves_it(self) -> None:
+        key: Final = "abstention.out_of_corpus_scope"
+        self.assertEqual(RETRIEVAL_CONFIG[key], "on")
+        for reranker in (True, False):
+            for value in ("on", "off"):
+                with self.subTest(reranker=reranker, value=value):
+                    config = effective_config({"rerank.stage2": "off", key: value}, reranker=reranker)
+                    assert not isinstance(config, OverrideRefusal)
+                    self.assertEqual((config[key], config["abstention.floor"]), (value, 0.0))
 
     def test_stage2_off_accepts_only_a_zero_floor(self) -> None:
         key: Final = "abstention.floor"
@@ -71,7 +83,7 @@ class Config(unittest.TestCase):
         first, second = effective_config(reranker=True), effective_config({}, reranker=True)
         assert not isinstance(first, OverrideRefusal) and not isinstance(second, OverrideRefusal)
         digest = config_hash(first)
-        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(digest, "09bfd704c05d75b1cb80d6c285eef973ba6e45b8172d63c7b30a9b73ee0bd046")
         self.assertEqual(digest, config_hash(second))
         self.assertEqual(digest, config_hash(dict(reversed(list(first.items())))))
         before_controlling = {key: value for key, value in first.items() if key != "reservations.controlling"}
@@ -83,11 +95,14 @@ class Config(unittest.TestCase):
         final_k = _HARD_CAP if first["final_k"] < _HARD_CAP else first["final_reserved_controlling"]
         for key, value in (
             ("collapse", collapse), ("reservations.exact_object", exact_object), ("reservations.controlling", controlling),
+            ("exact_object_cap", 1 if first["exact_object_cap"] != 1 else _HARD_CAP),
             ("final_k", final_k), ("hierarchy.mode", "off" if first["hierarchy.mode"] != "off" else "weighted"),
             ("final_reserved_controlling", 0 if first["final_reserved_controlling"] else 1),
+            ("final_reserved_exact_object", 0 if first["final_reserved_exact_object"] else 1),
             ("per_document_cap", 0 if first["per_document_cap"] else 1),
             ("context_budget_tokens", 1 if first["context_budget_tokens"] != 1 else _BUDGET_CEILING),
             ("abstention.floor", 0.0 if first["abstention.floor"] else 1.0),
+            ("abstention.out_of_corpus_scope", "off" if first["abstention.out_of_corpus_scope"] == "on" else "on"),
             ("abstention.thin_below", 1 if first["abstention.thin_below"] != 1 else _HARD_CAP),
         ):
             with self.subTest(key=key):
@@ -125,8 +140,10 @@ class Config(unittest.TestCase):
             ("pool_cap", (1, 500), (0, 501, False, "1")),
             ("reservations.exact_object", *reservation_cases),
             ("reservations.controlling", *reservation_cases),
+            ("exact_object_cap", *reservation_cases),
             ("rrf.k", (1, 1001), (0, -1, True, 1.0)),
             ("collapse", ("on", "off"), (True, "ON", "fixture-mode")),
+            ("abstention.out_of_corpus_scope", ("on", "off"), (True, "ON", "fixture-mode", None)),
             ("boilerplate_weight", *unit_interval_cases),
             ("query_plan", ("on", "off"), ("fallback", "ON", False, None)),
             ("rerank.stage1", ("off",), ("on", False, None)),
@@ -137,6 +154,7 @@ class Config(unittest.TestCase):
             ("rerank.timeout_s", (1, 60), (0, -1, 61, False, 1.0, "1")),
             ("hierarchy.mode", ("weighted", "lexicographic", "off"), (None, 1, "WEIGHTED", "fixture-mode")),
             ("final_reserved_controlling", *cap_cases),
+            ("final_reserved_exact_object", *cap_cases),
             ("per_document_cap", *cap_cases),
             ("per_hit_chunks", (per_hit,), (0, per_hit + 1, True, float(per_hit), str(per_hit))),
             ("context_budget_tokens", (1, _BUDGET_CEILING), (0, -1, _BUDGET_CEILING + 1, True, 1.0, "1")),

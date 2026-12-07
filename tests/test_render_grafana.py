@@ -81,6 +81,7 @@ from gideon.host.render.grafana import (
     TURNS_METRIC,
     UPSTREAM_NOTICE_DAYS,
     UPSTREAM_REPEAT,
+    UPSTREAM_RULE_UID,
     GrafanaContactPointsArtifact,
     GrafanaDashboardsProviderArtifact,
     GrafanaDatasourcesArtifact,
@@ -1304,7 +1305,6 @@ class Alerting(unittest.TestCase):
             "gideon-gpu-count-under-profile",
             "gideon-heartbeat",
             "gideon-proposals-waiting",
-            "gideon-upstream-watch-notice",
             "gideon-api-probe-failing",
             "gideon-rerank-timeouts",
             "gideon-turn-slo-breach",
@@ -1330,6 +1330,7 @@ class Alerting(unittest.TestCase):
                 search_rule = {"gideon-search-probe-failing"} if search_enabled(site_inputs) else set()
                 expected_host_rule = {
                     "gideon-host-unit-inactive", "gideon-archive-push-overdue", "gideon-archive-push-failed",
+                    UPSTREAM_RULE_UID,
                 } if build_box else set()
                 self.assertEqual(set(rules), expected_uids | expected_host_rule | search_rule)
                 if search_rule:
@@ -1524,19 +1525,18 @@ class Alerting(unittest.TestCase):
         open_predicate = "a.latest_label IS NOT NULL\n" + record.WATCH_STATE_SQL.split(
             "    a.latest_label IS NOT NULL\n", 1
         )[1].split(" AS open,", 1)[0]
-        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
-            with self.subTest(site=site_path.name, no_gpu=no_gpu):
-                groups = yaml.safe_load(
-                    GrafanaRulesArtifact().emit(inputs(site_path, no_gpu=no_gpu))
-                )["groups"]
-                rows = next(group for group in groups if group["name"] == "rows")
+        for site_path in (EXAMPLE, SECOND):
+            with self.subTest(site=site_path.name):
+                document = yaml.safe_load(GrafanaRulesArtifact().emit(inputs(site_path, build_box=True)))
+                self.assertNotIn("deleteRules", document)
+                rows = next(group for group in document["groups"] if group["name"] == "rows")
                 rules = rows["rules"]
                 index = next(
                     position for position, item in enumerate(rules)
                     if item["uid"] == "gideon-proposals-waiting"
                 )
                 rule = rules[index + 1]
-                self.assertEqual(rule["uid"], "gideon-upstream-watch-notice")
+                self.assertEqual(rule["uid"], UPSTREAM_RULE_UID)
                 self.assertEqual(rule["condition"], "C")
                 self.assertEqual(rule["for"], "0s")
                 self.assertEqual(rule["noDataState"], "OK")
@@ -1570,6 +1570,20 @@ class Alerting(unittest.TestCase):
                 self.assertEqual(threshold["model"]["conditions"][0]["evaluator"], {
                     "params": [0], "type": "gt",
                 })
+
+    def test_receiving_offices_delete_the_build_box_upstream_rule(self) -> None:
+        artifact = GrafanaRulesArtifact()
+        build_box = yaml.safe_load(artifact.emit(inputs(EXAMPLE, build_box=True)))
+        upstream_uid = next(
+            rule["uid"] for group in build_box["groups"] for rule in group["rules"]
+            if rule["title"] == "Upstream watch notice"
+        )
+        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
+            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+                document = yaml.safe_load(artifact.emit(inputs(site_path, no_gpu=no_gpu)))
+                uids = {rule["uid"] for group in document["groups"] for rule in group["rules"]}
+                self.assertNotIn(upstream_uid, uids)
+                self.assertEqual(document["deleteRules"], [{"orgId": 1, "uid": upstream_uid}])
 
     def test_notification_log_covers_repeats_that_outlast_alert_windows(self) -> None:
         def seconds(duration: str) -> float:

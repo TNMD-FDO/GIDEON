@@ -10,6 +10,10 @@ _LIMITED_TO: Final = "limited to {names}"
 _OUTSIDE_CORPUS: Final = "{name} is outside the corpus"
 _REFERENCE_NOT_FOUND: Final = "{count} reference not found"
 _REFERENCES_NOT_FOUND: Final = "{count} references not found"
+_REFERENCE_NOT_SEARCHED: Final = "{count} reference not searched"
+_REFERENCES_NOT_SEARCHED: Final = "{count} references not searched"
+_REFERENCE_LEFT_OUT: Final = "{count} reference left out for length"
+_REFERENCES_LEFT_OUT: Final = "{count} references left out for length"
 _FALLBACK: Final = "search plan failed, searched as written"
 _PASSAGE: Final = "{count} passage"
 _PASSAGES: Final = "{count} passages"
@@ -29,6 +33,7 @@ def _counted(count: int, singular: str, plural: str) -> str:
 def retrieve(
     *, lockfiles: Sequence[str], named_courts: Sequence[str], out_of_corpus_courts: Sequence[str],
     out_of_corpus_object_count: int, fallback: bool, passage_count: int, budget_emptied: bool,
+    not_searched_count: int, unseated_count: int,
 ) -> str:
     """Render the searched snapshots, filters, misses, and selected passage count."""
 
@@ -36,6 +41,8 @@ def retrieve(
         raise ValueError("at least one lockfile label is required")
     if any(not name.strip() for name in (*lockfiles, *named_courts, *out_of_corpus_courts)):
         raise ValueError("empty status line name")
+    if unseated_count < 0:
+        raise ValueError("negative status line count")
 
     pieces = [_SEARCHED.format(labels=_LIST_SEPARATOR.join(lockfiles))]
     if named_courts:
@@ -43,6 +50,10 @@ def retrieve(
     pieces.extend(_OUTSIDE_CORPUS.format(name=name) for name in dict.fromkeys(out_of_corpus_courts))
     if out_of_corpus_object_count:
         pieces.append(_counted(out_of_corpus_object_count, _REFERENCE_NOT_FOUND, _REFERENCES_NOT_FOUND))
+    if not_searched_count:
+        pieces.append(_counted(not_searched_count, _REFERENCE_NOT_SEARCHED, _REFERENCES_NOT_SEARCHED))
+    if passage_count and unseated_count:
+        pieces.append(_counted(unseated_count, _REFERENCE_LEFT_OUT, _REFERENCES_LEFT_OUT))
     if fallback:
         pieces.append(_FALLBACK)
     if passage_count:

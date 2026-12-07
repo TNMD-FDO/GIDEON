@@ -17,12 +17,14 @@ from urllib.parse import urlsplit
 from test_evaluation_baselines import assert_import_boundary
 from test_turn_endpoint import replay_recorded_turns
 from test_turn_events import MALFORMED_CLOSING_PARTS
+from test_turn_finalset import documents, entry, found_pins
 from test_turns_door import FakeHost
 
 from gideon.evaluation import baselines, research_door
 from gideon.evaluation.turns import door, doorclient
 from gideon.host import report, stack
 from gideon.host.render.api import (
+    API_CHAT_HEADER,
     API_SECRET_NAME,
     API_SERVICE_NAME,
     API_SOURCE_HEADER,
@@ -36,7 +38,7 @@ from gideon.turn.config import (
     config_hash,
     effective_config,
 )
-from gideon.turn.finalset import SUPPORT_LEVELS
+from gideon.turn.finalset import SUPPORT_LEVELS, choose
 from gideon.turn.states import State, TurnFailure
 
 FIXTURES = Path(__file__).with_name("fixtures") / "eval" / "turn-pool"
@@ -395,6 +397,33 @@ class ResearchDoor(unittest.TestCase):
         assert isinstance(reply, research_door.Reply)
         self.assertEqual(reply.floor_dropped_chunk_ids, frozenset())
 
+    def test_a_pool_pin_past_its_share_does_not_count_as_a_floor_drop(self) -> None:
+        overrides = {"final_reserved_exact_object": 1, "abstention.floor": 0.5}
+        config = effective_config(overrides, reranker=True)
+        assert not isinstance(config, OverrideRefusal)
+        fixture = turn_pool_reply(overrides)
+        first, second, third = sorted(fixture["pool"], key=lambda hit: hit["pool_rank"])[:3]
+        floor = config["abstention.floor"]
+        seated = entry(first["chunk_id"], first["pool_rank"], floor, pinned=True)
+        excess = entry(second["chunk_id"], second["pool_rank"], floor / 2, pinned=True)
+        below = entry(third["chunk_id"], third["pool_rank"], floor / 2)
+        entries = [seated, excess, below]
+        final_set = choose(entries, documents(entries), config, {}, found_pins(entries), stage_scored=True)
+        fixture["pool"] = [hit.to_wire() for hit in entries]
+        fixture["final_set"] = [hit.to_wire() for hit in final_set.hits]
+        fixture["support_level"] = final_set.support_level
+        fixture["provenance"]["support"]["dropped"] = final_set.counts["floor_dropped"]
+
+        reply = self.send(fixture)
+
+        assert isinstance(reply, research_door.Reply)
+        self.assertEqual(final_set.counts["pins_past_share"], 1)
+        self.assertEqual([(hit.chunk_id, hit.seat) for hit in final_set.hits], [
+            (seated.chunk_id, "pin"), (excess.chunk_id, "score"),
+        ])
+        self.assertEqual(reply.floor_dropped_chunk_ids, frozenset({below.chunk_id}))
+        self.assertEqual(len(reply.floor_dropped_chunk_ids), final_set.counts["floor_dropped"])
+
     def test_final_set_requires_ordered_numbers_and_distinct_chunks_at_their_fused_ranks(self) -> None:
         fixture = turn_pool_reply()
         first, second, *rest = fixture["final_set"]
@@ -657,14 +686,15 @@ class FullResearchTurn(unittest.TestCase):
         )
         options: tuple[Mapping[str, object] | None, ...] = (None, {}, baselines.BASELINES["off"])
         name = self.retrieval["generation"]["gen_id"]
-        for message_id in (None, "fictitious-message-123"):
+        for message_id, chat_id in product((None, "fictitious-message-123"), (None, "fictitious-chat-456")):
             for overrides, generation in product(options, (None, name)):
                 with (
-                    self.subTest(message_id=message_id, overrides=overrides, generation=generation),
+                    self.subTest(message_id=message_id, chat_id=chat_id, overrides=overrides, generation=generation),
                     patch.object(self.host, "run", return_value=response) as run,
                 ):
                     result = research_door.send_full(
-                        self.host, RENDERED, MESSAGE, overrides, message_id=message_id, generation=generation,
+                        self.host, RENDERED, MESSAGE, overrides,
+                        message_id=message_id, generation=generation, chat_id=chat_id,
                     )
                     self.assertIsInstance(result, research_door.FullReply)
                     run.assert_called_once()
@@ -683,13 +713,18 @@ class FullResearchTurn(unittest.TestCase):
                         expected["overrides"] = dict(overrides)
                     if generation is not None:
                         expected["generation"] = generation
-                    self.assertEqual(request["body"], expected)
+                    headers = door.identity_headers()
+                    if chat_id is not None:
+                        headers[API_CHAT_HEADER] = chat_id
+                    self.assertEqual(run.call_args.kwargs["input"], json.dumps({"headers": headers, "body": expected}))
                     self.assertNotIn(MESSAGE, repr(argv))
 
     def test_stream_returns_ranked_pool_ordered_evidence_and_terminal_answer(self) -> None:
         ends: tuple[events.EndWord, ...] = ("complete", "truncated", "tripped", "unverified")
         for end in ends:
             family = "fictitious-family" if end == "tripped" else None
+            refusal = "Fictitious confidential refusal." if family else None
+            parts: tuple[events.ClosingPartPayload, ...] = ({"kind": "refusal", "text": refusal},) if refusal else ()
             for attempts, repair_seen in product((1, 2), (False, True)):
                 with self.subTest(end=end, attempts=attempts, repair_seen=repair_seen):
                     retry = (events.phase("generate", 2, line=self.generate_line),) if attempts == 2 else ()
@@ -705,7 +740,7 @@ class FullResearchTurn(unittest.TestCase):
                         *self.prefix, *retry, *repair_phase, *displayed,
                         events.answer(
                             self.answer, end, self.timings, family=family,
-                            sentences=(answer_span,) if displayed else (),
+                            sentences=(answer_span,) if displayed else (), parts=parts,
                         ),
                     )
                     reply = self.send(stream_envelope(frames, self.elapsed))
@@ -729,7 +764,10 @@ class FullResearchTurn(unittest.TestCase):
                         route=self.retrieval["provenance"]["route"],
                     ))
                     self.assertEqual(reply.evidence, tuple(entry["chunk_id"] for entry in self.selected))
-                    self.assertEqual(reply.answer, self.answer)
+                    self.assertEqual(reply.answer, f"{self.answer}\n\n{refusal}" if refusal else self.answer)
+                    self.assertEqual((reply.released, reply.displayed), (self.answer, self.answer))
+                    self.assertEqual((reply.streamed, reply.streamed_displayed), (self.delta * len(displayed),) * 2)
+                    self.assertEqual(reply.refusal, refusal)
                     self.assertEqual(reply.end, end)
                     self.assertEqual(reply.family, family)
                     self.assertEqual(reply.attempts, attempts)
@@ -740,8 +778,10 @@ class FullResearchTurn(unittest.TestCase):
                     self.assertEqual(reply.elapsed, self.elapsed)
                     for sentinel in (MESSAGE, self.answer, self.delta):
                         self.assertNotIn(sentinel, repr(reply))
+                    if refusal is not None:
+                        self.assertNotIn(refusal, repr(reply))
 
-    def test_terminal_text_composes_citations_and_parts_and_streamed_text_is_only_counted(self) -> None:
+    def test_text_views_keep_inline_citations_only_in_displayed_text(self) -> None:
         clause = "The fictitious 🪧 stood at the quay"
         clean = clause + "."
         closing = "Fictitious closing text."
@@ -754,15 +794,18 @@ class FullResearchTurn(unittest.TestCase):
             }],
             "quotations": [], "reason": None,
         }
-        delta = events.encode("text", {"text": self.delta, "sentences": None})
+        delta = events.text(clean, (span,))
         terminal = events.answer(clean, "complete", self.timings, sentences=(span,), parts=(
             {"kind": "reach", "text": closing},
             {"kind": "cut_short", "text": "Fictitious skipped text."},
         ))
-        reply = self.send(stream_envelope((*self.prefix, delta, terminal), self.elapsed))
+        reply = self.send(stream_envelope((*self.prefix, delta, events.text(self.delta), terminal), self.elapsed))
         assert isinstance(reply, research_door.FullReply)
-        self.assertEqual(reply.answer, f"{clause} {rendered}.\n\n{closing}")
-        self.assertEqual(reply.text_events, 1)
+        inline = f"{clause} {rendered}."
+        self.assertEqual(reply.answer, f"{inline}\n\n{closing}")
+        self.assertEqual((reply.released, reply.displayed), (clean, inline))
+        self.assertEqual((reply.streamed, reply.streamed_displayed), (clean + self.delta, inline + self.delta))
+        self.assertEqual(reply.text_events, 2)
 
     def test_scope_sentence_counts_only_in_the_terminal_reach_part_of_a_generated_answer(self) -> None:
         scope = notice.EXISTENCE_SCOPE
@@ -793,7 +836,7 @@ class FullResearchTurn(unittest.TestCase):
         assert isinstance(reply, research_door.FullReply)
         self.assertEqual(reply.answer, self.answer)
 
-    def test_terminal_spans_refuse_malformed_composition(self) -> None:
+    def test_text_and_terminal_spans_refuse_malformed_composition(self) -> None:
         citation = {"offset": 2, "passage": 1, "before": " ", "text": self.delta}
         span = {"start": 1, "end": len(self.answer) - 1, "citations": [citation]}
         cases: dict[str, object] = {
@@ -816,13 +859,14 @@ class FullResearchTurn(unittest.TestCase):
         cases.update({f"missing {key}": [span | {"citations": [{
             field: value for field, value in citation.items() if field != key
         }]}] for key in citation})
+        valid_terminal = events.answer(self.answer, "complete", self.timings)
         for label, sentences in cases.items():
-            with self.subTest(label=label):
-                terminal = events.encode("answer", {
-                    "text": self.answer, "end": "complete", "timings_ms": self.timings, "sentences": sentences,
-                })
-                reply = self.send(stream_envelope((*self.prefix, terminal), self.elapsed))
-                self.assert_failure(reply, research_door.Failure("turn-reply-invalid"))
+            data = {"text": self.answer, "sentences": sentences}
+            terminal = events.encode("answer", {**data, "end": "complete", "timings_ms": self.timings})
+            for event, tail in (("answer", (terminal,)), ("text", (events.encode("text", data), valid_terminal))):
+                with self.subTest(label=label, event=event):
+                    reply = self.send(stream_envelope((*self.prefix, *tail), self.elapsed))
+                    self.assert_failure(reply, research_door.Failure("turn-reply-invalid"))
 
     def test_recorded_turns_compose_to_the_original_terminal_text(self) -> None:
         for record, emitted in replay_recorded_turns():
@@ -835,6 +879,27 @@ class FullResearchTurn(unittest.TestCase):
                 assert isinstance(reply, research_door.FullReply)
                 (terminal,) = (event for event in record["events"] if event["kind"] == "answer")
                 self.assertEqual(reply.answer, terminal["text"])
+                (answer,) = (data for kind, data in emitted if kind == "answer")
+                self.assertEqual(reply.released, answer["text"])
+                self.assertEqual(reply.displayed, events.compose_inline(answer["text"], answer["sentences"]))
+                self.assertEqual(reply.streamed, "".join(data["text"] for kind, data in emitted if kind == "text"))
+                self.assertEqual(reply.streamed_displayed, "".join(
+                    event["text"] for event in record["events"] if event["kind"] == "text"
+                ))
+                self.assertEqual(reply.refusal, next((
+                    part["text"] for part in answer["parts"] if part["kind"] == "refusal"
+                ), None))
+
+    def test_terminal_refusal_part_occurs_once_exactly_when_tripped(self) -> None:
+        refusal: events.ClosingPartPayload = {"kind": "refusal", "text": "Fictitious refusal."}
+        for terminal in (
+            events.answer(self.answer, "complete", self.timings, parts=(refusal,)),
+            events.answer(self.answer, "tripped", self.timings, family="fictitious-family"),
+            events.answer(self.answer, "tripped", self.timings, family="fictitious-family", parts=(refusal, refusal)),
+        ):
+            with self.subTest(terminal=terminal):
+                reply = self.send(stream_envelope((*self.prefix, terminal), self.elapsed))
+                self.assert_failure(reply, research_door.Failure("turn-reply-invalid"))
 
     def test_terminal_parts_refuse_malformed_composition(self) -> None:
         for index, parts in enumerate(MALFORMED_CLOSING_PARTS):
@@ -928,10 +993,46 @@ class FullResearchTurn(unittest.TestCase):
                 self.assertEqual(reply.passages, ())
                 self.assertEqual((reply.attempts, reply.text_events), (0, 0))
                 self.assertEqual((reply.end, reply.answer, reply.family), (end, text, None))
+                self.assertEqual(
+                    (reply.released, reply.displayed, reply.streamed, reply.streamed_displayed, reply.refusal),
+                    (text, text, "", "", None),
+                )
                 self.assertIs(reply.scope_line, scope_line)
                 self.assertEqual((reply.timings_ms, reply.latency_ms, reply.elapsed), (timings, timings["total"], self.elapsed))
                 self.assertNotIn(self.answer, repr(reply))
                 self.assertNotIn(notice.EXISTENCE_SCOPE, repr(reply))
+
+    def test_retrieve_and_full_stream_accept_a_final_set_emptied_by_scope(self) -> None:
+        fixture = turn_pool_reply()
+        first, second = sorted(fixture["pool"], key=lambda entry: entry["pool_rank"])[:2]
+        provenance = fixture["provenance"]
+        floor = provenance["support"]["floor"]
+        pool = [{**first, "stage2_score": floor}, {**second, "stage2_score": floor / 2}]
+        court = "fixturecircuit"
+        provenance["filters"]["user_stated_scope"] = {
+            "courts": [court], "out_of_corpus": [court], "names_installed": False,
+        }
+        provenance["final_set"] = {"size": 0, "scope_dropped": 1}
+        provenance["support"].update({"dropped": 1, "out_of_corpus_scope": True})
+        fixture.update({"pool": pool, "support_level": "none", "final_set": []})
+
+        with patch.object(self.host, "run", return_value=envelope(fixture, HTTPStatus.OK)) as run:
+            retrieval = research_door.send(self.host, RENDERED, MESSAGE)
+        run.assert_called_once()
+        assert isinstance(retrieval, research_door.Reply)
+        self.assertEqual((retrieval.support_level, retrieval.final_set_chunk_ids), ("none", ()))
+        self.assertEqual(retrieval.chunk_ids, tuple(entry["chunk_id"] for entry in pool))
+        self.assertEqual(retrieval.floor_dropped_chunk_ids, frozenset({second["chunk_id"]}))
+        self.assertEqual(retrieval.scope_out_of_corpus, (court,))
+
+        frames = (
+            events.phase("retrieve", fixture, line=self.retrieve_line),
+            events.answer(self.answer, "abstained", {"total": self.timings["total"]}),
+        )
+        reply = self.send(stream_envelope(frames, self.elapsed))
+        assert isinstance(reply, research_door.FullReply)
+        self.assertEqual(reply.retrieval, retrieval)
+        self.assertEqual((reply.end, reply.answer, reply.evidence, reply.attempts), ("abstained", self.answer, (), 0))
 
     def test_malformed_abstention_streams_return_the_invalid_reply_code(self) -> None:
         unsupported = {**self.retrieval, "support_level": "none", "final_set": []}

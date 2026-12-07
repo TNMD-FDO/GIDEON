@@ -8,8 +8,10 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Protocol, cast
 
 from gideon.turn.fusion import FusionResult
+from gideon.turn.notice import OverflowCounts
 from gideon.turn.plan import PLAN_VERSION, QueryPlan
 from gideon.turn.prompt import (
+    ObjectReference,
     OutOfCorpusCourt,
     OutOfCorpusObject,
     PromptProvenance,
@@ -176,7 +178,10 @@ def _out_of_corpus_objects(
 ) -> dict[int, _UnresolvedObject]:
     unresolved: dict[int, _UnresolvedObject] = {}
     resolved = "unresolved" if stated_scope is None else "unresolved_in_scope"
+    past_cap = set(object_leg.past_cap)
     for obj in objects:
+        if obj.index in past_cap:
+            continue
         hits = {result.search.name: result.hits for result in object_leg.by_object.get(obj.index, ())}
         matched = bool(hits.get("held")) if obj.exact.type == "case_cite" else any(hits.values())
         if not matched:
@@ -198,6 +203,10 @@ def _named_courts(stated_scope: StatedScope | None, court_file: CourtFile) -> tu
     return tuple(court_file.court_name(match.court) for match in named)
 
 
+def _unseated_indices(final_set: FinalSet) -> Sequence[int]:
+    return cast(Sequence[int], final_set.counts.get("objects_unseated", ()))
+
+
 @dataclass(frozen=True, slots=True)
 class StatusLineFacts:
     """The retrieval facts shown on the turn's status line."""
@@ -209,6 +218,7 @@ class StatusLineFacts:
     fallback: bool
     passage_count: int
     budget_emptied: bool
+    overflow: OverflowCounts
 
 
 def status_line_facts(
@@ -222,10 +232,17 @@ def status_line_facts(
         lockfiles=tuple(lockfiles),
         named_courts=_named_courts(stated_scope, court_file),
         out_of_corpus_courts=tuple(court.name for court in _out_of_corpus_courts(stated_scope, court_file)),
-        out_of_corpus_object_count=len(_out_of_corpus_objects(objects, object_leg, stated_scope)),
+        # A repeated reference shares its leg, so it counts once, as the overflow counts do.
+        out_of_corpus_object_count=len({
+            object_leg.owners.get(index, index) for index in _out_of_corpus_objects(objects, object_leg, stated_scope)
+        }),
         fallback=plan_outcome is not None and plan_outcome.mode == "fallback",
         passage_count=passage_count,
         budget_emptied=passage_count == 0 and cast(int, final_set.counts["budget_dropped"]) > 0,
+        overflow=OverflowCounts(
+            searched=len(set(object_leg.owners.values())), past_cap=object_leg.past_cap_legs,
+            unseated=len(_unseated_indices(final_set)),
+        ),
     )
 
 
@@ -234,10 +251,12 @@ def prompt_provenance(
     object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet, court_file: CourtFile,
     searched_corpus: SearchedCorpus,
 ) -> PromptProvenance:
-    """Describe the searched corpus and the unresolved references for the Legal prompt."""
+    """Describe the searched corpus and reference outcomes for the Legal prompt."""
 
     final_chunk_ids = {hit.chunk_id for hit in final_set.hits}
     unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
+    past_cap = set(object_leg.past_cap)
+    unseated = set(_unseated_indices(final_set))
     filter_lines: tuple[str, ...] = ()
     if stated_scope is not None:
         filter_lines = (stated_scope_line(_named_courts(stated_scope, court_file), searched_corpus.court_names),)
@@ -250,6 +269,10 @@ def prompt_provenance(
             for index, obj in unresolved.items()
         ),
         out_of_corpus_courts=_out_of_corpus_courts(stated_scope, court_file),
+        unsearched_objects=tuple(ObjectReference(obj.index, obj.exact.type) for obj in objects if obj.index in past_cap),
+        unseated_objects=tuple(
+            ObjectReference(obj.index, obj.exact.type) for obj in objects if object_leg.owners.get(obj.index) in unseated
+        ),
     )
 
 
@@ -260,11 +283,13 @@ def _stated_scope_provenance(stated_scope: StatedScope | None) -> dict[str, obje
         "named": [{"court": named.court, "start": named.start, "end": named.end} for named in stated_scope.named],
         "courts": list(stated_scope.courts),
         "out_of_corpus": list(stated_scope.out_of_corpus),
+        "names_installed": stated_scope.names_installed,
     }
 
 
 def _support_provenance(
     final_set: FinalSet, config: RetrievalConfig, *, every_instance: bool, exemption: SupportExemption | None,
+    out_of_corpus_scope: bool,
 ) -> dict[str, object]:
     return {
         "level": final_set.support_level,
@@ -275,6 +300,7 @@ def _support_provenance(
         "best_under_floor": final_set.counts.get("best_under_floor"),
         "question": {"kind": "law", "decided_by": "default", "every_instance": every_instance},
         "exemption": exemption,
+        "out_of_corpus_scope": out_of_corpus_scope,
     }
 
 
@@ -282,17 +308,19 @@ def retrieval_provenance(
     *, config: RetrievalConfig, collection: str, legs: Mapping[str, LegRun], fusion: FusionResult,
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
-    exemption: SupportExemption | None, history_counts: HistoryCounts, every_instance: bool,
+    exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
 ) -> dict[str, object]:
     """Describe how the turn's search queries produced the pool and final set."""
 
     seats = Counter(entry.object for entry in fusion.entries if entry.pinned)
+    object_seats = cast(Mapping[int, int], final_set.counts.get("object_seats", {}))
     unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
     object_entries: list[dict[str, object]] = []
     for obj in objects:
         exact = obj.exact
         results = object_leg.by_object.get(obj.index, ())
         hits = {result.search.name: len(result.hits) for result in results}
+        owner = object_leg.owners.get(obj.index)
         object_entries.append({
             "index": obj.index,
             "type": exact.type,
@@ -300,9 +328,11 @@ def retrieval_provenance(
             "end": exact.end,
             "pattern_id": exact.pattern_id,
             "fields": [result.search.field for result in results],
-            "leg": object_leg.owners.get(obj.index),
+            "leg": owner,
+            "searched": owner is not None,
             "hits": hits,
             "seats": seats[obj.index],
+            "final_seats": object_seats.get(owner, 0) if owner is not None else 0,
             "out_of_corpus": obj.index in unresolved,
         })
 
@@ -334,6 +364,7 @@ def retrieval_provenance(
             "objects": {
                 "store": "opensearch", "limit": object_leg.limit,
                 "returned": object_leg.returned, "searches": object_leg.searches,
+                "cap": object_leg.cap, "past_cap": object_leg.past_cap_legs,
             },
         },
         "tools": [],
@@ -351,11 +382,14 @@ def retrieval_provenance(
             "mode": mode,
             "ordered_by": ordered_by,
             "reserved_controlling": config["final_reserved_controlling"],
+            "reserved_exact_object": config["final_reserved_exact_object"],
             "per_document_cap": config["per_document_cap"],
             "budget_tokens": config["context_budget_tokens"],
             **final_set.counts,
         },
-        "support": _support_provenance(final_set, config, every_instance=every_instance, exemption=exemption),
+        "support": _support_provenance(
+            final_set, config, every_instance=every_instance, exemption=exemption, out_of_corpus_scope=out_of_corpus_scope,
+        ),
     }
 
 
@@ -364,7 +398,7 @@ def reply_body(
     legs: Mapping[str, LegRun], objects: Sequence[TurnObject], object_leg: ObjectLegResult,
     stated_scope: StatedScope | None, retrieval_config_hash: str, timings: TurnTimings,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
-    exemption: SupportExemption | None, history_counts: HistoryCounts, every_instance: bool,
+    exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
 ) -> dict[str, object]:
     """Build the JSON-ready reply for a turn that reached retrieval."""
 
@@ -383,7 +417,7 @@ def reply_body(
             config=config, collection=generation.collection, legs=legs, fusion=fusion,
             objects=objects, object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
             plan_outcome=plan_outcome, route=route, sub_queries=sub_queries, exemption=exemption,
-            history_counts=history_counts, every_instance=every_instance,
+            out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),
@@ -406,6 +440,8 @@ def frozen_reply_body(
             "plan_mode": "off",
             "history": history_counts.to_wire(),
             "filters": {"user_stated_scope": _stated_scope_provenance(stated_scope)},
-            "support": _support_provenance(final_set, config, every_instance=every_instance, exemption=None),
+            "support": _support_provenance(
+                final_set, config, every_instance=every_instance, exemption=None, out_of_corpus_scope=False,
+            ),
         },
     }

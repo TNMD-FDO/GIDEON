@@ -1287,8 +1287,8 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual(reported["plan"]["case_names"], 1)
                 self.assertEqual(reported["objects"], [{
                     "index": 0, "type": "caption", "start": start, "end": start + len(typed),
-                    "pattern_id": objects.CAPTION_PATTERN_ID, "fields": ["caption"], "leg": 0,
-                    "hits": {"matched": len(hits)}, "seats": len(hits), "out_of_corpus": not hits,
+                    "pattern_id": objects.CAPTION_PATTERN_ID, "fields": ["caption"], "leg": 0, "searched": True,
+                    "hits": {"matched": len(hits)}, "seats": len(hits), "final_seats": len(hits), "out_of_corpus": not hits,
                 }])
                 pinned = [entry for entry in body["pool"] if entry["pinned"]]
                 self.assertEqual([(entry["chunk_id"], entry["pool_rank"], entry["object"]) for entry in pinned], [
@@ -1412,7 +1412,7 @@ class TurnEndpoint(TurnEndpointFixture):
         courts = sorted((circuit, *settings.courts_districts, *settings.courts_scotus))
         separate_scope = {
             "named": [{"court": circuit, "start": start, "end": start + len(separate_name)}],
-            "courts": courts, "out_of_corpus": [],
+            "courts": courts, "out_of_corpus": [], "names_installed": True,
         }
         empty = turn_fixture("objects-msearch-empty.json")
         self.upstream_replies[self.msearch_path] = {**empty, "responses": empty["responses"][:1]}
@@ -1764,7 +1764,7 @@ class TurnEndpoint(TurnEndpointFixture):
                     },
                     "objects": {
                         "store": "opensearch", "limit": RETRIEVAL_CONFIG["reservations.exact_object"],
-                        "returned": 0, "searches": 0,
+                        "returned": 0, "searches": 0, "cap": config["exact_object_cap"], "past_cap": 0,
                     },
                 },
                 "tools": [],
@@ -1781,12 +1781,14 @@ class TurnEndpoint(TurnEndpointFixture):
                 "final_set": {
                     "k": config["final_k"], "mode": config["hierarchy.mode"], "ordered_by": "rank",
                     "reserved_controlling": config["final_reserved_controlling"],
+                    "reserved_exact_object": config["final_reserved_exact_object"],
                     "per_document_cap": config["per_document_cap"], "budget_tokens": config["context_budget_tokens"],
                     "candidates": len(pool), "size": len(expected), "pinned": 0, "controlling_seated": 1,
+                    "pins_past_share": 0, "object_seats": {},
                     "by_tier": {entry["authority_tier"]: 1 for entry in expected},
                     "tokens": len(expected) * source["token_count"], "document_capped": 0, "exempt_documents": 0,
                     "document_cap_exemption": "cite",
-                    "budget_dropped": 0, "objects_unseated": [],
+                    "budget_dropped": 0, "scope_dropped": 0, "objects_unseated": [],
                     "floor": config["abstention.floor"], "floor_dropped": 0, "best_under_floor": None,
                 },
                 "support": {
@@ -1794,6 +1796,7 @@ class TurnEndpoint(TurnEndpointFixture):
                     "floor": config["abstention.floor"], "dropped": 0, "best_under_floor": None,
                     "question": {"kind": "law", "decided_by": "default", "every_instance": False},
                     "exemption": None,
+                    "out_of_corpus_scope": False,
                 },
             },
         )
@@ -1882,6 +1885,7 @@ class TurnEndpoint(TurnEndpointFixture):
             ],
             "courts": courts,
             "out_of_corpus": [absent],
+            "names_installed": True,
         }
         expected["provenance"]["legs"]["controlling"]["courts"] = intersection
         missing = expected["provenance"]["out_of_corpus_objects"]
@@ -1899,17 +1903,7 @@ class TurnEndpoint(TurnEndpointFixture):
         )
         self.assertNotIn(absent, court_file["lockfiles"][self.lockfile]["courts"])
         supreme = list(self.settings.courts_scotus)
-        for path, fixture in (
-            (self.dense_path, "dense-grouped.json"), ("controlling", "controlling-grouped.json"),
-        ):
-            reply = turn_fixture(fixture)
-            reply["result"]["groups"] = [
-                group for group in reply["result"]["groups"] if group["hits"][0]["payload"]["court"] in supreme
-            ]
-            self.upstream_replies[path] = reply
-        lexical_reply = turn_fixture("lexical-collapsed.json")
-        lexical_reply["hits"]["hits"] = [row for row in self.lexical_hits if row["_source"]["court"] in supreme]
-        self.upstream_replies[self.lexical_path] = lexical_reply
+        self.keep_supreme_court_hits()
 
         with patch.object(provenance, "retrieval_provenance", wraps=provenance.retrieval_provenance) as build:
             response = self.request(payload={**RETRIEVE, "message": message}, private_values=(court_name, message))
@@ -1923,6 +1917,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "named": [{"court": absent, "start": start, "end": start + len(court_name)}],
             "courts": sorted((absent, *supreme)),
             "out_of_corpus": [absent],
+            "names_installed": False,
         })
         self.assertEqual(reply_provenance["legs"]["controlling"]["courts"], supreme)
         self.assertEqual(json.loads(self.requests["controlling"].content)["filter"], {
@@ -1977,6 +1972,83 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(first["authority_tier"], "scotus")
         self.assertEqual(body["provenance"]["out_of_corpus_objects"], [])
         self.assertIs(body["provenance"]["objects"][0]["out_of_corpus"], False)
+        self.assertEqual([hit["chunk_id"] for hit in body["final_set"] if hit["seat"] == "pin"], [held_chunk])
+
+        self.keep_supreme_court_hits()
+        scoped = self.request(payload={**RETRIEVE, "message": f"{citation} in the First Circuit"})
+        self.assertEqual(scoped.status_code, 200, scoped.text)
+        body = scoped.json()
+        self.assertEqual((body["stage"], body["support_level"], body["final_set"]), ("retrieve", "none", []))
+        self.assertEqual([hit["chunk_id"] for hit in body["pool"] if hit["pinned"]], [held_chunk])
+        self.assertIs(body["provenance"]["support"]["out_of_corpus_scope"], True)
+        self.assertEqual(body["provenance"]["final_set"]["scope_dropped"], len(body["pool"]))
+
+    def test_eval_retrieve_caps_the_exact_object_request_and_reports_unsearched_references(self) -> None:
+        references = tuple(f"18 U.S.C. § {number}" for number in range(9901, 9908))
+        message = "Fictitious statute lookups for " + "; ".join(references)
+        extracted = extract(message)
+        self.assertEqual(tuple(obj.text for obj in extracted), references)
+        cap = RETRIEVAL_CONFIG["exact_object_cap"]
+        assert isinstance(cap, int)
+        empty = turn_fixture("objects-msearch-empty.json")["responses"][0]
+        self.upstream_replies[self.msearch_path] = {"responses": [empty] * cap}
+
+        response = self.request(payload={**RETRIEVE, "message": message}, private_values=references)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        request = self.requests[self.msearch_path]
+        searches = [json.loads(line)["query"]["bool"]["filter"] for line in request.content.splitlines()[1::2]]
+        self.assertEqual(searches, [
+            [{"term": {"cites": {"value": obj.key, "case_insensitive": True}}}] for obj in extracted[:cap]
+        ])
+        detail = response.json()["provenance"]
+        self.assertEqual(detail["legs"]["objects"], {
+            "store": "opensearch", "limit": RETRIEVAL_CONFIG["reservations.exact_object"],
+            "returned": 0, "searches": cap, "cap": cap, "past_cap": len(references) - cap,
+        })
+        self.assertEqual([entry["index"] for entry in detail["objects"]], list(range(len(references))))
+        self.assertEqual([entry["searched"] for entry in detail["objects"]], [index < cap for index in range(len(references))])
+        self.assertEqual([entry["index"] for entry in detail["out_of_corpus_objects"]], list(range(cap)))
+
+    def test_full_turn_reports_references_past_the_cap_without_disclosing_their_text(self) -> None:
+        references = tuple(f"18 U.S.C. § {number}" for number in range(9911, 9918))
+        message = "Fictitious statute lookups for " + "; ".join(references)
+        payload_body = {**FULL_TURN, "message": message}
+        cap = RETRIEVAL_CONFIG["exact_object_cap"]
+        assert isinstance(cap, int)
+        skipped = len(references) - cap
+        empty = turn_fixture("objects-msearch-empty.json")["responses"][0]
+        self.upstream_replies[self.msearch_path] = {"responses": [empty] * cap}
+        text = "The fictitious harbor stayed open."
+        self.completions = [completion(FixtureStream(sse(payload({"content": text}, finish_reason="stop"))))]
+
+        emitted = self.read_events(self.request(payload=payload_body, private_values=references))
+
+        searches = self.requests[self.msearch_path].content.splitlines()[1::2]
+        self.assertEqual(len(searches), cap)
+        phase, = (data for kind, data in emitted if kind == "phase" and data["stage"] == "retrieve")
+        detail = phase["retrieval"]["provenance"]
+        self.assertEqual(detail["legs"]["objects"]["past_cap"], skipped)
+        self.assertEqual([entry["searched"] for entry in detail["objects"]], [True] * cap + [False] * skipped)
+        self.assertIn(f"{cap} references not found · {skipped} references not searched", phase["line"])
+        _, provenance_block, _ = self.legal_request_messages()[-1]["content"].rsplit("\n\n", 2)
+        self.assertEqual(provenance_block.splitlines()[-skipped:], [
+            f"The statute identified as object {number} in the question was not searched for by name, "
+            "because the question names more references than Legal searches for by name."
+            for number in range(cap + 1, len(references) + 1)
+        ])
+        kind, answer = emitted[-1]
+        self.assertEqual((kind, answer["end"]), ("answer", "complete"))
+        reach, = (part["text"] for part in answer["parts"] if part["kind"] == "reach")
+        self.assertIn(
+            f"Legal searched for the first {cap} different references in your question by name and not the {skipped} after them.",
+            reach,
+        )
+        self.assertEqual(json.loads(self.turn_row()["provenance"])["legs"]["objects"], detail["legs"]["objects"])
+
+        self.upstream_replies[self.msearch_path] = httpx.Response(503, text=references[-1])
+        refused = self.request(payload=payload_body, private_values=references)
+        self.assert_refused(refused, 503, "store_unavailable", "objects", pinned=True)
 
     def test_unmatched_keyed_object_is_unresolved_and_seats_nothing(self) -> None:
         message = "Fictitious statute lookup for 18 U.S.C. § 9999"
@@ -1995,7 +2067,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(provenance["objects"], [{
             "index": 0, "type": "statute", "start": obj.start, "end": obj.end,
             "pattern_id": obj.pattern_id, "fields": ["cites"], "leg": 0, "hits": {"matched": 0},
-            "seats": 0, "out_of_corpus": True,
+            "seats": 0, "final_seats": 0, "out_of_corpus": True, "searched": True,
         }])
         self.assertEqual(provenance["out_of_corpus_objects"], [{
             "index": 0, "type": "statute", "resolved": "unresolved", "citing_hits": 0,
@@ -2044,7 +2116,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 "index": index, "type": obj.type, "start": obj.start, "end": obj.end,
                 "pattern_id": obj.pattern_id, "fields": ["caption", "cites"], "leg": 0,
                 "hits": {"held": 0, "citing": len(citing_rows)},
-                "seats": cap if index == 0 else 0, "out_of_corpus": True,
+                "seats": cap if index == 0 else 0, "final_seats": cap, "out_of_corpus": True, "searched": True,
             }
             for index, obj in enumerate(citations)
         ])
@@ -2055,6 +2127,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(provenance["legs"]["objects"], {
             "store": "opensearch", "limit": RETRIEVAL_CONFIG["reservations.exact_object"],
             "returned": len(citing_rows), "searches": len(responses),
+            "cap": RETRIEVAL_CONFIG["exact_object_cap"], "past_cap": 0,
         })
         self.assertEqual(provenance["fusion"]["pinned"], cap)
         self.assertEqual(provenance["fusion"]["pinned_cut"], len(citing_rows) - cap)
@@ -2105,7 +2178,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 ])
                 self.assertEqual([hit["chunk_id"] for hit in reply_body["pool"] if hit["pinned"]], [row["_id"] for row in kept])
 
-    def test_legal_provenance_uses_final_citing_passages_and_the_absent_court_name(self) -> None:
+    def test_full_turn_reports_the_reference_left_without_evidence_by_the_budget(self) -> None:
         citations = ("444 U. S. 987", "444 U. S. 988")  # Fictitious reporter cites.
         message = f"How would the FiRsT CiR. or Eleventh Circuit read {citations[0]} and {citations[1]}?"
         exact = tuple(
@@ -2124,6 +2197,8 @@ class TurnEndpoint(TurnEndpointFixture):
             for response in (empty_held, {**citing, "hits": {**single_hit, "hits": [citing_row]}})
         ]
         self.upstream_replies[self.msearch_path] = reply
+        text = "The fictitious harbor stayed open."
+        self.completions = [completion(FixtureStream(sse(payload({"content": text}, finish_reason="stop"))))]
 
         token_budget = self.passage_doc["_source"]["token_count"]
         emitted = self.read_events(self.request(payload={
@@ -2135,6 +2210,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual([hit["chunk_id"] for hit in retrieval["pool"]], [row["_id"] for row in citing_rows])
         self.assertEqual([hit["chunk_id"] for hit in retrieval["final_set"]], [citing_rows[0]["_id"]])
         self.assertEqual([obj["hits"]["citing"] for obj in retrieval["provenance"]["objects"]], [1, 1])
+        self.assertEqual(retrieval["provenance"]["final_set"]["objects_unseated"], [1])
         absent_court = "ca1"
         self.assertEqual(retrieval["provenance"]["filters"]["user_stated_scope"]["out_of_corpus"], [absent_court])
         installed_court, = self.settings.courts_circuit
@@ -2143,7 +2219,8 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(
             phase["line"],
             f"Searched {self.lockfile} · limited to {court_name}, {courts[installed_court]['name']}"
-            f" · {court_name} is outside the corpus · {len(citations)} references not found · 1 passage",
+            f" · {court_name} is outside the corpus · {len(citations)} references not found"
+            " · 1 reference left out for length · 1 passage",
         )
         _, provenance_block, _ = self.legal_request_messages()[-1]["content"].rsplit("\n\n", 2)
         self.assertEqual(provenance_block.splitlines()[3:], [
@@ -2155,7 +2232,12 @@ class TurnEndpoint(TurnEndpointFixture):
             " At least one passage in the evidence cites it.",
             "The case citation identified as object 2 in the question was not found in the courts searched.",
             f"The court you named, {court_name}, is outside GIDEON's corpus.",
+            "Passages were found for the case citation identified as object 2 in the question, but none fit in the evidence.",
         ])
+        kind, answer = emitted[-1]
+        self.assertEqual((kind, answer["end"]), ("answer", "complete"))
+        reach, = (part["text"] for part in answer["parts"] if part["kind"] == "reach")
+        self.assertIn("Legal found passages for one reference in your question that were too long to include.", reach)
 
     def test_missing_adapter_logs_one_startup_warning_and_refuses_extraction(self) -> None:
         self.case_extractor = None
@@ -3449,10 +3531,12 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(summary, {
             "k": limit, "mode": config["hierarchy.mode"], "ordered_by": "weighted",
             "reserved_controlling": config["final_reserved_controlling"],
+            "reserved_exact_object": config["final_reserved_exact_object"],
             "per_document_cap": config["per_document_cap"], "budget_tokens": config["context_budget_tokens"],
             "candidates": candidate_count, "size": limit, "pinned": 0, "controlling_seated": 0,
+            "pins_past_share": 0, "object_seats": {},
             "by_tier": {"persuasive": limit}, "tokens": limit * source["token_count"],
-            "document_capped": 0, "exempt_documents": 0, "budget_dropped": 0, "objects_unseated": [],
+            "document_capped": 0, "exempt_documents": 0, "budget_dropped": 0, "scope_dropped": 0, "objects_unseated": [],
             "document_cap_exemption": "cite",
             "floor": floor, "floor_dropped": 0, "best_under_floor": None,
         })
@@ -3492,6 +3576,18 @@ class TurnEndpoint(TurnEndpointFixture):
             self.upstream_replies[path] = reply
         lexical_reply = turn_fixture("lexical-collapsed.json")
         lexical_reply["hits"].update({"hits": [], "total": {"value": 0, "relation": "eq"}, "max_score": None})
+        self.upstream_replies[self.lexical_path] = lexical_reply
+
+    def keep_supreme_court_hits(self) -> None:
+        supreme = self.settings.courts_scotus
+        for path, fixture in ((self.dense_path, "dense-grouped.json"), ("controlling", "controlling-grouped.json")):
+            reply = turn_fixture(fixture)
+            reply["result"]["groups"] = [
+                group for group in reply["result"]["groups"] if group["hits"][0]["payload"]["court"] in supreme
+            ]
+            self.upstream_replies[path] = reply
+        lexical_reply = turn_fixture("lexical-collapsed.json")
+        lexical_reply["hits"]["hits"] = [row for row in self.lexical_hits if row["_source"]["court"] in supreme]
         self.upstream_replies[self.lexical_path] = lexical_reply
 
     def empty_retrieval_with_citation(self) -> str:
@@ -3661,6 +3757,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "floor": floor, "dropped": len(scores), "best_under_floor": max(scores),
             "question": {"kind": "law", "decided_by": "default", "every_instance": False},
             "exemption": None,
+            "out_of_corpus_scope": False,
         }
         self.assertEqual(body["provenance"]["support"], support)
         row = self.turn_row()
@@ -3671,6 +3768,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(json.loads(row["misses"]), [{
             "kind": "abstention", "floor": floor, "best_score": max(scores),
             "chunk_ids": [entry["chunk_id"] for entry in body["pool"]],
+            "scope_courts": [],
         }])
 
     def test_abstention_streams_only_retrieval_and_notice_and_keeps_the_row_pool(self) -> None:
@@ -3733,12 +3831,13 @@ class TurnEndpoint(TurnEndpointFixture):
             "kind": "abstention", "floor": RETRIEVAL_CONFIG["abstention.floor"],
             "best_score": max(result["relevance_score"] for result in fixture["results"]),
             "chunk_ids": [entry["chunk_id"] for entry in retrieval["pool"]],
+            "scope_courts": [],
         }])
         self.assertIsNone(row["engine_counters"])
         self.assertIsNone(row["generator_repository"])
 
     def test_scoped_abstention_names_the_absent_court_from_the_court_file(self) -> None:
-        self.empty_retrieval_legs()
+        self.keep_supreme_court_hits()
         typed_court = "FiRsT CiR."
         message = f"{MESSAGE} in the {typed_court}"
         court_file = turn_fixture("courts.json")
@@ -3748,9 +3847,21 @@ class TurnEndpoint(TurnEndpointFixture):
 
         response = self.request(payload={"message": message}, private_values=(message, typed_court))
 
-        (phase_kind, phase), (answer_kind, answer) = self.read_events(response)
-        self.assertEqual((phase_kind, answer_kind, answer["end"]), ("phase", "answer", "abstained"))
-        self.assertEqual(phase["retrieval"]["provenance"]["filters"]["user_stated_scope"]["out_of_corpus"], [court_id])
+        emitted = self.read_events(response)
+        (phase_kind, phase), (answer_kind, answer) = emitted
+        self.assertEqual((phase_kind, phase["stage"], answer_kind), ("phase", "retrieve", "answer"))
+        retrieval = phase["retrieval"]
+        self.assertEqual((retrieval["support_level"], retrieval["final_set"]), ("none", []))
+        scope = retrieval["provenance"]["filters"]["user_stated_scope"]
+        self.assertEqual(scope["out_of_corpus"], [court_id])
+        self.assertIs(scope["names_installed"], False)
+        support = retrieval["provenance"]["support"]
+        self.assertIs(support["out_of_corpus_scope"], True)
+        self.assertEqual(self.engine_requests, [])
+        self.connect.assert_awaited_once()  # Retrieval pins the generation before the rule can apply.
+        self.assertEqual(self.requests.keys(), {
+            MODELS_ROUTE, "/v1/embeddings", self.dense_path, self.lexical_path, "controlling", self.mget_path,
+        })
         self.assertEqual(
             phase["line"],
             f"Searched {self.lockfile} · limited to {court_name} · {court_name} is outside the corpus"
@@ -3758,7 +3869,58 @@ class TurnEndpoint(TurnEndpointFixture):
         )
         searched = self.searched_fixture_corpus((self.lockfile,), court_ids=self.settings.courts_scotus)
         self.assertEqual(answer["text"], notice.abstention_notice(searched, (court_name,)))
-        self.assertNotIn(court_name, repr(self.turn_row()))
+        row = self.assert_answer_row(emitted, "abstained")
+        self.assertNotIn(court_name, repr(row))
+        self.assertEqual(json.loads(row["misses"])[0]["scope_courts"], [court_id])
+        self.assertEqual(json.loads(row["provenance"])["support"], support)
+
+        enabled_counts = retrieval["provenance"]["final_set"]
+        response = self.request(payload={
+            "message": message, "overrides": {"abstention.out_of_corpus_scope": "off"},
+        }, private_values=(message, typed_court))
+        emitted = self.read_events(response)
+        row = self.assert_answer_row(emitted, "complete")
+        selected = json.loads(row["evidence"])
+        self.assertTrue(selected)
+        self.assertEqual(enabled_counts["scope_dropped"], len(selected))
+        self.assertEqual(json.loads(row["pool"]), retrieval["pool"])
+        provenance = json.loads(row["provenance"])
+        self.assertEqual(provenance["filters"]["user_stated_scope"], scope)
+        self.assertIs(provenance["support"]["out_of_corpus_scope"], False)
+        self.assertIsNone(row["misses"])
+
+    def test_naming_the_supreme_court_beside_an_uninstalled_court_keeps_the_answer(self) -> None:
+        self.keep_supreme_court_hits()
+        message = f"{MESSAGE} in the First Circuit or the Supreme Court?"
+
+        emitted = self.read_events(self.request(payload={"message": message}))
+
+        row = self.assert_answer_row(emitted, "complete")
+        detail = json.loads(row["provenance"])
+        self.assertEqual(detail["filters"]["user_stated_scope"]["out_of_corpus"], ["ca1"])
+        self.assertIs(detail["filters"]["user_stated_scope"]["names_installed"], True)
+        self.assertIs(detail["support"]["out_of_corpus_scope"], False)
+        self.assertTrue(json.loads(row["evidence"]))
+
+    def test_scope_abstention_keeps_the_floor_miss_when_no_hits_remain(self) -> None:
+        self.keep_supreme_court_hits()
+        fixture = turn_fixture("rerank-under-floor.json")
+        score, = (result for result in fixture["results"] if result["index"] == 0)
+        reranker = Mock(return_value=httpx.Response(200, json={**fixture, "results": [score]}))
+        settings = self.reranker_settings(reranker)
+        message = f"{MESSAGE} in the First Circuit?"
+
+        emitted = self.read_events(self.request(settings=settings, payload={"message": message}))
+
+        row = self.assert_answer_row(emitted, "abstained")
+        candidate, = json.loads(row["pool"])
+        detail = json.loads(row["provenance"])
+        self.assertIs(detail["support"]["out_of_corpus_scope"], True)
+        self.assertEqual(detail["final_set"]["scope_dropped"], 0)
+        self.assertEqual(json.loads(row["misses"]), [{
+            "kind": "abstention", "scope_courts": ["ca1"], "floor": RETRIEVAL_CONFIG["abstention.floor"],
+            "best_score": score["relevance_score"], "chunk_ids": [candidate["chunk_id"]],
+        }])
 
     def test_empty_existence_stream_completes_with_the_scoped_result(self) -> None:
         self.empty_retrieval_legs()
@@ -3769,6 +3931,8 @@ class TurnEndpoint(TurnEndpointFixture):
 
         for suffix, court_names in (("", ()), (" in the FiRsT CiR.", (court_name,))):
             with self.subTest(courts=court_names):
+                if court_names:
+                    self.keep_supreme_court_hits()
                 self.plan_reply = httpx.Response(200, json=planner_completion(intent="existence"))
                 response = self.request(
                     payload={"message": f"{MESSAGE}{suffix}", "overrides": {"query_plan": "on"}},
@@ -3780,11 +3944,14 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual((phase_kind, phase["stage"], answer_kind), ("phase", "retrieve", "answer"))
                 retrieval = phase["retrieval"]
                 self.assertEqual(retrieval["support_level"], "none")
-                self.assertEqual((retrieval["pool"], retrieval["final_set"]), ([], []))
+                self.assertEqual(retrieval["final_set"], [])
+                self.assertIs(bool(retrieval["pool"]), bool(court_names))
                 provenance = retrieval["provenance"]
                 self.assertEqual((provenance["plan_mode"], provenance["route"]), ("on", "existence"))
                 support = provenance["support"]
                 self.assertEqual(support["exemption"], "existence")
+                self.assertIs(support["out_of_corpus_scope"], bool(court_names))
+                self.assertEqual(provenance["final_set"]["scope_dropped"], len(retrieval["pool"]))
                 stated_scope = provenance["filters"]["user_stated_scope"]
                 if court_names:
                     self.assertEqual(stated_scope["out_of_corpus"], [court_id])
@@ -3807,6 +3974,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual(json.loads(row["evidence"]), [])
                 self.assertEqual(json.loads(row["misses"]), [{
                     "kind": "abstention", "floor": support["floor"], "best_score": None, "chunk_ids": [],
+                    "scope_courts": [court_id] if court_names else [],
                 }])
                 self.assertIsNone(row["engine_counters"])
                 self.assertIsNone(row["generator_repository"])
@@ -3999,6 +4167,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertIsNone(json.loads(row["provenance"])["support"]["exemption"])
                 self.assertEqual(json.loads(row["misses"]), [{
                     "kind": "abstention", "floor": config["abstention.floor"], "best_score": None, "chunk_ids": [],
+                    "scope_courts": [],
                 }])
 
     def test_thin_turn_prompts_with_the_thin_instruction_and_keeps_the_above_floor_hit(self) -> None:
@@ -4564,7 +4733,11 @@ class TurnEndpoint(TurnEndpointFixture):
         row = self.assert_answer_row(emitted, "complete")
         self.assertEqual(row["support_level"], "thin")
         retrieve = emitted[1][1]
-        self.assertEqual(retrieve["retrieval"]["provenance"]["filters"]["user_stated_scope"]["out_of_corpus"], [outside])
+        provenance = retrieve["retrieval"]["provenance"]
+        self.assertEqual(provenance["filters"]["user_stated_scope"]["out_of_corpus"], [outside])
+        self.assertIs(provenance["support"]["out_of_corpus_scope"], False)
+        self.assertIs(json.loads(row["provenance"])["support"]["out_of_corpus_scope"], False)
+        self.assertIsNone(row["misses"])
         self.assertIn(name, retrieve["line"])
         released = "".join(composed_event_text(data) for kind, data in emitted if kind == "text")
         self.assert_answer_close(emitted[-1][1], released, lockfiles=[label], court_ids=(), support_level="thin")

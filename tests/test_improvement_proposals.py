@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import NoReturn, cast
 from unittest.mock import patch
 
+from test_improvement_upstream import watch_state_row
+
 from gideon import cli
 from gideon.evaluation import challenger, evalset, judgments, record
 from gideon.evaluation.command import git_argv
@@ -216,8 +218,10 @@ class RecordingHost(ReadOnlyHost):
         self,
         *,
         root: bool = True,
+        build_box: bool = True,
         registry_text: str | None = None,
         returncodes: tuple[int, ...] = (0, 0),
+        run_stdout_by_sql: Mapping[str, str] | None = None,
         run_error: OSError | None = None,
     ) -> None:
         files = {
@@ -225,9 +229,10 @@ class RecordingHost(ReadOnlyHost):
                 REGISTRY_PATH.read_text(encoding="utf-8")
                 if registry_text is None else registry_text
             ),
-            _key(BUILD_BOX_PATH): "fictional marker\n",
         }
-        super().__init__(files=files)
+        if build_box:
+            files[_key(BUILD_BOX_PATH)] = "fictional marker\n"
+        super().__init__(files=files, run_stdout_by_sql=run_stdout_by_sql)
         self.root = root
         self.returncodes = returncodes
         self.run_error = run_error
@@ -254,7 +259,8 @@ class RecordingHost(ReadOnlyHost):
         if self.run_error is not None:
             raise self.run_error
         return subprocess.CompletedProcess(
-            list(command), self.returncodes[len(self.calls) - 1], "", "fictional diagnostic"
+            list(command), self.returncodes[len(self.calls) - 1],
+            self.run_stdout_by_sql.get(input or "", ""), "fictional diagnostic",
         )
 
 
@@ -936,6 +942,24 @@ class RecordCase(unittest.TestCase):
             "proposals: 1 fired, 1 sections, 0 skipped",
             proposals.RECORDED_LINE.format(fired=1),
         ])
+
+    def test_open_upstream_notice_counts_only_on_the_build_box(self) -> None:
+        line = json.dumps(watch_state_row("fictional-open"))
+        for build_box, fired in ((True, 1), (False, 0)):
+            with self.subTest(build_box=build_box):
+                host = RecordingHost(
+                    build_box=build_box,
+                    returncodes=(0, 0, 0),
+                    run_stdout_by_sql={upstream.STATEMENT: line},
+                )
+                code, stdout, stderr = self._cli(host, (upstream.UPSTREAM_SECTION,))
+
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertEqual(stdout.splitlines()[-2:], [
+                    f"proposals: {fired} fired, 1 sections, 0 skipped",
+                    proposals.RECORDED_LINE.format(fired=fired),
+                ])
+                self.assertEqual(self._detail(self._write_input(host))["fired"], fired)
 
     def test_refused_section_still_writes_count_and_exits_one(self) -> None:
         host = RecordingHost()

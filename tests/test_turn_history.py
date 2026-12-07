@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import patch
 
+from test_turn_notice import OVERFLOW_FORMS
+
 from gideon.casecite.found import CITE_FORMS, CiteForm, CiteKind, FoundCitation
 from gideon.turn import history, notice
 from gideon.turn.history import (
@@ -89,11 +91,13 @@ class TurnHistory(unittest.TestCase):
         choices: tuple[Literal["scope", "every_instance"] | None, ...] = (None, "scope", "every_instance")
         expected = counted_name_only(answer, (finding,))
         self.assertEqual(expected.citations_removed, 1)
-        for courts, choice, support, checked in product((corpus.court_names, ()), choices, ("ok", "thin"), (False, True)):
-            with self.subTest(courts=courts, choice=choice, support=support, checked=checked):
+        for courts, choice, support, checked, (overflow, _, _) in product(
+            (corpus.court_names, ()), choices, ("ok", "thin"), (False, True), OVERFLOW_FORMS,
+        ):
+            with self.subTest(courts=courts, choice=choice, support=support, checked=checked, overflow=overflow):
                 block = notice.closing_block(
                     replace(corpus, court_names=courts), labels,
-                    checked_text=checked, support_level=support, closing_sentence=choice,
+                    checked_text=checked, support_level=support, closing_sentence=choice, overflow=overflow,
                 )
                 stored = f"{answer}\n\n{block}" if block else answer
                 self.assertEqual(counted_name_only(stored, (finding,)), expected)

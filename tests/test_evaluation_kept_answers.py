@@ -29,6 +29,7 @@ class KeptAnswers(unittest.TestCase):
         self.header = kept_answers.KeptHeader(
             kept_answers.FORMAT, "fictitious-run", "research-qa-synthesis",
             judge.PROMPT_REGISTRY["synthesis@2"].id, "0.0.0-fictitious",
+            generator_repo="example/fictitious-kept-generator", generator_revision="a1" * 20,
         )
         grading = judge.Grading(self.header.judge_prompt, verdict=judge.Verdict({
             "score": 1, "reason": REASON, "failure_modes": [judge.FAILURE_MODES[0]],
@@ -54,6 +55,10 @@ class KeptAnswers(unittest.TestCase):
         self.assertEqual(kept_answers.KeptPin(len(lines), hashlib.sha256(data).hexdigest()), written)
         self.assertEqual(kept_answers.pin(data), written)
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        header = json.loads(lines[0])
+        self.assertEqual(header["format"], 2)
+        self.assertEqual(header["generator_repo"], self.header.generator_repo)
+        self.assertEqual(header["generator_revision"], self.header.generator_revision)
         for line, answer in zip(lines[1:], records, strict=True):
             self.assertEqual(json.loads(line)["judge"], answer.judge)
         read = kept_answers.read(self.path)
@@ -68,6 +73,37 @@ class KeptAnswers(unittest.TestCase):
         self.assertEqual(reread.answers, records)
         self.assertEqual(reread.pin, kept_answers.KeptPin(written.lines, hashlib.sha256(changed).hexdigest()))
         self.assertNotEqual(reread.pin, written)
+
+    def test_format_one_header_is_refused(self) -> None:
+        kept_answers.write(self.path, self.header, ())
+        header = json.loads(self.path.read_bytes())
+        header["format"] = 1
+        del header["generator_repo"], header["generator_revision"]
+        self.path.write_text(json.dumps(header) + "\n", encoding="utf-8")
+        self.assertEqual(kept_answers.read(self.path), kept_answers.KeptReadResult(findings=(
+            kept_answers.Finding(1, "format", "invalid value"),
+            kept_answers.Finding(1, "generator_repo", "missing key"),
+            kept_answers.Finding(1, "generator_revision", "missing key"),
+        )))
+
+    def test_malformed_generator_pins_are_refused_by_the_writer_and_reader(self) -> None:
+        kept_answers.write(self.path, self.header, ())
+        header = self.path.read_text(encoding="utf-8")
+        for field, value in (
+            ("generator_repo", "fictitious-unqualified-name"),
+            ("generator_repo", 42),
+            ("generator_revision", self.header.generator_revision.upper()),
+            ("generator_revision", "fictitious-branch"),
+        ):
+            with self.subTest(field=field, value=value):
+                malformed = json.loads(header)
+                malformed[field] = value
+                self.path.write_text(json.dumps(malformed) + "\n", encoding="utf-8")
+                findings = (kept_answers.Finding(1, field, "invalid value"),)
+                self.assertEqual(kept_answers.read(self.path), kept_answers.KeptReadResult(findings=findings))
+                with self.assertRaises(kept_answers.KeptWriteError) as caught:
+                    kept_answers.write(self.path, kept_answers.KeptHeader(**malformed), ())
+                self.assertEqual(caught.exception.findings, findings)
 
     def test_read_collects_closed_shape_and_duplicate_findings_without_values(self) -> None:
         kept_answers.write(self.path, self.header, (self.answer,))

@@ -15,7 +15,7 @@ from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
-CITATION_FORMAT: Final = 8
+CITATION_FORMAT: Final = 9
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -73,6 +73,7 @@ _GOVERNMENT_PARTIES: Final = frozenset({"united states", "state", "commonwealth"
 
 # The readings that explain the party shown in a source name.
 PARTY_READINGS: Final = (
+    "company named for a person",
     "proceeding", "ampersand", "alias", "mark or digit", "comma", "connective", "entity word",
     "place name", "lower-case word", "capitals", "contraction or possessive", "abbreviated last word",
     "long", "family name first", "descriptive first word", "particle after two names", "second name",
@@ -81,6 +82,13 @@ PARTY_READINGS: Final = (
     "first named, inverted", "first named, comma", "first named, and", "first named, docket numbers",
     "first named, lost commas", "first named, ampersand",
 )
+_COMPANY_PHRASES_BY_FIRST: Final = {
+    first: tuple(phrases)
+    for first, phrases in groupby(
+        (tuple(phrase.split()) for phrase in sorted(partynames.COMPANY_PHRASES)),
+        key=lambda words: words[0],
+    )
+}
 _PARTICLE_WORDS: Final = frozenset(word for particle in partynames.PARTICLES for word in particle)
 _SPLITTABLE: Final = frozenset({"alias", "mark or digit", "comma", "connective", "ampersand"})
 _EDGE: Final = ".,;:()[]'\"’“”"
@@ -319,6 +327,17 @@ def _fold(word: str) -> str:
     return word.casefold().strip(_EDGE)
 
 
+def _holds_company_phrase(party: str) -> bool:
+    """Say whether the party holds a listed company phrase as whole consecutive words."""
+
+    folds = tuple(fold for fold in map(_fold, party.split()) if fold)
+    return any(
+        folds[index:index + len(phrase)] == phrase
+        for index, fold in enumerate(folds)
+        for phrase in _COMPANY_PHRASES_BY_FIRST.get(fold, ())
+    )
+
+
 def _title(word: str) -> bool:
     fold = _fold(word)
     if fold in partynames.TITLES:
@@ -417,6 +436,8 @@ def _after_title(party: str, words: list[str], united_states: bool) -> bool:
 def _guard(party: str, united_states: bool) -> tuple[str | None, str]:
     """Return the guard that keeps the party whole or the evidence for reducing it."""
 
+    if _holds_company_phrase(party):
+        return "company named for a person", ""
     folded = party.casefold()
     if folded.startswith(partynames.PROCEEDINGS):
         return "proceeding", ""

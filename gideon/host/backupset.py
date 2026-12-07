@@ -5,15 +5,15 @@ import json
 import math
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Final, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from gideon.host import cas, nogpu, report
+from gideon.host import cas, nogpu, report, servedpins
 from gideon.host.render import ARTIFACTS
 from gideon.host.render.opensearch import OPENSEARCH_SNAPSHOTS_ROOT
 from gideon.host.render.pgbackrest import REPOSITORY_PATH
@@ -154,6 +154,20 @@ def inventory_roots(checkout: str) -> tuple[InventoryRoot, ...]:
         InventoryRoot("data-bulk-cas", os.fspath(cas.ROOT), (".*",), RootKind.STORE, False, False),
         InventoryRoot("pgbackrest", REPOSITORY_PATH, (), RootKind.REPOSITORY, False, False),
     )
+
+
+def under_excluded_root(path: Path, checkout: PathLike, resolve: Callable[[str], str] = os.path.realpath) -> bool:
+    """Check a resolved path against the backup roots, staging, and the install home."""
+
+    sources = [root.source for root in inventory_roots(os.fspath(checkout))]
+    sources += [STAGING, os.fspath(servedpins.INSTALL_HOME)]
+    return any(path.is_relative_to(Path(resolve(os.path.normpath(source)))) for source in sources)
+
+
+def inside_checkout(path: Path, host: Host) -> bool:
+    """Check a resolved path and its parents for a checkout's .git marker."""
+
+    return any(host.exists(parent / ".git") for parent in (path, *path.parents))
 
 
 class Kind(StrEnum):

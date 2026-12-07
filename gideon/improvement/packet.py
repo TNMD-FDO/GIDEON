@@ -40,7 +40,6 @@ BUCKETS: Final[tuple[Bucket, ...]] = (
 PACKET_FORMAT: Final[int] = 2
 MONTH_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 _TIME_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%SZ"
-_INSTALL_HOME: Final[Path] = Path("/opt/gideon")
 _OUTSIDE_FIX: Final[str] = (
     "Name an absolute directory under /root, such as /root/candidates/<YYYY-MM>, then retry."
 )
@@ -152,26 +151,6 @@ def _resolved(path: PathLike, resolve: Resolve) -> Path:
     return Path(resolve(os.path.normpath(os.fspath(path))))
 
 
-def _contains(parent: Path, child: Path) -> bool:
-    return child == parent or parent in child.parents
-
-
-def _under_excluded_root(path: Path, checkout: Path, resolve: Resolve) -> bool:
-    sources = [root.source for root in backupset.inventory_roots(os.fspath(checkout))]
-    sources += [backupset.STAGING, os.fspath(_INSTALL_HOME)]
-    return any(_contains(_resolved(source, resolve), path) for source in sources)
-
-
-def _inside_checkout(path: Path, host: Host) -> bool:
-    current = path
-    while True:
-        if host.exists(current / ".git"):
-            return True
-        if current.parent == current:
-            return False
-        current = current.parent
-
-
 def judge_out(
     path: PathLike,
     checkout: PathLike,
@@ -184,13 +163,13 @@ def judge_out(
         return Problem("The packet output path must be absolute.", _OUTSIDE_FIX)
 
     output = _resolved(path, resolve)
-    if _under_excluded_root(output, Path(os.fspath(checkout)), resolve):
+    if backupset.under_excluded_root(output, Path(os.fspath(checkout)), resolve):
         return Problem(
             "The packet would be carried by a backup set or the install home.",
             _OUTSIDE_FIX,
         )
     try:
-        if _inside_checkout(output, host):
+        if backupset.inside_checkout(output, host):
             return Problem("The packet would be inside a checkout.", _CHECKOUT_FIX)
     except OSError:
         return Problem("The output path could not be checked for a checkout.", _CHECKOUT_FIX)

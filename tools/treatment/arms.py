@@ -32,6 +32,14 @@ ARMS: Final[tuple[Arm, ...]] = (
         "procedural-before", replace(RULES_1, procedural_before=True),
         "Exclude a procedural object before the verb on a performed read", True,
     ),
+    Arm(
+        "comma-skip", replace(RULES_1, comma_skip=True),
+        "Skip cites after a verb with a comma form", True,
+    ),
+    Arm(
+        "actor-skip", replace(RULES_1, actor_skip=True),
+        "Skip cites of the verb's acting case", True,
+    ),
     Arm("negator-5", replace(RULES_1, negator_reach=5), "Longer negator reach", True),
     Arm("semicolon", replace(RULES_1, semicolon_boundary=True), "Semicolon boundary", True),
     Arm("no-direction", replace(RULES_1, direction=False), "Direction diagnostic", False),
@@ -41,7 +49,7 @@ ARMS: Final[tuple[Arm, ...]] = (
     ),
 )
 # The shipped rules: a registered arm's name, or a composition of them.
-SHIPPED: Final = "hyphenated,procedural-objects,procedural-before"
+SHIPPED: Final = "hyphenated,procedural-objects,procedural-before,comma-skip,actor-skip"
 
 
 def arm(name: str) -> Arm:

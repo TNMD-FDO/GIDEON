@@ -236,12 +236,16 @@ def _model_refusal(options: argparse.Namespace) -> StageResult | None:
     if options.model != "legal":
         return None
     for present, flag in (
-        (options.service, "--service"),
         (options.unfiltered, "--unfiltered"),
         (options.browser, "--browser"),
         (options.stream, "--stream"),
     ):
         if present:
+            if flag == "--stream" and options.service:
+                return StageResult(
+                    "preconditions", False, "the Legal service turn already streams",
+                    "Drop --stream, then retry.",
+                )
             return StageResult(
                 "preconditions",
                 False,
@@ -315,7 +319,7 @@ def main(
     root = checkout or Path(__file__).resolve().parents[2]
     output = options.out.resolve() if options.out is not None else None
     # Direct modes need no frontend eval password. Unfiltered reads the engine's
-    # served name and General's instruction; service mode addresses General.
+    # served name and General's instruction.
     direct_mode = options.service or options.unfiltered
     rendered_dir = stack_paths.turns_dir
     rendered_fix = _CI_RENDERED_FIX if stack_paths.name == CI_STACK else _RENDERED_FIX
@@ -515,7 +519,7 @@ def main(
             )
             return 1
         loaded_cases = selected_cases
-    if legal and loaded_cases.searched:
+    if legal and not options.service and loaded_cases.searched:
         print_stage(
             StageResult(
                 "preconditions",
@@ -585,6 +589,7 @@ def main(
         engine_call_fragment = " (2 per searched case)"
     engine_call_detail = f"{engine_calls} engine calls{engine_call_fragment}"
     shows_calls = bool(engine_call_fragment)
+    legal_door_detail = f"mode: service; model: {run_model}; " if legal and options.service else ""
     turns_detail = f"{turns} turns" + (
         f" ({options.concurrent} sessions)" if options.concurrent > 1 else ""
     )
@@ -595,7 +600,7 @@ def main(
     if engine_calls > SMOKE_TURNS and office_hours and not options.force:
         local_time = current.astimezone(ZoneInfo(timezone_name))
         detail = (
-            turns_detail
+            legal_door_detail + turns_detail
             + (f", {engine_call_detail}" if shows_calls else "")
             + f" during office hours ({local_time:%H:%M} {timezone_name})"
         )
@@ -638,6 +643,7 @@ def main(
             "preconditions",
             True,
             precondition_detail
+            + legal_door_detail
             + f"loaded {loaded_cases.origin}; {turns_detail}; "
             + (f"{engine_call_detail}; " if shows_calls else "")
             + window_detail

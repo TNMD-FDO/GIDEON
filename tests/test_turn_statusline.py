@@ -31,6 +31,8 @@ class StatusLines(unittest.TestCase):
             ("named_courts", [""], "empty status line name"),
             ("out_of_corpus_courts", [" "], "empty status line name"),
             ("out_of_corpus_object_count", -1, "negative status line count"),
+            ("not_searched_count", -1, "negative status line count"),
+            ("unseated_count", -1, "negative status line count"),
             ("passage_count", -1, "negative status line count"),
         ):
             with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, f"^{message}$"):

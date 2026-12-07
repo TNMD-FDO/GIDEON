@@ -36,8 +36,10 @@ class SearchResult:
 class ObjectLegResult:
     """Hits by object and the measured work of the shared request.
 
-    ``owners`` maps each object with a leg to the first object in message order
-    whose leg equals it, the one that seats the shared leg's hits.
+    ``owners`` maps each searched object to the first object in message order
+    whose leg equals it, the one that seats the shared leg's hits. ``past_cap``
+    lists the skipped objects in message order, and ``past_cap_legs`` counts
+    their distinct legs.
     """
 
     by_object: dict[int, tuple[SearchResult, ...]]
@@ -46,6 +48,9 @@ class ObjectLegResult:
     returned: int
     searches: int
     owners: dict[int, int]
+    cap: int
+    past_cap: tuple[int, ...]
+    past_cap_legs: int
 
 
 def _filter(search: ObjectSearch) -> dict[str, object]:
@@ -106,26 +111,42 @@ def parse_reply(reply: object, searches: Sequence[ObjectSearch]) -> tuple[Search
     return tuple(results)
 
 
+def _plan_legs(
+    objects: Sequence[TurnObject], message: str, cap: int,
+) -> tuple[dict[tuple[ObjectSearch, ...], int], dict[int, int], tuple[int, ...], int]:
+    """Plan the first distinct legs in message order and account for repeats."""
+
+    searched_legs: dict[tuple[ObjectSearch, ...], int] = {}
+    owners: dict[int, int] = {}
+    past_cap: list[int] = []
+    skipped_legs: set[tuple[ObjectSearch, ...]] = set()
+    for obj in objects:
+        leg = object_leg(obj.exact, obj.indexed_spelling, message)
+        if not leg:
+            continue
+        if leg not in searched_legs and len(searched_legs) == cap:
+            past_cap.append(obj.index)
+            skipped_legs.add(leg)
+            continue
+        owners[obj.index] = searched_legs.setdefault(leg, obj.index)
+    return searched_legs, owners, tuple(past_cap), len(skipped_legs)
+
+
 async def search(
     client: httpx.AsyncClient, user: str, password_file: Path, index: str, message: str,
-    objects: Sequence[TurnObject], reservation: int, *, collapse: bool, courts: Sequence[str] | None = None,
+    objects: Sequence[TurnObject], reservation: int, cap: int, *, collapse: bool, courts: Sequence[str] | None = None,
     clock: Callable[[], float] = time.monotonic, timeout: float = OBJECT_LEG_TIMEOUT_SECONDS,
 ) -> ObjectLegResult:
-    """Send each distinct leg once and return the ordered searches for each object."""
+    """Send the planned distinct legs once and return each searched object's results."""
 
-    legs = {
-        obj.index: leg for obj in objects
-        if (leg := object_leg(obj.exact, obj.indexed_spelling, message))
-    }
+    legs, owners, past_cap, past_cap_legs = _plan_legs(objects, message, cap)
     if not legs:
-        return ObjectLegResult({}, None, reservation, returned=0, searches=0, owners={})
+        return ObjectLegResult(
+            {}, None, reservation, returned=0, searches=0, owners=owners,
+            cap=cap, past_cap=past_cap, past_cap_legs=past_cap_legs,
+        )
 
-    first_object: dict[tuple[ObjectSearch, ...], int] = {}
-    for position, leg in legs.items():
-        first_object.setdefault(leg, position)
-    owners = {position: first_object[leg] for position, leg in legs.items()}
-    unique_legs = dict.fromkeys(legs.values())
-    searches = tuple(search for leg in unique_legs for search in leg)
+    searches = tuple(search for leg in legs for search in leg)
     body = query_body(searches, message, reservation, collapse=collapse, courts=courts)
     try:
         password = password_file.read_text(encoding="utf-8").strip()
@@ -153,8 +174,9 @@ async def search(
 
     results = parse_reply(reply, searches)
     ordered = iter(results)
-    by_leg = {leg: tuple(islice(ordered, len(leg))) for leg in unique_legs}
+    by_owner = {owner: tuple(islice(ordered, len(leg))) for leg, owner in legs.items()}
     return ObjectLegResult(
-        {index: by_leg[leg] for index, leg in legs.items()}, span, reservation,
+        {index: by_owner[owner] for index, owner in owners.items()}, span, reservation,
         returned=sum(len(result.hits) for result in results), searches=len(results), owners=owners,
+        cap=cap, past_cap=past_cap, past_cap_legs=past_cap_legs,
     )

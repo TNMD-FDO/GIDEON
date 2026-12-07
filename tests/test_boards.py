@@ -10,9 +10,12 @@ import subprocess
 import unittest
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
+
+from test_grafana import canned_grafana_connection
 
 from gideon.evaluation.turns import chromium
 from gideon.evaluation.turns.browser import PageError
@@ -1421,6 +1424,32 @@ class BoardRows(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("board: refuse — outside: Fictitious Grafana refusal", stdout)
         self.assertIn("Fix: Repair fictitious service.", stdout)
+
+    def test_named_uid_refused_sign_in_names_the_rotation(self) -> None:
+        self.addCleanup(report.set_installed_form, False)
+        uid = "outside-board"
+        factory = partial(grafana.Client, "http://127.0.0.1/grafana")
+        for installed in (False, True):
+            report.set_installed_form(installed)
+            for status in (401, 403):
+                connection = canned_grafana_connection(status, {"message": "Fictitious refusal."})
+                with (
+                    self.subTest(installed=installed, status=status),
+                    patch.object(grafana.Client, "_connection", return_value=connection),
+                ):
+                    host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
+                    code, stdout, stderr = self.invoke(
+                        host,
+                        FakePage(host, []),
+                        argv=[uid, "--out", str(OUTPUT)],
+                        client_factory=factory,
+                    )
+                    self.assertEqual((code, stderr), (1, ""))
+                    self.assertIn(
+                        f"board: refuse — {uid}: Grafana refused the sign-in as {GRAFANA_ADMIN_USER}. "
+                        f"Fix: {grafana.administrator_rotation_route()}",
+                        stdout.splitlines(),
+                    )
 
     def test_named_uid_invalid_json_client_error_is_board_refusal(self) -> None:
         host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))

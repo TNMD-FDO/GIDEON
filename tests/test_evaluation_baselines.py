@@ -71,6 +71,7 @@ class Baselines(unittest.TestCase):
         self.assertEqual(tuple(baselines.BASELINES), ("off", "plan-off", "plan-on"))
         self.assertEqual(baselines.BASELINES["off"], {
             "query_plan": "off", "rerank.stage1": "off", "rerank.stage2": "off", "abstention.floor": 0,
+            "abstention.out_of_corpus_scope": "off",
         })
         self.assertEqual(baselines.BASELINES["plan-off"], {"query_plan": "off"})
         self.assertEqual(baselines.BASELINES["plan-on"], {"query_plan": "on"})

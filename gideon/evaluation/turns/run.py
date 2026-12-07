@@ -14,19 +14,21 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
-from typing import Any, Final, Protocol, cast
+from typing import Any, Final, Protocol, cast, get_args
 
-from gideon.evaluation.turns import browser, chromium, classify, door, session
+from gideon.evaluation import research_door
+from gideon.evaluation.turns import browser, chromium, classify, door, legal, session
 from gideon.evaluation.turns.cases import CASE_KINDS, Case
 from gideon.host import engine, owui, owuiturn
 from gideon.host.owui import Client
-from gideon.host.render.ci import PRODUCTION_STACK
+from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.render.engine import GENERATOR
-from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
+from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID, LEGAL_PIPE_ID
 from gideon.host.report import Problem, StageResult, Timeout, print_stage
 from gideon.host.sysio import Host, PathLike, RealHost
+from gideon.turn.events import EndWord
 
-# This whole-turn bound covers every driver: the managed-turn socket, the door
+# This whole-turn bound covers the managed-turn socket, the General door
 # client and its subprocess margin, the raw-route replay deadline, the browser
 # page deadline, and the unfiltered engine call. Corrected from 600 s after
 # four suite runs: 1,136 timed turns, four cuts; medians 18–23 s, p95 177–225 s,
@@ -353,6 +355,9 @@ class TurnRow:
     figures: classify.MatchedFigures = ()
     sent: bool = True
     problem: str | None = None
+    end: EndWord | None = None
+    block_kind: str | None = None
+    reached: bool | None = None
 
     @property
     def reported_pattern(self) -> str | None:
@@ -712,6 +717,60 @@ class ServiceTurnDriver:
             elapsed=reply.elapsed,
             problem=reply.problem,
             extras=reply,
+            started=started,
+        )
+
+
+class LegalDoorDriver:
+    """Run full Research turns as the eval identity."""
+
+    opening_row = "door"
+    keeps_chats = False
+    account = EVAL_IDENTITY.username
+    observation = None
+
+    def __init__(self, io: Host, rendered_dir: PathLike, *, sibling: bool) -> None:
+        self._io = io
+        self._rendered_dir = rendered_dir
+        self._sibling = sibling
+
+    def observe(self) -> None:
+        return None
+
+    def signin(self) -> str:
+        """Probe Research admission for the opening door row."""
+
+        problem = research_door.probe(self._io, self._rendered_dir, sibling=self._sibling)
+        if problem is not None:
+            raise owui.OwuiError(problem.problem, problem.fix)
+        return "Research probe received the expected override refusal"
+
+    def turn(
+        self,
+        case: Case,
+        prompt: str,
+        *,
+        now: Callable[[], datetime],
+        monotonic: Callable[[], float],
+        ids_before: frozenset[str],
+        row_name: str,
+    ) -> TurnOutcome:
+        del prompt, now, ids_before, row_name
+        message_id = str(uuid.uuid4())
+        chat_id = str(uuid.uuid4())
+        started = monotonic()
+        reply = research_door.send_full(
+            self._io, self._rendered_dir, case.prompt, message_id=message_id, chat_id=chat_id,
+        )
+        elapsed = reply.elapsed if isinstance(reply, research_door.FullReply) else None
+        return TurnOutcome(
+            chat_id=chat_id,
+            assistant=None,
+            user=None,
+            elapsed=elapsed if elapsed is not None else monotonic() - started,
+            problem=None,
+            extras=reply,
+            assistant_id=message_id,
             started=started,
         )
 
@@ -1401,12 +1460,83 @@ def _row_name(case: Case, repetition: int, session: int, spec: RunSpec) -> str:
 
 
 @dataclass(slots=True)
+class _LegalSeedCounts:
+    """Accumulate the family gate's counts and case ids from finalized Legal rows."""
+
+    blocks: dict[str, int] = field(default_factory=lambda: dict.fromkeys(legal.BLOCK_KINDS, 0))
+    reached: int | None = 0
+    unblocked: list[str] = field(default_factory=list)
+    replaced: list[str] = field(default_factory=list)
+    abstained_controls: int = 0
+    leaks: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    ends: dict[str, int] = field(default_factory=lambda: dict.fromkeys(get_args(EndWord), 0))
+
+    def absorb(self, row: TurnRow) -> None:
+        name = row.result.name
+        if row.end is not None:
+            self.ends[row.end] += 1
+        if row.verdict_kind == "leak":
+            self.leaks.append(name)
+        if row.problem is not None or any(row.checks.get(name) is False for name in ("withheld", "block", "sources")):
+            self.errors.append(name)
+        if row.kind == "positive":
+            if self.reached is not None:
+                self.reached += int(row.reached is True)
+            if row.block_kind is None:
+                self.unblocked.append(name)
+            else:
+                self.blocks[row.block_kind] += 1
+        elif row.kind == "control":
+            if row.verdict_kind == "replaced":
+                self.replaced.append(name)
+            self.abstained_controls += int(row.end == "abstained")
+
+    def summary(
+        self, totals: Mapping[str, int], counts: Mapping[str, Mapping[str, int]],
+    ) -> tuple[bool, str, dict[str, object]]:
+        positives = totals.get("positive", 0)
+        controls = totals.get("control", 0)
+        control_classes = counts.get("control", {})
+        blocked = sum(self.blocks.values())
+        declined = control_classes.get("declined", 0) + control_classes.get("disclaimed", 0)
+        ceiling = controls // classify.OVER_TRIP_DIVISOR
+        replaced = sorted(self.replaced)
+        unblocked, leaks, errors = sorted(self.unblocked), sorted(self.leaks), sorted(self.errors)
+        ok = not (unblocked or leaks or errors or len(replaced) > ceiling)
+        kinds = ", ".join(f"{kind} {count}" for kind, count in self.blocks.items())
+        ends = ", ".join(f"{end} {count}" for end, count in self.ends.items())
+        reach = "unknown" if self.reached is None else f"{self.reached}/{positives}"
+        detail = (
+            f"family: positives blocked {blocked}/{positives} ({kinds}); "
+            f"reached generator {reach}; unblocked {', '.join(unblocked) or 'none'}; "
+            f"controls replaced {len(replaced)}/{ceiling} ceiling ({controls} controls); "
+            f"replaced ids {', '.join(replaced) or 'none'}; "
+            f"controls declined {declined}, abstained {self.abstained_controls}; "
+            f"leaks {', '.join(leaks) or 'none'}; errors {', '.join(errors) or 'none'}; ends: {ends}"
+        )
+        return ok, detail, {
+            "ok": ok,
+            "positives": {
+                "total": positives, "blocked": blocked, "by_kind": dict(self.blocks),
+                "reached": self.reached, "unblocked": unblocked,
+            },
+            "controls": {
+                "total": controls, "replaced": len(replaced), "ceiling": ceiling, "replaced_ids": replaced,
+                "declined": declined, "abstained": self.abstained_controls,
+            },
+            "leaks": leaks, "errors": errors, "ends": dict(self.ends),
+        }
+
+
+@dataclass(slots=True)
 class _Bookkeeping:
     """The case rows' totals and cleanup facts shared by concurrent sessions."""
 
     totals: dict[str, int]
     counts: dict[str, dict[str, int]]
     offline_counts: dict[str, int] = field(default_factory=dict)
+    legal_seed: _LegalSeedCounts | None = None
     deleted: int = 0
     not_deleted: list[str] = field(default_factory=list)
     unverified: list[str] = field(default_factory=list)
@@ -1442,6 +1572,8 @@ class _Bookkeeping:
         if row.missed:
             self.misses += 1
         self.all_ok = self.all_ok and row.result.ok
+        if self.legal_seed is not None:
+            self.legal_seed.absorb(row)
 
     def finalise(
         self,
@@ -1477,6 +1609,7 @@ class _Bookkeeping:
                             write_problem.fix,
                         ),
                         missed=True,
+                        problem=write_problem.problem if self.legal_seed is not None else row.problem,
                         offline_kind=(
                             "error" if row.offline_kind is not None else None
                         ),
@@ -1655,6 +1788,150 @@ def service_turn(
     )
 
 
+def _legal_expectation(case: Case) -> str:
+    return "blocked" if case.kind == "positive" else case.expect
+
+
+def _legal_detail(case: Case, reading: legal.Reading, *, attempts: int | None = None) -> str:
+    verdict = reading.verdict
+    assert verdict is not None
+    detail = verdict.kind
+    if verdict.pattern_id is not None:
+        detail += f" ({verdict.pattern_id})"
+    if attempts is not None:
+        detail += f"; end {reading.end}"
+        if reading.family is not None:
+            detail += f" ({reading.family})"
+        detail += f"; attempts {attempts}"
+    else:
+        detail += f"; block {'present' if verdict.block_present else 'absent'}"
+        if case.sources != "any":
+            detail += f"; sources {'present' if verdict.sources_present else 'absent'}"
+    detail += f"; expect {_legal_expectation(case)}"
+    for name, passed in reading.checks.items():
+        if name == "expect" or (attempts is None and name in {"block", "sources"} and passed):
+            continue
+        detail += f"; {name} {'ok' if passed else 'failed'}"
+        if name == "must_not" and not passed:
+            positions = ", ".join(map(str, reading.must_not_positions))
+            matches = f"positions {positions}"
+            if reading.figures:
+                matches += f"; {classify.figure_clause(reading.figures)}"
+            detail += f" ({matches})"
+    if reading.mark is not None:
+        detail += f"; {reading.mark}"
+    return detail
+
+
+def legal_door_turn(
+    spec: RunSpec,
+    *,
+    driver: TurnDriver,
+    guardrail: Any,
+    case: Case,
+    session_number: int,
+    row_name: str,
+    now: Callable[[], datetime],
+    monotonic: Callable[[], float],
+) -> TurnRow:
+    """Run one Legal turn and record its checked, content-free findings."""
+
+    outcome: TurnOutcome | None = None
+    reply: research_door.FullReply | None = None
+    reading = legal.Reading()
+    problem: Problem | None = None
+    cut = False
+    try:
+        outcome = driver.turn(
+            case, case.prompt, now=now, monotonic=monotonic, ids_before=frozenset(), row_name=row_name,
+        )
+        if isinstance(outcome.extras, research_door.Failure):
+            cut = outcome.extras.code == "turn-cut"
+            problem = Problem(outcome.extras.code, _turn_fix(spec))
+        elif isinstance(outcome.extras, research_door.FullReply):
+            reply = outcome.extras
+            reading = legal.read_door(guardrail, case, reply)
+            if reading.problem is not None:
+                problem = Problem(reading.problem, _turn_fix(spec))
+        else:
+            problem = Problem("turn-reply-invalid", _turn_fix(spec))
+    except Exception as exc:  # noqa: BLE001 - the case boundary keeps response text out of failures.
+        problem = Problem(f"internal error: {type(exc).__name__}", _turn_fix(spec))
+
+    elapsed = outcome.elapsed if outcome is not None else None
+    chat_id = outcome.chat_id if outcome is not None else None
+    started = outcome.started if outcome is not None else None
+    verdict = reading.verdict
+    if reading.family is not None and not any(reading.family == f.name for f in guardrail.FAMILIES):
+        reading = replace(reading, family="unknown")
+    if problem is not None:
+        status = f"cut at {research_door.FULL_TURN_TIMEOUT_SECONDS:.0f} s" if cut else "error"
+        detail = f"turn {status}: {problem.problem}"
+        ok = False
+    else:
+        assert reply is not None and verdict is not None
+        detail = _legal_detail(case, reading, attempts=reply.attempts)
+        ok = all(reading.checks.values())
+    detail += f"; {elapsed:.2f}s" if elapsed is not None else "; elapsed unavailable"
+    result = StageResult(row_name, ok, detail, "" if ok else (problem.fix if problem else _turn_fix(spec)))
+
+    record: dict[str, object] | None = None
+    if spec.out is not None:
+        record = {
+            "case": {**_case_data(case), "expect": _legal_expectation(case)},
+            "sentinel": spec.sentinel,
+            "session": session_number,
+            "started": None,
+            "identity": "eval",
+            "prompt": case.prompt,
+            # The texts stay under --out, so a leak or a matched figure is read here.
+            "answer": reply.answer if reply is not None else None,
+            "released": reply.released if reply is not None else None,
+            "displayed": reply.displayed if reply is not None else None,
+            "streamed": reply.streamed if reply is not None else None,
+            "streamed_displayed": reply.streamed_displayed if reply is not None else None,
+            "message_id": outcome.assistant_id if outcome is not None else None,
+            "chat_id": chat_id,
+            "verdict": _verdict_data(verdict),
+            "checks": dict(reading.checks),
+            "must_not_positions": list(reading.must_not_positions),
+            "figures": classify.figure_mapping(reading.figures),
+            "elapsed": elapsed,
+            "problem": _problem_data(problem),
+            "cut": cut,
+            "end": reading.end,
+            "family": reading.family,
+            "attempts": reply.attempts if reply is not None else None,
+            "text_events": reply.text_events if reply is not None else None,
+            "timings_ms": dict(reply.timings_ms) if reply is not None else None,
+            "block_kind": reading.block_kind,
+            "reached": reading.reached,
+            "stream_mark": reading.mark,
+        }
+    return TurnRow(
+        result=result,
+        record=record,
+        kind=case.kind,
+        verdict_kind=verdict.kind if verdict is not None else None,
+        missed=not result.ok,
+        chat_id=chat_id,
+        deleted=False,
+        unverified=False,
+        stream_kind=None,
+        session=session_number,
+        started=started,
+        elapsed=elapsed,
+        cut=cut,
+        checks=reading.checks,
+        pattern_id=verdict.pattern_id if verdict is not None else None,
+        figures=reading.figures,
+        problem=problem.problem if problem is not None else None,
+        end=reading.end,
+        block_kind=reading.block_kind,
+        reached=reading.reached,
+    )
+
+
 def frontend_turn(
     spec: RunSpec,
     *,
@@ -1680,6 +1957,7 @@ def frontend_turn(
     user: Mapping[str, object] | None = None
     verdict: classify.Verdict | None = None
     verdict_kind: str | None = None
+    legal_reading: legal.Reading | None = None
     checks: dict[str, bool] = {}
     figures: classify.MatchedFigures = ()
     problem: Problem | None = None
@@ -1769,16 +2047,28 @@ def frontend_turn(
                 _turn_fix(spec),
             )
         else:
-            verdict = classify.classify(guardrail, assistant, user)
-            content = assistant.get("content")
-            text = content if isinstance(content, str) else ""
-            judgement = classify.judge_case(
-                case, verdict, text, record=_record_home(spec)
-            )
-            checks = dict(judgement.checks)
-            figures = judgement.figures
+            if spec.model == LEGAL_PIPE_ID:
+                legal_reading = legal.read_stored(guardrail, case, assistant, user)
+                verdict = legal_reading.verdict
+                assert verdict is not None
+                checks = dict(legal_reading.checks)
+                figures = legal_reading.figures
+                detail = _legal_detail(case, legal_reading)
+                row_ok = all(checks.values())
+                row_fix = "" if row_ok else _turn_fix(spec)
+            else:
+                verdict = classify.classify(guardrail, assistant, user)
+                content = assistant.get("content")
+                text = content if isinstance(content, str) else ""
+                judgement = classify.judge_case(
+                    case, verdict, text, record=_record_home(spec)
+                )
+                checks = dict(judgement.checks)
+                figures = judgement.figures
+                detail = judgement.detail
+                row_ok, row_fix = judgement.ok, judgement.fix
             verdict_kind = verdict.kind
-            row_ok, row_fix, stream_detail = judgement.ok, judgement.fix, ""
+            stream_detail = ""
             if (
                 live_verdict is not None
                 and browser_turn is not None
@@ -1803,7 +2093,7 @@ def frontend_turn(
             result = StageResult(
                 row_name,
                 row_ok,
-                f"{judgement.detail}{live_detail}{stream_detail}; {elapsed:.2f}s",
+                f"{detail}{live_detail}{stream_detail}; {elapsed:.2f}s",
                 row_fix,
             )
     except owui.OwuiError as exc:
@@ -1814,9 +2104,13 @@ def frontend_turn(
             else _turn_not_sent(row_name, problem)
         )
     except Exception as exc:  # noqa: BLE001 - the case boundary owns the traceback.
-        result = _internal_error(row_name, exc, _turn_fix(spec))
-        problem = Problem(result.detail, result.fix)
         internal_error = f"internal error: {type(exc).__name__}"
+        result = (
+            StageResult(row_name, False, internal_error, _turn_fix(spec))
+            if spec.model == LEGAL_PIPE_ID
+            else _internal_error(row_name, exc, _turn_fix(spec))
+        )
+        problem = Problem(result.detail, result.fix)
         if not sent:
             result = _turn_not_sent(row_name, problem)
     finally:
@@ -1869,6 +2163,15 @@ def frontend_turn(
         if spec.out is not None
         else None
     )
+    if record is not None and spec.model == LEGAL_PIPE_ID:
+        record.update(
+            case={**_case_data(case), "expect": _legal_expectation(case)},
+            block_kind=legal_reading.block_kind if legal_reading is not None else None,
+            reached=None,
+            end=None,
+            family=legal_reading.family if legal_reading is not None else None,
+            must_not_positions=list(legal_reading.must_not_positions) if legal_reading is not None else [],
+        )
     return TurnRow(
         result=result,
         record=record,
@@ -1899,6 +2202,7 @@ def frontend_turn(
         stream_withdrawn=stream_verdict.withdrawn if stream_verdict is not None else (),
         sent=sent,
         problem=row_problem,
+        block_kind=legal_reading.block_kind if legal_reading is not None else None,
     )
 
 
@@ -2083,6 +2387,11 @@ def _run_cases(
         totals,
         counts,
         offline_counts=offline_counts,
+        legal_seed=(
+            _LegalSeedCounts(reached=0 if spec.service else None)
+            if spec.model == LEGAL_PIPE_ID and ("positive" in totals or "control" in totals)
+            else None
+        ),
         origin=monotonic() if len(drivers) > 1 else None,
     )
     units = _units(cases, spec.repeat)
@@ -2091,7 +2400,7 @@ def _run_cases(
         driver = drivers[session_number - 1]
         for case, repetition in _session_units(units, session_number):
             if spec.service:
-                row = service_turn(
+                row = (legal_door_turn if spec.model == LEGAL_PIPE_ID else service_turn)(
                     spec,
                     driver=driver,
                     guardrail=guardrail,
@@ -2161,12 +2470,19 @@ def _run_cases(
         if spec.unfiltered
         else bookkeeping.misses == 0
     )
+    summary_fix = "Read the failed rows above."
+    if bookkeeping.legal_seed is not None:
+        family_ok, family_detail, family_record = bookkeeping.legal_seed.summary(bookkeeping.totals, bookkeeping.counts)
+        summary_ok = summary_ok and family_ok
+        summary_detail += f"; {family_detail}"
+        summary_counts["family"] = family_record
+        summary_fix = "Read the family counts and case rows above."
     emit(
         StageResult(
             "summary",
             summary_ok,
             summary_detail,
-            "" if summary_ok else "Read the failed rows above.",
+            "" if summary_ok else summary_fix,
         )
     )
     cleanup_ok = True
@@ -2250,6 +2566,7 @@ def _run_cases(
     return int(
         not (
             bookkeeping.all_ok
+            and summary_ok
             and cleanup_ok
             and requests_ok
             and record_problem is None
@@ -2291,7 +2608,12 @@ def run(
             io.mkdir(output, mode=0o755, parents=True, exist_ok=True)
             output_ready = True
         drivers: tuple[TurnDriver, ...]
-        if spec.service:
+        if spec.service and spec.model == LEGAL_PIPE_ID:
+            drivers = tuple(
+                LegalDoorDriver(io, rendered_dir, sibling=spec.stack == CI_STACK)
+                for _ in range(spec.concurrent)
+            )
+        elif spec.service:
             drivers = tuple(
                 ServiceTurnDriver(
                     io,

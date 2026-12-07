@@ -24,6 +24,7 @@ from gideon.host.render.grafana import (
 )
 from gideon.host.render.prometheus import PrometheusConfigArtifact
 from gideon.host.render.searxng import search_enabled
+from gideon.host.render.systemd import PROPOSALS_TALLY_CALENDAR
 from gideon.turn import caller
 
 OBSERVABILITY_RUNBOOK = ROOT / "docs/runbooks/observability.md"
@@ -560,6 +561,14 @@ class RuleTable(unittest.TestCase):
         repeat_days = INCIDENT_REPEAT.removesuffix("d")
         self.assertIn(f"every {repeat_days} days while it lasts", fires_when)
 
+    def test_upstream_watch_notice_row_names_the_build_box_and_maintaining_office(self) -> None:
+        text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
+        rows, findings = markdown_table(text, SECTION_FOUR_HEADING)
+        self.assertEqual(findings, ())
+        _, fires_when, action = next(row.cells for row in rows if row.cells[0] == "`Upstream watch notice`")
+        self.assertTrue(fires_when.startswith("On the build box alone, "))
+        self.assertIn("the maintaining office", action)
+
     def test_turn_slo_bounds_match_the_rule_row_and_board_bullets(self) -> None:
         text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
         rows, findings = markdown_table(text, SECTION_FOUR_HEADING)
@@ -663,6 +672,20 @@ class RuleTable(unittest.TestCase):
         self.assertIn("`gideon status` marks it `silenced` and does not count it", section_five)
         self.assertIn(
             "Grafana keeps sending a cleared rule's resolved alert for 15 minutes", section_five
+        )
+
+
+class WeeklyNudge(unittest.TestCase):
+    def test_upstream_notice_count_and_tally_refresh(self) -> None:
+        text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
+        section = text.partition("\n## 10. The weekly nudge\n")[2].split("\n## ", 1)[0]
+        self.assertIn("On the build box, an open upstream notice is a `fired` row and counts in the nudge", section)
+        self.assertIn("On other hosts it is listed as `not fired` and contributes zero to the count.", section)
+        tally_time = PROPOSALS_TALLY_CALENDAR.split()[-1].removesuffix(":00")
+        self.assertIn(
+            "The nudge uses the newest recorded tally, so after an upgrade it keeps the previous count "
+            f"until the next {tally_time} run or an immediate refresh with `gideon proposals --record`.",
+            section,
         )
 
 

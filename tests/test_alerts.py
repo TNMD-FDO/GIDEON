@@ -7,13 +7,16 @@ import json
 import os
 import subprocess
 import unittest
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
+from test_grafana import canned_grafana_connection
 
-from gideon.host import alerts, audit, grafana, report, secrets
+from gideon.host import alerts, audit, grafana, report, secrets, stack
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.site import load_site
 from gideon.host.sysio import Command, PathLike
@@ -112,14 +115,16 @@ class CommandTests(unittest.TestCase):
     def run_command(
         self,
         host: Any,
-        fake_grafana: FakeGrafana,
+        fake_grafana: FakeGrafana | Callable[..., grafana.Client],
         audit_backend: FakeAudit | None = None,
     ) -> tuple[int, str, FakeAudit]:
         backend = audit_backend or FakeAudit()
         out = io.StringIO()
 
         def client_factory(*, credential: tuple[str, str] | None = None) -> Any:
-            return self._client(fake_grafana, credential)
+            if isinstance(fake_grafana, FakeGrafana):
+                return self._client(fake_grafana, credential)
+            return fake_grafana(credential=credential)
 
         with contextlib.redirect_stdout(out):
             code = alerts.run_alerts_test(
@@ -157,6 +162,28 @@ class CommandTests(unittest.TestCase):
             for index in range(count)
         )
         return grafana.Receiver("page-email", "page", integrations)
+
+    def page_lookup_reply(self) -> tuple[int, object]:
+        config = load_site(EXAMPLE).config
+        assert config is not None
+        receiver = self.receiver(addresses=";".join(config.alerts.recipients))
+        return 200, {
+            "items": [{
+                "metadata": {"name": receiver.uid},
+                "spec": {"title": receiver.title, "integrations": receiver.integrations},
+            }],
+        }
+
+    def run_with_grafana_replies(
+        self, *send_replies: tuple[int, object] | OSError
+    ) -> tuple[int, str, FakeAudit]:
+        connections = [
+            reply if isinstance(reply, OSError) else canned_grafana_connection(*reply)
+            for reply in ((200, {"database": "ok"}), *send_replies)
+        ]
+        factory = partial(grafana.Client, "http://127.0.0.1/grafana")
+        with patch.object(grafana.Client, "_connection", side_effect=connections):
+            return self.run_command(FakeHost(), factory)
 
     def test_success_has_ordered_rows_and_safe_audit_detail(self) -> None:
         fake = FakeGrafana(receiver=self.receiver())
@@ -225,6 +252,63 @@ class CommandTests(unittest.TestCase):
         self.assertIn("audit: ok", out)
         self.assertEqual(backend.rows[0].detail["outcome"], "failed")
         self.assertEqual(backend.rows[0].detail["smtp_code"], 550)
+
+    def test_refused_grafana_sign_in_names_rotation_and_records_failure(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        lookup = self.page_lookup_reply()
+        for installed in (False, True):
+            report.set_installed_form(installed)
+            for status in (401, 403):
+                refusal = (status, {"message": "Fictitious refusal."})
+                for replies in ((refusal,), (lookup, refusal)):
+                    with self.subTest(installed=installed, status=status, during_post=len(replies) == 2):
+                        code, out, backend = self.run_with_grafana_replies(*replies)
+                        self.assertEqual(code, 1, out)
+                        self.assertIn("grafana: ok", out)
+                        send = next(line for line in out.splitlines() if line.startswith("send:"))
+                        detail, fix = send.split(" Fix: ", 1)
+                        self.assertTrue(detail.startswith("send: refuse —"), send)
+                        self.assertTrue(detail.endswith(
+                            f"Grafana refused the sign-in as {GRAFANA_ADMIN_USER}."
+                        ), send)
+                        self.assertEqual(fix, grafana.administrator_rotation_route())
+                        self.assertIn("audit: ok", out)
+                        self.assertEqual(len(backend.rows), 1)
+                        self.assertEqual(backend.rows[0].detail["outcome"], "failed")
+                        self.assertIsNone(backend.rows[0].detail["smtp_code"])
+
+    def test_receiver_lookup_and_transport_failures_show_the_logs_fix(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed in (False, True):
+            report.set_installed_form(installed)
+            for reply in (
+                (500, {"message": "Fictitious receiver lookup failure."}),
+                ConnectionRefusedError("Fictitious refused connection."),
+            ):
+                with self.subTest(installed=installed, reply=reply):
+                    code, out, backend = self.run_with_grafana_replies(reply)
+                    self.assertEqual(code, 1, out)
+                    send = next(line for line in out.splitlines() if line.startswith("send: refuse"))
+                    self.assertEqual(send.split(" Fix: ", 1)[1], stack.logs_fix(RENDERED, "grafana"))
+                    self.assertIn("audit: ok", out)
+                    self.assertEqual(backend.rows[0].detail["outcome"], "failed")
+
+    def test_receiver_delivery_failure_keeps_the_smtp_fix_and_reply_code(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        lookup = self.page_lookup_reply()
+        smtp_code = 550
+        delivery = (200, {"status": "failure", "error": f"Fictitious SMTP reply {smtp_code}."})
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                code, out, backend = self.run_with_grafana_replies(lookup, delivery)
+                self.assertEqual(code, 1, out)
+                send = next(line for line in out.splitlines() if line.startswith("send: refuse"))
+                self.assertEqual(
+                    send.split(" Fix: ", 1)[1],
+                    f"Run {report.command('preflight')}, then correct {secrets.secret_path('smtp_password')}.",
+                )
+                self.assertEqual(backend.rows[0].detail["smtp_code"], smtp_code)
 
     def test_missing_or_ambiguous_email_integration_fails_with_apply(self) -> None:
         cases = (None, self.receiver("slack"), self.receiver(count=2))
@@ -323,8 +407,8 @@ class CommandTests(unittest.TestCase):
             FakeHost(), FakeGrafana(ready=False, receiver=self.receiver())
         )
         self.assertEqual(code, 1)
-        self.assertIn("grafana: refuse", out)
-        self.assertIn("logs grafana", out)
+        row = next(line for line in out.splitlines() if line.startswith("grafana: refuse"))
+        self.assertEqual(row.split(" Fix: ", 1)[1], stack.logs_fix(RENDERED, "grafana"))
         self.assertEqual(backend.rows, [])
 
 

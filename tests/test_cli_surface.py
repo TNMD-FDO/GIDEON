@@ -372,6 +372,26 @@ class Help(unittest.TestCase):
         ):
             self.assertIn(phrase, help_text)
 
+    def test_eval_cross_judge_help_lists_the_form_after_pair(self) -> None:
+        group = io.StringIO()
+        with contextlib.redirect_stdout(group), self.assertRaises(SystemExit) as ctx:
+            main(["eval", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        entries = help_entries(group.getvalue())
+        self.assertEqual(entries["cross-judge"], "grade kept synthesis answers with the running judge")
+        self.assertEqual(list(entries).index("cross-judge"), list(entries).index("pair") + 1)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            main(["eval", "cross-judge", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = collapsed(out.getvalue())
+        for phrase in (
+            "--run <run id>", "--kept <file>", "--judge <repository>", "--rehearsal", "--force",
+            "--close verify and remove the kept file", "without recording",
+        ):
+            self.assertIn(phrase, help_text)
+
     def test_eval_baseline_choices_follow_the_closed_registry(self) -> None:
         parser = build_parser()
         argv = ["eval", "run", "--slice", "judgments", "--baseline"]
@@ -568,6 +588,38 @@ class WindowCommands(unittest.TestCase):
         self.assertIn("gideon window show: internal error", error.getvalue())
         self.assertIn("Fix:", error.getvalue())
         self.assertNotIn("Traceback", error.getvalue())
+
+
+class EvalCrossJudgeCommands(unittest.TestCase):
+    def test_cross_judge_requires_the_run_and_kept_file(self) -> None:
+        for supplied, missing in (("--run", "--kept"), ("--kept", "--run")):
+            with self.subTest(missing=missing):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+                    main(["eval", "cross-judge", supplied, "fictional-argument"])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn(f"required: {missing}", stderr.getvalue())
+
+    def test_cross_judge_dispatches_through_the_guard(self) -> None:
+        argv = ["eval", "cross-judge", "--run", "fictional-run", "--kept", "/fictional-kept.jsonl",
+                "--judge", "example/fictional-judge", "--rehearsal", "--force"]
+        handler = "gideon.evaluation.cross_judge_command.run_cross_judge"
+        with patch(handler, return_value=0) as run:
+            self.assertEqual(main(argv), 0)
+            run.assert_called_once()
+            args = run.call_args.args[0]
+            self.assertEqual((args.command_path, args.run, args.kept, args.judge), (
+                "eval cross-judge", "fictional-run", "/fictional-kept.jsonl", "example/fictional-judge",
+            ))
+            self.assertTrue(args.rehearsal and args.force)
+            self.assertFalse(args.close)
+
+        stderr = io.StringIO()
+        with patch(handler, side_effect=RuntimeError("fictional failure")), contextlib.redirect_stderr(stderr):
+            self.assertEqual(main(argv), 1)
+        self.assertIn("gideon eval cross-judge: internal error", stderr.getvalue())
+        self.assertIn("Fix:", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
 
 
 class Stubs(unittest.TestCase):

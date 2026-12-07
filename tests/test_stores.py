@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import call, patch
 
+from gideon.evaluation import cross_judge, record
 from gideon.host import models
 from gideon.host.index import header, sample
 from gideon.host.render import worker
@@ -67,6 +68,9 @@ MIGRATIONS = {
         ROOT / "migrations/0042_citation_signals_actor.sql"
     ).read_text(),
     f"{ROOT}/migrations/0043_panel_grades.sql": (ROOT / "migrations/0043_panel_grades.sql").read_text(),
+    f"{ROOT}/migrations/0044_eval_runs_cross_judge_kind.sql": (
+        ROOT / "migrations/0044_eval_runs_cross_judge_kind.sql"
+    ).read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -231,6 +235,7 @@ class Converge(unittest.TestCase):
                 "0041_section_authors",
                 "0042_citation_signals_actor",
                 "0043_panel_grades",
+                "0044_eval_runs_cross_judge_kind",
             ),
         )
 
@@ -490,6 +495,7 @@ class Converge(unittest.TestCase):
                 "0041_section_authors",
                 "0042_citation_signals_actor",
                 "0043_panel_grades",
+                "0044_eval_runs_cross_judge_kind",
             ),
         )
 
@@ -1159,3 +1165,20 @@ class Migration0043(unittest.TestCase):
             "ADD COLUMN IF NOT EXISTS kept_sha256 text;",
             self.sql,
         )
+
+
+class Migration0044(unittest.TestCase):
+    def test_cross_judge_widens_the_existing_kind_constraint(self) -> None:
+        old = MIGRATIONS[f"{ROOT}/migrations/0004_eval_runs.sql"]
+        new = MIGRATIONS[f"{ROOT}/migrations/0044_eval_runs_cross_judge_kind.sql"]
+        old_kinds = re.search(r"kind IN \(([^)]+)\)", old)
+        new_kinds = re.search(r"kind IN \(([^)]+)\)", new)
+        assert old_kinds is not None and new_kinds is not None
+        self.assertEqual(re.findall(r"'([^']+)'", new_kinds[1]), [
+            *re.findall(r"'([^']+)'", old_kinds[1]), cross_judge.KIND,
+        ])
+        sql = " ".join(new.split())
+        drop = "ALTER TABLE eval_runs DROP CONSTRAINT IF EXISTS eval_runs_kind_check;"
+        add = "ALTER TABLE eval_runs ADD CONSTRAINT eval_runs_kind_check CHECK (kind IN ("
+        self.assertLess(sql.index(drop), sql.index(add))
+        self.assertIn(f"written by {record.EVAL_ROLE} from eval {cross_judge.KIND}", sql)

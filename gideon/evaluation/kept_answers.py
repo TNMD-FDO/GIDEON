@@ -1,4 +1,4 @@
-"""Read, validate, pin, and atomically write the synthesis judge's kept answers."""
+"""Read, validate, pin, and atomically write kept synthesis answers and their generator's identity."""
 
 import hashlib
 import json
@@ -12,8 +12,9 @@ from typing import Any, Final, TypeGuard
 
 from gideon.evaluation.evalset import RESEARCH_QA_ID_PATTERN
 from gideon.evaluation.judge import FAILURE_MODES, REASON_MAX_LENGTH
+from gideon.host import models
 
-FORMAT: Final[int] = 1  # exempt: a file format's number
+FORMAT: Final[int] = 2  # exempt: the header pins the generator that wrote the answers.
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +24,8 @@ class KeptHeader:
     slice: str
     judge_prompt: str
     product_version: str
+    generator_repo: str
+    generator_revision: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +110,8 @@ _HEADER_FIELDS: _Fields = {
     "slice": _identifier,
     "judge_prompt": _identifier,
     "product_version": _identifier,
+    "generator_repo": lambda value: isinstance(value, str) and models.HF_REPO.fullmatch(value) is not None,
+    "generator_revision": lambda value: isinstance(value, str) and models.REVISION.fullmatch(value) is not None,
 }
 _PASSAGE_FIELDS: _Fields = {
     "number": _positive_int,

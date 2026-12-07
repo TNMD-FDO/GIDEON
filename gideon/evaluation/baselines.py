@@ -1,6 +1,7 @@
 """Eval baselines, retrieval overrides, run labels, and expected turn hashes.
 
-The off baseline disables query planning and reranking and sets the abstention
+The off baseline disables query planning, reranking, and the out-of-corpus
+scope abstention (``abstention.out_of_corpus_scope``) and sets the abstention
 floor to zero. The plan-off and plan-on baselines set query planning alone.
 A model-driven key added to the turn's whitelist adds its off value to the off
 baseline. ``read_override_value`` reads JSON or keeps the original text.
@@ -31,6 +32,7 @@ from gideon.turn.research import ThinkingArm, effective_research_config, turn_ha
 BASELINES: Final[Mapping[str, Mapping[str, str | int]]] = MappingProxyType({
     "off": MappingProxyType({
         "query_plan": "off", "rerank.stage1": "off", "rerank.stage2": "off", "abstention.floor": 0,
+        "abstention.out_of_corpus_scope": "off",
     }),
     "plan-off": MappingProxyType({"query_plan": "off"}),
     "plan-on": MappingProxyType({"query_plan": "on"}),

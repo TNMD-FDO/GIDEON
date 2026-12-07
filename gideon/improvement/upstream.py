@@ -1,4 +1,4 @@
-"""Render the office's upstream observation and pin notices."""
+"""Report upstream observations on every host, with notices firing on the build box alone."""
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -34,7 +34,7 @@ def parse_rows(lines: tuple[str, ...]) -> tuple[record.WatchState, ...] | Proble
     return tuple(state for state in states if state is not None)
 
 
-def _row(state: record.WatchState) -> Row:
+def _row(state: record.WatchState, build_box: bool) -> Row:
     row_state: RowState
     answered = state.newest_answered
     if answered is None:
@@ -50,7 +50,7 @@ def _row(state: record.WatchState) -> Row:
             f"newest upstream {answered.latest_label}, newest pinned {pinned}, "
             f"first sighting {_utc_date(state.first_seen)}"
         )
-        row_state = "fired" if state.open else "not fired"
+        row_state = "fired" if build_box and state.open else "not fired"
     if state.unanswered_since is not None:
         detail += (
             f", unanswered since {_utc_date(state.unanswered_since)} "
@@ -86,7 +86,7 @@ class UpstreamSection:
             "unanswered sources, newest observation "
             f"{newest.astimezone(UTC).date() if newest is not None else 'none'}"
         )
-        return SectionReport(detail, tuple(_row(state) for state in states))
+        return SectionReport(detail, tuple(_row(state, context.build_box) for state in states))
 
 
 UPSTREAM_SECTION: Final[UpstreamSection] = UpstreamSection()

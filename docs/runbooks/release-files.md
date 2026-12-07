@@ -158,7 +158,7 @@ A weekly timer, `gideon-upstream-watch.timer` on Monday at 06:30 office time, ru
 
 For a captured source, the watch records the newest snapshot date already bound to a lockfile on this box, using the page's address as provenance, even when the worker is stopped. If the source is not yet cut or installed here, it prints that fact and writes no observation for it.
 
-The watch exits 1 when any source went unanswered. A newest date that no recorded lockfile pins is an upstream notice. The run prints the cut to run, the notice pages once, and `gideon proposals` lists it in its `upstream` section until a cut or an install records a lockfile that pins it. A captured source raises no notice. The watch fetches no corpus file and does not cut; a person runs `gideon corpus cut` in a window they choose. It holds the same corpus lock as the cut, so one waits for the other.
+The watch exits 1 when any source went unanswered. A newest date that no recorded lockfile pins is an upstream notice. The run prints the cut to run. The notice pages once on the maintaining office's box, the only box where `gideon proposals` marks it `fired`. The `upstream` section lists it on every box until a cut or an install records a lockfile that pins it. A captured source raises no notice. The watch fetches no corpus file and does not cut; a person runs `gideon corpus cut` in a window they choose. It holds the same corpus lock as the cut, so one waits for the other.
 
 **The treatment table's capture**
 

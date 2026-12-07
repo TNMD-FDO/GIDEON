@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from gideon.host import backupset, cas
+from gideon.host import backupset, cas, servedpins
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.opensearch import (
     OPENSEARCH_DATA_ROOT,
@@ -146,6 +146,37 @@ class FakeHost:
 
     def geteuid(self) -> int:
         return 0
+
+
+class ExcludedPaths(unittest.TestCase):
+    checkout = "/tmp/fictional-checkout"
+
+    def test_every_inventory_root_staging_and_install_home_are_excluded(self) -> None:
+        sources = [root.source for root in backupset.inventory_roots(self.checkout)]
+        sources += [backupset.STAGING, os.fspath(servedpins.INSTALL_HOME)]
+        for source in sources:
+            with self.subTest(source=source):
+                root = Path(source)
+                self.assertTrue(backupset.under_excluded_root(root, self.checkout, lambda path: path))
+                self.assertTrue(backupset.under_excluded_root(root / "fictional-output", self.checkout, lambda path: path))
+        sibling = Path(backupset.STAGING + "-fictional-sibling") / "output"
+        self.assertFalse(backupset.under_excluded_root(sibling, self.checkout, lambda path: path))
+
+    def test_excluded_roots_are_resolved_before_comparison(self) -> None:
+        resolved_root = "/root/fictional-moved-staging"
+
+        def resolve(path: str) -> str:
+            return resolved_root if path == backupset.STAGING else path
+
+        output = Path(resolved_root) / "fictional-output"
+        self.assertTrue(backupset.under_excluded_root(output, self.checkout, resolve))
+
+    def test_checkout_markers_are_checked_at_the_path_and_its_ancestors(self) -> None:
+        worktree = Path("/root/fictional-worktree")
+        host = FakeHost(files={os.fspath(worktree / ".git"): "gitdir: /root/fictional-git-dir"})
+        self.assertTrue(backupset.inside_checkout(worktree, host))
+        self.assertTrue(backupset.inside_checkout(worktree / "nested" / "fictional-output", host))
+        self.assertFalse(backupset.inside_checkout(worktree.with_name("fictional-sibling") / "fictional-output", host))
 
 
 class LayoutAndLabels(unittest.TestCase):

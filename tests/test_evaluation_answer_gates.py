@@ -145,10 +145,11 @@ class AnswerGates(unittest.TestCase):
     def test_fixed_text_leaves_only_the_generator_answer_for_scanning(self) -> None:
         corpus = _Corpus()
         outsiders = ("Fictitious Outside Court [8]",)
+        overflow = notice.OverflowCounts(searched=5, past_cap=2, unseated=1)
         fixed = (
-            notice.abstention_notice(corpus, outsiders),
-            notice.empty_result(corpus, outsiders),
-            notice.closing_block(corpus, ("corpus-2097-04-03",), checked_text=True, support_level="thin"),
+            notice.abstention_notice(corpus, outsiders, overflow=overflow),
+            notice.empty_result(corpus, outsiders, overflow=overflow),
+            notice.closing_block(corpus, ("corpus-2097-04-03",), checked_text=True, support_level="thin", overflow=overflow),
             notice.NOTHING_SURVIVES_NOTICE,
             *REFUSALS,
         )

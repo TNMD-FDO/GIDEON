@@ -356,7 +356,7 @@ _RESEARCH_QA_UNANSWERABLE: Final[SliceSpec] = _with_answer_gates(replace(
     turn_calls=research_qa_slice.turn_calls,
     gate_pass="every counted case's turn found no support",
     gate_fail="a turn failed or a case was answered",
-    gate_fix="Review the answered case ids in the report and check the abstention floor tuning run, then retry.",
+    gate_fix="Review the answered case ids in the report and check each case's recorded stated scope.",
 ))
 _SECTION_ATTRIBUTION_CATEGORY: Final = ("research-qa", "section-attribution")
 _RESEARCH_QA_SECTION_ATTRIBUTION: Final[SliceSpec] = _with_answer_gates(replace(

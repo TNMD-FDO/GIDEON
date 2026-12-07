@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_config
-from gideon.turn.finalset import choose, support_exemption
+from gideon.turn.finalset import choose, emptied_by_scope, support_exemption
 from gideon.turn.fusion import PoolEntry
 from gideon.turn.passages import Passage
 from gideon.turn.plan import PLAN_INTENTS, PlanIntent
@@ -39,6 +39,16 @@ def config_for(overrides: Mapping[str, object] | None = None, *, stage_scored: b
     return config
 
 
+def found_pins(entries: Sequence[PoolEntry]) -> dict[int, set[str]]:
+    """Build object matches for fixtures where each pin belongs to just one object."""
+
+    found: dict[int, set[str]] = {}
+    for entry in entries:
+        if entry.pinned and entry.object is not None:
+            found.setdefault(entry.object, set()).add(entry.chunk_id)
+    return found
+
+
 class FinalSet(unittest.TestCase):
     def test_support_exemption_by_route_level_and_reason_for_an_empty_set(self) -> None:
         config = config_for({"abstention.floor": 0.5, "abstention.thin_below": 2}, stage_scored=True)
@@ -56,9 +66,41 @@ class FinalSet(unittest.TestCase):
         ):
             for route in (*PLAN_INTENTS, None):
                 with self.subTest(route=route, level=level, entries=entries):
-                    result = choose(entries, passages, settings, {}, stage_scored=True, route=route)
+                    result = choose(entries, passages, settings, {}, {}, stage_scored=True, route=route)
                     self.assertEqual(result.support_level, level)
                     self.assertEqual(support_exemption(route, result), existence_exemption if route == "existence" else None)
+                    self.assertEqual(result.counts["scope_dropped"], 0)
+                    self.assertEqual(
+                        support_exemption(route, emptied_by_scope(result)), "existence" if route == "existence" else None,
+                    )
+
+    def test_scope_empties_pin_and_controlling_seats_and_keeps_selection_facts(self) -> None:
+        config = config_for({
+            "abstention.floor": 0.5, "final_k": 1, "final_reserved_controlling": 1, "final_reserved_exact_object": 1,
+        }, stage_scored=True)
+        pin = entry("fixture-pin", 1, 0.25, pinned=True)
+        extra = replace(entry("fixture-extra-pin", 2, 0.25, pinned=True), object=2)
+        persuasive = entry("fixture-persuasive", 3, 0.9)
+        controlling = entry("fixture-controlling", 4, 0.75, tier="state_home")
+        below_floor = entry("fixture-below-floor", 5, 0.25)
+        entries = (pin, extra, persuasive, controlling, below_floor)
+        result = choose(entries, documents(entries), config, {0: {pin.chunk_id}}, found_pins(entries), stage_scored=True)
+        self.assertEqual({hit.seat for hit in result.hits}, {"pin", "controlling"})
+        self.assertEqual(result.counts["object_seats"], {0: 1, 2: 0})
+        self.assertEqual(result.floor_dropped, (below_floor.chunk_id,))
+        original_counts = dict(result.counts)
+
+        emptied = emptied_by_scope(result)
+
+        self.assertEqual(emptied.hits, ())
+        self.assertEqual(emptied.support_level, "none")
+        self.assertEqual(emptied.floor_dropped, result.floor_dropped)
+        self.assertEqual(emptied.counts, {
+            **original_counts, "size": 0, "pinned": 0, "object_seats": {0: 0, 2: 0}, "controlling_seated": 0,
+            "by_tier": {}, "tokens": 0, "budget_dropped": 0, "objects_unseated": [], "scope_dropped": len(result.hits),
+        })
+        self.assertEqual(result.counts, original_counts)
+        self.assertEqual(result.counts["object_seats"], {0: 1, 2: 0})
 
     def test_picks_the_highest_raw_scores_of_the_read_candidates(self) -> None:
         config = config_for(stage_scored=True)
@@ -71,15 +113,16 @@ class FinalSet(unittest.TestCase):
         unread = entry("fixture-unread", len(entries) + 1, 1.0)
         passages = documents(entries)
 
-        result = choose([*entries, unread], passages, config, {}, stage_scored=True)
+        result = choose([*entries, unread], passages, config, {}, {}, stage_scored=True)
 
         expected = list(reversed(entries))[:limit]
         self.assertEqual([hit.chunk_id for hit in result.hits], [item.chunk_id for item in expected])
         self.assertEqual(result.counts, {
             "candidates": len(entries), "size": limit, "pinned": 0, "by_tier": {"persuasive": limit},
+            "pins_past_share": 0, "object_seats": {},
             "tokens": sum(passages[item.chunk_id].token_count for item in expected),
             "controlling_seated": 0, "document_capped": 0, "document_cap_exemption": "cite", "exempt_documents": 0,
-            "budget_dropped": 0, "objects_unseated": [],
+            "budget_dropped": 0, "scope_dropped": 0, "objects_unseated": [],
             "floor": floor, "floor_dropped": 0, "best_under_floor": None,
         })
 
@@ -98,7 +141,7 @@ class FinalSet(unittest.TestCase):
         config["context_budget_tokens"] = passages[best.chunk_id].token_count + passages[boundary.chunk_id].token_count
 
         # The discarded held hit cannot exempt the shared opinion from the cap.
-        result = choose(entries, passages, config, {0: {home.chunk_id}}, stage_scored=True)
+        result = choose(entries, passages, config, {0: {home.chunk_id}}, {}, stage_scored=True)
 
         self.assertEqual([(hit.chunk_id, hit.seat) for hit in result.hits], [
             (best.chunk_id, "score"), (boundary.chunk_id, "score"),
@@ -106,9 +149,10 @@ class FinalSet(unittest.TestCase):
         self.assertEqual(result.floor_dropped, (tied.chunk_id, home.chunk_id, weakest.chunk_id))
         self.assertEqual(result.counts, {
             "candidates": len(entries), "size": 2, "pinned": 0, "controlling_seated": 0, "by_tier": {"persuasive": 2},
+            "pins_past_share": 0, "object_seats": {},
             "tokens": config["context_budget_tokens"], "document_capped": 1, "document_cap_exemption": "cite",
             "exempt_documents": 0,
-            "budget_dropped": 0, "objects_unseated": [],
+            "budget_dropped": 0, "scope_dropped": 0, "objects_unseated": [],
             "floor": floor, "floor_dropped": 3, "best_under_floor": tied.stage2_score,
         })
 
@@ -122,16 +166,16 @@ class FinalSet(unittest.TestCase):
         for count, level in ((0, "none"), (1, "thin"), (threshold - 1, "thin"), (threshold, "ok")):
             with self.subTest(count=count):
                 entries = [*pins[:count], unpinned]
-                result = choose(entries, passages, config, {}, stage_scored=True)
+                result = choose(entries, passages, config, {}, found_pins(entries), stage_scored=True)
                 self.assertEqual([hit.chunk_id for hit in result.hits], [pin.chunk_id for pin in pins[:count]])
                 self.assertEqual(result.floor_dropped, (unpinned.chunk_id,))
                 self.assertEqual(result.support_level, level)
                 self.assertEqual(
-                    choose(entries, passages, overridden, {}, stage_scored=True).support_level,
+                    choose(entries, passages, overridden, {}, found_pins(entries), stage_scored=True).support_level,
                     "ok" if count else "none",
                 )
 
-    def test_every_pin_sits_beside_final_k_in_score_order(self) -> None:
+    def test_pins_with_seats_sit_beside_final_k_in_score_order(self) -> None:
         low_pin = entry("fixture-low-pin", 1, 0.1, pinned=True)
         high_pin = entry("fixture-high-pin", 2, 0.9, pinned=True)
         unseated = entry("fixture-unseated", 3, 0.3)
@@ -142,7 +186,7 @@ class FinalSet(unittest.TestCase):
         config = config_for({"final_k": 1, "final_reserved_controlling": 0}, stage_scored=True)
         result = choose(entries, passages, config, {
             0: frozenset({low_pin.chunk_id}),
-        }, stage_scored=True)
+        }, found_pins(entries), stage_scored=True)
 
         self.assertEqual([hit.to_wire() for hit in result.hits], [
             {
@@ -155,6 +199,128 @@ class FinalSet(unittest.TestCase):
         ])
         self.assertEqual(result.counts["pinned"], 2)
 
+    def test_pin_seats_are_dealt_evenly_in_message_order_and_bound_the_final_set(self) -> None:
+        config = config_for(stage_scored=True)
+        reservation = config["reservations.exact_object"]
+        seats = config["final_reserved_exact_object"]
+        final_k = config["final_k"]
+        for object_count in range(1, config["exact_object_cap"] + 2):
+            with self.subTest(object_count=object_count):
+                pins = [
+                    replace(entry(
+                        f"fixture-pin-{index}-{offset}", index * reservation + offset + 1,
+                        1 - offset / (2 * reservation), pinned=True,
+                    ), object=index)
+                    for index in range(object_count) for offset in range(reservation)
+                ]
+                entries = [*pins, *(
+                    entry(f"fixture-score-{offset}", len(pins) + offset + 1, config["abstention.floor"])
+                    for offset in range(final_k)
+                )]
+                found = found_pins(pins)
+                result = choose(entries, documents(entries), config, {}, found, stage_scored=True)
+
+                dealt = min(len(pins), seats)
+                share, extra = divmod(dealt, object_count)
+                shares = {index: share + int(index < extra) for index in range(object_count)}
+                self.assertEqual(result.counts["object_seats"], shares)
+                self.assertEqual(result.counts["pinned"], dealt)
+                self.assertEqual(result.counts["pins_past_share"], len(pins) - dealt)
+                self.assertEqual({hit.chunk_id for hit in result.hits if hit.seat == "pin"}, {
+                    pins[index * reservation + offset].chunk_id
+                    for index, count in shares.items() for offset in range(count)
+                })
+                self.assertEqual(len(result.hits), final_k + dealt)
+                self.assertLessEqual(len(result.hits), final_k + seats)
+
+    def test_a_short_object_passes_unfilled_pin_seats_to_the_next_object(self) -> None:
+        first = entry("fixture-first-object", 1, 0.8, pinned=True)
+        others = [
+            replace(entry(f"fixture-second-object-{rank}", rank, 1 / rank, pinned=True), object=1)
+            for rank in (2, 3, 4)
+        ]
+        entries = [first, *others]
+        config = config_for({"final_reserved_exact_object": 3}, stage_scored=True)
+
+        result = choose(entries, documents(entries), config, {}, found_pins(entries), stage_scored=True)
+
+        self.assertEqual(result.counts["object_seats"], {0: 1, 1: 2})
+        self.assertEqual(result.counts["pins_past_share"], 1)
+        self.assertEqual([hit.chunk_id for hit in result.hits if hit.seat == "pin"], [
+            first.chunk_id, others[0].chunk_id, others[1].chunk_id,
+        ])
+
+    def test_three_pin_seats_go_to_the_first_three_objects_in_message_order(self) -> None:
+        pins = [
+            replace(entry(f"fixture-pin-{index}", offset + 1, 0.9, pinned=True), object=index)
+            for offset, index in enumerate((7, 5, 3, 1))
+        ]
+        config = config_for({"final_reserved_exact_object": 3}, stage_scored=True)
+
+        result = choose(pins, documents(pins), config, {}, found_pins(pins), stage_scored=True)
+
+        self.assertEqual([hit.object for hit in result.hits if hit.seat == "pin"], [5, 3, 1])
+        self.assertEqual(result.counts["object_seats"], {1: 1, 3: 1, 5: 1, 7: 0})
+        self.assertEqual(result.counts["objects_unseated"], [])
+
+    def test_stage_off_seats_pins_in_pool_order_and_places_excess_pins_after_unpinned_hits(self) -> None:
+        first = entry("fixture-first-pin", 1, None, pinned=True)
+        excess = entry("fixture-excess-pin", 2, None, pinned=True)
+        unpinned = entry("fixture-unpinned", 3, None)
+        later = entry("fixture-later-pin", 4, None, pinned=True)
+        entries = [later, unpinned, excess, first]
+        config = config_for({
+            "final_reserved_exact_object": 1, "final_k": 2, "final_reserved_controlling": 0,
+        }, stage_scored=False)
+
+        result = choose(entries, documents(entries), config, {}, found_pins(entries), stage_scored=False)
+
+        self.assertEqual([(hit.chunk_id, hit.seat) for hit in result.hits], [
+            (first.chunk_id, "pin"), (unpinned.chunk_id, "score"), (excess.chunk_id, "score"),
+        ])
+
+    def test_pins_past_their_share_keep_the_floor_exemption_and_follow_the_document_cap(self) -> None:
+        floor = 0.5
+        best = entry("fixture-best-pin", 1, floor * 0.8, pinned=True)
+        next_pin = entry("fixture-next-pin", 2, floor * 0.6, pinned=True)
+        lowest = entry("fixture-lowest-pin", 3, floor * 0.4, pinned=True)
+        above = entry("fixture-above-floor", 4, 0.9)
+        below = entry("fixture-below-floor", 5, floor / 2)
+        entries = [best, next_pin, lowest, above, below]
+        passages = documents(entries, dict.fromkeys((best.chunk_id, next_pin.chunk_id, lowest.chunk_id), "fixture-cited"))
+        for seats, expected, capped in (
+            (0, [(above.chunk_id, "score"), (best.chunk_id, "score")], 2),
+            (1, [(above.chunk_id, "score"), (best.chunk_id, "pin"), (next_pin.chunk_id, "score")], 1),
+        ):
+            with self.subTest(seats=seats):
+                config = config_for({
+                    "final_reserved_exact_object": seats, "per_document_cap": 1, "abstention.floor": floor,
+                }, stage_scored=True)
+                result = choose(entries, passages, config, {}, found_pins(entries), stage_scored=True)
+
+                self.assertEqual([(hit.chunk_id, hit.seat) for hit in result.hits], expected)
+                self.assertEqual(result.floor_dropped, (below.chunk_id,))
+                self.assertEqual(result.counts["floor_dropped"], 1)
+                self.assertEqual(result.counts["document_capped"], capped)
+                self.assertEqual(result.counts["pins_past_share"], 3 - seats)
+                self.assertEqual(result.counts["pinned"], seats)
+                self.assertEqual(result.counts["objects_unseated"], [])
+
+    def test_a_pin_past_its_share_can_take_a_controlling_seat(self) -> None:
+        first = entry("fixture-score", 1, 0.9)
+        controlling = entry("fixture-controlling-pin", 2, 0.1, pinned=True, tier="scotus")
+        entries = [first, controlling]
+        config = config_for({
+            "final_k": 1, "final_reserved_controlling": 1, "final_reserved_exact_object": 0,
+        }, stage_scored=True)
+
+        result = choose(entries, documents(entries), config, {}, found_pins(entries), stage_scored=True)
+
+        self.assertEqual([(hit.chunk_id, hit.seat, hit.object) for hit in result.hits], [
+            (controlling.chunk_id, "controlling", controlling.object),
+        ])
+        self.assertEqual(result.floor_dropped, ())
+
     def test_equal_scores_break_by_pool_rank_then_chunk_id(self) -> None:
         config = config_for({"final_k": 2, "final_reserved_controlling": 0}, stage_scored=True)
         floor = config["abstention.floor"]
@@ -163,7 +329,7 @@ class FinalSet(unittest.TestCase):
         third = entry("fixture-b", 2, floor)
         entries = [third, second, first]
 
-        result = choose(entries, documents(entries), config, {}, stage_scored=True)
+        result = choose(entries, documents(entries), config, {}, {}, stage_scored=True)
 
         self.assertEqual([hit.chunk_id for hit in result.hits], [first.chunk_id, second.chunk_id])
 
@@ -175,7 +341,7 @@ class FinalSet(unittest.TestCase):
         passages = documents([first, pin, last])
 
         config = config_for({"final_k": 1, "final_reserved_controlling": 0}, stage_scored=False)
-        result = choose([last, unread, pin, first], passages, config, {}, stage_scored=False)
+        result = choose([last, unread, pin, first], passages, config, {}, found_pins([last, unread, pin, first]), stage_scored=False)
 
         self.assertEqual([(hit.chunk_id, hit.stage2_score) for hit in result.hits], [(first.chunk_id, None), (pin.chunk_id, None)])
         self.assertEqual(result.floor_dropped, ())
@@ -197,7 +363,7 @@ class FinalSet(unittest.TestCase):
             (0, [pin, *repeated], 0),
         ):
             with self.subTest(limit=limit):
-                result = choose(entries, passages, {**config, "per_document_cap": limit}, {}, stage_scored=True)
+                result = choose(entries, passages, {**config, "per_document_cap": limit}, {}, found_pins(entries), stage_scored=True)
                 self.assertEqual([hit.chunk_id for hit in result.hits], [item.chunk_id for item in expected])
                 self.assertEqual(result.counts["pinned"], 1)
                 self.assertEqual(result.counts["document_capped"], capped)
@@ -220,7 +386,7 @@ class FinalSet(unittest.TestCase):
             ({0: {early[0].chunk_id}, 1: {later[0].chunk_id}}, [*later, *early], 2, 0),
         ):
             with self.subTest(held_by_object=held_by_object):
-                result = choose(entries, passages, config, held_by_object, stage_scored=True)
+                result = choose(entries, passages, config, held_by_object, {}, stage_scored=True)
                 self.assertEqual([hit.chunk_id for hit in result.hits], [item.chunk_id for item in kept])
                 self.assertEqual(result.counts["exempt_documents"], exemptions)
                 self.assertEqual(result.counts["document_capped"], capped)
@@ -250,7 +416,7 @@ class FinalSet(unittest.TestCase):
         )
         for route, kept, rule, exempt_documents, document_capped in cases:
             with self.subTest(route=route):
-                result = choose(entries, passages, config, held, stage_scored=True, route=route)
+                result = choose(entries, passages, config, held, found_pins(entries), stage_scored=True, route=route)
                 self.assertEqual([hit.chunk_id for hit in result.hits], [item.chunk_id for item in kept])
                 self.assertEqual(result.hits[0].seat, "pin")
                 self.assertEqual(result.counts["document_cap_exemption"], rule)
@@ -269,7 +435,7 @@ class FinalSet(unittest.TestCase):
         entries = [pin, best, matter, low, other_matter, other_persuasive, state, circuit]
         config = config_for({"final_k": 3, "final_reserved_controlling": 3, "abstention.floor": 0}, stage_scored=True)
 
-        result = choose(entries, documents(entries), config, {}, stage_scored=True)
+        result = choose(entries, documents(entries), config, {}, found_pins(entries), stage_scored=True)
 
         self.assertEqual({hit.chunk_id: hit.seat for hit in result.hits}, {
             pin.chunk_id: "pin", best.chunk_id: "score", state.chunk_id: "controlling", circuit.chunk_id: "controlling",
@@ -292,7 +458,7 @@ class FinalSet(unittest.TestCase):
             "final_k": 3, "final_reserved_controlling": 2, "per_document_cap": 1, "abstention.floor": 0,
         }, stage_scored=True)
 
-        result = choose(entries, passages, config, {}, stage_scored=True)
+        result = choose(entries, passages, config, {}, {}, stage_scored=True)
 
         self.assertEqual({hit.chunk_id: hit.seat for hit in result.hits}, {
             best.chunk_id: "score", from_same_doc.chunk_id: "controlling", from_new_doc.chunk_id: "controlling",
@@ -300,13 +466,13 @@ class FinalSet(unittest.TestCase):
         self.assertEqual(result.counts["document_capped"], 1)
 
         # One more seat frees the first opinion's slot, so the earlier blocked hit can enter.
-        result = choose(entries, passages, {**config, "final_reserved_controlling": 3}, {}, stage_scored=True)
+        result = choose(entries, passages, {**config, "final_reserved_controlling": 3}, {}, {}, stage_scored=True)
         self.assertEqual({hit.chunk_id: hit.seat for hit in result.hits}, {
             blocked.chunk_id: "controlling", from_same_doc.chunk_id: "controlling", from_new_doc.chunk_id: "controlling",
         })
         self.assertEqual(result.counts["document_capped"], 0)
 
-        lookup = choose(entries, passages, config, {}, stage_scored=True, route="lookup")
+        lookup = choose(entries, passages, config, {}, {}, stage_scored=True, route="lookup")
         self.assertEqual({hit.chunk_id: hit.seat for hit in lookup.hits}, {
             best.chunk_id: "score", blocked.chunk_id: "controlling", from_same_doc.chunk_id: "controlling",
         })
@@ -322,7 +488,7 @@ class FinalSet(unittest.TestCase):
         marginal_home = entry("fixture-marginal-home", seats + unreserved + 1, 0.55, tier="circuit_published")
         entries = [*strong_home, *on_point, marginal_home]
 
-        result = choose(entries, documents(entries), config, {}, stage_scored=True)
+        result = choose(entries, documents(entries), config, {}, {}, stage_scored=True)
 
         self.assertEqual({hit.chunk_id: hit.seat for hit in result.hits}, {
             item.chunk_id: "score" for item in [*strong_home, *on_point]
@@ -353,7 +519,7 @@ class FinalSet(unittest.TestCase):
         ):
             with self.subTest(mode=mode):
                 config = config_for({"hierarchy.mode": mode, "abstention.floor": 0}, stage_scored=True)
-                result = choose(entries, passages, config, {}, stage_scored=True)
+                result = choose(entries, passages, config, {}, found_pins(entries), stage_scored=True)
                 self.assertEqual([(hit.number, hit.chunk_id) for hit in result.hits], [
                     (number, item.chunk_id) for number, item in enumerate(expected, start=1)
                 ])
@@ -367,7 +533,7 @@ class FinalSet(unittest.TestCase):
         weights = {**config["hierarchy.weights"], "scotus": 1.0, "circuit_published": 0.5, "persuasive": 0.0}
         config = config_for({"hierarchy.weights": weights, "abstention.floor": 0}, stage_scored=True)
 
-        result = choose(entries, documents(entries), config, {}, stage_scored=True)
+        result = choose(entries, documents(entries), config, {}, {}, stage_scored=True)
 
         self.assertEqual([hit.chunk_id for hit in result.hits], [first.chunk_id, second.chunk_id, zero.chunk_id])
 
@@ -382,7 +548,7 @@ class FinalSet(unittest.TestCase):
         budget = passages[stronger.chunk_id].token_count
         config = config_for({"hierarchy.weights": weights, "context_budget_tokens": budget, "abstention.floor": 0}, stage_scored=True)
 
-        result = choose(entries, passages, config, {}, stage_scored=True)
+        result = choose(entries, passages, config, {}, {}, stage_scored=True)
 
         self.assertEqual([hit.chunk_id for hit in result.hits], [stronger.chunk_id])
         self.assertEqual(result.counts["budget_dropped"], 1)
@@ -395,7 +561,7 @@ class FinalSet(unittest.TestCase):
             "final_k": 1, "final_reserved_controlling": 1, "hierarchy.mode": "off", "abstention.floor": 0,
         }, stage_scored=True)
 
-        result = choose(entries, documents(entries), config, {}, stage_scored=True)
+        result = choose(entries, documents(entries), config, {}, {}, stage_scored=True)
 
         self.assertEqual([(hit.chunk_id, hit.seat) for hit in result.hits], [(best.chunk_id, "score")])
 
@@ -417,7 +583,7 @@ class FinalSet(unittest.TestCase):
                 config = config_for({
                     "final_k": 2, "final_reserved_controlling": 1, "per_document_cap": 1, "hierarchy.mode": mode,
                 }, stage_scored=False)
-                result = choose(entries, passages, config, {}, stage_scored=False)
+                result = choose(entries, passages, config, {}, found_pins(entries), stage_scored=False)
                 self.assertEqual([(hit.chunk_id, hit.seat, hit.stage2_score) for hit in result.hits], [
                     (item.chunk_id, seat, None) for item, seat in expected
                 ])
@@ -440,18 +606,19 @@ class FinalSet(unittest.TestCase):
             (total, selected, 0, 1, "ok"), (total - 1, selected[:-1], 1, 0, "thin"),
         ):
             with self.subTest(budget=budget):
-                result = choose(entries, passages, {**config, "context_budget_tokens": budget}, {}, stage_scored=True)
+                result = choose(entries, passages, {**config, "context_budget_tokens": budget}, {}, {}, stage_scored=True)
                 self.assertEqual([(hit.number, hit.chunk_id, hit.tokens) for hit in result.hits], [
                     (number, item.chunk_id, passages[item.chunk_id].token_count)
                     for number, item in enumerate(expected, start=1)
                 ])
                 self.assertEqual(result.counts, {
                     "candidates": len(entries), "size": len(expected), "pinned": 0, "controlling_seated": seats,
+                    "pins_past_share": 0, "object_seats": {},
                     "by_tier": {tier: sum(item.authority_tier == tier for item in expected)
                                 for tier in {item.authority_tier for item in expected}},
                     "tokens": sum(passages[item.chunk_id].token_count for item in expected),
                     "document_capped": 0, "document_cap_exemption": "cite", "exempt_documents": 0,
-                    "budget_dropped": dropped, "objects_unseated": [],
+                    "budget_dropped": dropped, "scope_dropped": 0, "objects_unseated": [],
                     "floor": config["abstention.floor"], "floor_dropped": 0, "best_under_floor": None,
                 })
                 self.assertEqual(result.support_level, level)
@@ -466,12 +633,12 @@ class FinalSet(unittest.TestCase):
         budget = passages[best.chunk_id].token_count + passages[protected.chunk_id].token_count
         config = config_for({"context_budget_tokens": budget}, stage_scored=True)
 
-        result = choose(entries, passages, config, {}, stage_scored=True)
+        result = choose(entries, passages, config, {}, found_pins(entries), stage_scored=True)
         self.assertEqual([hit.chunk_id for hit in result.hits], [best.chunk_id, protected.chunk_id])
         self.assertEqual(result.counts["budget_dropped"], 1)
 
         config["context_budget_tokens"] = passages[protected.chunk_id].token_count
-        result = choose(entries, passages, config, {}, stage_scored=True)
+        result = choose(entries, passages, config, {}, found_pins(entries), stage_scored=True)
         self.assertEqual([(hit.number, hit.chunk_id) for hit in result.hits], [(1, protected.chunk_id)])
         self.assertEqual(result.counts["pinned"], 1)
         self.assertEqual(result.counts["objects_unseated"], [])
@@ -485,14 +652,17 @@ class FinalSet(unittest.TestCase):
         passages = documents(entries)
         budget = passages[first_held.chunk_id].token_count + passages[second_held.chunk_id].token_count
         config = config_for({"context_budget_tokens": budget}, stage_scored=True)
+        found = found_pins(entries)
+        found[1].add(shared.chunk_id)
 
         result = choose(entries, passages, config, {
             0: {first_held.chunk_id}, 1: {shared.chunk_id, second_held.chunk_id},
-        }, stage_scored=True)
+        }, found, stage_scored=True)
 
         self.assertEqual([(hit.number, hit.chunk_id, hit.object) for hit in result.hits], [
-            (1, first_held.chunk_id, 0), (2, second_held.chunk_id, 1),
+            (1, shared.chunk_id, 0), (2, first_held.chunk_id, 0),
         ])
+        self.assertEqual(result.counts["object_seats"], {0: 2, 1: 1})
         self.assertEqual(result.counts["pinned"], 2)
         self.assertEqual(result.counts["budget_dropped"], 2)
         self.assertEqual(result.counts["objects_unseated"], [])
@@ -510,9 +680,30 @@ class FinalSet(unittest.TestCase):
             with self.subTest(scored=scored):
                 config = config_for({"context_budget_tokens": budget}, stage_scored=scored)
                 candidates = entries if scored else [replace(item, stage2_score=None) for item in entries]
-                result = choose(candidates, passages, config, held, stage_scored=scored)
+                result = choose(candidates, passages, config, held, found_pins(candidates), stage_scored=scored)
                 self.assertEqual([(hit.number, hit.chunk_id) for hit in result.hits], [(1, expected.chunk_id)])
                 self.assertEqual(result.counts["objects_unseated"], [])
+
+    def test_budget_keeps_both_references_seated_when_only_their_shared_passage_survives(self) -> None:
+        exclusive = entry("fixture-first-object-held", 1, 0.2, pinned=True)
+        shared = entry("fixture-both-objects", 2, 0.9, pinned=True)
+        entries = [exclusive, shared]
+        passages = documents(entries)
+        held = {0: {exclusive.chunk_id}}
+        found = {0: {exclusive.chunk_id, shared.chunk_id}, 1: {shared.chunk_id}}
+        config = config_for({"final_reserved_exact_object": 2}, stage_scored=True)
+
+        before = choose(entries, passages, config, held, found, stage_scored=True)
+        self.assertEqual(before.counts["object_seats"], {0: 2, 1: 1})
+        self.assertEqual(before.counts["pinned"], 2)
+
+        config["context_budget_tokens"] = passages[shared.chunk_id].token_count
+        result = choose(entries, passages, config, held, found, stage_scored=True)
+
+        self.assertEqual([(hit.chunk_id, hit.seat, hit.object) for hit in result.hits], [(shared.chunk_id, "pin", 0)])
+        self.assertEqual(result.counts["object_seats"], {0: 1, 1: 1})
+        self.assertEqual(result.counts["objects_unseated"], [])
+        self.assertEqual(result.counts["budget_dropped"], 1)
 
     def test_budget_drops_protected_pins_bottom_first_and_names_their_unseated_objects(self) -> None:
         highest = replace(entry("fixture-highest", 1, 0.7, pinned=True, tier="scotus"), object=7)
@@ -526,7 +717,7 @@ class FinalSet(unittest.TestCase):
         ):
             with self.subTest(budget=budget):
                 config = config_for({"context_budget_tokens": budget}, stage_scored=True)
-                result = choose(entries, passages, config, {}, stage_scored=True)
+                result = choose(entries, passages, config, {}, found_pins(entries), stage_scored=True)
                 self.assertEqual([hit.chunk_id for hit in result.hits], expected)
                 self.assertEqual(result.counts["objects_unseated"], unseated)
                 self.assertEqual(result.counts["size"], len(expected))

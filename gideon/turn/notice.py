@@ -15,6 +15,13 @@ from typing import Final, Literal, Protocol
 
 _OPENING: Final = "Legal found nothing in GIDEON's corpus that supports an answer to this question."
 _SEARCHED: Final = "Searched: {courts}, case law as of {case_law_date}."
+_PAST_CAP_ONE_SEARCHED: Final = (
+    "Legal searched for the first reference in your question by name and not the {past_cap} after it."
+)
+_PAST_CAP_MANY_SEARCHED: Final = (
+    "Legal searched for the first {searched} different references in your question by name and not the {past_cap} after them."
+)
+_UNSEATED: Final = "Legal found passages for {references} in your question that were too long to include."
 _BOUND: Final = "This answer is built from the top-ranked passages and is not a complete list."
 _EVERY_INSTANCE: Final = "A case missing from this answer is not evidence that no such case exists."
 _THIN_SUPPORT: Final = (
@@ -94,7 +101,22 @@ _SEARCHED_PATTERN = (
 )
 _CLOSING_SENTENCE_PATTERN = rf"(?:{re.escape(EXISTENCE_SCOPE)}|{re.escape(_EVERY_INSTANCE)})"
 _BOUND_PATTERN = rf"{re.escape(_BOUND)}(?: {_CLOSING_SENTENCE_PATTERN})?"
-REACH_PATTERN: Final = rf"(?:{_SEARCHED_PATTERN}(?: {_BOUND_PATTERN})?|{_BOUND_PATTERN})"
+_PLURAL_COUNT_PATTERN = r"(?:[2-9]|[1-9][0-9]+)"
+_PAST_CAP_PATTERN = "(?:" + "|".join(
+    re.escape(template)
+    .replace(re.escape("{searched}"), _PLURAL_COUNT_PATTERN)
+    .replace(re.escape("{past_cap}"), rf"(?:one|{_PLURAL_COUNT_PATTERN})")
+    for template in (_PAST_CAP_ONE_SEARCHED, _PAST_CAP_MANY_SEARCHED)
+) + ")"
+_UNSEATED_PATTERN = re.escape(_UNSEATED).replace(
+    re.escape("{references}"), rf"(?:one reference|{_PLURAL_COUNT_PATTERN} references)",
+)
+_REACH_SENTENCE_PATTERNS = (_SEARCHED_PATTERN, _PAST_CAP_PATTERN, _UNSEATED_PATTERN, _BOUND_PATTERN)
+# Require a first sentence, then allow only the sentences that can follow it.
+REACH_PATTERN: Final = "(?:" + "|".join(
+    first + "".join(rf"(?: {later})?" for later in _REACH_SENTENCE_PATTERNS[index + 1:])
+    for index, first in enumerate(_REACH_SENTENCE_PATTERNS)
+) + ")"
 THIN_SUPPORT_PATTERN: Final = re.escape(_THIN_SUPPORT)
 FOOTER_PATTERN: Final = re.escape(_FOOTER).replace(re.escape("{labels}"), LOCKFILE_LABELS_PATTERN)
 FIXED_PARAGRAPH_PATTERN: Final = "|".join((
@@ -112,6 +134,18 @@ class _SearchedCorpus(Protocol):
 
     @property
     def case_law_date(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class OverflowCounts:
+    """Distinct references searched, skipped at the cap, or left without evidence by the budget."""
+
+    searched: int = 0
+    past_cap: int = 0
+    unseated: int = 0
+
+
+_NO_OVERFLOW: Final = OverflowCounts()
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,14 +205,29 @@ def searched_sentence(court_names: Sequence[str], case_law_date: str) -> str:
     return _SEARCHED.format(courts=courts, case_law_date=render_case_law_date(case_law_date))
 
 
+def _past_cap_sentence(overflow: OverflowCounts) -> str:
+    if not overflow.past_cap:
+        return ""
+    template = _PAST_CAP_ONE_SEARCHED if overflow.searched == 1 else _PAST_CAP_MANY_SEARCHED
+    return template.format(searched=overflow.searched, past_cap="one" if overflow.past_cap == 1 else overflow.past_cap)
+
+
+def _unseated_sentence(overflow: OverflowCounts) -> str:
+    if not overflow.unseated:
+        return ""
+    references = "one reference" if overflow.unseated == 1 else f"{overflow.unseated} references"
+    return _UNSEATED.format(references=references)
+
+
 def closing_block(
     corpus: _SearchedCorpus, lockfiles: Sequence[str], *, checked_text: bool, support_level: str,
-    closing_sentence: Literal["scope", "every_instance"] | None = None,
+    closing_sentence: Literal["scope", "every_instance"] | None = None, overflow: OverflowCounts = _NO_OVERFLOW,
 ) -> str:
     """Build the closing paragraphs for the search and any displayed checked text."""
 
     return "\n\n".join(part.text for part in closing_parts(
         corpus, lockfiles, checked_text=checked_text, support_level=support_level, closing_sentence=closing_sentence,
+        overflow=overflow,
     ))
 
 
@@ -186,6 +235,7 @@ def closing_parts(
     corpus: _SearchedCorpus, lockfiles: Sequence[str], *, checked_text: bool, support_level: str,
     closing_sentence: Literal["scope", "every_instance"] | None = None, refusal: str | None = None,
     truncated: bool = False, removal_reasons: Sequence[RemovalReason] = (),
+    overflow: OverflowCounts = _NO_OVERFLOW,
 ) -> tuple[ClosingPart, ...]:
     """Label the closing paragraphs in display order."""
 
@@ -197,12 +247,13 @@ def closing_parts(
     if removal_reasons:
         parts.append(_removals_part(removal_reasons))
     searched = searched_sentence(corpus.court_names, corpus.case_law_date) if corpus.court_names else ""
+    reach = list(filter(None, (searched, _past_cap_sentence(overflow), _unseated_sentence(overflow))))
     if not checked_text:
-        if searched:
-            parts.append(ClosingPart("reach", searched))
+        if reach:
+            parts.append(ClosingPart("reach", " ".join(reach)))
         return tuple(parts)
 
-    reach = [searched, _BOUND] if searched else [_BOUND]
+    reach.append(_BOUND)
     if closing_sentence == "scope":
         reach.append(EXISTENCE_SCOPE)
     elif closing_sentence == "every_instance":
@@ -215,21 +266,29 @@ def closing_parts(
     return tuple(parts)
 
 
-def _search_paragraphs(corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str]) -> tuple[str, ...]:
+def _search_paragraphs(
+    corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str], overflow: OverflowCounts,
+) -> tuple[str, ...]:
     searched = (searched_sentence(corpus.court_names, corpus.case_law_date),) if corpus.court_names else ()
+    past_cap = _past_cap_sentence(overflow)
     return (
         *searched,
         *(_OUT_OF_CORPUS_COURT.format(court=court) for court in out_of_corpus_courts),
+        *((past_cap,) if past_cap else ()),
     )
 
 
-def abstention_notice(corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str]) -> str:
-    """Render the abstention with any searched and out-of-corpus courts."""
+def abstention_notice(
+    corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str], *, overflow: OverflowCounts = _NO_OVERFLOW,
+) -> str:
+    """Render the abstention with the courts and any references skipped at the cap."""
 
-    return "\n\n".join((_OPENING, *_search_paragraphs(corpus, out_of_corpus_courts), _CLOSING))
+    return "\n\n".join((_OPENING, *_search_paragraphs(corpus, out_of_corpus_courts, overflow), _CLOSING))
 
 
-def empty_result(corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str]) -> str:
-    """Render an empty existence result with any searched and out-of-corpus courts."""
+def empty_result(
+    corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str], *, overflow: OverflowCounts = _NO_OVERFLOW,
+) -> str:
+    """Render an empty existence result with the courts and references skipped at the cap."""
 
-    return "\n\n".join((_EMPTY_RESULT_OPENING, *_search_paragraphs(corpus, out_of_corpus_courts), EXISTENCE_SCOPE))
+    return "\n\n".join((_EMPTY_RESULT_OPENING, *_search_paragraphs(corpus, out_of_corpus_courts, overflow), EXISTENCE_SCOPE))

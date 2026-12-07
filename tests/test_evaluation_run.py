@@ -3080,7 +3080,7 @@ class SliceRegistry(unittest.TestCase):
                 UNANSWERABLE, "unanswerable", None,
                 "every counted case's turn found no support",
                 "a turn failed or a case was answered",
-                "Review the answered case ids in the report and check the abstention floor tuning run, then retry.",
+                "Review the answered case ids in the report and check each case's recorded stated scope.",
             ),
             (
                 SECTION_ATTRIBUTION, "section-attribution", None,

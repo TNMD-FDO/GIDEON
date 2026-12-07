@@ -287,6 +287,17 @@ class CommittedTree(unittest.TestCase):
         if findings:
             self.fail(render_findings(findings))
 
+    def test_upstream_page_and_proposals_nudge_name_the_maintaining_office(self) -> None:
+        lines = (ROOT / CARD).read_text(encoding="utf-8").splitlines()
+        for title, scope in (
+            ("Upstream watch notice", "pages only the maintaining office"),
+            ("Proposals waiting", "the maintaining office's Monday nudge"),
+        ):
+            with self.subTest(title=title):
+                items = [line for line in lines if line.startswith("- ") and f"`{title}`" in line]
+                self.assertEqual(len(items), 1)
+                self.assertIn(scope, items[0])
+
 
 class SeededTrees(unittest.TestCase):
     def test_unknown_command_names_its_line(self) -> None:

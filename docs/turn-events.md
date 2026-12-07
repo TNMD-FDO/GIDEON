@@ -139,7 +139,7 @@ The server sends the applicable parts in this order.
 | `thin_support` | A checked sentence is shown and the support level is `thin`. | A notice about how few passages met the server's threshold. |
 | `cut_short` | The end word is `truncated`. | A notice that generation reached its length limit. |
 | `removals` | At least one final span has `shown` set to `removed`. | The number of sentences removed and why they were removed. |
-| `reach` | A checked sentence is shown, or there are searched courts to list separately from the answer text. | With a checked sentence, describes the search and the limits of the answer. With no checked sentence, lists the searched courts and the case-law date. |
+| `reach` | A checked sentence is shown, there are searched courts to list, or there are references not searched or left out for length. | Lists the searched courts and case-law date when available and names references not searched or left out for length by count. With a checked sentence, also describes the limits of the answer. |
 | `footer` | A checked sentence is shown. | The corpus used for verification and the limits of the treatment signals. |
 
 ### Removal reason entries

@@ -45,6 +45,7 @@ from gideon.evaluation.turns.doorclient import FAILURE_EXIT_CODE, KEY_FILE_EXIT_
 from gideon.host import report, stack
 from gideon.host.engine import RUN_TIMEOUT_MARGIN_SECONDS
 from gideon.host.render.api import (
+    API_CHAT_HEADER,
     API_SECRET_NAME,
     API_SERVICE_NAME,
     API_USER_EMAIL_HEADER,
@@ -343,12 +344,16 @@ def request(
     max_time: float,
     keep_failure_detail: bool = False,
     named_events: bool = False,
+    chat_id: str | None = None,
 ) -> DoorReply:
-    """Send one keyed API request, with opt-ins for failure detail and named events."""
+    """Send one keyed API request with optional chat attribution."""
 
     try:
         source = _client_source()
-        request_text = json.dumps({"headers": identity_headers(), "body": body})
+        headers = identity_headers()
+        if chat_id is not None:
+            headers[API_CHAT_HEADER] = chat_id
+        request_text = json.dumps({"headers": headers, "body": body})
     except (OSError, UnicodeError, TypeError, ValueError):
         return _empty_reply(_problem(rendered_dir, "door client source or request is unavailable"))
 

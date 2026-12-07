@@ -22,6 +22,8 @@ _RETRY_FIX: Final[str] = "Check Grafana availability, then retry."
 _HEALTH_PATH: Final[str] = "/api/health"
 _USER_PATH: Final[str] = "/api/user"
 _ADMIN_SECRET: Final[str] = "grafana_admin_password"
+_SIGN_IN_REFUSED_STATUSES: Final[frozenset[int]] = frozenset({401, 403})
+_SIGN_IN_REFUSED_PROBLEM: Final[str] = f"Grafana refused the sign-in as {GRAFANA_ADMIN_USER}."
 _RECEIVERS_NAMESPACE: Final[str] = "default"
 _RECEIVERS_PATH: Final[str] = (
     "/apis/notifications.alerting.grafana.app/v1beta1/"
@@ -46,7 +48,7 @@ def _administrator_secret_fix(*, missing: bool) -> str:
 
 
 def administrator_rotation_route() -> str:
-    """The administrator's rotation command, printed by the board check's sign-in fix."""
+    """Build the fix printed for a refused administrator sign-in."""
 
     return (
         f"Run {report.command('secrets rotate grafana_admin_password')}, which resets "
@@ -63,6 +65,19 @@ class GrafanaError(Exception):
         super().__init__(problem)
         self.problem = problem
         self.fix = fix
+
+
+class SignInRefused(GrafanaError):
+    """Grafana refused a request carrying the administrator's credential."""
+
+    def __init__(self) -> None:
+        super().__init__(_SIGN_IN_REFUSED_PROBLEM, administrator_rotation_route())
+
+
+def failure_fix(error: GrafanaError, fallback: str) -> str:
+    """Choose the rotation fix for a refused sign-in or the caller's fallback."""
+
+    return error.fix if isinstance(error, SignInRefused) else fallback
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,7 +210,10 @@ class Client:
         *,
         headers: Mapping[str, str] | None = None,
     ) -> Response:
-        """Send a JSON request, returning HTTP status failures without raising."""
+        """Send a JSON request, raising SignInRefused for a credentialed 401 or 403.
+
+        Return all other HTTP status failures as responses.
+        """
 
         request_headers = {"Accept": "application/json"}
         if headers is not None:
@@ -228,6 +246,8 @@ class Client:
         finally:
             connection.close()
 
+        if self._credential is not None and status in _SIGN_IN_REFUSED_STATUSES:
+            raise SignInRefused()
         if not raw:
             return Response(status)
         try:
@@ -439,8 +459,8 @@ def verify_sign_in(client: Client) -> str | None:
         return exc.problem
     if 200 <= response.status < 300:
         return None
-    if response.status in {401, 403}:
-        return f"Grafana refused the sign-in as {GRAFANA_ADMIN_USER}."
+    if response.status in _SIGN_IN_REFUSED_STATUSES:
+        return _SIGN_IN_REFUSED_PROBLEM
     return f"Grafana sign-in returned HTTP {response.status}."
 
 

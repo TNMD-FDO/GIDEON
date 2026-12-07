@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -255,6 +255,15 @@ class Arms(unittest.TestCase):
         self.assertTrue(shipped().selectable)
         self.assertEqual(shipped().rules, RULES)
 
+    def test_skip_arms_enable_only_their_rule(self) -> None:
+        for name, rules in (
+            ("comma-skip", replace(RULES_1, comma_skip=True)),
+            ("actor-skip", replace(RULES_1, actor_skip=True)),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(arm(name).rules, rules)
+                self.assertIn(name, SHIPPED.split(","))
+
     def test_lookup_refuses_unknown_name_with_choices(self) -> None:
         with self.assertRaises(ValueError) as caught:
             arm("missing")
@@ -396,7 +405,9 @@ class Command(unittest.TestCase):
         self.assertIn("baseline sentence fn ids: test-0", output)
         for item in ARMS:
             self.assertIn(f"\n{item.name} edge ", output)
-        self.assertIn(f"\n{SHIPPED} edge ", output)
+        for unit in ("edge", "sentence"):
+            with self.subTest(unit=unit):
+                self.assertIn(f"\n{SHIPPED} {unit} ", output)
         self.assertNotIn(SENTINEL, output + error)
 
     def test_measure_selected_diagnostic_and_composed_arm(self) -> None:

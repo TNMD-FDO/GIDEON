@@ -87,7 +87,7 @@ def read_pages(connect: Callable[[], grafana.Client]) -> tuple[Page, ...] | Prob
     try:
         alerts = connect().get_alerts()
     except grafana.GrafanaError as exc:
-        return Problem(exc.problem, _GRAFANA_FIX)
+        return Problem(exc.problem, grafana.failure_fix(exc, _GRAFANA_FIX))
     except OSError:
         return Problem("Grafana request failed.", _GRAFANA_FIX)
     return pages(alerts)

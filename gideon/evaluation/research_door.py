@@ -82,7 +82,7 @@ class Passage:
 
 @dataclass(frozen=True, slots=True)
 class FullReply:
-    """The checked facts and terminal answer of a streamed turn."""
+    """A streamed turn's checked facts, answer, and model and displayed texts."""
 
     retrieval: Reply
     evidence: tuple[str, ...]
@@ -97,6 +97,11 @@ class FullReply:
     elapsed: float | None
     scope_line: bool
     repair_seen: bool = False
+    released: str = field(default="", repr=False)
+    displayed: str = field(default="", repr=False)
+    streamed: str = field(default="", repr=False)
+    streamed_displayed: str = field(default="", repr=False)
+    refusal: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,10 +351,11 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
 def _parse_answer(
     data: dict[str, object], retrieval: Reply, passages: tuple[Passage, ...], attempts: int,
     text_events: int, elapsed: float | None, *, repair_seen: bool,
+    streamed: str, streamed_displayed: str,
 ) -> FullReply | Failure:
-    answer, end = data.get("text"), data.get("end")
+    released, end = data.get("text"), data.get("end")
     raw_timings = data.get("timings_ms")
-    if not isinstance(answer, str) or end not in _END_WORDS or not isinstance(raw_timings, dict):
+    if not isinstance(released, str) or end not in _END_WORDS or not isinstance(raw_timings, dict):
         return Failure("turn-reply-invalid")
     if retrieval.support_level == "none":
         expected_end = "abstained" if retrieval.exemption is None else "complete"
@@ -375,21 +381,29 @@ def _parse_answer(
             return Failure("turn-reply-invalid")
 
     parts = data.get("parts", [])
+    sentences = data.get("sentences", [])
     try:
-        composed = events.compose_reply(answer, data.get("sentences", []), parts)
+        composed = events.compose_reply(released, sentences, parts)
+        displayed = events.compose_inline(released, sentences)
     except ValueError:
         return Failure("turn-reply-invalid")
+    closing_parts = cast(Sequence[events.ClosingPartPayload], parts)
+    refusals = [part["text"] for part in closing_parts if part["kind"] == "refusal"]
+    if len(refusals) > 1 or bool(refusals) != (end == "tripped"):
+        return Failure("turn-reply-invalid")
     if retrieval.exemption == "existence":
-        scope_line = notice.EXISTENCE_SCOPE in answer
+        scope_line = notice.EXISTENCE_SCOPE in released
     else:
         scope_line = any(
             part["kind"] == "reach" and notice.EXISTENCE_SCOPE in part["text"]
-            for part in cast(Sequence[events.ClosingPartPayload], parts)
+            for part in closing_parts
         )
     return FullReply(
         retrieval, tuple(passage.chunk_id for passage in passages), passages, composed, cast(events.EndWord, end),
         family, attempts, text_events, MappingProxyType(raw_timings), float(total), elapsed,
         scope_line=scope_line, repair_seen=repair_seen,
+        released=released, displayed=displayed, streamed=streamed, streamed_displayed=streamed_displayed,
+        refusal=refusals[0] if refusals else None,
     )
 
 
@@ -397,7 +411,8 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
     passages: list[tuple[int, Passage]] = []
     retrieval: Reply | None = None
     attempts = 0
-    text_events = 0
+    streamed: list[str] = []
+    streamed_displayed: list[str] = []
     repair_seen = False
     for position, record in enumerate(reply.named_events, start=1):
         if record.name not in _EVENT_KINDS:
@@ -440,15 +455,24 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
                 if type(sent) is not int or sent < 1:
                     return Failure("turn-reply-invalid")
                 repair_seen = True
-            case "text" if attempts and isinstance(data.get("text"), str):
-                text_events += 1
+            case "text" if attempts:
+                text = data.get("text")
+                if not isinstance(text, str):
+                    return Failure("turn-reply-invalid")
+                try:
+                    displayed = events.compose_inline(text, data.get("sentences", []))
+                except ValueError:
+                    return Failure("turn-reply-invalid")
+                streamed.append(text)
+                streamed_displayed.append(displayed)
             # The service's catch-all can fail the turn before its phases are sent.
             case "failure" if position == len(reply.named_events) and isinstance(data.get("error"), dict):
                 return Failure("turn-failed", _state(record.payload))
             case "answer" if retrieval is not None and position == len(reply.named_events):
                 return _parse_answer(
                     data, retrieval, tuple(passage for _, passage in passages),
-                    attempts, text_events, reply.elapsed, repair_seen=repair_seen,
+                    attempts, len(streamed), reply.elapsed, repair_seen=repair_seen,
+                    streamed="".join(streamed), streamed_displayed="".join(streamed_displayed),
                 )
             case _:
                 return Failure("turn-reply-invalid")
@@ -482,7 +506,7 @@ def send(
 
 def send_full(
     io: Host, rendered_dir: PathLike, message: str, overrides: Mapping[str, object] | None = None,
-    *, message_id: str | None = None, generation: str | None = None,
+    *, message_id: str | None = None, generation: str | None = None, chat_id: str | None = None,
 ) -> FullReply | Failure:
     """Run a full Research turn and return its checked terminal outcome."""
 
@@ -495,7 +519,8 @@ def send_full(
         body["generation"] = generation
     reply = door.request(
         io, rendered_dir, url=f"http://{API_SERVICE_NAME}:{ENGINE_PORT}{TURN_PATH}",
-        body=body, max_time=FULL_TURN_TIMEOUT_SECONDS, keep_failure_detail=True, named_events=True,
+        body=body, max_time=FULL_TURN_TIMEOUT_SECONDS, keep_failure_detail=True,
+        named_events=True, chat_id=chat_id,
     )
     refused = _refusal(reply)
     if refused is not None:

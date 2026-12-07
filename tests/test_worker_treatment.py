@@ -135,6 +135,8 @@ class RuleChoices(unittest.TestCase):
             "attribution": "sentence",
             "semicolon_boundary": False,
             "procedural_before": False,
+            "comma_skip": False,
+            "actor_skip": False,
         }
         self.assertEqual(
             {field.name: getattr(RULES_1, field.name) for field in fields(PatternRules)},
@@ -259,8 +261,9 @@ class ShippedSet(unittest.TestCase):
     def test_default_rules_are_the_shipped_set(self) -> None:
         self.assertEqual(RULES, replace(
             RULES_1, hyphenated=True, procedural_objects=True, procedural_before=True,
+            comma_skip=True, actor_skip=True,
         ))
-        self.assertEqual(PATTERN_SET_ID, "treatment/patterns@4")
+        self.assertEqual(PATTERN_SET_ID, "treatment/patterns@5")
 
     def test_procedural_words_and_phrases_before_performed_verbs(self) -> None:
         previous_rules = replace(RULES, procedural_before=False)
@@ -315,7 +318,7 @@ class ShippedSet(unittest.TestCase):
                 f"{bricker}, concerning an objection after careful consideration "
                 f"was unanimously overruled {direction} {hall}."
             )
-            rows = (citation(text, bricker), citation(text, hall, ordinal=1))
+            rows = (citation(text, bricker), citation(text, hall, cluster=2, ordinal=1))
             with self.subTest(direction=direction):
                 result = findings(text, rows, rules=RULES)
                 self.assertEqual(tuple(item.citation_id for item in result),
@@ -330,7 +333,7 @@ class ShippedSet(unittest.TestCase):
             f"{bricker}, concerning an objection after careful consideration "
             f"was unanimously reversed and later overruled by {hall}."
         )
-        rows = (citation(text, bricker), citation(text, hall, ordinal=1))
+        rows = (citation(text, bricker), citation(text, hall, cluster=2, ordinal=1))
         previous = findings(text, rows, rules=replace(RULES, procedural_before=False))
         self.assertEqual(tuple(item.citation_id for item in previous),
                          tuple(row.citation_id for row in rows))
@@ -393,6 +396,7 @@ class ShippedSet(unittest.TestCase):
 class ReportedAgent(unittest.TestCase):
     cited_case = "Fictitious Quillwhistle, 11 Example 22"
     acting_case = "Imaginary Moonquill, 33 Example 44"
+    earlier_actor = "Moonquill, 33 Example at 45"
 
     def test_synthetic_uses_worker_objects(self) -> None:
         self.assertIs(synthetic.direction_phrase, treatment.direction_phrase)
@@ -414,18 +418,133 @@ class ReportedAgent(unittest.TestCase):
                     ((cited.citation_id, acting.citation_id),),
                 )
 
-    def test_comma_form_records_the_actor_and_keeps_both_signals(self) -> None:
+    def test_by_and_in_forms_skip_an_earlier_cite_of_the_actor(self) -> None:
+        for preposition in ("by", "in"):
+            for modifier, qualifier in (("", "none"), ("in part ", "in_part"),
+                                        ("on other grounds ", "on_other_grounds")):
+                phrase = f"{modifier}{preposition}"
+                text = (
+                    f"After citing {self.earlier_actor}, the panel said that {self.cited_case} "
+                    f"was overruled {phrase} {self.acting_case}."
+                )
+                earlier = citation(text, self.earlier_actor, cluster=2)
+                cited = citation(text, self.cited_case, ordinal=1)
+                acting = citation(text, self.acting_case, cluster=2, ordinal=2)
+                with self.subTest(phrase=phrase):
+                    result = findings(text, (earlier, cited, acting), rules=RULES)
+                    self.assertEqual(
+                        tuple((row.citation_id, row.treatment_signal, row.qualifier,
+                               row.actor_citation_id) for row in result),
+                        ((cited.citation_id, "overruled", qualifier, acting.citation_id),),
+                    )
+
+    def test_comma_form_records_the_actor_and_skips_cites_after_the_verb(self) -> None:
         text = f"{self.cited_case} was overruled, {self.acting_case}."
         cited = citation(text, self.cited_case)
         acting = citation(text, self.acting_case, cluster=2, ordinal=1)
-        result = findings(text, (cited, acting), rules=RULES)
-        self.assertEqual(tuple(row.actor_citation_id for row in result), (acting.citation_id, None))
+        previous_rules = replace(RULES, comma_skip=False, actor_skip=False)
+        previous = findings(text, (cited, acting), rules=previous_rules)
+        self.assertEqual(tuple(row.actor_citation_id for row in previous), (acting.citation_id, None))
         start = text.index("overruled")
-        self.assertEqual(tuple(map(signal_without_actor_or_set, result)), (
+        self.assertEqual(tuple(map(signal_without_actor_or_set, previous)), (
             NewSignal("", cited.citation_id, DOC_ID, "pattern", "", "overruled", "none",
                       "majority", "negative", None, start, start + len("overruled")),
             NewSignal("", acting.citation_id, DOC_ID, "pattern", "", "overruled", "none",
                       "majority", None, "unresolved", start, start + len("overruled")),
+        ))
+        self.assertEqual(findings(text, (cited, acting), rules=RULES), previous[:1])
+        other_case = "Pretend Pebblewing, 55 Example 66"
+        extended = f"{text.removesuffix('.')} and discussed in {other_case}."
+        other = citation(extended, other_case, cluster=3, ordinal=2)
+        self.assertEqual(findings(extended, (cited, acting, other), rules=RULES), previous[:1])
+
+    def test_each_skip_rule_in_isolation(self) -> None:
+        previous_rules = replace(RULES, comma_skip=False, actor_skip=False)
+        for phrase, comma_form in ((" by ", False), (", ", True)):
+            text = (
+                f"After citing {self.earlier_actor}, the panel said that {self.cited_case} "
+                f"was overruled{phrase}{self.acting_case}."
+            )
+            earlier = citation(text, self.earlier_actor, cluster=2)
+            cited = citation(text, self.cited_case, ordinal=1)
+            acting = citation(text, self.acting_case, cluster=2, ordinal=2)
+            rows = (earlier, cited, acting)
+            baseline = (earlier, cited, acting) if comma_form else (earlier, cited)
+            for rules, expected in (
+                (previous_rules, baseline),
+                (replace(RULES_1, comma_skip=True), (earlier, cited)),
+                (replace(RULES_1, actor_skip=True), baseline if comma_form else (cited,)),
+                (RULES, (cited,)),
+            ):
+                with self.subTest(phrase=phrase, rules=rules):
+                    self.assertEqual(
+                        tuple(row.citation_id for row in findings(text, rows, rules=rules)),
+                        tuple(row.citation_id for row in expected),
+                    )
+            with self.subTest(phrase=phrase):
+                self.assertEqual(findings(text, rows, rules=previous_rules),
+                                 findings(text, rows, rules=RULES_1))
+
+    def test_actor_past_the_earlier_cite_window_is_read_in_the_verb_sentence(self) -> None:
+        # The earlier cite's window ends inside the acting cite.
+        filler = "and the panel then explained the point at considerable length " * 3 + "carefully "
+        text = (
+            f"After citing {self.earlier_actor}, {filler}it held that {self.cited_case} "
+            f"was overruled by {self.acting_case}."
+        )
+        earlier = citation(text, self.earlier_actor, cluster=2)
+        cited = citation(text, self.cited_case, ordinal=1)
+        acting = citation(text, self.acting_case, cluster=2, ordinal=2)
+        rows = (earlier, cited, acting)
+        section = Section("body", "majority", 0, len(text))
+        _, last = sentence(text, earlier.char_start, earlier.char_end, section, rows, RULES)
+        self.assertLess(text.index(" by ") + len(" by "), last)
+        self.assertLess(last, acting.char_end)
+        self.assertEqual(
+            tuple(row.citation_id for row in findings(text, rows, rules=replace(RULES, actor_skip=False))),
+            (earlier.citation_id, cited.citation_id),
+        )
+        self.assertEqual(tuple(row.citation_id for row in findings(text, rows, rules=RULES)),
+                         (cited.citation_id,))
+
+    def test_a_verb_clipped_by_one_window_keeps_its_actor_for_another(self) -> None:
+        head = "See Pretend Pebblewing, 55 Example 66, "
+        middle = f" {self.earlier_actor} was cited before it was overruled by {self.acting_case}."
+        clipped_at = head.index(", ", len("See Pretend Pebblewing, 55 Example ")) + 300
+        filler = ("and so on " * 40)[:clipped_at - 8 - len(head) - middle.index("overruled")]
+        text = head + filler + middle
+        other = citation(text, "Pretend Pebblewing, 55 Example 66", cluster=3)
+        earlier = citation(text, self.earlier_actor, cluster=2, ordinal=1)
+        acting = citation(text, self.acting_case, cluster=2, ordinal=2)
+        result = findings(text, (other, earlier, acting), rules=RULES)
+        self.assertEqual(
+            tuple((row.citation_id, row.char_end - row.char_start) for row in result),
+            ((other.citation_id, len("overrule")),),
+        )
+
+    def test_later_verb_reads_the_earlier_cite_of_the_actor(self) -> None:
+        text = (
+            f"After citing {self.earlier_actor}, the panel said that {self.cited_case} "
+            f"was overruled by {self.acting_case} and then disapproved its reasoning."
+        )
+        earlier = citation(text, self.earlier_actor, cluster=2)
+        cited = citation(text, self.cited_case, ordinal=1)
+        acting = citation(text, self.acting_case, cluster=2, ordinal=2)
+        result = findings(text, (earlier, cited, acting), rules=RULES)
+        self.assertEqual(tuple((row.citation_id, row.treatment_signal, row.char_start) for row in result), (
+            (earlier.citation_id, "disapproved", text.index("disapproved")),
+            (cited.citation_id, "overruled", text.index("overruled")),
+            (acting.citation_id, "disapproved", text.index("disapproved")),
+        ))
+
+    def test_later_verb_reads_the_cite_skipped_by_the_comma_form(self) -> None:
+        text = f"{self.cited_case} was overruled, {self.acting_case}, which we then disapproved."
+        cited = citation(text, self.cited_case)
+        acting = citation(text, self.acting_case, cluster=2, ordinal=1)
+        result = findings(text, (cited, acting), rules=RULES)
+        self.assertEqual(tuple((row.citation_id, row.treatment_signal, row.char_start) for row in result), (
+            (cited.citation_id, "overruled", text.index("overruled")),
+            (acting.citation_id, "disapproved", text.index("disapproved")),
         ))
 
     def test_gap_and_cluster_exclusions_leave_the_actor_null(self) -> None:
@@ -440,11 +559,40 @@ class ReportedAgent(unittest.TestCase):
                 text = f"{self.cited_case} was overruled by {gap}{self.acting_case}."
                 cited = citation(text, self.cited_case)
                 acting = citation(text, self.acting_case, cluster=acting_cluster, ordinal=1)
-                result = findings(text, (cited, acting), rules=RULES)
+                # A cite sharing its actor's cluster takes no signal under the
+                # shipped rules, so its recorded actor is read with the skip off.
+                rules = replace(RULES, actor_skip=False) if acting_cluster == 1 else RULES
+                result = findings(text, (cited, acting), rules=rules)
                 self.assertEqual(
                     tuple((row.citation_id, row.actor_citation_id) for row in result),
                     ((cited.citation_id, None),),
                 )
+
+    def test_actor_skip_requires_resolved_clusters_and_a_clear_gap(self) -> None:
+        for gap, cited_cluster, acting_cluster in (
+            ("", None, 2),
+            ("", 2, None),
+            ("the prior panel; consider ", 2, 2),
+            ("the statute discussed in ", 2, 2),
+        ):
+            with self.subTest(gap=gap, cited_cluster=cited_cluster, acting_cluster=acting_cluster):
+                text = f"{self.cited_case} was overruled by {gap}{self.acting_case}."
+                cited = citation(text, self.cited_case, cluster=cited_cluster)
+                acting = citation(text, self.acting_case, cluster=acting_cluster, ordinal=1)
+                result = findings(text, (cited, acting), rules=RULES)
+                self.assertEqual(
+                    tuple((row.citation_id, row.treatment_signal, row.actor_citation_id) for row in result),
+                    ((cited.citation_id, "overruled", None),),
+                )
+
+    def test_comma_without_an_immediate_case_cite_skips_nothing(self) -> None:
+        text = f"{self.cited_case} was overruled, as noted in {self.acting_case}."
+        cited = citation(text, self.cited_case)
+        following = citation(text, self.acting_case, cluster=2, ordinal=1)
+        result = findings(text, (cited, following), rules=RULES)
+        self.assertEqual(tuple((row.citation_id, row.actor_citation_id) for row in result), (
+            (cited.citation_id, None), (following.citation_id, None),
+        ))
 
     def test_performed_treatment_has_no_actor_citation(self) -> None:
         text = f"We overrule {self.cited_case}."
@@ -452,6 +600,15 @@ class ReportedAgent(unittest.TestCase):
         result = findings(text, (cited,), rules=RULES)
         self.assertEqual(tuple((row.citation_id, row.actor_citation_id) for row in result),
                          ((cited.citation_id, None),))
+
+    def test_performed_treatment_keeps_cites_on_both_sides_of_the_verb(self) -> None:
+        text = f"After citing {self.earlier_actor}, we overrule {self.cited_case}."
+        earlier = citation(text, self.earlier_actor)
+        cited = citation(text, self.cited_case, ordinal=1)
+        result = findings(text, (earlier, cited), rules=RULES)
+        self.assertEqual(tuple((row.citation_id, row.treatment_signal, row.actor_citation_id) for row in result), (
+            (earlier.citation_id, "overruled", None), (cited.citation_id, "overruled", None),
+        ))
 
     def test_unresolved_cited_case_has_no_actor_citation(self) -> None:
         text = f"{self.cited_case} was overruled by {self.acting_case}."

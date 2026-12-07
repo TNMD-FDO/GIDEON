@@ -303,25 +303,6 @@ class OutputPath(unittest.TestCase):
         self.host = FakeHost()
         self.checkout = Path("/tmp/fictional-checkout")
 
-    def test_every_inventory_root_staging_and_install_home_are_refused(self) -> None:
-        paths = [
-            Path(root.source) / "fictional-candidate-output"
-            for root in backupset.inventory_roots(os.fspath(self.checkout))
-        ]
-        paths.extend(
-            (
-                Path(backupset.STAGING) / "fictional-candidate-output",
-                Path("/opt/gideon/fictional-candidate-output"),
-            )
-        )
-        for path in paths:
-            with self.subTest(path=path):
-                result = packet.judge_out(path, self.checkout, cast(Host, self.host))
-                self.assertIsInstance(result, Problem)
-                assert isinstance(result, Problem)
-                self.assertIn("then retry", result.fix)
-        self.assertEqual(self.host.events, [])
-
     def test_relative_git_tree_nonempty_path_and_file_are_refused(self) -> None:
         relative = packet.judge_out("fictional-relative-output", self.checkout, cast(Host, self.host))
         self.assertIsInstance(relative, Problem)
@@ -358,9 +339,11 @@ class OutputPath(unittest.TestCase):
             return os.fspath(protected) if path == os.fspath(alias) else path
 
         result = packet.judge_out(alias, self.checkout, cast(Host, self.host), resolve)
-        self.assertIsInstance(result, Problem)
-        assert isinstance(result, Problem)
-        self.assertIn("backup set", result.problem)
+        self.assertEqual(result, Problem(
+            "The packet would be carried by a backup set or the install home.",
+            "Name an absolute directory under /root, such as /root/candidates/<YYYY-MM>, then retry.",
+        ))
+        self.assertEqual(self.host.events, [])
         self.assertIsNone(packet.judge_out(alias, self.checkout, cast(Host, self.host), lambda path: path))
 
     def test_unowned_empty_directory_is_refused_and_absent_or_root_owned_is_accepted(self) -> None:

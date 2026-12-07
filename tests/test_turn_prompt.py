@@ -31,6 +31,7 @@ from gideon.turn.prompt import (
     THIN_SUPPORT,
     TIER_LABELS,
     EvidenceHit,
+    ObjectReference,
     OutOfCorpusCourt,
     OutOfCorpusObject,
     PromptProvenance,
@@ -319,6 +320,23 @@ class LegalPrompt(unittest.TestCase):
         self.assertNotIn("777 U.S. 901", block)
         self.assertNotIn("§ 79-42-900", block)
 
+    def test_unsearched_and_unseated_reference_lines_follow_out_of_corpus_lines(self) -> None:
+        provenance = replace(
+            self.provenance,
+            unsearched_objects=(ObjectReference(6, "statute"), ObjectReference(9, "court_rule")),
+            unseated_objects=(ObjectReference(1, "case_cite"),),
+        )
+        _, original, _ = self.user_content(self.hits, self.provenance).rsplit("\n\n", 2)
+        _, rendered, _ = self.user_content(self.hits, provenance).rsplit("\n\n", 2)
+        self.assertEqual(rendered.splitlines(), [
+            *original.splitlines(),
+            "The statute identified as object 7 in the question was not searched for by name, "
+            "because the question names more references than Legal searches for by name.",
+            "The court rule identified as object 10 in the question was not searched for by name, "
+            "because the question names more references than Legal searches for by name.",
+            "Passages were found for the case citation identified as object 2 in the question, but none fit in the evidence.",
+        ])
+
     def test_invalid_inputs_raise_without_prompt_text(self) -> None:
         sentinel = "Fictitious private prompt text"
         case_name = "Fictitious Moonbell v. Cobalt Harbor"
@@ -335,6 +353,8 @@ class LegalPrompt(unittest.TestCase):
             ((), replace(self.provenance, plan_mode=sentinel), "plan mode"),
             ((), replace(self.provenance, out_of_corpus_objects=(replace(entry, object_type=sentinel),)), "object type"),
             ((), replace(self.provenance, out_of_corpus_objects=(replace(entry, resolved=sentinel),)), "resolved word"),
+            ((), replace(self.provenance, unsearched_objects=(ObjectReference(5, sentinel),)), "unsearched object type"),
+            ((), replace(self.provenance, unseated_objects=(ObjectReference(1, sentinel),)), "unseated object type"),
         ):
             with self.subTest(error=error):
                 with self.assertRaisesRegex(ValueError, error) as refused:

@@ -8,12 +8,12 @@ from typing import Final, Protocol
 
 from gideon.worker.citations import NewCitation, SectionSpan
 
-PATTERN_SET_ID: Final = "treatment/patterns@4"
-# On: the shipped rules signal 284 of 285 edge-level predictions correctly
-# (precision 0.996) on the CaseHOLD overruling sentences, measured by
-# `python3 -m tools.treatment measure`; the switch needs 0.95. Recording the
-# acting citation moved no detection rule, and the 2026-12-03 reading under
-# this id returned the same 284 of 285.
+PATTERN_SET_ID: Final = "treatment/patterns@5"
+# On: the shipped rules signal 283 of 284 edge-level predictions correctly
+# (precision 0.996) on the CaseHOLD overruling sentences, measured on 2026-12-06
+# by `python3 -m tools.treatment measure`; the switch needs 0.95. The rules before
+# the acting case's cites and the comma form's later cites were skipped read 284
+# of 285, unchanged when recording the acting citation moved no detection rule.
 SIGNAL_PATTERN: Final = True
 TREATMENT_SIGNALS: Final = (
     "overruled", "abrogated", "superseded", "reversed", "vacated", "disapproved",
@@ -70,7 +70,7 @@ _DIRECTION = re.compile(
     re.IGNORECASE,
 )
 PASSIVE_AGENT: Final[re.Pattern[str]] = _DIRECTION
-# exempt: the comma form names an actor and never decides whether a signal fires.
+# exempt: the comma form is part of the versioned pattern set.
 COMMA_DIRECTION: Final[re.Pattern[str]] = re.compile(
     r"(?:\s+(?:in\s+part|on\s+other\s+grounds))?\s*,\s+",
     re.IGNORECASE,
@@ -128,6 +128,8 @@ class PatternRules:
     attribution: str
     semicolon_boundary: bool
     procedural_before: bool
+    comma_skip: bool = False
+    actor_skip: bool = False
 
     def __post_init__(self) -> None:
         if self.window <= 0:
@@ -140,9 +142,12 @@ class PatternRules:
 
 # The baseline rule set is never edited.
 RULES_1: Final[PatternRules] = PatternRules(300, False, 3, False, True, "sentence", False, False)
-# The shipped set: the baseline with hyphenated spellings read, nearby procedural
-# objects excluded, and procedural objects before a performed verb excluded.
-RULES: Final[PatternRules] = PatternRules(300, True, 3, True, True, "sentence", False, True)
+# The shipped set reads hyphenated spellings and excludes procedural objects near
+# the verb or before a performed verb. It skips cites after a verb with a comma
+# form and cites of the acting case.
+RULES: Final[PatternRules] = PatternRules(
+    300, True, 3, True, True, "sentence", False, True, comma_skip=True, actor_skip=True,
+)
 PATTERN_WINDOW: Final = RULES.window
 
 
@@ -273,6 +278,12 @@ def direction_phrase(
     return None
 
 
+def _allows_case_agent(gap: str) -> bool:
+    return ";" not in gap and not any(
+        word in NON_CASE_AGENTS for word in _WORDS.findall(gap.casefold())
+    )
+
+
 def reported_agent(
     sentence: str, verb_end: int, cited_cluster: int,
     cites: Iterable[tuple[int, int, int | None]], drawn: tuple[int, int],
@@ -294,13 +305,57 @@ def reported_agent(
     start, end, cluster = following
     if (start, end) == drawn:
         return Agent("actor-drawn")
-    gap = sentence[phrase:start]
     if (
-        cluster is None or cluster == cited_cluster or ";" in gap
-        or any(word in NON_CASE_AGENTS for word in re.findall(r"\b\w+\b", gap.casefold()))
+        cluster is None or cluster == cited_cluster
+        or not _allows_case_agent(sentence[phrase:start])
     ):
         return Agent("unresolved")
     return Agent("reported", cluster, (start, end))
+
+
+def _cite_spans(
+    case_rows: Iterable[NewCitation], first: int, last: int,
+) -> tuple[tuple[int, int, int | None], ...]:
+    return tuple(
+        (row.char_start - first, row.char_end - first, row.to_cluster)
+        for row in case_rows if first <= row.char_start < row.char_end <= last
+    )
+
+
+def _phrase_end(
+    fragment: str, verb_end: int, cites: Sequence[tuple[int, int, int | None]],
+    rules: PatternRules,
+) -> int | None:
+    if not rules.direction:
+        return None
+    if rules.comma_skip:
+        return direction_phrase(fragment, verb_end, cites)
+    phrase = _DIRECTION.match(fragment, verb_end)
+    return None if phrase is None else phrase.end()
+
+
+def _verb_actor(
+    text: str, start: int, end: int, section: SectionSpan,
+    citation_rows: Sequence[NewCitation], case_rows: Sequence[NewCitation],
+    rules: PatternRules,
+) -> int | None:
+    """Return the cluster a verb's direction phrase names, read in the verb's sentence."""
+
+    # The drawn cite's window can end before the actor's cite, so the verb's own
+    # sentence is read.
+    first, last = sentence(text, start, end, section, citation_rows, rules)
+    fragment = text[first:last]
+    cites = _cite_spans(case_rows, first, last)
+    phrase_end = _phrase_end(fragment, end - first, cites, rules)
+    if phrase_end is None:
+        return None
+    following = min(
+        (cite for cite in cites if cite[0] >= phrase_end),
+        key=lambda cite: cite[0], default=None,
+    )
+    if following is None or not _allows_case_agent(fragment[phrase_end:following[0]]):
+        return None
+    return following[2]
 
 
 def _procedural_object(fragment: str, before: list[re.Match[str]], verb_end: int) -> bool:
@@ -424,6 +479,8 @@ def signals(
 
     by_id = {section.section_id: section for section in sections}
     rows: list[NewSignal] = []
+    # A window can clip a verb, so a verb's actor is cached by its span.
+    actors: dict[tuple[int, int], int | None] = {}
     case_rows = tuple(
         row for row in sorted(citation_rows, key=lambda item: item.ordinal)
         if row.cite_type == "case_cite"
@@ -436,18 +493,31 @@ def signals(
             text, row.char_start, row.char_end, section, citation_rows, rules,
         )
         fragment = text[first:last]
-        for occurrence in occurrences(fragment, rules):
+        found = occurrences(fragment, rules)
+        if not found:
+            continue
+        fragment_cites = tuple(
+            candidate for candidate in case_rows
+            if first <= candidate.char_start < candidate.char_end <= last
+        )
+        triples = _cite_spans(fragment_cites, first, last)
+        for occurrence in found:
             start = first + occurrence.start
             end = first + occurrence.end
-            actor = rules.direction and _DIRECTION.match(fragment, occurrence.end) is not None
-            if actor and row.char_end > start:
+            phrase_end = _phrase_end(fragment, occurrence.end, triples, rules)
+            if phrase_end is not None and row.char_end > start:
                 continue
+            if rules.direction and rules.actor_skip and row.to_cluster is not None:
+                if (start, end) not in actors:
+                    actors[start, end] = _verb_actor(
+                        text, start, end, section, citation_rows, case_rows, rules,
+                    )
+                if actors[start, end] == row.to_cluster:
+                    continue
             if rules.attribution == "nearest":
                 eligible = (
-                    candidate for candidate in case_rows
-                    if candidate.char_start >= first
-                    and candidate.char_end <= last
-                    and (not actor or candidate.char_end <= start)
+                    candidate for candidate in fragment_cites
+                    if phrase_end is None or candidate.char_end <= start
                 )
                 nearest = min(
                     eligible,
@@ -476,14 +546,6 @@ def signals(
                     state = "negative" if binds(citing, cited) else "caution"
             actor_citation_id = None
             if row.to_cluster is not None:
-                fragment_cites = tuple(
-                    candidate for candidate in case_rows
-                    if first <= candidate.char_start < candidate.char_end <= last
-                )
-                triples = (
-                    (candidate.char_start - first, candidate.char_end - first, candidate.to_cluster)
-                    for candidate in fragment_cites
-                )
                 agent = reported_agent(
                     fragment, occurrence.end, row.to_cluster, triples,
                     (row.char_start - first, row.char_end - first),

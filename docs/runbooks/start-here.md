@@ -9,9 +9,9 @@ This card is arranged by situation. Each item gives a command, when there is one
 ## 2. An email arrived
 
 - When a page with subject `[GIDEON <office>] FIRING: <rule>` arrives, run `gideon status`, then follow the rule's row. [docs/runbooks/observability.md §4](observability.md)
-- An `Upstream watch notice` page means a cut is due. Run `gideon proposals`; its upstream section names the source. [docs/runbooks/release-files.md §10](release-files.md)
+- `Upstream watch notice` pages only the maintaining office. Run `gideon proposals` to see what to cut. Receiving offices owe nothing. The release ships the lockfile. [docs/runbooks/release-files.md §10](release-files.md)
 - Before a planned restore, NAS window, or driver move, silence the affected rule. [docs/runbooks/observability.md §5](observability.md)
-- For Monday's `Proposals waiting` nudge, the maintaining office runs `gideon proposals` and brings any fired row to the developer for a ruling. [docs/runbooks/observability.md §10](observability.md); [docs/runbooks/release-files.md §7](release-files.md)
+- `Proposals waiting` is the maintaining office's Monday nudge. Run `gideon proposals` and bring fired rows to the developer for a ruling. [docs/runbooks/observability.md §10](observability.md); [docs/runbooks/release-files.md §7](release-files.md)
 
 ## 3. Once a week
 

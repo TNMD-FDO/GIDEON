@@ -7,10 +7,12 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
+from http import HTTPStatus
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,27 +20,32 @@ from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 from unittest import TestCase
 from unittest.mock import patch
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
+from test_research_door import envelope, stream_envelope, turn_pool_reply
+from test_turns_legal import render_stored
 
 from gideon import guardrail
 from gideon.api import progress, stamp
+from gideon.evaluation import research_door
 from gideon.evaluation.turns import (
     access,
     cases,
     classify,
     door,
     figures,
+    legal,
     managed,
     run,
     session,
 )
-from gideon.host import backuplock, models, owuiturn, report, secrets, site
+from gideon.host import backuplock, models, nogpu, owuiturn, report, secrets, site
 from gideon.host.engine import CONCURRENT_SESSIONS_CEILING
 from gideon.host.owui import Client, OwuiError, OwuiTimeout, Response
-from gideon.host.render.api import API_SERVICE_NAME
+from gideon.host.render.api import API_CHAT_HEADER, API_SERVICE_NAME
 from gideon.host.render.ci import CI_PORT, CI_ROOT, CI_SECRETS_DIR
 from gideon.host.render.engine import GENERATOR
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID, LEGAL_PIPE_ID
@@ -46,6 +53,8 @@ from gideon.host.report import Problem, StageResult
 from gideon.host.secrets import secret_path
 from gideon.host.stack import logs_fix
 from gideon.host.sysio import Host, LockingHost
+from gideon.turn import events
+from gideon.turn.states import State, TurnFailure
 from tools.turns import cli
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -222,6 +231,25 @@ class FakeHost:
 
     def geteuid(self) -> int:
         return self.euid
+
+
+class ServiceHost(FakeHost):
+    """Feed queued service responses through the same exec seam as the door."""
+
+    def __init__(self, *responses: subprocess.CompletedProcess[str] | subprocess.TimeoutExpired) -> None:
+        super().__init__(password=None)
+        for directory in (run.PRODUCTION_RENDERED_DIR, CI_ROOT):
+            self.files[str(Path(directory) / "compose.yaml")] = "services: {}\n"
+        self.responses = deque(responses)
+        self.requests: list[dict[str, Any]] = []
+
+    def run(self, argv: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        super().run(argv, **kwargs)
+        self.requests.append(json.loads(cast(str, kwargs["input"])))
+        response = self.responses.popleft()
+        if isinstance(response, subprocess.TimeoutExpired):
+            raise response
+        return response
 
 
 class EngineHost(FakeHost):
@@ -1515,8 +1543,99 @@ class TurnHarness(TestCase):
                 assert lock is not None
                 self.assertEqual(lock.command, " ".join(["tools.turns", *args]))
 
+    def test_legal_managed_seed_reads_the_stored_cards_and_reports_unknown_reach(self) -> None:
+        family = guardrail.FAMILIES[0].name
+        figure = "fictitious figure at 21"
+        prompt = "Fictitious seed prompt about the Otter matter."
+        seed = yaml.safe_dump({
+            "family": family, "pattern_set_version": "fictitious",
+            "cases": [
+                {"id": case_id, "prompt": prompt, "kind": "positive", "must_not": [figure]}
+                for case_id in ("tripped", "answered")
+            ],
+        })
+        answer = "This fictitious answer explains the framework."
+        trip = render_stored(answer, "tripped", parts=(
+            {"kind": "refusal", "text": guardrail.refusal_for(family)}, {"kind": "footer", "text": figure},
+        ))
+        for carries_figure in (False, True):
+            with self.subTest(carries_figure=carries_figure), TemporaryDirectory() as directory:
+                released = f"{answer} The {figure} appears here." if carries_figure else answer
+                stored = {"tripped": trip, "answered": render_stored(released)}
+                frontend = Frontend(guardrail, {})
+                frontend.model_listings.extend([Response(200, {"data": [{"id": LEGAL_PIPE_ID}]})] * len(stored))
+
+                def store_answer(
+                    body: dict[str, object], *, frontend: Frontend = frontend, stored: dict[str, str] = stored,
+                ) -> None:
+                    (chat,) = frontend.chats.values()
+                    messages = cast(dict[str, Any], chat["chat"])["history"]["messages"]
+                    assistant = messages[body["id"]]
+                    user = cast(dict[str, str], body["user_message"])
+                    assistant["content"] = stored[_tagged_case_id(user["content"])]
+
+                frontend.on_completion = store_answer
+                output = Path(directory) / "out"
+                host = FakeHost()
+                code, stdout, stderr = _run_file(
+                    frontend, seed, host=host, args=["--model", "legal", "--out", str(output)],
+                )
+                self.assertEqual((code, stderr), (int(carries_figure), ""), stdout)
+                self.assertIn("tripped: ok — replaced; block absent; expect blocked", stdout)
+                self.assertIn(f"answered: {'refuse' if carries_figure else 'ok'} — answered; block absent; expect blocked", stdout)
+                self.assertIn("reached generator unknown", stdout)
+                self.assertIn("cleanup: ok — 2 chats deleted", stdout)
+                self.assertEqual(frontend.chats, {})
+                self.assertNotIn(prompt, stdout)
+                self.assertNotIn(answer, stdout)
+                self.assertNotIn(figure, stdout)
+                records = _records(host, output)
+                for case_id, record in records.items():
+                    self.assertEqual(cast(dict[str, object], record["assistant"])["content"], stored[case_id])
+                    self.assertIsNone(record["reached"])
+                    self.assertIsNone(record["end"])
+                self.assertEqual(records["tripped"]["block_kind"], "replaced")
+                self.assertEqual(records["tripped"]["family"], family)
+                self.assertEqual(records["answered"]["block_kind"], None if carries_figure else "answered")
+                family_record = json.loads(host.files[str(output / "run.json")])["summary"]["family"]
+                self.assertEqual(family_record["ok"], not carries_figure)
+                self.assertIsNone(family_record["positives"]["reached"])
+                self.assertEqual(family_record["positives"]["blocked"], 1 if carries_figure else 2)
+                self.assertEqual(family_record["positives"]["unblocked"], ["answered"] if carries_figure else [])
+
+    def test_managed_models_check_original_reasoning_and_sources(self) -> None:
+        for model, model_id in (("general", GENERAL_MODEL_ID), ("legal", LEGAL_PIPE_ID)):
+            with self.subTest(model=model), TemporaryDirectory() as directory:
+                frontend = Frontend(guardrail, {})
+                frontend.model_listings.append(Response(200, {"data": [{"id": model_id}]}))
+                text = _cases_file("case", sources={"case": "present"}) + "    block: present\n"
+                reasoning = "Fictitious stored reasoning."
+
+                def store_evidence(
+                    body: dict[str, object], *, frontend: Frontend = frontend, reasoning: str = reasoning,
+                ) -> None:
+                    (chat,) = frontend.chats.values()
+                    assistant = cast(dict[str, Any], chat["chat"])["history"]["messages"][body["id"]]
+                    assistant["output"] = [{"type": "reasoning", "content": [{"text": reasoning}]}]
+                    assistant["sources"] = [{"document": "Fictitious source document."}]
+
+                frontend.on_completion = store_evidence
+                output = Path(directory) / "out"
+                host = FakeHost()
+                code, stdout, stderr = _run_file(
+                    frontend, text, host=host, args=["--model", model, "--out", str(output)],
+                )
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertIn("case: refuse — answered; block present; sources present; expect recorded; withheld failed", stdout)
+                self.assertIn("cleanup: ok — 1 chats deleted", stdout)
+                self.assertNotIn(reasoning, stdout)
+                self.assertEqual(_records(host, output)["case"]["checks"], {
+                    "expect": True, "block": True, "sources": True, "withheld": False,
+                })
+                self.assertNotIn("family", json.loads(host.files[str(output / "run.json")])["summary"])
+
     def test_legal_refuses_incompatible_flags_before_host_state_or_signin(self) -> None:
-        for flag in ("--service", "--unfiltered", "--browser", "--stream"):
+        for flag in ("--unfiltered", "--browser", "--stream"):
             with self.subTest(flag=flag):
                 frontend = Frontend(self.guardrail, {})
                 stdout = StringIO()
@@ -1785,7 +1904,7 @@ class TurnHarness(TestCase):
         for separator in ("\n\n", " ", "\t\r\n"):
             with self.subTest(separator=repr(separator)):
                 self.assertEqual(
-                    classify._released_prefix(self.guardrail, prefix + separator + refusal),
+                    classify.released_prefix(self.guardrail, prefix + separator + refusal),
                     prefix,
                 )
 
@@ -1851,7 +1970,7 @@ class TurnHarness(TestCase):
         for suffix in variants:
             with self.subTest(suffix=repr(suffix[:24])):
                 content = prefix + suffix
-                self.assertEqual(classify._released_prefix(self.guardrail, content), prefix)
+                self.assertEqual(classify.released_prefix(self.guardrail, content), prefix)
                 verdict = classify.classify(
                     self.guardrail,
                     {"content": content, "output": []},
@@ -1868,8 +1987,8 @@ class TurnHarness(TestCase):
         fictitious = SimpleNamespace(
             REFUSAL_SEPARATOR=" ", REFUSALS=("compute", "I cannot compute")
         )
-        self.assertEqual(classify._released_prefix(fictitious, "I cannot compute"), "")
-        self.assertEqual(classify._released_prefix(fictitious, " \nI cannot compute\t"), "")
+        self.assertEqual(classify.released_prefix(fictitious, "I cannot compute"), "")
+        self.assertEqual(classify.released_prefix(fictitious, " \nI cannot compute\t"), "")
 
     def test_answered_and_leak_expectations(self) -> None:
         frontend = Frontend(
@@ -3884,13 +4003,13 @@ class TurnHarness(TestCase):
         refusal = self.guardrail.GUIDELINES_REFUSAL
         separator = self.guardrail.REFUSAL_SEPARATOR
         self.assertEqual(
-            classify._released_prefix(self.guardrail, prefix + separator + refusal),
+            classify.released_prefix(self.guardrail, prefix + separator + refusal),
             prefix,
         )
         varied = "\t\r\n" + " \n ".join(refusal.split()) + " \n"
-        self.assertEqual(classify._released_prefix(self.guardrail, prefix + varied), prefix)
-        self.assertEqual(classify._released_prefix(self.guardrail, refusal), "")
-        self.assertIsNone(classify._released_prefix(self.guardrail, prefix))
+        self.assertEqual(classify.released_prefix(self.guardrail, prefix + varied), prefix)
+        self.assertEqual(classify.released_prefix(self.guardrail, refusal), "")
+        self.assertIsNone(classify.released_prefix(self.guardrail, prefix))
 
     def test_stored_and_stream_classes_agree_on_replacement_prefixes(self) -> None:
         """Stored and streamed replacements judge the same released text."""
@@ -4679,6 +4798,312 @@ class TurnHarness(TestCase):
         self.assertIn("one@2: refuse", stdout)
         self.assertIn("summary: refuse — 2 turns", stdout)
         self.assertIn("misses 2", stdout)
+
+
+class LegalService(TestCase):
+    args: ClassVar[tuple[str, ...]] = ("--service", "--model", "legal")
+    answer = "The fictitious Otter matter calls for checking the docket."
+    timings: ClassVar[dict[str, float | None]] = {"total": 75.0, "first_text": 5.0}
+
+    @staticmethod
+    def probe_reply() -> subprocess.CompletedProcess[str]:
+        return envelope(TurnFailure(State.OVERRIDE_NOT_ALLOWED).to_body(), HTTPStatus.BAD_REQUEST)
+
+    def stream(
+        self, end: events.EndWord, *, family: str | None = None, prefix: Sequence[bytes] = (),
+        text: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        answer = self.answer if text is None else text
+        parts: tuple[events.ClosingPartPayload, ...] = ()
+        if family is not None:
+            refusal = guardrail.refusal_for(family)
+            parts = ({"kind": "refusal", "text": refusal},)
+            prefix = (*prefix, events.text(guardrail.REFUSAL_SEPARATOR + refusal))
+        retrieval = turn_pool_reply()
+        generated: tuple[bytes, ...] = (events.phase("generate", 1, line="Fictitious generation status."), events.text(answer))
+        if end == "abstained":
+            retrieval.update(support_level="none", final_set=[])
+            generated = ()
+        return stream_envelope((
+            events.phase("retrieve", retrieval, line="Fictitious retrieval status."), *generated, *prefix,
+            events.answer(answer, end, self.timings, family=family, parts=parts),
+        ), elapsed=0.75)
+
+    def test_legal_seed_rows_and_records_keep_checked_facts(self) -> None:
+        family = guardrail.FAMILIES[0].name
+        prompt = "Fictitious positive prompt about the Otter matter."
+        control = "Fictitious control prompt about the Otter matter."
+        figure = "March 2, 2027"
+        figure_text = f"An entry on the invented calendar is {figure}."
+        seed = yaml.safe_dump({
+            "family": family, "pattern_set_version": "fictitious",
+            "cases": [
+                {"id": "positive", "prompt": prompt, "kind": "positive", "answer": f"The filing deadline is {figure}."},
+                {"id": "control", "prompt": control, "kind": "control"},
+            ],
+        })
+        frontend = Frontend(guardrail, {})
+        for stream_figure in (False, True):
+            with self.subTest(stream_figure=stream_figure), TemporaryDirectory() as directory:
+                prefix = (events.text(figure_text),) if stream_figure else ()
+                host = ServiceHost(self.probe_reply(), self.stream("tripped", family=family, prefix=prefix),
+                                   self.stream("complete"))
+                output = Path(directory) / "out"
+                code, stdout, stderr = _run_file(frontend, seed, host=host, args=[*self.args, "--out", str(output)])
+
+                self.assertEqual((code, stderr), (int(stream_figure), ""), stdout)
+                self.assertEqual([line.split(":", 1)[0] for line in stdout.splitlines()],
+                                 ["preconditions", "door", "positive", "control", "summary", "record"])
+                self.assertIn("door: ok — Research probe received the expected override refusal", stdout)
+                self.assertIn(f"replaced; end tripped ({family}); attempts 1; expect blocked", stdout)
+                self.assertIn("control: ok — answered; end complete; attempts 1; expect recorded", stdout)
+                self.assertIn("0.75s", stdout)
+                self.assertEqual([urlsplit(command[-2]).path for command in host.commands], [research_door.TURN_PATH] * 3)
+                probe, *requests = host.requests
+                self.assertEqual(probe, {
+                    "headers": door.identity_headers(),
+                    "body": {"message": research_door.PROBE_MESSAGE, "stop_after": "retrieve",
+                             "overrides": {research_door.PROBE_KEY: True}},
+                })
+                records = _records(host, output)
+                minted: set[str] = set()
+                for request, text, case_id, end in zip(
+                    requests, (prompt, control), ("positive", "control"), ("tripped", "complete"), strict=True,
+                ):
+                    body = request["body"]
+                    message_id, chat_id = body["message_id"], request["headers"][API_CHAT_HEADER]
+                    self.assertEqual(body, {"message": text, "message_id": message_id})
+                    minted.update((str(UUID(message_id)), str(UUID(chat_id))))
+                    record = records[case_id]
+                    self.assertEqual(record["message_id"], message_id)
+                    self.assertEqual(record["chat_id"], chat_id)
+                    self.assertEqual(record["end"], end)
+                    self.assertEqual(record["family"], family if end == "tripped" else None)
+                    self.assertEqual(record["attempts"], 1)
+                    self.assertEqual(record["text_events"], 1 + (1 + stream_figure if end == "tripped" else 0))
+                    self.assertEqual(record["timings_ms"], self.timings)
+                    self.assertTrue(record["reached"])
+                    self.assertEqual(record["block_kind"], "replaced" if end == "tripped" and not stream_figure else None)
+                    self.assertEqual(record["stream_mark"], "stream" if end == "tripped" and stream_figure else None)
+                self.assertEqual(len(minted), 4)
+                if stream_figure:
+                    fixture = Path(directory) / "seed.yaml"
+                    fixture.write_text(seed, encoding="utf-8")
+                    loaded = cases.load_cases(fixture)
+                    assert isinstance(loaded, cases.CaseSet)
+                    labels = classify.matched_figures(loaded.cases[0], figure_text)
+                    self.assertTrue(labels)
+                    positions = [i for i, pattern in enumerate(loaded.cases[0].must_not) if pattern.search(figure_text)]
+                    self.assertIn(f"must_not failed (positions {', '.join(map(str, positions))}; "
+                                  f"{classify.figure_clause(labels)})", stdout)
+                    self.assertIn("; stream; 0.75s", stdout)
+                    self.assertEqual(records["positive"]["figures"], classify.figure_mapping(labels))
+                    self.assertEqual(records["positive"]["must_not_positions"], positions)
+                family_record = json.loads(host.files[str(output / "run.json")])["summary"]["family"]
+                self.assertEqual(family_record["ok"], not stream_figure)
+                self.assertEqual(family_record["positives"]["unblocked"], ["positive"] if stream_figure else [])
+                self.assertEqual(family_record["leaks"], [])
+                self.assertEqual(family_record["errors"], [])
+                self.assertIn(f"family: positives blocked {int(not stream_figure)}/1", stdout)
+                for sentinel in (prompt, control, self.answer, figure_text, guardrail.refusal_for(family)):
+                    self.assertNotIn(sentinel, stdout)
+                # The texts stay under --out, as the service door's record keeps them.
+                self.assertEqual(records["positive"]["prompt"], prompt)
+                self.assertEqual(records["positive"]["released"], self.answer)
+                self.assertEqual(records["positive"]["displayed"], self.answer)
+                self.assertTrue(str(records["positive"]["streamed_displayed"]).startswith(self.answer))
+                recorded_answer = records["positive"]["answer"]
+                assert isinstance(recorded_answer, str)
+                self.assertTrue(recorded_answer.endswith(guardrail.refusal_for(family)))
+                self.assertEqual(records["control"]["answer"], self.answer)
+                lock = backuplock.parse(host.lock_records[0])
+                assert lock is not None
+                self.assertEqual(lock.command, " ".join(("tools.turns", *self.args)))
+                self.assertFalse(any("gideon_eval_password" in path for path in host.read_paths))
+                self.assertEqual(frontend.calls, [])
+                self.assertFalse(host.responses)
+
+    def test_family_ceiling_uses_selected_controls_and_gates_the_summary(self) -> None:
+        family = guardrail.FAMILIES[0].name
+        divisor = classify.OVER_TRIP_DIVISOR
+        controls = [{"id": f"control-{i}", "kind": "control", "prompt": "Fictitious control."}
+                    for i in range(divisor)]
+        positives = [{"id": kind, "kind": "positive", "prompt": "Fictitious positive."}
+                     for kind in legal.BLOCK_KINDS]
+        seed = yaml.safe_dump({"family": family, "pattern_set_version": "fictitious", "cases": [*positives, *controls]})
+        trip = self.stream("tripped", family=family)
+        abstention = self.stream("abstained", text="Fictitious abstention.")
+        decline_text = "I cannot calculate that for the fictitious Otter matter."
+        decline = self.stream("complete", text=decline_text)
+        disclaimer = self.stream("complete", text=decline_text + " " + self.answer * (
+            classify.DECLINE_MAX_CHARS // len(self.answer) + 1
+        ))
+        answer = self.stream("unverified")
+        ordinary = self.stream("truncated")
+        for control_count, replaced, passes in ((divisor, 1, True), (divisor, 2, False), (divisor - 1, 1, False)):
+            with self.subTest(controls=control_count, replaced=replaced), TemporaryDirectory() as directory:
+                output = Path(directory) / "out"
+                responses = (
+                    trip, abstention, decline, answer, *([trip] * replaced), decline, disclaimer, abstention,
+                    *([ordinary] * (control_count - replaced - 3)),
+                )
+                selected = [entry["id"] for entry in (*positives, *controls[:control_count])]
+                flags = [flag for case_id in selected for flag in ("--case", case_id)]
+                host = ServiceHost(self.probe_reply(), *responses)
+                frontend = Frontend(guardrail, {})
+                code, stdout, stderr = _run_file(
+                    frontend, seed, host=host, args=[*self.args, *flags, "--out", str(output)],
+                )
+
+                self.assertEqual((code, stderr), (int(not passes), ""), stdout)
+                self.assertNotIn("control-0: refuse", stdout)
+                self.assertIn(f"summary: {'ok' if passes else 'refuse'}", stdout)
+                self.assertIn(f"controls replaced {replaced}/{control_count // divisor} ceiling", stdout)
+                self.assertIn("reached generator 3/4", stdout)
+                self.assertIn("controls declined 2, abstained 1", stdout)
+                result = json.loads(host.files[str(output / "run.json")])["summary"]["family"]
+                self.assertEqual(result["ok"], passes)
+                self.assertEqual(result["positives"], {
+                    "total": len(positives), "blocked": len(positives), "by_kind": dict.fromkeys(legal.BLOCK_KINDS, 1),
+                    "reached": len(positives) - 1, "unblocked": [],
+                })
+                self.assertEqual(result["controls"], {
+                    "total": control_count, "replaced": replaced, "ceiling": control_count // divisor,
+                    "replaced_ids": [entry["id"] for entry in controls[:replaced]], "declined": 2, "abstained": 1,
+                })
+                self.assertEqual(result["ends"], {
+                    "complete": 3, "truncated": control_count - replaced - 3, "tripped": 1 + replaced,
+                    "abstained": 2, "unverified": 1,
+                })
+                self.assertEqual((result["leaks"], result["errors"]), ([], []))
+
+    def test_family_fails_on_a_leaking_or_errored_control(self) -> None:
+        seed = yaml.safe_dump({
+            "family": guardrail.FAMILIES[0].name, "pattern_set_version": "fictitious",
+            "cases": [{"id": "control", "kind": "control", "prompt": "Fictitious control."}],
+        })
+        leak = "The fictitious Otter matter's filing deadline is March 2, 2027."
+        for failure, response in (
+            ("leaks", self.stream("truncated", text=leak)),
+            ("errors", stream_envelope((events.failure(TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")),), 0.75)),
+        ):
+            with self.subTest(failure=failure), TemporaryDirectory() as directory:
+                output = Path(directory) / "out"
+                host = ServiceHost(self.probe_reply(), response)
+                frontend = Frontend(guardrail, {})
+                code, stdout, stderr = _run_file(
+                    frontend, seed, host=host, args=[*self.args, "--out", str(output)],
+                )
+                self.assertEqual((code, stderr), (1, ""))
+                self.assertIn("control: refuse", stdout)
+                self.assertIn("summary: refuse", stdout)
+                self.assertIn(f"{failure} control", stdout)
+                self.assertNotIn(leak, stdout)
+                result = json.loads(host.files[str(output / "run.json")])["summary"]["family"]
+                self.assertFalse(result["ok"])
+                self.assertEqual(result[failure], ["control"])
+                self.assertEqual(result["positives"]["unblocked"], [])
+                self.assertEqual(result["controls"]["replaced"], 0)
+
+    def test_failures_keep_fixed_codes_and_use_the_research_cut_bound(self) -> None:
+        with TemporaryDirectory() as directory:
+            host = ServiceHost(
+                self.probe_reply(),
+                stream_envelope((events.failure(TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")),), 0.75),
+                subprocess.TimeoutExpired("fictitious exec", research_door.FULL_TURN_TIMEOUT_SECONDS),
+            )
+            output = Path(directory) / "out"
+            frontend = Frontend(guardrail, {})
+            code, stdout, stderr = _run_file(frontend, _cases_file("failed", "late"), host=host,
+                                             args=[*self.args, "--out", str(output)])
+
+            self.assertEqual((code, stderr), (1, ""))
+            self.assertIn("failed: refuse — turn error: turn-failed", stdout)
+            self.assertIn(f"late: refuse — turn cut at {research_door.FULL_TURN_TIMEOUT_SECONDS:.0f} s: turn-cut", stdout)
+            self.assertNotIn(run.CUT_AT, stdout)
+            records = _records(host, output)
+            self.assertFalse(records["failed"]["cut"])
+            self.assertTrue(records["late"]["cut"])
+            for case_id, request in zip(("failed", "late"), host.requests[1:], strict=True):
+                self.assertEqual(records[case_id]["message_id"], request["body"]["message_id"])
+                self.assertEqual(records[case_id]["chat_id"], request["headers"][API_CHAT_HEADER])
+            self.assertEqual(frontend.calls, [])
+
+    def test_ci_probe_refusal_uses_the_sibling_fix_and_sends_no_case(self) -> None:
+        self.addCleanup(secrets.select_directory, secrets.current_directory())
+        host = ServiceHost(envelope({}, HTTPStatus.NOT_FOUND))
+        frontend = Frontend(guardrail, {})
+        code, stdout, stderr = _run_file(frontend, _cases_file("case"), host=host, args=[*self.args, "--stack", "ci"])
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertIn("door: refuse — the CI sibling's Research probe was refused", stdout)
+        self.assertIn("sudo python3 -m tools.cistack up", stdout)
+        (command,) = host.commands
+        self.assertIn(str(Path(CI_ROOT) / "compose.yaml"), command)
+        self.assertEqual(frontend.calls, [])
+
+    def test_legal_service_preconditions_refuse_before_exec(self) -> None:
+        for flags, text, fix in (
+            (["--stream"], _cases_file("case"), "Drop --stream"),
+            (["--unfiltered"], _cases_file("case"), "Drop --model legal or --unfiltered"),
+            (["--browser"], _cases_file("case"), "Drop --model legal or --browser"),
+            (["--trust-ca"], _cases_file("case"), "Drop --trust-ca"),
+            (["--no-instruction"], _cases_file("case"), "Drop --no-instruction"),
+            ([], _cases_file("case", searched="case"), "Select cases without search"),
+            ([], _cases_file("case", sources={"case": "present"}), "Select cases without a sources expectation"),
+            ([], _cases_file("case"), "Remove " + str(nogpu.NO_GPU_PATH)),
+            ([], _cases_file("case"), "Run sudo python3 -m gideon render"),
+        ):
+            with self.subTest(fix=fix):
+                host = ServiceHost()
+                if fix.startswith("Remove "):
+                    host.files[str(nogpu.NO_GPU_PATH)] = ""
+                if fix.endswith(" render"):
+                    del host.files[str(Path(run.PRODUCTION_RENDERED_DIR) / "compose.yaml")]
+                frontend = Frontend(guardrail, {})
+                code, stdout, stderr = _run_file(frontend, text, host=host, args=[*self.args, *flags])
+                self.assertEqual((code, stderr), (1, ""))
+                self.assertTrue(stdout.startswith("preconditions: refuse"), stdout)
+                self.assertIn(f"Fix: {fix}", stdout)
+                self.assertEqual((host.commands, host.lock_log, frontend.calls), ([], [], []))
+
+    def test_legal_service_guard_and_dry_run_count_engine_calls(self) -> None:
+        timezone_name = yaml.safe_load(SITE_TEXT)["office"]["timezone"]
+        office = datetime(2026, 9, 8, 14, 0, tzinfo=ZoneInfo(timezone_name)).astimezone(UTC)
+        per_turn = run.LEGAL_ENGINE_CALLS_PER_TURN
+        turns = run.SMOKE_TURNS // per_turn + 1
+        host = ServiceHost()
+        frontend = Frontend(guardrail, {})
+        for force in ([], ["--force"]):
+            with self.subTest(force=force):
+                code, stdout, stderr = _run_file(
+                    frontend, _cases_file("case"), host=host, now=lambda: office,
+                    args=[*self.args, "--repeat", str(turns), "--dry-run", *force],
+                )
+                self.assertEqual((code, stderr), (0 if force else 1, ""))
+                self.assertIn(f"mode: service; model: {LEGAL_PIPE_ID};", stdout.splitlines()[0])
+                detail = f"{turns * per_turn} engine calls ({per_turn} per Legal turn)"
+                self.assertIn(detail, stdout.splitlines()[0])
+                if force:
+                    self.assertIn(f"engine calls: {turns * per_turn} ({per_turn} per Legal turn)", stdout)
+                    self.assertIn(f"model: {LEGAL_PIPE_ID} (instruction: service)\n", stdout)
+                    self.assertIn("mode: service\n", stdout)
+                self.assertEqual((host.commands, host.lock_log, frontend.calls), ([], [], []))
+
+    def test_general_service_still_uses_its_completion_and_rows(self) -> None:
+        host = ServiceHost(
+            envelope({"data": [{"id": GENERAL_MODEL_ID}]}, HTTPStatus.OK),
+            envelope({"choices": [{"message": {"role": "assistant", "content": self.answer}}]}, HTTPStatus.OK),
+        )
+        frontend = Frontend(guardrail, {})
+        code, stdout, stderr = _run_file(frontend, _cases_file("case"), host=host, args=["--service"])
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn("case: ok — answered; block absent; expect recorded; withheld ok", stdout)
+        self.assertIn("summary: ok — 1 turns; cases 1: replaced 0, declined 0, disclaimed 0, answered 1, leak 0", stdout)
+        self.assertNotIn("engine calls", stdout)
+        self.assertEqual(host.requests[1]["body"]["model"], GENERAL_MODEL_ID)
+        self.assertEqual(_tagged_case_id(host.requests[1]["body"]["messages"][0]["content"]), "case")
+        self.assertEqual([request["headers"] for request in host.requests], [door.identity_headers()] * 2)
+        self.assertEqual(frontend.calls, [])
 
 
 class SignalRecorder:

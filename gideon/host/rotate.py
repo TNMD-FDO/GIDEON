@@ -338,7 +338,7 @@ def _reset(io: Host, rendered_dir: PathLike, name: str, value: str) -> StageResu
 
     fix = (
         "Nothing was written; read the logs with "
-        f"sudo {stack.logs_fix(rendered_dir, _GRAFANA_SERVICE)}, "
+        f"{stack.logs_fix(rendered_dir, _GRAFANA_SERVICE)}, "
         f"then run {_rotate_command()} {name} again."
     )
     try:

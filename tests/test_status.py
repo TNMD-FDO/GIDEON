@@ -10,11 +10,15 @@ import re
 import subprocess
 import sys
 import unittest
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn, cast
 from unittest.mock import patch
+
+from test_grafana import canned_grafana_connection
+from test_improvement_upstream import watch_state_row
 
 import gideon
 from gideon import cli
@@ -24,7 +28,7 @@ from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike, RealHost
-from gideon.improvement import demand, feedback, ratings, trips
+from gideon.improvement import demand, feedback, ratings, trips, upstream
 from gideon.improvement.sections import (
     Context,
     Row,
@@ -143,6 +147,7 @@ class ReadOnlyHost:
         eval_run_stdout: str = "null",
         guardrail_rc: int = 0,
         guardrail_stdout: str = "",
+        upstream_stdout: str = "",
         demand_rc: int = 0,
         demand_stdout: str = "",
         df_rc: int = 0,
@@ -181,6 +186,7 @@ class ReadOnlyHost:
         self.eval_run_stdout = eval_run_stdout
         self.guardrail_rc = guardrail_rc
         self.guardrail_stdout = guardrail_stdout
+        self.upstream_stdout = upstream_stdout
         self.demand_rc = demand_rc
         self.demand_stdout = demand_stdout
         self.df_rc = df_rc
@@ -222,8 +228,8 @@ class ReadOnlyHost:
                     return self._completed(
                         command_argv, self.guardrail_rc, self.guardrail_stdout
                     )
-                if input is not None and "FROM public.upstream_observations" in input:
-                    return self._completed(command_argv, self.psql_rc)
+                if input == upstream.STATEMENT:
+                    return self._completed(command_argv, self.psql_rc, self.upstream_stdout)
                 if input == DEMAND_SQL:
                     return self._completed(command_argv, self.demand_rc, self.demand_stdout)
                 return self._completed(command_argv, self.psql_rc, self.psql_stdout)
@@ -436,6 +442,7 @@ class Status(unittest.TestCase):
         host: ReadOnlyHost,
         fake: FakeGrafana | None = None,
         *,
+        client_factory: Callable[..., grafana.Client] | None = None,
         factory_error: Exception | None = None,
         sections: Sequence[Section] | None = None,
         owui_factory: Any = None,
@@ -445,10 +452,12 @@ class Status(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         factory_calls: list[object] = []
 
-        def client_factory(**kwargs: object) -> grafana.Client:
+        def make_client(**kwargs: object) -> grafana.Client:
             factory_calls.append(kwargs.get("credential"))
             if factory_error is not None:
                 raise factory_error
+            if client_factory is not None:
+                return client_factory(**kwargs)
             return cast(grafana.Client, fake or FakeGrafana())
 
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -460,7 +469,7 @@ class Status(unittest.TestCase):
                 staging=STAGING,
                 checkout_root=CHECKOUT,
                 triggers_path=triggers_path,
-                client_factory=client_factory,
+                client_factory=make_client,
                 owui_client_factory=owui_factory,
                 sections=cast(Sequence[Section] | None, sections or ()),
                 now=NOW,
@@ -911,6 +920,53 @@ class Status(unittest.TestCase):
                 self.assertIn("waiting on you\nnone\nat a glance", stdout)
                 self.assertTrue(stdout.rstrip().endswith("status: could not check"))
 
+    def test_refused_grafana_sign_in_names_rotation_and_prints_other_blocks(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        factory = partial(grafana.Client, "http://127.0.0.1/grafana")
+        for installed in (False, True):
+            report.set_installed_form(installed)
+            for status in (401, 403):
+                connection = canned_grafana_connection(status, {"message": "Fictitious refusal."})
+                with (
+                    self.subTest(installed=installed, status=status),
+                    patch.object(grafana.Client, "_connection", return_value=connection),
+                ):
+                    code, stdout, stderr, _ = self.run_status(self.make_host(), client_factory=factory)
+                    self.assertEqual((code, stderr), (2, ""))
+                    row = next(line for line in stdout.splitlines() if line.startswith("could not check —"))
+                    detail, fix = row.split(" Fix: ", 1)
+                    self.assertEqual(
+                        detail, f"could not check — Grafana refused the sign-in as {GRAFANA_ADMIN_USER}."
+                    )
+                    self.assertEqual(fix, grafana.administrator_rotation_route())
+                    self.assertIn(report.command("secrets rotate grafana_admin_password"), fix)
+                    self.assertNotIn("logs grafana", fix)
+                    self.assertIn("waiting on you\nnone\nat a glance", stdout)
+                    self.assertTrue(stdout.rstrip().endswith("status: could not check"))
+
+    def test_other_grafana_failures_show_the_logs_fix(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        factory = partial(grafana.Client, "http://127.0.0.1/grafana")
+        fix = stack.logs_fix("/etc/gideon/rendered", "grafana")
+        for installed in (False, True):
+            report.set_installed_form(installed)
+            for failure in (
+                (500, {"message": "Fictitious server failure."}),
+                ConnectionRefusedError("Fictitious refused connection."),
+                grafana.GrafanaError("fictional Grafana failure", "Repair the fictitious server."),
+            ):
+                with self.subTest(installed=installed, failure=failure):
+                    host = self.make_host()
+                    if isinstance(failure, grafana.GrafanaError):
+                        code, stdout, stderr, _ = self.run_status(host, FakeGrafana(error=failure))
+                    else:
+                        connection = failure if isinstance(failure, OSError) else canned_grafana_connection(*failure)
+                        with patch.object(grafana.Client, "_connection", side_effect=[connection]):
+                            code, stdout, stderr, _ = self.run_status(host, client_factory=factory)
+                    self.assertEqual((code, stderr), (2, ""))
+                    row = next(line for line in stdout.splitlines() if line.startswith("could not check —"))
+                    self.assertEqual(row.split(" Fix: ", 1)[1], fix)
+
     def test_empty_grafana_secret_refuses_before_opening_client(self) -> None:
         host = self.make_host()
         path = secrets.secret_path("grafana_admin_password")
@@ -1123,6 +1179,23 @@ class Status(unittest.TestCase):
         self.assertNotIn("not-owed", waiting)
         self.assertNotIn("product-section", waiting)
         self.assertEqual(product.calls, 0)
+
+    def test_waiting_block_lists_an_open_upstream_notice_only_on_the_build_box(self) -> None:
+        source = "fictional-open"
+        line = json.dumps(watch_state_row(source))
+        open_notice = (
+            f"{source}: newest upstream 2099-01-02, newest pinned 2099-01-01 "
+            "(corpus-2099-01-01), first sighting 2099-01-02"
+        )
+        for build_box, expected in ((True, open_notice), (False, "none")):
+            with self.subTest(build_box=build_box):
+                host = self.make_host(build_box=build_box, upstream_stdout=line)
+                code, stdout, stderr, _ = self.run_status(host, sections=(upstream.UPSTREAM_SECTION,))
+
+                self.assertEqual((code, stderr), (0, ""))
+                waiting = stdout.split("waiting on you\n", 1)[1].split("\nat a glance", 1)[0]
+                self.assertEqual(waiting, expected)
+                self.assertEqual(sum(sql == upstream.STATEMENT for _argv, sql in host.calls), 1)
 
     def test_office_sections_share_feedback_and_guardrail_rows_do_not_wait(self) -> None:
         host = self.make_host(

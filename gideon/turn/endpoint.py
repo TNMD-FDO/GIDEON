@@ -420,7 +420,9 @@ class TurnEndpoint:
                         )
                         turn_log.provenance = cast(dict[str, object], retrieval_detail["provenance"])
                         extracted = ()
-                        object_leg = objectleg.ObjectLegResult({}, None, 0, returned=0, searches=0, owners={})
+                        object_leg = objectleg.ObjectLegResult(
+                            {}, None, 0, returned=0, searches=0, owners={}, cap=0, past_cap=(), past_cap_legs=0,
+                        )
                         exemption = None
                     else:
                         assert generation is not None
@@ -450,6 +452,7 @@ class TurnEndpoint:
                             out_of_corpus_courts=facts.out_of_corpus_courts,
                             out_of_corpus_object_count=facts.out_of_corpus_object_count, fallback=facts.fallback,
                             passage_count=facts.passage_count, budget_emptied=facts.budget_emptied,
+                            not_searched_count=facts.overflow.past_cap, unseated_count=facts.overflow.unseated,
                         )
                         if final_set.support_level == "none":
                             # An existence route's empty result is its answer; every other turn at none abstains.
@@ -457,7 +460,7 @@ class TurnEndpoint:
                             exempt = exemption == "existence"
                             end: events.EndWord = "complete" if exempt else "abstained"
                             build = notice.empty_result if exempt else notice.abstention_notice
-                            text = build(searched_corpus, facts.out_of_corpus_courts)
+                            text = build(searched_corpus, facts.out_of_corpus_courts, overflow=facts.overflow)
                             turn_log.outcome = end
                             stream = self._fixed_answer(
                                 text, retrieval_detail, started, send_message, turn_log, end=end,
@@ -481,7 +484,7 @@ class TurnEndpoint:
                                 prior_messages=prior_messages, history=history_entries,
                                 research_config=settled.research_config, thinking_arm=settled.thinking_arm,
                                 mark_generator_reached=mark_generator_reached, retrieve_line=retrieve_line,
-                                generate_line=statusline.generate(facts.passage_count),
+                                generate_line=statusline.generate(facts.passage_count), overflow=facts.overflow,
                             )
                 except ClientDisconnect:
                     raise
@@ -535,9 +538,9 @@ class TurnEndpoint:
     def _resolve_stated_scope(
         self, message: str, extracted: tuple[objects.TurnObject, ...], lockfiles: Sequence[str],
     ) -> scope.StatedScope | None:
-        named = self._court_file.match(message, tuple(obj.exact for obj in extracted))
+        named, supreme_court_named = self._court_file.read_names(message, tuple(obj.exact for obj in extracted))
         try:
-            return self._court_file.resolve(named, lockfiles)
+            return self._court_file.resolve(named, lockfiles, supreme_court_named=supreme_court_named)
         except LockfileOutsideRelease:
             raise TurnFailure(State.LOCKFILE_OUTSIDE_RELEASE) from None
 
@@ -635,7 +638,7 @@ class TurnEndpoint:
         async def measure_objects() -> objectleg.ObjectLegResult:
             result = await objectleg.search(
                 clients.lexical, settings.opensearch_user, settings.opensearch_password_file,
-                generation.stores.lexical_index, message, extracted, reservation,
+                generation.stores.lexical_index, message, extracted, reservation, config["exact_object_cap"],
                 collapse=collapse, courts=courts, clock=self._clock,
             )
             if result.span is not None:
@@ -769,8 +772,23 @@ class TurnEndpoint:
             )
             for obj in extracted if obj.exact.type == "case_cite"
         }
+        found_chunk_ids = {
+            index: frozenset(hit.chunk_id for result in results for hit in result.hits)
+            for index, results in object_leg.by_object.items() if object_leg.owners[index] == index
+        }
         by_chunk_id = {document.chunk_id: document for document in documents}
-        final_set = finalset.choose(ranked.entries, by_chunk_id, config, held_chunk_ids, stage_scored=stage_scored, route=route)
+        final_set = finalset.choose(
+            ranked.entries, by_chunk_id, config, held_chunk_ids, found_chunk_ids, stage_scored=stage_scored, route=route,
+        )
+        out_of_corpus_scope = False
+        scope_courts: tuple[str, ...] = ()
+        if (
+            config["abstention.out_of_corpus_scope"] == "on"
+            and stated_scope is not None and not stated_scope.names_installed
+        ):
+            final_set = finalset.emptied_by_scope(final_set)
+            out_of_corpus_scope = True
+            scope_courts = stated_scope.out_of_corpus
         exemption = finalset.support_exemption(route, final_set)
         turn_log.evidence = final_set.hits
         turn_log.support_level = final_set.support_level
@@ -779,12 +797,13 @@ class TurnEndpoint:
                 floor=cast(float, final_set.counts["floor"]),
                 best_score=cast(float | None, final_set.counts["best_under_floor"]),
                 chunk_ids=final_set.floor_dropped,
+                scope_courts=scope_courts,
             )
 
         finished = self._clock()
         body = reply_body(
             generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route, exemption=exemption,
-            history_counts=history_counts, every_instance=every_instance,
+            out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
             sub_queries=[{"source": "message"}] if planned is None else [
                 {"source": "plan", "index": index} for index in query_indices
             ],
@@ -980,7 +999,7 @@ class TurnEndpoint:
         plan_outcome: plan.PlanOutcome | None, prior_messages: Sequence[dict[str, str]], history: Sequence[HistoryEntry],
         route: plan.PlanIntent | None, every_instance: bool,
         research_config: Mapping[str, object], thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
-        retrieve_line: str, generate_line: str,
+        retrieve_line: str, generate_line: str, overflow: notice.OverflowCounts,
     ) -> Callable[[], Awaitable[None]]:
         citations_started = self._clock()
         try:
@@ -1039,7 +1058,7 @@ class TurnEndpoint:
                 repair_attempt=repair_attempt, research_config=research_config,
                 searched_corpus=searched_corpus, support_level=final_set.support_level,
                 route=route, every_instance=every_instance,
-                retrieve_line=retrieve_line, generate_line=generate_line,
+                retrieve_line=retrieve_line, generate_line=generate_line, overflow=overflow,
             )
 
         return work
@@ -1055,6 +1074,7 @@ class TurnEndpoint:
         research_config: Mapping[str, object], retrieve_line: str, generate_line: str,
         searched_corpus: scope.SearchedCorpus, support_level: finalset.SupportLevel,
         route: plan.PlanIntent | None, every_instance: bool,
+        overflow: notice.OverflowCounts,
     ) -> None:
         async def send_event(event: bytes) -> None:
             await send({"type": "http.response.body", "body": event, "more_body": True})
@@ -1173,7 +1193,7 @@ class TurnEndpoint:
                         searched_corpus, lockfiles, checked_text=step.has_checked_text,
                         support_level=support_level, refusal=step.refusal,
                         closing_sentence="scope" if route == "existence" else "every_instance" if every_instance else None,
-                        truncated=step.end == "truncated", removal_reasons=step.removal_reasons,
+                        truncated=step.end == "truncated", removal_reasons=step.removal_reasons, overflow=overflow,
                     )
                     terminal = step.answer_event(terminal_timings, parts=parts)
                     assert terminal is not None and step.end is not None

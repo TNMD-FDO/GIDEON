@@ -1249,8 +1249,10 @@ class GrafanaRotation(RealStack):
                     self.assertEqual((code, err), (1, ""), out)
                     mint.assert_called_once_with()
                     self.assertEqual(stages(out), ["preconditions", "plan", "reset"])
-                    self.assertIn("reset: refuse", out)
-                    self.assertIn(f"sudo {logs_fix(RENDERED, 'grafana')}", out)
+                    row = next(line for line in out.splitlines() if line.startswith("reset: refuse"))
+                    logs_command = logs_fix(RENDERED, "grafana")
+                    self.assertIn(logs_command, row)
+                    self.assertNotIn(f"sudo {logs_command}", row)
                     self.assertIn(f"{report.command(f'secrets rotate {self.name}')} again", out)
                     self.assertIn("Nothing was written", out)
                     if isinstance(outcome, subprocess.TimeoutExpired):

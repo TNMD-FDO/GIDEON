@@ -4,6 +4,8 @@
     "named_courts": [],
     "out_of_corpus_courts": [],
     "out_of_corpus_object_count": 0,
+    "not_searched_count": 0,
+    "unseated_count": 0,
     "fallback": false,
     "passage_count": 1,
     "budget_emptied": false
@@ -50,18 +52,24 @@
         "named_courts": ["Western Court of Example", "Northern Court of Example", "Southern Court of Example"],
         "out_of_corpus_courts": ["Northern Court of Example", "Southern Court of Example"],
         "out_of_corpus_object_count": 2,
+        "not_searched_count": 2,
+        "unseated_count": 3,
         "fallback": true,
         "passage_count": 3
       },
-      "expected": "Searched corpus-2099-02-01, corpus-2099-01-01 · limited to Western Court of Example, Northern Court of Example, Southern Court of Example · Northern Court of Example is outside the corpus · Southern Court of Example is outside the corpus · 2 references not found · search plan failed, searched as written · 3 passages"
+      "expected": "Searched corpus-2099-02-01, corpus-2099-01-01 · limited to Western Court of Example, Northern Court of Example, Southern Court of Example · Northern Court of Example is outside the corpus · Southern Court of Example is outside the corpus · 2 references not found · 2 references not searched · 3 references left out for length · search plan failed, searched as written · 3 passages"
+    },
+    "one unsearched and one unseated reference": {
+      "facts": {"not_searched_count": 1, "unseated_count": 1},
+      "expected": "Searched corpus-2099-01-01 · 1 reference not searched · 1 reference left out for length · 1 passage"
     },
     "none met the floor": {
       "facts": {"passage_count": 0},
       "expected": "Searched corpus-2099-01-01 · no passage met the bar"
     },
     "the budget emptied the final set": {
-      "facts": {"passage_count": 0, "budget_emptied": true},
-      "expected": "Searched corpus-2099-01-01 · the passages found were too long to use"
+      "facts": {"passage_count": 0, "budget_emptied": true, "not_searched_count": 2, "unseated_count": 3},
+      "expected": "Searched corpus-2099-01-01 · 2 references not searched · the passages found were too long to use"
     }
   },
   "generate": {

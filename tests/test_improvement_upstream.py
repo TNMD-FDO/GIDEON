@@ -44,7 +44,7 @@ class FakeHost:
         return subprocess.CompletedProcess(list(argv), self.returncode, "\n".join(self.lines), "")
 
 
-def _state(
+def watch_state_row(
     source: str,
     *,
     newest_at: str = "2099-01-03T12:00:00+00:00",
@@ -80,14 +80,16 @@ def _state(
 
 
 class UpstreamSectionCase(unittest.TestCase):
-    def _render(self, lines: tuple[str, ...], returncode: int = 0) -> SectionReport | Problem:
+    def _render(
+        self, lines: tuple[str, ...], returncode: int = 0, *, build_box: bool = False
+    ) -> SectionReport | Problem:
         host = FakeHost(lines, returncode)
         context = Context(
             host=cast(Host, host),
             checkout_root=Path("/tmp/fictional-checkout"),
             rendered_dir=RENDERED,
             registry=cast(TriggerRegistry, None),
-            build_box=False,
+            build_box=build_box,
             query=lambda sql: read_rows(cast(Host, host), RENDERED, sql),
             feedback=lambda: FeedbackReading((), 0),
             now=lambda: 0.0,
@@ -104,28 +106,43 @@ class UpstreamSectionCase(unittest.TestCase):
 
     def test_states_header_and_unanswered_streak(self) -> None:
         lines = (
-            json.dumps(_state("fictional-open")),
-            json.dumps(_state("fictional-pinned", answered_label="2099-01-01", open_notice=False)),
-            json.dumps(_state("fictional-stale", unanswered_reason="timeout")),
-            json.dumps(_state("fictional-only-unanswered", answered_label=None, unanswered_reason="worker-unavailable", pinned_label=None)),
+            json.dumps(watch_state_row("fictional-open")),
+            json.dumps(watch_state_row("fictional-pinned", answered_label="2099-01-01", open_notice=False)),
+            json.dumps(watch_state_row("fictional-stale", unanswered_reason="timeout")),
+            json.dumps(watch_state_row(
+                "fictional-only-unanswered", answered_label=None,
+                unanswered_reason="worker-unavailable", pinned_label=None,
+            )),
         )
-        result = self._render(lines)
-        self.assertIsInstance(result, SectionReport)
-        assert isinstance(result, SectionReport)
-        self.assertEqual(result.detail, "4 sources observed, 2 open notices, 2 unanswered sources, newest observation 2099-01-03")
-        self.assertEqual(tuple(row.state for row in result.rows), (
-            "fired", "not fired", "fired", "not yet measurable",
-        ))
-        self.assertEqual(result.rows[0].detail,
-                         "newest upstream 2099-01-02, newest pinned 2099-01-01 (corpus-2099-01-01), first sighting 2099-01-02")
-        self.assertEqual(result.rows[1].detail,
-                         "newest upstream 2099-01-01, newest pinned 2099-01-01 (corpus-2099-01-01), first sighting 2099-01-02")
-        self.assertIn("newest upstream 2099-01-02", result.rows[2].detail)
-        self.assertTrue(result.rows[2].detail.endswith("unanswered since 2099-01-03 (timeout)"))
-        self.assertEqual(result.rows[3].detail,
-                         "no answered upstream snapshot, unanswered since 2099-01-03 (worker-unavailable)")
-        for row in result.rows:
-            self.assertNotIn("fictional.example", row.detail)
+        for build_box, open_state in ((True, "fired"), (False, "not fired")):
+            with self.subTest(build_box=build_box):
+                result = self._render(lines, build_box=build_box)
+                self.assertIsInstance(result, SectionReport)
+                assert isinstance(result, SectionReport)
+                self.assertEqual(
+                    result.detail,
+                    "4 sources observed, 2 open notices, 2 unanswered sources, newest observation 2099-01-03",
+                )
+                self.assertEqual(tuple(row.state for row in result.rows), (
+                    open_state, "not fired", open_state, "not yet measurable",
+                ))
+                open_detail = (
+                    "newest upstream 2099-01-02, newest pinned 2099-01-01 (corpus-2099-01-01), "
+                    "first sighting 2099-01-02"
+                )
+                self.assertEqual(result.rows[0].detail, open_detail)
+                self.assertEqual(
+                    result.rows[1].detail,
+                    "newest upstream 2099-01-01, newest pinned 2099-01-01 (corpus-2099-01-01), "
+                    "first sighting 2099-01-02",
+                )
+                self.assertEqual(result.rows[2].detail, open_detail + ", unanswered since 2099-01-03 (timeout)")
+                self.assertEqual(
+                    result.rows[3].detail,
+                    "no answered upstream snapshot, unanswered since 2099-01-03 (worker-unavailable)",
+                )
+                for row in result.rows:
+                    self.assertNotIn("fictional.example", row.detail)
 
     def test_empty_and_refused_reads(self) -> None:
         empty = self._render(())
@@ -138,13 +155,13 @@ class UpstreamSectionCase(unittest.TestCase):
         self.assertIn("metrics reader failed with exit code 8", refused.problem)
 
     def test_unreadable_rows_are_counted_without_quoting_them(self) -> None:
-        bad_reason = _state("fictional-invalid", unanswered_reason="timeout")
+        bad_reason = watch_state_row("fictional-invalid", unanswered_reason="timeout")
         bad_reason["newest_detail"] = "FICTIONAL_PRIVATE_TEXT"
-        bad_source = _state("fictional-invalid")
+        bad_source = watch_state_row("fictional-invalid")
         bad_source["source"] = "FICTIONAL PRIVATE TEXT"
-        bad_date = _state("fictional-invalid")
+        bad_date = watch_state_row("fictional-invalid")
         bad_date["answered_latest_label"] = "2099-99-99"
-        bad_label = _state("fictional-invalid")
+        bad_label = watch_state_row("fictional-invalid")
         bad_label["pinned_label"] = "FICTIONAL_PRIVATE_TEXT"
         result = self._render(tuple(json.dumps(row) for row in (
             bad_reason, bad_source, bad_date, bad_label,

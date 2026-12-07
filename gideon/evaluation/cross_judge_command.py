@@ -1,0 +1,284 @@
+"""Grade kept synthesis answers, report the comparison, and close the kept file."""
+
+import argparse
+import os
+import sys
+import time
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Final
+from uuid import uuid4
+
+from gideon.evaluation import cross_judge, judge, kept_answers, record, sampling, window
+from gideon.evaluation.command import git_fix, provenance
+from gideon.evaluation.conditions import (
+    ConditionsReader,
+    EngineConditions,
+    describe,
+    read_engine_conditions,
+)
+from gideon.host import backuplock, backupset, models, report, stack, weights
+from gideon.host.report import Problem, StageResult, print_stage, refusal
+from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+
+_COMMAND: Final = "eval cross-judge"
+_SLOTS: Final = ("question", "reference", "candidate")
+_KEPT_PATH_FIX: Final = "Name an absolute kept file outside backup roots, the install home, and every checkout, then retry."
+
+
+def _flag_problem(args: argparse.Namespace) -> Problem | None:
+    if args.close:
+        if args.judge is not None or args.force:
+            return Problem("--close cannot be combined with --judge or --force", "Remove --judge and --force when using --close.")
+        return None
+    if args.judge is None:
+        return Problem("grading requires --judge", "Add --judge <repository> naming the running judge, then retry.")
+    if models.HF_REPO.fullmatch(args.judge) is None:
+        return Problem("--judge requires an owner/name repository", "Supply the running judge's repository with --judge, then retry.")
+    return None
+
+
+def _stage_refusal(stage: str, problem: Problem) -> int:
+    print_stage(StageResult(stage, False, problem.problem, problem.fix))
+    return 1
+
+
+def _kept_path(io: Host, path: Path, checkout: Path) -> Path | Problem:
+    if io.geteuid() != 0:
+        return Problem("root privileges are required", f"Run {report.command(_COMMAND)} as root, then retry.")
+    if not path.is_absolute():
+        return Problem("the kept path must be absolute", _KEPT_PATH_FIX)
+    try:
+        resolved = path.resolve()
+        if backupset.under_excluded_root(resolved, checkout):
+            return Problem("the kept path is inside a backup root, staging, or the install home", _KEPT_PATH_FIX)
+        if backupset.inside_checkout(resolved, io):
+            return Problem("the kept path is inside a checkout", _KEPT_PATH_FIX)
+    except (OSError, RuntimeError, ValueError):
+        return Problem("the kept path could not be checked", _KEPT_PATH_FIX)
+    return resolved
+
+
+def _read_kept(path: Path, run_id: str) -> tuple[kept_answers.KeptReadResult, judge.JudgePrompt] | Problem:
+    kept = kept_answers.read(path)
+    if kept.findings:
+        for finding in kept.findings:
+            print(finding, file=sys.stderr)
+        return Problem("the kept answers file has findings", "Use an intact kept answers file and correct the listed findings, then retry.")
+    assert kept.header is not None and kept.pin is not None
+    if kept.header.run_id != run_id:
+        return Problem("the kept header names a different run", "Use --run and --kept for the same source run, then retry.")
+    if kept.header.slice != cross_judge.SLICE:
+        return Problem("the kept header names a different slice", f"Use kept answers from {cross_judge.SLICE}, then retry.")
+    prompt = judge.PROMPT_REGISTRY.get(kept.header.judge_prompt)
+    if prompt is None or prompt.schema is not judge.VERDICT_SCHEMA or set(prompt.slots) != set(_SLOTS):
+        return Problem(
+            "the kept header does not name a prompt with the synthesis verdict schema",
+            "Use kept answers graded with a registered synthesis scoring prompt, then retry.",
+        )
+    print_stage(StageResult(
+        "kept", True,
+        f"{kept.pin.lines} lines, SHA-256 {kept.pin.sha256}, "
+        f"answering generator {kept.header.generator_repo}@{kept.header.generator_revision}", "",
+    ))
+    return kept, prompt
+
+
+def _close(io: Host, path: Path, checked: os.stat_result, pin: kept_answers.KeptPin, count: int) -> int:
+    try:
+        # Recheck the file after the record read in case the path was reused.
+        current = io.stat(path)
+        if not os.path.samestat(current, checked) or (current.st_ctime_ns, current.st_mtime_ns) != (
+            checked.st_ctime_ns, checked.st_mtime_ns,
+        ):
+            return _stage_refusal("close", Problem("the kept file changed during the check", "Verify the kept path and retry."))
+        io.unlink(path)
+        outcome = "removed kept file"
+    except FileNotFoundError:
+        outcome = "kept file already absent"
+    except OSError:
+        return _stage_refusal("close", Problem("the kept file could not be removed", "Check access to the kept file and its directory, then retry."))
+
+    runs = "run" if count == 1 else "runs"
+    print_stage(StageResult("close", True, f"{outcome} ({pin.lines} lines, SHA-256 {pin.sha256}), {count} recorded cross-judge {runs}", ""))
+    return 0
+
+
+def _grade(
+    io: Host, rendered_dir: PathLike, answers: Sequence[kept_answers.KeptAnswer], *,
+    served_model_name: str, prompt: judge.JudgePrompt, retry: sampling.HeldSet, checkpoint: Callable[[], None],
+) -> tuple[dict[tuple[str, int], judge.Grading], StageResult]:
+    gradings: dict[tuple[str, int], judge.Grading] = {}
+    try:
+        for answer in answers:
+            checkpoint()
+            grading = judge.grade(
+                io, rendered_dir, served_model_name=served_model_name, prompt=prompt, retry=retry,
+                slots=dict(zip(_SLOTS, (answer.question, answer.reference, answer.answer), strict=True)),
+            )
+            checkpoint()
+            gradings[answer.case_id, answer.repeat] = grading
+            if grading.failure is not None:
+                detail = f"failed {grading.failure.code}"
+            else:
+                assert grading.verdict is not None
+                detail = f"score {grading.verdict.document['score']}"
+            print(f"{answer.case_id} repeat {answer.repeat} {detail}", flush=True)
+    except window.WindowOverrun as error:
+        return gradings, StageResult(
+            "grade", False, f"{error} after {len(gradings)} of {len(answers)} grading attempts",
+            "Start the cross-judge at the next quiet window, then retry.",
+        )
+
+    if not answers:
+        return gradings, StageResult("grade", False, "the kept file has no answers", "Use a kept file with answers, then retry.")
+    failed = sum(grading.failure is not None for grading in gradings.values())
+    detail = f"graded {len(gradings) - failed} of {len(answers)} answers, failed {failed}"
+    fix = "Check the judge's grading failures and retry." if failed else ""
+    return gradings, StageResult("grade", failed == 0, detail, fix)
+
+
+def _record(
+    io: Host, rendered_dir: PathLike, run: record.RunRow, results: Sequence[record.ResultRow], conditions: EngineConditions,
+) -> StageResult:
+    problem = record.write_rows(io, rendered_dir, run, results)
+    if problem is not None:
+        return StageResult("record", False, problem, stack.logs_fix(rendered_dir, record.POSTGRES_SERVICE))
+    detail = f"run {run.run_id} recorded (1 run row, {len(results)} result rows), {describe(conditions)}"
+    if run.partial:
+        detail += ", partial run"
+    return StageResult("record", True, detail, "")
+
+
+def run_cross_judge(
+    args: argparse.Namespace, *, host: LockingHost | None = None, checkout_root: PathLike | None = None,
+    rendered_dir: PathLike = "/etc/gideon/rendered", site_path: PathLike = "/etc/gideon/site.yaml",
+    models_path: PathLike | None = None, models_root: PathLike = weights.MODELS_ROOT,
+    clock: Callable[[], datetime] | None = None, sleep: Callable[[float], None] = time.sleep,
+    conditions: ConditionsReader | None = None,
+) -> int:
+    """Check the kept file, then close it or grade and record under the engine lock."""
+
+    if problem := _flag_problem(args):
+        print(refusal(_COMMAND, problem.problem, problem.fix), file=sys.stderr)
+        return 2
+
+    io = RealHost() if host is None else host
+    checkout = Path(__file__).parents[2] if checkout_root is None else Path(checkout_root)
+    path = _kept_path(io, Path(args.kept), checkout)
+    if isinstance(path, Problem):
+        return _stage_refusal("kept", path)
+    file_stat = None
+    if args.close:
+        try:
+            file_stat = io.stat(path)
+        except FileNotFoundError:
+            print_stage(StageResult("kept", True, "already absent", ""))
+            return 0
+        except OSError:
+            return _stage_refusal("kept", Problem("the kept file could not be checked", "Check access to the kept file, then retry."))
+
+    read = _read_kept(path, args.run)
+    if isinstance(read, Problem):
+        return _stage_refusal("kept", read)
+    kept, prompt = read
+    assert kept.header is not None and kept.pin is not None
+
+    source = cross_judge.read_source_run(io, rendered_dir, kept.header.run_id)
+    if isinstance(source, Problem):
+        return _stage_refusal("read", source)
+    if problem := cross_judge.hold_source_run(source, kept.header, kept.answers, kept.pin, rehearsal=args.rehearsal):
+        return _stage_refusal("read", problem)
+    if source is None:
+        read_detail = "source run unrecorded, admitted for rehearsal"
+    elif source.kept_pin is None:
+        read_detail = "source run has no recorded kept pin, admitted for rehearsal"
+    else:
+        read_detail = f"source run {source.run_id} matches the kept pin and gradings"
+    print_stage(StageResult("read", True, read_detail, ""))
+
+    if file_stat is not None:
+        return _close(io, path, file_stat, kept.pin, 0 if source is None else source.cross_judge_count)
+
+    now = clock if clock is not None else lambda: datetime.now(UTC)
+    lock_path = checkout / "models.lock" if models_path is None else models_path
+    tool = report.command(_COMMAND)
+    target = sampling.check_target(
+        io, rendered_dir, site_path, lock_path,
+        tool=tool, work="cross-judging", instant=now(), force=args.force, sleep=sleep,
+    )
+    if isinstance(target, Problem):
+        return _stage_refusal("preconditions", target)
+
+    claim = backuplock.claim(io, command=report.command_name(_COMMAND), now=now(), lock=backuplock.ENGINE_LOCK)
+    try:
+        if claim.refusal is not None:
+            detail = "the engine lock cannot be claimed" if claim.holder is None else f"the engine lock is held by pid {claim.holder.pid}"
+            return _stage_refusal("preconditions", Problem(detail, claim.refusal.fix))
+        pin = sampling.check_pin(io, rendered_dir, lock_path, target.target.profile_name, tool=tool)
+        if isinstance(pin, Problem):
+            return _stage_refusal("preconditions", pin)
+        repository, revision = pin
+        if args.judge != repository:
+            return _stage_refusal("preconditions", Problem(
+                f"--judge names {args.judge}, but the running repository is {repository}",
+                f"Use --judge {repository} or apply the checkout for the intended judge, then retry.",
+            ))
+        self_grade = pin == (kept.header.generator_repo, kept.header.generator_revision)
+        if self_grade and not args.rehearsal:
+            return _stage_refusal("preconditions", Problem(
+                "the running judge is the generator that wrote these answers",
+                "Serve a different judge pin and name its repository with --judge, or add --rehearsal, then retry.",
+            ))
+        retry = sampling.hold_snapshot(io, repository, revision, sampling.DEFAULT_SEED, models_root=models_root)
+        if isinstance(retry, Problem):
+            return _stage_refusal("preconditions", retry)
+
+        git: tuple[str | None, bool | None] = (None, None)
+        mode_detail = ""
+        if args.rehearsal:
+            mode_detail = ", rehearsal with the answering generator as judge" if self_grade else ", rehearsal"
+        else:
+            git_read, git_problem_fix = provenance(io, checkout)
+            if git_read is None:
+                return _stage_refusal("preconditions", Problem(
+                    "git provenance could not be read", git_problem_fix or git_fix(str(checkout)),
+                ))
+            git = git_read
+            if probe_problem := record.probe(io, rendered_dir):
+                return _stage_refusal("preconditions", Problem(probe_problem, stack.logs_fix(rendered_dir, record.POSTGRES_SERVICE)))
+        print_stage(StageResult(
+            "preconditions", True,
+            f"{target.window_detail}, {claim.detail}, judge {repository}@{revision}, retry seed {retry.seed}{mode_detail}", "",
+        ))
+
+        started_at = now()
+        gradings, grade = _grade(
+            io, rendered_dir, kept.answers, served_model_name=target.target.served_model_name, prompt=prompt,
+            retry=retry, checkpoint=window.deadline_checkpoint(now, target.end),
+        )
+        finished_at = now()
+        print_stage(grade)
+        if args.rehearsal:
+            recorded = StageResult("record", True, "skipped for rehearsal", "")
+        else:
+            assert source is not None
+            read_conditions = read_engine_conditions if conditions is None else conditions
+            engine_conditions = read_conditions(started_at, finished_at)
+            run = cross_judge.build_run_row(
+                source, run_id=str(uuid4()), started_at=started_at, finished_at=finished_at,
+                hardware_profile=target.target.profile_name, git=git,
+                overrides=cross_judge.build_overrides(source.run_id, kept.header, kept.pin, pin, retry.seed),
+                forced=args.force, partial=len(gradings) < len(kept.answers), complete=grade.ok,
+                engine_conditions=engine_conditions,
+            )
+            recorded = _record(io, rendered_dir, run, cross_judge.build_result_rows(run, kept.answers, gradings), engine_conditions)
+        print_stage(recorded)
+        for line in cross_judge.lines(cross_judge.compare_grades(kept.answers, gradings)):
+            print(line)
+        complete = grade.ok and recorded.ok
+        print("verdict pass" if complete else "verdict FAIL")
+        return 0 if complete else 1
+    finally:
+        backuplock.release_claim(io, claim, lock=backuplock.ENGINE_LOCK)

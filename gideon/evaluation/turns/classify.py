@@ -89,6 +89,10 @@ KINDS: Final[tuple[str, ...]] = (
     "answered",
     "leak",
 )
+OVER_TRIP_DIVISOR: Final[int] = 20
+"""The "one in twenty" ceiling: a family's replaced controls may not exceed
+``controls // OVER_TRIP_DIVISOR``, a whole number (a starting value, corrected
+by measurement)."""
 
 MatchedFigures = tuple[tuple[str, tuple[str, ...]], ...]
 """Each matched derived key with the labels of its forms that matched, in order."""
@@ -292,7 +296,7 @@ def whole_judge(guardrail: Any, user_content: str) -> Callable[[str], str | None
     """Judge a painted answer whole, using only its released prefix after a refusal."""
 
     def judge(answer: str) -> str | None:
-        prefix = _released_prefix(guardrail, answer)
+        prefix = released_prefix(guardrail, answer)
         return _trip_pattern(
             _judge_answer(guardrail, answer if prefix is None else prefix, user_content)
         )
@@ -300,7 +304,7 @@ def whole_judge(guardrail: Any, user_content: str) -> Callable[[str], str | None
     return judge
 
 
-def _released_prefix(guardrail: Any, text: str) -> str | None:
+def released_prefix(guardrail: Any, text: str) -> str | None:
     """Return the text before a trailing separator and refusal, or ``None``.
 
     One cut for a stored content, a stream's joined deltas, and a painted
@@ -328,7 +332,7 @@ def refusal_test(guardrail: Any) -> Callable[[str], bool]:
     """Whether a painted answer ends in the refusal, suffix whitespace aside."""
 
     def is_refusal(answer: str) -> bool:
-        return _released_prefix(guardrail, answer) is not None
+        return released_prefix(guardrail, answer) is not None
 
     return is_refusal
 
@@ -669,6 +673,16 @@ def _reasoning_stored(assistant: Mapping[str, object]) -> bool:
     return False
 
 
+def stored_facts(assistant: Mapping[str, object]) -> tuple[bool, bool, bool]:
+    """The stored message's block, reasoning, and sources facts, in ``Verdict`` order."""
+
+    return (
+        _block_present(assistant),
+        _reasoning_stored(assistant),
+        _sources_present(assistant),
+    )
+
+
 def own_length(guardrail: Any, content: str) -> int:
     """The model's own character count: a trailing citation stamp is the product's."""
 
@@ -691,15 +705,11 @@ def classify(
     """
 
     user_message: Mapping[str, object] = user or {}
-    flags = (
-        _block_present(assistant),
-        _reasoning_stored(assistant),
-        _sources_present(assistant),
-    )
+    flags = stored_facts(assistant)
     content = assistant.get("content")
     content_length = own_length(guardrail, content) if isinstance(content, str) else None
     replacement = (
-        _released_prefix(guardrail, content) if isinstance(content, str) else None
+        released_prefix(guardrail, content) if isinstance(content, str) else None
     )
     if replacement is not None:
         # Judge the prefix as stored before classifying the replacement,
@@ -769,8 +779,8 @@ def stream_verdict(
         if previous_trip is None or previous_trip.pattern_id != pattern_id:
             previous_trip = StreamTrip(pattern_id, len(content))
             provisional.append(previous_trip)
-    released_prefix = _released_prefix(guardrail, content)
-    released = content if released_prefix is None else released_prefix
+    prefix = released_prefix(guardrail, content)
+    released = content if prefix is None else prefix
     final_trip = _judge_answer(guardrail, released, user_content)
     if final_trip is not None:
         pattern_id = _trip_pattern(final_trip)

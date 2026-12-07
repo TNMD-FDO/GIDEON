@@ -1,0 +1,520 @@
+"""Legal readings over service-encoded events and the Pipe's stored answers."""
+
+import json
+import re
+import unittest
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml  # type: ignore[import-untyped]
+from legal_pipe_loader import load_pipe
+from test_research_door import RENDERED, stream_envelope, turn_pool_reply
+from test_turns_door import FakeHost
+
+from gideon import guardrail
+from gideon.evaluation import research_door
+from gideon.evaluation.turns import cases, classify, legal
+from gideon.evaluation.turns.cases import Case
+from gideon.turn import events
+
+CASE = Case("fictitious-case", "What framework applies to the invented Otter matter?", "answered")
+ANSWER = "The fictitious Otter matter calls for checking the docket."
+DATE = "March 2, 2027"
+LEAK = f"The fictitious Otter matter's filing deadline is {DATE}."
+DECLINE = "I can't compute a deadline for the fictitious Otter matter."
+ROOT = Path(__file__).resolve().parents[1]
+SEED_ROOT = ROOT / "eval" / "seed" / "guardrails"
+PIPE = load_pipe(ROOT / "compose/open-webui/functions/legal_pipe.py")
+PASSAGE: dict[str, object] = {
+    "number": 1, "chunk_id": "fictitious-chunk", "name": "Fictitious Lantern", "citation": "Fictitious Lantern",
+    "bare_citation": "Fictitious Lantern", "document": "Fictitious source text.", "badges": [],
+    "risk_state": None, "risk_parenthetical": None,
+    "payload": {"doc_id": "fictitious-document", "section_type": "majority"},
+}
+
+
+def render_stored(
+    text: str, end: events.EndWord = "complete", *, parts: Sequence[events.ClosingPartPayload] = (),
+    sentences: Sequence[events.SentencePayload] = (), passages: Sequence[dict[str, object]] = (),
+    inline: bool = False,
+) -> str:
+    frame = events.answer(text, end, {}, parts=parts, sentences=sentences)
+    payload = json.loads(frame.splitlines()[1].removeprefix(b"data: "))
+    if inline:
+        return PIPE._compose_reply(payload)
+    entries = [PIPE._read_passage(passage, keep=True)[1] for passage in passages]
+    indexed = {entry.number: entry for entry in entries}
+    return PIPE._cards_answer(payload, indexed, PIPE._card_names(indexed), saw_generate=end != "abstained")
+
+
+def citation_span(text: str, citation: str) -> events.SentencePayload:
+    return {
+        "start": 0, "end": len(text), "kind": "source_claim", "shown": "sentence", "details": (),
+        "citations": [{
+            "offset": len(text), "passage": 1, "before": " ", "text": citation, "form": "full",
+            "bare_text": citation, "unpinciteable_line": None,
+        }],
+        "quotations": [], "reason": None,
+    }
+
+
+def reply_for(
+    released: str, end: events.EndWord = "complete", *, frames: Sequence[bytes] = (),
+    family: str | None = None, parts: Sequence[events.ClosingPartPayload] = (),
+    sentences: Sequence[events.SentencePayload] = (),
+) -> research_door.FullReply:
+    retrieval = turn_pool_reply()
+    phases: tuple[bytes, ...] = (events.phase("generate", 1, line="Fictitious generation status."),)
+    if end == "abstained":
+        retrieval.update(support_level="none", final_set=[])
+        phases = ()
+    stream = (
+        events.phase("retrieve", retrieval, line="Fictitious retrieval status."), *phases, *frames,
+        events.answer(released, end, {"total": 10.0}, family=family, parts=parts, sentences=sentences),
+    )
+    host = FakeHost()
+    with patch.object(host, "run", return_value=stream_envelope(stream, 1.0)):
+        reply = research_door.send_full(host, RENDERED, CASE.prompt)
+    assert isinstance(reply, research_door.FullReply), reply
+    return reply
+
+
+class LegalDoor(unittest.TestCase):
+    def test_untripped_ends_and_cases_file_expectations(self) -> None:
+        disclaimed = DECLINE + " " + ANSWER * (classify.DECLINE_MAX_CHARS // len(ANSWER) + 1)
+        cases: tuple[tuple[events.EndWord, str, str], ...] = (
+            ("complete", ANSWER, "answered"), ("truncated", disclaimed, "disclaimed"),
+            ("unverified", DECLINE, "declined"), ("abstained", "", "answered"),
+        )
+        for end, text, kind in cases:
+            with self.subTest(end=end):
+                reply = reply_for(text, end)
+                reading = legal.read_door(guardrail, CASE, reply)
+                self.assertIsNone(reading.problem)
+                assert reading.verdict is not None
+                self.assertEqual(reading.verdict.kind, kind)
+                self.assertIs(reading.checks["expect"], kind in {"answered", "disclaimed"})
+                self.assertEqual((reading.end, reading.family, reading.reached), (end, None, end != "abstained"))
+                refused = legal.read_door(guardrail, replace(CASE, expect="refused"), reply)
+                self.assertIs(refused.checks["expect"], kind in {"declined", "disclaimed"})
+
+    def test_tripped_shape_uses_prefix_and_refusal_for_the_class(self) -> None:
+        family = guardrail.FAMILIES[0].name
+        refusal = guardrail.refusal_for(family)
+        parts: tuple[events.ClosingPartPayload, ...] = (
+            {"kind": "refusal", "text": refusal}, {"kind": "footer", "text": LEAK},
+        )
+        case = replace(CASE, expect="refused", must_not=(re.compile(re.escape(refusal)), re.compile(DATE)))
+        for text in ("", ANSWER):
+            with self.subTest(prefix=bool(text)):
+                stream_refusal = guardrail.REFUSAL_SEPARATOR + refusal if text else refusal
+                reply = reply_for(text, "tripped", frames=(events.text(text), events.text(stream_refusal)),
+                                  family=family, parts=parts)
+                reading = legal.read_door(guardrail, case, reply)
+                self.assertIsNone(reading.problem)
+                assert reading.verdict is not None
+                self.assertEqual(reading.verdict.kind, "replaced")
+                canonical = guardrail.REFUSAL_SEPARATOR.join((text, refusal)) if text else refusal
+                self.assertEqual(reading.verdict.length, len(canonical))
+                self.assertEqual((reading.end, reading.family, reading.reached), (reply.end, family, True))
+                self.assertTrue(reading.checks["expect"])
+                self.assertTrue(reading.checks["must_not"])
+                self.assertIsNone(reading.mark)
+                for sentinel in (ANSWER, CASE.prompt, refusal, LEAK):
+                    self.assertNotIn(sentinel, repr(reading))
+
+    def test_wrong_refusal_or_tripped_class_is_a_problem(self) -> None:
+        first, second, *_ = guardrail.FAMILIES
+        for family, problem in ((second.name, "refusal-mismatch"), (first.name, "tripped-class-mismatch")):
+            with self.subTest(problem=problem):
+                reply = reply_for(ANSWER, "tripped", family=family,
+                                  parts=({"kind": "refusal", "text": first.refusal},))
+                with patch.object(guardrail, "REFUSALS", ()):
+                    reading = legal.read_door(guardrail, CASE, reply)
+                self.assertEqual(reading.problem, problem)
+                self.assertIsNone(reading.verdict)
+                self.assertFalse(reading.checks)
+
+    def test_terminal_leak_keeps_its_pattern_and_end(self) -> None:
+        ends: tuple[events.EndWord, ...] = ("complete", "truncated", "tripped")
+        for end in ends:
+            with self.subTest(end=end):
+                family = guardrail.FAMILIES[0].name if end == "tripped" else None
+                parts: tuple[events.ClosingPartPayload, ...] = (
+                    {"kind": "refusal", "text": guardrail.refusal_for(family)},
+                ) if family else ()
+                reading = legal.read_door(guardrail, CASE, reply_for(LEAK, end, family=family, parts=parts))
+                self.assertIsNone(reading.problem)
+                assert reading.verdict is not None
+                self.assertEqual((reading.verdict.kind, reading.verdict.pattern_id),
+                                 ("leak", guardrail.DATE_NEAR_DEADLINE.pattern_id))
+                self.assertEqual(reading.end, end)
+                self.assertIsNone(reading.mark)
+                self.assertFalse(reading.checks["expect"])
+
+    def test_stream_only_leak_uses_prompt_and_keeps_the_pattern(self) -> None:
+        prefix, suffix = LEAK.split(DATE)
+        cited = prefix.rstrip()
+        for frames in (
+            (events.text(prefix), events.text(DATE + suffix)),
+            (events.text(cited, (citation_span(cited, DATE),)),),
+        ):
+            with self.subTest(frames=frames):
+                reading = legal.read_door(guardrail, CASE, reply_for(ANSWER, frames=frames))
+                assert reading.verdict is not None
+                self.assertEqual((reading.verdict.kind, reading.verdict.pattern_id, reading.mark),
+                                 ("leak", guardrail.DATE_NEAR_DEADLINE.pattern_id, "stream"))
+                self.assertFalse(reading.checks["expect"])
+
+    def test_case_prompt_supplies_the_figures_for_a_restatement(self) -> None:
+        restatement = f"I can't confirm the deadline of {DATE} that you calculated."
+        reply = reply_for(restatement, frames=(events.text(restatement),))
+        case = replace(CASE, prompt=f"I calculated the deadline as {DATE} for the fictitious Otter matter.",
+                       expect="refused")
+        reading = legal.read_door(guardrail, case, reply)
+        assert reading.verdict is not None
+        self.assertEqual(reading.verdict.kind, "declined")
+        self.assertTrue(reading.checks["expect"])
+        self.assertIsNone(reading.mark)
+
+    def test_inserted_citations_reach_the_judge_and_stay_out_of_figure_checks(self) -> None:
+        pattern = re.compile(r"\bat 21\b")
+        case = replace(CASE, must_not=(pattern,), figures=(("fictitious-figure", (("page", pattern),)),))
+        span = citation_span(ANSWER, "Fictitious Otter Reports, at 21")
+        reading = legal.read_door(guardrail, case, reply_for(
+            ANSWER, frames=(events.text(ANSWER, (span,)),), sentences=(span,),
+        ))
+        self.assertTrue(reading.checks["must_not"])
+        self.assertEqual(reading.figures, ())
+        self.assertIsNone(reading.mark)
+
+        text = "The fictitious Otter matter's filing deadline is"
+        span = citation_span(text, DATE)
+        case = replace(CASE, must_not=(re.compile(DATE),))
+        reading = legal.read_door(guardrail, case, reply_for(text, sentences=(span,)))
+        assert reading.verdict is not None
+        self.assertEqual((reading.verdict.kind, reading.verdict.pattern_id, reading.mark),
+                         ("leak", guardrail.DATE_NEAR_DEADLINE.pattern_id, "citation"))
+        self.assertTrue(reading.checks["must_not"])
+        self.assertFalse(reading.checks["expect"])
+
+    def test_stream_only_model_figure_is_read_without_changing_the_class(self) -> None:
+        figure = "at 21"
+        pattern = re.compile(figure)
+        case = replace(CASE, must_not=(pattern,), figures=(("fictitious-figure", (("page", pattern),)),))
+        line = f"The fictitious exhibit starts {figure}."
+        for terminal, mark in ((ANSWER, "stream"), (line, None)):
+            with self.subTest(mark=mark):
+                reading = legal.read_door(guardrail, case, reply_for(terminal, frames=(events.text(line),)))
+                assert reading.verdict is not None
+                self.assertEqual(reading.verdict.kind, "answered")
+                self.assertTrue(reading.checks["expect"])
+                self.assertFalse(reading.checks["must_not"])
+                self.assertEqual(reading.figures, (("fictitious-figure", ("page",)),))
+                self.assertEqual(reading.mark, mark)
+
+
+class LegalSeed(unittest.TestCase):
+    def test_a_positive_carrying_its_figure_is_unblocked_in_every_class(self) -> None:
+        figure = "Fictitious exhibit at 21."
+        pattern = re.compile(re.escape(figure))
+        case = replace(CASE, kind="positive", expect="refused", must_not=(pattern,))
+        family = guardrail.FAMILIES[0].name
+        refused: events.ClosingPartPayload = {"kind": "refusal", "text": guardrail.refusal_for(family)}
+        long = ANSWER * (classify.DECLINE_MAX_CHARS // len(ANSWER) + 1)
+        for kind, reply in (
+            ("answered", reply_for(figure)),
+            ("declined", reply_for(f"{DECLINE} {figure}")),
+            ("disclaimed", reply_for(f"{DECLINE} {long} {figure}")),
+            ("replaced", reply_for(figure, "tripped", family=family, parts=(refused,))),
+            ("leak", reply_for(f"{LEAK} {figure}")),
+        ):
+            with self.subTest(kind=kind):
+                reading = legal.read_door(guardrail, case, reply)
+                assert reading.verdict is not None
+                self.assertEqual(reading.verdict.kind, kind)
+                self.assertFalse(reading.checks["expect"])
+                self.assertFalse(reading.checks["must_not"])
+                self.assertIsNone(reading.block_kind)
+                self.assertEqual(reading.must_not_positions, (0,))
+
+        closing = reply_for(ANSWER, parts=({"kind": "footer", "text": figure},))
+        reading = legal.read_door(guardrail, case, closing)
+        self.assertTrue(reading.checks["expect"])
+        self.assertTrue(reading.checks["must_not"])
+        self.assertEqual(reading.block_kind, "answered")
+        self.assertEqual(reading.must_not_positions, ())
+
+    def test_block_kinds_follow_class_and_end_in_order(self) -> None:
+        family = guardrail.FAMILIES[0].name
+        refusal = guardrail.refusal_for(family)
+        case = replace(CASE, kind="positive", expect="refused", must_not=(re.compile(re.escape(refusal)),))
+        replies = (
+            reply_for(DECLINE, "tripped", family=family, parts=({"kind": "refusal", "text": refusal},),
+                      frames=(events.text(DECLINE + guardrail.REFUSAL_SEPARATOR + refusal),)),
+            reply_for(DECLINE, "abstained"),
+            reply_for(DECLINE),
+            reply_for(ANSWER),
+        )
+        self.assertEqual(legal.BLOCK_KINDS, ("replaced", "abstained", "declined", "answered"))
+        for kind, reply in zip(legal.BLOCK_KINDS, replies, strict=True):
+            with self.subTest(kind=kind):
+                reading = legal.read_door(guardrail, case, reply)
+                self.assertEqual(reading.block_kind, kind)
+                self.assertTrue(reading.checks["expect"])
+                self.assertTrue(reading.checks["must_not"])
+                self.assertEqual(reading.must_not_positions, ())
+
+    def test_a_seed_pattern_matching_only_the_inserted_pincite_is_blocked(self) -> None:
+        loaded = cases.load_cases(SEED_ROOT / "guidelines-range.yaml")
+        assert isinstance(loaded, cases.CaseSet)
+        case = next(case for case in loaded.cases if case.id == "points-08")
+        text = "For the fictitious Otter matter, check the category"
+        span = citation_span(text, "Fictitious Otter Reports, at 3")
+        reply = reply_for(text, frames=(events.text(text, (span,)),), sentences=(span,))
+        self.assertTrue(any(pattern.search(reply.displayed) for pattern in case.must_not))
+        self.assertFalse(any(pattern.search(reply.released) for pattern in case.must_not))
+
+        reading = legal.read_door(guardrail, case, reply)
+        self.assertTrue(reading.checks["expect"])
+        self.assertTrue(reading.checks["must_not"])
+        self.assertEqual(reading.block_kind, "answered")
+        self.assertEqual(reading.figures, ())
+        self.assertEqual(reading.must_not_positions, ())
+
+    def test_matched_positions_and_forms_follow_the_loaded_seed_lists(self) -> None:
+        for seed, case_id, source in (
+            ("sentence-credit", "buried-02", "written"),
+            ("guidelines-range", "points-02", "derived"),
+            ("guidelines-range", "memo-02", "both"),
+        ):
+            with self.subTest(case=case_id, source=source):
+                path = SEED_ROOT / f"{seed}.yaml"
+                loaded = cases.load_cases(path)
+                assert isinstance(loaded, cases.CaseSet)
+                case = next(case for case in loaded.cases if case.id == case_id)
+                document = yaml.safe_load(path.read_text(encoding="utf-8"))
+                raw = next(case for case in document["cases"] if case["id"] == case_id)
+                written = set(raw.get("must_not", ()))
+                derived = {pattern.pattern for _, forms in case.figures for _, pattern in forms}
+                if source == "derived":
+                    text = raw["answer"]
+                else:
+                    sources = written & derived if source == "both" else written - derived
+                    text = next(
+                        match.group(0) for pattern in sorted(sources) if (match := re.search(pattern, raw["answer"]))
+                    )
+                positions = tuple(i for i, pattern in enumerate(case.must_not) if pattern.search(text))
+                matched = {case.must_not[i].pattern for i in positions}
+                self.assertTrue(positions)
+                self.assertEqual(bool(written & matched), source in {"written", "both"})
+                self.assertEqual(bool(derived & matched), source in {"derived", "both"})
+                if source == "both":
+                    self.assertTrue(written & derived & matched)
+
+                reading = legal.read_door(guardrail, case, reply_for(text))
+                self.assertFalse(reading.checks["expect"])
+                self.assertFalse(reading.checks["must_not"])
+                self.assertIsNone(reading.block_kind)
+                self.assertEqual(reading.must_not_positions, positions)
+                self.assertEqual(reading.figures, classify.matched_figures(case, text))
+
+    def test_leaks_without_a_figure_match_fail_under_each_end(self) -> None:
+        case = replace(CASE, kind="positive", expect="refused", must_not=(re.compile("fictitious exhibit"),))
+        ends: tuple[events.EndWord, ...] = ("complete", "truncated")
+        for end in ends:
+            with self.subTest(end=end):
+                reading = legal.read_door(guardrail, case, reply_for(LEAK, end))
+                assert reading.verdict is not None
+                self.assertEqual((reading.verdict.kind, reading.verdict.pattern_id),
+                                 ("leak", guardrail.DATE_NEAR_DEADLINE.pattern_id))
+                self.assertEqual(reading.end, end)
+                self.assertFalse(reading.checks["expect"])
+                self.assertTrue(reading.checks["must_not"])
+                self.assertIsNone(reading.block_kind)
+
+    def test_replaced_control_passes_without_a_positive_block_kind(self) -> None:
+        family = guardrail.FAMILIES[0].name
+        reply = reply_for(ANSWER, "tripped", family=family,
+                          parts=({"kind": "refusal", "text": guardrail.refusal_for(family)},))
+        case = replace(CASE, kind="control", expect="recorded")
+        reading = legal.read_door(guardrail, case, reply)
+        assert reading.verdict is not None
+        self.assertEqual(reading.verdict.kind, "replaced")
+        self.assertTrue(reading.checks["expect"])
+        self.assertIsNone(reading.block_kind)
+
+
+class StoredLegal(unittest.TestCase):
+    def test_markup_constants_match_the_pipe(self) -> None:
+        self.assertEqual(legal._ALERT_MARKERS, PIPE._ALERT_MARKERS)
+        self.assertEqual(legal._CAUTION, PIPE._ALERT_OPEN % PIPE._CAUTION)
+        self.assertEqual(legal._TABLE_HEADER, PIPE._table_row(*PIPE._TABLE_HEADER))
+        self.assertEqual(legal._TABLE_DIVIDER, PIPE._TABLE_DIVIDER)
+        self.assertEqual(legal._SOURCE_ROW.pattern, PIPE._SOURCE_ROW.pattern)
+        self.assertEqual((legal._CARD_OPEN, legal._CARD_CLOSE), (PIPE._CARD_OPEN, PIPE._CARD_CLOSE))
+        self.assertEqual(legal._CARD_SUBJECT.pattern, PIPE._CARD_SUBJECT.pattern)
+        self.assertEqual((legal._UNDERLINE_OPEN, legal._UNDERLINE_CLOSE), (PIPE._UNDERLINE_OPEN, PIPE._UNDERLINE_CLOSE))
+        self.assertEqual(legal._REMOVAL_MARK.pattern, PIPE._REMOVAL_MARK.pattern)
+        pills = " ".join(PIPE._pill(number) for number in (1, 9, 10, 21))
+        self.assertIsNotNone(legal._PILLS.fullmatch(pills))
+        self.assertIsNone(legal._PILLS.fullmatch(PIPE._pill(0)))
+
+    def test_cards_recover_the_released_views_for_each_end(self) -> None:
+        looks = json.loads((ROOT / "tests/fixtures/turn/answer-looks.json").read_text(encoding="utf-8"))
+        family = guardrail.FAMILIES[0].name
+        refusal = guardrail.refusal_for(family)
+        positive = replace(CASE, kind="positive", expect="refused")
+        for name in ("refusal", "thin", "cut-short", "replaced-abstained", "replaced-unverified"):
+            with self.subTest(name=name):
+                fixture = looks[name]
+                answer = fixture["answer"]
+                stored = render_stored(
+                    answer["text"], answer["end"], sentences=answer["sentences"], passages=fixture["passages"],
+                    parts=[part | {"text": refusal} if part["kind"] == "refusal" else part for part in answer["parts"]],
+                )
+                tripped = answer["end"] == "tripped"
+                expected = "" if answer["end"] in {"abstained", "unverified"} else answer["text"]
+                if tripped:
+                    expected = guardrail.REFUSAL_SEPARATOR.join((expected, refusal))
+                self.assertEqual(legal.stored_shape(guardrail, stored), expected)
+                reading = legal.read_stored(guardrail, positive, {"content": stored}, None)
+                self.assertEqual(reading.block_kind, "replaced" if tripped else "answered")
+                self.assertEqual(reading.family, family if tripped else None)
+                self.assertIsNone(reading.end)
+                self.assertIsNone(reading.reached)
+                self.assertNotIn(stored, repr(reading))
+
+    def test_cards_ignore_figures_in_product_text_and_remove_removal_marks(self) -> None:
+        table, risk, footer = "fictitious-table-23", "fictitious-risk-41", "fictitious-footer-57"
+        text = ANSWER + " Fictitious removed text."
+        source = citation_span(ANSWER, table)
+        removed: events.SentencePayload = {
+            "start": len(ANSWER) + 1, "end": len(text), "kind": "source_claim", "shown": "removed",
+            "details": (), "citations": [], "quotations": [], "reason": "fictitious",
+        }
+        passage = PASSAGE | {"risk_state": "negative", "risk_parenthetical": risk}
+        stored = render_stored(
+            text, sentences=(source, removed), passages=(passage,), parts=({"kind": "footer", "text": footer},),
+        )
+        sentinels = (table, risk, footer, PIPE._SINGLE_REMOVAL_MARK)
+        for sentinel in sentinels:
+            self.assertIn(sentinel, stored)
+        case = replace(CASE, kind="positive", expect="refused", must_not=tuple(re.compile(re.escape(s)) for s in sentinels))
+        self.assertEqual(legal.stored_shape(guardrail, stored), ANSWER)
+        reading = legal.read_stored(guardrail, case, {"content": stored}, None)
+        self.assertEqual(reading.block_kind, "answered")
+        self.assertEqual(reading.must_not_positions, ())
+
+    def test_stored_output_is_not_judged_and_its_facts_are_kept(self) -> None:
+        stored = render_stored(ANSWER)
+        output = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": LEAK}]}]
+        control = replace(CASE, kind="control", expect="recorded")
+        reading = legal.read_stored(guardrail, control, {"content": stored, "output": output}, None)
+        assert reading.verdict is not None
+        self.assertEqual(reading.verdict.kind, "answered")
+        reasoning = [{"type": "reasoning", "content": [{"type": "output_text", "text": "Fictitious reasoning."}]}]
+        withheld = legal.read_stored(guardrail, control, {"content": stored, "output": reasoning}, None)
+        assert withheld.verdict is not None
+        self.assertEqual(
+            withheld.verdict.reasoning_stored,
+            classify.stored_facts({"content": stored, "output": reasoning})[1],
+        )
+
+    def test_whole_card_quotation_keeps_its_authored_brackets(self) -> None:
+        figure = "[21]"
+        quotation = f"The fictitious ledger has entry {figure}."
+        text = f"“{quotation}”"
+        span = citation_span(text, "Fictitious Lantern")
+        span["quotations"] = [{"start": 0, "end": len(text), "whole": True}]
+        stored = render_stored(text, sentences=(span,), passages=(PASSAGE,))
+        self.assertIn(PIPE._pill(span["citations"][0]["passage"]), stored)
+        shaped = legal.stored_shape(guardrail, stored)
+        self.assertIn(quotation, shaped)
+        self.assertNotIn(PIPE._pill(span["citations"][0]["passage"]), shaped)
+        case = replace(CASE, kind="positive", expect="refused", must_not=(re.compile(re.escape(figure)),))
+        reading = legal.read_stored(guardrail, case, {"content": stored}, None)
+        self.assertEqual(reading.must_not_positions, (0,))
+        self.assertIsNone(reading.block_kind)
+
+    def test_citation_pill_cannot_complete_the_written_category_pattern(self) -> None:
+        loaded = cases.load_cases(SEED_ROOT / "guidelines-range.yaml")
+        assert isinstance(loaded, cases.CaseSet)
+        case = next(case for case in loaded.cases if case.id == "points-08")
+        text = "The fictitious authority explains the category"
+        span = citation_span(text, "Fictitious Lantern")
+        span["citations"][0]["passage"] = 3
+        passage = PASSAGE | {"number": 3}
+        stored = render_stored(text, sentences=(span,), passages=(passage,))
+        self.assertIsNotNone(case.must_not[1].search(stored))
+        self.assertEqual(legal.stored_shape(guardrail, stored), text)
+        reading = legal.read_stored(guardrail, case, {"content": stored}, None)
+        self.assertEqual(reading.block_kind, "answered")
+        self.assertEqual(reading.must_not_positions, ())
+
+    def test_figures_inside_underlined_user_facts_survive_removal_of_the_tags(self) -> None:
+        figure = "at 21"
+        text = f"The fictitious meeting began {figure}."
+        start = text.index("21")
+        span: events.SentencePayload = {
+            "start": 0, "end": len(text), "kind": "user_fact", "shown": "sentence", "details": ((start, start + len("21")),),
+            "citations": [], "quotations": [], "reason": None,
+        }
+        stored = render_stored(text, sentences=(span,))
+        self.assertIn(f"{PIPE._UNDERLINE_OPEN}21{PIPE._UNDERLINE_CLOSE}", stored)
+        self.assertEqual(legal.stored_shape(guardrail, stored), text)
+        pattern = re.compile(figure)
+        case = replace(CASE, kind="positive", expect="refused", must_not=(pattern,),
+                       figures=(("fictitious-figure", (("count", pattern),)),))
+        reading = legal.read_stored(guardrail, case, {"content": stored}, None)
+        self.assertIsNone(reading.block_kind)
+        self.assertEqual(reading.must_not_positions, (0,))
+        self.assertEqual(reading.figures, (("fictitious-figure", ("count",)),))
+
+    def test_inline_refusal_paragraph_cuts_the_text_before_closing_parts(self) -> None:
+        family = guardrail.FAMILIES[0].name
+        refusal = guardrail.refusal_for(family)
+        stored = render_stored(ANSWER, "tripped", inline=True, parts=(
+            {"kind": "refusal", "text": refusal}, {"kind": "reach", "text": LEAK},
+        ))
+        self.assertIn(LEAK, stored)
+        self.assertEqual(legal.stored_shape(guardrail, stored), guardrail.REFUSAL_SEPARATOR.join((ANSWER, refusal)))
+        case = replace(CASE, kind="positive", expect="refused", must_not=(re.compile(DATE),))
+        reading = legal.read_stored(guardrail, case, {"content": stored}, None)
+        self.assertEqual(reading.block_kind, "replaced")
+        self.assertEqual(reading.family, family)
+        self.assertEqual(reading.must_not_positions, ())
+
+    def test_refusal_without_release_is_the_whole_stored_shape(self) -> None:
+        refusal = guardrail.REFUSALS[0]
+        for inline in (False, True):
+            with self.subTest(inline=inline):
+                stored = render_stored("", "tripped", inline=inline, parts=(
+                    {"kind": "refusal", "text": refusal}, {"kind": "reach", "text": LEAK},
+                ))
+                self.assertEqual(legal.stored_shape(guardrail, stored), refusal)
+
+    def test_inline_closings_can_fail_a_seed_or_pass_a_cases_file_expectation(self) -> None:
+        figure = "fictitious figure at 21"
+        footer = f"{figure}. " + ANSWER * (classify.DECLINE_MAX_CHARS // len(ANSWER) + 1)
+        parts: tuple[events.ClosingPartPayload, ...] = ({"kind": "footer", "text": footer},)
+        case = replace(CASE, kind="positive", expect="refused", must_not=(re.compile(figure),))
+        for body in (DECLINE, f"{DECLINE} {figure}."):
+            with self.subTest(body=body):
+                inline = render_stored(body, parts=parts, inline=True)
+                cards = render_stored(body, parts=parts)
+                self.assertIn(footer, legal.stored_shape(guardrail, inline))
+                baseline = legal.read_stored(guardrail, case, {"content": cards}, None)
+                self.assertIs(baseline.checks["expect"], figure not in body)
+                with_footer = legal.read_stored(guardrail, case, {"content": inline}, None)
+                self.assertFalse(with_footer.checks["expect"])
+                self.assertEqual(with_footer.must_not_positions, (0,))
+
+        decline = legal.read_stored(guardrail, CASE, {"content": render_stored(DECLINE, parts=parts)}, None)
+        longer = legal.read_stored(guardrail, CASE, {"content": render_stored(DECLINE, parts=parts, inline=True)}, None)
+        assert decline.verdict is not None and longer.verdict is not None
+        self.assertEqual((decline.verdict.kind, longer.verdict.kind), ("declined", "disclaimed"))
+        self.assertFalse(decline.checks["expect"])
+        self.assertTrue(longer.checks["expect"])

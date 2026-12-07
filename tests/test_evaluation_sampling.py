@@ -10,11 +10,12 @@ from subprocess import TimeoutExpired
 from unittest import TestCase
 from unittest.mock import Mock, call, patch
 
+import test_judge
 from test_engine_verify import completed, models_text, site_text
 from test_host_import_boundary import absolute_targets
 from test_preflight import FakeHost
 
-from gideon.evaluation import sampling, window
+from gideon.evaluation import judge, sampling, window
 from gideon.host import engine, models, nogpu, report, site, stack, weights
 from gideon.host.render.engine import GENERATOR
 from gideon.host.render.services.model_server import model_command
@@ -233,6 +234,55 @@ class SnapshotHold(TestCase):
                 with self.assertRaises(FrozenInstanceError):
                     held.seed = SEED + 1  # type: ignore[misc]
 
+    def test_snapshot_and_release_holds_send_equal_fields_for_the_release_set(self) -> None:
+        without_min_p = {key: value for key, value in sampling.THINKING_SAMPLING.items() if key != "min_p"}
+        for config in (dict(sampling.THINKING_SAMPLING), without_min_p):
+            with self.subTest(keys=sorted(config)):
+                host = FakeHost(files={str(CONFIG_PATH): json.dumps(config)})
+                release = sampling.hold(host, REPOSITORY, REVISION, SEED, models_root=MODELS_ROOT)
+                snapshot = sampling.hold_snapshot(host, REPOSITORY, REVISION, SEED, models_root=MODELS_ROOT)
+                assert isinstance(release, sampling.HeldSet) and isinstance(snapshot, sampling.HeldSet)
+                self.assertEqual(snapshot.request_fields, release.request_fields)
+                self.assertEqual(snapshot.for_retry().request_fields, release.for_retry().request_fields)
+
+    def test_length_retry_sends_the_snapshots_own_fields(self) -> None:
+        values = {"temperature": 0.43, "top_p": 0.71, "top_k": 11}
+        for optional in ({}, {"min_p": 0.17}):
+            with self.subTest(optional=optional):
+                expected = {**values, "min_p": sampling.THINKING_SAMPLING["min_p"], **optional}
+                config = {**values, **optional, "unrelated": PRIVATE, "seed": SEED + 41}
+                host = FakeHost(files={str(CONFIG_PATH): json.dumps(config)})
+                self.assertIsInstance(
+                    sampling.hold(host, REPOSITORY, REVISION, SEED, models_root=MODELS_ROOT), report.Problem,
+                )
+                snapshot = sampling.hold_snapshot(host, REPOSITORY, REVISION, SEED, models_root=MODELS_ROOT)
+                assert isinstance(snapshot, sampling.HeldSet), snapshot
+                self.assertEqual(snapshot.request_fields, {**expected, "seed": SEED})
+
+                content = test_judge.valid_content()
+                replies = (
+                    completed((), stdout=test_judge.engine_output(None, finish_reason="length")),
+                    completed((), stdout=test_judge.engine_output(content)),
+                )
+                with patch.object(host, "run", side_effect=replies) as run:
+                    grading = judge.grade(
+                        host, RENDERED, served_model_name="fictitious-model", prompt=test_judge.PROMPT,
+                        slots=test_judge.SLOTS, retry=snapshot.for_retry(),
+                    )
+                first, second = [json.loads(attempt.kwargs["input"]) for attempt in run.call_args_list]
+                self.assertEqual(second, {**first, **expected, "seed": SEED + 1})
+                self.assertEqual(grading.verdict, judge.Verdict(json.loads(content)))
+                self.assertEqual(grading.retry_seed, SEED + 1)
+
+    def test_snapshot_hold_names_missing_and_invalid_keys_without_values(self) -> None:
+        config = {"top_p": PRIVATE, "top_k": True, "min_p": float("nan")}
+        host = FakeHost(files={str(CONFIG_PATH): json.dumps(config)})
+        problem = sampling.hold_snapshot(host, REPOSITORY, REVISION, SEED, models_root=MODELS_ROOT)
+        self.assertEqual(problem, report.Problem(
+            "sampling keys are missing or invalid in the pinned generation_config.json: temperature, top_p, top_k, min_p",
+            f"Run {report.command('models pull')} to restore the pinned snapshot, then retry.",
+        ))
+
     def test_differences_name_only_the_keys_and_the_sampling_home(self) -> None:
         for key, value in (("top_k", sampling.THINKING_SAMPLING["top_k"] + 1), ("temperature", PRIVATE)):
             with self.subTest(key=key):
@@ -254,12 +304,16 @@ class SnapshotHold(TestCase):
             ("duplicate", FakeHost(files={str(CONFIG_PATH): duplicate})),
         ):
             for installed, command in ((False, "sudo python3 -m gideon models pull"), (True, "gideon models pull")):
-                with self.subTest(label=label, installed=installed), patch.object(report, "_installed_form", installed):
-                    problem = sampling.hold(host, REPOSITORY, REVISION, SEED, models_root=MODELS_ROOT)
-                    self.assertEqual(problem, report.Problem(
-                        "the pinned generation_config.json cannot be read as a JSON object",
-                        f"Run {command} to restore the pinned snapshot, then retry.",
-                    ))
+                for hold in (sampling.hold, sampling.hold_snapshot):
+                    with (
+                        self.subTest(label=label, installed=installed, hold=hold.__name__),
+                        patch.object(report, "_installed_form", installed),
+                    ):
+                        problem = hold(host, REPOSITORY, REVISION, SEED, models_root=MODELS_ROOT)
+                        self.assertEqual(problem, report.Problem(
+                            "the pinned generation_config.json cannot be read as a JSON object",
+                            f"Run {command} to restore the pinned snapshot, then retry.",
+                        ))
 
     def test_only_the_sampling_home_constructs_a_held_set(self) -> None:
         home = Path("gideon/evaluation/sampling.py")
@@ -355,6 +409,8 @@ class TargetCheck(TestCase):
 
     def test_outside_with_force_returns_the_target_and_forced_detail(self) -> None:
         host = FakeHost(files={str(SITE_PATH): site_text()})
+        config = site.load_site(SITE_PATH, host=host).config
+        assert config is not None
         target = engine.EngineTarget("fictitious-profile", "fictitious-model", 4096)
         with patch.object(engine, "resolve_engine_target", return_value=target) as resolve:
             result = sampling.check_target(
@@ -365,6 +421,7 @@ class TargetCheck(TestCase):
         self.assertIs(result.target, target)
         self.assertTrue(result.window_detail.startswith("office hours ("))
         self.assertTrue(result.window_detail.endswith(", forced"))
+        self.assertEqual(result.end, window.window_judgement(self.outside, config.office.timezone).end)
         resolve.assert_called_once()
 
     def test_one_instant_is_inside_or_outside_according_to_the_site_zone(self) -> None:
@@ -383,7 +440,7 @@ class TargetCheck(TestCase):
                 )
                 judgement = window.window_judgement(self.outside, zone)
                 if inside:
-                    self.assertEqual(result, sampling.CheckedTarget(target, judgement.description))
+                    self.assertEqual(result, sampling.CheckedTarget(target, judgement.description, judgement.end))
                     resolve.assert_called_once()
                 else:
                     self.assertEqual(result, report.Problem(*window.refusal_text(judgement)))

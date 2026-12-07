@@ -281,6 +281,73 @@ class TurnScopeTests(unittest.TestCase):
                     NamedCourt("ca6", start, start + len("Sixth Circuit")),
                 ))
 
+    def test_supreme_court_forms_count_without_naming_a_scoping_court(self) -> None:
+        for form in (
+            self.file.court_name("top"), "United States Supreme Court", "U.S. Supreme Court",
+            "US Supreme Court", "U S Supreme Court", "SCOTUS",
+        ):
+            with self.subTest(form=form):
+                message = f"The state’s {form} of New York"
+                self.assertEqual(self.file.match(message, ()), ())
+                self.assertTrue(self.file.supreme_court_named(message, ()))
+        for spelling in ("the Supreme Court", "the SUPREME\nCourt"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(self.file.match(spelling, ()), ())
+                self.assertTrue(self.file.supreme_court_named(spelling, ()))
+
+    def test_supreme_court_inside_an_exact_object_or_citation_parenthetical_is_ignored(self) -> None:
+        caption = "SCOTUS Systems v. Example"
+        cite = "123 F.4th 456"
+        for message, objects in (
+            (f"{caption} applies", (ExactObject("caption", 0, len(caption), caption),)),
+            (f"{cite} (U.S. Supreme Court)", (ExactObject("case_cite", 0, len(cite), cite),)),
+            ("A ruling (2025, the United States Supreme Court)", ()),
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(self.file.supreme_court_named(message, objects))
+        self.assertTrue(self.file.supreme_court_named("A ruling (the Supreme Court)", ()))
+
+    def test_state_qualified_supreme_court_does_not_count_beside_an_uninstalled_circuit(self) -> None:
+        for form in (
+            "California Supreme Court", "California's Supreme Court", "California’s Supreme Court",
+            "Arkansas's Supreme Court", "Arkansas’s Supreme Court", "Arkansas' Supreme Court",
+            "Arkansas’ Supreme Court", "New York’s Supreme Court", "Northern Mariana Islands' Supreme Court",
+            "state Supreme Court", "state's Supreme Court", "state’s Supreme Court",
+            "Supreme Court of California", "Supreme Court of New York", "Supreme Court of the State of Example",
+            "the Supreme Court",
+        ):
+            with self.subTest(form=form):
+                message = f"Ninth Circuit and {form}"
+                named = self.file.match(message, ())
+                self.assertEqual(named, (NamedCourt("ca9", 0, len("Ninth Circuit")),))
+                supreme_court_named = self.file.supreme_court_named(message, ())
+                expected = form == "the Supreme Court"
+                self.assertEqual(supreme_court_named, expected)
+                resolved = self.file.resolve(named, (_FIRST_LOCKFILE,), supreme_court_named=supreme_court_named)
+                assert resolved is not None
+                self.assertEqual(resolved.names_installed, expected)
+                self.assertEqual(resolved.out_of_corpus, ("ca9",))
+
+    def test_guarded_bare_supreme_court_still_occupies_its_span(self) -> None:
+        court_file = self.read(_COURTS.replace("High Court of Example", "Supreme"))
+        self.assertEqual(court_file.match("Supreme", ()), (NamedCourt("tennx", 0, len("Supreme")),))
+        message = "California's Supreme Court"
+        self.assertEqual(court_file.match(message, ()), ())
+        self.assertFalse(court_file.supreme_court_named(message, ()))
+
+    def test_supreme_court_counts_only_when_pinned_and_a_scoping_court_is_named(self) -> None:
+        message = "Circuit Court of Example and the Supreme Court"
+        named = self.file.match(message, ())
+        supreme_court_named = self.file.supreme_court_named(message, ())
+        self.assertTrue(supreme_court_named)
+        for labels, expected in (((_SECOND_LOCKFILE,), False), ((_SECOND_LOCKFILE, _FIRST_LOCKFILE), True)):
+            with self.subTest(labels=labels):
+                resolved = self.file.resolve(named, iter(labels), supreme_court_named=supreme_court_named)
+                assert resolved is not None
+                self.assertEqual(resolved.names_installed, expected)
+                self.assertEqual(resolved.out_of_corpus, ("cax",))
+        self.assertIsNone(self.file.resolve((), (_FIRST_LOCKFILE,), supreme_court_named=True))
+
     def test_resolution_preserves_first_match_order_and_checks_own_ids(self) -> None:
         message = "Ninth Circuit or 6th Cir.? Compare the Sixth Circuit."
         named = self.file.match(message, ())
@@ -289,9 +356,10 @@ class TurnScopeTests(unittest.TestCase):
             NamedCourt("ca6", message.index("6th Cir."), message.index("?")),
         ))
         courts = ("ca6", "ca9", "ord", "tnmd", "tnwd", "top")
-        self.assertEqual(self.file.resolve(named, (_FIRST_LOCKFILE,)), StatedScope(named, courts, ("ca9",)))
+        self.assertEqual(self.file.resolve(named, (_FIRST_LOCKFILE,)), StatedScope(named, courts, ("ca9",), True))
         scope = self.file.resolve(named, (_FIRST_LOCKFILE, _SECOND_LOCKFILE))
-        self.assertEqual(scope, StatedScope(named, courts, ()))
+        self.assertEqual(scope, StatedScope(named, courts, (), True))
+        self.assertIn("names_installed=True", repr(scope))
         self.assertNotIn("named=", repr(scope))
         self.assertNotIn("start=", repr(scope))
         self.assertNotIn("Ninth Circuit", repr(scope))
@@ -304,7 +372,7 @@ class TurnScopeTests(unittest.TestCase):
         ):
             with self.subTest(identifier=identifier):
                 named = (NamedCourt(identifier, 0, 10),)
-                self.assertEqual(self.file.resolve(named, (_FIRST_LOCKFILE,)), StatedScope(named, courts, outside))
+                self.assertEqual(self.file.resolve(named, (_FIRST_LOCKFILE,)), StatedScope(named, courts, outside, False))
 
     def test_missing_lockfile_refuses_only_a_scoped_turn(self) -> None:
         self.assertIsNone(self.file.resolve((), (_MISSING_LOCKFILE,)))
@@ -420,8 +488,12 @@ class CommittedCourtForms(unittest.TestCase):
         self.assertNotIn(another_absent.court, installed)
 
         scoped = self.file.resolve((present, absent, another_absent), (label,))
+        present_only = self.file.resolve((present,), (label,))
         absent_only = self.file.resolve((absent,), (label,))
-        assert scoped is not None and absent_only is not None
+        assert scoped is not None and present_only is not None and absent_only is not None
+        self.assertTrue(scoped.names_installed)
+        self.assertTrue(present_only.names_installed)
+        self.assertFalse(absent_only.names_installed)
         self.assertEqual(scoped.out_of_corpus, tuple(sorted((absent.court, another_absent.court))))
         self.assertIn(supreme, absent_only.courts)
         self.assertEqual(absent_only.out_of_corpus, (absent.court,))
@@ -438,13 +510,13 @@ class CommittedCourtForms(unittest.TestCase):
         self.assertEqual(scoped.out_of_corpus, (supreme,))
         for labels in ((narrow, wide), (wide, narrow)):
             with self.subTest(labels=labels):
-                self.assertEqual(self.file.resolve(named, labels), StatedScope(named, scoped.courts, ()))
+                self.assertEqual(self.file.resolve(named, labels), StatedScope(named, scoped.courts, (), True))
 
     def test_all_scoping_map_names_and_derived_forms_match_unless_shared(self) -> None:
         enabled = {
-            (pattern.pattern, identifier)
-            for forms in self.file._forms.values() for pattern, identifier in forms
-            if identifier is not None
+            (form.pattern.pattern, form.court)
+            for forms in self.file._forms.values() for form in forms
+            if form.court is not None
         }
         dropped: set[str] = set()
         for court in self.court_map.courts.values():
@@ -463,6 +535,12 @@ class CommittedCourtForms(unittest.TestCase):
                     expected = ()
                 self.assertEqual(self.file.match(message, ()), expected, f"{court.id}: {message}")
         self.assertEqual(len(dropped), 0, sorted(dropped))
+
+    def test_longer_state_high_court_wins_the_bare_supreme_court_span(self) -> None:
+        california = next(court.id for court in self.court_map.courts.values() if court.name == "California Supreme Court")
+        message = "Supreme Court of California"
+        self.assertEqual(self.file.match(message, ()), (NamedCourt(california, 0, len(message)),))
+        self.assertFalse(self.file.supreme_court_named(message, ()))
 
     def test_common_forms_match_in_mixed_case_without_periods_and_across_lines(self) -> None:
         by_name = {court.name: court.id for court in self.court_map.courts.values() if court.level != "other"}

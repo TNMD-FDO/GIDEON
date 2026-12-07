@@ -11,18 +11,25 @@ from test_turn_legs import FIXTURES, turn_fixture
 from gideon.extraction.contract import ExactObject, ObjectType
 from gideon.host.index.serving import StoreNames
 from gideon.turn.config import effective_config
-from gideon.turn.finalset import FinalHit, FinalSet
+from gideon.turn.finalset import FinalHit, FinalSet, emptied_by_scope
 from gideon.turn.fusion import FusionResult, LegHit
 from gideon.turn.generation import PinnedGeneration
 from gideon.turn.history import HistoryCounts
+from gideon.turn.notice import OverflowCounts
 from gideon.turn.objectleg import ObjectLegResult, SearchResult
 from gideon.turn.objects import ObjectSearch, TurnObject
 from gideon.turn.plan import PlanFallback, QueryPlan
-from gideon.turn.prompt import OutOfCorpusCourt, OutOfCorpusObject, PromptProvenance
+from gideon.turn.prompt import (
+    ObjectReference,
+    OutOfCorpusCourt,
+    OutOfCorpusObject,
+    PromptProvenance,
+)
 from gideon.turn.provenance import (
     RequestSpan,
     StatusLineFacts,
     TurnTimings,
+    frozen_reply_body,
     prompt_provenance,
     reply_body,
     retrieval_provenance,
@@ -47,8 +54,78 @@ class TurnProvenance(unittest.TestCase):
             {"floor": 0, "floor_dropped": 0, "best_under_floor": None}, "thin", (),
         )
 
+    def test_repeated_references_share_final_seats_and_each_affected_occurrence_is_named_in_the_prompt(self) -> None:
+        config = effective_config({"exact_object_cap": 2, "final_reserved_exact_object": 1}, reranker=False)
+        assert isinstance(config, dict)
+        objects = tuple(
+            TurnObject(index, ExactObject("bare_section", 0, 1, "Fictitious section reference"), None)
+            for index in range(6)
+        )
+        matched = (SearchResult(_MATCHED, (_SELECTED,)),)
+        cut = (SearchResult(_MATCHED, (_CUT,)),)
+        object_leg = ObjectLegResult(
+            {0: matched, 1: matched, 2: cut, 3: cut}, None, 1, 2, 2, {0: 0, 1: 0, 2: 2, 3: 2},
+            cap=config["exact_object_cap"], past_cap=(4, 5), past_cap_legs=1,
+        )
+        final_set = replace(
+            self.final_set, hits=(replace(self.final_set.hits[0], seat="pin", object=0),),
+            counts={**self.final_set.counts, "object_seats": {0: 1, 2: 0}, "objects_unseated": [2], "budget_dropped": 1},
+        )
+
+        reply = retrieval_provenance(
+            config=config, collection="fixture-caselaw", legs={}, fusion=FusionResult((), {}),
+            objects=objects, object_leg=object_leg, stated_scope=None, final_set=final_set,
+            plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=False,
+            history_counts=HistoryCounts(0, 0), every_instance=False,
+        )
+
+        entries, final_detail = reply["objects"], reply["final_set"]
+        assert isinstance(entries, list) and isinstance(final_detail, dict)
+        self.assertEqual([entry["final_seats"] for entry in entries], [1, 1, 0, 0, 0, 0])
+        self.assertEqual(final_detail["reserved_exact_object"], config["final_reserved_exact_object"])
+        facts = status_line_facts(
+            lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            stated_scope=None, final_set=final_set, court_file=self.court_file,
+        )
+        self.assertEqual(facts.overflow, OverflowCounts(searched=2, past_cap=1, unseated=1))
+        prompt = prompt_provenance(
+            lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            stated_scope=None, final_set=final_set, court_file=self.court_file,
+            searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
+        )
+        self.assertEqual(prompt.unsearched_objects, (ObjectReference(4, "bare_section"), ObjectReference(5, "bare_section")))
+        self.assertEqual(prompt.unseated_objects, (ObjectReference(2, "bare_section"), ObjectReference(3, "bare_section")))
+        self.assertEqual(prompt.out_of_corpus_objects, ())
+
+    def test_a_repeated_missing_reference_counts_once_on_the_status_line_and_is_named_at_each_occurrence(self) -> None:
+        objects = tuple(
+            TurnObject(index, ExactObject("bare_section", 0, 1, "Fictitious section reference"), None)
+            for index in range(7)
+        )
+        missing = (SearchResult(_MATCHED, ()),)
+        owners = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 6: 0}
+        object_leg = ObjectLegResult(
+            dict.fromkeys(owners, missing), None, 1, 0, 5, owners, cap=5, past_cap=(5,), past_cap_legs=1,
+        )
+
+        facts = status_line_facts(
+            lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            stated_scope=None, final_set=self.final_set, court_file=self.court_file,
+        )
+        prompt = prompt_provenance(
+            lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
+            stated_scope=None, final_set=self.final_set, court_file=self.court_file,
+            searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
+        )
+
+        self.assertEqual(facts.out_of_corpus_object_count, 5)
+        self.assertEqual(facts.overflow, OverflowCounts(searched=5, past_cap=1))
+        self.assertEqual([obj.index for obj in prompt.out_of_corpus_objects], [0, 1, 2, 3, 4, 6])
+
     def test_out_of_corpus_membership_is_shared_and_only_final_citing_chunks_count_in_the_prompt(self) -> None:
-        kinds: tuple[ObjectType, ...] = ("case_cite", "case_cite", "case_cite", "case_cite", "bare_section", "docket")
+        kinds: tuple[ObjectType, ...] = (
+            "case_cite", "case_cite", "case_cite", "case_cite", "bare_section", "docket", "docket", "docket",
+        )
         objects = tuple(
             TurnObject(index, ExactObject(kind, 0, 1, "Fictitious object text"), None)
             for index, kind in enumerate(kinds, 1)
@@ -61,9 +138,14 @@ class TurnProvenance(unittest.TestCase):
             3: (no_held, SearchResult(_CITING, (_CUT,))),
             4: (no_held, SearchResult(_CITING, ())),
             5: (SearchResult(_MATCHED, (_CUT,)),),
+            6: (SearchResult(ObjectSearch("matched", "caption", "phrase", ("Fictitious missing docket",)), ()),),
         }
-        object_leg = ObjectLegResult(by_object, None, 3, 5, 9, {index: index for index in by_object})
-        config = effective_config(reranker=False)
+        cap = len(by_object)
+        object_leg = ObjectLegResult(
+            by_object, None, 3, 5, sum(map(len, by_object.values())), {index: index for index in by_object},
+            cap=cap, past_cap=(7, 8), past_cap_legs=1,
+        )
+        config = effective_config({"exact_object_cap": cap}, reranker=False)
         assert isinstance(config, dict)
         outside, inside = "ca1", "ca11"
         courts = self.fixture["courts"]
@@ -77,8 +159,8 @@ class TurnProvenance(unittest.TestCase):
                 reply = retrieval_provenance(
                     config=config, collection="fixture-caselaw", legs={}, fusion=FusionResult((), {}),
                     objects=objects, object_leg=object_leg, stated_scope=scope, final_set=self.final_set,
-                    plan_outcome=None, route=None, sub_queries=(), exemption=None, history_counts=HistoryCounts(0, 0),
-                    every_instance=False,
+                    plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=False,
+                    history_counts=HistoryCounts(0, 0), every_instance=False,
                 )
                 searched = self.court_file.searched_corpus(self.lockfiles, scope)
                 prompt = prompt_provenance(
@@ -97,6 +179,9 @@ class TurnProvenance(unittest.TestCase):
                 if scope is not None:
                     entries.append({"type": "court", "resolved": outside})
                     expected_courts = (OutOfCorpusCourt(outside, courts[outside]["name"]),)
+                    filters = reply["filters"]
+                    assert isinstance(filters, dict)
+                    self.assertIs(filters["user_stated_scope"]["names_installed"], True)
                     named_names = ", ".join(courts[court]["name"] for court in (outside, inside))
                     searched_names = ", ".join(courts[court]["name"] for court in ("scotus", inside, "alnd"))
                     filter_lines = (
@@ -106,10 +191,19 @@ class TurnProvenance(unittest.TestCase):
                 self.assertEqual(json.dumps(reply["out_of_corpus_objects"]), json.dumps(entries))
                 reply_objects = reply["objects"]
                 assert isinstance(reply_objects, list)
+                self.assertEqual([entry["searched"] for entry in reply_objects], [True] * cap + [False, False])
                 self.assertEqual(
                     [entry["out_of_corpus"] for entry in reply_objects],
-                    [False, True, True, True, False, True],
+                    [False, True, True, True, False, True, False, False],
                 )
+                for entry in reply_objects[cap:]:
+                    self.assertEqual((entry["leg"], entry["fields"], entry["hits"], entry["seats"]), (None, [], {}, 0))
+                legs = reply["legs"]
+                assert isinstance(legs, dict)
+                self.assertEqual(legs["objects"], {
+                    "store": "opensearch", "limit": object_leg.limit, "returned": object_leg.returned,
+                    "searches": object_leg.searches, "cap": cap, "past_cap": 1,
+                })
                 self.assertEqual(prompt, PromptProvenance(
                     self.lockfiles, "off", filter_lines=filter_lines, out_of_corpus_objects=(
                         OutOfCorpusObject(2, "case_cite", resolved, True),
@@ -117,6 +211,7 @@ class TurnProvenance(unittest.TestCase):
                         OutOfCorpusObject(4, "case_cite", resolved, False),
                         OutOfCorpusObject(6, "docket", resolved, False),
                     ), out_of_corpus_courts=expected_courts,
+                    unsearched_objects=(ObjectReference(7, "docket"), ObjectReference(8, "docket")),
                 ))
 
     def test_status_line_facts_agree_with_the_recorded_turns_prompt_provenance(self) -> None:
@@ -156,6 +251,7 @@ class TurnProvenance(unittest.TestCase):
         matched = SearchResult(_MATCHED, (replace(_SELECTED, court=inside_id),))
         object_leg = ObjectLegResult(
             {matched_index: (matched,)}, None, 1, 1, 1, {matched_index: matched_index},
+            cap=1, past_cap=(), past_cap_legs=0,
         )
         hits = tuple(
             replace(
@@ -192,6 +288,7 @@ class TurnProvenance(unittest.TestCase):
             fallback=prompt.plan_mode == "fallback",
             passage_count=len(fixture["hits"]),
             budget_emptied=False,
+            overflow=OverflowCounts(searched=1),
         ))
         for value in (*named_courts, *lockfiles):
             self.assertNotIn(value, repr(facts))
@@ -214,9 +311,10 @@ class TurnProvenance(unittest.TestCase):
             with self.subTest(removed=removed):
                 reply = reply_body(
                     generation, FusionResult((), {}), self.final_set, config=config,
-                    legs={}, objects=(), object_leg=ObjectLegResult({}, None, 3, 0, 0, {}), stated_scope=None,
+                    legs={}, objects=(), stated_scope=None,
+                    object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=config["exact_object_cap"], past_cap=(), past_cap_legs=0),
                     retrieval_config_hash="fixture-config-hash", timings=stages, plan_outcome=None, route=None,
-                    sub_queries=(), exemption=None, history_counts=counts,
+                    sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=counts,
                     every_instance=every_instance,
                 )
                 provenance, timing_ms = reply["provenance"], reply["timings_ms"]
@@ -226,6 +324,59 @@ class TurnProvenance(unittest.TestCase):
                 self.assertEqual(provenance["support"]["question"], {
                     "kind": "law", "decided_by": "default", "every_instance": every_instance,
                 })
+
+    def test_scope_input_and_rule_fact_are_recorded_even_without_dropped_hits(self) -> None:
+        config = effective_config(reranker=False)
+        assert isinstance(config, dict)
+        outside = "ca1"
+        message = self.fixture["courts"][outside]["name"]
+        named = self.court_file.match(message, ())
+        stated_scope = self.court_file.resolve(named, self.lockfiles)
+        self.assertIsNotNone(stated_scope)
+        object_leg = ObjectLegResult({}, None, 3, 0, 0, {}, cap=config["exact_object_cap"], past_cap=(), past_cap_legs=0)
+        selected = replace(self.final_set, counts={**self.final_set.counts, "object_seats": {}, "scope_dropped": 0})
+        unsupported = replace(selected, hits=(), support_level="none")
+        for final_set, rule_applied, dropped in (
+            (selected, False, 0),
+            (emptied_by_scope(selected), True, len(selected.hits)),
+            (emptied_by_scope(unsupported), True, 0),
+        ):
+            with self.subTest(rule_applied=rule_applied, dropped=dropped):
+                reply = retrieval_provenance(
+                    config=config, collection="fixture-caselaw", legs={}, fusion=FusionResult((), {}),
+                    objects=(), object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
+                    plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=rule_applied,
+                    history_counts=HistoryCounts(0, 0), every_instance=False,
+                )
+                filters, support, final_detail = reply["filters"], reply["support"], reply["final_set"]
+                assert isinstance(filters, dict) and isinstance(support, dict) and isinstance(final_detail, dict)
+                self.assertIs(filters["user_stated_scope"]["names_installed"], False)
+                self.assertIs(support["out_of_corpus_scope"], rule_applied)
+                self.assertEqual(final_detail["scope_dropped"], dropped)
+                if rule_applied:
+                    facts = status_line_facts(
+                        lockfiles=self.lockfiles, plan_outcome=None, objects=(), object_leg=object_leg,
+                        stated_scope=stated_scope, final_set=final_set, court_file=self.court_file,
+                    )
+                    self.assertEqual(facts.passage_count, 0)
+                    self.assertFalse(facts.budget_emptied)
+
+    def test_frozen_reply_records_the_scope_but_never_applies_the_rule(self) -> None:
+        config = effective_config(reranker=False)
+        assert isinstance(config, dict)
+        message = self.fixture["courts"]["ca1"]["name"]
+        named = self.court_file.match(message, ())
+        stated_scope = self.court_file.resolve(named, self.lockfiles)
+        self.assertIsNotNone(stated_scope)
+        reply = frozen_reply_body(
+            self.final_set, lockfiles=self.lockfiles, config=config, stated_scope=stated_scope, timings_ms={},
+            history_counts=HistoryCounts(0, 0), every_instance=False,
+        )
+        provenance = reply["provenance"]
+        assert isinstance(provenance, dict)
+        self.assertIs(provenance["filters"]["user_stated_scope"]["names_installed"], False)
+        self.assertIs(provenance["support"]["out_of_corpus_scope"], False)
+        self.assertEqual(reply["final_set"], [hit.to_wire() for hit in self.final_set.hits])
 
     def test_servable_spans_change_only_retrieval_and_count_overlap_once(self) -> None:
         stages = TurnTimings(
@@ -250,7 +401,7 @@ class TurnProvenance(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertEqual(prompt_provenance(
                     lockfiles=self.lockfiles, plan_outcome=outcome, objects=(),
-                    object_leg=ObjectLegResult({}, None, 3, 0, 0, {}),
+                    object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
                     stated_scope=None, final_set=self.final_set, court_file=self.court_file,
                     searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
                 ), PromptProvenance(self.lockfiles, mode))

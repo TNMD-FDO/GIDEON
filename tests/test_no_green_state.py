@@ -35,7 +35,7 @@ COVERAGE_SOURCE = Path("gideon/host/corpus/coverage.py")
 ROOTS = [Path("gideon/turn"), Path("compose/open-webui/functions"), COVERAGE_SOURCE]
 # Words read from the record's case captions and matched against a party, never written into a turn.
 VOCABULARY_SOURCE = Path("gideon/turn/partynames.py")
-VOCABULARY_EXCLUSIONS = frozenset({"GIVEN_NAMES", "ORGANIZATION_FIRST"})
+VOCABULARY_EXCLUSIONS = frozenset({"GIVEN_NAMES", "ORGANIZATION_FIRST", "COMPANY_PHRASES"})
 
 
 def _excluded_vocabulary_constants(case: unittest.TestCase, tree: ast.Module) -> set[ast.expr]:

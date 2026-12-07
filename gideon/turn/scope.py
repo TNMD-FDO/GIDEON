@@ -8,7 +8,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 
 COURT_FILE_FORMAT: Final = 2
 # The court-map vocabulary and the API's court-id shape, across the import boundary.
@@ -82,6 +82,11 @@ _STATE_ABBREVIATIONS: Final = {
 }
 # The full names, casefolded, that a caption's government party may be.
 STATE_NAMES: Final = frozenset(_STATE_ABBREVIATIONS)
+_BARE_SUPREME_COURT: Final = "supreme court"
+_STATE_NAMES_PATTERN = "|".join(map(re.escape, sorted(STATE_NAMES)))
+_STATE_QUALIFIER_BEFORE = re.compile(rf"\b(?:{_STATE_NAMES_PATTERN}|state)(?:['’]s|(?<=s)['’])? \Z")
+_STATE_QUALIFIER_AFTER = re.compile(rf" of (?:{_STATE_NAMES_PATTERN}|the state of)\b")
+_STATE_QUALIFIER_WIDTH = max(map(len, STATE_NAMES)) + len("'s ")
 _DISTRICT_NAMES: Final = {
     "c.d.": "central district", "d.": "district", "e.d.": "eastern district",
     "m.d.": "middle district", "n.d.": "northern district", "s.d.": "southern district",
@@ -132,11 +137,12 @@ class NamedCourt:
 
 @dataclass(frozen=True, slots=True)
 class StatedScope:
-    """The named courts, their sorted filter, and the sorted named ids outside the corpus."""
+    """The named courts, their filter, and how they relate to the pinned corpus."""
 
     named: tuple[NamedCourt, ...] = field(repr=False)
     courts: tuple[str, ...]
     out_of_corpus: tuple[str, ...]
+    names_installed: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +167,11 @@ class _Lockfile:
     case_law_date: str
 
 
-type _Form = tuple[re.Pattern[str], str | None]
+@dataclass(frozen=True, slots=True)
+class _Form:
+    pattern: re.Pattern[str]
+    court: str | None = None
+    supreme: Literal["explicit", "bare"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,34 +230,51 @@ class CourtFile:
     def match(self, message: str, objects: Sequence[_ExactSpan]) -> tuple[NamedCourt, ...]:
         """Read named courts in message order using the exact objects in extraction order."""
 
+        named, _ = self.read_names(message, objects)
+        return named
+
+    def supreme_court_named(self, message: str, objects: Sequence[_ExactSpan]) -> bool:
+        """Read whether the message names the U.S. Supreme Court outside citations and exact objects."""
+
+        _, supreme_court_named = self.read_names(message, objects)
+        return supreme_court_named
+
+    def read_names(self, message: str, objects: Sequence[_ExactSpan]) -> tuple[tuple[NamedCourt, ...], bool]:
+        """Read the named courts and whether the Supreme Court was named, in one pass over the message."""
+
         source, offsets = _normalize_message(message)
         spans = [(obj.start, obj.end) for obj in objects]
         parentheticals = _citation_parentheticals(message, objects)
-        candidates: list[tuple[int, int, str | None]] = []
-        for start, end, court in _matching_forms(source, self._forms):
+        candidates: list[tuple[int, int, _Form]] = []
+        for start, end, form in _matching_forms(source, self._forms):
             original_start, original_end = offsets[start], offsets[end - 1] + 1
             parenthesis = bisect_right(parentheticals, original_start, key=lambda span: span[0])
             if (
                 not _overlaps(spans, original_start, original_end)
                 and (parenthesis == 0 or parentheticals[parenthesis - 1][1] < original_end)
             ):
-                candidates.append((start, end, court))
+                candidates.append((start, end, form))
 
         occupied = bytearray(len(source))
         selected: list[NamedCourt] = []
-        for start, end, court in sorted(candidates, key=lambda item: (item[0] - item[1], item[0])):
+        supreme_court_named = False
+        for start, end, form in sorted(candidates, key=lambda item: (item[0] - item[1], item[0])):
             if any(occupied[start:end]):
                 continue
             occupied[start:end] = b"\1" * (end - start)
-            if court is not None:
-                selected.append(NamedCourt(court, offsets[start], offsets[end - 1] + 1))
+            if form.court is not None:
+                selected.append(NamedCourt(form.court, offsets[start], offsets[end - 1] + 1))
+            elif form.supreme == "explicit" or (form.supreme == "bare" and not _state_qualified(source, start, end)):
+                supreme_court_named = True
 
         first: dict[str, NamedCourt] = {}
         for named in sorted(selected, key=lambda item: item.start):
             first.setdefault(named.court, named)
-        return tuple(first.values())
+        return tuple(first.values()), supreme_court_named
 
-    def resolve(self, named: tuple[NamedCourt, ...], lockfiles: Iterable[str]) -> StatedScope | None:
+    def resolve(
+        self, named: tuple[NamedCourt, ...], lockfiles: Iterable[str], *, supreme_court_named: bool = False,
+    ) -> StatedScope | None:
         """Widen named courts and check their ids against the pinned lockfiles' union."""
 
         if not named:
@@ -266,7 +293,10 @@ class CourtFile:
             or (court.level == "district" and court.circuit in circuits)
             or (court.level in ("state_supreme", "state_appellate") and court.state in states)
         }
-        return StatedScope(named, tuple(sorted(courts)), tuple(sorted(named_ids - installed)))
+        names_installed = bool(named_ids & installed) or (
+            supreme_court_named and any(self._courts[court_id].level == "scotus" for court_id in installed)
+        )
+        return StatedScope(named, tuple(sorted(courts)), tuple(sorted(named_ids - installed)), names_installed)
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -436,7 +466,9 @@ def _citation_form(court: _Court) -> str:
 def _court_forms(court: _Court) -> Iterable[str]:
     name = " ".join(court.name.casefold().split())
     builder = _SCOPING_BUILDERS.get(court.level)
-    if builder is None:
+    if court.level == "scotus":
+        yield from dict.fromkeys((name, "united states supreme court", "u.s. supreme court", "scotus", _BARE_SUPREME_COURT))
+    elif builder is None:
         yield name
     else:
         yield from (form for form in dict.fromkeys((name, *builder(name))) if form not in _STATE_ABBREVIATIONS)
@@ -476,13 +508,16 @@ def _build_forms(courts: dict[str, _Court]) -> dict[str, tuple[_Form, ...]]:
     kept: dict[str, _Form] = {}
     for group in forms.values():
         for form, pattern, court_id in group:
-            if courts[court_id].level not in _SCOPING_BUILDERS:
-                kept.setdefault(form, (pattern, None))
+            level = courts[court_id].level
+            if level == "scotus":
+                kept[form] = _Form(pattern, supreme="bare" if form == _BARE_SUPREME_COURT else "explicit")
+            elif level not in _SCOPING_BUILDERS:
+                kept.setdefault(form, _Form(pattern))
             elif not any(
                 other_id != court_id and (pattern.fullmatch(other) or other_pattern.fullmatch(form))
                 for other, other_pattern, other_id in group
             ):
-                kept.setdefault(form, (pattern, court_id))
+                kept.setdefault(form, _Form(pattern, court_id))
 
     indexed: dict[str, list[_Form]] = defaultdict(list)
     for form, entry in kept.items():
@@ -492,19 +527,24 @@ def _build_forms(courts: dict[str, _Court]) -> dict[str, tuple[_Form, ...]]:
     return {prefix: tuple(entries) for prefix, entries in indexed.items()}
 
 
-def _matching_forms(source: str, forms: dict[str, tuple[_Form, ...]]) -> Iterable[tuple[int, int, str | None]]:
+def _matching_forms(source: str, forms: dict[str, tuple[_Form, ...]]) -> Iterable[tuple[int, int, _Form]]:
     for token in _FORM_STARTS.finditer(source):
         start = token.start()
         prefix = token[0]
         # A packed abbreviation can start with a shorter key than its typed token.
         for length in range(1, len(prefix) + 1):
-            for pattern, court in forms.get(prefix[:length], ()):
-                if (match := pattern.match(source, start)) is not None:
-                    yield start, match.end(), court
+            for form in forms.get(prefix[:length], ()):
+                if (match := form.pattern.match(source, start)) is not None:
+                    yield start, match.end(), form
 
 
 def _overlaps(spans: Sequence[tuple[int, int]], start: int, end: int) -> bool:
     return any(span_start < end and start < span_end for span_start, span_end in spans)
+
+
+def _state_qualified(source: str, start: int, end: int) -> bool:
+    before = max(0, start - _STATE_QUALIFIER_WIDTH)
+    return bool(_STATE_QUALIFIER_BEFORE.search(source, before, start) or _STATE_QUALIFIER_AFTER.match(source, end))
 
 
 def _normalize_message(message: str) -> tuple[str, list[int]]:

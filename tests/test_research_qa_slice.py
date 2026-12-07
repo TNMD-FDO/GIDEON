@@ -247,6 +247,8 @@ class ResearchQAHost(FakeHost):
             answer = notice.abstention_notice(SEARCHED_CORPUS, ())
         elif end == "unverified":
             answer = notice.NOTHING_SURVIVES_NOTICE
+        elif end == "tripped":
+            parts = ({"kind": "refusal", "text": "Fictitious refusal."}, *parts)
         frames = (
             *(passage_frame(
                 number, chunk_id, fused[chunk_id], PASSAGE,

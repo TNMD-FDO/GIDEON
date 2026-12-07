@@ -1,6 +1,8 @@
 """Independent invariants that keep judge scores out of the evaluation gate."""
 
 import ast
+import json
+import os
 import tempfile
 import unittest
 from collections.abc import Mapping
@@ -9,7 +11,10 @@ from pathlib import Path
 from types import ModuleType
 from typing import cast
 
+import test_evaluation_cross_judge as cross_judge_fixture
+import test_evaluation_cross_judge_command as cross_judge_cli_fixture
 import test_golddrop_slice
+from test_engine_verify import completed
 from test_evaluation_assessments import FIXTURE_MODEL, FIXTURE_PROMPT
 from test_evaluation_run import fixture_judge_retry
 from test_guardrails_slice import _DECLINE, SAMPLE_IDS, JudgingDoorHost, _fixture_turns
@@ -36,8 +41,9 @@ from test_research_qa_slice import (
 )
 
 from gideon import guardrail
-from gideon.evaluation import command, judge, smoke_slice
+from gideon.evaluation import command, cross_judge, judge, kept_answers, smoke_slice
 from gideon.evaluation.assessments import Assessments
+from gideon.evaluation.conditions import EngineConditions
 from gideon.evaluation.evalset import (
     SET_ROOT,
     SHAPE_REGISTRY,
@@ -55,7 +61,7 @@ from gideon.evaluation.slices import (
     CallSurface,
 )
 from gideon.evaluation.turns import classify
-from gideon.host import courts
+from gideon.host import courts, report
 from gideon.host.sysio import Host, PathLike
 from tools.exportboundary import absent_from_export
 
@@ -317,7 +323,7 @@ def _metric_offenders(value: object) -> tuple[str, ...]:
 
 
 class Invariance(unittest.TestCase):
-    """Every registered runner keeps judge-derived variation inside judge."""
+    """Judge-derived figures do not decide evaluation verdicts."""
 
     def test_smoke_sums_gated_cases_independently_of_planted_judge_fields(self) -> None:
         control = CaseResult("fictitious-control", 1, "pass", {"role": "control", "stream": "clean"})
@@ -342,6 +348,45 @@ class Invariance(unittest.TestCase):
                     baseline = outcome
                 else:
                     self.assertEqual(outcome, baseline)
+
+    def test_cross_judge_verdict_changes_with_completeness_and_holds_when_every_score_changes(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        checkout = directory / "checkout"
+        checkout.mkdir()
+        path = directory / "kept.jsonl"
+        header = kept_answers.KeptHeader(
+            kept_answers.FORMAT, cross_judge_fixture.RUN, cross_judge.SLICE, cross_judge_fixture.PROMPT,
+            "0.0.0-fictional", "example/fictional-answering-generator", "a1" * 20,
+        )
+
+        for complete, expected in ((True, (0, ["verdict pass"])), (False, (1, ["verdict FAIL"]))):
+            readings = []
+            for source_score, cross_score in ((0, 3), (3, 0)):
+                with self.subTest(complete=complete, source_score=source_score, cross_score=cross_score):
+                    answers = tuple(cross_judge_fixture._answer(case, 1, source_score) for case in (941, 942))
+                    path.unlink(missing_ok=True)
+                    pin = kept_answers.write(path, header, answers)
+                    host = cross_judge_cli_fixture.EngineHost()
+                    host.source_reply = completed(
+                        cross_judge_cli_fixture.READER, stdout=json.dumps(cross_judge_fixture.source_document(answers, pin)) + "\n",
+                    )
+                    host.replies.append(cross_judge_cli_fixture._reply(cross_score))
+                    if complete:
+                        host.replies.append(cross_judge_cli_fixture._reply(cross_score))
+                    else:
+                        host.replies.append(completed(cross_judge_cli_fixture.REQUEST, returncode=17))
+
+                    code, stdout, stderr = cross_judge_cli_fixture.invoke_cli(
+                        host, checkout, path, ("--judge", host.pin.repo),
+                        conditions=lambda _start, _end: EngineConditions(1, 0, ""),
+                    )
+
+                    self.assertEqual(stderr, "")
+                    self.assertEqual((code, [line for line in stdout.splitlines() if line.startswith("verdict ")]), expected)
+                    self.assertIn("record: ok", stdout)
+                    readings.append(next(line for line in stdout.splitlines() if line.startswith("mean signed difference")))
+            self.assertNotEqual(*readings)
 
     def test_judgments_verdict_holds_when_each_ranking_figure_changes(self) -> None:
         """Both lists are covered and held, so their verdicts are equal whatever the figures."""

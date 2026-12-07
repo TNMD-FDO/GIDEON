@@ -1,0 +1,336 @@
+"""Compare synthesis grades under cross-judge@1.
+
+Pair completed gradings by case and repeat. Count grading failures separately
+for each judge and for both judges. For pairs with two scores, take the
+answering judge's score minus the cross-judge's score to count agreements and
+directions and compute the mean signed difference. Table rows are the
+answering judge's grades and columns are the cross-judge's grades.
+"""
+
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Final, TypeGuard, cast
+from uuid import UUID
+
+from gideon import __version__
+from gideon.evaluation import conditions, judge, kept_answers, record
+from gideon.evaluation.panel_record import RunGrading
+from gideon.evaluation.rankmetrics2 import render_figure
+from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
+from gideon.host.report import Problem
+from gideon.host.staging import DIGEST_PATTERN
+from gideon.host.sysio import Host, PathLike
+from gideon.host.worker import bind
+
+# exempt: identifiers for this reading and its source slice.
+DEFINITION_ID: Final = "cross-judge@1"
+KIND: Final = "cross-judge"
+OVERRIDE_KEY: Final = "cross_judge"
+SLICE: Final = "research-qa-synthesis"
+
+_SOURCE_SQL: Final = f"""WITH selected_run AS (
+    SELECT run_id, slice, kind, stack, partial, eval_set_version, set_digest, generation_id,
+           corpus_lockfile, repeats, started_at, kept_lines, kept_sha256
+    FROM public.eval_runs
+    WHERE run_id = :'source_run'::uuid
+    ORDER BY started_at DESC
+    LIMIT 1
+)
+SELECT row_to_json(document) FROM (
+    SELECT run.*,
+           COALESCE((
+               SELECT json_agg(json_build_object(
+                   'case_id', result.case_id, 'repeat', result.repeat,
+                   'prompt', result.judge ->> 'prompt', 'score', result.judge -> 'score',
+                   'failed', result.judge ? 'failed'
+               ) ORDER BY result.case_id, result.repeat)
+               FROM public.eval_results AS result
+               WHERE result.run_id = run.run_id AND result.run_started_at = run.started_at
+                 AND result.judge IS NOT NULL
+           ), '[]'::json) AS gradings,
+           (SELECT count(*) FROM public.eval_runs AS comparison
+            WHERE comparison.kind = '{KIND}'
+              AND comparison.overrides -> '{OVERRIDE_KEY}' ->> 'source_run' = run.run_id::text) AS cross_judge_count
+    FROM selected_run AS run
+) AS document;"""
+_SOURCE_LABEL: Final = "cross-judge source run"
+_FILE_FIX: Final = "Use the original kept file for the selected source run, then retry."
+_RUN_FIX: Final = f"Use the id of a complete recorded {SLICE} source run, then retry."
+_PROPERTIES = cast(Mapping[str, Mapping[str, object]], judge.VERDICT_SCHEMA["properties"])
+_SCORES: Final = tuple(cast(Sequence[int], _PROPERTIES["score"]["enum"]))
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRun:
+    """The recorded identity, kept pin, and grading facts for the source run."""
+
+    run_id: str
+    slice: str | None
+    kind: str
+    stack: str
+    partial: bool
+    eval_set_version: str
+    set_digest: str
+    generation_id: str | None
+    corpus_lockfile: str | None
+    repeats: int
+    started_at: datetime
+    kept_pin: kept_answers.KeptPin | None
+    gradings: tuple[RunGrading, ...]
+    cross_judge_count: int
+
+
+def _text(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value.strip()) and not any(character in value for character in "\r\n\x00")
+
+
+def _digest(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and DIGEST_PATTERN.fullmatch(value) is not None
+
+
+def _timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        instant = datetime.fromisoformat(value)
+        return instant.astimezone(UTC) if instant.utcoffset() is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _score(document: Mapping[str, object]) -> int | None:
+    value = document.get("score")
+    return value if type(value) is int and value in _SCORES else None
+
+
+def _decode_grading(row: object) -> RunGrading | None:
+    if not isinstance(row, dict) or row.keys() != {"case_id", "repeat", "prompt", "score", "failed"}:
+        return None
+    case_id, repeat, prompt = row["case_id"], row["repeat"], row["prompt"]
+    if not _text(case_id) or type(repeat) is not int or repeat < 1 or not _text(prompt):
+        return None
+    if row["failed"] is True and row["score"] is None:
+        return RunGrading(case_id, repeat, prompt, None)
+    score = _score(row)
+    if row["failed"] is False and score is not None:
+        return RunGrading(case_id, repeat, prompt, score)
+    return None
+
+
+def _decode_source_run(row: dict[str, object]) -> SourceRun | None:
+    if row.keys() != {
+        "run_id", "slice", "kind", "stack", "partial", "eval_set_version", "set_digest", "generation_id",
+        "corpus_lockfile", "repeats", "started_at", "kept_lines", "kept_sha256", "gradings", "cross_judge_count",
+    }:
+        return None
+    run_id, slice_name, kind, stack = row["run_id"], row["slice"], row["kind"], row["stack"]
+    partial, version, digest = row["partial"], row["eval_set_version"], row["set_digest"]
+    generation, corpus, repeats = row["generation_id"], row["corpus_lockfile"], row["repeats"]
+    started, raw_gradings, count = _timestamp(row["started_at"]), row["gradings"], row["cross_judge_count"]
+    if (
+        not _text(run_id) or (slice_name is not None and not _text(slice_name))
+        or not _text(kind) or not isinstance(stack, str) or stack not in (PRODUCTION_STACK, CI_STACK)
+        or type(partial) is not bool or not _text(version) or not _digest(digest)
+        or (generation is not None and not _text(generation)) or (corpus is not None and not _text(corpus))
+        or type(repeats) is not int or repeats < 1 or started is None or not isinstance(raw_gradings, list)
+        or type(count) is not int or count < 0
+    ):
+        return None
+    kept_pin = None
+    lines, sha256 = row["kept_lines"], row["kept_sha256"]
+    if lines is not None or sha256 is not None:
+        if type(lines) is not int or lines < 1 or not _digest(sha256):
+            return None
+        kept_pin = kept_answers.KeptPin(lines, sha256)
+
+    gradings: dict[tuple[str, int], RunGrading] = {}
+    for raw in raw_gradings:
+        grading = _decode_grading(raw)
+        if grading is None or (grading.case_id, grading.repeat) in gradings:
+            return None
+        gradings[grading.case_id, grading.repeat] = grading
+    return SourceRun(
+        run_id, slice_name, kind, stack, partial, version, digest, generation, corpus, repeats,
+        started, kept_pin, tuple(gradings.values()), count,
+    )
+
+
+def read_source_run(host: Host, rendered_dir: PathLike, run_id: str) -> SourceRun | Problem | None:
+    """Read one source run and its grading facts through the metrics role."""
+
+    try:
+        key = str(UUID(run_id))
+    except (AttributeError, TypeError, ValueError):
+        return Problem("the source run id is not a UUID", "Use a kept file whose header names a valid source-run UUID, then retry.")
+    rows = record.read_json_rows(
+        host, rendered_dir, f"{bind('source_run', key)}\n{_SOURCE_SQL}\n", label=_SOURCE_LABEL, parse=_decode_source_run,
+    )
+    if isinstance(rows, Problem):
+        return rows
+    if not rows:
+        return None
+    if len(rows) != 1 or rows[0].run_id != key:
+        return Problem(f"{_SOURCE_LABEL} row is invalid", record.reader_logs_fix(rendered_dir))
+    return rows[0]
+
+
+def hold_source_run(
+    run: SourceRun | None, header: kept_answers.KeptHeader, answers: Iterable[kept_answers.KeptAnswer],
+    pin: kept_answers.KeptPin, *, rehearsal: bool,
+) -> Problem | None:
+    """Hold the source run's identity, pin, and grading facts against the kept file."""
+
+    if run is None:
+        return None if rehearsal else Problem(
+            "the source run is unrecorded", "Use a recorded source run or add --rehearsal, then retry.",
+        )
+    if run.slice != header.slice:
+        return Problem("the recorded source run names a different slice", _RUN_FIX)
+    if run.kind == KIND:
+        return Problem("a cross-judge run cannot be used as the source", _RUN_FIX)
+    if run.partial:
+        return Problem("the recorded source run is partial", _RUN_FIX)
+    if run.kept_pin is None and not rehearsal:
+        return Problem("the source run has no recorded kept pin", "Use a source run with a kept pin or add --rehearsal, then retry.")
+    if run.kept_pin is not None and run.kept_pin != pin:
+        return Problem("the kept file does not match the recorded pin", _FILE_FIX)
+
+    kept = {(answer.case_id, answer.repeat): answer.judge for answer in answers}
+    recorded = {(grading.case_id, grading.repeat): grading for grading in run.gradings}
+    if kept.keys() != recorded.keys():
+        return Problem("the kept graded case set differs from the recorded run", _FILE_FIX)
+    if any(kept[key]["prompt"] != grade.prompt or _score(kept[key]) != grade.score for key, grade in recorded.items()):
+        return Problem("the kept grading prompts or scores differ from the recorded run", _FILE_FIX)
+    return None
+
+
+def build_overrides(
+    source_run: str, header: kept_answers.KeptHeader, pin: kept_answers.KeptPin,
+    judge_pin: tuple[str, str], retry_seed: int,
+) -> dict[str, object]:
+    """Describe the inputs to a recorded cross-judge run."""
+
+    repository, revision = judge_pin
+    return {OVERRIDE_KEY: {
+        "definition": DEFINITION_ID,
+        "source_run": source_run,
+        "kept": {"lines": pin.lines, "sha256": pin.sha256},
+        "judge_prompt": header.judge_prompt,
+        "judge": {"repo": repository, "revision": revision},
+        "generator": {"repo": header.generator_repo, "revision": header.generator_revision},
+        "retry_seed": retry_seed,
+    }}
+
+
+def build_run_row(
+    source: SourceRun, *, run_id: str, started_at: datetime, finished_at: datetime, hardware_profile: str,
+    git: tuple[str | None, bool | None], overrides: Mapping[str, object], forced: bool, partial: bool, complete: bool,
+    engine_conditions: conditions.EngineConditions,
+) -> record.RunRow:
+    """Carry the source's evaluation identity and the cross-judge's run facts."""
+
+    git_sha, git_dirty = git
+    return record.RunRow(
+        run_id=run_id, started_at=started_at, finished_at=finished_at, product_version=__version__,
+        corpus_lockfile=source.corpus_lockfile, eval_set_version=source.eval_set_version, hardware_profile=hardware_profile,
+        stack=source.stack, generation_id=source.generation_id, kind=KIND, slice=source.slice, overrides=overrides,
+        repeats=source.repeats, git_sha=git_sha, git_dirty=git_dirty, set_digest=source.set_digest,
+        verdict="pass" if complete and not partial else "fail", forced=forced, partial=partial, decision=None,
+        engine_in_flight_max=engine_conditions.in_flight_max, engine_preemptions=engine_conditions.preemptions,
+    )
+
+
+def build_result_rows(
+    run: record.RunRow, answers: Iterable[kept_answers.KeptAnswer], gradings: Mapping[tuple[str, int], judge.Grading],
+) -> tuple[record.ResultRow, ...]:
+    """Build a result row for each completed attempt."""
+
+    rows: list[record.ResultRow] = []
+    for answer in answers:
+        grading = gradings.get((answer.case_id, answer.repeat))
+        if grading is None:
+            continue
+        if grading.failure is not None:
+            # Failure diagnostics can quote an invalid field from the engine reply.
+            grading = replace(grading, failure=judge.Failure(grading.failure.code, "the judge returned no valid verdict"))
+        rows.append(record.ResultRow(
+            run_id=run.run_id, run_started_at=run.started_at, case_id=answer.case_id, repeat=answer.repeat,
+            verdict="pass" if grading.verdict is not None else "fail", metrics={}, judge=judge.render_judge(grading),
+            provenance_ref=answer.message_id, latency_ms=None,
+        ))
+    return tuple(rows)
+
+
+@dataclass(frozen=True, slots=True)
+class Reading:
+    """Counts and figures over the two judges' grades."""
+
+    paired: int
+    source_failed_only: int
+    cross_failed_only: int
+    both_failed: int
+    agree: int
+    higher: int
+    lower: int
+    mean_difference: float | None
+    grade_table: tuple[tuple[int, ...], ...]
+
+
+def compare_grades(
+    answers: Iterable[kept_answers.KeptAnswer], gradings: Mapping[tuple[str, int], judge.Grading],
+) -> Reading:
+    """Compare kept answers with completed cross-gradings keyed by case and repeat."""
+
+    source_failed_only = cross_failed_only = both_failed = 0
+    agree = higher = lower = difference_sum = 0
+    counts: Counter[tuple[int, int]] = Counter()
+    for answer in answers:
+        grading = gradings.get((answer.case_id, answer.repeat))
+        if grading is None:
+            continue
+        source = _score(answer.judge)
+        cross = None if grading.verdict is None else _score(grading.verdict.document)
+        if source is None and cross is None:
+            both_failed += 1
+        elif source is None:
+            source_failed_only += 1
+        elif cross is None:
+            cross_failed_only += 1
+        else:
+            counts[source, cross] += 1
+            difference = source - cross
+            difference_sum += difference
+            agree += difference == 0
+            higher += difference > 0
+            lower += difference < 0
+
+    paired = agree + higher + lower
+    return Reading(
+        paired=paired,
+        source_failed_only=source_failed_only,
+        cross_failed_only=cross_failed_only,
+        both_failed=both_failed,
+        agree=agree,
+        higher=higher,
+        lower=lower,
+        mean_difference=difference_sum / paired if paired else None,
+        grade_table=tuple(tuple(counts[source, cross] for cross in _SCORES) for source in _SCORES),
+    )
+
+
+def lines(reading: Reading) -> tuple[str, ...]:
+    """Render the definition, counts, mean, and grade table."""
+
+    return (
+        DEFINITION_ID,
+        f"paired {reading.paired}",
+        f"grading failures (answering judge only {reading.source_failed_only}, "
+        f"cross-judge only {reading.cross_failed_only}, both {reading.both_failed})",
+        f"answering judge agreed {reading.agree}, graded higher {reading.higher}, graded lower {reading.lower}",
+        f"mean signed difference (answering judge minus cross-judge) {render_figure(reading.mean_difference)}",
+        "grade table (answering judge rows, cross-judge columns)",
+        "grade | " + " | ".join(map(str, _SCORES)),
+        *(f"{grade} | " + " | ".join(map(str, row)) for grade, row in zip(_SCORES, reading.grade_table, strict=True)),
+    )

@@ -107,6 +107,8 @@ class TurnLog(unittest.TestCase):
             "plan_mode": planned.mode, "route": planned.intent, "plan": plan_provenance(planned),
             "sub_queries": [{"source": "plan", "index": index} for index, _ in enumerate(planned.sub_queries, start=1)],
             "legs": {"dense_1": {"returned": 2}},
+            "final_set": {"scope_dropped": 0},
+            "support": {"out_of_corpus_scope": False},
         }
         objects = [
             {"index": 0, "type": "reporter", "resolved": "fixture-court", "hits": 2, "text": SENTINEL},
@@ -590,13 +592,15 @@ class TurnLog(unittest.TestCase):
                 self.assertIsNone(row["misses"])
 
     def test_abstention_miss_writes_only_unit_interval_scores_and_bounded_ids(self) -> None:
-        ids = ("fixture-chunk-z", "fixture-chunk-a")
+        chunks = ("fixture-chunk-z", "fixture-chunk-a")
+        courts = ("fixture-court-z", "fixture-court-a")
+        too_long = "x" * 129
         cases = (
-            (turnlog.AbstentionMiss(0.75, 0.25, ids), 0.75, 0.25, ids),
-            (turnlog.AbstentionMiss(1.1, -0.1, (ids[0], SENTINEL, ids[1])), None, None, ids),
-            (turnlog.AbstentionMiss(0.0, None, ()), 0.0, None, ()),
+            (turnlog.AbstentionMiss(0.75, 0.25, chunks), 0.75, 0.25, chunks, ()),
+            (turnlog.AbstentionMiss(1.1, -0.1, (*chunks, SENTINEL), (*courts, SENTINEL, too_long)), None, None, chunks, courts),
+            (turnlog.AbstentionMiss(0.0, None, (), courts), 0.0, None, (), courts),
         )
-        for miss, floor, best_score, chunk_ids in cases:
+        for miss, floor, best_score, chunk_ids, scope_courts in cases:
             with self.subTest(miss=miss):
                 self.dispatch.reset_mock()
                 self.turn.miss = miss
@@ -606,6 +610,7 @@ class TurnLog(unittest.TestCase):
                 row = dict(zip(columns, values, strict=True))
                 self.assertEqual(json.loads(row["misses"]), [{
                     "kind": "abstention", "floor": floor, "best_score": best_score, "chunk_ids": list(chunk_ids),
+                    "scope_courts": list(scope_courts),
                 }])
                 self.assertNotIn(SENTINEL, repr(self.dispatch.call_args.args))
 

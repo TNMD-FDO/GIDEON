@@ -14,6 +14,7 @@ RetrievalConfig = TypedDict(
         "pool_cap": int,
         "reservations.exact_object": int,
         "reservations.controlling": int,
+        "exact_object_cap": int,
         "rrf.k": int,
         "collapse": Literal["on", "off"],
         "boilerplate_weight": float,
@@ -27,10 +28,12 @@ RetrievalConfig = TypedDict(
         "hierarchy.mode": Literal["weighted", "lexicographic", "off"],
         "hierarchy.weights": Mapping[str, float],
         "final_reserved_controlling": int,
+        "final_reserved_exact_object": int,
         "per_document_cap": int,
         "per_hit_chunks": int,
         "context_budget_tokens": int,
         "abstention.floor": float,
+        "abstention.out_of_corpus_scope": Literal["on", "off"],
         "abstention.thin_below": int,
     },
 )
@@ -43,6 +46,7 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "pool_cap": 300,
     "reservations.exact_object": 20,
     "reservations.controlling": 20,
+    "exact_object_cap": 5,  # E60 caps the distinct exact-object legs searched.
     "rrf.k": 60,
     "collapse": "on",
     "boilerplate_weight": 0.5,
@@ -67,10 +71,12 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
         "matter": 1.0,
     }),
     "final_reserved_controlling": 5,  # E23 corrects the reserved seats.
+    "final_reserved_exact_object": 40,  # E53 bounds the pin seats shared by exact references.
     "per_document_cap": 3,  # E24 corrects the cap.
     "per_hit_chunks": 3,  # E12 governs when neighbour expansion is enabled.
     "context_budget_tokens": 40_000,  # E25 corrects the retrieved-token budget.
     "abstention.floor": 0.5,  # E26 tunes this placeholder; 0 is the off state.
+    "abstention.out_of_corpus_scope": "on",  # E61 reads off against on; on abstains on an out-of-corpus scope.
     "abstention.thin_below": 3,  # exempt: thin support is one or two hits.
 })
 # The largest retrieval depth or hit threshold an override may ask for.
@@ -91,12 +97,12 @@ def _valid_override(key: str, value: object, *, reranker: bool) -> bool:
     match key:
         case (
             "leg_limit" | "pool_cap" | "reservations.exact_object" | "reservations.controlling"
-            | "stage2_depth" | "final_k" | "abstention.thin_below"
+            | "exact_object_cap" | "stage2_depth" | "final_k" | "abstention.thin_below"
         ):
             return type(value) is int and 0 < value <= _HARD_CAP
         case "rrf.k":
             return type(value) is int and value > 0
-        case "collapse":
+        case "collapse" | "abstention.out_of_corpus_scope":
             return isinstance(value, str) and value in ("on", "off")
         case "rerank.stage2":
             return isinstance(value, str) and (value == "off" or (reranker and value == "on"))
@@ -118,7 +124,7 @@ def _valid_override(key: str, value: object, *, reranker: bool) -> bool:
                 isinstance(value, Mapping) and value.keys() == release_weights.keys()
                 and all((type(weight) is int or type(weight) is float) and 0 <= weight <= 1 for weight in value.values())
             )
-        case "final_reserved_controlling" | "per_document_cap":
+        case "final_reserved_controlling" | "final_reserved_exact_object" | "per_document_cap":
             return type(value) is int and 0 <= value <= _HARD_CAP
         case "context_budget_tokens":
             return type(value) is int and 0 < value <= _BUDGET_CEILING

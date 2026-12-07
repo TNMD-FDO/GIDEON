@@ -336,6 +336,18 @@ With `--assessed <file>`, naming the model assessor's assessments file, a second
 
 **Command.** `gideon eval pair --run <id> --against <id> [--assessed <file>]`.
 
+### gideon eval cross-judge --run <id> --kept <file> --judge <repository>
+
+Eval cross-judge grades kept synthesis answers with the running judge using the original questions and references. Serve the judge before running the command as root. The `--judge` repository must match the running model, whose revision must match the pin of the checkout the command runs from, so a judge served from a comparison checkout is graded with `sudo python3 -B -m gideon` from that checkout. A recorded grading requires a judge pin different from the generator pin named in the kept file's header. Give the absolute path to the kept file outside backup roots, the install directory, and every checkout. The command checks the file's line count and SHA-256 against the source run's record.
+
+The command records a separate run with both model pins and reports grade agreement, which judge scored higher, the mean signed difference, and a table of paired grades. The reported grades set no pass threshold. The exit code reflects whether grading and recording completed. Grading follows the quiet window and holds the engine lock. `--force` allows a start outside the quiet window, and the command still checks the deadline around each grading.
+
+Use `--rehearsal` to grade without recording. A rehearsal can use an unrecorded source, a source without a recorded file pin, or the answering model as judge. A recorded pin must match the kept file in either form. Use `--close` after building the panel packet and finishing the gradings. It applies the same file and source checks before removing the file, and an already absent file is a successful close.
+
+**Command.** `gideon eval cross-judge --run <run id> --kept <file> --judge <repository> [--rehearsal] [--force]`.\
+**Close.** `gideon eval cross-judge --close --run <run id> --kept <file> [--rehearsal]`.\
+**Steps.** [docs/runbooks/model-upgrade.md §9](runbooks/model-upgrade.md).
+
 ### gideon eval candidates --out <dir>
 
 Eval candidates produces the material for candidate evaluation questions: it writes the month's thumbs-down turns beside their IDs and buckets as a root-only page and a text-free manifest. A CSA runs it once a month, as root, into an empty directory outside backup sets and checkouts. Read the page with `less` and write candidate questions in your own words.
@@ -345,7 +357,7 @@ Eval candidates produces the material for candidate evaluation questions: it wri
 
 ### gideon proposals
 
-Proposals reads waiting proposals, trigger measurements, feedback counts by model with down ratings counted by reason, guardrail trips, upstream notices, the Legal chat's counts of what users asked for that the corpus lacks, and the build box's challenger pairs. A CSA runs it when reviewing proposals, and the feedback read needs root. The daily tally uses `--record`, while an ordinary report writes nothing and exits 1 only when a section cannot be read.
+Proposals reads waiting proposals, trigger measurements, feedback counts by model with down ratings counted by reason, guardrail trips, upstream notices, the Legal chat's counts of what users asked for that the corpus lacks, and the build box's challenger pairs. Open upstream notices fire on the maintaining office's box and appear as information elsewhere. A CSA runs it when reviewing proposals, and the feedback read needs root. The daily tally uses `--record`, while an ordinary report writes nothing and exits 1 only when a section cannot be read.
 
 **Command.** `gideon proposals [--record]`.\
 **Steps.** [docs/runbooks/release-files.md §7](runbooks/release-files.md); for testing the tally, [docs/runbooks/observability.md §7](runbooks/observability.md).
@@ -412,11 +424,13 @@ This tool operates `gideon-ci`, a separate project with its own stores, frontend
 
 ### The turn harness
 
-The turn harness runs cases through the frontend, General's service with `--service`, the engine with `--unfiltered`, or a browser with `--browser`, printing each case's class. Through the frontend it addresses the General chat, or the Legal chat with `--model legal`, which counts each turn as the several engine calls a Legal answer makes. A developer runs long sets in the quiet window or on weekends. The harness takes the engine lock, and `--beside` runs it beside the lock's holder, which is kept for deliberate overlap; `--stack ci` selects the sibling, and browser mode needs a users-group seat.
+The turn harness runs cases through the frontend, the API with `--service`, the engine with `--unfiltered`, or a browser with `--browser`, printing each case's class. `--model legal` selects Legal through the frontend or the streaming Legal turn through the API, and counts the engine calls a Legal turn can make. A Legal service row reports the class, end, generation attempts, elapsed time, and any leak or failed case check. A developer runs long sets in the quiet window or on weekends. The harness takes the engine lock, and `--beside` runs it beside the lock's holder for deliberate overlap. `--stack ci` selects the sibling, and browser mode needs a users-group seat.
 
 **Command.** `sudo python3 -m tools.turns <cases> [--case <id>] [--stream | --model legal] --out <dir> [--stack ci]`.
 
 `sudo python3 -m tools.turns --service <cases> [--stream] --out <dir> [--stack ci]`.
+
+`sudo python3 -m tools.turns --service --model legal <cases> [--case <id>] --out <dir> [--stack ci]`.
 
 `sudo python3 -m tools.turns --unfiltered <cases> --case <id> --out <dir>`.
 

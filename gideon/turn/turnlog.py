@@ -151,11 +151,12 @@ class AttemptCounters:
 
 @dataclass(frozen=True, slots=True)
 class AbstentionMiss:
-    """The floor and the scored candidates it excluded from an unsupported turn."""
+    """The scored candidates excluded by the floor and the courts that triggered scope abstention."""
 
     floor: float
     best_score: float | None
     chunk_ids: tuple[str, ...]
+    scope_courts: tuple[str, ...] = ()
 
 
 @dataclass(repr=False, slots=True)
@@ -457,6 +458,9 @@ def _misses(
             "best_score": _stage2_score(miss.best_score),
             "chunk_ids": [
                 identifier for chunk_id in miss.chunk_ids if (identifier := guardrail.bounded_id(chunk_id)) is not None
+            ],
+            "scope_courts": [
+                identifier for court_id in miss.scope_courts if (identifier := guardrail.bounded_id(court_id)) is not None
             ],
         }]
 

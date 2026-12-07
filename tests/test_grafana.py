@@ -23,6 +23,16 @@ from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.sysio import Host, PathLike
 
 
+def canned_grafana_connection(status: int, body: object) -> Mock:
+    """Supply one HTTP reply to a real Grafana client."""
+
+    connection = Mock()
+    response = connection.getresponse.return_value
+    response.status = status
+    response.read.return_value = json.dumps(body).encode()
+    return connection
+
+
 class _SecretHost:
     """A dict-backed read seam for the administrator's secret alone."""
 
@@ -143,6 +153,7 @@ class AdministratorAccess(unittest.TestCase):
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
+    failure: ClassVar[tuple[int, bytes] | None] = None
     alert_status: ClassVar[int] = 200
     alert_body: ClassVar[object] = []
     alert_headers: ClassVar[dict[str, str]] = {}
@@ -153,6 +164,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     post_response: ClassVar[dict[str, Any]] = {"status": "success", "duration": "1ms"}
 
     def _reply(self, status: int, payload: bytes) -> None:
+        if self.failure is not None:
+            status, payload = self.failure
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -359,6 +372,48 @@ class ClientOverLoopback(unittest.TestCase):
             _Handler.alert_body = []
             _Handler.alert_status = 200
 
+    def test_credentialed_refusals_share_the_rotation_fix(self) -> None:
+        self.addCleanup(report.set_installed_form, False)
+        private = "fictitious response detail"
+        payload = json.dumps({"message": private}).encode()
+        fallback = "Inspect the fictitious Grafana logs."
+        receiver = Receiver("page-email", "page", ())
+        client = self.client(credential=(GRAFANA_ADMIN_USER, "fictitious-password"))
+        operations = (
+            ("alerts", client.get_alerts),
+            ("receiver lookup", lambda: client.get_receiver("page")),
+            ("receiver test", lambda: client.test_receiver(receiver, {"version": "1"})),
+            ("request", lambda: client.request("GET", "/echo")),
+        )
+        for installed in (False, True):
+            report.set_installed_form(installed)
+            for status in (401, 403):
+                with patch.object(_Handler, "failure", (status, payload)):
+                    for operation, call in operations:
+                        with self.subTest(installed=installed, status=status, operation=operation):
+                            with self.assertRaises(grafana.SignInRefused) as caught:
+                                call()
+                            error = caught.exception
+                            route = grafana.administrator_rotation_route()
+                            self.assertEqual(
+                                error.problem, f"Grafana refused the sign-in as {GRAFANA_ADMIN_USER}."
+                            )
+                            self.assertEqual(error.fix, route)
+                            self.assertEqual(grafana.failure_fix(error, fallback), route)
+                            self.assertNotIn(private, error.problem + error.fix)
+
+    def test_other_status_and_credential_combinations_return_responses(self) -> None:
+        credential = (GRAFANA_ADMIN_USER, "fictitious-password")
+        body = {"message": "Fictitious HTTP failure."}
+        payload = json.dumps(body).encode()
+        for status, access in ((401, None), (403, None), (500, None), (500, credential)):
+            with (
+                self.subTest(status=status, credentialed=access is not None),
+                patch.object(_Handler, "failure", (status, payload)),
+            ):
+                response = self.client(credential=access).request("GET", "/echo")
+                self.assertEqual(response, Response(status, body))
+
     def test_failed_receiver_status_redacts_addresses_and_extracts_smtp_code(self) -> None:
         _Handler.post_response = {
             "status": "failure",
@@ -471,6 +526,17 @@ class SignIn(unittest.TestCase):
                 else:
                     self.assertEqual(problem, f"Grafana sign-in returned HTTP {status}.")
 
+    def test_returned_refusal_status_uses_the_same_sign_in_problem(self) -> None:
+        client = Client("http://127.0.0.1/grafana")
+        for status in (401, 403):
+            with (
+                self.subTest(status=status),
+                patch.object(client, "request", return_value=Response(status, "fictitious detail")),
+            ):
+                self.assertEqual(
+                    grafana.verify_sign_in(client), f"Grafana refused the sign-in as {GRAFANA_ADMIN_USER}."
+                )
+
     def test_grafana_error_returns_its_problem(self) -> None:
         client = Client("http://127.0.0.1/grafana")
         failure = GrafanaError("Fictitious Grafana transport failure.")
@@ -478,6 +544,13 @@ class SignIn(unittest.TestCase):
             problem = grafana.verify_sign_in(client)
         self.assertEqual(problem, failure.problem)
         request.assert_called_once_with("GET", "/api/user")
+
+
+class FailureFix(unittest.TestCase):
+    def test_other_grafana_errors_use_the_callers_fallback(self) -> None:
+        error = GrafanaError("Fictitious Grafana failure.", "Repair the fictitious receiver.")
+        fallback = "Inspect the fictitious Grafana logs."
+        self.assertEqual(grafana.failure_fix(error, fallback), fallback)
 
 
 class WaitReady(unittest.TestCase):

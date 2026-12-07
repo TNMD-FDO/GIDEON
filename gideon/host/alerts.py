@@ -193,12 +193,16 @@ def run_alerts_test(
                         sorted(set(config.alerts.recipients) | set(stored_recipients))
                     ),
                 )
-    except (grafana.GrafanaError, OSError) as exc:
+    except grafana.GrafanaError as exc:
         send_result = grafana.TestResult(
             False,
             0,
-            str(exc) if isinstance(exc, grafana.GrafanaError) else "Grafana contact-point test failed.",
-            _GRAFANA_FIX,
+            str(exc),
+            grafana.failure_fix(exc, _GRAFANA_FIX),
+        )
+    except OSError:
+        send_result = grafana.TestResult(
+            False, 0, "Grafana contact-point test failed.", _GRAFANA_FIX
         )
 
     send_detail = (

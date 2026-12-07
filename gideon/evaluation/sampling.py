@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 from gideon.evaluation import window
@@ -17,12 +19,12 @@ from gideon.host.render.engine import GENERATOR
 from gideon.host.sysio import Host, PathLike
 
 # exempt: the pinned model card's thinking-mode settings; correct at a generator bump.
-THINKING_SAMPLING: Final[Mapping[str, int | float]] = {
+THINKING_SAMPLING: Final[Mapping[str, int | float]] = MappingProxyType({
     "temperature": 1.0,
     "top_p": 0.95,
     "top_k": 20,
     "min_p": 0,
-}
+})
 # exempt: arbitrary default; override with --seed.
 DEFAULT_SEED: Final[int] = 0
 # exempt: the upper bound of a signed 64-bit seed.
@@ -40,15 +42,16 @@ class HeldSet:
     """Sampling held to the generator snapshot, with a seed from which to derive a retry set."""
 
     seed: int
+    values: Mapping[str, int | float] = field(default_factory=lambda: THINKING_SAMPLING, hash=False)
 
     @property
     def request_fields(self) -> dict[str, int | float]:
-        return {**THINKING_SAMPLING, "seed": self.seed}
+        return {**self.values, "seed": self.seed}
 
     def for_retry(self) -> HeldSet:
         """Derive a held set with the next seed since the snapshot check is seed-independent."""
 
-        return HeldSet(next_seed(self.seed))
+        return HeldSet(next_seed(self.seed), self.values)
 
 
 def chat_request(
@@ -95,21 +98,29 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return value
 
 
-def hold(
-    io: Host, repository: str, revision: str, seed: int, *, models_root: PathLike = weights.MODELS_ROOT,
-) -> HeldSet | report.Problem:
-    """Hold the thinking-mode set to a checked repository and revision."""
+def _snapshot_problem(detail: str) -> report.Problem:
+    return report.Problem(detail, f"Run {report.command('models pull')} to restore the pinned snapshot, then retry.")
 
+
+def _read_snapshot(io: Host, repository: str, revision: str, models_root: PathLike) -> Mapping[str, object] | report.Problem:
     path = weights.snapshot_path(repository, revision, "generation_config.json", root=models_root)
     try:
         config = json.loads(io.read_text(path), object_pairs_hook=_unique_object)
         if not isinstance(config, dict):
             raise ValueError("expected a JSON object")
     except (OSError, ValueError, RecursionError):
-        return report.Problem(
-            "the pinned generation_config.json cannot be read as a JSON object",
-            f"Run {report.command('models pull')} to restore the pinned snapshot, then retry.",
-        )
+        return _snapshot_problem("the pinned generation_config.json cannot be read as a JSON object")
+    return config
+
+
+def hold(
+    io: Host, repository: str, revision: str, seed: int, *, models_root: PathLike = weights.MODELS_ROOT,
+) -> HeldSet | report.Problem:
+    """Hold the thinking-mode set to a checked repository and revision."""
+
+    config = _read_snapshot(io, repository, revision, models_root)
+    if isinstance(config, report.Problem):
+        return config
     if differences := sampling_differences(config):
         return report.Problem(
             f"sampling keys differ from the pinned generation_config.json: {', '.join(differences)}",
@@ -117,6 +128,31 @@ def hold(
             "constants in gideon/evaluation/sampling.py to the new model card's thinking-mode settings, then retry.",
         )
     return HeldSet(seed)
+
+
+def hold_snapshot(
+    io: Host, repository: str, revision: str, seed: int, *, models_root: PathLike = weights.MODELS_ROOT,
+) -> HeldSet | report.Problem:
+    """Hold a checked snapshot's own sampling values, sending the release's min_p where it omits one."""
+
+    config = _read_snapshot(io, repository, revision, models_root)
+    if isinstance(config, report.Problem):
+        return config
+    values: dict[str, int | float] = {}
+    invalid: list[str] = []
+    for key in THINKING_SAMPLING:
+        if key == "min_p" and key not in config:
+            # The release's held set sends it explicitly, so both held sets send the same keys.
+            values[key] = THINKING_SAMPLING[key]
+            continue
+        value = config.get(key)
+        if type(value) is int or (type(value) is float and math.isfinite(value)):
+            values[key] = value
+        else:
+            invalid.append(key)
+    if invalid:
+        return _snapshot_problem(f"sampling keys are missing or invalid in the pinned generation_config.json: {', '.join(invalid)}")
+    return HeldSet(seed, MappingProxyType(values))
 
 
 def pin_fix(tool: str) -> str:
@@ -130,10 +166,11 @@ def pin_fix(tool: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class CheckedTarget:
-    """The resolved generator target and the passing window detail."""
+    """The resolved generator target, passing window detail, and deadline."""
 
     target: engine.EngineTarget
     window_detail: str
+    end: datetime
 
 
 def check_target(
@@ -161,7 +198,7 @@ def check_target(
     if isinstance(target, report.Problem):
         # The resolver's problem can quote a failed child's output, so only its fix is kept.
         return report.Problem("the generator target is unavailable", target.fix)
-    return CheckedTarget(target, window.passing_detail(judgement, force))
+    return CheckedTarget(target, window.passing_detail(judgement, force), judgement.end)
 
 
 def _engine_command(io: Host, argv: Sequence[str], label: str, fix: str) -> str | report.Problem:

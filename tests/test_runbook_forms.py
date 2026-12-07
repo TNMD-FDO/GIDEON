@@ -20,9 +20,13 @@ LONG_FORM_ENTRIES = (
     ("built-images.md", "python3 -m gideon registry mirror", "the proposal branch carries the image pin being mirrored"),
     ("built-images.md", "sudo python3 -m gideon eval run --slice extraction", "the rebuilt proposal image is checked before merge"),
     ("model-upgrade.md", "Command: `sudo python3 -B -m gideon render --diff`, then `sudo python3 -B -m gideon apply` from the proposal checkout.", "the proposal checkout must render and apply its own candidate"),
-    ("model-upgrade.md", "sudo python3 -B -m gideon engine verify", "the proposal checkout supplies the candidate engine"),
+    ("model-upgrade.md", "Command: `sudo python3 -B -m gideon engine verify` from the proposal checkout.", "the proposal checkout supplies the candidate engine"),
     ("model-upgrade.md", "sudo python3 -B -m gideon eval run --slice guardrails --decision", "the decision runs against the proposal checkout"),
     ("model-upgrade.md", "sudo python3 -B -m gideon eval run --slice general-smoke", "the smoke run sits beside the proposal decision"),
+    ("model-upgrade.md", "sudo python3 -B -m gideon eval run --slice research-qa-synthesis", "the proposal checkout supplies the incoming synthesis run"),
+    ("model-upgrade.md", "Restore the incoming model from the proposal checkout with `sudo python3 -B -m gideon apply`", "the proposal checkout restores its model after cross-judging"),
+    ("model-upgrade.md", "verify the restored engine with `sudo python3 -B -m gideon engine verify`", "the restored incoming engine is verified from the proposal checkout"),
+    ("model-upgrade.md", "run `sudo python3 -B -m gideon eval cross-judge --run \"<run id>\" --kept \"<kept file>\" --judge \"<repository>\"` from that checkout", "the comparison checkout's lock pins the other family's judge"),
     ("model-upgrade.md", "From the proposal checkout at the tag, `sudo python3 -B -m gideon render --diff`", "the tagged proposal is rendered before the installed release moves"),
     ("backup-restore.md", "sudo python3 -m gideon host provision` installs", "the first provision installs the command and prints the identity"),
     ("backup-restore.md", "sudo python3 -m gideon host provision` to print", "the rebuilt box has not yet installed the command"),
@@ -208,6 +212,33 @@ class CommittedTree(unittest.TestCase):
                 command = f"`{prefix} index reseed{suffix}`"
                 with self.subTest(command=command):
                     self.assertEqual(section.count(command), 1)
+
+    def test_model_upgrade_cross_judge_and_close_forms(self) -> None:
+        lines = (ROOT / RUNBOOKS / "model-upgrade.md").read_text(encoding="utf-8").splitlines()
+        cross_judge = _section(lines, 9)
+        panel = _section(lines, 10)
+        assert cross_judge is not None and panel is not None
+        sequence = "\n".join(lines[cross_judge[0]:cross_judge[1]])
+        stop = "sudo systemctl stop gideon-eval-nightly.timer"
+        inactive = "systemctl is-active gideon-eval-nightly.service"
+        self.assertEqual(sequence.count(f"`{stop}`"), 2)
+        self.assertEqual(sequence.count(f"`{inactive}`"), 2)
+        cursor = 0
+        for command in (
+            "sudo python3 -B -m gideon eval run --slice research-qa-synthesis",
+            stop,
+            inactive,
+            'gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"',
+            "sudo python3 -B -m gideon apply",
+            stop,
+            inactive,
+            "sudo python3 -B -m gideon engine verify",
+        ):
+            position = sequence.find(f"`{command}`", cursor)
+            self.assertGreaterEqual(position, cursor, command)
+            cursor = position + len(command) + 2
+        close = '`gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"`'
+        self.assertEqual("\n".join(lines[panel[0]:panel[1]]).count(close), 1)
 
 
 class SeededTrees(unittest.TestCase):

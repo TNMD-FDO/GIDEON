@@ -173,6 +173,12 @@ def _run_pair(args: argparse.Namespace) -> int:
     return host_cli._guarded("eval pair", pair_command.run_pair, args)
 
 
+def _run_cross_judge(args: argparse.Namespace) -> int:
+    from gideon.evaluation import cross_judge_command
+
+    return host_cli._guarded("eval cross-judge", cross_judge_command.run_cross_judge, args)
+
+
 def _run_candidates(args: argparse.Namespace) -> int:
     from gideon.improvement import packet
 
@@ -605,6 +611,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="model assessor's grades file, used with the attorneys' grades for a second verdict",
     )
     eval_pair.set_defaults(handler=_run_pair, command_path="eval pair")
+    eval_cross_judge = eval_sub.add_parser(
+        "cross-judge",
+        help="grade kept synthesis answers with the running judge",
+        description="Grade kept synthesis answers as root and compare the two judges' grades. "
+        "Use --rehearsal to grade without recording or --close to remove the kept file after its pin is checked.",
+    )
+    eval_cross_judge.add_argument("--run", required=True, metavar="<run id>", help="source run id in the kept file")
+    eval_cross_judge.add_argument("--kept", required=True, metavar="<file>", help="absolute path to the kept answers file")
+    eval_cross_judge.add_argument("--judge", metavar="<repository>", help="repository of the running judge")
+    eval_cross_judge.add_argument("--rehearsal", action="store_true", help="allow a source without a recorded kept pin and skip recording")
+    eval_cross_judge.add_argument("--force", action="store_true", help="allow a start outside the quiet window")
+    eval_cross_judge.add_argument("--close", action="store_true", help="verify and remove the kept file")
+    eval_cross_judge.set_defaults(handler=_run_cross_judge, command_path="eval cross-judge")
     eval_candidates = eval_sub.add_parser(
         "candidates",
         help="write the month's rated-down turns as a candidate packet for a person; root-only",

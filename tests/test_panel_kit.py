@@ -160,7 +160,10 @@ class PanelFixture:
         self.checkout = self.directory / "checkout"
         self.checkout.mkdir()
         self.host = PanelHost()
-        self.header = kept_answers.KeptHeader(kept_answers.FORMAT, RUN, SLICE, PROMPT, VERSION)
+        self.header = kept_answers.KeptHeader(
+            kept_answers.FORMAT, RUN, SLICE, PROMPT, VERSION,
+            generator_repo="example/fictitious-panel-generator", generator_revision="b2" * 20,
+        )
         self.kept = self.directory / "answers.jsonl"
         self.output = self.directory / "packet"
         self.manifest_path = self.output / "manifest.json"
