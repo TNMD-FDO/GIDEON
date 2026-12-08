@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import patch
 
-from test_turn_notice import OVERFLOW_FORMS
+from test_turn_notice import (
+    OVERFLOW_FORMS,
+    SCOPE_NOTICE_CLOSING,
+    SCOPE_NOTICE_HOLDINGS,
+    SCOPE_NOTICE_OPENINGS,
+)
 
 from gideon.casecite.found import CITE_FORMS, CiteForm, CiteKind, FoundCitation
 from gideon.turn import history, notice
@@ -118,6 +123,12 @@ class TurnHistory(unittest.TestCase):
         result = counted_name_only(notice.empty_result(corpus, outside), ())
         self.assertEqual(result.text, notice.empty_result(SearchedCorpus((), corpus.case_law_date), outside))
         self.assertTrue(result.text.endswith(notice.EXISTENCE_SCOPE))
+        self.assertEqual(result.citations_removed, 0)
+
+    def test_scope_notice_stays_whole_in_the_name_only_form(self) -> None:
+        text = "\n\n".join((SCOPE_NOTICE_OPENINGS[0], SCOPE_NOTICE_HOLDINGS[0], SCOPE_NOTICE_CLOSING))
+        result = counted_name_only(text, ())
+        self.assertEqual(result.text, text)
         self.assertEqual(result.citations_removed, 0)
 
     def test_closing_patterns_keep_nonmatching_prose(self) -> None:

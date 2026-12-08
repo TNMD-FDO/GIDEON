@@ -18,6 +18,7 @@ _FALLBACK: Final = "search plan failed, searched as written"
 _PASSAGE: Final = "{count} passage"
 _PASSAGES: Final = "{count} passages"
 _NO_PASSAGE: Final = "no passage met the bar"
+_SCOPE_EMPTIED: Final = "not answered from other courts"
 _BUDGET_EMPTIED: Final = "the passages found were too long to use"
 _GENERATE: Final = "Writing the answer from {passages}"
 _REWRITE_SENTENCE: Final = "Rewriting {count} sentence Legal could not confirm"
@@ -33,7 +34,7 @@ def _counted(count: int, singular: str, plural: str) -> str:
 def retrieve(
     *, lockfiles: Sequence[str], named_courts: Sequence[str], out_of_corpus_courts: Sequence[str],
     out_of_corpus_object_count: int, fallback: bool, passage_count: int, budget_emptied: bool,
-    not_searched_count: int, unseated_count: int,
+    scope_emptied: bool, not_searched_count: int, unseated_count: int,
 ) -> str:
     """Render the searched snapshots, filters, misses, and selected passage count."""
 
@@ -43,6 +44,10 @@ def retrieve(
         raise ValueError("empty status line name")
     if unseated_count < 0:
         raise ValueError("negative status line count")
+    if scope_emptied and passage_count:
+        raise ValueError("scope-emptied status line requires zero passages")
+    if scope_emptied and not out_of_corpus_courts:
+        raise ValueError("scope-emptied status line requires an out-of-corpus court")
 
     pieces = [_SEARCHED.format(labels=_LIST_SEPARATOR.join(lockfiles))]
     if named_courts:
@@ -58,6 +63,8 @@ def retrieve(
         pieces.append(_FALLBACK)
     if passage_count:
         pieces.append(_counted(passage_count, _PASSAGE, _PASSAGES))
+    elif scope_emptied:
+        pieces.append(_SCOPE_EMPTIED)
     else:
         pieces.append(_BUDGET_EMPTIED if budget_emptied else _NO_PASSAGE)
     return _PIECE_SEPARATOR.join(pieces)

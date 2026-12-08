@@ -42,7 +42,7 @@ services:
       - "internal"
     mem_limit: 2000000000
   node-exporter:
-    image: "127.0.0.1:5000/node-exporter@sha256:1b4e4438faca4dd7e001dd445d161a4a2091b0fededa84093b3a8dfeae1f1be0"
+    image: "127.0.0.1:5000/node-exporter@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe"
     restart: "unless-stopped"
     environment:
       TZ: "America/Denver"
@@ -811,7 +811,7 @@ services:
       - "gideon"
     mem_limit: 2000000000
   postgres-exporter:
-    image: "127.0.0.1:5000/postgres-exporter@sha256:ac5ec343104fae0e2d84a27bb8d69b38430a11910c5382cad85d478d2bab713e"
+    image: "127.0.0.1:5000/postgres-exporter@sha256:3b8e05a84282cd1199ad2fb6c66f362738bf4c68c1547d8f4226a34a7dd6d8d7"
     restart: "unless-stopped"
     environment:
       DATA_SOURCE_URI: "postgres:5432/gideon?sslmode=disable"
@@ -829,7 +829,7 @@ services:
       - "gideon"
     mem_limit: 1000000000
   cadvisor:
-    image: "127.0.0.1:5000/cadvisor@sha256:b8e7d1093144fd088f425ff003d75a4aa405de075db78dae3bc563730b1bd07a"
+    image: "127.0.0.1:5000/cadvisor@sha256:4929b70e82079d001d0028b85d6a4dd25ad4666b719455c9542b983489963916"
     restart: "unless-stopped"
     environment:
       TZ: "America/Denver"
@@ -848,7 +848,7 @@ services:
       - "gideon"
     mem_limit: 5000000000
   blackbox-exporter:
-    image: "127.0.0.1:5000/blackbox-exporter@sha256:ea1c7aa3ef3f307cd03e85f34abb604478ccb90b567fc690da0cd9776da76b13"
+    image: "127.0.0.1:5000/blackbox-exporter@sha256:a4b19cef2800d1ab47dd77f7feb9cd9295d45419b0354339f45c912358b5286e"
     restart: "unless-stopped"
     environment:
       TZ: "America/Denver"

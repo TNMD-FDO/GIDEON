@@ -8,7 +8,8 @@
     "unseated_count": 0,
     "fallback": false,
     "passage_count": 1,
-    "budget_emptied": false
+    "budget_emptied": false,
+    "scope_emptied": false
   },
   "retrieve": {
     "one label and one passage with no stated scope": {
@@ -70,6 +71,36 @@
     "the budget emptied the final set": {
       "facts": {"passage_count": 0, "budget_emptied": true, "not_searched_count": 2, "unseated_count": 3},
       "expected": "Searched corpus-2099-01-01 · 2 references not searched · the passages found were too long to use"
+    },
+    "the scope rule emptied the final set": {
+      "facts": {
+        "named_courts": ["Northern Court of Example"],
+        "out_of_corpus_courts": ["Northern Court of Example"],
+        "passage_count": 0,
+        "scope_emptied": true
+      },
+      "expected": "Searched corpus-2099-01-01 · limited to Northern Court of Example · Northern Court of Example is outside the corpus · not answered from other courts"
+    },
+    "the scope rule emptied the final set with unsearched references and a failed plan": {
+      "facts": {
+        "named_courts": ["Northern Court of Example"],
+        "out_of_corpus_courts": ["Northern Court of Example"],
+        "not_searched_count": 2,
+        "fallback": true,
+        "passage_count": 0,
+        "scope_emptied": true
+      },
+      "expected": "Searched corpus-2099-01-01 · limited to Northern Court of Example · Northern Court of Example is outside the corpus · 2 references not searched · search plan failed, searched as written · not answered from other courts"
+    },
+    "the scope rule takes precedence over the budget": {
+      "facts": {
+        "named_courts": ["Northern Court of Example"],
+        "out_of_corpus_courts": ["Northern Court of Example"],
+        "passage_count": 0,
+        "budget_emptied": true,
+        "scope_emptied": true
+      },
+      "expected": "Searched corpus-2099-01-01 · limited to Northern Court of Example · Northern Court of Example is outside the corpus · not answered from other courts"
     }
   },
   "generate": {

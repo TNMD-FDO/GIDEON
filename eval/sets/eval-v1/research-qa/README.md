@@ -1694,9 +1694,9 @@ A disputed case remains active in the set and retains its slice and held-out
 list memberships. Runners exclude it from counted, tuning, and held-out
 selections, so it has no turn, grade, or result row. The Research QA report
 prints the `N signed` and `N disputed excluded` counts and lists excluded ids
-on `disputed cases:` when present. The gold-drop gate's document ceiling
-still includes the disputed case's gold document because the ceiling reads
-gold from the set as a whole.
+on `disputed cases:` when present. The gold-drop gate's document ceiling and
+the eval sample leave out the disputed case's gold document unless another
+active case or a judgment names it, and then carry only those hashes.
 
 Each appended sign-off or dispute changes the set digest. Runs recorded before
 an append belong to the earlier set bytes.

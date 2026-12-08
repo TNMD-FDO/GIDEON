@@ -2,7 +2,7 @@
 release: "fixture"
 inputs:
   site_sha256: "d01d93a689b8dfb6af9676d894008a1af5e7f85967498e6014c5f24b6ea006d1"
-  host_lock_sha256: "99baf749923f5eaa8253f40a5435ff6ed66e9a4a43e828d65c6b9571c15ce24f"
+  host_lock_sha256: "41515bb221a7a5bb8afd27e55eaa124c827010dffe83c5baeed5b0570ac7f449"
   models_lock_sha256: "9579dcddec1e1d0755c7e921a7ee1aea8aa0f4713b996df25fbfb0e68c4f73d8"
   egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
   hardware_profile: "2x96v-256d"
@@ -15,7 +15,7 @@ inputs:
   build_box: true
 files:
   compose.yaml:
-    sha256: "1f47b1b7d9196c721d7114c85a3ccc058ff26844eb639802c867922af48b54be"
+    sha256: "445086286784e9f934789cf5a0a9a05b755602a4b2936897c419509506cb55f5"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -282,7 +282,7 @@ files:
 services:
   caddy: "6606f766a269b0415f3f007f0fc39de61f21334193854ce6cfdc9c843032c1b6"
   prometheus: "ad513d0a933033e5af963ef5de8fde81c1440b83502b7c05144961812f75173f"
-  node-exporter: "372e640d7a5bc260c18cbd0a7cb48c5fd16fea5fc2f76ff1c0fa7b8eeb531134"
+  node-exporter: "089a95c114c26e4af94a3e3e9f794864a078c1dccfa0d69225447bac4aad1d48"
   grafana: "d960c1ceaa6a77defd2669c758bfc3e67f1be3b94a959adf04daaa72985c0cb2"
   postgres: "22a8e8b30a6d9eaabbee5c36f326b8860b0a06ee3d5ee1d6c95d9aca13fb059f"
   qdrant: "30030653744c6091cd90a6481d358924b2c1eb8e76f86d54f1f6c1d633b61b83"
@@ -296,9 +296,9 @@ services:
   gideon-egress: "d961fa13530a157ee903e72d7e505dc032d5fa0e658054b6e698cbf11d35bae8"
   searxng: "a4f26a7f67d7b3093a5544861716df0768127e22091bf4c84c7b2bccb99644bf"
   dcgm-exporter: "8048bb2be7cfd75a6498d527c36fb75243296a47a1a64580158506e56e86002c"
-  postgres-exporter: "71024e25f248a0a94b2ea92c4f48813f8b4f95e3d17d41522f300fa9f1407291"
-  cadvisor: "6e4def0c2cc0e80a5357574ad6a8e81286c1f29140a78422632c6e860d14d83e"
-  blackbox-exporter: "6a9e5f772574462e4ca56c265d56cc298a58bfedcafed60bd16d3ac3caf2f2fe"
+  postgres-exporter: "28b410b278457ec962a182be298653e26744944a4e94f624591fea40515f0e6e"
+  cadvisor: "f90b9df1046a37e58323f6d01b31cebaadf146d1e4811925c098b469f61db707"
+  blackbox-exporter: "acd167b25ec7a47b10f83a3c1c4e5445d8b24fe30134c7eaa6aed4b1a0299568"
 top_level: "ae82f1d5714974b2886e0385db9800f31103d87aa4bbbaca47f16bc5b7822f8f"
 top_level_parts:
   static: "9d8f1896c9ac3c179131b112cf67afcceeee7672c19635149ea32c986c4dcb6a"

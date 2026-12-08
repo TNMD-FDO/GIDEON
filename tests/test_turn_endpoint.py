@@ -900,6 +900,15 @@ class TurnEndpoint(TurnEndpointFixture):
         earliest = min(pin["case_law_date"] for pin in pins)
         return SearchedCorpus(names, earliest)
 
+    def expected_scope_notice(self, court_name: str) -> str:
+        supreme, circuit = self.searched_fixture_corpus((self.lockfile,)).court_names
+        return (
+            f"The court you named, {court_name}, is outside GIDEON's corpus. "
+            "Legal does not answer a question about that court from other courts' case law.\n\n"
+            f"GIDEON holds: {supreme} and {circuit}, case law as of December 31, 2098.\n\n"
+            "To search what GIDEON holds, ask the question again without naming a court."
+        )
+
     def assert_answer_close(
         self, answer: Mapping[str, Any], text: str, *,
         lockfiles: Sequence[str] | None = None, court_ids: Sequence[str] | None = None,
@@ -3811,8 +3820,13 @@ class TurnEndpoint(TurnEndpointFixture):
         answer = emitted[1][1]
         total = answer["timings_ms"]["total"]
         self.assertGreater(total, retrieval["timings_ms"]["total"])
+        supreme, circuit = self.searched_fixture_corpus((self.lockfile,)).court_names
         self.assertEqual(answer, {
-            "text": notice.abstention_notice(self.searched_fixture_corpus((self.lockfile,)), ()),
+            "text": (
+                "Legal found nothing in GIDEON's corpus that supports an answer to this question.\n\n"
+                f"Searched: {supreme} and {circuit}, case law as of December 31, 2098.\n\n"
+                "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here."
+            ),
             "end": "abstained", "timings_ms": {**retrieval["timings_ms"], "total": total},
             "sentences": [], "parts": [],
         })
@@ -3865,12 +3879,12 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(
             phase["line"],
             f"Searched {self.lockfile} · limited to {court_name} · {court_name} is outside the corpus"
-            " · no passage met the bar",
+            " · not answered from other courts",
         )
-        searched = self.searched_fixture_corpus((self.lockfile,), court_ids=self.settings.courts_scotus)
-        self.assertEqual(answer["text"], notice.abstention_notice(searched, (court_name,)))
+        self.assertEqual(answer["text"], self.expected_scope_notice(court_name))
         row = self.assert_answer_row(emitted, "abstained")
         self.assertNotIn(court_name, repr(row))
+        self.assertNotIn(court_name, repr(self.audit_row()))
         self.assertEqual(json.loads(row["misses"])[0]["scope_courts"], [court_id])
         self.assertEqual(json.loads(row["provenance"])["support"], support)
 
@@ -3882,6 +3896,13 @@ class TurnEndpoint(TurnEndpointFixture):
         row = self.assert_answer_row(emitted, "complete")
         selected = json.loads(row["evidence"])
         self.assertTrue(selected)
+        off_phase, = (event for kind, event in emitted if kind == "phase" and event["stage"] == "retrieve")
+        count = len(selected)
+        passage_piece = "1 passage" if count == 1 else f"{count} passages"
+        self.assertEqual(
+            off_phase["line"],
+            f"Searched {self.lockfile} · limited to {court_name} · {court_name} is outside the corpus · {passage_piece}",
+        )
         self.assertEqual(enabled_counts["scope_dropped"], len(selected))
         self.assertEqual(json.loads(row["pool"]), retrieval["pool"])
         provenance = json.loads(row["provenance"])
@@ -3908,19 +3929,42 @@ class TurnEndpoint(TurnEndpointFixture):
         score, = (result for result in fixture["results"] if result["index"] == 0)
         reranker = Mock(return_value=httpx.Response(200, json={**fixture, "results": [score]}))
         settings = self.reranker_settings(reranker)
-        message = f"{MESSAGE} in the First Circuit?"
+        message = f"{MESSAGE} in the FiRsT CiR."
+        court_id = "ca1"
+        court_name = turn_fixture("courts.json")["courts"][court_id]["name"]
+        supreme, = self.searched_fixture_corpus((self.lockfile,), court_ids=self.settings.courts_scotus).court_names
+        ordinary_notice = (
+            "Legal found nothing in GIDEON's corpus that supports an answer to this question.\n\n"
+            f"Searched: {supreme}, case law as of December 31, 2098.\n\n"
+            f"The court you named, {court_name}, is outside GIDEON's corpus.\n\n"
+            "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here."
+        )
 
-        emitted = self.read_events(self.request(settings=settings, payload={"message": message}))
+        for rule, expected_notice, final_piece in (
+            ("on", self.expected_scope_notice(court_name), "not answered from other courts"),
+            ("off", ordinary_notice, "no passage met the bar"),
+        ):
+            with self.subTest(rule=rule):
+                emitted = self.read_events(self.request(settings=settings, payload={
+                    "message": message, "overrides": {"abstention.out_of_corpus_scope": rule},
+                }))
+                (phase_kind, phase), (answer_kind, answer) = emitted
+                self.assertEqual((phase_kind, phase["stage"], answer_kind), ("phase", "retrieve", "answer"))
+                self.assertEqual(phase["line"], (
+                    f"Searched {self.lockfile} · limited to {court_name} · {court_name} is outside the corpus · {final_piece}"
+                ))
+                self.assertEqual(answer["text"], expected_notice)
 
-        row = self.assert_answer_row(emitted, "abstained")
-        candidate, = json.loads(row["pool"])
-        detail = json.loads(row["provenance"])
-        self.assertIs(detail["support"]["out_of_corpus_scope"], True)
-        self.assertEqual(detail["final_set"]["scope_dropped"], 0)
-        self.assertEqual(json.loads(row["misses"]), [{
-            "kind": "abstention", "scope_courts": ["ca1"], "floor": RETRIEVAL_CONFIG["abstention.floor"],
-            "best_score": score["relevance_score"], "chunk_ids": [candidate["chunk_id"]],
-        }])
+                row = self.assert_answer_row(emitted, "abstained")
+                candidate, = json.loads(row["pool"])
+                detail = json.loads(row["provenance"])
+                self.assertIs(detail["support"]["out_of_corpus_scope"], rule == "on")
+                self.assertEqual(detail["final_set"]["scope_dropped"], 0)
+                self.assertEqual(json.loads(row["misses"]), [{
+                    "kind": "abstention", "scope_courts": [court_id] if rule == "on" else [],
+                    "floor": RETRIEVAL_CONFIG["abstention.floor"], "best_score": score["relevance_score"],
+                    "chunk_ids": [candidate["chunk_id"]],
+                }])
 
     def test_empty_existence_stream_completes_with_the_scoped_result(self) -> None:
         self.empty_retrieval_legs()
@@ -3956,14 +4000,23 @@ class TurnEndpoint(TurnEndpointFixture):
                 if court_names:
                     self.assertEqual(stated_scope["out_of_corpus"], [court_id])
                     scope_line = f" · limited to {court_name} · {court_name} is outside the corpus"
+                    final_piece = "not answered from other courts"
                 else:
                     self.assertIsNone(stated_scope)
                     scope_line = ""
-                self.assertEqual(phase["line"], f"Searched {self.lockfile}{scope_line} · no passage met the bar")
+                    final_piece = "no passage met the bar"
+                self.assertEqual(phase["line"], f"Searched {self.lockfile}{scope_line} · {final_piece}")
                 searched = self.searched_fixture_corpus(
                     (self.lockfile,), court_ids=self.settings.courts_scotus if court_names else None,
                 )
-                self.assertEqual(answer["text"], notice.empty_result(searched, court_names))
+                searched_names = " and ".join(searched.court_names)
+                outside = tuple(f"The court you named, {name}, is outside GIDEON's corpus." for name in court_names)
+                self.assertEqual(answer["text"], "\n\n".join((
+                    "Legal found no holding on this in GIDEON's corpus.",
+                    f"Searched: {searched_names}, case law as of December 31, 2098.",
+                    *outside,
+                    "Not finding a holding here is not evidence that none exists.",
+                )))
                 self.assertEqual((answer["sentences"], answer["parts"]), ([], []))
                 request, = self.engine_requests
                 self.assertTrue(is_plan_request(request))
@@ -4738,7 +4791,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertIs(provenance["support"]["out_of_corpus_scope"], False)
         self.assertIs(json.loads(row["provenance"])["support"]["out_of_corpus_scope"], False)
         self.assertIsNone(row["misses"])
-        self.assertIn(name, retrieve["line"])
+        self.assertEqual(retrieve["line"], f"Searched {label} · limited to {name} · {name} is outside the corpus · 1 passage")
         released = "".join(composed_event_text(data) for kind, data in emitted if kind == "text")
         self.assert_answer_close(emitted[-1][1], released, lockfiles=[label], court_ids=(), support_level="thin")
 

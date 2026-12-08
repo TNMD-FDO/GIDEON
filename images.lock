@@ -79,20 +79,20 @@ images:
     source: docker.io/grafana/grafana-oss:13.0.2
     digest: sha256:5dad0df181cb644a14e13617b913b261a54f7d4fd4510721dba420929f35bea2
   node-exporter:
-    source: docker.io/prom/node-exporter:v1.12.1
-    digest: sha256:1b4e4438faca4dd7e001dd445d161a4a2091b0fededa84093b3a8dfeae1f1be0
+    source: docker.io/prom/node-exporter:v1.13.1
+    digest: sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
   dcgm-exporter:
     source: nvcr.io/nvidia/k8s/dcgm-exporter:4.7.0-4.9.0-distroless
     digest: sha256:2490e1dfb5baaee6765ef2841813af7d978bb459a566c22c326a8fc27c64eea9
   postgres-exporter:
-    source: docker.io/prometheuscommunity/postgres-exporter:v0.20.1
-    digest: sha256:ac5ec343104fae0e2d84a27bb8d69b38430a11910c5382cad85d478d2bab713e
+    source: docker.io/prometheuscommunity/postgres-exporter:v0.21.1
+    digest: sha256:3b8e05a84282cd1199ad2fb6c66f362738bf4c68c1547d8f4226a34a7dd6d8d7
   cadvisor:
-    source: ghcr.io/google/cadvisor:v0.60.6
-    digest: sha256:b8e7d1093144fd088f425ff003d75a4aa405de075db78dae3bc563730b1bd07a
+    source: ghcr.io/google/cadvisor:v0.61.1
+    digest: sha256:4929b70e82079d001d0028b85d6a4dd25ad4666b719455c9542b983489963916
   blackbox-exporter:
-    source: docker.io/prom/blackbox-exporter:v0.29.1
-    digest: sha256:ea1c7aa3ef3f307cd03e85f34abb604478ccb90b567fc690da0cd9776da76b13
+    source: docker.io/prom/blackbox-exporter:v0.30.0
+    digest: sha256:a4b19cef2800d1ab47dd77f7feb9cd9295d45419b0354339f45c912358b5286e
   postgres:
     build: images/postgres
     base: docker.io/library/postgres:18

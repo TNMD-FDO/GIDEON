@@ -14,6 +14,22 @@ from gideon.turn import notice
 from gideon.turn.hold import CHECKS
 from gideon.turn.scope import SearchedCorpus
 
+SCOPE_NOTICE_OPENINGS = (
+    "The court you named, Northern Court of Example, is outside GIDEON's corpus. "
+    "Legal does not answer a question about that court from other courts' case law.",
+    "The courts you named, Northern Court of Example and Central Court of Example, are outside GIDEON's corpus. "
+    "Legal does not answer a question about those courts from other courts' case law.",
+    "The courts you named, Northern Court of Example, Central Court of Example, and Coastal Court of Example, "
+    "are outside GIDEON's corpus. Legal does not answer a question about those courts from other courts' case law.",
+)
+SCOPE_NOTICE_HOLDINGS = (
+    "GIDEON holds: Western Court of Example, case law as of September 7, 2099.",
+    "GIDEON holds: Western Court of Example and Eastern Court of Example, case law as of September 7, 2099.",
+    "GIDEON holds: Western Court of Example, Eastern Court of Example, and Southern Court of Example, "
+    "case law as of September 7, 2099.",
+)
+SCOPE_NOTICE_CLOSING = "To search what GIDEON holds, ask the question again without naming a court."
+
 OVERFLOW_FORMS = tuple(
     (notice.OverflowCounts(searched, skipped, unseated), past_cap, left_out)
     for (searched, skipped, past_cap), (unseated, left_out) in product(
@@ -48,14 +64,15 @@ class TurnNotice(unittest.TestCase):
 
     def test_searched_sentence_lists_one_two_and_three_courts(self) -> None:
         names = ("Western Court of Example", "Eastern Court of Example", "Southern Court of Example")
-        for count, courts in enumerate((
-            "Western Court of Example",
-            "Western Court of Example and Eastern Court of Example",
-            "Western Court of Example, Eastern Court of Example, and Southern Court of Example",
+        for count, expected in enumerate((
+            "Searched: Western Court of Example, case law as of September 7, 2099.",
+            "Searched: Western Court of Example and Eastern Court of Example, case law as of September 7, 2099.",
+            "Searched: Western Court of Example, Eastern Court of Example, and Southern Court of Example, "
+            "case law as of September 7, 2099.",
         ), 1):
             with self.subTest(count=count):
                 text = notice.searched_sentence(names[:count], "2099-09-07")
-                self.assertEqual(text, f"Searched: {courts}, case law as of September 7, 2099.")
+                self.assertEqual(text, expected)
                 self._assert_notice_constraints(text)
 
     def test_case_law_date_spells_out_all_twelve_months(self) -> None:
@@ -156,6 +173,28 @@ class TurnNotice(unittest.TestCase):
                     text = render(SearchedCorpus(courts, "2099-09-07"), named, overflow=overflow)
                     self.assertEqual(text, "\n\n".join(filter(None, (opening, search, *warnings, past_cap, closing))))
                     self._assert_notice_constraints(text)
+
+    def test_scope_notice_matches_the_fixed_paragraphs_for_each_court_list(self) -> None:
+        """Hold the scope notice to its wording over every installed and named court list."""
+        installed = ("Western Court of Example", "Eastern Court of Example", "Southern Court of Example")
+        named = ("Northern Court of Example", "Central Court of Example", "Coastal Court of Example")
+        for (installed_count, holdings), (named_count, opening) in product(
+            enumerate(SCOPE_NOTICE_HOLDINGS, 1), enumerate(SCOPE_NOTICE_OPENINGS, 1),
+        ):
+            with self.subTest(installed=installed_count, named=named_count):
+                corpus = SearchedCorpus(installed[:installed_count], "2099-09-07")
+                text = notice.scope_notice(corpus, named[:named_count])
+                self.assertEqual(text, "\n\n".join((opening, holdings, SCOPE_NOTICE_CLOSING)))
+                self._assert_notice_constraints(text)
+                for paragraph in text.split("\n\n"):
+                    self.assertIsNotNone(re.fullmatch(notice.FIXED_PARAGRAPH_PATTERN, paragraph), paragraph)
+
+    def test_scope_notice_refuses_missing_named_courts_or_holdings(self) -> None:
+        corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
+        with self.assertRaisesRegex(ValueError, "^at least one out-of-corpus court is required$"):
+            notice.scope_notice(corpus, ())
+        with self.assertRaisesRegex(ValueError, "^at least one installed court is required$"):
+            notice.scope_notice(SearchedCorpus((), corpus.case_law_date), ("Northern Court of Example",))
 
     def test_every_gate_failure_maps_to_a_removal_reason(self) -> None:
         expected: dict[str, str | dict[str, str]] = {

@@ -42,3 +42,13 @@ class StatusLines(unittest.TestCase):
         for builder in (statusline.generate, statusline.repair):
             with self.subTest(phase=builder.__name__), self.assertRaisesRegex(ValueError, "^negative status line count$"):
                 builder(-1)
+
+    def test_retrieve_refuses_scope_emptied_with_passages_or_without_an_outside_court(self) -> None:
+        defaults = self.fixture["retrieve_defaults"]
+        facts = self.fixture["retrieve"]["the scope rule emptied the final set"]["facts"]
+        for field, value, message in (
+            ("passage_count", 1, "scope-emptied status line requires zero passages"),
+            ("out_of_corpus_courts", [], "scope-emptied status line requires an out-of-corpus court"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, f"^{message}$"):
+                statusline.retrieve(**(defaults | facts | {field: value}))

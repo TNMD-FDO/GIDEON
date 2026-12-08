@@ -218,12 +218,14 @@ class StatusLineFacts:
     fallback: bool
     passage_count: int
     budget_emptied: bool
+    scope_emptied: bool
     overflow: OverflowCounts
 
 
 def status_line_facts(
     *, lockfiles: Sequence[str], plan_outcome: PlanOutcome | None, objects: Sequence[TurnObject],
     object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet, court_file: CourtFile,
+    out_of_corpus_scope: bool,
 ) -> StatusLineFacts:
     """Read the searched labels, named scope, unresolved references, and final set size."""
 
@@ -239,6 +241,7 @@ def status_line_facts(
         fallback=plan_outcome is not None and plan_outcome.mode == "fallback",
         passage_count=passage_count,
         budget_emptied=passage_count == 0 and cast(int, final_set.counts["budget_dropped"]) > 0,
+        scope_emptied=out_of_corpus_scope,
         overflow=OverflowCounts(
             searched=len(set(object_leg.owners.values())), past_cap=object_leg.past_cap_legs,
             unseated=len(_unseated_indices(final_set)),

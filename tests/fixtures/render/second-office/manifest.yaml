@@ -2,7 +2,7 @@
 release: "fixture"
 inputs:
   site_sha256: "3032cbc05ff6133992600e2f7b9f12e8488f068b2a747e88a45159753d250cb1"
-  host_lock_sha256: "99baf749923f5eaa8253f40a5435ff6ed66e9a4a43e828d65c6b9571c15ce24f"
+  host_lock_sha256: "41515bb221a7a5bb8afd27e55eaa124c827010dffe83c5baeed5b0570ac7f449"
   models_lock_sha256: "9579dcddec1e1d0755c7e921a7ee1aea8aa0f4713b996df25fbfb0e68c4f73d8"
   egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
   hardware_profile: "2x96v-256d"
@@ -15,7 +15,7 @@ inputs:
   build_box: false
 files:
   compose.yaml:
-    sha256: "bb02e42a0427e5651a917bce31a03591b218d5ac59d69b8bcddc2213a9902f9d"
+    sha256: "8ea5b3395d706a53f1f2701c2dc14d2536cc83f9631b5ee428fa7ddc3520ffd4"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -264,7 +264,7 @@ files:
 services:
   caddy: "b93db40dbf399647b37d0c4e4f5861817e6773f56a65839d0a9722fa66acb300"
   prometheus: "a86213f62ad1d778bbffa7d0c842864d7e8f6af24426db1e17c4b8c33d04d9d6"
-  node-exporter: "a581b1f8a717fdaab3b3e0ffa46114516da01f2c51c85838380c168d506632df"
+  node-exporter: "7f9146a6a278a8cf789d879c8a9cce0540da04f2f69bbc19d3dd0b1d7e8fdd83"
   grafana: "e989e41db628460bdae25dfc5bb12bb155d4fa2572680907dabae30a8086578a"
   postgres: "3b43ac0eb8dbc26b40af79838dcccf2d78b6476c3c2bbe27855cac32eeef8c7e"
   qdrant: "46b503ebd02fc1440e97937b83c10f7ab893c707cc2ca51f063e6e62c5c0a8f9"
@@ -277,9 +277,9 @@ services:
   gideon-worker: "82b9816c4be06c204857bc7ffd1d9cba66336c087a74101c6738660d00f1e64b"
   gideon-egress: "eaa0cce20818c30032a33977c8606d993f8afaf73850ff2743240643c26e3c49"
   dcgm-exporter: "6fab2abeeebd3394106602a966f1abef6b9280497f7d815ebeda9669516839fe"
-  postgres-exporter: "d36e03785dee0d52e65763c1d7f6dda2c4c09b17c129d7e8439fe5994338bfe7"
-  cadvisor: "7bd0e221d909e45fc1555750f1839250774b89d6333a0fb7b0443bcca62ec837"
-  blackbox-exporter: "1a7dc7ea8be37e01373bd6c61a9927a3822291e787f0965539998884139aed53"
+  postgres-exporter: "ed2d253635d10015df6b18d171a889e550979f48e523d327dfbd2a2609374b22"
+  cadvisor: "1df2e0279878669a5870abba1ac726dca99d79ec6e97f81f9f755b3960eaf1b3"
+  blackbox-exporter: "d4b07ab900b2b61652fa318264d8df2ebd1dbda44c2a8d69d9d23d7aad1fae2c"
 top_level: "f0a31d39db4637f6ef40757c4573801d27bf96e68fc2a970770359748900d772"
 top_level_parts:
   static: "9d8f1896c9ac3c179131b112cf67afcceeee7672c19635149ea32c986c4dcb6a"

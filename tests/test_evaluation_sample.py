@@ -191,6 +191,49 @@ class GoldIntake(unittest.TestCase):
         self.assertIn(self.judged[0].sha256, hashes[self.judged[0].source_id])
         self.assertNotIn(str(retired_gold[0]["source_id"]), hashes)
 
+    def test_disputed_case_gold_leaves_both_views_and_shared_documents_keep_other_hashes(self) -> None:
+        shared = _synthetic_case("research-qa-synthesis-001", category="synthesis")
+        shared_gold = cast(list[dict[str, object]], shared["gold"])
+        shared_gold[0].update(source_id="fictitious:opinion:3", sha256="d" * 64)
+        shared["cluster_id"] = shared_gold[0]["source_id"]
+        shared["expected"] = {"answer": PRIVATE, "must_cite": [shared_gold[0]["source_id"]]}
+
+        disputed = _synthetic_case("research-qa-synthesis-002", category="synthesis")
+        gold = cast(list[dict[str, object]], disputed["gold"])
+        gold[0].update(source_id="fictitious:opinion:7", sha256="f" * 64)
+        gold.extend((
+            {**gold[0], "source_id": shared_gold[0]["source_id"], "sha256": "e" * 64},
+            {**gold[0], "source_id": self.judged[0].source_id, "sha256": "e" * 64},
+        ))
+        disputed["cluster_id"] = gold[0]["source_id"]
+        disputed["expected"] = {"answer": PRIVATE, "must_cite": sorted(str(entry["source_id"]) for entry in gold)}
+        _write_research_cases(self.root, (_research_qa_case(question=PRIVATE), shared, disputed))
+        _write_signoffs(self.root, (self.signed, signoffs.Dispute(str(disputed["id"]), "CHU-attorney-1", "2099-01-04")))
+
+        loaded = self.load()
+        self.assertEqual(loaded.disputed_ids, frozenset({disputed["id"]}))
+        self.assertIn(disputed["id"], loaded.active_ids)
+        expected = {
+            self.judged[1].source_id: frozenset({self.judged[1].sha256}),
+            str(shared_gold[0]["source_id"]): frozenset({str(shared_gold[0]["sha256"])}),
+            self.signed.must_cite[1]: frozenset(),
+            self.judged[0].source_id: frozenset({self.judged[0].sha256}),
+        }
+        hashes = sample.gold_hashes(loaded)
+        self.assertEqual(hashes, expected)
+        self.assertEqual(tuple(hashes), tuple(sorted(expected)))
+        self.assertEqual(sample.gold_documents(loaded), (
+            GoldDocument(self.judged[1].source_id, self.judged[1].sha256),
+            GoldDocument(str(shared_gold[0]["source_id"]), str(shared_gold[0]["sha256"])),
+            GoldDocument(self.signed.must_cite[1], None),
+            GoldDocument(self.judged[0].source_id, self.judged[0].sha256),
+        ))
+        self.assertNotIn(str(gold[0]["source_id"]), hashes)
+
+        undisputed = sample.gold_hashes(replace(loaded, disputed_ids=frozenset()))
+        self.assertEqual(undisputed[str(gold[0]["source_id"])], frozenset({str(gold[0]["sha256"])}))
+        self.assertEqual(undisputed[self.judged[0].source_id], frozenset({self.judged[0].sha256, "e" * 64}))
+
     def test_loader_findings_refuse_before_build_and_hide_case_values(self) -> None:
         case = _judgment_case(question=PRIVATE)
         case["review"] = {"by": PRIVATE, "on": "2099-01-03", "accepted_flags": []}

@@ -141,6 +141,7 @@ class _Retrieval:
     object_leg: objectleg.ObjectLegResult
     through_rerank_ms: float | None
     exemption: finalset.SupportExemption | None
+    out_of_corpus_scope: bool
 
 
 @dataclass(frozen=True, repr=False, slots=True)
@@ -424,6 +425,7 @@ class TurnEndpoint:
                             {}, None, 0, returned=0, searches=0, owners={}, cap=0, past_cap=(), past_cap_legs=0,
                         )
                         exemption = None
+                        out_of_corpus_scope = False
                     else:
                         assert generation is not None
                         retrieval = await self._retrieve(
@@ -438,6 +440,7 @@ class TurnEndpoint:
                         retrieval_detail = retrieval.body
                         object_leg = retrieval.object_leg
                         exemption = retrieval.exemption
+                        out_of_corpus_scope = retrieval.out_of_corpus_scope
                     if turn.stop_after == "retrieve":
                         response = JSONResponse(retrieval_detail)
                     else:
@@ -445,13 +448,14 @@ class TurnEndpoint:
                         facts = status_line_facts(
                             lockfiles=lockfiles, plan_outcome=plan_outcome, objects=extracted,
                             object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
-                            court_file=self._court_file,
+                            court_file=self._court_file, out_of_corpus_scope=out_of_corpus_scope,
                         )
                         retrieve_line = statusline.retrieve(
                             lockfiles=facts.lockfiles, named_courts=facts.named_courts,
                             out_of_corpus_courts=facts.out_of_corpus_courts,
                             out_of_corpus_object_count=facts.out_of_corpus_object_count, fallback=facts.fallback,
                             passage_count=facts.passage_count, budget_emptied=facts.budget_emptied,
+                            scope_emptied=facts.scope_emptied,
                             not_searched_count=facts.overflow.past_cap, unseated_count=facts.overflow.unseated,
                         )
                         if final_set.support_level == "none":
@@ -459,8 +463,16 @@ class TurnEndpoint:
                             # Neither sends an answer request, though the turn may have planned earlier.
                             exempt = exemption == "existence"
                             end: events.EndWord = "complete" if exempt else "abstained"
-                            build = notice.empty_result if exempt else notice.abstention_notice
-                            text = build(searched_corpus, facts.out_of_corpus_courts, overflow=facts.overflow)
+                            if exempt:
+                                text = notice.empty_result(
+                                    searched_corpus, facts.out_of_corpus_courts, overflow=facts.overflow,
+                                )
+                            elif facts.scope_emptied:
+                                text = notice.scope_notice(self._searched_corpus(lockfiles, None), facts.out_of_corpus_courts)
+                            else:
+                                text = notice.abstention_notice(
+                                    searched_corpus, facts.out_of_corpus_courts, overflow=facts.overflow,
+                                )
                             turn_log.outcome = end
                             stream = self._fixed_answer(
                                 text, retrieval_detail, started, send_message, turn_log, end=end,
@@ -831,7 +843,7 @@ class TurnEndpoint:
         turn_log.pool = cast(list[dict[str, object]], body["pool"])
         through_rerank_ms = timings_ms["total"] if run_rerank else None
         selected = tuple(by_chunk_id[hit.chunk_id] for hit in final_set.hits)
-        return _Retrieval(body, final_set, selected, object_leg, through_rerank_ms, exemption)
+        return _Retrieval(body, final_set, selected, object_leg, through_rerank_ms, exemption, out_of_corpus_scope)
 
     def _fixed_answer(
         self, text: str, retrieval: dict[str, object], started: float, send: Send, turn_log: TurnLog,

@@ -85,8 +85,9 @@ class TurnProvenance(unittest.TestCase):
         self.assertEqual(final_detail["reserved_exact_object"], config["final_reserved_exact_object"])
         facts = status_line_facts(
             lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
-            stated_scope=None, final_set=final_set, court_file=self.court_file,
+            stated_scope=None, final_set=final_set, court_file=self.court_file, out_of_corpus_scope=False,
         )
+        self.assertIs(facts.scope_emptied, False)
         self.assertEqual(facts.overflow, OverflowCounts(searched=2, past_cap=1, unseated=1))
         prompt = prompt_provenance(
             lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
@@ -110,8 +111,9 @@ class TurnProvenance(unittest.TestCase):
 
         facts = status_line_facts(
             lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
-            stated_scope=None, final_set=self.final_set, court_file=self.court_file,
+            stated_scope=None, final_set=self.final_set, court_file=self.court_file, out_of_corpus_scope=False,
         )
+        self.assertIs(facts.scope_emptied, False)
         prompt = prompt_provenance(
             lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
             stated_scope=None, final_set=self.final_set, court_file=self.court_file,
@@ -278,7 +280,7 @@ class TurnProvenance(unittest.TestCase):
 
         facts = status_line_facts(
             lockfiles=lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
-            stated_scope=scope, final_set=final_set, court_file=court_file,
+            stated_scope=scope, final_set=final_set, court_file=court_file, out_of_corpus_scope=False,
         )
         self.assertEqual(facts, StatusLineFacts(
             lockfiles=tuple(prompt.lockfiles),
@@ -288,6 +290,7 @@ class TurnProvenance(unittest.TestCase):
             fallback=prompt.plan_mode == "fallback",
             passage_count=len(fixture["hits"]),
             budget_emptied=False,
+            scope_emptied=False,
             overflow=OverflowCounts(searched=1),
         ))
         for value in (*named_courts, *lockfiles):
@@ -334,14 +337,17 @@ class TurnProvenance(unittest.TestCase):
         stated_scope = self.court_file.resolve(named, self.lockfiles)
         self.assertIsNotNone(stated_scope)
         object_leg = ObjectLegResult({}, None, 3, 0, 0, {}, cap=config["exact_object_cap"], past_cap=(), past_cap_legs=0)
-        selected = replace(self.final_set, counts={**self.final_set.counts, "object_seats": {}, "scope_dropped": 0})
+        selected = replace(self.final_set, counts={
+            **self.final_set.counts, "object_seats": {}, "scope_dropped": 0, "budget_dropped": 0,
+        })
         unsupported = replace(selected, hits=(), support_level="none")
         for final_set, rule_applied, dropped in (
             (selected, False, 0),
+            (unsupported, False, 0),
             (emptied_by_scope(selected), True, len(selected.hits)),
             (emptied_by_scope(unsupported), True, 0),
         ):
-            with self.subTest(rule_applied=rule_applied, dropped=dropped):
+            with self.subTest(rule_applied=rule_applied, dropped=dropped, support_level=final_set.support_level):
                 reply = retrieval_provenance(
                     config=config, collection="fixture-caselaw", legs={}, fusion=FusionResult((), {}),
                     objects=(), object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
@@ -353,13 +359,14 @@ class TurnProvenance(unittest.TestCase):
                 self.assertIs(filters["user_stated_scope"]["names_installed"], False)
                 self.assertIs(support["out_of_corpus_scope"], rule_applied)
                 self.assertEqual(final_detail["scope_dropped"], dropped)
-                if rule_applied:
-                    facts = status_line_facts(
-                        lockfiles=self.lockfiles, plan_outcome=None, objects=(), object_leg=object_leg,
-                        stated_scope=stated_scope, final_set=final_set, court_file=self.court_file,
-                    )
-                    self.assertEqual(facts.passage_count, 0)
-                    self.assertFalse(facts.budget_emptied)
+                facts = status_line_facts(
+                    lockfiles=self.lockfiles, plan_outcome=None, objects=(), object_leg=object_leg,
+                    stated_scope=stated_scope, final_set=final_set, court_file=self.court_file,
+                    out_of_corpus_scope=rule_applied,
+                )
+                self.assertIs(facts.scope_emptied, rule_applied)
+                self.assertEqual(facts.passage_count, len(final_set.hits))
+                self.assertFalse(facts.budget_emptied)
 
     def test_frozen_reply_records_the_scope_but_never_applies_the_rule(self) -> None:
         config = effective_config(reranker=False)

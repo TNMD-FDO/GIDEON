@@ -37,6 +37,11 @@ _FOOTER: Final = (
     "GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
 )
 _OUT_OF_CORPUS_COURT: Final = "The court you named, {court}, is outside GIDEON's corpus."
+_OUT_OF_CORPUS_COURTS: Final = "The courts you named, {courts}, are outside GIDEON's corpus."
+_SCOPE_REASON_ONE: Final = "Legal does not answer a question about that court from other courts' case law."
+_SCOPE_REASON_MANY: Final = "Legal does not answer a question about those courts from other courts' case law."
+_SCOPE_HOLDINGS: Final = "GIDEON holds: {courts}, case law as of {case_law_date}."
+_SCOPE_CLOSING: Final = "To search what GIDEON holds, ask the question again without naming a court."
 _CLOSING: Final = "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here."
 _EMPTY_RESULT_OPENING: Final = "Legal found no holding on this in GIDEON's corpus."
 SEARCH_UNAVAILABLE: Final = "Legal's search is unavailable right now. Try again later."
@@ -94,9 +99,10 @@ _MONTHS: Final = (
 _LOCKFILE_LABEL_PATTERN = r"corpus-[0-9]{4}-[0-9]{2}-[0-9]{2}"
 LOCKFILE_LABELS_PATTERN: Final = rf"{_LOCKFILE_LABEL_PATTERN}(?:, {_LOCKFILE_LABEL_PATTERN})*"
 _DATE_PATTERN = rf"(?:{'|'.join(_MONTHS)}) (?:[1-9]|[12][0-9]|3[01]), [0-9]{{4}}"
+_COURT_NAMES_PATTERN = r"[^\r\n]+?"
 _SEARCHED_PATTERN = (
     re.escape(_SEARCHED)
-    .replace(re.escape("{courts}"), r"[^\r\n]+?")
+    .replace(re.escape("{courts}"), _COURT_NAMES_PATTERN)
     .replace(re.escape("{case_law_date}"), _DATE_PATTERN)
 )
 _CLOSING_SENTENCE_PATTERN = rf"(?:{re.escape(EXISTENCE_SCOPE)}|{re.escape(_EVERY_INSTANCE)})"
@@ -119,11 +125,18 @@ REACH_PATTERN: Final = "(?:" + "|".join(
 ) + ")"
 THIN_SUPPORT_PATTERN: Final = re.escape(_THIN_SUPPORT)
 FOOTER_PATTERN: Final = re.escape(_FOOTER).replace(re.escape("{labels}"), LOCKFILE_LABELS_PATTERN)
+_OUT_OF_CORPUS_COURT_PATTERN = re.escape(_OUT_OF_CORPUS_COURT).replace(re.escape("{court}"), r"[^\r\n]+")
 FIXED_PARAGRAPH_PATTERN: Final = "|".join((
     THIN_SUPPORT_PATTERN,
     REACH_PATTERN,
     FOOTER_PATTERN,
-    re.escape(_OUT_OF_CORPUS_COURT).replace(re.escape("{court}"), r"[^\r\n]+"),
+    _OUT_OF_CORPUS_COURT_PATTERN,
+    _OUT_OF_CORPUS_COURT_PATTERN + re.escape(f" {_SCOPE_REASON_ONE}"),
+    re.escape(f"{_OUT_OF_CORPUS_COURTS} {_SCOPE_REASON_MANY}").replace(re.escape("{courts}"), _COURT_NAMES_PATTERN),
+    re.escape(_SCOPE_HOLDINGS)
+    .replace(re.escape("{courts}"), _COURT_NAMES_PATTERN)
+    .replace(re.escape("{case_law_date}"), _DATE_PATTERN),
+    re.escape(_SCOPE_CLOSING),
     *(re.escape(text) for text in (_OPENING, _CLOSING, _EMPTY_RESULT_OPENING, EXISTENCE_SCOPE, NOTHING_SURVIVES_NOTICE)),
 ))
 
@@ -193,16 +206,18 @@ def render_case_law_date(iso_date: str) -> str:
     return f"{_MONTHS[parsed.month - 1]} {parsed.day}, {parsed.year:04d}"
 
 
+def _join_court_names(court_names: Sequence[str]) -> str:
+    if len(court_names) <= 2:
+        return " and ".join(court_names)
+    return ", ".join(court_names[:-1]) + f", and {court_names[-1]}"
+
+
 def searched_sentence(court_names: Sequence[str], case_law_date: str) -> str:
     """Name the courts searched in display order and the date of their case law."""
 
     if not court_names:
         raise ValueError("at least one searched court is required")
-    if len(court_names) <= 2:
-        courts = " and ".join(court_names)
-    else:
-        courts = ", ".join(court_names[:-1]) + f", and {court_names[-1]}"
-    return _SEARCHED.format(courts=courts, case_law_date=render_case_law_date(case_law_date))
+    return _SEARCHED.format(courts=_join_court_names(court_names), case_law_date=render_case_law_date(case_law_date))
 
 
 def _past_cap_sentence(overflow: OverflowCounts) -> str:
@@ -284,6 +299,25 @@ def abstention_notice(
     """Render the abstention with the courts and any references skipped at the cap."""
 
     return "\n\n".join((_OPENING, *_search_paragraphs(corpus, out_of_corpus_courts, overflow), _CLOSING))
+
+
+def scope_notice(corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str]) -> str:
+    """Explain a scope abstention and list the pinned corpus's holdings."""
+
+    if not out_of_corpus_courts:
+        raise ValueError("at least one out-of-corpus court is required")
+    if not corpus.court_names:
+        raise ValueError("at least one installed court is required")
+
+    if len(out_of_corpus_courts) == 1:
+        reason = f"{_OUT_OF_CORPUS_COURT.format(court=out_of_corpus_courts[0])} {_SCOPE_REASON_ONE}"
+    else:
+        named = _join_court_names(out_of_corpus_courts)
+        reason = f"{_OUT_OF_CORPUS_COURTS.format(courts=named)} {_SCOPE_REASON_MANY}"
+    holdings = _SCOPE_HOLDINGS.format(
+        courts=_join_court_names(corpus.court_names), case_law_date=render_case_law_date(corpus.case_law_date),
+    )
+    return "\n\n".join((reason, holdings, _SCOPE_CLOSING))
 
 
 def empty_result(

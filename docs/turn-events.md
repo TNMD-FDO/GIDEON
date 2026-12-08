@@ -117,7 +117,7 @@ The terminal `answer` carries the same refusal as a closing part.
 
 ## A reply replaced whole
 
-A reply replaced whole carries a notice in `text` and an empty `sentences` array. This happens when the end word is `abstained` or `unverified`, or when the end word is `complete` and the stream went directly from `retrieve` to `answer`. An `abstained` or direct `complete` reply has an empty `parts` array because its notice already includes the searched courts when applicable. An `unverified` reply carries a `reach` part if there are searched courts to list.
+A reply replaced whole carries a notice in `text` and an empty `sentences` array. This happens when the end word is `abstained` or `unverified`, or when the end word is `complete` and the stream went directly from `retrieve` to `answer`. An `abstained` or direct `complete` reply has an empty `parts` array because its notice already names the courts it concerns. Most such notices list the courts searched when there are any. When the server declines to answer because a question names only courts outside the corpus, the `abstained` reply instead carries a notice listing every court the corpus holds, which includes courts the turn did not search, because the reader needs to know what a question without the court would search. A direct `complete` reply to such a question still lists the courts searched. An `unverified` reply carries a `reach` part if there are searched courts to list.
 
 ## Closing parts
 

@@ -14,6 +14,11 @@ from test_host_import_boundary import (
     iter_imports,
     module_name,
 )
+from test_turn_notice import (
+    SCOPE_NOTICE_CLOSING,
+    SCOPE_NOTICE_HOLDINGS,
+    SCOPE_NOTICE_OPENINGS,
+)
 
 from gideon.evaluation import answer_gates, bound
 from gideon.guardrail.families import REFUSALS
@@ -146,11 +151,16 @@ class AnswerGates(unittest.TestCase):
         corpus = _Corpus()
         outsiders = ("Fictitious Outside Court [8]",)
         overflow = notice.OverflowCounts(searched=5, past_cap=2, unseated=1)
+        scope_notices = tuple(
+            "\n\n".join((opening, SCOPE_NOTICE_HOLDINGS[0], SCOPE_NOTICE_CLOSING))
+            for opening in SCOPE_NOTICE_OPENINGS[:2]
+        )
         fixed = (
             notice.abstention_notice(corpus, outsiders, overflow=overflow),
             notice.empty_result(corpus, outsiders, overflow=overflow),
             notice.closing_block(corpus, ("corpus-2097-04-03",), checked_text=True, support_level="thin", overflow=overflow),
             notice.NOTHING_SURVIVES_NOTICE,
+            *scope_notices,
             *REFUSALS,
         )
         for paragraph in fixed:

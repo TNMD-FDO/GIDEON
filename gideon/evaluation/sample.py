@@ -10,11 +10,18 @@ from gideon.host.index import header as context_header
 
 
 def _gold_sources(loaded: evalset.LoadedSet) -> Iterator[tuple[str, str | None]]:
-    """Walk judged and case-gold ids and hashes, then every sign-off's unversioned must-cite ids."""
+    """Walk judged and case-gold ids and hashes, then every sign-off's unversioned must-cite ids.
+
+    A disputed case's gold is skipped, id and hash both: no runner reads the
+    case, and its hash must not mark a document another case or a judgment
+    names as changed.
+    """
 
     for judgment in loaded.judgments:
         yield judgment.source_id, judgment.sha256
     for case_id in loaded.active_ids:
+        if case_id in loaded.disputed_ids:
+            continue
         gold = loaded.cases_by_id[case_id].get("gold", [])
         assert isinstance(gold, list)
         for entry in gold:
