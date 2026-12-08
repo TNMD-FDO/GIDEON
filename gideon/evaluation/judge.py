@@ -256,16 +256,23 @@ PASSAGE_RELEVANCE_VERDICT_SCHEMA: Final[Mapping[str, object]] = {
 # verdict response, first sized at 2048 from the structured engine check and
 # corrected to 4096 by a guardrails measurement: five of 81 false-refusal
 # readings spent the whole 2048 inside the reasoning block, and the largest
-# completed reading used 2010. At the measured 2048 tokens in 43.7 s, a
-# reading that spends the whole reserve takes about 87 s, inside
-# JUDGE_TIMEOUT_SECONDS. A later correction is this constant and this
-# comment under the same prompt ids. A grading retried after a length finish
-# can spend twice the request's token reserve.
-JUDGE_MAX_TOKENS: Final[int] = 4096
-# exempt: acceptance bounds. The starting request bound for one
-# serial judge request, sized from the structured engine check. A retried
-# grading can spend twice this bound.
-JUDGE_TIMEOUT_SECONDS: Final[int] = 180
+# completed reading used 2010. Decided at 16384 on 2026-12-07 by a ceiling
+# reading: two passes graded each of production's 48 synthesis answers once
+# under each synthesis prompt at a 16384-token reserve, 192 first attempts
+# in all. 42 passed the old 4096, none reached the ceiling, and the largest
+# that finished used 11289. The reserve is the smallest multiple of 4096 at
+# least 1.25 times that largest finished attempt. It decides whether a
+# grading finishes and never its grade, and every caller of grade shares it.
+# A later correction is this constant and this comment under the same prompt
+# ids. A grading retried after a length finish can spend twice the request's
+# token reserve.
+JUDGE_MAX_TOKENS: Final[int] = 16384
+# exempt: acceptance bounds. The request bound for one serial judge request
+# at that reserve. In the same reading the slowest finished attempt that had
+# the engine to itself ran at 44.3 tokens a second, so a whole reserve takes
+# about 370 s; the bound is that time plus 25 %, rounded up to whole
+# minutes. A retried grading can spend twice this bound.
+JUDGE_TIMEOUT_SECONDS: Final[int] = 480
 
 
 @dataclass(frozen=True, slots=True)

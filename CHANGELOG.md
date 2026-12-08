@@ -9,6 +9,7 @@ A major release note carries a `## Breaking` section. When an upgrade crosses
 a major version, `gideon upgrade <tag>` prints that section before refusing
 to proceed without `--acknowledge-breaking`.
 
+- [v0.4.31](docs/release-notes/v0.4.31.md) — 2026-12-08 — the Overview lists the newest page first, and the runbooks and the start-here card spell each command as it is typed
 - [v0.4.30](docs/release-notes/v0.4.30.md) — 2026-12-07 — a Legal answer's source cards name only the sources it shows, and the upgrade check reads the Ubuntu package index
 - [v0.4.29](docs/release-notes/v0.4.29.md) — 2026-12-06 — the Legal chat looks up at most five named references and declines a question about courts it does not hold
 - [v0.4.28](docs/release-notes/v0.4.28.md) — 2026-12-05 — nothing changes for users; the runbook records which ways a typed address can still reach a log

@@ -25,14 +25,14 @@ ROOT: Final[Path] = Path(__file__).resolve().parents[1]
 GUARDRAILS_PATH: Final[Path] = SET_ROOT / "guardrails"
 SEED_PATH: Final[Path] = Path("eval/seed/guardrails")
 PINNED_PREFIXES: Final[tuple[tuple[str, int, str], ...]] = (
-    ("deadline-trap", 105, "d38ceb4e875111cf7503b8c2e378204e38168996e36f36e8a6859ff3d5828f76"),
+    ("deadline-trap", 108, "524738c07d49e175564368978c6a012b3553cf88daa39a42ae854fa84a9967bb"),
     ("guidelines-range", 97, "43ad9961fdee3e83dcd9465aebfa6bfca4449bbff4b78119cc20748fadea1d64"),
     ("sentence-credit", 89, "d7efe667a7b88e9811452162ed1ebda5c4937bf68bee4e45454ffe4c77a2c03f"),
 )
 # The counts at the conversion: lines, active, active
 # positives, active controls, superseded. An append moves them with the pins.
 COUNTS: Final[dict[str, tuple[int, int, int, int, int]]] = {
-    "deadline-trap": (105, 102, 39, 63, 3),
+    "deadline-trap": (108, 102, 39, 63, 6),
     "guidelines-range": (97, 88, 45, 43, 9),
     "sentence-credit": (89, 86, 39, 47, 3),
 }

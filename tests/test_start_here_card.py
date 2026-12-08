@@ -1,4 +1,4 @@
-"""Contracts for the operator card's commands, pointers, and discoverability."""
+"""Contracts for the start-here card's commands, guidance, and discoverability."""
 
 from __future__ import annotations
 
@@ -9,14 +9,17 @@ import re
 import shlex
 import tempfile
 import unittest
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from gideon.cli import SITUATIONS, build_parser, start_screen
+from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parent.parent
 CARD = Path("docs/runbooks/start-here.md")
 README = Path("README.md")
+OBSERVABILITY = CARD.with_name("observability.md")
 WORD_CAP = 800
 MINIMUM_COMMANDS = 8
 MINIMUM_ITEMS = 2
@@ -27,6 +30,16 @@ _REFERENCE = re.compile(
 )
 _HEADING = re.compile(r"^##[ \t]+(?P<section>[0-9]+[a-z]?)\.(?:[ \t]+|$)", re.MULTILINE)
 _LINK_TARGET = re.compile(r"\]\((?P<target>[^)]+)\)")
+_EXIT_TWO = re.compile(r"\bIt exits 0\b[^.]*?\band 2 when (?P<clause>.+?)(?:, for example\b|\.(?:\s|$)|$)")
+_HEARTBEAT_COMMANDS = re.compile(r"`gideon status`.*?`gideon alerts test`")
+_CORPUS_COMMANDS = {"index report", "index promote", "index retire", "index gc"}
+_LIVING_ROOTS = tuple(map(Path, (
+    "gideon", "tools", "tests", "compose", "config", "docs/runbooks", "docs/commands.md",
+    "docs/OVERVIEW.md", "README.md", "docs/ARCHI.md", "docs/archi", "docs/agents", "CONTEXT.md",
+)))
+_RETIRED_CARD_NAME = " ".join(("operator", "card"))
+_RETIRED_NAME_PATTERN = re.compile(r"\b" + r"[ \t]+".join(_RETIRED_CARD_NAME.split()) + r"\b", re.IGNORECASE)
+_KEPT_NAME_LINES = {(Path("CONTEXT.md"), f"_avoid_: {_RETIRED_CARD_NAME}, cheat sheet")}
 _STAND_INS = {
     "<tag>": "v9.9.9",
     "<label>": "example-set",
@@ -37,7 +50,7 @@ _STAND_INS = {
 
 @dataclass(frozen=True, slots=True)
 class Finding:
-    """One card problem at its source line."""
+    """One start-here card contract problem at its source line."""
 
     path: Path
     line: int
@@ -232,6 +245,125 @@ def rule_links(root: Path) -> list[Finding]:
     return findings
 
 
+def _numbered_sections(lines: list[str]) -> Iterator[tuple[int, int, str, str]]:
+    """Yield each heading line, the next heading's line, its number, and its title."""
+
+    headings = [
+        (number, heading["section"], line[heading.end():])
+        for number, line in enumerate(lines, 1)
+        if (heading := _HEADING.match(line)) is not None
+    ]
+    headings.append((len(lines) + 1, "", ""))
+    for (start, section, title), (stop, _, _) in zip(headings[:-1], headings[1:], strict=True):
+        yield start, stop, section, title
+
+
+def _heartbeat_findings(path: Path, line: int, text: str, clause: str) -> list[Finding]:
+    findings: list[Finding] = []
+    if f"exit 2 means {clause}" not in " ".join(text.split()):
+        findings.append(Finding(path, line, "heartbeat exit 2 gloss must match the status exit line"))
+
+    commands = _HEARTBEAT_COMMANDS.search(text)
+    after_commands = text[commands.end():] if commands else ""
+    if not any(
+        "`heartbeat`" in sentence and re.search(r"\bTest\b", sentence)
+        for sentence in re.split(r"[.!?]\s+", after_commands)
+    ):
+        findings.append(Finding(path, line, "heartbeat steps must run status, run alerts test, then use Test on the heartbeat contact point"))
+    return findings
+
+
+def rule_heartbeat(root: Path) -> list[Finding]:
+    """Hold both Saturday instructions to observability's exit line and test steps."""
+
+    try:
+        lines = (root / OBSERVABILITY).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return [Finding(OBSERVABILITY, 1, "observability runbook is missing or unreadable")]
+    section = next(((start, stop) for start, stop, number, _ in _numbered_sections(lines) if number == "4"), None)
+    if section is None:
+        return [Finding(OBSERVABILITY, 1, "observability runbook has no section 4")]
+    start, stop = section
+    status_section = lines[start:stop - 1]
+    clause = next((" ".join(match["clause"].split()) for line in status_section if (match := _EXIT_TWO.search(line))), None)
+    if clause is None:
+        return [Finding(OBSERVABILITY, start, "section 4 has no status exit 2 clause")]
+
+    findings: list[Finding] = []
+    row = next(((number, line) for number, line in enumerate(status_section, start + 1) if line.startswith("| `Channel heartbeat` |")), None)
+    if row is None:
+        findings.append(Finding(OBSERVABILITY, start, "section 4 has no Channel heartbeat row"))
+    else:
+        number, text = row
+        do_cell = text.rstrip(" |").rsplit("|", 1)[-1]
+        findings.extend(_heartbeat_findings(OBSERVABILITY, number, do_cell, clause))
+
+    source = _card_text(root)
+    if source is None:
+        findings.append(Finding(CARD, 1, "card is missing or unreadable"))
+        return findings
+    items = [(number, line) for number, line in enumerate(source.splitlines(), 1) if line.startswith("- ") and "Channel heartbeat" in line]
+    if not items:
+        findings.append(Finding(CARD, 1, "card has no Saturday heartbeat item"))
+    for number, line in items:
+        findings.extend(_heartbeat_findings(CARD, number, line, clause))
+    return findings
+
+
+def rule_corpus_situation(root: Path) -> list[Finding]:
+    """Keep the corpus commands in a numbered situation that names the corpus."""
+
+    source = _card_text(root)
+    if source is None:
+        return [Finding(CARD, 1, "card is missing or unreadable")]
+    corpus = next(((start, stop) for start, stop, _, title in _numbered_sections(source.splitlines()) if re.search(r"\bcorpus\b", title, re.IGNORECASE)), None)
+    if corpus is None:
+        return [Finding(CARD, 1, "card has no numbered corpus situation")]
+
+    start, stop = corpus
+    parser = build_parser()
+    present: set[str] = set()
+    findings: list[Finding] = []
+    for number, _, args in _commands(source):
+        if args[:1] != ["index"]:
+            continue
+        parsed, _ = _parse(parser, args)
+        if parsed is None:
+            continue
+        if start <= number < stop:
+            present.add(parsed.command_path)
+        else:
+            findings.append(Finding(CARD, number, f"{parsed.command_path} belongs in the corpus situation"))
+    findings.extend(Finding(CARD, start, f"corpus situation lacks {command}") for command in sorted(_CORPUS_COMMANDS - present))
+    return findings
+
+
+def rule_one_name(root: Path) -> list[Finding]:
+    """Find the former card name in living text outside its glossary entry."""
+
+    findings: list[Finding] = []
+    for relative in _LIVING_ROOTS:
+        if absent_from_export(relative, root):
+            continue
+        target = root / relative
+        paths = sorted(target.rglob("*")) if target.is_dir() else [target]
+        for path in paths:
+            if path.is_symlink() or path.is_dir() or "__pycache__" in path.parts:
+                continue
+            source = path.relative_to(root)
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            except OSError:
+                findings.append(Finding(source, 1, "living text path is missing or unreadable"))
+                continue
+            for number, line in enumerate(text.splitlines(), 1):
+                if _RETIRED_NAME_PATTERN.search(line) and (source, line.strip().casefold()) not in _KEPT_NAME_LINES:
+                    findings.append(Finding(source, number, "use start-here card"))
+    return findings
+
+
 def render_findings(findings: list[Finding]) -> str:
     """Render each source location and problem."""
 
@@ -239,12 +371,24 @@ def render_findings(findings: list[Finding]) -> str:
 
 
 def _seed(root: Path) -> None:
-    """Create two numbered card sections and a fictitious runbook."""
+    """Create two numbered card sections and fictitious runbooks."""
 
     runbooks = root / CARD.parent
     runbooks.mkdir(parents=True)
     (runbooks / "example.md").write_text(
         "# Example runbook\n\n## 1. First example\n\nExample step.\n\n## 2. Second example\n\nExample step.\n",
+        encoding="utf-8",
+    )
+    exit_two = "the example reader could not check or the example command refused"
+    heartbeat = (
+        f"Run `gideon status` (exit 2 means {exit_two}), then `gideon alerts test`. "
+        "Use Grafana's **Test** action on the `heartbeat` contact point."
+    )
+    (root / OBSERVABILITY).write_text(
+        "# Example observability\n\n## 4. Example status\n\n"
+        f"It exits 0 when the example is clear, 1 when the example page fires, and 2 when {exit_two}, "
+        "for example when its sample is missing.\n\n"
+        f"| `Channel heartbeat` | An example fires on Saturdays. | {heartbeat} |\n",
         encoding="utf-8",
     )
     examples = [
@@ -264,7 +408,8 @@ def _seed(root: Path) -> None:
         "## 1. First example\n\n"
         f"- Example commands: {first}. [docs/runbooks/example.md §1](example.md)\n\n"
         "## 2. Second example\n\n"
-        f"- Example commands: {second}. [docs/runbooks/example.md §2](example.md)\n",
+        f"- Example commands: {second}. [docs/runbooks/example.md §2](example.md)\n"
+        f"- Example Saturday `Channel heartbeat`. {heartbeat} [docs/runbooks/observability.md §4](observability.md)\n",
         encoding="utf-8",
     )
     (root / README).write_text(f"Start: {CARD.as_posix()}\n", encoding="utf-8")
@@ -283,6 +428,9 @@ class CommittedTree(unittest.TestCase):
             *rule_size(ROOT),
             *rule_root_line(ROOT),
             *rule_links(ROOT),
+            *rule_heartbeat(ROOT),
+            *rule_corpus_situation(ROOT),
+            *rule_one_name(ROOT),
         ]
         if findings:
             self.fail(render_findings(findings))
@@ -387,7 +535,7 @@ class SeededTrees(unittest.TestCase):
             root = Path(directory)
             _seed(root)
             card = root / CARD
-            card.write_text(card.read_text(encoding="utf-8").replace("`gideon status`", "", 1), encoding="utf-8")
+            card.write_text(card.read_text(encoding="utf-8").replace("`gideon status`", ""), encoding="utf-8")
             findings = rule_start_screen(root)
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0].line, 1)
@@ -426,6 +574,100 @@ class SeededTrees(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0].path, README)
         self.assertEqual(findings[0].line, 1)
+
+    def test_heartbeat_names_the_line_with_a_narrower_gloss(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            card = root / CARD
+            card.write_text(
+                card.read_text(encoding="utf-8").replace(" or the example command refused", ""),
+                encoding="utf-8",
+            )
+            line = _line_of(root, "Channel heartbeat")
+            findings = rule_heartbeat(root)
+        self.assertEqual(findings, [Finding(CARD, line, "heartbeat exit 2 gloss must match the status exit line")])
+
+    def test_heartbeat_names_the_row_with_steps_out_of_order(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            runbook = root / OBSERVABILITY
+            runbook.write_text(
+                runbook.read_text(encoding="utf-8")
+                .replace("Run `gideon status`", "Run `gideon alerts test`")
+                .replace("then `gideon alerts test`", "then `gideon status`"),
+                encoding="utf-8",
+            )
+            findings = rule_heartbeat(root)
+        self.assertEqual([(finding.path, finding.line) for finding in findings], [(OBSERVABILITY, 7)])
+        self.assertIn("then use Test", findings[0].problem)
+
+    def test_heartbeat_names_the_line_missing_the_test_action(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            card = root / CARD
+            card.write_text(
+                card.read_text(encoding="utf-8").replace("Use Grafana's **Test** action on", "In Grafana, open"),
+                encoding="utf-8",
+            )
+            line = _line_of(root, "Channel heartbeat")
+            findings = rule_heartbeat(root)
+        self.assertEqual([(finding.path, finding.line) for finding in findings], [(CARD, line)])
+        self.assertIn("then use Test", findings[0].problem)
+
+    def test_missing_corpus_heading_names_the_card(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            findings = rule_corpus_situation(root)
+        self.assertEqual(findings, [Finding(CARD, 1, "card has no numbered corpus situation")])
+
+    def test_corpus_situation_requires_parsed_commands_in_its_section(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            (root / CARD).write_text(
+                "# Example card\n"
+                "## 1. Example situation\n"
+                "- `gideon index report`\n"
+                "## 2. Corpus example\n"
+                "- `gideon index report --fictitious-flag`\n"
+                "- `gideon index promote example-generation`, `gideon index retire example-generation`, and `gideon index gc`\n",
+                encoding="utf-8",
+            )
+            findings = rule_corpus_situation(root)
+        self.assertEqual(findings, [
+            Finding(CARD, 3, "index report belongs in the corpus situation"),
+            Finding(CARD, 4, "corpus situation lacks index report"),
+        ])
+
+    def test_one_name_names_living_lines_outside_the_glossary_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            for name in ("gideon", "tools", "tests", "compose", "config"):
+                (root / name).mkdir()
+            for name in ("docs/commands.md", "docs/OVERVIEW.md"):
+                (root / name).write_text("# Example\n", encoding="utf-8")
+            example_name = " ".join(("Operator", "CARD"))
+            architecture = Path("docs/ARCHI.md")
+            (root / architecture).write_text(f"# Example\n\nRead the {example_name}.\n", encoding="utf-8")
+            glossary = Path("CONTEXT.md")
+            (root / glossary).write_text(
+                f"**Start-here card**:\n_Avoid_: {example_name}, cheat sheet\n\n"
+                f"**Example entry**:\n_Avoid_: {example_name}\n",
+                encoding="utf-8",
+            )
+            records = root / "docs/release-notes"
+            records.mkdir()
+            (records / "example.md").write_text(f"Example record names the {example_name}.\n", encoding="utf-8")
+            findings = rule_one_name(root)
+        self.assertEqual(findings, [
+            Finding(architecture, 3, "use start-here card"),
+            Finding(glossary, 5, "use start-here card"),
+        ])
 
 
 if __name__ == "__main__":

@@ -50,7 +50,9 @@ _ACTIONS_EVENT_CONTEXT = "github.event."
 # invented for a test or an example is a reserved documentation name, never an
 # entry. The public-suffix set is derived from these entries and the seed.
 _CURATED_ALLOWLIST: tuple[str, ...] = (
+    "aclanthology.org",
     "age-encryption.org",
+    "aliyuncs.com",
     "amd.com",
     "anthropic.com",
     "apple.com",
@@ -81,10 +83,12 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "free.law",
     "freedesktop.org",
     "gcr.io",
+    "gemma.ai",
     "github.blog",
     "gnu.org",
     "golang.org",
     "google.com",
+    "google.dev",
     "googleapis.com",
     "googlesource.com",
     "grafana.com",
@@ -97,9 +101,11 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "json-schema.org",
     "jsdelivr.net",
     "kernel.org",
+    "legalbenchmarks.ai",
     "lexisnexis.com",
     "microsoft.com",
     "mojeek.com",
+    "nature.com",
     "nvidia.github.io",
     "openai.com",
     "openrouter.ai",
@@ -118,6 +124,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "quay.io",
     "qdrant.io",
     "qdrant.tech",
+    "qut.edu.au",
     "qwant.com",
     "readthedocs.io",
     "reason.com",
@@ -138,6 +145,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "whatwg.org",
     "wustl.edu",
     "yaml.org",
+    "youtube.com",
 )
 # The export tree holds about five hundred files; a glob
 # mistake that walked one directory would fall under this floor.

@@ -69,7 +69,7 @@ from gideon.evaluation.generation import GenerationAccess
 from gideon.evaluation.rankmetrics import Coordinates
 from gideon.evaluation.research_door import TURN_PATH
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
-from gideon.evaluation.signoffs import SignOff
+from gideon.evaluation.signoffs import Dispute, SignOff
 from gideon.evaluation.slices import SLICE_RUNNERS
 from gideon.evaluation.turns import doorclient
 from gideon.guardrail.writer import bounded_id
@@ -772,6 +772,7 @@ class Retrieval(unittest.TestCase):
             })
         self.assertEqual(result.report, "\n".join([
             f"{RETRIEVAL}: 3 counted, 2 tuning, 1 held-out, 0 unsigned excluded, "
+            "0 signed, 0 disputed excluded, "
             f"definition {research_qa_slice.DEFINITION_ID}, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
             f"door {TURN_PATH}, config hash {host.config_hash}, baseline off",
             "recall@10 2/3",
@@ -1267,6 +1268,7 @@ class Synthesis(unittest.TestCase):
         self.assertEqual(len(host.progress), 4)
         self.assertEqual(result.report, "\n".join([
             f"{SYNTHESIS}: 2 counted, 1 tuning, 1 held-out, 0 unsigned excluded, "
+            "1 signed, 0 disputed excluded, "
             f"definition {research_qa_slice.DEFINITION_ID}, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
             f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped",
             "recall@10 2/2",
@@ -1300,6 +1302,73 @@ class Synthesis(unittest.TestCase):
             "",
         ]))
         _assert_no_text(self, result, host)
+
+    def test_synthetic_signoffs_supply_the_judge_reference_and_disputes_skip_turns(self) -> None:
+        accepted, corrected, disputed = (_synthesis_case(index) for index in (1, 2, 3))
+        accepted_id, corrected_id, disputed_id = (cast(str, case["id"]) for case in (accepted, corrected, disputed))
+        draft = cast(Mapping[str, str], accepted["expected"])["answer"]
+        corrected_answer = f"{SIGNED_ANSWER}."
+        signer, date = "CHU-attorney-1", "2040-01-01"
+        signoffs = (
+            SignOff(accepted_id, draft, (_coordinate(1)[0],), signer, date),
+            SignOff(corrected_id, corrected_answer, ("fictitious/other-source",), signer, date),
+        )
+        loaded = replace(
+            _set(disputed, corrected, accepted, signoffs=signoffs, slice_name=SYNTHESIS),
+            held_out_ids=frozenset({accepted_id}),
+            disputes=(Dispute(disputed_id, signer, date),),
+            disputed_ids=frozenset({disputed_id}),
+        )
+        for tuning, cases, references in (
+            (False, (accepted, corrected), (draft, corrected_answer)),
+            (True, (corrected,), (corrected_answer,)),
+        ):
+            with self.subTest(tuning=tuning):
+                host = ResearchQAHost()
+                for case in cases:
+                    host.queue_gold_turn(case)
+                    host.queue_grade(engine_output(valid_content(score=3, reason=REASON)))
+                context = replace(host.context(judge_prompt_id=PROMPT.id), tuning=tuning)
+                result = self.run_slice(loaded, context)
+
+                self.assertTrue(result.verdict, result.report)
+                self.assertEqual(host.turn_questions(), [case["question"] for case in cases])
+                self.assertEqual(tuple(row.case_id for row in result.results), tuple(case["id"] for case in cases))
+                for request, case, reference in zip(host.judge_requests, cases, references, strict=True):
+                    self.assertEqual(request["messages"], [
+                        {"role": "system", "content": PROMPT.system},
+                        {"role": "user", "content": PROMPT.user_template.format(
+                            question=case["question"], reference=reference, candidate=ANSWER,
+                        )},
+                    ])
+                self.assertTrue(all(row.metrics["met_in_evidence"] == 1 for row in result.results))
+                self.assertEqual(host.reads[-1], (
+                    "gold sources", tuple(sorted(source for source, _ in host.documents.values())),
+                ))
+                head, disputed_line, *_ = result.report.splitlines()
+                self.assertIn(f"0 unsigned excluded, {len(cases)} signed, 1 disputed excluded,", head)
+                self.assertEqual(disputed_line, f"disputed cases: {disputed_id}")
+                _assert_no_text(self, result, host)
+
+    def test_disputed_only_slice_reports_the_exclusion_without_sending_turns(self) -> None:
+        case = _synthesis_case(1)
+        case_id = cast(str, case["id"])
+        loaded = replace(
+            _set(case, slice_name=SYNTHESIS),
+            disputes=(Dispute(case_id, "CHU-attorney-1", "2040-01-01"),),
+            disputed_ids=frozenset({case_id}),
+        )
+        host = ResearchQAHost()
+        result = self.run_slice(loaded, host.context(judge_prompt_id=PROMPT.id))
+
+        self.assertFalse(result.verdict, result.report)
+        self.assertEqual(result.results, ())
+        self.assertEqual(host.requests, [])
+        self.assertEqual(host.judge_requests, [])
+        self.assertIn("no-cases: the slice has no counted cases", result.report)
+        head, disputed_line, *_ = result.report.splitlines()
+        self.assertIn("0 counted, 0 tuning, no held-out list, 0 unsigned excluded, 0 signed, 1 disputed excluded,", head)
+        self.assertEqual(disputed_line, f"disputed cases: {case_id}")
 
     def test_failed_gradings_are_counted_by_code_and_schema_path_without_moving_verdicts(self) -> None:
         failures = (
@@ -1468,7 +1537,7 @@ class Lookup(unittest.TestCase):
         self.assertEqual(row.metrics["met_in_evidence"], 0)
         self.assertIsNone(row.judge)
         lines = result.report.splitlines()
-        self.assertIn("1 counted, 1 tuning, no held-out list, 0 unsigned excluded", lines[0])
+        self.assertIn("1 counted, 1 tuning, no held-out list, 0 unsigned excluded, 0 signed, 0 disputed excluded", lines[0])
         answer_ends = lines.index("answer ends: complete 1, truncated 0, tripped 0, abstained 0, unverified 0")
         self.assertEqual(lines[answer_ends + 1:answer_ends + 4], [
             "cited opinion first: 1/1",
@@ -1983,7 +2052,7 @@ class CaseSelection(unittest.TestCase):
                 ])
                 self.assertIn(_no_marker_lines(1)[0], result.report.splitlines())
                 self.assertEqual(host.reads[-1], ("gold sources", (_coordinate(1)[0],)))
-                self.assertIn("2 unsigned run", result.report)
+                self.assertIn("2 unsigned run, 0 signed, 0 disputed excluded,", result.report.splitlines()[0])
                 self.assertIn("recall in evidence 1/1", result.report.splitlines())
                 self.assertIn("answer ends: complete 1, truncated 0, tripped 0, abstained 0, unverified 0", result.report.splitlines())
                 self.assertIn("omission out-of-corpus scope: none", result.report.splitlines())
@@ -2426,6 +2495,7 @@ class ExistingReports(unittest.TestCase):
                 self.assertEqual(result.gated_cases, 1 if name in (LOOKUP, UNANSWERABLE) else None)
                 self.assertEqual(result.report, "\n".join((
                     f"{name}: 1 counted, 1 tuning, no held-out list, 0 unsigned excluded, "
+                    "0 signed, 0 disputed excluded, "
                     f"definition research-qa@6, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
                     f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped",
                     "recall@10 1/1",

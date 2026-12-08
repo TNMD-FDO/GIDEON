@@ -389,10 +389,11 @@ ASCII-only JSON object ending in a newline. Its keys, in this order, are:
 - `notes` — a short process note or empty, never question content.
 - `supersedes` (optional, last) — the earlier id a correction replaces.
 
-Synthetic cases carry their own expected answers and CSA review. They are
-never unsigned and take no attorney sign-off. Their shape has neither a
-harvest `seed` nor wording, query-type, or accepted-redaction-flag fields.
-The batch manifest keeps the draw seed instead.
+Synthetic cases carry their own expected answers and CSA review. Among the
+synthetic categories, the `synthesis` references also go to an attorney for
+sign-off or a passage dispute. The batch manifest keeps the draw seed.
+The case shape omits the harvest `seed`, wording, query-type, and
+accepted-redaction-flag fields.
 
 The CSA reads every synthetic case in the zero-tolerance categories `lookup`,
 `treatment`, `section-attribution`, and `unanswerable`. For `retrieval`,
@@ -1236,36 +1237,38 @@ the window, reserves, and checkpoint writer described above.
 
 ## The sign-offs file
 
-A harvest case's expected answer is an attorney's, and it is not written into
-the case: a case is never edited and its bytes are pinned, so an answer arriving
-later could not ride in the line it belongs to without breaking both rules. It lives
-instead in `signoffs.jsonl` beside the cases, one line per signed case, with
-these keys in this order:
+`signoffs.jsonl` beside the cases records attorney reviews of the harvest and
+synthetic `synthesis` references. The case files retain their original bytes.
+A sign-off has these keys in order.
 
-- `case_id` — the case this signs off.
+- `case_id` — a harvest `research-qa-NNN` or synthetic `research-qa-synthesis-NNN` id.
 - `expected` — `answer`, the reference answer, a non-empty string; and
   `must_cite`, a non-empty list of the authority ids the answer must rest on, so
   the field cannot carry prose in place of a citation.
 - `signed` — `by`, an attorney role id (`CHU-attorney-1`), and `on`, the ISO
   date of the signature.
 
-A case id appears once; the file ends with a newline. A sign-off is never
-edited, and there is no superseding form yet: the first correction that is
-needed opens the ticket that adds one, as the grading kit's corrections did.
-The signing procedure — the sheet an attorney reads and the intake that appends
-a line — is the sign-off kit described below. No sign-offs file is committed
-today, so every harvest case here is unsigned.
+A passage dispute has `case_id`, `disputed`, and `signed`, in that order.
+It takes a synthetic `research-qa-synthesis-NNN` id, the value `passage` for
+`disputed`, and the same `signed.by` and `signed.on` as a sign-off.
+
+The file is append-only and ends with a newline. Each case id can appear once
+across both forms. A later correction would require a superseding form. For a
+synthetic `synthesis` case, the judge uses the signed answer when available and
+otherwise uses the case's drafted answer. In a set without `signoffs.jsonl`,
+the harvest cases are unsigned and the synthesis references use their drafts.
 
 ## The sign-off kit
 
 ### The drafts file
 
-`python3 -m tools.signoffs.draft` writes the drafts file. It is UTF-8 JSONL kept
-**outside the checkout**, one object per line, with these closed keys in this
-order:
+`python3 -m tools.signoffs.draft` writes harvest drafts, and
+`python3 -m tools.signoffs.references` writes synthetic synthesis reference
+drafts. Both use UTF-8 JSONL **outside the checkout**, one object per line,
+with these closed keys in order.
 
-- `case_id` — a `research-qa` id that is a case of the loaded set, appearing
-  once per file.
+- `case_id` — a harvest `research-qa-NNN` or synthetic
+  `research-qa-synthesis-NNN` id in the loaded set, appearing once per file.
 - `answer` — a non-empty drafted answer.
 - `must_cite` — a non-empty list whose item keys are `source_id` and `caption`,
   in that order. Each source id is valid, appears only once, and each caption
@@ -1279,46 +1282,105 @@ follow the judgments coordinate rule, and `end - start` must equal the passage
 text's length in code points. The whole file is checked before the drafts stage
 refuses it; findings are located by line and, when valid, case id.
 
-A draft for a signed or superseded case is skipped and reported by id rather
-than refused. That is normal when a generator run predates an attorney's
-signing. A draft for an id the set does not hold is a finding. An unsigned case
-with no draft is reported by id and receives no packet. If there is no drafted
-unsigned case at all, the stage refuses with
-`drafts: refused — no drafted unsigned cases. Fix: Provide at least one draft
-for an unsigned case, then retry.`
+Before rendering a page, the builder checks a reference draft against its case.
+The answer must equal `expected.answer`, the authority source ids must equal
+`expected.must_cite` in order, and the passage's four coordinates and text must
+match the single gold entry and its `quote`. The caption comes from the record.
+A difference is reported by line and case id as `draft differs from the committed reference`
+with `Correct the drafts JSONL file, then retry.`
+
+The builder skips drafts for signed, disputed, or superseded cases and reports
+their ids. An unknown case id is a finding. The builder lists each undrafted
+unsigned harvest case by id and counts undrafted references on the `drafts: ok`
+row.
 
 ### The packet and the marks file
 
-The builder writes one self-contained page per attorney at
-`<out>/<role id>.html`, with `manifest.json` beside it. The attorney accepts
-each draft or corrects it in one sentence, then returns one marks file named
-`signoffs-<role id>.txt`. Its first line is exactly:
+The builder writes one self-contained page per attorney in each build at
+`<out>/<role id>-<digest prefix>.html`, with `manifest.json` beside it. The
+attorney returns a `signoffs-<role id>-<digest prefix>.txt` file for each page.
+An attorney who receives both a harvest packet and a reference packet returns
+two files, each with its own digest prefix. Use the corresponding manifest
+for each return. The page and its JavaScript-free instructions show the same
+filename. The first line is exactly
 
     signoffs: <role id> <digest prefix> <ISO date>
 
-That is followed by one line per case, in display order:
+One mark follows per case, in display order. The available forms are
 
     <case id> accept
     <case id> correct: <sentence>
+    <case id> dispute
 
-A correction sentence becomes `expected.answer`; the drafted authorities stand
-and their source ids remain in `expected.must_cite`. An attorney who disputes
-an authority cannot fix that dispute in one sentence: the case is a re-draft on
-the next drafts file and a new packet. The date is the attorney's own device
-date at the moment of saving. The kit itself reads no clock.
+An acceptance signs the draft answer. A correction sentence replaces
+`expected.answer` and keeps the drafted source ids in `expected.must_cite`.
+Use **Dispute passage** on a synthetic synthesis reference when its passage
+does not support an answer to the question. A disputed reference leaves
+grading and future drafting. A harvest disagreement about an authority goes
+back for a new draft and packet. The date is the attorney's device date at the
+moment of saving. The kit itself reads no clock.
 
 ### The manifest and the digest
 
 The manifest carries the draft answers and the authorities' captions because
 the intake must write the accepted answer and must open no packet. It carries
-neither the question nor the passage text. The packet digest binds everything
-the reader saw: the draft, question, authorities, passage, display order,
-roster position, and page format. A change to any of those makes an old marks
-file refuse rather than join the set. The intake recomputes every packet digest
+neither the question nor the passage text. Each packet's entry holds `signer`,
+`digest`, `cases`, and `plants`, in that order, at packet format 3, and
+`plants` is an empty list in a packet that holds none. A plant has a case's
+six keys. The packet digest binds everything the reader saw, cases and plants
+together: the draft, question, authorities, passage, display order, roster
+position, and page format. A change to any of those makes an old marks file
+refuse rather than join the set. The intake recomputes every packet digest
 from the manifest and refuses a manifest whose stored digest does not
-recompute.
+recompute, and it refuses an earlier format's manifest outright. The manifest stays
+with the CSA and is not sent with the pages, because it is the one place that
+says which sections are planted. Format 3 adds the dispute control and the
+digest-prefixed file names to format 2's plants, so an earlier format's
+manifest fails the format check and its marks file the digest-prefix check.
 
-### Drafting answers, for a CSA
+### Planted known-wrong drafts
+
+On the page, accepting the generator's draft is one click and correcting it is
+a typed sentence. Reviewers accept more wrong suggestions under that
+difference in effort, so each build plants up to two drafts that are known to
+be wrong, and the intake reports whether their signers caught them. A plant is
+another harvest case's whole draft, its answer, authorities, and passage,
+shown under a planted case's id and question in a different attorney's packet.
+The two cases share no `must_cite` source, which makes it unlikely that the
+answer shown is also right for the question it sits under. The planted case's
+own draft stays
+in its own signer's packet and is signed from there as usual.
+
+The plants are chosen by code from the dealt drafts, with no model call and no
+randomness, so a rebuild from the same inputs places the same plants. Only a
+case whose first label is `harvest` is a planted case or a donor. The cases
+are walked in the deal's order, the SHA-256 of the case id and then the id.
+The planted case is the first case not yet used by a plant. The receiving
+attorney is the first one after the planted case's own attorney in the sorted
+roster, wrapping, who holds no plant yet. The donor is the first unused case
+that is not the planted case, is not in the receiving attorney's packet, and
+shares no `must_cite` source with the planted case. When a receiving attorney
+has no donor the next one is tried, and when a planted case has neither, the
+next case is tried. The two plants sit in two attorneys' packets and involve
+four distinct cases. A build places as many as fit: the first plant is chosen
+so that it leaves room for a second wherever one exists, and a build that has
+room for one or none places that many. A one-attorney build, a build of two
+attorneys holding one case each, and a build with no harvest case hold none.
+
+A plant renders exactly as a case does, at its case id's place in the page's
+id order, and the page's mark line for it is in the marks file like any other.
+Every page, with or without a plant, says that a few drafts in the round are
+known to be wrong and that none is marked. No plant's mark is signed, whether
+it was caught or accepted, because a correction would keep the donor's
+authorities beside the attorney's sentence. A correction's sentence on a plant
+is read for its kind alone; the intake prints and writes nothing of it. The
+rule that the two cases share no source guards against a donor that answers
+the planted question as well, but it cannot rule one out, because two
+different authorities can support the same answer. An `accepted` plant is
+therefore a wrong draft the attorney most likely let stand, and a reading of
+the catch count keeps that limit in view.
+
+### Drafting harvest answers, for a CSA
 
 Run the draft on the GPU box as root from the checkout. First run
 the lister on its own and wait for `live: none`.
@@ -1421,17 +1483,78 @@ Invalid arguments exit 2 with `signoffs draft: invalid arguments. Fix: Run
 python3 -m tools.signoffs.draft --help.` An unexpected error exits 1 with
 `signoffs draft: internal error (<type>). Fix: Repair the draft command, then retry.`
 
+### Preparing synthesis references, for a CSA
+
+Run from the checkout on the box with access to production's record and the
+content-addressed store. Choose a new or empty destination outside the checkout
+whose nearest existing directory belongs to your account.
+
+    sudo python3 -B -m tools.signoffs.references --out /home/example-csa/references-1
+
+The default is every unsigned synthesis reference. Repeat `--case <id>` to
+select specific references. The command copies committed draft answers, reads
+authority and passage captions from production's record, and reads canonical
+text from the store. It requires only record and store access at runtime, so
+you can run it outside the engine window.
+
+The stage rows appear on stdout in this order.
+
+1. `set: ok — wanted N, digest <set digest>` prints the number of selected references and the set digest.
+2. `out: ok — empty destination outside the checkout` confirms the destination check.
+3. `facts: ok — N sources` counts the captions read from the record.
+4. `passages: ok — verified N, listed <id> quote-differs` lists ids with spans outside the canonical text or text unequal to the committed quote. It prints `listed none` when every passage matches. It drafts only verified references.
+5. `write: ok — drafts.jsonl, summary.json` confirms publication. Both files go to the destination's owner. The drafts file has mode `0600` and the reference lines omit `provenance`.
+
+`summary.json` records the set digest, drafted and listed counts, listed ids
+by reason, and the drafts file's line count and SHA-256. The final row prints
+the counts and the drafts file pin.
+
+    summary: drafted N, listed N (<reasons>), drafts.jsonl N lines SHA-256 <SHA-256>
+
+Refusals go to stderr with exit 1 in the form
+`<stage>: refused — <problem>. Fix: <fix>`.
+
+| Row | Problem | Fix |
+|---|---|---|
+| `set` | `root privileges are required` | Run `sudo python3 -B -m tools.signoffs.references` with the same arguments, then retry. |
+| `set` | `the checkout cannot be resolved`, `the evaluation set has findings`, `case <id> must have one gold span`, or `case <id> has an invalid gold hash` | Restore the evaluation set, then retry. |
+| `set` | `case <id> is not an active unsigned synthesis reference` or `requested case N is not an active unsigned synthesis reference` | Name active unsigned synthesis references with `--case`, then retry. |
+| `out` | `output is inside the checkout`, `output is not an empty directory`, `output directory is not empty`, `output directory cannot be read`, or `output path cannot be resolved` | Choose an empty output directory outside the checkout, then retry. |
+| `out` | `the output path cannot be resolved` | Choose a writable empty output directory outside the checkout, then retry. |
+| `out` | `the destination's nearest existing directory belongs to another account` | Choose an empty output directory under a directory you own, outside the checkout, then retry. |
+| `facts` | `generation source id is not an opinion identity` | Restore the evaluation set, then retry. |
+| `facts` | `the record does not hold facts for source <id>`, `record read could not run`, `record read exited N`, `record reply is not JSON`, `record reply is not a list`, `record reply has invalid document fields`, or `record reply has invalid document facts` | Run `sudo python3 -m gideon apply`, then `docker compose -f /etc/gideon/rendered/compose.yaml logs postgres` and retry. |
+| `passages` | `case <id> canonical text is unavailable` | Follow the printed store fix. |
+| `passages` | `case <id> canonical text is not UTF-8` | Restore the UTF-8 canonical object from its source or a store backup, then retry. |
+| `write` | `the drafts and summary cannot be written` | Choose a writable empty output directory outside the checkout, then retry. |
+
+Invalid arguments exit 2 with `signoffs references: invalid arguments. Fix: Run python3 -m tools.signoffs.references --help.`
+An unexpected error exits 1 with
+`signoffs references: internal error (<type>). Fix: Repair the references command, then retry.`
+
 ### Building packets, for a CSA
 
 Build an invented packet set with, for example:
 
     python3 -m tools.signoffs.packets /tmp/example-drafts.jsonl --out /tmp/example-packets --signer CHU-attorney-1 --signer TRAD-attorney-1
 
-The roster is sorted before the drafted unsigned cases are dealt. The cases are
-ordered by the SHA-256 of their ids and dealt round-robin, so the split is even
-to within one and does not depend on flag order. A draft names a case id the set
-already holds, `research-qa-001` among them; the passage source ids above are
-documentation values, not repository data.
+The builder sorts the roster, then deals drafted unsigned harvest cases and
+references together by the SHA-256 of their ids. The round-robin split is even
+to within one and independent of flag order. The successful stage rows include
+these counts.
+
+    set: ok → unsigned N; unsigned references N; signed N; digest <set digest>
+    drafts: ok → drafted unsigned N; drafted references N; skipped signed N; skipped disputed N; skipped superseded N; undrafted unsigned N; undrafted references N
+    assign: ok → signers N; drafted cases N
+
+The drafts stage also prints `drafts: skipped disputed <id>` for each skipped
+dispute, alongside the signed and superseded skips.
+
+After the deal, the `plant` stage prints `plant: ok → planted K of 2`, zero
+included, and names no case or attorney, since the planted ids live in the
+manifest alone. The `write` row and the summary's total row count the cases
+and the plants separately, and each attorney's summary row counts that
+attorney's own drafts, the ones a sign-off can come from.
 
 The pre-run refusals go to stderr, before any row, as
 `signoffs packets: <problem>. Fix: <fix>`:
@@ -1455,8 +1578,8 @@ The stage refusals are rows on stdout, as `<stage>: refused — <problem>. Fix:
 |---|---|---|
 | `set` | `the evaluation set has findings`, the findings printed above it | Restore the evaluation set, then retry. |
 | `drafts` | `the drafts file has findings`, the findings printed above it | Correct the drafts JSONL file, then retry. |
-| `drafts` | `no drafted unsigned cases` | Provide at least one draft for an unsigned case, then retry. |
-| `assign` | `more signers than drafted unsigned cases (N signers, M cases)` | Use no more than M signers for M drafted unsigned cases, then retry. |
+| `drafts` | `no drafted cases` | Provide at least one draft for an unsigned case or reference, then retry. |
+| `assign` | `more signers than drafted cases (N signers, M cases)` | Use no more than M signers for M drafted cases, then retry. |
 
 ### Taking sign-offs back, for a CSA
 
@@ -1494,27 +1617,51 @@ every fault in a returned file is visible at once:
 | `the packet is not in the manifest` | Use a marks file from a packet in this manifest, then retry. |
 | `the packet digest prefix does not match the manifest` | Use the marks file from this packet build, then retry. |
 | `the header date is not an ISO date` | Use an ISO date in the marks header, then retry. |
-| `a mark line is malformed` | Use one line per case, either accept or correct: and one sentence, then retry. |
-| `case <case id> is not in this packet` | Use one line per case, either accept or correct: and one sentence, then retry. |
-| `case <case id> is marked twice` | Use one line per case, either accept or correct: and one sentence, then retry. |
-| `case <case id> correction is empty` | Use one line per case, either accept or correct: and one sentence, then retry. |
-| `case <case id> has no mark` | Use one line per case, either accept or correct: and one sentence, then retry. |
+| `a mark line is malformed`, `case <case id> is not in this packet`, `case <case id> is marked twice`, `case <case id> correction is empty`, `case <case id> has no mark`, or `case <case id> cannot be disputed` | Use one line per case with accept, correct: and one sentence, or dispute on a synthesis reference, then retry. |
 
 Once every file has parsed, the relational pass reads the accepted units against
 the set:
 
 | Problem | Fix |
 |---|---|
-| `case <case id> is superseded since the build` | Build a packet for the current unsigned cases, then retry. |
-| `case <case id> is already signed` | Build a packet for the current unsigned cases, then retry. |
-| `case <case id> is marked in another marks file` | Build a packet for the current unsigned cases, then retry. |
+| `case <case id> is superseded since the build`, `case <case id> is already signed`, `case <case id> is already disputed`, or `case <case id> is marked in another marks file` | Build a packet for the current unsigned cases and references, then retry. |
 
-When every unit is accepted, the records are ordered by case id and appended
-atomically. The final three lines are the pin pair and the remaining count:
+A unit's mark lines cover every section its page showed, plants included, and
+its row counts the sign-off lines it produced, which leave the plants out. A
+plant's mark makes no sign-off line, so it reaches neither the sign-offs file
+nor the check for a case marked in two files.
+
+When every unit is accepted, sign-offs and disputes are ordered by case id
+and appended in one atomic write. Once the append has succeeded, or the result has been validated
+under `--dry-run`, the intake prints one row per returned plant in case id
+order, then the catch count, so a run refused at the write reports no catch
+that its retry would report again:
+
+    plant: <case id> <role id> caught
+    plant: <case id> <role id> accepted
+    plant: caught K of N returned; M planted in round
+
+`caught` is a correction and `accepted` an accept. `N` counts the plants in
+the packets this run read and `M` every plant in the manifest, because
+attorneys who return their files on different days are read in separate runs;
+the round's count is the runs' returned counts added up against `M`. The count
+row prints when every number is zero, `--dry-run` prints the same rows, and a
+refused run prints none.
+
+After the plant rows, each reviewed synthesis reference gets one outcome row
+in case id order; a harvest case gets none and is counted in the summary alone.
+
+    reference <case id>: accepted
+    reference <case id>: corrected
+    reference <case id>: disputed
+
+The summary lines are the pin pair, the unsigned harvest count, and the
+references' counts:
 
     summary: N lines; appended
     summary: sign-offs N lines sha256 <SHA-256>
     summary: unsigned N
+    summary: references accepted N; corrected N; disputed N; unsigned references remaining N
 
 With `--dry-run`, the first line instead says
 `summary: N lines; dry run, nothing was written`; the line count and SHA-256
@@ -1531,21 +1678,25 @@ queries](../judgments/README.md#omission).
 
 ## The unsigned rule
 
-A case is **unsigned** when its shape takes a sign-off, it carries no expected
-answer of its own, and no sign-off or label names it. Synthetic cases carry
-their expected answer and CSA review in the case and are never unsigned.
-An unsigned case loads: it is a case of the set, it counts in the set's case
-count, and it may sit in a slice. What it never does is reach a measurement. A
-slice's selection hands a runner the counted cases alone and the unsigned ones
-separately. A runner sends an unsigned case's turn only when the run asks with
-`--unsigned`, and then its row is marked unsigned, carries no gold figure and no
-grade, and is left out of every figure and of the slice's verdict. `eval run`'s
-`run` row says how many were excluded, or run and marked; any other result
-naming an unsigned case fails that row before anything is recorded; and `eval
-reference` refuses to write a reference from a run that names one. So no figure
-a gate reads, and no verdict a reference keeps, can rest on an answer no
-attorney signed.
+An **unsigned case** takes a sign-off, lacks its own expected answer, and has
+no sign-off or label. It stays in the set and can appear in a slice. `eval run`
+sends its turn only under `--unsigned`. The result is marked unsigned and
+excluded from gold figures, grades, and the slice verdict. The `run` row
+reports the exclusions or the unsigned turns it sent. Any other result naming
+an unsigned case fails that row before anything is recorded. `eval reference`
+refuses a run that names an unsigned case.
 
-Signing a case changes the set's digest, because the sign-offs file's bytes are
-in it. That is deliberate: a run recorded before a signature is not a run of the
-set that came after it.
+An **unsigned reference** is an active synthetic `synthesis` case awaiting a
+sign-off or passage dispute. It remains eligible for counted runs, and the
+judge uses its drafted answer until an attorney signs it.
+
+A disputed case remains active in the set and retains its slice and held-out
+list memberships. Runners exclude it from counted, tuning, and held-out
+selections, so it has no turn, grade, or result row. The Research QA report
+prints the `N signed` and `N disputed excluded` counts and lists excluded ids
+on `disputed cases:` when present. The gold-drop gate's document ceiling
+still includes the disputed case's gold document because the ceiling reads
+gold from the set as a whole.
+
+Each appended sign-off or dispute changes the set digest. Runs recorded before
+an append belong to the earlier set bytes.

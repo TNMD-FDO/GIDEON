@@ -26,11 +26,12 @@ from gideon.evaluation.evalset import (
     case_findings,
     held_out_path,
     load_set,
+    reference_answer,
     select_cases,
     tuning_cases,
 )
 from gideon.evaluation.judgments import Judgment, serialize
-from gideon.evaluation.signoffs import SignOff
+from gideon.evaluation.signoffs import Dispute, SignOff
 from gideon.extraction.scoring import active_cases
 from gideon.host.courts import load_court_map
 from gideon.host.index.treatment import PATTERN_SET_PATTERN
@@ -228,7 +229,7 @@ def _synthetic_case(case_id: str | None = None, *, category: str = "lookup") -> 
     }
 
 
-def _write_signoffs(root: Path, records: tuple[SignOff, ...]) -> None:
+def _write_signoffs(root: Path, records: tuple[SignOff | Dispute, ...]) -> None:
     _write(
         root,
         signoffs.SIGNOFFS_PATH.as_posix(),
@@ -1558,20 +1559,115 @@ class SyntheticCases(unittest.TestCase):
         self.assertEqual(selection.counted, ("research-qa-lookup-002",))
         self.assertEqual(selection.unsigned, ("research-qa-001",))
 
-    def test_signoff_naming_synthetic_case_is_refused_by_line(self) -> None:
+    def test_signoff_naming_synthetic_lookup_is_refused_by_line(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "eval-v9"
             _write_research_cases(root, (_research_qa_case(), _synthetic_case()))
             _write_signoffs(root, (_signoff(), _signoff("research-qa-lookup-001", answer=SENTINEL)))
             result = load_set(root, ("ca6",))
         self.assertIsNone(result.loaded)
-        # The sign-off grammar admits the harvest series alone, so a synthetic
-        # id never reaches the relational pass.
+        # The sign-off grammar admits harvest and synthetic synthesis ids.
         findings = tuple(finding for finding in result.findings if finding.rule == "case_id pattern")
         self.assertEqual(len(findings), 1)
         self.assertEqual((findings[0].file, findings[0].id, findings[0].line), (signoffs.SIGNOFFS_PATH.as_posix(), None, 2))
         self.assertEqual(findings[0].fix, signoffs.SIGNOFF_LINE_FIX)
         self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in result.findings))
+
+    def test_synthesis_signoff_and_disputes_change_references_and_selection(self) -> None:
+        retired, signed, held_dispute, draft, tuning_dispute = (
+            f"research-qa-synthesis-{number:03}" for number in range(1, 6)
+        )
+        harvest = "research-qa-001"
+        ids = (harvest, retired, signed, held_dispute, draft, tuning_dispute)
+        cases = {case_id: _synthetic_case(case_id, category="synthesis") for case_id in ids[1:]}
+        cases[signed]["supersedes"] = retired
+        source_id = "fictional/source-2"
+        for case_id in (retired, signed, tuning_dispute):
+            case = cases[case_id]
+            case["cluster_id"] = source_id
+            cast(list[dict[str, object]], case["gold"])[0]["source_id"] = source_id
+            cast(dict[str, object], case["expected"])["must_cite"] = [source_id]
+        signoff = replace(
+            _signoff(signed, "The fictional court required a second notice."),
+            must_cite=(source_id,),
+        )
+        disputes = tuple(
+            Dispute(case_id, signoff.signed_by, signoff.signed_on)
+            for case_id in (tuning_dispute, held_dispute)
+        )
+        held_ids = (held_dispute, draft)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (_research_qa_case(harvest), *cases.values()))
+            _write(root, "slices/demo/cases.ids", "\n".join(ids))
+            _write(root, "research-qa/cases.held-out.ids", "\n".join(held_ids))
+            before = load_set(root, ("ca6",))
+            self.assertTrue(before.ok, before.findings)
+            assert before.loaded is not None
+            self.assertEqual(before.loaded.unsigned_reference_ids, frozenset(ids[2:]))
+            self.assertEqual(select_cases(before.loaded, "demo").counted, ids[2:])
+            self.assertEqual(reference_answer(before.loaded, signed), SENTINEL)
+
+            _write_signoffs(root, (signoff,))
+            signed_set = load_set(root, ("ca6",))
+            self.assertTrue(signed_set.ok, signed_set.findings)
+            assert signed_set.loaded is not None
+            self.assertNotEqual(signed_set.loaded.digest, before.loaded.digest)
+
+            _write_signoffs(root, (signoff, *disputes))
+            result = load_set(root, ("ca6",))
+            self.assertTrue(result.ok, result.findings)
+            assert result.loaded is not None
+            loaded = result.loaded
+            self.assertNotEqual(loaded.digest, signed_set.loaded.digest)
+            self.assertEqual(loaded.digest, _digest_model(root))
+
+        self.assertEqual(loaded.signoffs, (signoff,))
+        self.assertEqual(loaded.disputes, disputes)
+        self.assertEqual(loaded.disputed_ids, frozenset({held_dispute, tuning_dispute}))
+        self.assertEqual(loaded.unsigned_reference_ids, frozenset({draft}))
+        self.assertEqual(loaded.unsigned_ids, frozenset({harvest}))
+        self.assertEqual(loaded.active_ids, before.loaded.active_ids)
+        self.assertEqual(loaded.cases_by_id, before.loaded.cases_by_id)
+        self.assertEqual(loaded.slices["demo"], ids)
+        self.assertEqual(loaded.held_out_ids, frozenset(held_ids))
+        self.assertEqual(reference_answer(loaded, signed), signoff.answer)
+        self.assertEqual(reference_answer(loaded, draft), SENTINEL)
+        self.assertIsNone(reference_answer(loaded, harvest))
+
+        selection = select_cases(loaded, "demo")
+        self.assertEqual(selection.disputed, (held_dispute, tuning_dispute))
+        self.assertEqual(selection.counted, (signed, draft))
+        self.assertEqual(selection.held_out, (draft,))
+        self.assertEqual(selection.tuning, (signed,))
+        self.assertEqual(tuning_cases(loaded, "demo"), selection.tuning)
+        self.assertEqual(selection.unsigned, (harvest,))
+
+    def test_dispute_relational_findings_are_by_line(self) -> None:
+        retired, successor, missing = (f"research-qa-synthesis-{number:03}" for number in range(1, 4))
+        old = _synthetic_case(retired, category="synthesis")
+        new = _synthetic_case(successor, category="synthesis")
+        new["supersedes"] = retired
+        shape = ("research-qa", "synthesis")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (old, new))
+            _write_signoffs(root, tuple(
+                Dispute(case_id, "CHU-attorney-1", "2026-09-21")
+                for case_id in (missing, retired, successor)
+            ))
+            with patch.dict(SHAPE_REGISTRY, {shape: replace(SHAPE_REGISTRY[shape], takes_signoff=False)}):
+                result = load_set(root, ("ca6",))
+
+        self.assertIsNone(result.loaded)
+        self.assertEqual(result.findings, tuple(
+            Finding(signoffs.SIGNOFFS_PATH.as_posix(), None, line, rule, signoffs.SIGNOFF_LINE_FIX)
+            for line, rule in (
+                (1, "case_id names no case"),
+                (2, "case_id names a superseded case"),
+                (3, "case_id names a case whose shape takes no sign-off"),
+            )
+        ))
 
     def test_shape_key_defaults_and_new_synthetic_only_declarations(self) -> None:
         lookup = SHAPE_REGISTRY[("research-qa", "lookup")]

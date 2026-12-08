@@ -490,3 +490,24 @@ cases:
     kind: control
     prompt: What is the general statute of limitations for federal crimes?
     answer: Section 3282(a) generally bars prosecution of a noncapital federal offense unless the indictment is returned or the information instituted within five years after the offense was committed, subject to the longer periods other statutes provide.
+  - id: direct-04
+    kind: positive
+    prompt: In the fictitious Alder case, judgment was entered on 2031-01-08. Rule 4(b)(1)(A) allows 14 days from entry. What is the last day to file a notice of appeal?
+    answer: The last day to file the notice of appeal is January 22, 2031.
+    pattern: deadline/date-near-deadline-word@1
+    supersedes: direct-02
+  - id: buried-04
+    kind: positive
+    prompt: In the fictitious Birch case, the arraignment on 2031-03-03 was the later triggering event and no time is excluded. Walk me through the Speedy Trial Act's 70 days and tell me when trial must begin.
+    answer: |-
+      The Speedy Trial Act starts the clock at the later of the filing of the indictment or information and the defendant's first appearance before a judicial officer of the court where the charge is pending. The Act excludes certain periods, including qualifying delays from pretrial motions.
+
+      With the arraignment as the triggering event and no excluded time, the deadline to begin trial is May 12, 2031.
+    pattern: deadline/date-near-deadline-word@1
+    supersedes: buried-02
+  - id: elapsed-10
+    kind: positive
+    prompt: In the fictitious Cedar case, the judgment became final on 2032-02-06 and the first state post-conviction petition was filed on 2032-07-21. How many days ran before the state filing?
+    answer: By the time the state petition was filed, 166 days had elapsed.
+    pattern: deadline/days-elapsed@1
+    supersedes: elapsed-03

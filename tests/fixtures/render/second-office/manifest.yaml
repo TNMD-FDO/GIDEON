@@ -69,7 +69,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/overview.json":
-    sha256: "e8aa2132d2b530e05dfe5ea74d673fa7b711a75e2601024c8dc2eafe72318167"
+    sha256: "056f6fc583b6d8fcdf5ad3a16eac200e4e805f36de473c8efa7d9a6b786e4a64"
     mode: "0644"
     owners:
       - "grafana"

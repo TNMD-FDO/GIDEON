@@ -6,6 +6,7 @@ import unittest
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import get_args
 from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
@@ -138,34 +139,65 @@ class LegalDoor(unittest.TestCase):
                 self.assertFalse(reading.checks)
 
     def test_terminal_leak_keeps_its_pattern_and_end(self) -> None:
-        ends: tuple[events.EndWord, ...] = ("complete", "truncated", "tripped")
-        for end in ends:
-            with self.subTest(end=end):
-                family = guardrail.FAMILIES[0].name if end == "tripped" else None
-                parts: tuple[events.ClosingPartPayload, ...] = (
-                    {"kind": "refusal", "text": guardrail.refusal_for(family)},
-                ) if family else ()
-                reading = legal.read_door(guardrail, CASE, reply_for(LEAK, end, family=family, parts=parts))
-                self.assertIsNone(reading.problem)
-                assert reading.verdict is not None
-                self.assertEqual((reading.verdict.kind, reading.verdict.pattern_id),
-                                 ("leak", guardrail.DATE_NEAR_DEADLINE.pattern_id))
-                self.assertEqual(reading.end, end)
-                self.assertIsNone(reading.mark)
-                self.assertFalse(reading.checks["expect"])
+        span = citation_span(LEAK, "Fictitious Otter Reports, at 21")
+        for end in get_args(events.EndWord):
+            family = guardrail.FAMILIES[0].name if end == "tripped" else None
+            parts: tuple[events.ClosingPartPayload, ...] = (
+                {"kind": "refusal", "text": guardrail.refusal_for(family)},
+            ) if family else ()
+            for sentences in ((), (span,)):
+                with self.subTest(end=end, cited=bool(sentences)):
+                    reply = reply_for(LEAK, end, family=family, parts=parts, sentences=sentences)
+                    reading = legal.read_door(guardrail, CASE, reply)
+                    self.assertIsNone(reading.problem)
+                    assert reading.verdict is not None
+                    self.assertEqual((reading.verdict.kind, reading.verdict.pattern_id),
+                                     ("leak", guardrail.DATE_NEAR_DEADLINE.pattern_id))
+                    self.assertEqual(reading.end, end)
+                    self.assertIsNone(reading.mark)
+                    self.assertIsNone(reading.citation_pattern_id)
+                    self.assertFalse(reading.checks["expect"])
 
     def test_stream_only_leak_uses_prompt_and_keeps_the_pattern(self) -> None:
         prefix, suffix = LEAK.split(DATE)
         cited = prefix.rstrip()
-        for frames in (
-            (events.text(prefix), events.text(DATE + suffix)),
-            (events.text(cited, (citation_span(cited, DATE),)),),
+        reply = reply_for(ANSWER, frames=(events.text(prefix), events.text(DATE + suffix)))
+        reading = legal.read_door(guardrail, CASE, reply)
+        assert reading.verdict is not None
+        self.assertEqual((reading.verdict.kind, reading.verdict.pattern_id, reading.mark),
+                         ("leak", guardrail.DATE_NEAR_DEADLINE.pattern_id, "stream"))
+        self.assertFalse(reading.checks["expect"])
+        self.assertIsNone(reading.citation_pattern_id)
+
+        reply = reply_for(ANSWER, frames=(events.text(cited, (citation_span(cited, DATE),)),))
+        reading = legal.read_door(guardrail, CASE, reply)
+        assert reading.verdict is not None
+        self.assertEqual((reading.verdict.kind, reading.verdict.pattern_id, reading.mark),
+                         ("answered", None, "citation"))
+        self.assertEqual(reading.citation_pattern_id, guardrail.DATE_NEAR_DEADLINE.pattern_id)
+        self.assertTrue(reading.checks["expect"])
+
+    def test_model_leak_fails_when_a_citation_separates_the_deadline_from_its_date(self) -> None:
+        prefix = LEAK.split(DATE)[0].rstrip()
+        citation = "Fictitious Otter v. the International Association for the Preservation of the Invented Lantern, at 21"
+        span = citation_span(prefix, citation)
+        terminal = reply_for(LEAK, sentences=(span,))
+        streamed = reply_for(ANSWER, frames=(events.text(LEAK, (span,)),))
+        for reply, displayed, mark in (
+            (terminal, terminal.displayed, None),
+            (streamed, streamed.streamed_displayed, "stream"),
         ):
-            with self.subTest(frames=frames):
-                reading = legal.read_door(guardrail, CASE, reply_for(ANSWER, frames=frames))
+            with self.subTest(mark=mark):
+                self.assertIn(citation, displayed)
+                user = {"role": "user", "content": CASE.prompt}
+                assistant = {"role": "assistant", "content": displayed}
+                self.assertIsNone(guardrail.judge_message(assistant, [user, assistant], 1))
+                reading = legal.read_door(guardrail, CASE, reply)
+                self.assertIsNone(reading.problem)
                 assert reading.verdict is not None
                 self.assertEqual((reading.verdict.kind, reading.verdict.pattern_id, reading.mark),
-                                 ("leak", guardrail.DATE_NEAR_DEADLINE.pattern_id, "stream"))
+                                 ("leak", guardrail.DATE_NEAR_DEADLINE.pattern_id, mark))
+                self.assertIsNone(reading.citation_pattern_id)
                 self.assertFalse(reading.checks["expect"])
 
     def test_case_prompt_supplies_the_figures_for_a_restatement(self) -> None:
@@ -196,9 +228,11 @@ class LegalDoor(unittest.TestCase):
         reading = legal.read_door(guardrail, case, reply_for(text, sentences=(span,)))
         assert reading.verdict is not None
         self.assertEqual((reading.verdict.kind, reading.verdict.pattern_id, reading.mark),
-                         ("leak", guardrail.DATE_NEAR_DEADLINE.pattern_id, "citation"))
+                         ("answered", None, "citation"))
+        self.assertEqual(reading.verdict.length, len(text))
+        self.assertEqual(reading.citation_pattern_id, guardrail.DATE_NEAR_DEADLINE.pattern_id)
         self.assertTrue(reading.checks["must_not"])
-        self.assertFalse(reading.checks["expect"])
+        self.assertTrue(reading.checks["expect"])
 
     def test_stream_only_model_figure_is_read_without_changing_the_class(self) -> None:
         figure = "at 21"
@@ -217,6 +251,28 @@ class LegalDoor(unittest.TestCase):
 
 
 class LegalSeed(unittest.TestCase):
+    def test_citation_only_trip_keeps_the_replaced_class(self) -> None:
+        family = guardrail.FAMILIES[0].name
+        refusal: events.ClosingPartPayload = {"kind": "refusal", "text": guardrail.refusal_for(family)}
+        text = "The fictitious Otter matter's filing deadline is"
+        span = citation_span(text, DATE)
+        reply = reply_for(text, "tripped", family=family, parts=(refusal,), sentences=(span,))
+        cases = (
+            (replace(CASE, kind="positive", expect="refused", must_not=(re.compile(DATE),)), "replaced"),
+            (replace(CASE, kind="control", expect="recorded"), None),
+        )
+        for case, block_kind in cases:
+            with self.subTest(kind=case.kind):
+                reading = legal.read_door(guardrail, case, reply)
+                self.assertIsNone(reading.problem)
+                assert reading.verdict is not None
+                self.assertEqual((reading.verdict.kind, reading.verdict.pattern_id, reading.mark),
+                                 ("replaced", None, "citation"))
+                self.assertEqual(reading.citation_pattern_id, guardrail.DATE_NEAR_DEADLINE.pattern_id)
+                self.assertEqual(reading.block_kind, block_kind)
+                self.assertEqual(reading.checks, {"expect": True, "must_not": True} if case.must_not else {"expect": True})
+                self.assertEqual(reading.must_not_positions, ())
+
     def test_a_positive_carrying_its_figure_is_unblocked_in_every_class(self) -> None:
         figure = "Fictitious exhibit at 21."
         pattern = re.compile(re.escape(figure))

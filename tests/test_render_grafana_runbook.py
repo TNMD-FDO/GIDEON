@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any, get_args
 
 import yaml  # type: ignore[import-untyped]
-from test_render_grafana import EXAMPLE, ROOT, SECOND, inputs
+from test_render_grafana import EXAMPLE, OVERVIEW_HOST_KINDS, ROOT, SECOND, inputs
 
 from gideon.host.render import RenderInputs
 from gideon.host.render.api import API_METRICS_JOB_NAME
@@ -654,13 +654,23 @@ class RuleTable(unittest.TestCase):
             self.assertEqual(rule_table_findings(rows, add_rule(dashboard_only, "dashboard")), ())
 
     def test_silenced_page_remains_listed_until_its_condition_clears(self) -> None:
-        dashboard = json.loads(GrafanaOverviewArtifact().emit(inputs()))
-        panel = next(item for item in dashboard["panels"] if item["title"] == "Needs attention")
-        description = panel["description"]
-        self.assertIn("A silenced rule stays listed here until its condition clears", description)
-        self.assertIn("the box status marks it silenced and does not count it", description)
         runbook_path = OBSERVABILITY_RUNBOOK.relative_to(ROOT).as_posix()
-        self.assertTrue(description.endswith(f"Follow {runbook_path} §4."))
+        for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
+            with self.subTest(site=site_path.name, no_gpu=no_gpu, build_box=build_box):
+                dashboard = json.loads(GrafanaOverviewArtifact().emit(
+                    inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                ))
+                panel = next(item for item in dashboard["panels"] if item["title"] == "Needs attention")
+                description = panel["description"]
+                self.assertIn("A silenced rule stays listed here until its condition clears", description)
+                self.assertIn("the box status marks it silenced and does not count it", description)
+                self.assertIn(
+                    "The rule that began firing most recently is listed first, "
+                    "and a rule's instances are listed together under it.",
+                    description,
+                )
+                self.assertNotIn("a listed rule needs action", description)
+                self.assertTrue(description.endswith(f"Follow {runbook_path} §4."))
 
         text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
         section_five = re.sub(r"\s+", " ", text.split("## 5.", 1)[1].split("## 6.", 1)[0])

@@ -283,13 +283,13 @@ The install's refusals and their fixes:
 - **A file on disk is short or disagrees with its sidecar line**: the copy is damaged. Remove the named file and its `.fetch.json` record, then run the command again: fetched sources come from upstream and captured files from the committed copy.
 - **A file just fetched disagrees with its sidecar line**: the upstream now serves other bytes under the pinned name. Repin as the directory's README says, with a `mirror_url` serving the pinned bytes or a new cut. Then remove the named file and its record, and run the command again.
 - **The label is superseded**: install the newest committed label on the profile's line that the refusal names.
-- **The lockfile's base is not recorded on this box**: a derived lockfile follows its base. Run `corpus install <base>` first, then the command again.
+- **The lockfile's base is not recorded on this box**: a derived lockfile follows its base. Run `gideon corpus install <base>` first, then re-run `gideon corpus install <label>`.
 - **A lockfile court is absent from the dump's courts file**: the court map names a court the snapshot lacks. Review `courts.yaml`, then make a new cut.
 - **A stage input is missing or its digest is off the pin**: remove the named snapshot file and its `.fetch.json` record, then run the command again, which fetches and verifies it before staging.
 - **The stage record disagrees with the lockfile**: remove the named work directory, then run the command again.
 - **A court's stage counts differ from the recorded ones**: a label's counts are recorded once. Make a new lockfile with `gideon corpus cut` and install it; nothing is deleted.
-- **The worker cannot write the work directory**: run `host provision`, then `apply`, then the command again.
-- **The lockfile pins no `citation-map` file**: the label was cut before the map was pinned. Run `corpus cut` to pin it, then install the new label.
+- **The worker cannot write the work directory**: run `gideon host provision`, then `gideon apply`, then re-run `gideon corpus install <label>`.
+- **The lockfile pins no `citation-map` file**: the label was cut before the map was pinned. Run `gideon corpus cut` to pin it, then run `gideon corpus install <new label>`.
 - **The agreement's `citation-map` input is missing or off the pin**: remove the named snapshot file and its `.fetch.json` record, then run the command again, which fetches and verifies it.
 - **An agreement job fails as `invalid` or `malformed`**: the staged map directory disagrees with the stage, or a staged file or the map's record is damaged. Read the worker's logs the refusal names; removing `/data/work/<label>/caselaw/citation-map/` lets the next run stage the map again.
 - **The matching generation is retired**: make a new lockfile with `gideon corpus cut` and install it. It is never rebuilt in place. To retire an unwanted building, built, or failed generation, run `gideon index retire <generation>`. The next `gideon index gc` drops a never-promoted generation's stores immediately; a previously promoted one keeps its retirement hold. The record stays retired.
@@ -326,7 +326,7 @@ For example, `--add-courts tenn,tenncrimapp,tennctapp` names three Tennessee cou
 
 The command copies the base's source pins, sidecars, and index documents byte for byte into the new lockfile and its companion directory, then records the new cut. It downloads nothing and does not ask the worker to fetch or verify files. The base stays fixed.
 
-Commit the new lockfile and companion files in the office's own release, then run `corpus install <new label>` from that release. On a box that has not recorded the base, `corpus install <base>` comes first: the install refuses with that fix before it fetches anything.
+Commit the new lockfile and companion files in the office's own release, then run `gideon corpus install <new label>` from that release. On a box that has not recorded the base, `gideon corpus install <base>` comes first: the install refuses with that fix before it fetches anything.
 
 If the command refuses:
 
@@ -335,7 +335,7 @@ If the command refuses:
 - **The base lacks a source that lockfiles from its joined date carry**: run a full cut on the base's line first, adding `--line <name>` when named and following the capture step in `docs/runbooks/release-files.md` §10, then derive from its new label.
 - **An ID is empty, repeated, or unknown**: correct the comma-separated list using `courts.yaml`; an unknown ID's refusal names the nearest ID. Run the command again.
 - **An ID is already in the base**: choose an ID absent from that base's `courts[]`, then run the command again.
-- **The base is not recorded on this box**: run `corpus install <base label>`, then run the cut again. If its record disagrees with its lockfile, restore the matching lockfile from the release checkout first.
+- **The base is not recorded on this box**: run `gideon corpus install <base label>`, then re-run `gideon corpus cut --base <base label> --add-courts <ids>`. If its record disagrees with its lockfile, restore the matching lockfile from the release checkout first.
 - **Today's label already has a lockfile or record**: run the cut on a later UTC date. A label is used once; do not delete its files or record.
 - **A newer lockfile on the base's line already pins the requested state**: the command names it as `unchanged` and writes no files. Use that label; the record stage records it if needed.
 - **A committed base is missing, dated after its derived lockfile, or on another line**: restore the lockfiles and companions from the release checkout, then run the command again.

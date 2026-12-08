@@ -6,7 +6,7 @@ Users rate General's and Legal's answers with a thumb up or down, and `gideon pr
 
 A CSA runs the command as root on the box, once a month after the month ends, from the install home as every command runs:
 
-```
+```sh
 gideon eval candidates --out /root/candidates/<YYYY-MM>
 ```
 
@@ -51,7 +51,7 @@ A month with no thumbs-down still writes its page and manifest, the page holding
 
 Open it on the box, as root, and nowhere else:
 
-```
+```sh
 sudo less /root/candidates/<YYYY-MM>/candidates-<YYYY-MM>.txt
 ```
 
@@ -124,7 +124,7 @@ A candidate is not an evaluation case until a person has added it and an attorne
 
 A packet is the one file on the box that holds users' text outside the frontend's database, so delete each month's directory once its candidates are written and the guardrail review has read its reports (`guardrail.md` §3):
 
-```
+```sh
 sudo rm -r /root/candidates/<YYYY-MM>
 ```
 

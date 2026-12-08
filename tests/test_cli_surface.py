@@ -73,7 +73,7 @@ class Start(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         self.assertEqual(
             commands[-1],
-            f"gideon --help, and the operator card at {root}/docs/runbooks/start-here.md",
+            f"gideon --help, and the start-here card at {root}/docs/runbooks/start-here.md",
         )
         self.assertIn("runs as root", screen)
         self.assertIn("at most once a sitting", collapsed(screen))
@@ -81,7 +81,7 @@ class Start(unittest.TestCase):
     def test_start_screen_names_the_card_under_a_given_tree(self) -> None:
         screen = start_screen(Path("/tmp/fictitious-tree"))
         self.assertIn(
-            "  gideon --help, and the operator card at "
+            "  gideon --help, and the start-here card at "
             "/tmp/fictitious-tree/docs/runbooks/start-here.md",
             screen.splitlines(),
         )
@@ -434,7 +434,7 @@ class Help(unittest.TestCase):
         self.assertIn("--thinking-budget", stderr.getvalue())
         self.assertIn("expected a decimal integer or off", stderr.getvalue())
 
-    def test_status_help_names_its_blocks_and_front_door_contract(self) -> None:
+    def test_status_help_names_its_blocks_and_read_only_root_policy(self) -> None:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
             main(["status", "--help"])
@@ -445,11 +445,12 @@ class Help(unittest.TestCase):
             "waiting on you",
             "at a glance",
             "developer",
-            "front-door brief",
             "root",
             "writes nothing",
         ):
             self.assertIn(phrase, help_text)
+        self.assertNotIn("brief", help_text)
+        self.assertNotIn(".scratch", help_text)
 
     def test_eval_candidates_help_names_root_and_default_month(self) -> None:
         out = io.StringIO()

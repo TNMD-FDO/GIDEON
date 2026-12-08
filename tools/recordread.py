@@ -12,8 +12,8 @@ from gideon.evaluation import evalset, record
 from gideon.host import report, stack
 from gideon.host.index.sample import source_id
 from gideon.host.render.worker import PRECEDENTIAL_VALUES
-from gideon.host.sysio import PathLike
-from tools.kits import DraftError, DraftHost
+from gideon.host.sysio import Host, PathLike
+from tools.kits import DraftError
 
 SOURCE_ID: Final[re.Pattern[str]] = re.compile(r"([A-Za-z0-9._/-]+):opinion:([1-9][0-9]*)")
 COURT: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
@@ -53,11 +53,18 @@ class OpinionFacts:
     case_name: str | None = field(repr=False)
 
 
+def opinion_caption(opinion: OpinionFacts) -> str:
+    """Join the opinion's name, cites, court, and date with normalized whitespace."""
+
+    parts = (opinion.case_name or "", *opinion.cites, opinion.court, opinion.decided.isoformat())
+    return " ".join(" ".join(parts).split())
+
+
 def record_fix(rendered_dir: PathLike) -> str:
     return f"Run {report.command('apply')}, then {stack.logs_fix(rendered_dir, record.POSTGRES_SERVICE)} and retry."
 
 
-def read_rows(io: DraftHost, rendered_dir: PathLike, stage: str, sql: str) -> list[object]:
+def read_rows(io: Host, rendered_dir: PathLike, stage: str, sql: str) -> list[object]:
     fix = record_fix(rendered_dir)
     try:
         result = io.run(record.reader_argv(rendered_dir), input=sql)
@@ -75,7 +82,7 @@ def read_rows(io: DraftHost, rendered_dir: PathLike, stage: str, sql: str) -> li
 
 
 def opinion_facts(
-    io: DraftHost, rendered_dir: PathLike, rows: Sequence[tuple[str, str, str]], *, source_id_fix: str,
+    io: Host, rendered_dir: PathLike, rows: Sequence[tuple[str, str, str]], *, source_id_fix: str,
 ) -> Mapping[int, OpinionFacts]:
     requested: dict[int, str] = {}
     for identifier, _, _ in rows:

@@ -20,7 +20,7 @@
   ],
   "panels": [
     {
-      "description": "This lists the page-class alerts firing now. An empty list means no page needs attention; a listed rule needs action. The Saturday heartbeat is not a page and never appears here. A silenced rule stays listed here until its condition clears; the box status marks it silenced and does not count it. Follow docs/runbooks/observability.md §4.",
+      "description": "This lists the page-class alerts firing now. An empty list means no page needs attention. The rule that began firing most recently is listed first, and a rule's instances are listed together under it. The Saturday heartbeat is not a page and never appears here. A silenced rule stays listed here until its condition clears; the box status marks it silenced and does not count it. Follow docs/runbooks/observability.md §4.",
       "gridPos": {
         "h": 10,
         "w": 16,
@@ -32,7 +32,7 @@
         "groupMode": "default",
         "groupBy": [],
         "maxItems": 20,
-        "sortOrder": 4,
+        "sortOrder": 5,
         "dashboardAlerts": false,
         "alertName": "",
         "showInstances": true,

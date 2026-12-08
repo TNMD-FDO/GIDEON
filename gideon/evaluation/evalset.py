@@ -4,9 +4,10 @@ An extraction case is a harvest, an invented, or a variant case; a variant
 names its parent, carries the parent's cluster, and retires with it. A judge
 triple is an invented reference-and-candidate grading case. A research-qa case
 is one reviewed research question. A harvest case's signed answer lives in the
-sign-offs file; a synthetic case carries its own expected answer and retraced
-gold evidence, with a treatment case's expected relation and actor held to that
-gold: the actor is the citing source id or a cluster other than the cited.
+sign-offs file. A synthetic case carries its own expected answer and retraced
+gold evidence. A synthetic synthesis case can use a signed answer or have its
+passage disputed. A treatment case's expected relation and actor are held to
+its gold. The actor is the citing source id or a cluster other than the cited.
 A corrected synthetic treatment review preserves the drafted relation values,
 in vocabulary and differing from the reader's relation.
 A case is unsigned iff its shape takes a sign-off, it carries no
@@ -52,7 +53,7 @@ from gideon.extraction import (
 if TYPE_CHECKING:
     from gideon.evaluation.judgments import Judgment
     from gideon.evaluation.segmenter_labels import SegmenterLabel
-    from gideon.evaluation.signoffs import SignOff
+    from gideon.evaluation.signoffs import Dispute, SignOff
 
 type Case = dict[str, object]
 
@@ -490,7 +491,12 @@ class Finding:
 
 @dataclass(frozen=True, slots=True)
 class LoadedSet:
-    """The deterministic view of one eval-set directory."""
+    """The deterministic view of one eval-set directory.
+
+    Disputed cases remain active and retain their slice and held-out memberships.
+    Unsigned references are active synthetic synthesis cases awaiting either a
+    sign-off or a dispute. Their draft answers are eligible for counted runs.
+    """
 
     version: str
     cases_by_file: Mapping[str, tuple[Case, ...]]
@@ -504,14 +510,18 @@ class LoadedSet:
     segmenter_labels: tuple["SegmenterLabel", ...] = ()
     unsigned_ids: frozenset[str] = frozenset()
     held_out_ids: frozenset[str] = frozenset()
+    disputes: tuple["Dispute", ...] = ()
+    disputed_ids: frozenset[str] = frozenset()
+    unsigned_reference_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
 class Selection:
-    """The counted and unsigned active ids selected from one slice.
+    """The counted, unsigned, and disputed active ids from one slice, in order.
 
-    ``tuning`` and ``held_out`` partition ``counted``, each in slice order;
-    both halves count in gate and reference runs.
+    ``tuning`` and ``held_out`` partition ``counted`` in slice order. Both
+    halves count in gate and reference runs. Disputed ids are excluded
+    from all three.
     ``takes_signoff`` is whether the slice lists any active case whose shape
     takes a sign-off at all, which is what decides that the run row prints its
     exclusion clause — a fully signed slice still prints it, reading zero.
@@ -522,6 +532,7 @@ class Selection:
     takes_signoff: bool = False
     tuning: tuple[str, ...] = ()
     held_out: tuple[str, ...] = ()
+    disputed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1655,11 +1666,11 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             findings.extend(parsed.findings)
             located_judgments = parsed.records
     located_signoffs: tuple[signoffs.LocatedSignOff, ...] = ()
+    located_disputes: tuple[signoffs.LocatedDispute, ...] = ()
     signoffs_path = set_root / signoffs.SIGNOFFS_PATH
     if signoffs_path.is_file():
-        # The bytes join the digest's file map, so a changed sign-off moves the
-        # digest as a changed case does; the parse owns the final-newline
-        # finding, so the loader does not report the fault a second time.
+        # Sign-offs and disputes contribute to the set digest. The parser
+        # reports any missing final newline.
         data = _read_bytes(
             set_root,
             signoffs_path,
@@ -1672,6 +1683,7 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             parsed_signoffs = signoffs.parse_bytes(data, signoffs_file)
             findings.extend(parsed_signoffs.findings)
             located_signoffs = parsed_signoffs.records
+            located_disputes = parsed_signoffs.disputes
     located_labels: tuple[segmenter_labels.LocatedLabel, ...] = ()
     labels_path = set_root / segmenter_labels.LABELS_PATH
     if labels_path.is_file():
@@ -1748,14 +1760,16 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             )
         )
 
-    # A sign-off stands only where its case is one the set still runs and one
-    # whose shape takes a sign-off at all, so the resolution waits for the
-    # supersedes pass above as the judgments resolution does.
-    for signoff in located_signoffs:
-        case_id = signoff.record.case_id
-        signoff_case = cases_by_id.get(case_id)
-        spec = None if signoff_case is None else _shape_for(signoff_case)
-        if signoff_case is None:
+    # Resolve sign-offs and disputes after supersession so each record names
+    # an active case whose shape takes a sign-off.
+    reviews: tuple[signoffs.LocatedSignOff | signoffs.LocatedDispute, ...] = (
+        *located_signoffs, *located_disputes,
+    )
+    for review in reviews:
+        case_id = review.record.case_id
+        reviewed_case = cases_by_id.get(case_id)
+        spec = None if reviewed_case is None else _shape_for(reviewed_case)
+        if reviewed_case is None:
             rule = "case_id names no case"
         elif case_id in retired:
             rule = "case_id names a superseded case"
@@ -1767,7 +1781,7 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             Finding(
                 signoffs_file,
                 None,
-                signoff.line,
+                review.line,
                 rule,
                 signoffs.SIGNOFF_LINE_FIX,
             )
@@ -1804,6 +1818,14 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             and _origin(cases_by_id[case_id]) != synthetic.SYNTHETIC_ORIGIN
         )
     )
+    disputed_ids = frozenset(located.record.case_id for located in located_disputes)
+    unsigned_reference_ids = frozenset(
+        case_id
+        for case_id in active_ids
+        if signoffs.SYNTHETIC_SYNTHESIS_ID_PATTERN.fullmatch(case_id) is not None
+        and case_id not in signed_ids
+        and case_id not in disputed_ids
+    )
     return EvalSetLoadResult(
         loaded=LoadedSet(
             version=set_root.name,
@@ -1818,19 +1840,36 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             segmenter_labels=tuple(located.record for located in located_labels),
             unsigned_ids=unsigned_ids,
             held_out_ids=held_out_ids,
+            disputes=tuple(located.record for located in located_disputes),
+            disputed_ids=disputed_ids,
+            unsigned_reference_ids=unsigned_reference_ids,
         )
     )
 
 
-def select_cases(loaded: LoadedSet, slice_name: str) -> Selection:
-    """Select counted and unsigned ids, partitioning counted ids in slice order.
+def reference_answer(loaded: LoadedSet, case_id: str) -> str | None:
+    """Return the signed answer, falling back to the case's own answer, if any."""
 
-    Both the tuning and held-out halves count in gate and reference runs.
+    for signoff in loaded.signoffs:
+        if signoff.case_id == case_id:
+            return signoff.answer
+    case = loaded.cases_by_id.get(case_id)
+    expected = None if case is None else case.get("expected")
+    answer = expected.get("answer") if isinstance(expected, Mapping) else None
+    return answer if isinstance(answer, str) else None
+
+
+def select_cases(loaded: LoadedSet, slice_name: str) -> Selection:
+    """Select counted, unsigned, and disputed active ids in slice order.
+
+    Only counted ids enter the tuning and held-out partitions. Both partitions
+    count in gate and reference runs.
     """
 
     active_ids = set(loaded.active_ids)
     counted: list[str] = []
     unsigned: list[str] = []
+    disputed: list[str] = []
     tuning: list[str] = []
     held_out: list[str] = []
     takes_signoff = False
@@ -1839,6 +1878,9 @@ def select_cases(loaded: LoadedSet, slice_name: str) -> Selection:
             continue
         spec = _shape_for(loaded.cases_by_id[case_id])
         takes_signoff = takes_signoff or (spec is not None and spec.takes_signoff)
+        if case_id in loaded.disputed_ids:
+            disputed.append(case_id)
+            continue
         if case_id in loaded.unsigned_ids:
             unsigned.append(case_id)
             continue
@@ -1851,6 +1893,7 @@ def select_cases(loaded: LoadedSet, slice_name: str) -> Selection:
         takes_signoff=takes_signoff,
         tuning=tuple(tuning),
         held_out=tuple(held_out),
+        disputed=tuple(disputed),
     )
 
 

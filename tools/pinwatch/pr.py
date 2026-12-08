@@ -345,7 +345,7 @@ def body_for(
         lines.append(
             "The runner runs with automatic updates disabled, so this bump "
             "is its only upgrade path: merge, then upgrade the box to the release "
-            "that carries it, `sudo gideon upgrade <tag>`, whose `provision` stage "
+            "that carries it, `gideon upgrade <tag>`, whose `provision` stage "
             "stops the service, installs the pinned release, and restarts it "
             "(provision reads `host.lock` from the install checkout, so the merge "
             "alone moves nothing on the box). GitHub queues a runner with updates off no jobs past thirty days "

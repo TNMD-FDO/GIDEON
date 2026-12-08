@@ -1,7 +1,7 @@
 # Rendered by gideon render — never hand-edit. Re-run gideon apply after editing /etc/gideon/site.yaml.
 release: "fixture"
 inputs:
-  site_sha256: "13541215f4769fd486db56ad34afeb167fd60cce1af8b9b058a28413cfa396a2"
+  site_sha256: "d01d93a689b8dfb6af9676d894008a1af5e7f85967498e6014c5f24b6ea006d1"
   host_lock_sha256: "99baf749923f5eaa8253f40a5435ff6ed66e9a4a43e828d65c6b9571c15ce24f"
   models_lock_sha256: "9579dcddec1e1d0755c7e921a7ee1aea8aa0f4713b996df25fbfb0e68c4f73d8"
   egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
@@ -69,7 +69,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/overview.json":
-    sha256: "0de795cf5a53947d391f93a9f10768bf1ec29be9d5de216d123a5cacd74ca9cb"
+    sha256: "4995e544baa98729eacf15e8a8c6dcdcf220a86b022f280cff854df0efeb91c7"
     mode: "0644"
     owners:
       - "grafana"

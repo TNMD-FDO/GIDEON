@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import re
 import tempfile
 import unittest
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from gideon.cli import build_parser
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,15 +40,27 @@ LONG_FORM_ENTRIES = (
     ("install-upgrade.md", "# On a first-provision box, use instead: sudo python3 -m gideon host provision", "the first provision has no installed command"),
     ("install-upgrade.md", "sudo python3 -m gideon uninstall", "the first removal run took the installed command away"),
     ("ci-runner.md", "sudo python3 -B -m gideon host provision --only gh-runner` from a tree at", "the repair runs from a checkout at main"),
+    ("pin-watch-app-setup.md", "sudo python3 -B -m gideon registry mirror` and `sudo python3 -B -m gideon apply` from that checkout, `render --diff`", "the proposal checkout pins the frontend image being proven"),
+    ("pin-watch-app-setup.md", "sudo python3 -B -m gideon registry mirror` and `sudo python3 -B -m gideon apply` from that checkout, with `render --diff`", "the proposal checkout pins the engine image being proven"),
 )
 
 UPGRADE_SCRIPT_ENTRIES = (
     (INSTALL, "sudo ./upgrade.sh <tag>` from the checkout", "the checkout script is the same upgrade command"),
 )
 
+BARE_SUBCOMMAND_ENTRIES: tuple[tuple[str, str, str], ...] = (
+    ("built-images.md", "Until then `apply`, which brings", "describes when apply refuses at its registry stage"),
+)
+SUDO_GIDEON_ENTRIES: tuple[tuple[str, str, str], ...] = ()
+
 _LONG_FORM = re.compile(r"(?<![\w/])(?:/usr/bin/)?python3(?:[ \t]+-[^\s`]+)*[ \t\n]+-m[ \t\n]+gideon(?![\w-])")
 _UPGRADE_SCRIPT = re.compile(r"upgrade\.sh")
+_SUDO_GIDEON = re.compile(r"(?<![\w-])sudo[ \t\n]+gideon(?![\w-])")
 _HEADING = re.compile(r"^## [0-9]+\.")
+_FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+_SHELL_FENCES = {"bash", "sh", "shell", "console"}
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)")
+_INSTRUCTION = re.compile(r"(?<![\w-])(?:run|re-run|then|use)[ \t]*$", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +109,18 @@ def _section(lines: list[str], number: int) -> tuple[int, int] | None:
     return start, end
 
 
+def _first_provision_region(lines: list[str]) -> tuple[int, int] | None:
+    """Return the one-based lines of section 1's heading and step 3."""
+
+    first = _section(lines, 1)
+    if first is None:
+        return None
+    for index in range(first[0] + 1, len(lines)):
+        if lines[index].startswith("3. "):
+            return first[0] + 1, index + 1
+    return None
+
+
 def _named_lines(
     root: Path, runbooks: dict[str, list[str]], matches: dict[str, set[int]], entries: tuple[tuple[str, str, str], ...]
 ) -> tuple[set[tuple[str, int]], list[Finding]]:
@@ -123,15 +150,16 @@ def rule_long_form(root: Path, kept: tuple[tuple[str, str, str], ...] = LONG_FOR
     allowed, named_findings = _named_lines(root, runbooks, matches, kept)
     findings.extend(named_findings)
 
-    install = runbooks.get(INSTALL, [])
-    first = _section(install, 1)
-    step_three = next((index for index in range(first[0] + 1, len(install)) if install[index].startswith("3. ")), None) if first else None
-    if first is None or step_three is None:
+    first_provision = _first_provision_region(runbooks.get(INSTALL, []))
+    if first_provision is None:
         findings.append(Finding(RUNBOOKS / INSTALL, 1, "first-provision region moved", "restore the first section and its step 3 boundary"))
-    elif not any(number <= step_three for number in matches[INSTALL]):
-        findings.append(Finding(RUNBOOKS / INSTALL, first[0] + 1, "first-provision region has no long form", "restore a long-form command or update the reader"))
     else:
-        allowed.update((INSTALL, number) for number in matches[INSTALL] if number <= step_three)
+        heading, step_three = first_provision
+        region = {number for number in matches[INSTALL] if number < step_three}
+        if region:
+            allowed.update((INSTALL, number) for number in region)
+        else:
+            findings.append(Finding(RUNBOOKS / INSTALL, heading, "first-provision region has no long form", "restore a long-form command or update the reader"))
 
     card = runbooks.get(CARD, [])
     first_heading = next((index for index, line in enumerate(card) if _HEADING.match(line)), None)
@@ -180,6 +208,76 @@ def rule_upgrade_script(root: Path, kept: tuple[tuple[str, str, str], ...] = UPG
     return findings
 
 
+def _command_paths(parser: argparse.ArgumentParser) -> Iterator[str]:
+    if path := parser.get_default("command_path"):
+        yield path
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                yield from _command_paths(child)
+
+
+def _bare_subcommands(lines: list[str], command: re.Pattern[str]) -> Iterator[tuple[int, str]]:
+    marker = ""
+    shell = False
+    for number, line in enumerate(lines, 1):
+        fence = _FENCE.match(line)
+        if fence:
+            delimiter, info = fence.groups()
+            if not marker:
+                marker = delimiter
+                words = info.split(maxsplit=1)
+                shell = bool(words and words[0] in _SHELL_FENCES)
+            elif delimiter.startswith(marker) and not info.strip():
+                marker = ""
+            continue
+        if marker:
+            if shell and (match := command.match(line.lstrip())):
+                yield number, " ".join(match[0].split())
+            continue
+        for span in _CODE_SPAN.finditer(line):
+            if _INSTRUCTION.search(line, 0, span.start()) and (match := command.match(span[2])):
+                yield number, " ".join(match[0].split())
+
+
+def rule_bare_subcommand(root: Path, kept: tuple[tuple[str, str, str], ...] = BARE_SUBCOMMAND_ENTRIES) -> list[Finding]:
+    """Find instructions that give a subcommand without the executable."""
+
+    paths = sorted(set(_command_paths(build_parser())), key=lambda path: (-len(path), path))
+    alternatives = [r"[ \t]+".join(map(re.escape, path.split())) for path in paths]
+    command = re.compile(r"(?:" + "|".join(alternatives) + r")(?=[ \t]|$)")
+    runbooks, findings = _read_runbooks(root)
+    commands = {name: list(_bare_subcommands(lines, command)) for name, lines in runbooks.items()}
+    matches = {name: {number for number, _ in bare} for name, bare in commands.items()}
+    allowed, named_findings = _named_lines(root, runbooks, matches, kept)
+    findings.extend(named_findings)
+
+    first_provision = _first_provision_region(runbooks.get(INSTALL, []))
+    for name, bare in commands.items():
+        for number, path in bare:
+            if (name, number) in allowed:
+                continue
+            prefix = "gideon"
+            if name == INSTALL and first_provision is not None and number <= first_provision[1]:
+                prefix = "sudo python3 -m gideon"
+            findings.append(Finding(RUNBOOKS / name, number, f"bare subcommand {path!r}", f"type {prefix} {path}"))
+    return findings
+
+
+def rule_sudo_gideon(root: Path, kept: tuple[tuple[str, str, str], ...] = SUDO_GIDEON_ENTRIES) -> list[Finding]:
+    """Find sudo before the installed command, which already takes root."""
+
+    runbooks, findings = _read_runbooks(root)
+    matches = {name: _matches(lines, _SUDO_GIDEON, joined=True) for name, lines in runbooks.items()}
+    allowed, named_findings = _named_lines(root, runbooks, matches, kept)
+    findings.extend(named_findings)
+    for name, numbers in matches.items():
+        for number in sorted(numbers):
+            if (name, number) not in allowed:
+                findings.append(Finding(RUNBOOKS / name, number, "sudo gideon", "type gideon …; the installed command takes root itself"))
+    return findings
+
+
 def _seed(root: Path) -> None:
     """Write fictitious runbooks with both permitted and disallowed lines."""
 
@@ -198,7 +296,7 @@ def _seed(root: Path) -> None:
 
 class CommittedTree(unittest.TestCase):
     def test_runbook_forms(self) -> None:
-        findings = [*rule_long_form(ROOT), *rule_upgrade_script(ROOT)]
+        findings = [*rule_long_form(ROOT), *rule_upgrade_script(ROOT), *rule_bare_subcommand(ROOT), *rule_sudo_gideon(ROOT)]
         if findings:
             self.fail(render_findings(findings))
 
@@ -315,6 +413,73 @@ class SeededTrees(unittest.TestCase):
             install.write_text(install.read_text(encoding="utf-8").replace("`./upgrade.sh <tag>` was run.", "A run was recorded."), encoding="utf-8")
             findings = rule_upgrade_script(root, ())
         self.assertTrue(any("harness region has no upgrade script" in item.problem for item in findings))
+
+    def test_bare_subcommand_instruction_and_shell_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            (root / RUNBOOKS / "example.md").write_text(
+                "# Example\n"
+                "Re-run `backup push --help`.\n"
+                "`backup push` runs after the example job.\n"
+                "| `apply` | An example stage |\n"
+                "```sh\n"
+                "  backup push\n"
+                "```\n"
+                "```\n"
+                "apply finished in the example job.\n"
+                "```\n",
+                encoding="utf-8",
+            )
+            findings = rule_bare_subcommand(root, kept=())
+        self.assertEqual([(item.path.name, item.line, item.fix) for item in findings], [
+            ("example.md", 2, "type gideon backup push"),
+            ("example.md", 6, "type gideon backup push"),
+        ])
+
+    def test_bare_subcommand_at_first_provision(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            install = root / RUNBOOKS / INSTALL
+            install.write_text(
+                install.read_text(encoding="utf-8").replace("2. Provision", "2. Run `host provision`."),
+                encoding="utf-8",
+            )
+            findings = rule_bare_subcommand(root, kept=())
+        self.assertEqual([(item.path.name, item.line, item.fix) for item in findings], [
+            (INSTALL, 6, "type sudo python3 -m gideon host provision"),
+        ])
+
+    def test_sudo_gideon_on_one_line_and_wrapped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            (root / RUNBOOKS / "example.md").write_text(
+                "# Example\n"
+                "Run `sudo gideon status`.\n"
+                "Run `sudo\n"
+                "gideon status`.\n"
+                "Run `sudo systemctl start gideon-backup-drill.service`.\n"
+                "Run `sudo gideon-example`.\n"
+                "Run `sudo python3 -m gideon status`.\n",
+                encoding="utf-8",
+            )
+            findings = rule_sudo_gideon(root)
+        self.assertEqual([(item.path.name, item.line) for item in findings], [("example.md", 2), ("example.md", 3)])
+        self.assertTrue(all(item.fix == "type gideon …; the installed command takes root itself" for item in findings))
+
+    def test_stale_entries_for_bare_subcommand_and_sudo_gideon(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            kept = (("example.md", "in a proposal checkout", "an example reason"),)
+            for rule in (rule_bare_subcommand, rule_sudo_gideon):
+                with self.subTest(rule=rule.__name__):
+                    findings = rule(root, kept)
+                    self.assertEqual([(item.path.name, item.problem) for item in findings], [
+                        ("example.md", "stale entry 'in a proposal checkout'"),
+                    ])
 
 
 if __name__ == "__main__":

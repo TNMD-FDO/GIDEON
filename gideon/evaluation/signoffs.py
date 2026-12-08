@@ -1,6 +1,7 @@
-"""Validate the research-question sign-offs JSONL file."""
+"""Read and validate research-question sign-offs and disputes in JSONL."""
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,11 +11,14 @@ from gideon.evaluation.evalset import RESEARCH_QA_ID_PATTERN, Finding, valid_iso
 from gideon.evaluation.judgments import ATTORNEY_ROLE_PATTERN, SOURCE_ID_PATTERN
 
 SIGNOFFS_PATH: Final[Path] = Path("research-qa", "signoffs.jsonl")
+SYNTHETIC_SYNTHESIS_ID_PATTERN: Final = re.compile(r"research-qa-synthesis-[0-9]{3,}")
 SIGNOFF_KEYS: Final[tuple[str, ...]] = ("case_id", "expected", "signed")
+DISPUTE_KEYS: Final[tuple[str, ...]] = ("case_id", "disputed", "signed")
 EXPECTED_KEYS: Final[tuple[str, ...]] = ("answer", "must_cite")
 SIGNED_KEYS: Final[tuple[str, ...]] = ("by", "on")
 SIGNOFF_LINE_FIX: Final[str] = "Correct the sign-offs JSONL line, then retry."
 _FILE_FIX: Final[str] = "Restore the sign-offs JSONL file, then retry."
+_DISPUTED_PASSAGE: Final[str] = "passage"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,11 +43,21 @@ class SignOff:
 
 
 @dataclass(frozen=True, slots=True)
+class Dispute:
+    """One attorney's dispute of a synthetic synthesis case's passage."""
+
+    case_id: str
+    signed_by: str
+    signed_on: str
+
+
+@dataclass(frozen=True, slots=True)
 class SignOffReadResult:
-    """The valid sign-offs or every finding collected while reading them."""
+    """The valid sign-offs and disputes, or every finding from reading the file."""
 
     records: tuple[SignOff, ...] | None = None
     findings: tuple[Finding, ...] = ()
+    disputes: tuple[Dispute, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -61,11 +75,20 @@ class LocatedSignOff:
 
 
 @dataclass(frozen=True, slots=True)
+class LocatedDispute:
+    """One valid dispute and its source line in the JSONL file."""
+
+    line: int
+    record: Dispute
+
+
+@dataclass(frozen=True, slots=True)
 class SignOffParseResult:
-    """Every located sign-off the bytes yielded, beside every finding."""
+    """Located sign-offs, located disputes, and findings from the file bytes."""
 
     records: tuple[LocatedSignOff, ...] = ()
     findings: tuple[Finding, ...] = ()
+    disputes: tuple[LocatedDispute, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -95,16 +118,31 @@ def validate_line(
     if not isinstance(value, Mapping):
         return (_finding(file, line, "line is not one JSON object"),)
 
+    keys = tuple(value)
+    match keys[1:2]:
+        case ("expected",):
+            form_keys = SIGNOFF_KEYS
+        case ("disputed",):
+            form_keys = DISPUTE_KEYS
+        case _:
+            return (_finding(file, line, "keys or order"),)
+
     findings: list[Finding] = []
-    if tuple(value) != SIGNOFF_KEYS:
+    if keys != form_keys:
         findings.append(_finding(file, line, "keys or order"))
 
+    is_dispute = form_keys == DISPUTE_KEYS
     case_id = value.get("case_id")
-    if not isinstance(case_id, str) or RESEARCH_QA_ID_PATTERN.fullmatch(case_id) is None:
+    if not isinstance(case_id, str) or (
+        SYNTHETIC_SYNTHESIS_ID_PATTERN.fullmatch(case_id) is None
+        and (is_dispute or RESEARCH_QA_ID_PATTERN.fullmatch(case_id) is None)
+    ):
         findings.append(_finding(file, line, "case_id pattern"))
 
-    expected = value.get("expected")
-    if not isinstance(expected, Mapping):
+    if is_dispute:
+        if value.get("disputed") != _DISPUTED_PASSAGE:
+            findings.append(_finding(file, line, "disputed must be passage"))
+    elif not isinstance(expected := value.get("expected"), Mapping):
         findings.append(_finding(file, line, "expected mapping"))
     else:
         if tuple(expected) != EXPECTED_KEYS:
@@ -142,49 +180,39 @@ def validate_line(
     return tuple(findings)
 
 
-def _record(value: Mapping[str, object]) -> SignOff:
-    """Build a record after validate_line has accepted its fields."""
+def _record(value: Mapping[str, object]) -> SignOff | Dispute:
+    """Build a sign-off or dispute from validated fields."""
 
-    expected = cast(Mapping[str, object], value["expected"])
+    case_id = cast(str, value["case_id"])
     signed = cast(Mapping[str, object], value["signed"])
+    signed_by = cast(str, signed["by"])
+    signed_on = cast(str, signed["on"])
+    if "disputed" in value:
+        return Dispute(case_id, signed_by, signed_on)
+    expected = cast(Mapping[str, object], value["expected"])
     return SignOff(
-        cast(str, value["case_id"]),
+        case_id,
         cast(str, expected["answer"]),
         tuple(cast(list[str], expected["must_cite"])),
-        cast(str, signed["by"]),
-        cast(str, signed["on"]),
+        signed_by,
+        signed_on,
     )
 
 
-def _file_findings(
-    records: tuple[LocatedSignOff, ...],
-    file: str,
-) -> tuple[Finding, ...]:
-    """Apply the one-case-id-per-file rule without naming any answer."""
-
-    findings: list[Finding] = []
-    seen: set[str] = set()
-    for located in records:
-        if located.record.case_id in seen:
-            findings.append(_finding(file, located.line, "case_id appears more than once"))
-        else:
-            seen.add(located.record.case_id)
-    return tuple(findings)
-
-
-def serialize(record: SignOff) -> str:
+def serialize(record: SignOff | Dispute) -> str:
     """Serialize one record in the fixed, newline-terminated JSONL form."""
 
-    value = {
-        "case_id": record.case_id,
-        "expected": {
+    value: dict[str, object] = {"case_id": record.case_id}
+    if isinstance(record, Dispute):
+        value["disputed"] = _DISPUTED_PASSAGE
+    else:
+        value["expected"] = {
             "answer": record.answer,
             "must_cite": list(record.must_cite),
-        },
-        "signed": {
-            "by": record.signed_by,
-            "on": record.signed_on,
-        },
+        }
+    value["signed"] = {
+        "by": record.signed_by,
+        "on": record.signed_on,
     }
     return json.dumps(value, ensure_ascii=False) + "\n"
 
@@ -220,6 +248,8 @@ def parse_bytes(
         return SignOffParseResult(findings=tuple(findings))
 
     records: list[LocatedSignOff] = []
+    disputes: list[LocatedDispute] = []
+    seen: set[str] = set()
     for line, line_text in enumerate(text.splitlines(), start=1):
         try:
             value = json.loads(line_text)
@@ -228,12 +258,20 @@ def parse_bytes(
             continue
         line_findings = validate_line(value, file, line)
         findings.extend(line_findings)
-        if not line_findings and isinstance(value, Mapping):
-            records.append(LocatedSignOff(line, _record(value)))
+        if line_findings:
+            continue
+        record = _record(value)
+        if record.case_id in seen:
+            findings.append(_finding(file, line, "case_id appears more than once"))
+        seen.add(record.case_id)
+        if isinstance(record, Dispute):
+            disputes.append(LocatedDispute(line, record))
+        else:
+            records.append(LocatedSignOff(line, record))
 
-    findings.extend(_file_findings(tuple(records), file))
     return SignOffParseResult(
         records=tuple(records),
+        disputes=tuple(disputes),
         findings=tuple(
             sorted(findings, key=lambda item: (item.file, item.line or 0, item.rule))
         ),
@@ -254,4 +292,7 @@ def read(path: str | Path) -> SignOffReadResult:
     parsed = parse_bytes(data, file)
     if parsed.findings:
         return SignOffReadResult(findings=parsed.findings)
-    return SignOffReadResult(records=tuple(located.record for located in parsed.records))
+    return SignOffReadResult(
+        records=tuple(located.record for located in parsed.records),
+        disputes=tuple(located.record for located in parsed.disputes),
+    )

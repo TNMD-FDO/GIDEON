@@ -30,7 +30,7 @@ from gideon.host.index.generations import COLLECTIONS
 from gideon.host.render.ci import PRODUCTION_STACK, STACKS
 from gideon.host.render.grafana import START_HERE_CARD
 
-_EVERYTHING_ELSE: Final = "Everything else\n  gideon --help, and the operator card at "
+_EVERYTHING_ELSE: Final = "Everything else\n  gideon --help, and the start-here card at "
 _ROOT_LINE: Final = (
     "Every command runs as root: sudo asks for the password at most once a sitting,\n"
     "how often being the office's policy."
@@ -657,7 +657,7 @@ def build_parser() -> argparse.ArgumentParser:
     proposals.set_defaults(handler=_run_proposals, command_path="proposals")
 
     status_help = (
-        "the box status (the front-door brief): needs attention, waiting on you, "
+        "the box status: needs attention, waiting on you, "
         "at a glance, developer (the build box); needs root; writes nothing"
     )
     status = commands.add_parser("status", help=status_help, description=status_help)

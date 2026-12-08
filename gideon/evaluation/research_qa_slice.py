@@ -86,6 +86,7 @@ from gideon.evaluation.evalset import (
     Case,
     LoadedSet,
     Selection,
+    reference_answer,
     select_cases,
     tuning_cases,
 )
@@ -510,7 +511,6 @@ def _run_turns(
     *, unsigned: bool = False,
 ) -> dict[str, _Turn]:
     turns: dict[str, _Turn] = {}
-    signed_answers = {} if prompt is None else {signoff.case_id: signoff.answer for signoff in eval_set.signoffs}
     for case_id in case_ids:
         context.checkpoint()
         message_id = context.message_id_factory()
@@ -548,9 +548,8 @@ def _run_turns(
             f"evidence {len(turn.evidence)}, attempts {turn.attempts}, seconds {seconds}"
         )
         if prompt is not None and isinstance(reply, research_door.FullReply) and turn.problem is None and turn.end == "complete":
-            expected = case.get("expected")
-            reference = expected.get("answer") if isinstance(expected, Mapping) else signed_answers.get(case_id)
-            if isinstance(reference, str):
+            reference = reference_answer(eval_set, case_id)
+            if reference is not None:
                 assert context.served_model_name is not None and context.judge_retry is not None
                 context.checkpoint()
                 grading = judge.grade(
@@ -807,20 +806,23 @@ def thinking_budget_detail(budget: object) -> str:
 
 def _head(
     slice_name: str, selected: Selection, generation: GenerationAccess | None, context: RunContext,
-    *, counted: int, has_held_out: bool, unsigned_run: int = 0,
-) -> str:
+    *, counted: int, signed: int, has_held_out: bool, unsigned_run: int = 0,
+) -> tuple[str, ...]:
     label = baselines.baseline_label(context.baseline, context.override_keys)
     target = "unavailable" if generation is None else f"{generation.name} ({generation.corpus_lockfile})"
     mode = "tuning run, " if context.tuning else ""
     unsigned = f"{unsigned_run} unsigned run" if context.unsigned else f"{len(selected.unsigned)} unsigned excluded"
     held_out = f"{len(selected.held_out)} held-out" if has_held_out else "no held-out list"
     budget = (context.turn_overrides or {}).get(THINKING_BUDGET)
-    return (
+    line = (
         f"{slice_name}: {mode}{counted} counted, {len(selected.tuning)} tuning, "
-        f"{held_out}, {unsigned}, "
+        f"{held_out}, {unsigned}, {signed} signed, {len(selected.disputed)} disputed excluded, "
         f"definition {DEFINITION_ID}, generation {target}, door {research_door.TURN_PATH}, "
         f"config hash {context.expected_config_hash or 'unavailable'}, {label}{thinking_budget_detail(budget)}"
     )
+    if selected.disputed:
+        return line, f"disputed cases: {' '.join(selected.disputed)}"
+    return (line,)
 
 
 def _grading_lines(
@@ -873,7 +875,7 @@ def _unsigned_line(results: tuple[CaseResult, ...]) -> str:
 
 
 def _report(
-    slice_name: str, head: str, turns: Mapping[str, _Turn], measurements: Mapping[str, _Measurement],
+    slice_name: str, head: tuple[str, ...], turns: Mapping[str, _Turn], measurements: Mapping[str, _Measurement],
     problems: Mapping[str, str], read_problem: Problem | None, verdict: bool,
     *, reading_lines: tuple[str, ...], answer_readings: Mapping[str, answer_gates.Reading], prompt: judge.JudgePrompt | None,
     unsigned_results: tuple[CaseResult, ...] | None,
@@ -894,7 +896,7 @@ def _report(
         case_id for case_id, case in figures.items() if case.met_in_pool < case.held_gold_passages
     )
     lines = [
-        head,
+        *head,
         f"recall@{RECALL_DEPTH_10} {sum(case.met_at_10 for case in figures.values())}/{held}",
         f"recall@{RECALL_DEPTH} {sum(case.met_at_50 for case in figures.values())}/{held}",
         f"recall in evidence {sum(case.met_in_evidence for case in figures.values())}/{held}",
@@ -933,7 +935,7 @@ def _report(
 
 def _failed(
     slice_name: str, case_ids: tuple[str, ...], code: str, problem: Problem,
-    *, head: str, reading: _Reading, prompt: judge.JudgePrompt | None,
+    *, head: tuple[str, ...], reading: _Reading, prompt: judge.JudgePrompt | None,
     unsigned_results: tuple[CaseResult, ...] | None,
 ) -> SliceResult:
     """Fail every counted case and report the problem with its fix.
@@ -948,7 +950,7 @@ def _failed(
     )
     grading = () if prompt is None else _grading_lines(prompt, (), stopped=len(case_ids))
     lines = (
-        head,
+        *head,
         *report.failure_lines(problem.fix, f"{code}: {problem.problem}"),
         *grading,
         *(() if unsigned_results is None else (_unsigned_line(unsigned_results),)),
@@ -978,6 +980,7 @@ def _run(
 ) -> SliceResult:
     selected = select_cases(eval_set, slice_name)
     case_ids = tuple(sorted(tuning_cases(eval_set, slice_name) if context.tuning else selected.counted))
+    signed = len({signoff.case_id for signoff in eval_set.signoffs}.intersection(case_ids))
     generation = context.generation
     expected_hash = context.expected_config_hash
     prompt = None if context.judge_prompt_id is None else judge.PROMPT_REGISTRY[context.judge_prompt_id]
@@ -985,7 +988,9 @@ def _run(
         (eval_set.cases_by_id[case_id].get("suite"), eval_set.cases_by_id[case_id].get("category")) == category
         for case_id in eval_set.held_out_ids
     )
-    head = _head(slice_name, selected, generation, context, counted=len(case_ids), has_held_out=has_held_out)
+    head = _head(
+        slice_name, selected, generation, context, counted=len(case_ids), signed=signed, has_held_out=has_held_out,
+    )
     if generation is None:
         retry = report.command(f"eval run --slice {slice_name} --generation <name>")
         return _failed(slice_name, case_ids, "generation-unresolved", Problem(
@@ -1015,7 +1020,7 @@ def _run(
         unsigned_results = _run_unsigned(eval_set, selected.unsigned, generation, expected_hash, context, reading)
         if unsigned_results is not None:
             head = _head(
-                slice_name, selected, generation, context, counted=0, has_held_out=has_held_out,
+                slice_name, selected, generation, context, counted=0, signed=signed, has_held_out=has_held_out,
                 unsigned_run=len(unsigned_results),
             )
         return _failed(slice_name, case_ids, "no-cases", Problem(
@@ -1027,7 +1032,7 @@ def _run(
     unsigned_results = _run_unsigned(eval_set, selected.unsigned, generation, expected_hash, context, reading)
     if unsigned_results is not None:
         head = _head(
-            slice_name, selected, generation, context, counted=len(case_ids), has_held_out=has_held_out,
+            slice_name, selected, generation, context, counted=len(case_ids), signed=signed, has_held_out=has_held_out,
             unsigned_run=len(unsigned_results),
         )
     measurements, problems, read_problem = _measure(eval_set, turns, generation, context, reading=reading)

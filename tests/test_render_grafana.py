@@ -508,49 +508,54 @@ class Overview(unittest.TestCase):
                     GrafanaOverviewArtifact().emit(altered)
 
     def test_alert_list_selects_page_instances_by_class(self) -> None:
-        panel = json.loads(GrafanaOverviewArtifact().emit(inputs()))["panels"][0]
-        self.assertEqual(panel["type"], "alertlist")
-        self.assertEqual(panel["title"], "Needs attention")
-        self.assertEqual(panel["gridPos"], {"x": 0, "y": 0, "w": 16, "h": OVERVIEW_TOP_ROW_HEIGHT})
-        self.assertNotIn("datasource", panel)
-        options = panel["options"]
-        self.assertEqual(
-            {key: value for key, value in options.items() if key != "alertInstanceLabelFilter"},
-            {
-                "viewMode": "list",
-                "groupMode": "default",
-                "groupBy": [],
-                "maxItems": 20,
-                "sortOrder": 4,
-                "dashboardAlerts": False,
-                "alertName": "",
-                "showInstances": True,
-                "showInactiveAlerts": False,
-                "stateFilter": {
-                    "firing": True,
-                    "pending": False,
-                    "noData": True,
-                    "normal": False,
-                    "error": True,
-                    "recovering": False,
-                },
-            },
-        )
-        self.assertIn("alertInstanceLabelFilter", options)
-        label_filter = options["alertInstanceLabelFilter"]
-        self.assertTrue(label_filter.startswith("{") and label_filter.endswith("}"))
-        clauses = label_filter[1:-1].split(",")
-        self.assertEqual(len(clauses), 1)
-        matchers = []
-        for clause in clauses:
-            match = re.fullmatch(r'\s*([a-z_]+)\s*(!?=)\s*"([^"]+)"\s*', clause)
-            self.assertIsNotNone(match)
-            assert match is not None
-            matchers.append(match.groups())
-        self.assertEqual(
-            set(matchers),
-            {("class", "=", attention.PAGE_CLASS)},
-        )
+        for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
+            with self.subTest(site=site_path.name, no_gpu=no_gpu, build_box=build_box):
+                dashboard = json.loads(GrafanaOverviewArtifact().emit(
+                    inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                ))
+                panel = dashboard["panels"][0]
+                self.assertEqual(panel["type"], "alertlist")
+                self.assertEqual(panel["title"], "Needs attention")
+                self.assertEqual(panel["gridPos"], {"x": 0, "y": 0, "w": 16, "h": OVERVIEW_TOP_ROW_HEIGHT})
+                self.assertNotIn("datasource", panel)
+                options = panel["options"]
+                self.assertEqual(
+                    {key: value for key, value in options.items() if key != "alertInstanceLabelFilter"},
+                    {
+                        "viewMode": "list",
+                        "groupMode": "default",
+                        "groupBy": [],
+                        "maxItems": 20,
+                        "sortOrder": 5,
+                        "dashboardAlerts": False,
+                        "alertName": "",
+                        "showInstances": True,
+                        "showInactiveAlerts": False,
+                        "stateFilter": {
+                            "firing": True,
+                            "pending": False,
+                            "noData": True,
+                            "normal": False,
+                            "error": True,
+                            "recovering": False,
+                        },
+                    },
+                )
+                self.assertIn("alertInstanceLabelFilter", options)
+                label_filter = options["alertInstanceLabelFilter"]
+                self.assertTrue(label_filter.startswith("{") and label_filter.endswith("}"))
+                clauses = label_filter[1:-1].split(",")
+                self.assertEqual(len(clauses), 1)
+                matchers = []
+                for clause in clauses:
+                    match = re.fullmatch(r'\s*([a-z_]+)\s*(!?=)\s*"([^"]+)"\s*', clause)
+                    self.assertIsNotNone(match)
+                    assert match is not None
+                    matchers.append(match.groups())
+                self.assertEqual(
+                    set(matchers),
+                    {("class", "=", attention.PAGE_CLASS)},
+                )
 
     def test_start_here_links_follow_applicable_registered_boards(self) -> None:
         registered = tuple(

@@ -155,9 +155,9 @@ SH
 
 When `backup drill`'s `cas-walk` names an object whose bytes do not hash to its name, the damaged file is staging's copy at `/data/backup-staging/data-bulk-cas/<first two>/<next two>/<name>`. For a version-1 set, it is the set's own copy at `/data/backup-staging/sets/<label>/files/data-bulk-cas/<first two>/<next two>/<name>`. Remove that path first, because the next `backup run` never rewrites an object already in the copy, so a damaged copy is pinned by every later set until its path is gone.
 
-Then hash the live object with `sudo sha256sum /data/bulk/cas/<first two>/<next two>/<name>`. Where the sum is not its name, move that path aside and write its bytes again from their source, since the store leaves an existing object of the same size untouched. Alternatively, return the whole system to a set that holds it whole with `gideon restore --from staging --set <label>`. Then run `backup run` and the drill again.
+Then hash the live object with `sudo sha256sum /data/bulk/cas/<first two>/<next two>/<name>`. Where the sum is not its name, move that path aside and write its bytes again from their source, since the store leaves an existing object of the same size untouched. Alternatively, return the whole system to a set that holds it whole with `gideon restore --from staging --set <label>`. Then run `gideon backup run` and re-run `gideon backup drill`.
 
-When `cas-walk` names document rows whose objects the set lacks, the store lost them before the set was taken. Write each document's bytes again from its source, then run `backup run`.
+When `cas-walk` names document rows whose objects the set lacks, the store lost them before the set was taken. Write each document's bytes again from its source, then run `gideon backup run`.
 
 For the two derived stores, the `files:` row puts their snapshot directories back as the set holds them. Once the store tier is healthy, the `stores:` row recovers each Qdrant collection from its newest snapshot file, creating an absent collection or overwriting a present one, and restores each OpenSearch index from the newest repository snapshot over any live index of the same name. The row reads `qdrant: N collection(s) recovered in S s; opensearch: N index(es) restored in S s`.
 

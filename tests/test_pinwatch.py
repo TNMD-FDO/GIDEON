@@ -2304,7 +2304,8 @@ class PullRequestContracts(unittest.TestCase):
         body = body_for(runner, ())
         self.assertIn("automatic updates disabled", body)
         self.assertIn("upgrade the box to the release that carries it", body)
-        self.assertIn("sudo gideon upgrade <tag>", body)
+        self.assertIn("`gideon upgrade <tag>`", body)
+        self.assertNotIn("sudo gideon", body)
         self.assertIn("thirty days", body)
         self.assertIn("ci-runner.md", body)
         driver = Bump(

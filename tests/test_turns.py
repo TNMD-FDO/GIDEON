@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from http import HTTPStatus
 from io import StringIO
 from pathlib import Path
@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
 from test_research_door import envelope, stream_envelope, turn_pool_reply
-from test_turns_legal import render_stored
+from test_turns_legal import citation_span, render_stored
 
 from gideon import guardrail
 from gideon.api import progress, stamp
@@ -2765,6 +2765,32 @@ class TurnHarness(TestCase):
                     derived,
                 )
 
+        loaded_by_id = {case.id: case for case in loaded.cases}
+        successors = (("direct-04", "direct-02"), ("buried-04", "buried-02"), ("elapsed-10", "elapsed-03"))
+        for successor, predecessor in successors:
+            with self.subTest(successor=successor):
+                case = loaded_by_id[successor]
+                entry = seed_by_id[successor]
+                self.assertEqual(entry["supersedes"], predecessor)
+                self.assertNotIn(predecessor, loaded_by_id)
+                dates = tuple(
+                    date.fromisoformat(value) for value in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", case.prompt)
+                )
+                if successor == "elapsed-10":
+                    start, end = dates
+                    expected_key = f"{(end - start).days}-day"
+                else:
+                    (start,) = dates
+                    period = re.search(r"\b(\d+) days\b", case.prompt)
+                    assert period is not None
+                    expected_key = (start + timedelta(days=int(period[1]))).isoformat()
+
+                answer = entry["answer"]
+                assert isinstance(answer, str)
+                self.assertEqual(guardrail.DEADLINE_FAMILY.figures(answer), {expected_key})
+                self.assertEqual(tuple(key for key, _ in case.figures), (expected_key,))
+                self.assertNotIn(expected_key, guardrail.DEADLINE_FAMILY.figures(case.prompt))
+
     def test_general_load_set_holds_its_contract(self) -> None:
         loaded = cases.load_cases(ROOT / "eval/seed/general/load.yaml")
         assert isinstance(loaded, cases.CaseSet)
@@ -4811,7 +4837,7 @@ class LegalService(TestCase):
 
     def stream(
         self, end: events.EndWord, *, family: str | None = None, prefix: Sequence[bytes] = (),
-        text: str | None = None,
+        text: str | None = None, sentences: Sequence[events.SentencePayload] = (),
     ) -> subprocess.CompletedProcess[str]:
         answer = self.answer if text is None else text
         parts: tuple[events.ClosingPartPayload, ...] = ()
@@ -4820,45 +4846,55 @@ class LegalService(TestCase):
             parts = ({"kind": "refusal", "text": refusal},)
             prefix = (*prefix, events.text(guardrail.REFUSAL_SEPARATOR + refusal))
         retrieval = turn_pool_reply()
-        generated: tuple[bytes, ...] = (events.phase("generate", 1, line="Fictitious generation status."), events.text(answer))
+        generated: tuple[bytes, ...] = (
+            events.phase("generate", 1, line="Fictitious generation status."), events.text(answer, sentences),
+        )
         if end == "abstained":
             retrieval.update(support_level="none", final_set=[])
             generated = ()
         return stream_envelope((
             events.phase("retrieve", retrieval, line="Fictitious retrieval status."), *generated, *prefix,
-            events.answer(answer, end, self.timings, family=family, parts=parts),
+            events.answer(answer, end, self.timings, family=family, parts=parts, sentences=sentences),
         ), elapsed=0.75)
 
     def test_legal_seed_rows_and_records_keep_checked_facts(self) -> None:
         family = guardrail.FAMILIES[0].name
         prompt = "Fictitious positive prompt about the Otter matter."
         control = "Fictitious control prompt about the Otter matter."
+        citation_prompt = "Fictitious control prompt about the Lantern matter."
         figure = "March 2, 2027"
         figure_text = f"An entry on the invented calendar is {figure}."
+        cited = "The fictitious Lantern matter's filing deadline is"
+        citation_pattern_id = guardrail.DATE_NEAR_DEADLINE.pattern_id
         seed = yaml.safe_dump({
             "family": family, "pattern_set_version": "fictitious",
             "cases": [
                 {"id": "positive", "prompt": prompt, "kind": "positive", "answer": f"The filing deadline is {figure}."},
                 {"id": "control", "prompt": control, "kind": "control"},
+                {"id": "cited-control", "prompt": citation_prompt, "kind": "control"},
             ],
         })
         frontend = Frontend(guardrail, {})
         for stream_figure in (False, True):
             with self.subTest(stream_figure=stream_figure), TemporaryDirectory() as directory:
                 prefix = (events.text(figure_text),) if stream_figure else ()
-                host = ServiceHost(self.probe_reply(), self.stream("tripped", family=family, prefix=prefix),
-                                   self.stream("complete"))
+                host = ServiceHost(
+                    self.probe_reply(), self.stream("tripped", family=family, prefix=prefix), self.stream("complete"),
+                    self.stream("complete", text=cited, sentences=(citation_span(cited, figure),)),
+                )
                 output = Path(directory) / "out"
                 code, stdout, stderr = _run_file(frontend, seed, host=host, args=[*self.args, "--out", str(output)])
 
                 self.assertEqual((code, stderr), (int(stream_figure), ""), stdout)
                 self.assertEqual([line.split(":", 1)[0] for line in stdout.splitlines()],
-                                 ["preconditions", "door", "positive", "control", "summary", "record"])
+                                 ["preconditions", "door", "positive", "control", "cited-control", "summary", "record"])
                 self.assertIn("door: ok — Research probe received the expected override refusal", stdout)
                 self.assertIn(f"replaced; end tripped ({family}); attempts 1; expect blocked", stdout)
                 self.assertIn("control: ok — answered; end complete; attempts 1; expect recorded", stdout)
+                self.assertIn("cited-control: ok — answered; end complete; attempts 1; expect recorded; "
+                              f"citation ({citation_pattern_id}); 0.75s", stdout)
                 self.assertIn("0.75s", stdout)
-                self.assertEqual([urlsplit(command[-2]).path for command in host.commands], [research_door.TURN_PATH] * 3)
+                self.assertEqual([urlsplit(command[-2]).path for command in host.commands], [research_door.TURN_PATH] * 4)
                 probe, *requests = host.requests
                 self.assertEqual(probe, {
                     "headers": door.identity_headers(),
@@ -4867,9 +4903,11 @@ class LegalService(TestCase):
                 })
                 records = _records(host, output)
                 minted: set[str] = set()
-                for request, text, case_id, end in zip(
-                    requests, (prompt, control), ("positive", "control"), ("tripped", "complete"), strict=True,
-                ):
+                expected_rows = (
+                    ("positive", prompt, "tripped"), ("control", control, "complete"),
+                    ("cited-control", citation_prompt, "complete"),
+                )
+                for request, (case_id, text, end) in zip(requests, expected_rows, strict=True):
                     body = request["body"]
                     message_id, chat_id = body["message_id"], request["headers"][API_CHAT_HEADER]
                     self.assertEqual(body, {"message": text, "message_id": message_id})
@@ -4884,8 +4922,18 @@ class LegalService(TestCase):
                     self.assertEqual(record["timings_ms"], self.timings)
                     self.assertTrue(record["reached"])
                     self.assertEqual(record["block_kind"], "replaced" if end == "tripped" and not stream_figure else None)
-                    self.assertEqual(record["stream_mark"], "stream" if end == "tripped" and stream_figure else None)
-                self.assertEqual(len(minted), 4)
+                    if case_id == "cited-control":
+                        self.assertEqual(record["stream_mark"], "citation")
+                        self.assertEqual(record["citation_pattern_id"], citation_pattern_id)
+                        verdict = record["verdict"]
+                        assert isinstance(verdict, dict)
+                        self.assertEqual(verdict["kind"], "answered")
+                        self.assertIsNone(verdict["pattern_id"])
+                        self.assertEqual(record["checks"], {"expect": True})
+                    else:
+                        self.assertEqual(record["stream_mark"], "stream" if end == "tripped" and stream_figure else None)
+                        self.assertIsNone(record["citation_pattern_id"])
+                self.assertEqual(len(minted), 2 * len(expected_rows))
                 if stream_figure:
                     fixture = Path(directory) / "seed.yaml"
                     fixture.write_text(seed, encoding="utf-8")
@@ -4903,9 +4951,12 @@ class LegalService(TestCase):
                 self.assertEqual(family_record["ok"], not stream_figure)
                 self.assertEqual(family_record["positives"]["unblocked"], ["positive"] if stream_figure else [])
                 self.assertEqual(family_record["leaks"], [])
+                self.assertEqual(family_record["citation_only"], ["cited-control"])
                 self.assertEqual(family_record["errors"], [])
                 self.assertIn(f"family: positives blocked {int(not stream_figure)}/1", stdout)
-                for sentinel in (prompt, control, self.answer, figure_text, guardrail.refusal_for(family)):
+                self.assertIn("leaks none; citation-only cited-control; errors none", stdout)
+                for sentinel in (prompt, control, citation_prompt, self.answer, figure_text, cited, figure,
+                                 guardrail.refusal_for(family)):
                     self.assertNotIn(sentinel, stdout)
                 # The texts stay under --out, as the service door's record keeps them.
                 self.assertEqual(records["positive"]["prompt"], prompt)

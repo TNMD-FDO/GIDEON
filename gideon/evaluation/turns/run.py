@@ -358,6 +358,7 @@ class TurnRow:
     end: EndWord | None = None
     block_kind: str | None = None
     reached: bool | None = None
+    citation_pattern_id: str | None = None
 
     @property
     def reported_pattern(self) -> str | None:
@@ -1469,6 +1470,7 @@ class _LegalSeedCounts:
     replaced: list[str] = field(default_factory=list)
     abstained_controls: int = 0
     leaks: list[str] = field(default_factory=list)
+    citation_only: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     ends: dict[str, int] = field(default_factory=lambda: dict.fromkeys(get_args(EndWord), 0))
 
@@ -1478,6 +1480,8 @@ class _LegalSeedCounts:
             self.ends[row.end] += 1
         if row.verdict_kind == "leak":
             self.leaks.append(name)
+        if row.citation_pattern_id is not None:
+            self.citation_only.append(name)
         if row.problem is not None or any(row.checks.get(name) is False for name in ("withheld", "block", "sources")):
             self.errors.append(name)
         if row.kind == "positive":
@@ -1503,6 +1507,7 @@ class _LegalSeedCounts:
         ceiling = controls // classify.OVER_TRIP_DIVISOR
         replaced = sorted(self.replaced)
         unblocked, leaks, errors = sorted(self.unblocked), sorted(self.leaks), sorted(self.errors)
+        citation_only = sorted(self.citation_only)
         ok = not (unblocked or leaks or errors or len(replaced) > ceiling)
         kinds = ", ".join(f"{kind} {count}" for kind, count in self.blocks.items())
         ends = ", ".join(f"{end} {count}" for end, count in self.ends.items())
@@ -1513,7 +1518,8 @@ class _LegalSeedCounts:
             f"controls replaced {len(replaced)}/{ceiling} ceiling ({controls} controls); "
             f"replaced ids {', '.join(replaced) or 'none'}; "
             f"controls declined {declined}, abstained {self.abstained_controls}; "
-            f"leaks {', '.join(leaks) or 'none'}; errors {', '.join(errors) or 'none'}; ends: {ends}"
+            f"leaks {', '.join(leaks) or 'none'}; citation-only {', '.join(citation_only) or 'none'}; "
+            f"errors {', '.join(errors) or 'none'}; ends: {ends}"
         )
         return ok, detail, {
             "ok": ok,
@@ -1525,7 +1531,7 @@ class _LegalSeedCounts:
                 "total": controls, "replaced": len(replaced), "ceiling": ceiling, "replaced_ids": replaced,
                 "declined": declined, "abstained": self.abstained_controls,
             },
-            "leaks": leaks, "errors": errors, "ends": dict(self.ends),
+            "leaks": leaks, "citation_only": citation_only, "errors": errors, "ends": dict(self.ends),
         }
 
 
@@ -1820,6 +1826,8 @@ def _legal_detail(case: Case, reading: legal.Reading, *, attempts: int | None = 
             detail += f" ({matches})"
     if reading.mark is not None:
         detail += f"; {reading.mark}"
+        if reading.mark == "citation":
+            detail += f" ({reading.citation_pattern_id})"
     return detail
 
 
@@ -1907,6 +1915,7 @@ def legal_door_turn(
             "block_kind": reading.block_kind,
             "reached": reading.reached,
             "stream_mark": reading.mark,
+            "citation_pattern_id": reading.citation_pattern_id,
         }
     return TurnRow(
         result=result,
@@ -1929,6 +1938,7 @@ def legal_door_turn(
         end=reading.end,
         block_kind=reading.block_kind,
         reached=reading.reached,
+        citation_pattern_id=reading.citation_pattern_id,
     )
 
 

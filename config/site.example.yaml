@@ -73,6 +73,6 @@ alerts:
 #   chats: 90d                     from last activity; uploads expire with the chat: 1d | 7d | 30d | 60d | 90d | 180d | 1y
 # prompt_logging: metadata_only    metadata_only | full
 
-# Maintainers: every edit to this file, comments included, moves the example
-# render fixture's recorded site digest (tests/fixtures/render/example/manifest.yaml);
-# run .venv/bin/python tests/regenerate_render_fixtures.py in the same change.
+# Every edit to this file, including comments, changes the recorded site digest
+# in the example and no-gpu render fixture manifests. Maintainers should run
+# .venv/bin/python tests/regenerate_render_fixtures.py in the same change.
