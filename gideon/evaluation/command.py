@@ -1,4 +1,4 @@
-"""The ordered host command for loading, running, and gating eval slices."""
+"""Load and run eval slices, optionally keep graded answers, then record and gate."""
 
 import argparse
 import signal
@@ -17,7 +17,9 @@ from gideon.evaluation import (
     assessments,
     baselines,
     challenger,
+    cross_judge,
     generation,
+    keeping,
     ranked,
     rankmetrics,
     rankmetrics2,
@@ -47,6 +49,7 @@ from gideon.evaluation.evalset import (
     select_cases,
 )
 from gideon.evaluation.generation import GenerationAccess
+from gideon.evaluation.kept_answers import KeptPin
 from gideon.evaluation.results import (
     CaseResult,
     ImageAccess,
@@ -193,6 +196,7 @@ class _Request:
     unsigned: bool = False
     tuning: bool = False
     thinking_budget: ThinkingArm = None
+    keep_path: str | None = None
 
     @property
     def query_plan_on(self) -> bool:
@@ -207,8 +211,9 @@ class _Request:
         self, *, slice_spec: SliceSpec | None = None, flags: str | None = None,
     ) -> str:
         command_flags = self.command_flags if flags is None else flags
+        keep_flag = " --keep <file>" if self.keep_path is not None else ""
         if self.mode.challenger:
-            return _challenger_retry(command_flags)
+            return _challenger_retry(command_flags + keep_flag)
         ranked_flag = (
             " --ranked <file>"
             if slice_spec is not None and CallSurface.RANKED_FILE in self.run_surfaces(slice_spec)
@@ -226,7 +231,7 @@ class _Request:
         # A supplied set is reprinted as a placeholder, never its path, so a
         # retry neither scores the release's set nor records in its place.
         set_flag = " --set <dir>" if self.supplied_set else ""
-        return f"eval run --slice {self.slice_name}{set_flag}{ranked_flag}{assessed_flag}{command_flags}"
+        return f"eval run --slice {self.slice_name}{set_flag}{ranked_flag}{assessed_flag}{command_flags}{keep_flag}"
 
     def challenger_retry_fix(self, slice_spec: SliceSpec | None = None) -> str:
         return f"Run {report.command(self.retry_command(slice_spec=slice_spec))}, then retry."
@@ -324,6 +329,7 @@ class _Prepared:
     turn_generation: str | None = None
     expected_config_hash: str | None = None
     override_keys: tuple[str, ...] = ()
+    keep_path: Path | None = None
 
 
 @dataclass(slots=True)
@@ -1450,6 +1456,13 @@ def _prepare_on_box(
         print_stage(StageResult("preconditions", False, detail, fix))
         return None
     config = site_result.config
+    keep_path: Path | None = None
+    if request.keep_path is not None:
+        checked = keeping.new_kept_path(seams.host, Path(request.keep_path), seams.checkout)
+        if isinstance(checked, Problem):
+            print_stage(StageResult("preconditions", False, checked.problem, checked.fix))
+            return None
+        keep_path = checked
     image: ImageAccess | None = None
     if CallSurface.IMAGE in surfaces:
         resolved_image = _prepare_image(seams, config.registry)
@@ -1519,6 +1532,7 @@ def _prepare_on_box(
             turn_generation=turn_generation,
             expected_config_hash=expected_config_hash,
             override_keys=override_keys,
+            keep_path=keep_path,
         )
     judgement = request.mode.judgement(started, config.office.timezone)
     engine_call_count = (
@@ -1777,6 +1791,7 @@ def _prepare_on_box(
         turn_generation=turn_generation,
         expected_config_hash=expected_config_hash,
         override_keys=override_keys,
+        keep_path=keep_path,
     )
 
 
@@ -1954,8 +1969,9 @@ def _record(
     partial: bool,
     requested_repeats: int,
     decision_json: Mapping[str, JSONValue] | None,
+    kept_pin: KeptPin | None,
 ) -> _RecordOutcome:
-    """Write prepared facts and engine conditions, or print the supplied-set skip row."""
+    """Write the run, its results, and any kept pin, or print the supplied-set skip row."""
 
     facts = prepared.record
     if facts is None:
@@ -1993,6 +2009,8 @@ def _record(
         engine_in_flight_max=None if engine_conditions is None else engine_conditions.in_flight_max,
         engine_preemptions=None if engine_conditions is None else engine_conditions.preemptions,
         gated_cases=slice_result.gated_cases,
+        kept_lines=None if kept_pin is None else kept_pin.lines,
+        kept_sha256=None if kept_pin is None else kept_pin.sha256,
     )
     results = tuple(
         record.ResultRow(
@@ -2010,12 +2028,17 @@ def _record(
     )
     write_problem = record.write_rows(seams.host, seams.rendered_dir, run, results)
     if write_problem is not None:
+        fix = stack.logs_fix(seams.rendered_dir, record.POSTGRES_SERVICE)
+        if kept_pin is not None:
+            close = report.command(f"eval cross-judge --close --rehearsal --run {pass_value.run_id} --kept <file>")
+            # The file was linked before the write failed; eval run removes nothing.
+            fix += f"; the kept file stays in place until {close} removes it"
         print_stage(
             StageResult(
                 "record",
                 False,
                 f"run {pass_value.run_id} and {len(results)} result rows were not written ({write_problem})",
-                stack.logs_fix(seams.rendered_dir, record.POSTGRES_SERVICE),
+                fix,
             )
         )
         return _RecordOutcome(False, False)
@@ -2152,6 +2175,7 @@ def _run_body(
             )
         )
 
+    collector = None if prepared.keep_path is None else keeping.Collector(prepared.keep_path)
     context = RunContext(
         host=seams.host,
         turns_dir=request.paths.turns_dir,
@@ -2175,6 +2199,7 @@ def _run_body(
         unsigned=request.unsigned,
         tuning=request.tuning,
         started=prepared.started,
+        keep=None if collector is None else collector.collect,
     )
     if pass_value.subject_change is not None:
         assert pass_value.prompt_id is not None
@@ -2292,6 +2317,25 @@ def _run_body(
         and not run_result.partial
     )
 
+    kept_pin = None
+    if collector is not None:
+        kept = keeping.write(
+            collector, slice_result.results, run_id=pass_value.run_id, slice_name=slice_name,
+            judge_prompt_id=context.judge_prompt_id or "",
+            generation="" if prepared.generation is None else prepared.generation.name,
+            host=seams.host, production_dir=seams.rendered_dir, turns_dir=request.paths.turns_dir,
+            checkout=seams.checkout, retry_command=request.retry_command(slice_spec=slice_spec),
+        )
+        if isinstance(kept, Problem):
+            print_stage(StageResult("keep", False, kept.problem, kept.fix))
+        else:
+            kept_pin = kept.pin
+            print_stage(StageResult(
+                "keep", True,
+                f"{kept_pin.lines} lines, SHA-256 {kept_pin.sha256}, "
+                f"answering generator {kept.generator_repo}@{kept.generator_revision}", "",
+            ))
+
     recorded = _record(
         request,
         seams,
@@ -2305,6 +2349,7 @@ def _run_body(
         partial=run_result.partial,
         requested_repeats=run_result.requested_repeats,
         decision_json=None if paired is None else decision_stats.to_json(paired),
+        kept_pin=kept_pin,
     )
     record_root_fix = request.record_root_fix(slice_spec)
     rerecord_generation = (
@@ -2345,8 +2390,9 @@ def _run_body(
             partial=run_result.partial,
             rerecord_generation=rerecord_generation,
         )
+    keep_ok = collector is None or (kept_pin is not None and recorded.written)
     return _RunBodyOutcome(
-        0 if gate_ok and recorded.ok else 1,
+        0 if gate_ok and recorded.ok and keep_ok else 1,
         written=recorded.written,
         partial=run_result.partial,
     )
@@ -2387,6 +2433,24 @@ def _challenger_flag_problem(args: argparse.Namespace) -> Problem | None:
     return None
 
 
+def _keep_flag_problem(args: argparse.Namespace, names: tuple[str, ...], path: str) -> Problem | None:
+    """Refuse a keep outside one manual synthesis run before any stage."""
+
+    retry = report.command(f"eval run --slice {cross_judge.SLICE} --keep <file>")
+    for name in ("challenger", "decision", "set"):
+        value = getattr(args, name, None)
+        if value is not None and value is not False:
+            flag = f"--{name}"
+            return Problem(f"--keep cannot be combined with {flag}", f"Remove --keep to use {flag}, or run {retry}.")
+    if names != (cross_judge.SLICE,):
+        return Problem(f"--keep requires exactly one --slice {cross_judge.SLICE}", f"Run {retry}.")
+    if getattr(args, "kind", _MANUAL_KIND) != _MANUAL_KIND:
+        return Problem("--keep requires --kind manual", f"Remove --keep to use another run kind, or run {retry}.")
+    if not Path(path).is_absolute():
+        return Problem("--keep requires an absolute path", f"Run {retry} with an absolute path.")
+    return None
+
+
 def run_eval(
     args: argparse.Namespace,
     *,
@@ -2407,6 +2471,8 @@ def run_eval(
 
     The flag check validates the merged retrieval overrides and reads the
     effective query plan from the request before any stage.
+    With ``--keep``, the keep stage writes graded answers after the report and
+    reference comparison, before the record stage writes the run and its pin.
     The record stage reads engine conditions over an engine-reaching pass's span.
     """
 
@@ -2415,6 +2481,10 @@ def run_eval(
     now = (lambda: datetime.now(UTC)) if clock is None else clock
     new_run_id = (lambda: str(uuid4())) if run_id_factory is None else run_id_factory
     names = _slice_names(getattr(args, "slice", None))
+    keep_path = getattr(args, "keep", None)
+    if keep_path is not None and (keep_problem := _keep_flag_problem(args, names, keep_path)) is not None:
+        print(refusal(_COMMAND, keep_problem.problem, keep_problem.fix), file=sys.stderr)
+        return 1
     mode, paired_problem = _resolve_mode(args, names[0] if names else None)
     stack_name = getattr(args, "stack", PRODUCTION_STACK)
     stack_flag = stacks.flag_fragment(stack_name)
@@ -2553,6 +2623,7 @@ def run_eval(
         ranked_path=getattr(args, "ranked", None),
         assessed_path=getattr(args, "assessed", None),
         generation_name=generation_name,
+        keep_path=keep_path,
         baseline=baseline,
         retrieval_overrides=retrieval_overrides,
         arm_flags=arm_flags,

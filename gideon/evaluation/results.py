@@ -15,6 +15,7 @@ from gideon.host.sysio import Host, PathLike
 if TYPE_CHECKING:
     from gideon.evaluation.assessments import Assessments
     from gideon.evaluation.generation import GenerationAccess
+    from gideon.evaluation.keeping import KeptTurn
     from gideon.evaluation.sampling import HeldSet
     from gideon.evaluation.turns.access import TurnAccess
 
@@ -131,6 +132,8 @@ class RunContext:
     ``assessments`` is the optional judge-derived input with grades by query
     and coordinates, the prompt, and the model. Runners may put facts derived
     from it under ``judge`` alone in case results.
+    When the optional ``keep`` sink is set, a runner that grades calls it once
+    per grading with the case's texts. Runners that read no sink are unchanged.
     ``checkpoint`` is called by a runner between cases and before a case's
     further turns, and a runner never catches what it raises: past the run's
     deadline it raises ``window.WindowOverrun``, so no turn starts after the
@@ -165,3 +168,4 @@ class RunContext:
     tuning: bool = field(default=False, kw_only=True)
     started: datetime | None = field(default=None, kw_only=True)
     message_id_factory: Callable[[], str] = field(default=lambda: str(uuid4()), kw_only=True)
+    keep: Callable[[KeptTurn], None] | None = field(default=None, kw_only=True)

@@ -72,6 +72,11 @@ WINDOW_LOCK = Lock(
     "maintenance window",
     "Wait for the running window command to finish, then retry.",
 )
+RETENTION_LOCK = Lock(
+    f"{LOCK_DIR}/retention.lock",
+    "retention sweep",
+    "Wait for the running retention sweep to finish, then retry.",
+)
 UNAVAILABLE_LOCK = Lock(
     f"{LOCK_DIR}/unavailable.lock",
     "unavailability announcement",

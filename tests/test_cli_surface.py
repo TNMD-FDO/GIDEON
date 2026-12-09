@@ -372,6 +372,11 @@ class Help(unittest.TestCase):
             "NAME is a built or live generation of the selected stack, sent by name",
             run_help,
         )
+        self.assertIn(
+            "--keep FILE keep a research-qa-synthesis run's graded answers in a new root-only file "
+            "at this absolute path, outside backup roots and every checkout",
+            run_help,
+        )
         self.assertIn("nightly also waits for a held engine and stops at 06:00", run_help)
         self.assertIn(
             "--decision a decision run: five repeats paired against --against's recorded run",

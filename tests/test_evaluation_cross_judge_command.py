@@ -595,6 +595,7 @@ class CrossJudgeCommand(unittest.TestCase):
             "set_digest": source["set_digest"], "verdict": "pass", "forced": True, "partial": False, "decision": None,
             "engine_in_flight_max": self.conditions.return_value.in_flight_max,
             "engine_preemptions": self.conditions.return_value.preemptions, "gated_cases": None,
+            "kept_lines": None, "kept_sha256": None,
             "overrides": {cross_judge.OVERRIDE_KEY: {
                 "definition": cross_judge.DEFINITION_ID, "source_run": fixture.RUN,
                 "kept": {"lines": pin.lines, "sha256": pin.sha256}, "judge_prompt": self.header.judge_prompt,

@@ -48,6 +48,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock, patch
@@ -55,6 +56,7 @@ from zoneinfo import ZoneInfo
 
 from test_evaluation_baselines import OVERRIDE_REFUSALS
 from test_evaluation_record import read_psql_set
+from test_evaluation_sampling import REPOSITORY, REVISION
 from test_judge import (
     PREMISE_CORRECTION_PROMPT,
     engine_output,
@@ -63,8 +65,12 @@ from test_judge import (
 )
 from test_preflight import FakeHost
 from test_research_qa_slice import (
+    ANSWER,
     EXISTENCE,
     LOOKUP,
+    PASSAGE,
+    QUESTION,
+    REFERENCE,
     REPORTED_SLICES,
     RETRIEVAL,
     SECTION_ATTRIBUTION,
@@ -73,6 +79,9 @@ from test_research_qa_slice import (
     TREATMENT,
     UNANSWERABLE,
     ResearchQAHost,
+    _coordinate,
+    _set,
+    _synthesis_case,
 )
 
 import gideon
@@ -84,6 +93,9 @@ from gideon.evaluation import (
     decision,
     evalset,
     judge,
+    keeping,
+    kept_answers,
+    pool_coordinates,
     reference,
     research_qa_slice,
     results,
@@ -103,10 +115,20 @@ from gideon.evaluation.slices import (
     SLICE_RUNNERS,
     SMOKE_PARTS,
     CallSurface,
+    is_plain_run,
 )
 from gideon.extraction import KEYED_TYPES, SECTION_TYPES, ExactObject, extract
 from gideon.extraction.scoring import MIN_RECALL
-from gideon.host import backuplock, models, nogpu, report, site, stack, weights
+from gideon.host import (
+    backuplock,
+    backupset,
+    models,
+    nogpu,
+    report,
+    site,
+    stack,
+    weights,
+)
 from gideon.host.corpus.lockfile import read_lockfile_directory
 from gideon.host.corpus.sources import SOURCES
 from gideon.host.index.generations import generation_name
@@ -1953,6 +1975,281 @@ def _nightly_start() -> datetime:
     return datetime.combine(NOW.date(), time(21), tzinfo=ZoneInfo(site_result.config.office.timezone))
 
 
+class KeptRunHost(EvalHost):
+    """A host with a Git marker only at the fixture's checkout."""
+
+    def __init__(self, checkout: Path, *, write_rc: int = 0) -> None:
+        super().__init__(write_rc=write_rc)
+        self.git_marker = checkout / ".git"
+
+    def exists(self, path: PathLike) -> bool:
+        candidate = Path(path)
+        return candidate == self.git_marker if candidate.name == ".git" else super().exists(path)
+
+
+class KeepRefusals(unittest.TestCase):
+    """A refused kept run never reaches a turn."""
+
+    def setUp(self) -> None:
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.checkout = self.directory / "checkout"
+        self.checkout.mkdir()
+        self.path = self.directory / "fictitious-private-kept.jsonl"
+        self.loaded = _set(_synthesis_case(1), slice_name=SYNTHESIS)
+
+    def test_incompatible_flags_refuse_on_stderr_before_any_stage(self) -> None:
+        synthesis = ("--slice", SYNTHESIS)
+        one_synthesis = f"--keep requires exactly one --slice {SYNTHESIS}"
+        for flags, path, problem in (
+            (("--slice", RETRIEVAL), self.path, one_synthesis),
+            ((*synthesis, "--slice", RETRIEVAL), self.path, one_synthesis),
+            ((*synthesis, "--decision", "--against", RUN_ID), self.path, "--keep cannot be combined with --decision"),
+            (("--challenger", "--stack", CI_STACK), self.path, "--keep cannot be combined with --challenger"),
+            ((*synthesis, "--set", "<dir>"), self.path, "--keep cannot be combined with --set"),
+            ((*synthesis, "--kind", "smoke"), self.path, "--keep requires --kind manual"),
+            ((*synthesis, "--kind", "nightly"), self.path, "--keep requires --kind manual"),
+            (synthesis, Path(self.path.name), "--keep requires an absolute path"),
+        ):
+            with self.subTest(flags=flags, problem=problem):
+                host = EvalHost()
+                code, stdout, stderr = _invoke(
+                    ["eval", "run", *flags, "--keep", str(path)], **_run_kwargs(host),
+                )
+                self.assertEqual((code, stdout), (1, ""))
+                line, = stderr.splitlines()
+                detail, fix = line.split(" Fix: ", 1)
+                self.assertEqual(detail, f"gideon eval run: {problem}")
+                self.assertIn(f"eval run --slice {SYNTHESIS} --keep <file>", fix)
+                if "cannot be combined" in problem or "kind manual" in problem:
+                    self.assertIn("Remove --keep", fix)
+                self.assertNotIn(str(path), stderr)
+                self.assertNotIn(path.name, stderr)
+                self.assertEqual((host.calls, host.lock_records), ([], []))
+
+    def test_path_refusals_follow_root_and_site_checks_and_precede_the_window(self) -> None:
+        self.path.write_bytes(b"Fictitious existing bytes.")
+        another_checkout = self.directory / "other-checkout"
+        another_checkout.mkdir()
+        excluded = self.directory / "fixture-staging"
+        excluded.mkdir()
+        outside_fix = "Name an absolute kept file outside backup roots, the install home, and every checkout, then retry."
+        for path, problem, fix in (
+            (self.path, "the kept target is already occupied", "Name a new file with --keep <file>, then retry."),
+            (self.directory / "missing" / self.path.name, "the kept file's directory does not exist",
+             "Name a new file in an existing directory with --keep <file>, then retry."),
+            (another_checkout / self.path.name, "the kept path is inside a checkout", outside_fix),
+            (excluded / self.path.name, "the kept path is inside a backup root, staging, or the install home", outside_fix),
+        ):
+            with self.subTest(problem=problem):
+                host = KeptRunHost(another_checkout)
+                order = Mock()
+                with (
+                    patch.object(backupset, "STAGING", str(excluded)),
+                    patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=self.loaded)),
+                    patch.object(host, "geteuid", wraps=host.geteuid) as root_check,
+                    patch.object(site, "load_site", wraps=site.load_site) as site_check,
+                    patch.object(keeping, "new_kept_path", wraps=keeping.new_kept_path) as path_check,
+                    patch.object(window, "window_judgement") as window_check,
+                ):
+                    order.attach_mock(root_check, "root")
+                    order.attach_mock(site_check, "site")
+                    order.attach_mock(path_check, "path")
+                    code, stdout, stderr = _invoke(
+                        ["eval", "run", "--slice", SYNTHESIS, "--keep", str(path)],
+                        **_run_kwargs(host, checkout=self.checkout),
+                    )
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                load, preconditions = stdout.splitlines()
+                self.assertTrue(load.startswith("load: ok — "))
+                detail, actual_fix = preconditions.split(" Fix: ", 1)
+                self.assertEqual(detail, f"preconditions: refuse — {problem}")
+                self.assertEqual(actual_fix, fix)
+                self.assertEqual([call[0] for call in order.mock_calls], ["root", "site", "path"])
+                window_check.assert_not_called()
+                self.assertEqual((host.calls, host.lock_records), ([], []))
+                self.assertNotIn(str(path), stdout)
+
+    def test_root_refusal_reprints_the_keep_placeholder_before_checking_the_path(self) -> None:
+        host = EvalHost(effective_uid=1000)
+        with (
+            patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=self.loaded)),
+            patch.object(keeping, "new_kept_path") as path_check,
+        ):
+            code, stdout, stderr = _invoke(
+                ["eval", "run", "--slice", SYNTHESIS, "--keep", str(self.path)], **_run_kwargs(host),
+            )
+        self.assertEqual((code, stderr), (1, ""))
+        _, preconditions = stdout.splitlines()
+        detail, fix = preconditions.split(" Fix: ", 1)
+        self.assertEqual(detail, "preconditions: refuse — root privileges are required")
+        self.assertIn(f"eval run --slice {SYNTHESIS} --keep <file>", fix)
+        self.assertNotIn(str(self.path), stdout)
+        path_check.assert_not_called()
+
+
+class KeptRuns(unittest.TestCase):
+    """A manual synthesis run can publish its graded answers and record their pin."""
+
+    caption_name = "Fictitious reserved caption"
+
+    def setUp(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.path = directory / "fictitious-kept.jsonl"
+        self.checkout = directory / "checkout"
+        self.checkout.mkdir()
+        shutil.copy2(ROOT / "models.lock", self.checkout / "models.lock")
+        self.case = _synthesis_case(1)
+        self.case_id = cast(str, self.case["id"])
+        self.loaded = replace(
+            _set(self.case, slice_name=SYNTHESIS),
+            digest=sha256(json.dumps(self.case, sort_keys=True).encode()).hexdigest(),
+        )
+
+    def invoke_synthesis(self, host: KeptRunHost, *, keep: bool) -> tuple[int, str, str]:
+        research = ResearchQAHost()
+        generation = research.generation
+        _reference_files(
+            self.checkout, self.loaded, (CaseResult(self.case_id, 1, "pass", {}),),
+            slice_name=SYNTHESIS, generation_id=generation.name,
+        )
+        coordinate = _coordinate(1)
+        chunk = research.add_chunk(coordinate)
+        research.queue_turn((chunk,), (chunk,))
+        research.queue_grade(engine_output(valid_content(reason="A fictitious fixture grade.")))
+        facts = pool_coordinates.PassageFacts(
+            coordinate, coordinate[1], self.caption_name, (), None, "fictitious1", NOW.date(),
+        )
+        self.caption = pool_coordinates.caption_for(facts)
+
+        def run_synthesis(context: RunContext) -> SliceResult:
+            research.turns_dir = Path(context.turns_dir)
+            research.production_dir = Path(context.production_dir)
+            return SLICE_RUNNERS[SYNTHESIS].runner(self.loaded, SYNTHESIS, replace(context, host=research))
+
+        with (
+            patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=self.loaded)),
+            patch.object(command, "has_reranker", return_value=True),
+            patch.object(sampling, "running_pin", return_value=(REPOSITORY, REVISION)),
+            patch.object(pool_coordinates, "read_passage_facts", return_value={chunk: facts}),
+        ):
+            code, stdout, stderr, _ = _invoke_engine_command(
+                host, slice_name=SYNTHESIS, stack_name=PRODUCTION_STACK, kind="manual", checkout=self.checkout,
+                flags=("--force", "--keep", str(self.path)) if keep else ("--force",), on_run=run_synthesis,
+                generation_reply=json.dumps({
+                    "gen_id": generation.name, "corpus_lockfile": generation.corpus_lockfile, "state": generation.state,
+                }) + "\n",
+            )
+        self.assertEqual(research.turn_questions(), [self.case["question"]])
+        return code, stdout, stderr
+
+    def assert_no_kept_text(self, *surfaces: str) -> None:
+        for sentinel in (QUESTION, REFERENCE, ANSWER, PASSAGE, self.caption_name, str(self.path), self.path.name):
+            for surface in surfaces:
+                self.assertNotIn(sentinel, surface)
+
+    def assert_pin_is_null(self, sql: str) -> None:
+        insert = next(line for line in sql.splitlines() if line.startswith("INSERT INTO eval_runs"))
+        self.assertNotIn("\\set kept_lines ", sql)
+        self.assertNotIn("\\set kept_sha256 ", sql)
+        self.assertTrue(insert.endswith(", NULL, NULL);"), insert)
+
+    def test_synthesis_publishes_and_records_the_same_pin_only_when_requested(self) -> None:
+        for keep in (False, True):
+            with self.subTest(keep=keep):
+                host = KeptRunHost(self.checkout)
+                code, stdout, stderr = self.invoke_synthesis(host, keep=keep)
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                _assert_comparison_lines(self, stdout, "current", "pass")
+                lines = stdout.splitlines()
+                stages = [line.split(":", 1)[0] for line in lines if ": ok — " in line or ": refuse — " in line]
+                self.assertEqual(stages, ["load", "preconditions", "run", *(["keep"] if keep else []), "record", "gate"])
+                sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
+                self.assert_no_kept_text(stdout, stderr, sql)
+                if not keep:
+                    self.assertFalse(self.path.exists())
+                    self.assertTrue(all(not line.startswith("keep:") for line in lines))
+                    self.assert_pin_is_null(sql)
+                    continue
+                bindings = {
+                    line.split()[1]: read_psql_set(line, line.split()[1])
+                    for line in sql.splitlines() if line.startswith("\\set ")
+                }
+                self.assertTrue(is_plain_run(SLICE_RUNNERS[SYNTHESIS], json.loads(bindings["overrides"])))
+                kept = kept_answers.read(self.path)
+                self.assertEqual(kept.findings, ())
+                assert kept.pin is not None and kept.header is not None
+                self.assertEqual(kept.header.run_id, bindings["run_id"])
+                answer, = kept.answers
+                passage, = answer.passages
+                self.assertEqual(answer.case_id, bindings["result_0_case_id"])
+                self.assertEqual(answer.message_id, bindings["result_0_provenance_ref"])
+                self.assertEqual(answer.judge, json.loads(bindings["result_0_judge"]))
+                self.assertEqual((answer.question, answer.reference, answer.answer), (
+                    self.case["question"], evalset.reference_answer(self.loaded, self.case_id), ANSWER,
+                ))
+                self.assertEqual((passage.text, passage.caption), (PASSAGE, self.caption))
+                keep_line = (
+                    f"keep: ok — {kept.pin.lines} lines, SHA-256 {kept.pin.sha256}, "
+                    f"answering generator {REPOSITORY}@{REVISION}"
+                )
+                self.assertLess(lines.index("reference: current"), lines.index(keep_line))
+                self.assertEqual((int(bindings["kept_lines"]), bindings["kept_sha256"]), (kept.pin.lines, kept.pin.sha256))
+                insert = next(line for line in sql.splitlines() if line.startswith("INSERT INTO eval_runs"))
+                self.assertTrue(insert.endswith(", :'kept_lines'::integer, :'kept_sha256');"), insert)
+
+    def test_failed_keep_records_null_pins_and_preserves_the_verdict_and_comparison(self) -> None:
+        baseline_code, baseline_stdout, baseline_stderr = self.invoke_synthesis(KeptRunHost(self.checkout), keep=False)
+        self.assertEqual((baseline_code, baseline_stderr), (0, ""), baseline_stdout)
+        host = KeptRunHost(self.checkout)
+        problem = report.Problem("fictitious keep failure (1)", "Use a new file with --keep <file> and run again.")
+        with patch.object(keeping, "write", return_value=problem) as write:
+            code, stdout, stderr = self.invoke_synthesis(host, keep=True)
+
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        # A retry keeps the failed run's own flags, the path a placeholder.
+        retry = write.call_args.kwargs["retry_command"]
+        self.assertTrue(retry.startswith(f"eval run --slice {SYNTHESIS}"), retry)
+        self.assertIn(" --force", retry)
+        self.assertTrue(retry.endswith(" --keep <file>"), retry)
+        self.assertNotIn(str(self.path), retry)
+        lines = stdout.splitlines()
+        keep, = (line for line in lines if line.startswith("keep:"))
+        detail, fix = keep.split(" Fix: ", 1)
+        self.assertEqual(detail, f"keep: refuse — {problem.problem}")
+        self.assertEqual(fix, problem.fix)
+        record_line, = (line for line in lines if line.startswith("record: ok — "))
+        self.assertLess(lines.index(keep), lines.index(record_line))
+        compare_prefixes = ("verdict ", "reference:", "reference tag ", "reference version ", "gate:")
+        self.assertEqual(
+            [line for line in lines if line.startswith(compare_prefixes)],
+            [line for line in baseline_stdout.splitlines() if line.startswith(compare_prefixes)],
+        )
+        sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
+        self.assert_pin_is_null(sql)
+        self.assertIn("\\set run_verdict 'pass'", sql)
+        self.assertFalse(self.path.exists())
+        self.assert_no_kept_text(stdout, stderr, sql)
+
+    def test_failed_record_leaves_the_kept_file_and_names_the_close_command(self) -> None:
+        host = KeptRunHost(self.checkout, write_rc=7)
+        code, stdout, stderr = self.invoke_synthesis(host, keep=True)
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        kept = kept_answers.read(self.path)
+        self.assertEqual(kept.findings, ())
+        assert kept.header is not None
+        self.assertEqual(kept.header.run_id, RUN_ID)
+        lines = stdout.splitlines()
+        keep, = (line for line in lines if line.startswith("keep: ok — "))
+        refused, = (line for line in lines if line.startswith("record: refuse — "))
+        self.assertLess(lines.index(keep), lines.index(refused))
+        detail, fix = refused.split(" Fix: ", 1)
+        self.assertIn("eval writer failed: exit 7", detail)
+        self.assertIn(stack.logs_fix(_run_kwargs(host)["rendered_dir"], command.record.POSTGRES_SERVICE), fix)
+        self.assertIn(f"eval cross-judge --close --rehearsal --run {RUN_ID} --kept <file>", fix)
+        sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
+        self.assert_no_kept_text(stdout, stderr, sql)
+
+
 class GenerationRecord(unittest.TestCase):
     """Only a stores run records its resolved lockfile and generation."""
 
@@ -2180,7 +2477,7 @@ class EngineConditionsRecord(unittest.TestCase):
                     self.assertNotIn("\\set engine_in_flight_max ", sql)
                     self.assertNotIn("\\set engine_preemptions ", sql)
                     run_insert = next(line for line in sql.splitlines() if line.startswith("INSERT INTO eval_runs"))
-                    self.assertTrue(run_insert.endswith(", NULL, NULL);"))
+                    self.assertTrue(run_insert.endswith(", NULL, NULL, NULL, NULL, NULL);"))
                     self.assertNotIn(reason, sql)
                     record_line = next(line for line in stdout.splitlines() if line.startswith("record:"))
                     self.assertTrue(record_line.startswith("record: ok — run "))
@@ -2343,7 +2640,7 @@ class EngineStackAndLock(unittest.TestCase):
                         if count is None:
                             self.assertNotIn("\\set gated_cases ", write_sql)
                             run_insert = next(line for line in write_sql.splitlines() if line.startswith("INSERT INTO eval_runs"))
-                            self.assertTrue(run_insert.endswith(", NULL);"))
+                            self.assertTrue(run_insert.endswith(", NULL, NULL, NULL);"))
                         else:
                             count_line = next(line for line in write_sql.splitlines() if line.startswith("\\set gated_cases "))
                             self.assertEqual(int(read_psql_set(count_line, "gated_cases")), count)
@@ -2712,7 +3009,7 @@ class NightlyCommand(unittest.TestCase):
         self.assertIn("\\set engine_preemptions '3'", write_sql)
         self.assertNotIn("\\set gated_cases ", write_sql)
         run_insert = next(line for line in write_sql.splitlines() if line.startswith("INSERT INTO eval_runs"))
-        self.assertTrue(run_insert.endswith(", NULL);"))
+        self.assertTrue(run_insert.endswith(", NULL, NULL, NULL);"))
 
     def test_held_lock_waits_for_each_poll_and_records_the_effective_start(self) -> None:
         host = EvalHost()

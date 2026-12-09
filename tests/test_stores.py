@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 from gideon.evaluation import cross_judge, panel_record, record
-from gideon.host import models
+from gideon.host import keptturns, models
 from gideon.host.index import header, sample
 from gideon.host.render import worker
 from gideon.host.secrets import read_secret
@@ -28,6 +28,7 @@ SECRETS = {
     "/etc/gideon/secrets/postgres_gideon_eval_password": "eval-pw\n",
     "/etc/gideon/secrets/postgres_gideon_worker_password": "worker-pw\n",
     "/etc/gideon/secrets/postgres_gideon_ro_turn_password": "fixture-turn-reader-pw\n",
+    "/etc/gideon/secrets/postgres_gideon_keeper_password": "fixture-keeper-pw\n",
 }
 MIGRATIONS = {
     f"{ROOT}/migrations/0001_audit_log.sql": (ROOT / "migrations/0001_audit_log.sql").read_text(),
@@ -72,6 +73,7 @@ MIGRATIONS = {
         ROOT / "migrations/0044_eval_runs_cross_judge_kind.sql"
     ).read_text(),
     f"{ROOT}/migrations/0045_panel_grades_checks.sql": (ROOT / "migrations/0045_panel_grades_checks.sql").read_text(),
+    f"{ROOT}/migrations/0046_kept_turns.sql": (ROOT / "migrations/0046_kept_turns.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -193,7 +195,7 @@ class Converge(unittest.TestCase):
             report.created_roles,
             (
                 "openwebui", "gideon", "gideon_audit", "gideon_ro_metrics", "gideon_eval",
-                "gideon_worker", "gideon_ro_turn", "gideon_ro_session",
+                "gideon_worker", "gideon_ro_turn", "gideon_ro_session", "gideon_keeper",
             ),
         )
         self.assertEqual(report.created_databases, ("openwebui", "gideon"))
@@ -238,6 +240,7 @@ class Converge(unittest.TestCase):
                 "0043_panel_grades",
                 "0044_eval_runs_cross_judge_kind",
                 "0045_panel_grades_checks",
+                "0046_kept_turns",
             ),
         )
 
@@ -246,9 +249,12 @@ class Converge(unittest.TestCase):
         role_statements = [call for call in host.calls if call[1] and "CREATE ROLE" in call[1]]
         admin_statement = psql("postgres", "postgres", *STATEMENT)
         self.assertEqual([entry[0] for entry in role_statements], [admin_statement] * len(report.created_roles))
-        self.assertEqual(
-            role_statements[-1][1],
-            f"CREATE ROLE gideon_ro_session LOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n",
+        self.assertIn(
+            (
+                admin_statement,
+                f"CREATE ROLE gideon_ro_session LOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n",
+            ),
+            role_statements,
         )
         self.assertLess(datetime.fromisoformat(_PASSWORDLESS_VALID_UNTIL), datetime.now(UTC))
         gideon_sql = role_statements[1][1] or ""
@@ -263,6 +269,7 @@ class Converge(unittest.TestCase):
             self.assertNotIn("eval-pw", joined)
             self.assertNotIn("worker-pw", joined)
             self.assertNotIn("fixture-turn-reader-pw", joined)
+            self.assertNotIn("fixture-keeper-pw", joined)
         last_role = host.calls.index(role_statements[-1])
         migration_setup = argvs.index(psql("gideon", "gideon", *STATEMENT))
         self.assertEqual(host.calls[last_role + 1:migration_setup], [
@@ -318,7 +325,8 @@ class Converge(unittest.TestCase):
     def test_existing_roles_with_secrets_are_never_altered(self) -> None:
         server = FreshServer()
         server.roles.extend((
-            "gideon", "gideon_ro_metrics", "gideon_eval", "gideon_worker", "gideon_ro_turn", "gideon_ro_session",
+            "gideon", "gideon_ro_metrics", "gideon_eval", "gideon_worker", "gideon_ro_turn",
+            "gideon_ro_session", "gideon_keeper",
         ))
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
         report = converge(host, RENDERED, root=ROOT)
@@ -499,6 +507,7 @@ class Converge(unittest.TestCase):
                 "0043_panel_grades",
                 "0044_eval_runs_cross_judge_kind",
                 "0045_panel_grades_checks",
+                "0046_kept_turns",
             ),
         )
 
@@ -1201,3 +1210,39 @@ class Migration0045(unittest.TestCase):
             for name, words in columns.items()
         ]
         self.assertEqual(sql, "ALTER TABLE panel_grades " + ", ".join(clauses) + ";")
+
+
+class Migration0046(unittest.TestCase):
+    def test_only_the_keeper_receives_grants(self) -> None:
+        sql = MIGRATIONS[f"{ROOT}/migrations/0046_kept_turns.sql"]
+        self.assertEqual(re.findall(r"^\s*(GRANT\b[^;]+;)", sql, re.M | re.I), [
+            "GRANT USAGE ON SCHEMA public TO gideon_keeper;",
+            "GRANT SELECT, INSERT, UPDATE ON TABLE kept_turns TO gideon_keeper;",
+        ])
+
+    def test_no_migration_grants_kept_turns_to_a_reader_or_public(self) -> None:
+        table = keptturns.KEPT_TURNS_TABLE.upper()
+        readers = {"PUBLIC", *(spec.name.upper() for spec in ROLE_SPECS if spec.name.startswith("gideon_ro_"))}
+        grant = re.compile(r"\b(ALTER DEFAULT PRIVILEGES(?: [^;]+?)? )?GRANT [^;]+? ON ([^;]+?) TO ([^;]+);")
+        all_tables = "ALL TABLES IN SCHEMA "
+
+        for path in sorted((ROOT / "migrations").glob("*.sql")):
+            with self.subTest(migration=path.name):
+                sql = re.sub(r"--[^\n]*|/\*.*?\*/", " ", path.read_text(encoding="utf-8"), flags=re.S)
+                sql = " ".join(sql.replace('"', "").upper().split())
+                for default, targets, grantees in grant.findall(sql):
+                    names = re.split(r" WITH | GRANTED BY ", grantees, maxsplit=1)[0]
+                    roles = {name.strip().removeprefix("GROUP ") for name in names.split(",")}
+                    if readers.isdisjoint(roles):
+                        continue
+                    if default and targets == "TABLES":
+                        schemas = default.strip().partition(" IN SCHEMA ")[2]
+                        reaches_table = not schemas or "PUBLIC" in {schema.strip() for schema in schemas.split(",")}
+                    elif targets.startswith(all_tables):
+                        schemas = targets.removeprefix(all_tables)
+                        reaches_table = "PUBLIC" in {schema.strip() for schema in schemas.split(",")}
+                    else:
+                        relations = re.sub(r" *\. *", ".", targets.removeprefix("TABLE "))
+                        tables = {name.strip().removeprefix("PUBLIC.") for name in relations.split(",")}
+                        reaches_table = table in tables
+                    self.assertFalse(reaches_table, f"Remove the grant on {targets} to {names}.")

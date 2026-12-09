@@ -23,7 +23,10 @@ after a frontend restart clears the panel edits. The banner list follows the
 supplied set and starts empty after a restart.
 
 The feedback cases read a rated turn through the snapshot statement and list
-and delete another account's rating with the break-glass session.
+and delete another account's rating with the break-glass session. The capture
+case copies a Legal rating and its update, counts unreadable rows, and checks
+the administrator's read by id. It also checks the reader roles' refusals
+and the Postgres log after a forced write failure.
 
 The session reader retains socket access to GIDEON, lacks access to the frontend
 database, creates no large object, and can only set a password that stays expired
@@ -58,8 +61,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stackguard
 
 import gideon.host.secrets as secret_files
-from gideon.host import owui, owuifeedbackshapes, owuiturn, stores
+from gideon.host import keptturns, owui, owuifeedbackshapes, owuiturn, stores
 from gideon.host.announcements import Announcement
+from gideon.host.audit import set_variable
 from gideon.host.images import load_image_lock, parse_registry, reference
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
 from gideon.host.render.owui import (
@@ -897,33 +901,36 @@ class ApplyManifestContract(FrontendContract):
                 f"Feedback cleanup returned HTTP {response.status}",
             )
 
+    def _eval_session(self) -> owui.Client:
+        token = client_factory().signin(
+            EVAL_IDENTITY.email,
+            self.stack.passwords["gideon_eval_password"],
+        )
+        return client_factory(token=token)
+
     def _post_rating(
         self,
         chat_id: str,
         message_id: str,
         *,
+        model_id: str = GENERAL_MODEL_ID,
         data: Mapping[str, object] | None = None,
         snapshot: Mapping[str, object] | None = None,
     ) -> tuple[str, dict[str, object]]:
-        token = client_factory().signin(
-            EVAL_IDENTITY.email,
-            self.stack.passwords["gideon_eval_password"],
-        )
-        user = client_factory(token=token)
         payload: dict[str, object] = {
             "type": "rating",
-            "data": {"rating": -1, "model_id": GENERAL_MODEL_ID, **(data or {})},
+            "data": {"rating": -1, **(data or {}), "model_id": model_id},
             "meta": {
                 "arena": False,
                 "chat_id": chat_id,
                 "message_id": message_id,
                 "message_index": 0,
-                "model_id": GENERAL_MODEL_ID,
+                "model_id": model_id,
             },
         }
         if snapshot is not None:
             payload["snapshot"] = snapshot
-        posted = user.request("POST", "/api/v1/evaluations/feedback", payload)
+        posted = self._eval_session().request("POST", "/api/v1/evaluations/feedback", payload)
         self.assertEqual(posted.status, 200, posted.body)
         self.assertIsInstance(posted.body, dict)
         assert isinstance(posted.body, dict)
@@ -931,6 +938,141 @@ class ApplyManifestContract(FrontendContract):
         assert isinstance(feedback_id, str) and feedback_id
         self.addCleanup(self._cleanup_rating, feedback_id)
         return feedback_id, posted.body
+
+    def _capture_psql(
+        self, sql: str, *, role: str = keptturns.SUPERUSER, database: str = keptturns.KEEPER_DATABASE,
+    ) -> subprocess.CompletedProcess[str]:
+        return self.stack.compose(
+            "exec", "-T", keptturns.POSTGRES_SERVICE, "psql", "-X", "-q", "-tA",
+            "-U", role, "-d", database, "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate", "-f", "-",
+            input=sql,
+        )
+
+    def _kept_turns(self) -> list[dict[str, object]]:
+        rows = self._capture_psql(
+            "SELECT coalesce(json_agg(turn ORDER BY rating_id), '[]'::json) FROM ("
+            "SELECT rating_id, chat_id, message_id, model_id, thumb, reason, question, answer, created_at, updated_at "
+            f"FROM public.{keptturns.KEPT_TURNS_TABLE}) AS turn;\n",
+        )
+        self.assertEqual(rows.returncode, 0, rows.stderr)
+        return json.loads(rows.stdout)
+
+    def _delete_poisoned_rating(self, feedback_id: str) -> None:
+        deleted = self._capture_psql(
+            f"{set_variable('fixture_id', feedback_id)}\n"
+            "DELETE FROM public.feedback WHERE id = :'fixture_id';\n",
+            database=keptturns.FRONTEND_DATABASE,
+        )
+        self.assertEqual(deleted.returncode, 0, deleted.stderr)
+
+    def _insert_poisoned_ratings(self, source_id: str) -> None:
+        self.assertFalse(any(char in source_id for char in "\r\n\x00"))
+        source = set_variable("source_id", source_id)
+        # The json column can store these escapes even though field extraction fails.
+        for feedback_id, reason in (("fictional-rating-nul", "\x00"), ("fictional-rating-surrogate", "\ud800")):
+            data = json.dumps({"rating": -1, "model_id": LEGAL_PIPE_ID, "reason": reason}, ensure_ascii=True)
+            inserted = self._capture_psql(
+                f"{source}\n{set_variable('fixture_id', feedback_id)}\n{set_variable('fixture_data', data)}\n"
+                "INSERT INTO public.feedback (id, user_id, version, type, data, meta, snapshot, created_at, updated_at)\n"
+                "SELECT :'fixture_id', user_id, version, type, :'fixture_data'::json, meta, snapshot, created_at, updated_at\n"
+                "FROM public.feedback WHERE id = :'source_id' RETURNING id;\n",
+                database=keptturns.FRONTEND_DATABASE,
+            )
+            self.assertEqual(inserted.returncode, 0, inserted.stderr)
+            self.addCleanup(self._delete_poisoned_rating, feedback_id)
+            self.assertEqual(inserted.stdout.strip(), feedback_id)
+
+    def _assert_capture_write_failure_keeps_question_out_of_logs(self, host: ContractHost, sentinel: str) -> None:
+        table = f"public.{keptturns.KEPT_TURNS_TABLE}"
+        revoked = self._capture_psql(f"REVOKE UPDATE ON TABLE {table} FROM {keptturns.KEEPER_ROLE};\n")
+        self.assertEqual(revoked.returncode, 0, revoked.stderr)
+        try:
+            failed = keptturns.capture(host, self.stack.directory)
+            self.assertIsNotNone(failed.problem)
+            assert failed.problem is not None
+            self.assertIn("kept turn write failed with exit code", failed.problem.problem)
+        finally:
+            restored = self._capture_psql(f"GRANT UPDATE ON TABLE {table} TO {keptturns.KEEPER_ROLE};\n")
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+
+        logs = self.stack.compose("logs", "--no-color", keptturns.POSTGRES_SERVICE)
+        self.assertEqual(logs.returncode, 0, "Could not read the throwaway Postgres log.")
+        output = logs.stdout + logs.stderr
+        self.assertFalse(sentinel in output, "The throwaway Postgres log contains the fixture question.")
+        _, denied, statement = output.rpartition(f"permission denied for table {keptturns.KEPT_TURNS_TABLE}")
+        self.assertTrue(denied and "STATEMENT:" in statement and "jsonb_to_recordset($1::jsonb)" in statement,
+                        "The failed write's log should show the statement with its bound placeholder.")
+
+    def test_rating_capture_copies_legal_updates_and_protects_the_question_and_answer(self) -> None:
+        self._bootstrap_admin()
+        host = ContractHost()
+        sentinel = "FICTIONAL_KEPT_TURN_QUESTION_SENTINEL"
+        question = f"{sentinel} Could the moon library's catalogue lend paper stars?"
+        answer = "The invented moon library lends paper stars.\nSee the shelf marked \"Fiction\"."
+        chat_id, message_id, parent_id = "fictional-kept-chat", "fictional-kept-message", "fictional-kept-parent"
+        snapshot = {"chat": {"chat": {"history": {"messages": {
+            parent_id: {"role": "user", "content": question},
+            message_id: {"role": "assistant", "content": answer, "parentId": parent_id},
+        }}}}}
+        feedback_id, posted = self._post_rating(
+            chat_id, message_id, model_id=LEGAL_PIPE_ID, data={"rating": 1}, snapshot=snapshot,
+        )
+        original_stamp = posted[owuifeedbackshapes.UPDATED_AT_KEY]
+        self.assertIs(type(original_stamp), int)
+        assert type(original_stamp) is int
+        first = keptturns.capture(host, self.stack.directory)
+        self.assertIsNone(first.problem)
+        self.assertEqual((first.read, first.new, first.unreadable), (1, 1, 0))
+        expected = {
+            "rating_id": feedback_id, "chat_id": chat_id, "message_id": message_id,
+            "model_id": LEGAL_PIPE_ID, "thumb": "up", "reason": None,
+            "question": question, "answer": answer,
+            "created_at": posted[owuifeedbackshapes.CREATED_AT_KEY], "updated_at": original_stamp,
+        }
+        self.assertEqual(self._kept_turns(), [expected])
+
+        self._post_rating("fictional-general-chat", message_id, snapshot=snapshot)
+        self._insert_poisoned_ratings(feedback_id)
+        path = owuifeedbackshapes.delete_path(feedback_id)
+        reason = DOWN_REASONS[-1]
+        changed = self._eval_session().request("POST", path, {
+            "type": "rating",
+            "data": {"rating": -1, "reason": reason, "model_id": LEGAL_PIPE_ID},
+            "meta": posted[owuifeedbackshapes.META_KEY],
+            "snapshot": snapshot,
+        })
+        self.assertEqual(changed.status, 200, changed.body)
+        assert isinstance(changed.body, dict)
+        self.assertEqual(changed.body[owuifeedbackshapes.ID_KEY], feedback_id)
+        admin = self.admin_session()
+        read_by_id = admin.request("GET", path)
+        self.assertEqual(read_by_id.status, 200, read_by_id.body)
+        assert isinstance(read_by_id.body, dict)
+        self.assertEqual(read_by_id.body[owuifeedbackshapes.ID_KEY], feedback_id)
+        updated_at = read_by_id.body[owuifeedbackshapes.UPDATED_AT_KEY]
+        self.assertIs(type(updated_at), int)
+        self.assertGreaterEqual(updated_at, original_stamp)
+
+        second = keptturns.capture(host, self.stack.directory)
+        self.assertIsNone(second.problem)
+        self.assertEqual((second.read, second.new, second.changed, second.unreadable), (3, 0, 1, 2))
+        expected.update(thumb="down", reason=reason, updated_at=updated_at)
+        self.assertEqual(self._kept_turns(), [expected])
+        self._assert_capture_write_failure_keeps_question_out_of_logs(host, sentinel)
+        self.assertEqual(self._kept_turns(), [expected])
+
+        for role in ("gideon_ro_session", "gideon_ro_metrics"):
+            with self.subTest(role=role):
+                denied = self._capture_psql(
+                    f"SELECT rating_id FROM public.{keptturns.KEPT_TURNS_TABLE};\n", role=role,
+                )
+                self.assertNotEqual(denied.returncode, 0, f"{role} could read the kept-turn table.")
+                self.assertIn("42501", denied.stderr)
+
+        deleted = admin.request("DELETE", path)
+        self.assertEqual(deleted.status, 200, deleted.body)
+        self.assertIs(deleted.body, owuifeedbackshapes.FEEDBACK_DELETE_CONFIRMATION)
+        self.assertEqual(admin.request("GET", path).status, 404)
 
     def test_rating_round_trip_reads_the_reason_and_the_export_is_refused(self) -> None:
         """Read the six rating fields and hold the export route closed."""

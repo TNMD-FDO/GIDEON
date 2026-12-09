@@ -11,6 +11,7 @@ from uuid import UUID
 
 from gideon.host import report, stack
 from gideon.host.report import Problem
+from gideon.host.staging import DIGEST_PATTERN
 from gideon.host.sysio import Host, PathLike
 from gideon.host.worker import bind
 
@@ -61,6 +62,8 @@ class RunRow:
     engine_in_flight_max: int | None = None
     engine_preemptions: int | None = None
     gated_cases: int | None = None
+    kept_lines: int | None = None
+    kept_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +215,7 @@ def _validate_row(value: RunRow | ResultRow) -> None:
             value.set_digest,
             value.verdict,
             value.decision,
+            value.kept_sha256,
         )
     else:
         fields = (value.run_id, value.case_id, value.verdict, value.metrics, value.judge, value.provenance_ref)
@@ -221,6 +225,14 @@ def _validate_row(value: RunRow | ResultRow) -> None:
 
 def _run_sql(row: RunRow, lines: list[str]) -> str:
     _validate_row(row)
+    if (row.kept_lines is None) != (row.kept_sha256 is None):
+        raise ValueError("kept_lines and kept_sha256 must both be present or both be absent")
+    if row.kept_lines is not None and (type(row.kept_lines) is not int or row.kept_lines < 1):
+        raise ValueError("kept_lines must be a positive integer")
+    if row.kept_sha256 is not None and (
+        not isinstance(row.kept_sha256, str) or DIGEST_PATTERN.fullmatch(row.kept_sha256) is None
+    ):
+        raise ValueError("kept_sha256 must be 64 lowercase hexadecimal characters")
     values = [
         _text_variable("run_id", row.run_id, lines, "::uuid"),
         ":'run_started_at'::timestamptz",
@@ -253,13 +265,17 @@ def _run_sql(row: RunRow, lines: list[str]) -> str:
         "NULL"
         if row.gated_cases is None
         else _number_variable("gated_cases", row.gated_cases, lines, "::integer"),
+        "NULL"
+        if row.kept_lines is None
+        else _number_variable("kept_lines", row.kept_lines, lines, "::integer"),
+        _text_variable("kept_sha256", row.kept_sha256, lines),
     ]
     return (
         "INSERT INTO eval_runs ("
         "run_id, started_at, finished_at, product_version, corpus_lockfile, "
         "eval_set_version, hardware_profile, stack, generation_id, kind, slice, "
         "overrides, repeats, git_sha, git_dirty, set_digest, verdict, forced, partial, decision, "
-        "engine_in_flight_max, engine_preemptions, gated_cases) VALUES ("
+        "engine_in_flight_max, engine_preemptions, gated_cases, kept_lines, kept_sha256) VALUES ("
         + ", ".join(values)
         + ");"
     )

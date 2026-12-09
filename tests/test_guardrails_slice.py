@@ -2658,7 +2658,7 @@ class GuardrailsCommand(unittest.TestCase):
             "\\set partial 'false'",
         ):
             self.assertIn(binding, write_sql)
-        self.assertIn("decision, engine_in_flight_max, engine_preemptions, gated_cases) VALUES", write_sql)
+        self.assertIn("decision, engine_in_flight_max, engine_preemptions, gated_cases, kept_lines, kept_sha256) VALUES", write_sql)
         gated_cases = sum(
             loaded.cases_by_id[case_id]["category"] != TIER_2_CATEGORY
             for case_id in select_cases(loaded, "guardrails").counted

@@ -7,13 +7,14 @@ data-path        Postgres, frontend uploads, backup and drill data, age identity
 rendered-secret  Rendered environment files carrying secrets
 secret           Fenced host secrets and their mounts in GIDEON containers
 packet           The feedback packet's page, conventional home, and writer
+kept-turns       The kept-turns table in a command that also names database access
 container        Data-bearing container access and disclosure of secret env files
 database-client  Clients aimed at production or drill Postgres
 own-files        Shell access to the hook or policy, and file tools that can edit them
 harness          Nested Claude sessions in minimal mode
 unreadable       Unreadable calls and internal errors
 
-A path refusal names its word to the session and the journal never does.
+A refusal that matches a word shows it to the session. The journal records the rule.
 
 The open secrets support by-file proofs against services that store no user text.
 * engine_api_key authenticates a proof to the generator.
@@ -83,7 +84,8 @@ _CI_PRODUCTION_SECRETS = frozenset(CI_SECRET_MOUNTS.values()) - OPEN_SECRETS
 FENCED_SECRETS: Final = frozenset({
     "postgres_superuser_password", "postgres_openwebui_password", "postgres_gideon_password",
     "postgres_gideon_audit_password", "postgres_gideon_eval_password",
-    "postgres_gideon_worker_password", *_CI_PRODUCTION_SECRETS, "webui_secret_key",
+    "postgres_gideon_worker_password", "postgres_gideon_keeper_password",
+    *_CI_PRODUCTION_SECRETS, "webui_secret_key",
     "gideon_admin_password", "gideon_admin_api_key", "grafana_admin_password",
     "searxng_secret_key", "qdrant_api_key", "qdrant_read_only_api_key", "opensearch_password",
     "opensearch_transport_key", "opensearch_transport_cert", "opensearch_metrics_password",
@@ -99,6 +101,8 @@ PACKET_MONTH: Final = r"[0-9]{4}-(?:0[1-9]|1[0-2])"
 PACKET_COMMAND: Final = ("eval", "candidates")
 _PACKET_NAME = re.escape(PACKET_PAGE).replace(r"\{month\}", PACKET_MONTH)
 _PACKET_WORD = re.compile(rf"(?<![\w.+-]){_PACKET_NAME}(?![\w.+-])")
+KEPT_TURNS_TABLE: Final = "kept_turns"
+_KEPT_TURNS_WORD = re.compile(rf"\b{re.escape(KEPT_TURNS_TABLE)}\b", re.IGNORECASE)
 
 # Compose identities and document locations follow render.compose, render.drill, and render.ci.
 PRODUCTION_PROJECT: Final = "gideon"
@@ -303,6 +307,7 @@ _REFUSALS = {
     "rendered-secret": "This call touches a rendered environment file carrying secrets.",
     "secret": "This call touches a fenced secret or secret mount.",
     "packet": "This call touches the feedback packet, which carries users' text.",
+    "kept-turns": "The kept-turns table carries users' text.",
     "container": "This call accesses a protected container or its secret environment.",
     "database-client": "This call directs a database client to protected Postgres.",
     "own-files": "This call touches the files that enforce the session fence.",
@@ -320,7 +325,7 @@ _DISPLAY_LIMIT: Final = 200
 
 @dataclass(frozen=True)
 class Refusal:
-    """A refusal rule and the spelling and directory of a matching path, when available."""
+    """A refusal rule, the matching word, and its directory when applicable."""
 
     rule: str
     word: str | None = None
@@ -647,6 +652,10 @@ class _DockerCall:
     documents: frozenset[str] = frozenset()
     alternates: frozenset[str] = frozenset()
 
+    def accesses_container(self) -> bool:
+        verbs = _COMPOSE_ACCESS if self.compose else _CONTAINER_ACCESS | {"run", "create"}
+        return self.verb in verbs
+
     def projects(self) -> list[str | None]:
         """The projects whose containers or mounts a Compose call may reach."""
 
@@ -759,8 +768,7 @@ def _container_rule(docker: _DockerCall, words: Sequence[str]) -> Refusal | None
                 return Refusal("secret", spelling)
         if project not in _PROTECTED_PROJECTS:
             continue
-        access = _COMPOSE_ACCESS if docker.compose else _CONTAINER_ACCESS | {"run", "create"}
-        if (docker.verb in access and service in DATA_SERVICES) or (
+        if (docker.accesses_container() and service in DATA_SERVICES) or (
             docker.verb == "inspect" and service in SECRET_ENV_SERVICES
         ):
             return Refusal("container")
@@ -1068,6 +1076,27 @@ def _implicit_search_roots(
     return roots
 
 
+def _has_database_word(
+    command: str, cwd: str, resolve: Callable[[str], str], depth: int,
+) -> bool:
+    """Find database access anywhere in the command, including quoted commands."""
+
+    if DATABASE_CLIENTS.intersection(_WORD.findall(command)):
+        return True
+    for words in _segments(command):
+        if ("tables", "read") in zip(words, words[1:], strict=False):
+            return True
+        docker = _docker_call(words, cwd, resolve)
+        if docker is not None and docker.accesses_container():
+            return True
+        if depth < _INNER_DEPTH and any(
+            _has_database_word(word, cwd, resolve, depth + 1)
+            for word in words if _INNER_COMMAND.search(word)
+        ):
+            return True
+    return False
+
+
 def _command_rule(
     command: str, cwd: str, resolve: Callable[[str], str], *, depth: int = 0,
     prior: Sequence[str] = (), scope: _DockerCall | None = None, joined: bool = False,
@@ -1096,6 +1125,8 @@ def _command_rule(
             return Refusal(rule, spelling)
     if page := _PACKET_WORD.search(command):
         return Refusal("packet", page[0])
+    if (table := _KEPT_TURNS_WORD.search(command)) and _has_database_word(command, cwd, resolve, depth):
+        return Refusal("kept-turns", table[0])
 
     directories = {cwd: None}
     # Each possible path, and whether a recursive reader takes it, so an ancestor refuses too.

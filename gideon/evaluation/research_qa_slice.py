@@ -55,8 +55,11 @@ zero-tolerance slices report their counted cases.
 
 The definition grades complete answers of counted cases only, using the
 question, reference answer, and turn answer. Grades and grading failures
-affect neither verdict. An opted-in unsigned case is marked, keeps its turn
-outcome, counts, and message id, and passes when its turn returns a valid
+affect neither verdict. After each grading, including a grading failure,
+the runner hands the turn's texts to the keep sink when set.
+
+An opted-in unsigned case is marked, keeps its turn outcome, counts, and
+message id, and passes when its turn returns a valid
 terminal answer held to the run's generation and configuration, failing when
 the turn raised a problem; the mark says no gate reads either. It contributes
 no gold figures, grade, or slice verdict.
@@ -92,6 +95,7 @@ from gideon.evaluation.evalset import (
 )
 from gideon.evaluation.generation import GenerationAccess
 from gideon.evaluation.judge_slice import progress_line
+from gideon.evaluation.keeping import KeptTurn
 from gideon.evaluation.rankmetrics import (
     RECALL_DEPTH,
     RELEVANT_GRADE,
@@ -559,6 +563,8 @@ def _run_turns(
                     slots={"question": question, "reference": reference, "candidate": reply.answer},
                     retry=context.judge_retry,
                 )
+                if context.keep is not None:
+                    context.keep(KeptTurn(case_id, message_id, question, reference, reply.answer, reply.passages))
                 context.progress(progress_line(case_id, 1, grading))
                 turn = replace(turn, grading=grading)
         if not unsigned and isinstance(reply, research_door.FullReply) and turn.problem is None:

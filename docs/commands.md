@@ -129,7 +129,7 @@ Users reconcile reports directory membership changes to frontend roles, applying
 
 ### gideon retention sweep
 
-Retention sweep deletes chats idle past `retention.chats`, their named uploads, and feedback rows expired or left on swept chats through the frontend. A timer runs it nightly at 02:00 office time; running it by hand needs root and a converged stack.
+Retention sweep deletes chats idle past `retention.chats`, their named uploads, and feedback rows expired or left on swept chats through the frontend. Before it deletes anything, it copies each rated Legal turn, meaning the question, the answer, the thumb, and the down reason but not the person who rated it, into a table in GIDEON's own database that no read-only role can open. It then deletes no Legal rating whose copy that same run did not confirm, so a rating the copy missed waits for the next night instead of being lost. A timer runs it nightly at 02:00 office time, and one run holds a lock so a second run started beside it refuses. Running it by hand needs root and a converged stack.
 
 **Command.** `gideon retention sweep`.\
 **Steps.** None in a runbook; the command prints its rows and each refusal's fix.
@@ -289,7 +289,7 @@ Index reseed loads the rendered users, roles, and mappings into OpenSearch by st
 
 Eval run scores an evaluation set, compares per-case verdicts with the committed reference, and records the run and results with the gate's verdict as its exit code. A developer runs it with the system Python; a proposal's run uses `sudo python3 -B -m gideon eval run …` from the proposal checkout. Engine-reaching runs take the engine lock and obey their time window.
 
-**Command.** `gideon eval run --slice <name> [--stack ci] [--decision --against <run-id>] [--challenger] [--force] [--set <dir>] [--kind <kind>] [--unsigned | --tuning] [--baseline off|plan-off|plan-on] [--override KEY=VALUE]... [--thinking-budget <n>|off]`.\
+**Command.** `gideon eval run --slice <name> [--stack ci] [--decision --against <run-id>] [--challenger] [--force] [--set <dir>] [--kind <kind>] [--unsigned | --tuning] [--baseline off|plan-off|plan-on] [--override KEY=VALUE]... [--thinking-budget <n>|off] [--keep <file>]`.\
 **Steps.** For a model decision, [docs/runbooks/model-upgrade.md §8](runbooks/model-upgrade.md).
 
 The quiet window covers weeknights 19:00 to 06:00 and Friday 19:00 to Monday 06:00 in the site's timezone. The account used for evaluation turns through the frontend is called the eval identity.
@@ -325,6 +325,8 @@ All nine `research-qa` slices also read each answer before it is dropped, with c
 `--decision --against <run-id>` runs guardrails five times in the weekend window, pairing each control's false refusal with the named run's to record the mean difference, its 95% interval, and a verdict of wins, loses, or undecided. Too few paired clusters causes a refusal without an interval. `research-qa-retrieval` and `research-qa-synthesis` also admit it from one run, pairing each case's share of held gold passages in the evidence, scored 0 for a synthesis answer that does not end complete; such a run is compared with the reference only when it carries no baseline word or override.
 
 `--force` starts a run outside its window and notes it on the run's record; engine-reaching runs still take the engine lock, so a held lock ordinarily refuses another. At the window's end, an engine-reaching run aborts, keeping completed repeats and recording a partial run.
+
+`--keep <file>` keeps a `research-qa-synthesis` run's graded answers for the synthesis panel and `eval cross-judge`. It writes one root-only file holding each graded answer, failed gradings included, with its question, reference, and captioned passages, and records the file's line count and SHA-256 on the run. Name a new file by its absolute path, in an existing directory outside backup roots, the install directory, and every checkout. The flag runs only in one manual run of `research-qa-synthesis`, never beside `--set`, `--decision`, or `--challenger`, and each refusal comes before any turn. It changes no setting, so a kept run still compares with its reference. A failed keep writes no file, records the run without a pin, and exits nonzero; run it again with a new path. If recording fails after the file is written, the file stays, and the `record` row names the close that removes it. `eval cross-judge --close` removes the file once its work is done.
 
 The ten Research slices, `judgments` and the nine `research-qa` ones, compare with their reference like for like only: a plain run, with no arm, no selection flag, and only the overrides the slice itself requires, on the generation the reference was recorded on. Any other run prints `reference: uncompared` and a `reference reason:` line naming the kind of arm or selection, or the reference's generation by id, and its gate is the slice's own. When a plain, clean production run on the live generation differs from the reference's generation, the gate row names the `eval reference` command that records the new generation's baseline. A regressed case fails `lookup`, `unanswerable`, `section-attribution`, `treatment`, and `existence`; in `retrieval`, `synthesis`, `trap`, `poisoned-premise`, and `judgments` it is printed and its gate row says the regressions are reported and not gated.
 

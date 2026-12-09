@@ -219,7 +219,10 @@ class WriteRows(unittest.TestCase):
                 sql = host.calls[0][1]
                 assert sql is not None
                 insert = sql[sql.index("INSERT INTO eval_runs"):]
-                self.assertIn("decision, engine_in_flight_max, engine_preemptions, gated_cases) VALUES (", insert)
+                self.assertIn(
+                    "decision, engine_in_flight_max, engine_preemptions, gated_cases, kept_lines, kept_sha256) VALUES (",
+                    insert,
+                )
                 expected: list[str] = []
                 for name, value in (("engine_in_flight_max", maximum), ("engine_preemptions", preemptions)):
                     if value is None:
@@ -229,9 +232,9 @@ class WriteRows(unittest.TestCase):
                         line = next(line for line in sql.splitlines() if line.startswith(f"\\set {name} "))
                         self.assertEqual(int(read_psql_set(line, name)), value)
                         expected.append(f":'{name}'::integer")
-                self.assertTrue(insert.rstrip().endswith(", ".join([*expected, "NULL"]) + ");"))
+                self.assertTrue(insert.rstrip().endswith(", ".join([*expected, "NULL", "NULL", "NULL"]) + ");"))
 
-    def test_gated_cases_default_to_null_and_bind_integers_in_the_last_column(self) -> None:
+    def test_gated_cases_default_to_null_and_bind_integers_before_the_kept_pin(self) -> None:
         self.assertIsNone(run_row().gated_cases)
         for count in (39, 0, None):
             with self.subTest(count=count):
@@ -242,14 +245,52 @@ class WriteRows(unittest.TestCase):
                 sql = host.calls[0][1]
                 assert sql is not None
                 insert = sql[sql.index("INSERT INTO eval_runs"):]
-                self.assertIn("engine_preemptions, gated_cases) VALUES (", insert)
+                self.assertIn("engine_preemptions, gated_cases, kept_lines, kept_sha256) VALUES (", insert)
                 if count is None:
                     self.assertNotIn("\\set gated_cases ", sql)
-                    self.assertTrue(insert.rstrip().endswith(", NULL);"))
+                    self.assertTrue(insert.rstrip().endswith(", NULL, NULL, NULL);"))
                 else:
                     line = next(line for line in sql.splitlines() if line.startswith("\\set gated_cases "))
                     self.assertEqual(int(read_psql_set(line, "gated_cases")), count)
-                    self.assertTrue(insert.rstrip().endswith(", :'gated_cases'::integer);"))
+                    self.assertTrue(insert.rstrip().endswith(", :'gated_cases'::integer, NULL, NULL);"))
+
+    def test_kept_pin_is_bound_in_the_last_two_columns_or_is_sql_null(self) -> None:
+        unpinned = run_row()
+        pinned = run_row(kept_lines=3, kept_sha256="e" * 64)
+        self.assertEqual((unpinned.kept_lines, unpinned.kept_sha256), (None, None))
+        for row in (unpinned, pinned):
+            with self.subTest(kept_lines=row.kept_lines):
+                host = FakeHost()
+                self.assertIsNone(record.write_rows(host, RENDERED, row, ()))
+                _, sql = host.calls[0]
+                assert sql is not None
+                insert = next(line for line in sql.splitlines() if line.startswith("INSERT INTO eval_runs"))
+                self.assertIn("gated_cases, kept_lines, kept_sha256) VALUES (", insert)
+                if row.kept_lines is None:
+                    self.assertTrue(insert.endswith(", NULL, NULL);"), insert)
+                    self.assertNotIn("\\set kept_", sql)
+                else:
+                    self.assertTrue(insert.endswith(", :'kept_lines'::integer, :'kept_sha256');"), insert)
+                    for name, value in (("kept_lines", str(row.kept_lines)), ("kept_sha256", row.kept_sha256)):
+                        line = next(line for line in sql.splitlines() if line.startswith(f"\\set {name} "))
+                        self.assertEqual(read_psql_set(line, name), value)
+
+    def test_invalid_kept_pins_refuse_before_host_io(self) -> None:
+        digest = "e" * 64
+        for lines, sha256, problem in (
+            (None, digest, "both be present or both be absent"),
+            (3, None, "both be present or both be absent"),
+            (0, digest, "kept_lines must be a positive integer"),
+            (3, digest.upper(), "64 lowercase hexadecimal characters"),
+            (3, digest[:-1], "64 lowercase hexadecimal characters"),
+            (3, "g" + digest[1:], "64 lowercase hexadecimal characters"),
+            (3, digest + "\n", "CR, LF, or NUL"),
+        ):
+            with self.subTest(lines=lines, sha256=sha256):
+                host = FakeHost()
+                refusal = record.write_rows(host, RENDERED, run_row(kept_lines=lines, kept_sha256=sha256), ())
+                self.assertIn(problem, refusal or "")
+                self.assertEqual(host.calls, [])
 
     def test_batch_binds_values_and_starts_with_both_partition_calls(self) -> None:
         host = FakeHost()
@@ -381,11 +422,11 @@ class WriteRows(unittest.TestCase):
                 insert = sql[sql.index("INSERT INTO eval_runs"):]
                 if value is None:
                     self.assertNotIn("\\set decision ", sql)
-                    self.assertTrue(insert.rstrip().endswith("NULL, NULL, NULL);"))
+                    self.assertTrue(insert.rstrip().endswith(", NULL, NULL, NULL, NULL, NULL, NULL);"))
                 else:
                     line = next(line for line in sql.splitlines() if line.startswith("\\set decision "))
                     self.assertEqual(json.loads(read_psql_set(line, "decision")), decision)
-                    self.assertIn("::jsonb", insert)
+                    self.assertTrue(insert.rstrip().endswith(", :'decision'::jsonb, NULL, NULL, NULL, NULL, NULL);"))
 
     def test_probe_uses_the_evaluation_role_and_selects_one(self) -> None:
         host = FakeHost()

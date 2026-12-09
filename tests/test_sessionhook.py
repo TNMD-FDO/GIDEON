@@ -19,7 +19,7 @@ from unittest.mock import patch
 from test_render_ci import inputs as ci_inputs
 from test_render_ci import mapping
 
-from gideon.host import backupset, secrets, sessionhook
+from gideon.host import backupset, keptturns, secrets, sessionhook, stores
 from gideon.host.render import ARTIFACTS, ci, compose, drill
 from gideon.host.render.command import _RENDERED_DIR
 from gideon.host.render.services import all_service_names
@@ -331,6 +331,28 @@ class DecisionTests(unittest.TestCase):
             command("python3 -m gideon eval run --help"),
         ])
 
+    def test_kept_turns_requires_the_table_word_and_database_access(self) -> None:
+        table = keptturns.KEPT_TURNS_TABLE
+        self.check_rule("kept-turns", refused=[
+            command(f"psql -d fictitious -c 'SELECT id FROM {table}'"),
+            command(f"printf '%s\\n' 'SELECT id FROM {table}' | /usr/bin/psql -d fictitious"),
+            command(f"sudo gideon tables read <<< 'SELECT id FROM {table}'"),
+            command(f"""psql -d fictitious -c 'SELECT id FROM public."{table.upper()}"'"""),
+            command(f"docker exec fictitious-postgres-1 echo {table}"),
+            command(f"docker compose -p {ci.CI_PROJECT} exec {POSTGRES} echo {table}"),
+            command(f"docker compose -p {drill.DRILL_PROJECT} run {POSTGRES} echo {table}"),
+            command(f"printf '%s\\n' {table} | sh -c 'docker cp fictitious-container:/fictitious ./'"),
+        ], allowed=[
+            command(f"grep -n '{table}' migrations"),
+            command(f"python3 -m pytest -k {table} tests/test_keptturns.py"),
+            command(f"psql -d fictitious -f migrations/0045_{table}.sql"),
+            command(f"psql -d fictitious -f tests/test_{table}.py"),
+            command(f"docker logs fictitious-postgres-1 | grep '{table}'"),
+            command("sudo python3 -m gideon retention sweep"),
+            read(f"migrations/0045_{table}.sql"),
+            call("Write", {"file_path": f"{table}.sql", "content": f"psql -c 'SELECT id FROM {table}'"}),
+        ])
+
     def test_protected_container_access_and_opaque_targets(self) -> None:
         pg = compose.container_name(POSTGRES)
         frontend = compose.container_name(FRONTEND)
@@ -552,6 +574,11 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(sessionhook.OPEN_SECRETS & sessionhook.FENCED_SECRETS, set())
         self.assertEqual(sessionhook.OPEN_SECRETS | sessionhook.FENCED_SECRETS, registered | extra)
         self.assertLessEqual(extra, sessionhook.FENCED_SECRETS)
+        keeper = next(spec for spec in stores.ROLE_SPECS if spec.name == keptturns.KEEPER_ROLE)
+        self.assertIn(keeper.secret_name, sessionhook.FENCED_SECRETS)
+
+    def test_kept_turns_table_name_matches_its_owner(self) -> None:
+        self.assertEqual(sessionhook.KEPT_TURNS_TABLE, keptturns.KEPT_TURNS_TABLE)
 
     def test_ci_production_secret_mounts(self) -> None:
         sibling = ci.ci_compose_document(ci_inputs())
@@ -645,6 +672,25 @@ def run_hook(
 
 
 class EntrypointTests(unittest.TestCase):
+    def test_kept_turns_refusal_shows_the_word_only_to_the_session(self) -> None:
+        table = keptturns.KEPT_TURNS_TABLE.upper()
+        payload = command(f"psql -d fictitious -c 'SELECT id FROM public.{table}'")
+        with tempfile.TemporaryDirectory() as directory, patch.object(sessionhook.socket, "socket") as factory:
+            journal = Path(directory) / "log"
+            sender = factory.return_value.__enter__.return_value
+            sender.sendto.side_effect = lambda message, _address: len(message)
+
+            status, stdout, stderr = run_hook(json.dumps(payload), journal)
+
+            self.assertEqual((status, stdout), (2, ""))
+            self.assertIn("(kept-turns)", stderr)
+            self.assertIn("carries users' text", stderr)
+            self.assertIn(f"It matched {table}.", stderr)
+            sender.sendto.assert_called_once_with(
+                f"<13>{sessionhook.HOOK_IDENTIFIER}: session={SESSION_ID} tool=Bash rule=kept-turns".encode("ascii"),
+                str(journal),
+            )
+
     def test_journal_carries_only_sanitized_ids_and_rule(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.object(sessionhook.socket, "socket") as factory:
             journal = Path(directory) / "log"

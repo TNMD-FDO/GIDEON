@@ -1,0 +1,261 @@
+"""Copy rated Legal turns from the frontend into GIDEON's record."""
+
+import json
+import re
+import subprocess
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from types import MappingProxyType
+from typing import Final, TypeGuard
+
+from gideon.host import owuifeedbackshapes, stack
+from gideon.host.render import owui
+from gideon.host.report import Problem
+from gideon.host.sysio import Host, PathLike
+
+POSTGRES_SERVICE: Final = "postgres"
+SUPERUSER: Final = "postgres"
+FRONTEND_DATABASE: Final = "openwebui"
+KEEPER_ROLE: Final = "gideon_keeper"
+KEEPER_DATABASE: Final = "gideon"
+KEPT_TURNS_TABLE: Final = "kept_turns"
+OUTCOMES: Final = ("new", "changed", "unchanged", "stale")
+# exempt: an operational bound on one statement's size, deciding no answer.
+BATCH_SIZE: Final = 100
+# exempt: a safety margin over the frontend whole-second stamp, deciding no answer.
+CONFIRMATION_MARGIN_SECONDS: Final = 5
+
+_UNSAFE_TEXT: Final = re.compile(r"[\x00\ud800-\udfff]")
+# PostgreSQL bigint is a signed 64-bit integer.
+_BIGINT_LIMIT: Final = 1 << 63
+
+_WRITE_STATEMENT: Final = f"""WITH incoming AS (
+    SELECT *
+    FROM jsonb_to_recordset($1::jsonb) AS turn (
+        rating_id text, chat_id text, message_id text, model_id text, thumb text,
+        reason text, question text, answer text, created_at bigint, updated_at bigint
+    )
+    WHERE rating_id IS NOT NULL
+), written AS (
+    INSERT INTO public.{KEPT_TURNS_TABLE} AS kept (
+        rating_id, chat_id, message_id, model_id, thumb,
+        reason, question, answer, created_at, updated_at
+    )
+    SELECT rating_id, chat_id, message_id, model_id, thumb,
+        reason, question, answer, created_at, updated_at
+    FROM incoming
+    ON CONFLICT (rating_id) DO UPDATE SET
+        updated_at = EXCLUDED.updated_at,
+        chat_id = EXCLUDED.chat_id,
+        message_id = EXCLUDED.message_id,
+        thumb = CASE WHEN kept.thumb IS DISTINCT FROM EXCLUDED.thumb THEN EXCLUDED.thumb ELSE kept.thumb END,
+        reason = CASE WHEN kept.reason IS DISTINCT FROM EXCLUDED.reason THEN EXCLUDED.reason ELSE kept.reason END,
+        question = CASE
+            WHEN kept.question IS DISTINCT FROM EXCLUDED.question THEN EXCLUDED.question ELSE kept.question
+        END,
+        answer = CASE WHEN kept.answer IS DISTINCT FROM EXCLUDED.answer THEN EXCLUDED.answer ELSE kept.answer END,
+        content_changed_at = CASE
+            WHEN (kept.thumb, kept.reason, kept.question, kept.answer)
+                 IS DISTINCT FROM (EXCLUDED.thumb, EXCLUDED.reason, EXCLUDED.question, EXCLUDED.answer)
+            THEN now()
+            ELSE kept.content_changed_at
+        END
+    WHERE EXCLUDED.updated_at >= kept.updated_at
+    RETURNING NEW.rating_id AS rating_id,
+        CASE
+            WHEN OLD.rating_id IS NULL THEN 'new'
+            WHEN (OLD.thumb, OLD.reason, OLD.question, OLD.answer)
+                 IS DISTINCT FROM (NEW.thumb, NEW.reason, NEW.question, NEW.answer)
+            THEN 'changed'
+            ELSE 'unchanged'
+        END AS outcome
+)
+SELECT incoming.rating_id, COALESCE(written.outcome, 'stale')
+FROM incoming
+LEFT JOIN written USING (rating_id)"""
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class KeptTurn:
+    """The content and coordinates of one rated Legal turn."""
+
+    rating_id: str
+    chat_id: str | None
+    message_id: str | None
+    model_id: str
+    thumb: str
+    reason: str | None
+    question: str | None
+    answer: str | None
+    created_at: int
+    updated_at: int
+
+    def __repr__(self) -> str:
+        return type(self).__name__
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureResult:
+    """Counts, committed ratings, and any refusal from a capture."""
+
+    read: int = 0
+    new: int = 0
+    changed: int = 0
+    unchanged: int = 0
+    stale: int = 0
+    unreadable: int = 0
+    confirmed: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}), repr=False)
+    problem: Problem | None = field(default=None, repr=False)
+
+
+def _json_object(line: str) -> Mapping[str, object] | None:
+    try:
+        value = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _id(value: object) -> str | None:
+    return value if isinstance(value, str) and owuifeedbackshapes.ID_SHAPE.fullmatch(value) else None
+
+
+def _is_epoch_second(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and -_BIGINT_LIMIT <= value < _BIGINT_LIMIT
+
+
+def _valid_text(value: object) -> TypeGuard[str | None]:
+    return value is None or (isinstance(value, str) and _UNSAFE_TEXT.search(value) is None)
+
+
+def _decode_turn(line: str) -> KeptTurn | None:
+    row = _json_object(line)
+    if row is None or owuifeedbackshapes.UNREADABLE_KEY in row:
+        return None
+    rating_id = _id(row.get(owuifeedbackshapes.ID_KEY))
+    model_id = row.get(owuifeedbackshapes.MODEL_ID_KEY)
+    thumb = owuifeedbackshapes.decode_rating(row.get(owuifeedbackshapes.RATING_KEY))
+    created_at = row.get(owuifeedbackshapes.CREATED_AT_KEY)
+    updated_at = row.get(owuifeedbackshapes.UPDATED_AT_KEY)
+    question = row.get(owuifeedbackshapes.QUESTION_KEY)
+    answer = row.get(owuifeedbackshapes.ANSWER_KEY)
+    if (
+        rating_id is None
+        or model_id != owui.LEGAL_PIPE_ID
+        or thumb is None
+        or not _is_epoch_second(created_at)
+        or not _is_epoch_second(updated_at)
+        or not _valid_text(question)
+        or not _valid_text(answer)
+    ):
+        return None
+    return KeptTurn(
+        rating_id=rating_id,
+        chat_id=_id(row.get(owuifeedbackshapes.CHAT_ID_KEY)),
+        message_id=_id(row.get(owuifeedbackshapes.MESSAGE_ID_KEY)),
+        model_id=owui.LEGAL_PIPE_ID,
+        thumb=thumb,
+        reason=owuifeedbackshapes.decode_reason(thumb, row.get(owuifeedbackshapes.REASON_KEY)),
+        question=question,
+        answer=answer,
+        created_at=created_at,
+        updated_at=updated_at,
+    )
+
+
+def _decode_turns(rows: Sequence[str]) -> list[KeptTurn]:
+    turns: dict[str, KeptTurn] = {}
+    for line in rows:
+        turn = _decode_turn(line)
+        if turn is None:
+            continue
+        previous = turns.get(turn.rating_id)
+        # A batch can update each id only once. The last line wins a timestamp tie.
+        if previous is None or turn.updated_at >= previous.updated_at:
+            turns[turn.rating_id] = turn
+    return list(turns.values())
+
+
+def _psql_argv(rendered_dir: PathLike, role: str, database: str, *flags: str) -> list[str]:
+    return stack.exec_argv(
+        rendered_dir, POSTGRES_SERVICE, "psql",
+        "-X", "-q", "-U", role, "-d", database,
+        "-v", "ON_ERROR_STOP=1", "-tA", *flags, "-f", "-",
+    )
+
+
+def _run_psql(host: Host, argv: Sequence[str], sql: str, action: str, fix: str) -> str | Problem:
+    try:
+        result = host.run(argv, input=sql)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return Problem(f"kept turn {action} command could not run", fix)
+    if result.returncode != 0:
+        return Problem(f"kept turn {action} failed with exit code {result.returncode}", fix)
+    return result.stdout
+
+
+def _write_script(batch: Sequence[KeptTurn]) -> str:
+    payload = json.dumps([asdict(turn) for turn in batch], ensure_ascii=True, separators=(",", ":"))
+    # psql unescapes each quoted argument before binding it to the statement.
+    argument = payload.replace("\\", "\\\\").replace("'", "''")
+    return f"{_WRITE_STATEMENT}\n\\bind '{argument}'\n\\g\n"
+
+
+def _write_outcomes(stdout: str, expected: Mapping[str, int]) -> dict[str, str] | None:
+    outcomes: dict[str, str] = {}
+    for line in stdout.splitlines():
+        rating_id, _, outcome = line.partition("|")
+        if rating_id not in expected or rating_id in outcomes or outcome not in OUTCOMES:
+            return None
+        outcomes[rating_id] = outcome
+    return outcomes if outcomes.keys() == expected.keys() else None
+
+
+def capture(host: Host, rendered_dir: PathLike) -> CaptureResult:
+    """Read the frontend's Legal ratings and confirm each successful batch."""
+
+    fix = f"Run {stack.logs_fix(rendered_dir, POSTGRES_SERVICE)}, then retry."
+    read_argv = _psql_argv(rendered_dir, SUPERUSER, FRONTEND_DATABASE)
+    source = _run_psql(
+        host, read_argv, owuifeedbackshapes.capture_statement(owui.LEGAL_PIPE_ID), "read", fix,
+    )
+    if isinstance(source, Problem):
+        return CaptureResult(problem=source)
+
+    # A line feed inside a projected string arrives escaped, but U+2028 and its
+    # kin arrive raw, so lines split on the line feed alone, never splitlines.
+    clock_line, *rows = source.removesuffix("\n").split("\n")
+    clock = _json_object(clock_line)
+    read_second = clock.get(owuifeedbackshapes.READ_SECOND_KEY) if clock is not None else None
+    if not _is_epoch_second(read_second):
+        return CaptureResult(problem=Problem("kept turn read returned no valid database clock", fix))
+    confirm_before = read_second - CONFIRMATION_MARGIN_SECONDS
+    turns = _decode_turns(rows)
+
+    write_argv = _psql_argv(rendered_dir, KEEPER_ROLE, KEEPER_DATABASE, "--single-transaction", "-F", "|")
+    confirmed: dict[str, int] = {}
+    counts: Counter[str] = Counter()
+    problem: Problem | None = None
+    for start in range(0, len(turns), BATCH_SIZE):
+        batch = turns[start:start + BATCH_SIZE]
+        written = _run_psql(host, write_argv, _write_script(batch), "write", fix)
+        if isinstance(written, Problem):
+            problem = written
+            break
+        stamps = {turn.rating_id: turn.updated_at for turn in batch}
+        outcomes = _write_outcomes(written, stamps)
+        if outcomes is None:
+            problem = Problem("kept turn write returned invalid batch outcomes", fix)
+            break
+        for rating_id, outcome in outcomes.items():
+            counts[outcome] += 1
+            updated_at = stamps[rating_id]
+            if outcome != "stale" and updated_at < confirm_before:
+                confirmed[rating_id] = updated_at
+
+    return CaptureResult(
+        read=len(rows), new=counts["new"], changed=counts["changed"], unchanged=counts["unchanged"],
+        stale=counts["stale"], unreadable=len(rows) - len(turns),
+        confirmed=MappingProxyType(confirmed), problem=problem,
+    )

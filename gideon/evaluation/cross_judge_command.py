@@ -10,7 +10,15 @@ from pathlib import Path
 from typing import Final
 from uuid import uuid4
 
-from gideon.evaluation import cross_judge, judge, kept_answers, record, sampling, window
+from gideon.evaluation import (
+    cross_judge,
+    judge,
+    keeping,
+    kept_answers,
+    record,
+    sampling,
+    window,
+)
 from gideon.evaluation.command import git_fix, provenance
 from gideon.evaluation.conditions import (
     ConditionsReader,
@@ -18,13 +26,12 @@ from gideon.evaluation.conditions import (
     describe,
     read_engine_conditions,
 )
-from gideon.host import backuplock, backupset, models, report, stack, weights
+from gideon.host import backuplock, models, report, stack, weights
 from gideon.host.report import Problem, StageResult, print_stage, refusal
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
 _COMMAND: Final = "eval cross-judge"
 _SLOTS: Final = ("question", "reference", "candidate")
-_KEPT_PATH_FIX: Final = "Name an absolute kept file outside backup roots, the install home, and every checkout, then retry."
 
 
 def _flag_problem(args: argparse.Namespace) -> Problem | None:
@@ -47,17 +54,7 @@ def _stage_refusal(stage: str, problem: Problem) -> int:
 def _kept_path(io: Host, path: Path, checkout: Path) -> Path | Problem:
     if io.geteuid() != 0:
         return Problem("root privileges are required", report.root_fix(_COMMAND))
-    if not path.is_absolute():
-        return Problem("the kept path must be absolute", _KEPT_PATH_FIX)
-    try:
-        resolved = path.resolve()
-        if backupset.under_excluded_root(resolved, checkout):
-            return Problem("the kept path is inside a backup root, staging, or the install home", _KEPT_PATH_FIX)
-        if backupset.inside_checkout(resolved, io):
-            return Problem("the kept path is inside a checkout", _KEPT_PATH_FIX)
-    except (OSError, RuntimeError, ValueError):
-        return Problem("the kept path could not be checked", _KEPT_PATH_FIX)
-    return resolved
+    return keeping.kept_path(io, path, checkout)
 
 
 def _read_kept(path: Path, run_id: str) -> tuple[kept_answers.KeptReadResult, judge.JudgePrompt] | Problem:

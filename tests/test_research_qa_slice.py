@@ -66,8 +66,9 @@ from gideon.evaluation.evalset import (
     select_cases,
 )
 from gideon.evaluation.generation import GenerationAccess
+from gideon.evaluation.keeping import KeptTurn
 from gideon.evaluation.rankmetrics import Coordinates
-from gideon.evaluation.research_door import TURN_PATH
+from gideon.evaluation.research_door import TURN_PATH, Passage
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
 from gideon.evaluation.signoffs import Dispute, SignOff
 from gideon.evaluation.slices import SLICE_RUNNERS
@@ -1216,6 +1217,54 @@ class Synthesis(unittest.TestCase):
 
     def run_slice(self, loaded: LoadedSet, context: RunContext) -> SliceResult:
         return SLICE_RUNNERS[SYNTHESIS].runner(loaded, SYNTHESIS, context)
+
+    def test_keep_receives_each_grading_once_and_preserves_the_slice_result(self) -> None:
+        scored, failed = _synthesis_case(1), _synthesis_case(2)
+        ungraded = _case(3, category="synthesis")
+        abstained, unsigned = _synthesis_case(4), _synthesis_case(5)
+        cases = (scored, failed, ungraded, abstained, unsigned)
+        loaded = _set(*cases, unsigned=frozenset({cast(str, unsigned["id"])}), slice_name=SYNTHESIS)
+        message_ids = tuple(str(UUID(int=number)) for number in range(1, len(cases) + 1))
+        held: list[KeptTurn] = []
+        runs: list[SliceResult] = []
+        expected: list[KeptTurn] = []
+        for keep in (held.append, None):
+            host = ResearchQAHost()
+            for number, case in enumerate((scored, failed), 1):
+                chunk = host.add_chunk(_coordinate(number))
+                candidate = f"{ANSWER} {number}"
+                host.queue_turn((chunk,), (chunk,), answer=candidate)
+                if keep is not None:
+                    expected.append(KeptTurn(
+                        cast(str, case["id"]), message_ids[number - 1], cast(str, case["question"]),
+                        cast(Mapping[str, str], case["expected"])["answer"], candidate,
+                        (Passage(1, chunk, host.chunks[chunk][0], PASSAGE),),
+                    ))
+            host.queue_gold_turn(ungraded)
+            host.queue_gold_turn(abstained, end="abstained")
+            host.queue_gold_turn(unsigned)
+            host.queue_grade(engine_output(valid_content(score=3, reason=REASON)))
+            host.queue_grade("", returncode=7)
+            result = self.run_slice(loaded, replace(
+                host.context(judge_prompt_id=PROMPT.id),
+                unsigned=True, keep=keep, message_id_factory=iter(message_ids).__next__,
+            ))
+            self.assertEqual(host.turn_questions(), [case["question"] for case in cases])
+            self.assertEqual(len(host.judge_requests), 2)
+            _assert_no_text(self, result, host)
+            runs.append(result)
+
+        self.assertEqual(held, expected)
+        with_sink, without_sink = runs
+        self.assertEqual(with_sink, without_sink)
+        scored_row, failed_row, ungraded_row, abstained_row, unsigned_row = with_sink.results
+        assert scored_row.judge is not None and failed_row.judge is not None
+        self.assertEqual(scored_row.judge["score"], 3)
+        self.assertEqual(failed_row.judge["failed"], "request-failed")
+        self.assertEqual(ungraded_row.metrics["end"], "complete")
+        self.assertEqual(abstained_row.metrics["end"], "abstained")
+        self.assertEqual((unsigned_row.metrics["unsigned"], unsigned_row.metrics["end"]), (True, "complete"))
+        self.assertEqual((ungraded_row.judge, abstained_row.judge, unsigned_row.judge), (None, None, None))
 
     def test_grading_uses_both_reference_sources_and_stays_in_the_judge_field(self) -> None:
         host = ResearchQAHost()

@@ -9,6 +9,7 @@ A major release note carries a `## Breaking` section. When an upgrade crosses
 a major version, `gideon upgrade <tag>` prints that section before refusing
 to proceed without `--acknowledge-breaking`.
 
+- [v0.4.35](docs/release-notes/v0.4.35.md) — 2026-12-09 — the nightly sweep keeps a copy of each rated Legal turn before it deletes, and an evaluation run can keep its answers
 - [v0.4.34](docs/release-notes/v0.4.34.md) — 2026-12-09 — running gideon alone opens a command menu, and the evaluation panel's reading form gains its checks
 - [v0.4.33](docs/release-notes/v0.4.33.md) — 2026-12-08 — a new command reads the logs from the journal, the status names the maintenance window, and an unkept audit record pages
 - [v0.4.32](docs/release-notes/v0.4.32.md) — 2026-12-08 — a Legal question about courts GIDEON does not hold says why it is not answered, and the monitoring collectors are newer

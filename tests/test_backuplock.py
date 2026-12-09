@@ -190,6 +190,7 @@ class HoldingContracts(unittest.TestCase):
     def test_requested_lock_supplies_the_file_identity_and_record(self) -> None:
         for lock, filename in (
             (backuplock.ENGINE_LOCK, "engine.lock"),
+            (backuplock.RETENTION_LOCK, "retention.lock"),
             (backuplock.UNAVAILABLE_LOCK, "unavailable.lock"),
             (backuplock.UNAVAILABLE_NESTED_LOCK, "unavailable-nested.lock"),
         ):
@@ -367,6 +368,14 @@ class LockContracts(unittest.TestCase):
                 "/run/gideon/corpus.lock",
                 "corpus",
                 "Wait for the running corpus cut or install to finish, then retry.",
+            ),
+        )
+        self.assertEqual(
+            backuplock.RETENTION_LOCK,
+            backuplock.Lock(
+                "/run/gideon/retention.lock",
+                "retention sweep",
+                "Wait for the running retention sweep to finish, then retry.",
             ),
         )
         io = LockFake()

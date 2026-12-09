@@ -2,11 +2,13 @@
 
 The list route and record were read from ``routers/evaluations.py`` and
 ``models/feedbacks.py`` at the pinned tag, the thumb integers and down reasons
-from ``ResponseMessage.svelte`` and ``RateComment.svelte``. Every reader here
-answers what it found and validates nothing, so each caller keeps its own
-acceptance rule and refusal.
+from ``ResponseMessage.svelte`` and ``RateComment.svelte``. Three readers share
+these shapes: the retention sweep's listing, the candidate packet's snapshot
+read, and the nightly capture of rated Legal turns. Every reader here answers
+what it found, so each caller keeps its own acceptance rule and refusal.
 """
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
@@ -50,15 +52,19 @@ MESSAGE_ID_KEY: Final[str] = "message_id"
 ANSWER_KEY: Final[str] = "answer"
 ANSWER_ROLE_KEY: Final[str] = "answer_role"
 QUESTION_KEY: Final[str] = "question"
+UNREADABLE_KEY: Final[str] = "unreadable"
+READ_SECOND_KEY: Final[str] = "read_second"
 
 # The snapshot holds the whole chat object, whose own ``chat`` field keeps
 # the message map by id; the rated message names its question by parentId.
 SNAPSHOT_MESSAGES_PATH: Final[tuple[str, ...]] = ("chat", "chat", "history", "messages")
+_SNAPSHOT_MESSAGES: Final[str] = "".join(f"->'{key}'" for key in SNAPSHOT_MESSAGES_PATH)
 CONTENT_KEY: Final[str] = "content"
 ROLE_KEY: Final[str] = "role"
 PARENT_ID_KEY: Final[str] = "parentId"
 START_VARIABLE: Final[str] = "snapshot_start"
 END_VARIABLE: Final[str] = "snapshot_end"
+ID_SHAPE: Final = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -140,7 +146,6 @@ def snapshot_statement(start: int, end: int) -> str:
     for name, value in (("start", start), ("end", end)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError(f"{name} must be a non-negative integer")
-    messages = "".join(f"->'{key}'" for key in SNAPSHOT_MESSAGES_PATH)
     return f"""\\set {START_VARIABLE} {start}
 \\set {END_VARIABLE} {end}
 WITH selected AS (
@@ -152,7 +157,7 @@ WITH selected AS (
         {DATA_KEY}->>'{MODEL_ID_KEY}' AS {MODEL_ID_KEY},
         {META_KEY}->>'{CHAT_ID_KEY}' AS {CHAT_ID_KEY},
         {META_KEY}->>'{MESSAGE_ID_KEY}' AS {MESSAGE_ID_KEY},
-        {SNAPSHOT_KEY}{messages} AS messages
+        {SNAPSHOT_KEY}{_SNAPSHOT_MESSAGES} AS messages
     FROM {FEEDBACK_TABLE}
     WHERE {TYPE_KEY} = '{RATING_TYPE}'
       AND {CREATED_AT_KEY} >= :{START_VARIABLE}
@@ -184,3 +189,62 @@ SELECT json_build_object(
 )::text
 FROM rated
 ORDER BY {CREATED_AT_KEY}, {ID_KEY};"""
+
+
+def capture_statement(model_id: str) -> str:
+    """Build a model's capture query with a clock line before the rating lines."""
+
+    if not isinstance(model_id, str) or not ID_SHAPE.fullmatch(model_id):
+        raise ValueError("model_id must be id-shaped")
+
+    # CASE guards JSON extraction even if Postgres inlines the classification.
+    # The question and answer stay JSON values, so the decoder reads an object
+    # or array there as unreadable instead of as its JSON text. Line breaks in
+    # the JSON whitespace are stripped; escapes inside strings stay intact.
+    return f"""WITH classified AS (
+    SELECT {ID_KEY}, {CREATED_AT_KEY}, {UPDATED_AT_KEY}, {DATA_KEY}, {META_KEY}, {SNAPSHOT_KEY},
+        CASE
+            WHEN {DATA_KEY} IS NULL THEN NULL
+            WHEN NOT pg_input_is_valid({DATA_KEY}::text, 'jsonb') THEN false
+            WHEN {DATA_KEY}->>'{MODEL_ID_KEY}' = '{model_id}' THEN
+                CASE
+                    WHEN ({META_KEY} IS NOT NULL AND NOT pg_input_is_valid({META_KEY}::text, 'jsonb'))
+                      OR ({SNAPSHOT_KEY} IS NOT NULL AND NOT pg_input_is_valid({SNAPSHOT_KEY}::text, 'jsonb'))
+                    THEN false
+                    ELSE true
+                END
+        END AS readable
+    FROM {FEEDBACK_TABLE}
+    WHERE {TYPE_KEY} = '{RATING_TYPE}'
+)
+SELECT translate(payload::text, chr(10) || chr(13), '')
+FROM (
+    SELECT 0 AS line_order, NULL AS {CREATED_AT_KEY}, NULL AS {ID_KEY},
+        json_build_object('{READ_SECOND_KEY}', floor(extract(epoch FROM statement_timestamp()))::bigint) AS payload
+    UNION ALL
+    SELECT 1, {CREATED_AT_KEY}, {ID_KEY},
+        CASE WHEN readable THEN (
+            SELECT json_build_object(
+                '{ID_KEY}', {ID_KEY},
+                '{CREATED_AT_KEY}', {CREATED_AT_KEY},
+                '{UPDATED_AT_KEY}', {UPDATED_AT_KEY},
+                '{RATING_KEY}', {DATA_KEY}->'{RATING_KEY}',
+                '{REASON_KEY}', {DATA_KEY}->'{REASON_KEY}',
+                '{MODEL_ID_KEY}', {DATA_KEY}->>'{MODEL_ID_KEY}',
+                '{CHAT_ID_KEY}', {META_KEY}->>'{CHAT_ID_KEY}',
+                '{MESSAGE_ID_KEY}', {MESSAGE_ID_KEY},
+                '{ANSWER_KEY}', rated_message->'{CONTENT_KEY}',
+                '{ANSWER_ROLE_KEY}', rated_message->>'{ROLE_KEY}',
+                '{QUESTION_KEY}', messages->(rated_message->>'{PARENT_ID_KEY}')->'{CONTENT_KEY}'
+            )
+            FROM (
+                SELECT {SNAPSHOT_KEY}{_SNAPSHOT_MESSAGES} AS messages, {META_KEY}->>'{MESSAGE_ID_KEY}' AS {MESSAGE_ID_KEY}
+            ) AS chat
+            CROSS JOIN LATERAL (SELECT messages->{MESSAGE_ID_KEY} AS rated_message) AS rated
+        )
+        ELSE json_build_object('{ID_KEY}', {ID_KEY}, '{UNREADABLE_KEY}', true)
+        END
+    FROM classified
+    WHERE readable IS NOT NULL
+) AS lines
+ORDER BY line_order, {CREATED_AT_KEY}, {ID_KEY};"""

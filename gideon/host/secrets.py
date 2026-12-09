@@ -114,6 +114,7 @@ SECRET_REGISTRY: Final[tuple[GeneratedSecret, ...]] = (
     GeneratedSecret("postgres_gideon_eval_password", "password", False, "eval-run writer database role", "role"),
     GeneratedSecret("postgres_gideon_worker_password", "password", False, "queue worker database role", "role"),
     GeneratedSecret("postgres_gideon_ro_turn_password", "password", False, "turn's record reader database role", "role"),
+    GeneratedSecret("postgres_gideon_keeper_password", "password", False, "kept-turn writer database role", "role"),
     GeneratedSecret("engine_api_key", "password", False, "the engine's API key (gideon-generator)", "rewrite"),
     GeneratedSecret("embed_api_key", "password", False, "the embedding server's API key (gideon-embed)", "rewrite"),
     GeneratedSecret("rerank_2_api_key", "password", False, "the reranker's API key (gideon-rerank-2)", "rewrite"),

@@ -537,6 +537,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="index generation to score. With /turn, NAME is a built or live generation of the selected stack, sent by name",
     )
+    eval_run.add_argument(
+        "--keep",
+        metavar="FILE",
+        help=(
+            "keep a research-qa-synthesis run's graded answers in a new root-only file "
+            "at this absolute path, outside backup roots and every checkout"
+        ),
+    )
     eval_run.set_defaults(handler=_run_eval, command_path="eval run")
     eval_reference = eval_sub.add_parser(
         "reference", help="write a reference from a recorded run"

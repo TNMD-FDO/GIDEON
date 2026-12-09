@@ -2895,7 +2895,7 @@ class NewStages(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn(
             "stores: ok — created roles: openwebui, gideon, gideon_audit, gideon_ro_metrics, "
-            "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session; created databases: "
+            "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper; created databases: "
             "openwebui, gideon; applied migrations: 0001_audit_log",
             out,
         )
