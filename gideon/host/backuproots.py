@@ -43,7 +43,7 @@ def _physical_fix() -> str:
 
 
 def _store_root_fix() -> str:
-    return f"Run {report.command('host provision --only disk-layout')}, then retry."
+    return cas.provision_fix()
 
 
 def _staging_of(set_path: str) -> str:

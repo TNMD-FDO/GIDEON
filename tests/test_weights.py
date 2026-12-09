@@ -773,7 +773,12 @@ class ModelConvergence(unittest.TestCase):
                 with redirect_stderr(error):
                     code = run_models_pull(SimpleNamespace(), host=unprivileged)
                 self.assertEqual(code, 1)
-                self.assertIn(f"Fix: Run {prefix} models pull.", error.getvalue())
+                root_prefix = "gideon" if installed else "python3 -m gideon"
+                self.assertEqual(
+                    error.getvalue(),
+                    "gideon models pull: root is required. "
+                    f"Fix: Run {root_prefix} models pull as root, for example with sudo.\n",
+                )
 
     def test_profile_and_candidate_rows_use_their_own_labels(self) -> None:
         for pin, label in (
@@ -1650,8 +1655,11 @@ class PullProfileContracts(unittest.TestCase):
         with redirect_stderr(error):
             code = run_models_pull(SimpleNamespace(), host=unprivileged)
         self.assertEqual(code, 1)
-        self.assertIn("root is required", error.getvalue())
-        self.assertIn("sudo python3 -m gideon models pull", error.getvalue())
+        self.assertEqual(
+            error.getvalue(),
+            "gideon models pull: root is required. "
+            "Fix: Run python3 -m gideon models pull as root, for example with sudo.\n",
+        )
 
     def test_command_boundary_loads_fictitious_inputs_and_returns_pull_status(self) -> None:
         files = {

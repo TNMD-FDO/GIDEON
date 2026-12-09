@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import get_args
 
 from gideon.guardrail import writer
-from gideon.turn import events, measures, turnlog
+from gideon.turn import auditlog, denial, events, measures, turnaudit, turnlog
 from gideon.turn.rerank import Gate
 from gideon.turn.states import State
 from gideon.worker.metrics import CONTENT_TYPE
@@ -39,6 +39,7 @@ def _expected_histogram(
 
 def _expected_scrape(
     gate: Gate, readings: dict[tuple[str, str], list[float]], turns: dict[tuple[str, str, str], int],
+    *, audit_counts: dict[tuple[str, str], int] | None = None,
 ) -> bytes:
     lines: list[str] = []
     for metric, help_text, tag, edges, kind, value in (
@@ -63,6 +64,12 @@ def _expected_scrape(
         for state in tuple(State) if outcome == "failed" else ("",):
             count = turns.get((source, outcome, state), 0)
             lines.append(f'{metric}{{source="{source}",outcome="{outcome}",state="{state}"}} {count}')
+
+    metric = measures.AUDIT_ROWS_UNCONFIRMED_METRIC
+    lines.extend((f"# HELP {metric} {measures.AUDIT_ROWS_UNCONFIRMED_HELP}", f"# TYPE {metric} counter"))
+    counts = audit_counts or {}
+    for kind, outcome in measures.AUDIT_UNCONFIRMED_PAIRS:
+        lines.append(f'{metric}{{kind="{kind}",outcome="{outcome}"}} {counts.get((kind, outcome), 0)}')
     return "\n".join([*lines, ""]).encode()
 
 
@@ -113,6 +120,19 @@ class TurnMeasuresTests(unittest.TestCase):
         }
         body = measures.format_metrics(self.collector, self.gate).encode()
         self.assertEqual(body, _expected_scrape(self.gate, readings, turns))
+
+    def test_every_unconfirmed_audit_pair_counts_cumulatively(self) -> None:
+        """The audit counter keeps each pair's count across scrapes."""
+        pairs = measures.AUDIT_UNCONFIRMED_PAIRS
+        counts: dict[tuple[str, str], int] = {}
+        for pair in (*pairs, pairs[0]):
+            with self.subTest(pair=pair, previous_count=counts.get(pair, 0)):
+                measures.count_unconfirmed_audit_row(self.collector, *pair)
+                counts[pair] = counts.get(pair, 0) + 1
+                self.assertEqual(
+                    measures.format_metrics(self.collector, self.gate).encode(),
+                    _expected_scrape(self.gate, {}, {}, audit_counts=counts),
+                )
 
     def test_every_outcome_with_and_without_each_figure_and_generation(self) -> None:
         source = writer.EVAL_SOURCE
@@ -168,6 +188,10 @@ class TurnMeasuresTests(unittest.TestCase):
         measures.observe_turn(self.collector, source, "failed", sentinel, {}, None, generator_reached=False)
         measures.observe_turn(self.collector, source, "failed", None, {}, None, generator_reached=False)
         measures.observe_turn(self.collector, source, "reply", sentinel, {sentinel: 2300}, sentinel, generator_reached=False)
+        kind, outcome = measures.AUDIT_UNCONFIRMED_PAIRS[0]
+        measures.count_unconfirmed_audit_row(self.collector, sentinel, outcome)
+        measures.count_unconfirmed_audit_row(self.collector, kind, sentinel)
+        measures.count_unconfirmed_audit_row(self.collector, denial.DENIAL_KIND, "not_built")
         body = measures.format_metrics(self.collector, self.gate)
         self.assertNotIn(sentinel, body)
         self.assertNotIn(sentinel, repr(self.collector))
@@ -176,6 +200,14 @@ class TurnMeasuresTests(unittest.TestCase):
     def test_vocabulary_copies_match_their_owners(self) -> None:
         self.assertEqual(measures.SOURCE_VOCABULARY, writer.SOURCE_VOCABULARY)
         self.assertEqual(measures.OUTCOME_VOCABULARY, get_args(turnlog.Outcome))
+        pairs = measures.AUDIT_UNCONFIRMED_PAIRS
+        writer_outcomes = set(get_args(auditlog.Outcome.__value__)) - {"kept"}
+        self.assertEqual({kind for kind, _ in pairs}, {turnaudit.TURN_KIND, denial.DENIAL_KIND})
+        self.assertCountEqual([outcome for kind, outcome in pairs if kind == denial.DENIAL_KIND], writer_outcomes)
+        self.assertCountEqual(
+            [outcome for kind, outcome in pairs if kind == turnaudit.TURN_KIND],
+            writer_outcomes | {"not_built"},
+        )
 
     @unittest.skipIf(absent_from_export(SPEC, ROOT), "The build spec is omitted from the public export.")
     def test_buckets_include_the_appendix_b_bounds(self) -> None:

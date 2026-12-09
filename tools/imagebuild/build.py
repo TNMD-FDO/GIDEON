@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from gideon.host import report
 from gideon.host.images import DIGEST, BuiltImagePin, RegistryTarget, reference
 from gideon.host.report import command_detail, one_line
 from gideon.host.sysio import Host
@@ -184,9 +185,6 @@ class RecordResult:
     fix: str = ""
 
 
-_DOCKER_FIX: Final = (
-    "Run gideon host provision --only docker-engine, then re-run image build."
-)
 _DOCKER_ACCESS_FIX: Final = (
     "Run image build as a user with Docker access (the docker group, or sudo), "
     "then re-run it."
@@ -194,6 +192,10 @@ _DOCKER_ACCESS_FIX: Final = (
 _BUILD_FIX: Final = "Build it with python3 -m tools.imagebuild {name} --to {registry}."
 _RECORD_FIX: Final = "Fix the lock or fixture regeneration, then re-run image build."
 _PROXY_ARGS: Final = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+
+
+def _docker_fix() -> str:
+    return f"Run {report.command('host provision --only docker-engine')}, then re-run image build."
 
 
 def _child_env(environment: Mapping[str, str] | None) -> dict[str, str] | None:
@@ -212,7 +214,7 @@ def _docker_error(
     action: str, result: subprocess.CompletedProcess[str], *, fix: str
 ) -> BuildResult:
     if result.returncode == 127:
-        return BuildResult(problem=f"Docker {action} is not available", fix=_DOCKER_FIX, refusal=True)
+        return BuildResult(problem=f"Docker {action} is not available", fix=_docker_fix(), refusal=True)
     if "permission denied" in result.stderr.lower():
         return BuildResult(
             problem=f"Docker refused {action}: {command_detail(result)}",
@@ -414,7 +416,7 @@ def _smoke(
         )
     result = host.run(_smoke_argv(image, smoke), env=_child_env(environment))
     if result.returncode == 127:
-        return BuildResult(problem="Docker smoke command is not available", fix=_DOCKER_FIX, refusal=True)
+        return BuildResult(problem="Docker smoke command is not available", fix=_docker_fix(), refusal=True)
     if "permission denied" in result.stderr.lower():
         return BuildResult(
             problem=f"Docker refused the smoke command: {command_detail(result)}",

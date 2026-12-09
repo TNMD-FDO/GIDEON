@@ -45,7 +45,7 @@ ENGINE_VERIFY_SKIPPED_DETAIL: Final = "engine verify skipped — no-GPU host"
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('install')}, then retry."
+    return report.root_fix("install")
 
 
 def _audit_fix() -> str:

@@ -22,6 +22,7 @@ from psycopg.errors import (
 from psycopg.types.json import Jsonb
 
 from gideon.guardrail import writer
+from gideon.turn import measures
 from gideon.turn.auditlog import (
     AUDIT_LOG_COLUMNS,
     AUDIT_LOG_PARTITION_FUNCTION,
@@ -32,6 +33,7 @@ from gideon.turn.auditlog import (
 )
 from gideon.turn.caller import Denial
 from gideon.turn.denial import DENIAL_KIND, build_row
+from gideon.turn.rerank import Gate
 
 MIGRATION = Path(__file__).resolve().parent.parent / "migrations" / "0001_audit_log.sql"
 USER_ID = "fixture-user"
@@ -158,6 +160,30 @@ class AuditWrites(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.connection.execute.await_count, 2)
                 self.connection.close.assert_awaited_once()
 
+    def assert_audit_counts(self, collector: measures.TurnMeasures, outcome: Outcome) -> None:
+        metric = measures.AUDIT_ROWS_UNCONFIRMED_METRIC
+        lines = measures.format_metrics(collector, Gate(1)).splitlines()
+        expected = [
+            f'{metric}{{kind="{kind}",outcome="{result}"}} {int((kind, result) == (self.row.kind, outcome))}'
+            for kind, result in measures.AUDIT_UNCONFIRMED_PAIRS
+        ]
+        self.assertEqual([line for line in lines if line.startswith(f"{metric}{{")], expected)
+
+    async def test_only_unconfirmed_writes_add_to_the_collector(self) -> None:
+        """Count audit writes that fail to connect or lose confirmation after sending."""
+        cases: tuple[tuple[Outcome, Exception | None, Exception | None], ...] = (
+            ("kept", None, None),
+            ("not_kept", OperationalError("Fictitious connect failure"), None),
+            ("unknown", None, OperationalError("Fictitious lost connection")),
+        )
+        for outcome, connect_error, insert_error in cases:
+            with self.subTest(outcome=outcome):
+                collector = measures.TurnMeasures()
+                self.connect.side_effect = connect_error
+                self.connection.execute.side_effect = [None, insert_error]
+                self.assertEqual(await write_row(self.row, connect=self.connect, clock=self.clock, collector=collector), outcome)
+                self.assert_audit_counts(collector, outcome)
+
     async def test_cancelling_the_caller_still_keeps_the_row(self) -> None:
         partition_started = anyio.Event()
         release_partition = anyio.Event()
@@ -205,6 +231,15 @@ class AuditWrites(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.connection.execute.await_count, 2)
 
     async def test_a_cancelled_caller_still_logs_its_unconfirmed_write(self) -> None:
+        await self.assert_cancelled_caller_logs_unconfirmed_write()
+
+    async def test_a_cancelled_caller_still_counts_its_unconfirmed_write(self) -> None:
+        """The write task counts its unconfirmed row after caller cancellation."""
+        collector = measures.TurnMeasures()
+        await self.assert_cancelled_caller_logs_unconfirmed_write(collector)
+        self.assert_audit_counts(collector, "unknown")
+
+    async def assert_cancelled_caller_logs_unconfirmed_write(self, collector: measures.TurnMeasures | None = None) -> None:
         partition_started = asyncio.Event()
         release_partition = asyncio.Event()
 
@@ -217,7 +252,7 @@ class AuditWrites(unittest.IsolatedAsyncioTestCase):
 
         self.connection.execute.side_effect = execute
         with self.assertLogs("gideon.turn", level=logging.ERROR) as captured:
-            caller = asyncio.create_task(write_row(self.row, connect=self.connect, clock=self.clock))
+            caller = asyncio.create_task(write_row(self.row, connect=self.connect, clock=self.clock, collector=collector))
             await partition_started.wait()
             caller.cancel()
             with self.assertRaises(asyncio.CancelledError):

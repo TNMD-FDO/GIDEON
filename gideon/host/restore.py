@@ -83,11 +83,11 @@ _RESTORE_TIMEOUT: Final = 18000.0
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('restore --from <staging|target>')}, then retry."
+    return report.root_fix("restore --from <staging|target>")
 
 
 def _apply_fix() -> str:
-    return f"Run {report.command('apply')}, then retry."
+    return report.apply_fix()
 
 
 def _set_fix() -> str:
@@ -128,7 +128,7 @@ def _push_fix() -> str:
 
 
 def _stage_fix() -> str:
-    return f"Run {report.command('apply')}, then retry."
+    return report.apply_fix()
 
 
 def _docker_fix() -> str:
@@ -1653,7 +1653,7 @@ def run_restore(
             "restore's clock value must be timezone-aware.",
             "Use an aware UTC time, then retry.",
         )
-    outcome = backuplock.take(io, command="restore", now=effective_now)
+    outcome = backuplock.take(io, command=report.command_name("restore"), now=effective_now)
     if outcome.problem is not None:
         return _refuse(outcome.problem.problem, outcome.problem.fix)
     checkout = Path(__file__).parents[2] if root is None else Path(root)

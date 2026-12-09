@@ -271,7 +271,7 @@ def run_index_report(
     if io.geteuid() != 0:
         print(report.refusal(
             COMMAND_PATH, "root privileges are required.",
-            f"Run {report.command(COMMAND_PATH)}.",
+            report.root_fix(COMMAND_PATH),
         ), file=sys.stderr)
         return 2
 

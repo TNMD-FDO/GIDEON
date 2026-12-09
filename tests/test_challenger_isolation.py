@@ -69,7 +69,10 @@ class Boundary(unittest.TestCase):
                     continue
                 if uses:
                     importers.add(path.relative_to(ROOT).as_posix())
-        self.assertEqual(importers, {"gideon/evaluation/command.py", "gideon/improvement/pairs.py"})
+        self.assertEqual(
+            importers,
+            {"gideon/evaluation/command.py", "gideon/improvement/sections/challenger.py"},
+        )
 
     def test_only_loader_names_the_committed_path(self) -> None:
         named = {

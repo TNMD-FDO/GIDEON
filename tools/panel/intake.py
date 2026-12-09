@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from gideon.evaluation import panel_record
 from gideon.evaluation.judgments import ATTORNEY_ROLE_PATTERN
+from gideon.host import report
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike, RealHost
@@ -240,7 +241,7 @@ def _write(host: Host, production_dir: PathLike, sitting: panel_record.Sitting, 
     if recorded is None or replace(recorded, at=None) != sitting:
         raise kits.IntakeError(
             "read-back", "recorded sitting differs from the write",
-            "Check this packet digest in panel_grades with gideon tables read before retrying.",
+            f"Check this packet digest in panel_grades with {report.command('tables read')} before retrying.",
         )
     print(f"read-back: ok → {len(recorded.grades)} grades match", file=stdout)
     return recorded

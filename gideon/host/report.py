@@ -24,14 +24,29 @@ def set_form_from_environment(environment: Mapping[str, str]) -> None:
 def command(path: str, *, sudo: bool = True) -> str:
     """Render a command path as the run's command form.
 
-    ``sudo=False`` is for a line whose own words say how to gain root: its
-    long form drops ``sudo``.  The installed form needs no ``sudo`` either way.
+    ``sudo=False`` is reserved for ``root_fix``, whose sentence explains how
+    to gain root. The installed form always omits ``sudo``.
     """
 
     if _installed_form:
         return f"gideon {path}"
     prefix = "sudo python3 -m gideon" if sudo else "python3 -m gideon"
     return f"{prefix} {path}"
+
+
+def apply_fix() -> str:
+    """The apply fix's one home, rendered in the run's command form when called."""
+
+    return f"Run {command('apply')}, then retry."
+
+
+def root_fix(path: str) -> str:
+    """The root fix's one home, rendered in the run's command form when called.
+
+    Its own words say how to gain root, so the long form drops ``sudo``.
+    """
+
+    return f"Run {command(path, sudo=False)} as root, for example with sudo."
 
 
 def command_name(path: str) -> str:

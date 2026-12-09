@@ -94,7 +94,7 @@ Uninstall removes GIDEON's marked host state, keeping configuration and data unl
 
 ### gideon status
 
-Status reads firing pages, office proposals, services, backups, TLS, and `/data` without writing anything. On the build box, it adds the CI sibling's services, newest evaluation, and fired product proposals. A CSA runs it when an alert arrives or something looks wrong; it needs root when run directly from a checkout.
+Status reads firing pages, office proposals, the recorded maintenance window, services, backups, TLS, and `/data` without writing anything. On the build box, it adds the CI sibling's services, newest evaluation, and fired product proposals. A CSA runs it when an alert arrives or something looks wrong; it needs root when run directly from a checkout.
 
 **Command.** `gideon status`.\
 **Steps.** [docs/runbooks/observability.md §4](runbooks/observability.md).
@@ -146,6 +146,17 @@ Audit query answers whether GIDEON touched a matter, a person, or a chat. It pri
 Tables read takes plain SQL on standard input and prints the results as CSV. It reads GIDEON's tables through a read-only role that cannot connect to the frontend database. Use `--set` to supply values for SQL variables and keep those values free of secrets because they appear in command arguments.
 
 **Command.** `gideon tables read [--set NAME=VALUE]... < file.sql`.\
+**Steps.** None in a runbook.
+
+### gideon logs <name>…
+
+Logs shows what GIDEON's services and scheduled jobs reported to the server's system journal. It reads the journal directly, so the lines are available even when Grafana is down. It needs root and writes nothing.
+
+Give one or more Compose service names, such as `prometheus`, or systemd unit names without the `gideon-` prefix or the file suffix. For example, `backup` reads both the backup service and its timer. Each line shows the server's local time with its UTC offset and millisecond precision, followed by the name you supplied and the message. Lines from several names appear together in journal order.
+
+Use `--since` to start at a given time, `--follow` to keep printing new lines, or `--grep` to match a regular expression against messages. An all-lowercase pattern matches regardless of case. By default, the command reads the main stack and the server's units. Use `--stack ci` for CI sibling services on the build box or `--stack drill` for backup drill services on any GIDEON server.
+
+**Command.** `gideon logs <name>… [--since <time>] [--follow] [--grep <pattern>] [--stack ci|drill]`.\
 **Steps.** None in a runbook.
 
 ### gideon registry mirror

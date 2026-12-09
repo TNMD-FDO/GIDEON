@@ -20,6 +20,7 @@ from gideon.host import (
     nogpu,
     owui,
     render,
+    report,
     secrets,
     site,
     stack,
@@ -96,8 +97,6 @@ _UP_FIX: Final = "Run sudo python3 -m tools.cistack up, then retry."
 _DOWN_ROOT_FIX: Final = "Run sudo python3 -m tools.cistack down, then retry."
 _SMOKE_ROOT_FIX: Final = "Run sudo python3 -B -m tools.cistack smoke, then retry."
 _SMOKE_FAILED_FIX: Final = "Read the eval run rows above, the gate's first, then retry."
-_DATA_FIX: Final = "Run sudo python3 -m gideon host provision, then retry."
-_NETWORK_FIX: Final = "Run sudo python3 -m gideon apply, then retry."
 _NETWORK_ABSENT_MARK: Final = "network {} not found"
 _BACKUP_LOCK_READ_FIX: Final = "Repair access to the backup lock and the kernel lock table, then retry."
 _NOGPU_FIX: Final = (
@@ -177,6 +176,14 @@ class _NetworkReading:
     absent: str | None
 
 
+def _data_fix() -> str:
+    return f"Run {report.command('host provision')}, then retry."
+
+
+def _network_fix() -> str:
+    return report.apply_fix()
+
+
 def _error_row(name: str, errors: Sequence[object], fallback: str) -> StageResult:
     error = errors[0] if errors else None
     problem = getattr(error, "problem", None) or fallback
@@ -201,7 +208,7 @@ def _inspect_networks(io: Host) -> _NetworkReading:
             return _NetworkReading(
                 StageResult(
                     "preconditions", False,
-                    f"{key} Docker network could not be inspected: {exc}", _NETWORK_FIX,
+                    f"{key} Docker network could not be inspected: {exc}", _network_fix(),
                 ),
                 None,
             )
@@ -210,7 +217,7 @@ def _inspect_networks(io: Host) -> _NetworkReading:
             return _NetworkReading(
                 StageResult(
                     "preconditions", False,
-                    f"{key} Docker network is unavailable: {detail}", _NETWORK_FIX,
+                    f"{key} Docker network is unavailable: {detail}", _network_fix(),
                 ),
                 key if _NETWORK_ABSENT_MARK.format(network_name(key)) in detail else None,
             )
@@ -241,14 +248,14 @@ def _preconditions(
                 "preconditions",
                 False,
                 f"CI data root is missing: {ci_stack.project_dir}",
-                _DATA_FIX,
+                _data_fix(),
             )
     except OSError as exc:
         return StageResult(
             "preconditions",
             False,
             f"CI host state could not be inspected: {exc}",
-            _DATA_FIX,
+            _data_fix(),
         )
 
     loaded_site = site.load_site(Path(site_path), host=io)
@@ -362,7 +369,7 @@ def _secrets_stage(
         gid = secrets.service_group_gid(io)
         if gid is None:
             return (
-                StageResult("secrets", False, secrets.SERVICE_GROUP_PROBLEM, _DATA_FIX),
+                StageResult("secrets", False, secrets.SERVICE_GROUP_PROBLEM, _data_fix()),
                 None,
             )
         io.mkdir(ci_stack.secrets_dir, mode=0o750, parents=True, exist_ok=True)
@@ -482,7 +489,7 @@ def _render_stage(
         if not io.exists(qdrant_root):
             gid = secrets.service_group_gid(io)
             if gid is None:
-                return StageResult("render", False, secrets.SERVICE_GROUP_PROBLEM, _DATA_FIX)
+                return StageResult("render", False, secrets.SERVICE_GROUP_PROBLEM, _data_fix())
             io.mkdir(qdrant_root, mode=0o750)
             io.chown(qdrant_root, 0, gid)
         opensearch_root = ci_stack.project_dir / PurePosixPath(CI_OPENSEARCH_DATA_ROOT).name
@@ -493,7 +500,7 @@ def _render_stage(
         if not io.exists(work_root):
             gid = secrets.service_group_gid(io)
             if gid is None:
-                return StageResult("render", False, secrets.SERVICE_GROUP_PROBLEM, _DATA_FIX)
+                return StageResult("render", False, secrets.SERVICE_GROUP_PROBLEM, _data_fix())
             io.mkdir(work_root, mode=DIR_MODE)
             io.chown(work_root, 0, gid)
             io.chmod(work_root, DIR_MODE)
@@ -1062,7 +1069,7 @@ def status(ci_stack: CiStack, io: Host) -> int:
             continue
         attached = _relay_attached(io, service, network)
         if isinstance(attached, str):
-            print_stage(StageResult("relay", False, attached, _NETWORK_FIX))
+            print_stage(StageResult("relay", False, attached, _network_fix()))
             return 1
         any_attached = any_attached or attached[0]
         details.append(attached[1])

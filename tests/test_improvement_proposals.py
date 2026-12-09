@@ -11,7 +11,7 @@ import sys
 import unittest
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import NoReturn, cast, get_args
 from unittest.mock import patch
 
 from test_improvement_upstream import watch_state_row
@@ -21,32 +21,28 @@ from gideon.evaluation import challenger, evalset, judgments, record
 from gideon.evaluation.command import git_argv
 from gideon.host import owui, report, secrets, stack
 from gideon.host.nogpu import BUILD_BOX_PATH, NO_GPU_PATH
-from gideon.host.render.owui import FEEDBACK_LIST_ROUTE
+from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
-from gideon.improvement import (
-    demand,
-    omissionruns,
-    proposals,
-    tally,
-    triggers,
-    upstream,
-    watch,
-)
+from gideon.improvement import omissionruns, proposals, tally, triggers
 from gideon.improvement.feedback import FeedbackReading, FeedbackRecord
 from gideon.improvement.sections import (
+    ROW_STATES,
     Context,
     Row,
     RowState,
     Scope,
     Section,
     SectionReport,
+    demand,
+    upstream,
 )
+from gideon.improvement.sections import triggers as triggers_section
 
 ROOT = Path(__file__).resolve().parent.parent
 IMPROVEMENT = ROOT / "gideon" / "improvement"
 # The CLI cases hold the triggers section alone; the feedback cases below bring its read.
-TRIGGERS_ONLY = (watch.TRIGGERS_SECTION,)
+TRIGGERS_ONLY = (triggers_section.TRIGGERS_SECTION,)
 REGISTRY_PATH = ROOT / "config" / "triggers.yaml"
 OMISSION_RUNS_PATH = ROOT / "tests/fixtures/improvement/omission-runs.txt"
 RENDERED = Path("/etc/gideon/rendered")
@@ -376,7 +372,7 @@ class ReportCase(unittest.TestCase):
             },
         }
         verdicts = tuple(
-            watch.evaluate_trigger(
+            triggers_section.evaluate_trigger(
                 trigger,
                 {} if trigger.measure == "unavailable" else figures[trigger.measure],
             )
@@ -636,10 +632,10 @@ triggers:
             IMPROVEMENT / "snapshot.py",
             IMPROVEMENT / "owuisnapshot.py",
             IMPROVEMENT / "packet.py",
-            IMPROVEMENT / "ratings.py",
-            IMPROVEMENT / "trips.py",
-            IMPROVEMENT / "demand.py",
-            IMPROVEMENT / "pairs.py",
+            IMPROVEMENT / "sections/feedback.py",
+            IMPROVEMENT / "sections/guardrail.py",
+            IMPROVEMENT / "sections/demand.py",
+            IMPROVEMENT / "sections/challenger.py",
             IMPROVEMENT / "omissionruns.py",
         }
         self.assertTrue(new_modules.issubset(set(IMPROVEMENT.rglob("*.py"))))
@@ -661,8 +657,10 @@ triggers:
             tuple(section.name for section in proposals.SECTIONS),
             names,
         )
-        self.assertIn("rated", proposals.ROW_STATES)
-        self.assertIn("counted", proposals.ROW_STATES)
+        self.assertEqual(ROW_STATES, get_args(RowState.__value__))
+        self.assertIn("rated", ROW_STATES)
+        self.assertIn("counted", ROW_STATES)
+        self.assertFalse(hasattr(proposals, "ROW_STATES"))
         fixed_now = 2_000_000_000.0
         demand_sql = demand.statement(fixed_now)
         demand_line = json.dumps({
@@ -910,7 +908,7 @@ class RecordCase(unittest.TestCase):
     def test_success_writes_one_audit_row_and_prints_recorded_count(self) -> None:
         host = RecordingHost()
         section = FakeSection(
-            watch.TRIGGERS_SECTION.name,
+            triggers_section.TRIGGERS_SECTION.name,
             "product",
             [],
             SectionReport("fictional figures", (Row("fictional-trigger", "fired", "figure 2 above 1"),)),

@@ -4,19 +4,22 @@ import argparse
 import ast
 import re
 import unittest
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 
 import test_apply
 import test_index_reseed
+from forms_harness import LONG_FORM, PLAIN_COMMAND_PREFIXES
 
 from gideon.cli import build_parser
 from gideon.host import derivedstores, report
 
 ROOT = Path(__file__).resolve().parent.parent
+SOURCE_ROOTS = ("gideon", "tools")
+REPORT_MODULE = "gideon/host/report.py"
 ENTRIES = {
     "gideon/egress/__main__.py": "an egress service source: its refusals print inside its container, where no run was invoked",
     "gideon/egress/settings.py": "an egress service source: its refusals print inside its container, where no run was invoked",
-    "gideon/host/cas.py": "a worker source: its refusals print inside the worker's container, where no run was invoked",
     "gideon/host/gpus.py": "the GPU record's own text names the command that wrote it",
     "gideon/host/grafana.py": "the test alert's summary names the command that sent it",
     "gideon/host/nogpu.py": "the mode marker's own text names the declaring command",
@@ -30,11 +33,28 @@ ENTRIES = {
     "gideon/host/steps/site_dirs.py": "the backup keypair's name is the service account's, not a command",
     "gideon/host/uninstall.py": "the run removes the installed wrapper, so its fixes name the long form from the checkout",
     "gideon/worker/settings.py": "a worker source: its refusals print inside the worker's container, where no run was invoked",
+    "tools/acceptance/rehearsal.py": "the acceptance VM runs this version probe from its own checkout",
+    "tools/mask.py": "the standalone mask imports no product code and directs the operator to a checkout at main",
+    "tools/pinwatch/pr.py": "the instructions are part of a pull request read off the box",
 }
+ROOT_REFUSAL_EXEMPTIONS = {
+    "gideon/host/uninstall.py": "the run removes the installed command and tells the operator to use a checkout",
+}
+_RENDERERS = frozenset({"command", "apply_fix", "root_fix"})
+_APPLY_COMMAND = rf"(?:(?:sudo )?{LONG_FORM.pattern} |gideon )apply"
+_APPLY_SENTENCE = re.compile(rf"\bRun {_APPLY_COMMAND}, then retry(?:\.|$)")
+_LITERAL_APPLY = re.compile(_APPLY_COMMAND)
+_ROOT_WORDING = "as root, for example with sudo"
+_ROOT_PROBLEM = re.compile(
+    r"\b(?:root is required|root privileges are required|must run as root|require root privileges)\b",
+    re.IGNORECASE,
+)
+
+type Sources = Mapping[str, ast.Module]
 
 
-def _literal_strings(tree: ast.AST) -> tuple[str, ...]:
-    docstrings = {
+def _text_nodes(tree: ast.Module) -> Iterator[ast.Constant | ast.JoinedStr]:
+    ignored = {
         id(node.body[0].value)
         for node in ast.walk(tree)
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
@@ -43,26 +63,80 @@ def _literal_strings(tree: ast.AST) -> tuple[str, ...]:
         and isinstance(node.body[0].value, ast.Constant)
         and isinstance(node.body[0].value.value, str)
     }
-    return tuple(
-        node.value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Constant)
-        and isinstance(node.value, str)
-        and id(node) not in docstrings
-    )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            # The literal pieces will be read together as one f-string.
+            ignored.update(id(value) for value in node.values if isinstance(value, ast.Constant))
+            yield node
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in ignored:
+            yield node
+
+
+def _text(node: ast.AST, formatted: Callable[[ast.expr], str] | None = None) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if not isinstance(node, ast.JoinedStr):
+        return ""
+    pieces: list[str] = []
+    for value in node.values:
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            pieces.append(value.value)
+        elif isinstance(value, ast.FormattedValue):
+            pieces.append(formatted(value.value) if formatted is not None else "\0")
+    return "".join(pieces)
+
+
+def _report_imports(tree: ast.Module) -> dict[str, str]:
+    return {
+        name.asname or name.name: name.name
+        for statement in tree.body
+        if isinstance(statement, ast.ImportFrom) and statement.module == "gideon.host.report"
+        for name in statement.names
+        if name.name in _RENDERERS
+    }
+
+
+def _report_call_name(call: ast.Call, imports: Mapping[str, str] | None = None) -> str | None:
+    func = call.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "report":
+        return func.attr
+    if isinstance(func, ast.Name) and imports is not None:
+        return imports.get(func.id)
+    return None
+
+
+def _return_values(nodes: Iterable[ast.AST]) -> Iterator[ast.expr | None]:
+    for node in nodes:
+        if isinstance(node, ast.Return):
+            yield node.value
+        elif isinstance(node, (ast.stmt, ast.ExceptHandler, ast.match_case)) and not isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            yield from _return_values(ast.iter_child_nodes(node))
+
+
+def _forwarding_helpers(tree: ast.Module, returns_fix: Callable[[ast.expr], bool]) -> set[str]:
+    helpers: set[str] = set()
+    for statement in tree.body:
+        if not isinstance(statement, ast.FunctionDef):
+            continue
+        returned = tuple(_return_values(statement.body))
+        if returned and all(value is not None and returns_fix(value) for value in returned):
+            helpers.add(statement.name)
+    return helpers
+
+
+def _calls_helper(node: ast.expr, helpers: set[str]) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in helpers
 
 
 class _ImportTimeCommands(ast.NodeVisitor):
-    def __init__(self) -> None:
+    def __init__(self, imports: Mapping[str, str]) -> None:
+        self.imports = imports
         self.lines: list[int] = []
 
     def visit_Call(self, node: ast.Call) -> None:
-        if (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr == "command"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "report"
-        ):
+        if _report_call_name(node, self.imports) in _RENDERERS:
             self.lines.append(node.lineno)
         self.generic_visit(node)
 
@@ -92,88 +166,338 @@ class _ImportTimeCommands(ast.NodeVisitor):
                 self.visit(expression)
 
 
-class CommandForms(unittest.TestCase):
-    def test_entries_name_no_ticket(self) -> None:
-        findings = {
-            path: reason for path, reason in ENTRIES.items() if "ticket" in reason.lower()
-        }
-        self.assertFalse(
-            findings,
-            "\n".join(f"{path}: {reason}" for path, reason in findings.items()),
+def _literal_command_findings(
+    sources: Sources, entries: Mapping[str, str], bare_form: re.Pattern[str],
+) -> list[str]:
+    found = {
+        path for path, tree in sources.items()
+        if any(LONG_FORM.search(value) or bare_form.search(value)
+               for value in map(_text, _text_nodes(tree)))
+    }
+    return [
+        f"{path}: render the command through the report module or add an entry explaining why the text stands"
+        for path in sorted(found - entries.keys())
+    ] + [
+        f"{path}: delete the entry once the module names no literal command"
+        for path in sorted(entries.keys() - found)
+    ]
+
+
+def _import_time_findings(sources: Sources) -> list[str]:
+    findings: list[str] = []
+    for path, tree in sources.items():
+        visitor = _ImportTimeCommands(_report_imports(tree))
+        visitor.visit(tree)
+        findings.extend(f"{path}:{line}: build the text in a function" for line in visitor.lines)
+    return findings
+
+
+def _apply_sentence_lines(tree: ast.Module) -> Iterator[int]:
+    imports = _report_imports(tree)
+
+    def renders_apply(node: ast.expr) -> bool:
+        if not isinstance(node, ast.Call) or _report_call_name(node, imports) != "command":
+            return False
+        if node.args:
+            return _text(node.args[0]) == "apply"
+        return any(kw.arg == "path" and _text(kw.value) == "apply" for kw in node.keywords)
+
+    helpers = _forwarding_helpers(tree, renders_apply)
+
+    def formatted(node: ast.expr) -> str:
+        if renders_apply(node) or _calls_helper(node, helpers) or _LITERAL_APPLY.fullmatch(_text(node)):
+            return "gideon apply"
+        return "\0"
+
+    for node in _text_nodes(tree):
+        if _APPLY_SENTENCE.search(_text(node, formatted)):
+            yield node.lineno
+
+
+def _apply_sentence_findings(sources: Sources) -> list[str]:
+    return [
+        f"{path}:{line}: render the apply sentence through report.apply_fix"
+        for path, tree in sources.items() if path != REPORT_MODULE
+        for line in _apply_sentence_lines(tree)
+    ]
+
+
+def _root_refusals_without_fix(tree: ast.Module) -> Iterator[int]:
+    imports = _report_imports(tree)
+
+    def renders_root_fix(node: ast.expr) -> bool:
+        return isinstance(node, ast.Call) and _report_call_name(node, imports) == "root_fix"
+
+    helpers = _forwarding_helpers(tree, renders_root_fix)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        arguments = (*node.args, *(kw.value for kw in node.keywords))
+        if any(_ROOT_PROBLEM.search(_text(arg)) for arg in arguments) and not any(
+            renders_root_fix(arg) or _calls_helper(arg, helpers) for arg in arguments
+        ):
+            yield node.lineno
+
+
+def _root_sentence_findings(sources: Sources, exemptions: Mapping[str, str]) -> list[str]:
+    findings: list[str] = []
+    used_exemptions: set[str] = set()
+    for path, tree in sources.items():
+        if path == REPORT_MODULE:
+            continue
+        findings.extend(
+            f"{path}:{node.lineno}: render the root sentence through report.root_fix"
+            for node in _text_nodes(tree) if _ROOT_WORDING in _text(node)
         )
+        if not path.startswith("gideon/"):
+            continue
+        for line in _root_refusals_without_fix(tree):
+            if path in exemptions:
+                used_exemptions.add(path)
+            else:
+                findings.append(f"{path}:{line}: pass report.root_fix to this root refusal")
+    findings.extend(
+        f"{path}: delete the root-refusal exemption once the module uses report.root_fix"
+        for path in sorted(exemptions.keys() - used_exemptions)
+    )
+    return findings
+
+
+def _sudo_false_findings(sources: Sources) -> list[str]:
+    findings: list[str] = []
+    for path, tree in sources.items():
+        if path == REPORT_MODULE:
+            continue
+        imports = _report_imports(tree)
+        findings.extend(
+            f"{path}:{node.lineno}: reserve sudo=False for report.root_fix"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and _report_call_name(node, imports) == "command"
+            and any(kw.arg == "sudo" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                    for kw in node.keywords)
+        )
+    return findings
+
+
+class CommandForms(unittest.TestCase):
+    sources: Sources
+    bare_form: re.Pattern[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sources = {
+            path.relative_to(ROOT).as_posix(): ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for root in SOURCE_ROOTS
+            for path in sorted((ROOT / root).rglob("*.py"))
+        }
+        subparsers = [
+            action for action in build_parser()._actions if isinstance(action, argparse._SubParsersAction)
+        ]
+        assert len(subparsers) == 1
+        words = sorted(subparsers[0].choices, key=len, reverse=True)
+        cls.bare_form = re.compile(r"\bgideon (?:" + "|".join(map(re.escape, words)) + r")\b")
+
+    def test_entries_name_no_ticket(self) -> None:
+        findings = [
+            f"{path}: {reason}"
+            for path, reason in (*ENTRIES.items(), *ROOT_REFUSAL_EXEMPTIONS.items())
+            if "ticket" in reason.lower()
+        ]
+        self.assertFalse(findings, "\n".join(findings))
 
     def test_import_time_check_covers_class_bodies_and_defaults(self) -> None:
-        tree = ast.parse(
+        path = "tools/fictitious.py"
+        source = (
             "fix = report.command('apply')\n"
             "class Example:\n"
-            "    fix = report.command('render')\n"
-            "    def method(self, fix=report.command('install')):\n"
+            "    fix = report.apply_fix()\n"
+            "    def method(self, fix=report.root_fix('install')):\n"
             "        return report.command('upgrade')\n"
             "def deferred():\n"
             "    return report.command('models pull')\n"
             "name = report.command_name('apply')\n"
         )
-        visitor = _ImportTimeCommands()
-        visitor.visit(tree)
-        self.assertEqual(visitor.lines, [1, 3, 4])
+        self.assertEqual(
+            _import_time_findings({path: ast.parse(source)}),
+            [f"{path}:{line}: build the text in a function" for line in (1, 3, 4)],
+        )
+        corrected = ast.parse(
+            "def fix():\n"
+            "    return report.command('apply')\n"
+            "class Example:\n"
+            "    def fix(self):\n"
+            "        return report.apply_fix()\n"
+            "    def method(self):\n"
+            "        return report.root_fix('install')\n"
+        )
+        self.assertEqual(_import_time_findings({path: corrected}), [])
+
+    def test_import_time_check_follows_directly_imported_renderers(self) -> None:
+        path = "tools/fictitious.py"
+        source = ast.parse(
+            "from gideon.host.report import apply_fix, root_fix as fix_for_root\n"
+            "FIX = apply_fix()\n"
+            "ROOT_FIX = fix_for_root('status')\n"
+        )
+        self.assertEqual(
+            _import_time_findings({path: source}),
+            [f"{path}:{line}: build the text in a function" for line in (2, 3)],
+        )
+        corrected = ast.parse(
+            "from gideon.host.report import apply_fix\n"
+            "def fix():\n"
+            "    return apply_fix()\n"
+        )
+        self.assertEqual(_import_time_findings({path: corrected}), [])
+
+    def test_literal_command_check_catches_both_long_spellings_under_tools(self) -> None:
+        path = "tools/fictitious.py"
+        corrected = ast.parse("def fix():\n    return f\"Run {report.command('--version')}.\"")
+        for prefix in ("python3 -m gideon", "python3 -B -m gideon"):
+            with self.subTest(prefix=prefix):
+                source = ast.parse(f"def fix():\n    return 'Run sudo {prefix} --version.'")
+                self.assertEqual(
+                    _literal_command_findings({path: source}, {}, self.bare_form),
+                    [f"{path}: render the command through the report module or add an entry explaining why the text stands"],
+                )
+                self.assertEqual(_literal_command_findings({path: corrected}, {}, self.bare_form), [])
+        self.assertEqual(
+            _literal_command_findings({path: corrected}, {path: "a guest probe"}, self.bare_form),
+            [f"{path}: delete the entry once the module names no literal command"],
+        )
+
+    def test_apply_sentence_check_reads_rendered_values_and_literal_commands(self) -> None:
+        path = "gideon/host/fictitious.py"
+        helper = (
+            "from gideon.host.report import command\n"
+            "def _apply_command():\n"
+            "    return command(path='apply')\n"
+        )
+        for preamble, expression in (
+            ("", 'f"Run {report.command(\'apply\')}, then retry. {detail}"'),
+            (helper, 'f"Run {_apply_command()}, then retry"'),
+            ("", '"Run sudo python3 -m gideon apply, then retry."'),
+            ("", '"Run gideon apply, then retry."'),
+        ):
+            with self.subTest(expression=expression):
+                tree = ast.parse(f"{preamble}def fix():\n    return {expression}\n")
+                line = preamble.count("\n") + 2
+                self.assertEqual(
+                    _apply_sentence_findings({path: tree}),
+                    [f"{path}:{line}: render the apply sentence through report.apply_fix"],
+                )
+                corrected = ast.parse(f"{preamble}def fix():\n    return report.apply_fix()\n")
+                self.assertEqual(_apply_sentence_findings({path: corrected}), [])
+
+        descriptive = ast.parse(
+            '"Run gideon apply, then retry."\n'
+            'fix = f"Run {report.command(\'apply\')}, then retry install."\n'
+            'fix = f"Run {report.command(\'apply\')} to converge, then retry."\n'
+            'fix = f"Run {report.command(\'render\')}, then retry."\n'
+            'fix = f"Run {unrelated()}, then retry."\n'
+        )
+        self.assertEqual(_apply_sentence_findings({path: descriptive}), [])
+
+    def test_root_sentence_check_catches_retired_wording_in_a_private_helper(self) -> None:
+        path = "tools/fictitious.py"
+        old = ast.parse(
+            "def _root_fix():\n"
+            '    return f"Run {report.command(\'status\')} as root, for example with sudo."\n'
+        )
+        self.assertEqual(
+            _root_sentence_findings({path: old}, {}),
+            [f"{path}:2: render the root sentence through report.root_fix"],
+        )
+        corrected = ast.parse(
+            '"""The old wording was as root, for example with sudo."""\n'
+            "def _root_fix():\n"
+            '    return report.root_fix("status")\n'
+        )
+        self.assertEqual(_root_sentence_findings({path: corrected}, {}), [])
+
+    def test_root_refusal_check_requires_the_shared_fix_for_each_problem(self) -> None:
+        path = "gideon/host/fictitious.py"
+        for problem in (
+            "root is required", "root privileges are required",
+            "this command must run as root", "generated secrets require root privileges",
+        ):
+            with self.subTest(problem=problem):
+                prefix = f"def check():\n    return Problem(problem={problem!r}, fix="
+                old = ast.parse(prefix + '"Ask an administrator to run status.")')
+                self.assertEqual(
+                    _root_sentence_findings({path: old}, {}),
+                    [f"{path}:2: pass report.root_fix to this root refusal"],
+                )
+                corrected = ast.parse(prefix + 'report.root_fix("status"))')
+                self.assertEqual(_root_sentence_findings({path: corrected}, {}), [])
+
+        delegated = ast.parse(
+            "def _root_fix(path):\n"
+            "    return report.root_fix(path)\n"
+            "def run():\n"
+            '    return refusal("status", "root is required.", _root_fix("status"))\n'
+        )
+        self.assertEqual(_root_sentence_findings({path: delegated}, {}), [])
+
+    def test_root_refusal_exemption_must_name_a_current_exception(self) -> None:
+        path = "gideon/host/uninstall.py"
+        prefix = 'def run():\n    return refusal("uninstall", "root is required.", '
+        old = ast.parse(prefix + '"Run from the checkout.")')
+        self.assertEqual(_root_sentence_findings({path: old}, ROOT_REFUSAL_EXEMPTIONS), [])
+        corrected = ast.parse(prefix + 'report.root_fix("uninstall"))')
+        self.assertEqual(
+            _root_sentence_findings({path: corrected}, ROOT_REFUSAL_EXEMPTIONS),
+            [f"{path}: delete the root-refusal exemption once the module uses report.root_fix"],
+        )
+        self.assertEqual(_root_sentence_findings({path: corrected}, {}), [])
+
+    def test_sudo_false_check_reserves_the_argument_for_report(self) -> None:
+        path = "tools/fictitious.py"
+        old = ast.parse('def fix():\n    return report.command("status", sudo=False)\n')
+        self.assertEqual(
+            _sudo_false_findings({path: old}),
+            [f"{path}:2: reserve sudo=False for report.root_fix"],
+        )
+        self.assertEqual(_sudo_false_findings({REPORT_MODULE: old}), [])
+        corrected = ast.parse('def fix():\n    return report.root_fix("status")\n')
+        self.assertEqual(_sudo_false_findings({path: corrected}), [])
 
     def test_literal_command_modules_have_current_entries(self) -> None:
-        subparsers = [
-            action
-            for action in build_parser()._actions
-            if isinstance(action, argparse._SubParsersAction)
-        ]
-        self.assertEqual(len(subparsers), 1)
-        words = sorted(subparsers[0].choices, key=len, reverse=True)
-        long_form = re.compile(r"\bpython(?:3)? -m gideon\b")
-        bare_form = re.compile(r"\bgideon (?:" + "|".join(map(re.escape, words)) + r")\b")
-
-        found: set[str] = set()
-        for path in sorted((ROOT / "gideon").rglob("*.py")):
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            if any(
-                long_form.search(value) or bare_form.search(value)
-                for value in _literal_strings(tree)
-            ):
-                found.add(path.relative_to(ROOT).as_posix())
-
-        missing = found - ENTRIES.keys()
-        stale = ENTRIES.keys() - found
-        findings = [
-            f"{path}: render the command through the report module or add an entry explaining why the text stands"
-            for path in sorted(missing)
-        ]
-        findings.extend(
-            f"{path}: delete the entry once the module names no literal command"
-            for path in sorted(stale)
-        )
+        findings = _literal_command_findings(self.sources, ENTRIES, self.bare_form)
         self.assertFalse(findings, "\n".join(findings))
 
     def test_command_renderer_is_not_called_at_import(self) -> None:
-        findings: list[str] = []
-        for path in sorted((ROOT / "gideon").rglob("*.py")):
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            visitor = _ImportTimeCommands()
-            visitor.visit(tree)
-            findings.extend(
-                f"{path.relative_to(ROOT).as_posix()}:{line}: build the text in a function"
-                for line in visitor.lines
-            )
+        findings = _import_time_findings(self.sources)
+        self.assertFalse(findings, "\n".join(findings))
+
+    def test_apply_sentence_uses_report(self) -> None:
+        findings = _apply_sentence_findings(self.sources)
+        self.assertFalse(findings, "\n".join(findings))
+
+    def test_root_sentence_and_refusals_use_report(self) -> None:
+        findings = _root_sentence_findings(self.sources, ROOT_REFUSAL_EXEMPTIONS)
+        self.assertFalse(findings, "\n".join(findings))
+
+    def test_sudo_false_is_reserved_for_report(self) -> None:
+        findings = _sudo_false_findings(self.sources)
         self.assertFalse(findings, "\n".join(findings))
 
 
 class ReseedCommandForms(test_index_reseed.ReseedTestCase):
     def test_root_refusal_names_the_requested_reseed_form(self) -> None:
         self.host.euid = 42
-        for installed, prefix in ((False, "sudo python3 -m gideon"), (True, "gideon")):
+        for installed, prefix in PLAIN_COMMAND_PREFIXES.items():
             report.set_installed_form(installed)
             for rollback, suffix in ((False, ""), (True, " --rollback")):
                 with self.subTest(installed=installed, rollback=rollback):
                     code, out, err = self.run_reseed(rollback=rollback)
 
                     self.assertEqual((code, out), (2, ""))
-                    self.assertIn("root privileges are required.", err)
-                    self.assertTrue(err.rstrip().endswith(f"Fix: Run {prefix} index reseed{suffix}."), err)
+                    self.assertEqual(
+                        err,
+                        "gideon index reseed: root privileges are required. "
+                        f"Fix: Run {prefix} index reseed{suffix} as root, for example with sudo.\n",
+                    )
 
     def test_reseed_refusals_and_next_lines_follow_the_run_form(self) -> None:
         for installed, prefix in ((False, "sudo python3 -m gideon"), (True, "gideon")):

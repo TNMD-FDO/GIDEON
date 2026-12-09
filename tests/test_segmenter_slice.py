@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import NamedTuple, cast
 from unittest.mock import patch
 
+from forms_harness import COMMAND_PREFIXES
 from test_evaluation_run import (
     ROOT,
     EvalHost,
@@ -39,7 +40,7 @@ from gideon.evaluation.segmenter_slice import (
     run_segmenter,
     slice_gate,
 )
-from gideon.host import cas
+from gideon.host import cas, report
 from gideon.host.render.worker import PIPELINE_VERSION, SECTION_TYPES
 from gideon.host.sysio import Host, PathLike
 
@@ -664,6 +665,7 @@ class Command(unittest.TestCase):
     def test_temporary_set_clean_mislabel_stale_and_ci(self) -> None:
         from gideon.evaluation import segmenter_labels
 
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
         with tempfile.TemporaryDirectory() as directory:
             checkout = _reference_checkout(directory)
             root = Path(directory) / "eval-v9"
@@ -702,6 +704,42 @@ class Command(unittest.TestCase):
                     self.assertNotIn(TEXT, stdout)
                     if state != "clean":
                         self.assertIn("segmenter-001", stdout)
+
+            object_failures: tuple[tuple[str, dict[str, bytes], str], ...] = (
+                (
+                    "missing", {},
+                    "Write the object's bytes again from their source, or run "
+                    "{prefix} restore --from staging --set <label> "
+                    "to return the whole system to a backup set that holds it.",
+                ),
+                (
+                    "corrupt", {TEXT_HASH: b"corrupt"},
+                    "Move the object's path aside, then write its bytes again from their source or run "
+                    "{prefix} restore --from staging --set <label> "
+                    "to return the whole system to a backup set that holds it.",
+                ),
+            )
+            for installed, prefix in COMMAND_PREFIXES.items():
+                for state, originals, fix in object_failures:
+                    with self.subTest(installed=installed, state=state), patch.dict(os.environ):
+                        if installed:
+                            os.environ[report.GIDEON_INSTALLED_COMMAND] = "/fictitious/gideon"
+                        else:
+                            os.environ.pop(report.GIDEON_INSTALLED_COMMAND, None)
+                        host = SegmenterHost()
+                        host.originals = originals.copy()
+                        code, stdout, stderr = _invoke(
+                            ["eval", "run", "--slice", "segmenter-300", "--set", str(root)],
+                            **_run_kwargs(host, checkout=checkout),
+                        )
+                        self.assertEqual((code, stderr), (1, ""), stdout)
+                        self.assertIn("original-missing: review the named case ids", stdout.splitlines())
+                        self.assertEqual(
+                            [line for line in stdout.splitlines() if line.startswith("Fix:")],
+                            [f"Fix: {fix.format(prefix=prefix)}"],
+                        )
+                        self.assertNotIn(TEXT, stdout)
+
             host = SegmenterHost()
             with patch("gideon.evaluation.command.stacks.secrets.select_directory"):
                 code, stdout, stderr = _invoke(

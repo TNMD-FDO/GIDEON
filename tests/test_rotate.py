@@ -1384,7 +1384,12 @@ class RefusalClasses(RealStack):
                     ApplyHost(healthy_commands(), base_files(), euid=1000), "engine_api_key"
                 )
                 self.assertEqual((code, out), (1, ""))
-                self.assertIn(f"Fix: Run {prefix} secrets rotate engine_api_key.", err)
+                root_prefix = "gideon" if installed else "python3 -m gideon"
+                self.assertEqual(
+                    err,
+                    "gideon secrets rotate: root is required. "
+                    f"Fix: Run {root_prefix} secrets rotate engine_api_key as root, for example with sudo.\n",
+                )
 
                 for name, command in (
                     ("tls_key", "tls reload"),

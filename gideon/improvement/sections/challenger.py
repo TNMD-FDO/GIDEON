@@ -12,13 +12,14 @@ from uuid import UUID
 
 from gideon.evaluation import challenger, decision
 from gideon.host.report import Problem
-from gideon.improvement.ratings import TIME_FORMAT
 from gideon.improvement.sections import (
+    TIME_FORMAT,
     Context,
     Row,
     RowState,
     Scope,
     SectionReport,
+    parse_lines,
     read_fix,
 )
 
@@ -209,118 +210,106 @@ def _valid_time(value: str) -> bool:
     return parsed.tzinfo is not None and parsed.strftime(TIME_FORMAT) == value
 
 
+def _read_pair(line: str) -> PairRow | None:
+    columns = line.split("|")
+    if len(columns) != 12:
+        return None
+    (
+        release_id,
+        start,
+        kind,
+        product_version,
+        set_version,
+        set_digest,
+        repeats_text,
+        release_partial,
+        release_value,
+        partner_id,
+        partner_partial,
+        partner_value,
+    ) = columns
+    repeats = _decimal(repeats_text, minimum=1)
+    partner_present = bool(partner_id)
+    if (
+        not _uuid(release_id)
+        or not _valid_time(start)
+        or kind not in _KINDS
+        or _VERSION_PATTERN.fullmatch(product_version) is None
+        or _VERSION_PATTERN.fullmatch(set_version) is None
+        or _DIGEST_PATTERN.fullmatch(set_digest) is None
+        or repeats is None
+        or release_partial not in ("t", "f")
+        or _ID_PATTERN.fullmatch(release_value) is None
+        or (partner_present and not _uuid(partner_id))
+        or (partner_present and partner_partial not in ("t", "f"))
+        or (partner_present and _ID_PATTERN.fullmatch(partner_value) is None)
+        or (not partner_present and (partner_partial or partner_value))
+    ):
+        return None
+    return PairRow(
+        release_id,
+        start,
+        kind,
+        product_version,
+        set_version,
+        set_digest,
+        repeats,
+        release_partial == "t",
+        release_value,
+        partner_id or None,
+        partner_partial == "t" if partner_present else None,
+        partner_value or None,
+    )
+
+
 def parse_pairs(lines: tuple[str, ...]) -> tuple[PairRow, ...] | Problem:
     """Accept only content-free pair columns; count unreadable rows without quoting."""
 
-    parsed: list[PairRow] = []
-    unreadable = 0
-    for line in lines:
-        columns = line.split("|")
-        if len(columns) != 12:
-            unreadable += 1
-            continue
-        (
-            release_id,
-            start,
-            kind,
-            product_version,
-            set_version,
-            set_digest,
-            repeats_text,
-            release_partial,
-            release_value,
-            partner_id,
-            partner_partial,
-            partner_value,
-        ) = columns
-        repeats = _decimal(repeats_text, minimum=1)
-        partner_present = bool(partner_id)
-        if (
-            not _uuid(release_id)
-            or not _valid_time(start)
-            or kind not in _KINDS
-            or _VERSION_PATTERN.fullmatch(product_version) is None
-            or _VERSION_PATTERN.fullmatch(set_version) is None
-            or _DIGEST_PATTERN.fullmatch(set_digest) is None
-            or repeats is None
-            or release_partial not in ("t", "f")
-            or _ID_PATTERN.fullmatch(release_value) is None
-            or (partner_present and not _uuid(partner_id))
-            or (partner_present and partner_partial not in ("t", "f"))
-            or (partner_present and _ID_PATTERN.fullmatch(partner_value) is None)
-            or (not partner_present and (partner_partial or partner_value))
-        ):
-            unreadable += 1
-            continue
-        parsed.append(
-            PairRow(
-                release_id,
-                start,
-                kind,
-                product_version,
-                set_version,
-                set_digest,
-                repeats,
-                release_partial == "t",
-                release_value,
-                partner_id or None,
-                partner_partial == "t" if partner_present else None,
-                partner_value or None,
-            )
-        )
-    if unreadable:
-        return Problem(PARSE_PAIRS_PROBLEM.format(count=unreadable), read_fix())
-    return tuple(parsed)
+    return parse_lines(lines, _read_pair, PARSE_PAIRS_PROBLEM)
+
+
+def _read_result(line: str) -> ResultRow | None:
+    columns = line.split("|")
+    if len(columns) != 7:
+        return None
+    (
+        run_id,
+        case_id,
+        repeat_text,
+        in_band_text,
+        failed_text,
+        prompt_text,
+        completion_text,
+    ) = columns
+    repeat = _decimal(repeat_text, minimum=1)
+    prompt = _decimal(prompt_text) if prompt_text else None
+    completion = _decimal(completion_text) if completion_text else None
+    if (
+        not _uuid(run_id)
+        or _ID_PATTERN.fullmatch(case_id) is None
+        or repeat is None
+        or in_band_text not in ("true", "false", "")
+        or failed_text not in ("t", "f")
+        or (failed_text == "t") != (in_band_text == "")
+        or (bool(prompt_text) and prompt is None)
+        or (bool(completion_text) and completion is None)
+    ):
+        return None
+    return ResultRow(
+        run_id,
+        case_id,
+        repeat,
+        None if not in_band_text else in_band_text == "true",
+        failed_text == "t",
+        prompt,
+        completion,
+    )
 
 
 def parse_results(lines: tuple[str, ...]) -> tuple[ResultRow, ...] | Problem:
     """Accept figures and token counts, with undefined failed gradings distinct."""
 
-    parsed: list[ResultRow] = []
-    unreadable = 0
-    for line in lines:
-        columns = line.split("|")
-        if len(columns) != 7:
-            unreadable += 1
-            continue
-        (
-            run_id,
-            case_id,
-            repeat_text,
-            in_band_text,
-            failed_text,
-            prompt_text,
-            completion_text,
-        ) = columns
-        repeat = _decimal(repeat_text, minimum=1)
-        prompt = _decimal(prompt_text) if prompt_text else None
-        completion = _decimal(completion_text) if completion_text else None
-        if (
-            not _uuid(run_id)
-            or _ID_PATTERN.fullmatch(case_id) is None
-            or repeat is None
-            or in_band_text not in ("true", "false", "")
-            or failed_text not in ("t", "f")
-            or (failed_text == "t") != (in_band_text == "")
-            or (bool(prompt_text) and prompt is None)
-            or (bool(completion_text) and completion is None)
-        ):
-            unreadable += 1
-            continue
-        parsed.append(
-            ResultRow(
-                run_id,
-                case_id,
-                repeat,
-                None if not in_band_text else in_band_text == "true",
-                failed_text == "t",
-                prompt,
-                completion,
-            )
-        )
-    if unreadable:
-        return Problem(PARSE_RESULTS_PROBLEM.format(count=unreadable), read_fix())
-    return tuple(parsed)
+    return parse_lines(lines, _read_result, PARSE_RESULTS_PROBLEM)
 
 
 def select_pairs(pairs: tuple[PairRow, ...]) -> Selection:

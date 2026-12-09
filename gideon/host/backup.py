@@ -80,11 +80,11 @@ _RSYNC_STAT_PATTERN = re.compile(
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('backup run')} as root, then retry."
+    return report.root_fix("backup run")
 
 
 def _apply_fix() -> str:
-    return f"Run {report.command('apply')}, then retry."
+    return report.apply_fix()
 
 
 def _tools_fix() -> str:
@@ -104,11 +104,11 @@ def _account_fix() -> str:
 
 
 def _stage_fix() -> str:
-    return f"Run {report.command('apply')}, then retry."
+    return report.apply_fix()
 
 
 def _push_root_fix() -> str:
-    return f"Run {report.command('backup push')} as root, then retry."
+    return report.root_fix("backup push")
 
 
 def _push_set_fix() -> str:
@@ -1020,7 +1020,7 @@ def run_backup_run(
         )
     started_tick = clock()
     now_was_supplied = now is not None
-    outcome = backuplock.take(io, command="backup run", now=started)
+    outcome = backuplock.take(io, command=report.command_name("backup run"), now=started)
     if outcome.problem is not None:
         return _refuse(
             outcome.problem.problem,
@@ -2042,7 +2042,7 @@ def run_backup_push(
         )
     started_monotonic = clock()
     now_was_supplied = now is not None
-    outcome = backuplock.take(io, command="backup push", now=started)
+    outcome = backuplock.take(io, command=report.command_name("backup push"), now=started)
     if outcome.problem is not None:
         return _refuse(
             outcome.problem.problem,

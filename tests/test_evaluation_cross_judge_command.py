@@ -289,7 +289,8 @@ class CrossJudgeCommand(unittest.TestCase):
         another_checkout = self.path.parent / "fictional-other-checkout"
         self.host.files[str(another_checkout / ".git")] = "fictional marker"
         for euid, path, detail, fix in (
-            (123, self.path, "root privileges are required", "as root"),
+            (123, self.path, "root privileges are required",
+             "Run python3 -m gideon eval cross-judge as root, for example with sudo."),
             (0, Path("fictional-relative.jsonl"), "the kept path must be absolute", "Name an absolute kept file"),
             (0, Path(backupset.STAGING) / self.path.name, "the kept path is inside a backup root", "outside backup roots"),
             (0, alias, "the kept path is inside a backup root", "outside backup roots"),
@@ -297,7 +298,10 @@ class CrossJudgeCommand(unittest.TestCase):
         ):
             with self.subTest(path=path), patch.object(kept_answers, "read", wraps=kept_answers.read) as read:
                 self.host.euid = euid
-                self.assert_stage_refusal(self._rehearse(path=path), "kept", detail, fix)
+                result = self._rehearse(path=path)
+                self.assert_stage_refusal(result, "kept", detail, fix)
+                if euid != 0:
+                    self.assertIn(f"kept: refuse — {detail} Fix: {fix}", result[1].splitlines())
                 read.assert_not_called()
         self.assertEqual(self.host.calls, [])
 

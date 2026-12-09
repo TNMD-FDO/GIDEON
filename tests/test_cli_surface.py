@@ -28,7 +28,7 @@ from gideon.host.steps import STEPS
 TOP_LEVEL = [
     "host", "render", "apply", "preflight", "install", "upgrade", "uninstall", "tls",
     "users", "secrets", "engine", "worker", "models", "corpus", "index", "registry", "eval", "proposals", "status",
-    "backup", "archive", "restore", "audit", "tables", "retention", "window", "announcements", "alerts",
+    "logs", "backup", "archive", "restore", "audit", "tables", "retention", "window", "announcements", "alerts",
 ]
 
 # Each stub with the phrase its help and refusal must carry: the slice it
@@ -99,6 +99,19 @@ class Start(unittest.TestCase):
 
 
 class Help(unittest.TestCase):
+    def test_logs_help_names_its_flags_root_requirement_and_grep_rule(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            main(["logs", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        text = collapsed(out.getvalue())
+        for phrase in (
+            "<name> [<name> ...]", "--since <time>", "--follow", "--grep <pattern>",
+            "--stack {ci,drill}", "Needs root and writes nothing.",
+            "case-insensitive when the pattern is all lowercase",
+        ):
+            self.assertIn(phrase, text)
+
     def test_announcements_group_lists_sync(self) -> None:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:

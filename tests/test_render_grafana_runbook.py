@@ -14,6 +14,7 @@ from gideon.host.render import RenderInputs
 from gideon.host.render.api import API_METRICS_JOB_NAME
 from gideon.host.render.compose import service_blocks
 from gideon.host.render.grafana import (
+    AUDIT_UNCONFIRMED_WINDOW_MINUTES,
     INCIDENT_REPEAT,
     INCIDENT_WINDOW_DAYS,
     TURN_SLO_MEASURES,
@@ -25,7 +26,7 @@ from gideon.host.render.grafana import (
 from gideon.host.render.prometheus import PrometheusConfigArtifact
 from gideon.host.render.searxng import search_enabled
 from gideon.host.render.systemd import PROPOSALS_TALLY_CALENDAR
-from gideon.turn import caller
+from gideon.turn import caller, denial, measures
 
 OBSERVABILITY_RUNBOOK = ROOT / "docs/runbooks/observability.md"
 TILE_TABLE_HEADING = "### The tiles on *Services and probes*"
@@ -560,6 +561,25 @@ class RuleTable(unittest.TestCase):
         self.assertIn(f"within the last {INCIDENT_WINDOW_DAYS} days", fires_when)
         repeat_days = INCIDENT_REPEAT.removesuffix("d")
         self.assertIn(f"every {repeat_days} days while it lasts", fires_when)
+
+    def test_unconfirmed_audit_row_matches_window_kinds_and_outcomes(self) -> None:
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
+        titles = {rule["uid"]: rule["title"] for group in groups for rule in group["rules"]}
+        audit_title = titles["gideon-audit-row-unconfirmed"]
+        incident_title = titles["gideon-conflicts-wall-incident"]
+        text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
+        rows, findings = markdown_table(text, SECTION_FOUR_HEADING)
+        self.assertEqual(findings, ())
+        _, fires_when, action = next(row.cells for row in rows if row.cells[0] == f"`{audit_title}`")
+        self.assertIn(f"in the last {AUDIT_UNCONFIRMED_WINDOW_MINUTES} minutes", fires_when)
+        pairs = measures.AUDIT_UNCONFIRMED_PAIRS
+        for kind in sorted({kind for kind, _ in pairs}):
+            with self.subTest(kind=kind):
+                self.assertIn(f"`{kind}`", fires_when)
+        for outcome in sorted({outcome for _, outcome in pairs}):
+            with self.subTest(outcome=outcome):
+                self.assertIn(f"`{outcome}`", action)
+        self.assertIn(f"A kept `{denial.DENIAL_KIND}` row is the one `{incident_title}` pages on.", action)
 
     def test_upstream_watch_notice_row_names_the_build_box_and_maintaining_office(self) -> None:
         text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")

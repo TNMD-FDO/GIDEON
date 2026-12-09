@@ -107,11 +107,11 @@ class DrillHost(ReadBytesHost, LockingHost, Protocol):
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('backup drill')} as root, then retry."
+    return report.root_fix("backup drill")
 
 
 def _apply_fix() -> str:
-    return f"Run {report.command('apply')}, then retry."
+    return report.apply_fix()
 
 
 def _tools_fix() -> str:
@@ -931,7 +931,7 @@ def _claim_engine(
         sleep(seconds)
 
     return backuplock.claim(
-        io, command=report.command("backup drill", sudo=False), now=now, lock=backuplock.ENGINE_LOCK,
+        io, command=report.command_name("backup drill"), now=now, lock=backuplock.ENGINE_LOCK,
         wait_seconds=DRILL_ENGINE_WAIT_SECONDS, poll_seconds=_ENGINE_POLL_SECONDS, sleep=poll,
     )
 

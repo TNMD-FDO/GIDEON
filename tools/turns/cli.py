@@ -23,7 +23,7 @@ from gideon.evaluation.turns.run import (
     new_sentinel,
     run,
 )
-from gideon.host import backuplock, models, nogpu, owui, site
+from gideon.host import backuplock, models, nogpu, owui, report, site
 from gideon.host.engine import CONCURRENT_SESSIONS_CEILING
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK, STACKS
 from gideon.host.render.owui import GENERAL_MODEL_ID, LEGAL_PIPE_ID
@@ -93,9 +93,6 @@ _DIRECT_SOURCES_FIX: Final[str] = (
 _GPU_MODE_FIX: Final[str] = (
     f"Remove {nogpu.NO_GPU_PATH} on a GPU host, then retry."
 )
-_RENDERED_FIX: Final[str] = (
-    "Run sudo python3 -m gideon render, then retry."
-)
 _CI_RENDERED_FIX: Final[str] = (
     "Run sudo python3 -m tools.cistack up, then retry."
 )
@@ -114,6 +111,10 @@ TEST_ACCOUNT: Final[str] = "gideon-test-user"
 type PageFactory = Callable[
     [str, chromium.RequestLog], tuple[browser.Page, Callable[[], None], str]
 ]
+
+
+def _rendered_fix() -> str:
+    return f"Run {report.command('render')}, then retry."
 
 
 def _positive(value: str, name: str = "repeat") -> int:
@@ -322,7 +323,7 @@ def main(
     # served name and General's instruction.
     direct_mode = options.service or options.unfiltered
     rendered_dir = stack_paths.turns_dir
-    rendered_fix = _CI_RENDERED_FIX if stack_paths.name == CI_STACK else _RENDERED_FIX
+    rendered_fix = _CI_RENDERED_FIX if stack_paths.name == CI_STACK else _rendered_fix()
     if options.unfiltered:
         refused_flag = _unfiltered_refusal(options, output)
         if refused_flag is not None:

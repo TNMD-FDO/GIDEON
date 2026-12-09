@@ -385,8 +385,12 @@ class ArchiveTests(unittest.TestCase):
                     self.assert_no_copy(host)
                     self.assertEqual(host.locks, {})
                     if name == "root":
-                        form = "gideon" if installed else "sudo python3 -m gideon"
-                        self.assertIn(f"Run {form} archive push as root, then retry.", err)
+                        form = "gideon" if installed else "python3 -m gideon"
+                        self.assertEqual(
+                            err,
+                            "preconditions: refuse — root privileges are required "
+                            f"Fix: Run {form} archive push as root, for example with sudo.\n",
+                        )
                         self.assertEqual(host.claims, [])
                     else:
                         self.assertEqual(host.releases, [backuplock.ARCHIVE_LOCK.path])

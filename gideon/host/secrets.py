@@ -541,7 +541,7 @@ def ensure_generated(host: Host, *, skip: Collection[str] = ()) -> EnsureResult:
     if host.geteuid() != 0:
         return EnsureResult(
             problem="generated secrets require root privileges.",
-            fix=f"Run `{_apply_command()}` as root, then retry.",
+            fix=report.root_fix("apply"),
         )
     if not host.exists(SECRETS_DIR):
         return EnsureResult(

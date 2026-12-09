@@ -14,6 +14,7 @@ from gideon.host import (
     drill,
     engine,
     install,
+    logs,
     preflight,
     provision,
     registry,
@@ -94,6 +95,10 @@ def run_audit_query(args: argparse.Namespace) -> int:
 
 def run_tables_read(args: argparse.Namespace) -> int:
     return _guarded("tables read", tablesread.run_tables_read, args)
+
+
+def run_logs(args: argparse.Namespace) -> int:
+    return _guarded("logs", logs.run_logs, args)
 
 
 def run_window_set(args: argparse.Namespace) -> int:

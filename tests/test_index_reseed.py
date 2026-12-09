@@ -598,8 +598,11 @@ class ForwardReseed(ReseedTestCase):
         self.host.euid = 42
         code, out, err = self.run_reseed()
         self.assertEqual((code, out), (2, ""))
-        self.assertIn("root privileges are required", err)
-        self.assertIn(report.command("index reseed"), err)
+        self.assertEqual(
+            err,
+            "gideon index reseed: root privileges are required. "
+            "Fix: Run python3 -m gideon index reseed as root, for example with sudo.\n",
+        )
         self.assertEqual((self.host.reads, self.host.calls, self.host.lock_attempts), ([], [], []))
 
     def test_missing_and_invalid_site_files_refuse_before_locks(self) -> None:
@@ -1116,7 +1119,11 @@ class RollbackReseed(ReseedTestCase):
         self.host.euid = 42
         code, out, err = self.run_reseed(rollback=True)
         self.assertEqual((code, out), (2, ""))
-        self.assertIn(report.command("index reseed --rollback"), err)
+        self.assertEqual(
+            err,
+            "gideon index reseed: root privileges are required. "
+            "Fix: Run python3 -m gideon index reseed --rollback as root, for example with sudo.\n",
+        )
         self.assertEqual(self.host.reads, [])
 
         for unavailable in ("site", "corpus", "backup", "engine", "job", "service"):

@@ -41,11 +41,11 @@ HANDSHAKE_FAILED: Final = "HTTPS ingress handshake failed"
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('tls reload', sudo=False)} as root, for example with sudo."
+    return report.root_fix("tls reload")
 
 
 def _apply_fix() -> str:
-    return f"Run {report.command('apply')} first, then re-run tls reload."
+    return report.apply_fix()
 
 
 @dataclass(frozen=True, slots=True)

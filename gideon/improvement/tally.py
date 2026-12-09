@@ -9,7 +9,7 @@ from gideon.evaluation.command import git_argv
 from gideon.host import audit
 from gideon.host.sysio import Host, PathLike
 from gideon.improvement.sections import SectionReport
-from gideon.improvement.watch import TRIGGERS_SECTION
+from gideon.improvement.sections.triggers import TRIGGERS_SECTION
 
 if TYPE_CHECKING:
     from gideon.improvement.proposals import WalkResult

@@ -337,7 +337,7 @@ def _preconditions(
     if host.geteuid() != 0:
         return StageResult(
             "preconditions", False, "root privileges are required",
-            f"Run {report.command(invocation)}, then retry.",
+            report.root_fix(invocation),
         ), None, None, None, None
     claim = backuplock.claim(
         host, command=report.command_name("corpus cut"), now=clock(),

@@ -16,7 +16,7 @@ _RENDER_INPUTS_FIX: Final[str] = "Correct the checkout's render inputs, then ret
 
 
 def _password_fix() -> str:
-    return f"Run {report.command('apply')}, then retry."
+    return report.apply_fix()
 
 
 @dataclass(frozen=True, slots=True)

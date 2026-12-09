@@ -634,10 +634,10 @@ class Command(unittest.TestCase):
             ranked_path, _ = _ranked_file(directory, {1: (1,)})
             set_root = checkout / SET_ROOT
             cases = (
-                ((), EvalHost(effective_uid=1), "root privileges are required", retry, ", then retry."),
+                ((), EvalHost(effective_uid=1), "root privileges are required", retry, " as root, for example with sudo."),
                 (
                     ("--set", str(set_root)), EvalHost(effective_uid=1), "root privileges are required",
-                    "eval run --slice judgments --set <dir> --ranked <file>", ", then retry.",
+                    "eval run --slice judgments --set <dir> --ranked <file>", " as root, for example with sudo.",
                 ),
                 (sibling, EvalHost(), "models lock is missing", sibling_retry, " again."),
                 (
@@ -663,7 +663,10 @@ class Command(unittest.TestCase):
                     refusal = _summary_line(stdout, "preconditions: refuse")
                     detail, _, fix = refusal.partition(" Fix: ")
                     self.assertIn(problem, detail)
-                    self.assertTrue(fix.endswith(report.command(retry_path) + ending), refusal)
+                    if problem == "root privileges are required":
+                        self.assertEqual(fix, f"Run python3 -m gideon {retry_path}{ending}")
+                    else:
+                        self.assertTrue(fix.endswith(report.command(retry_path) + ending), refusal)
                     self.assertNotIn(str(ranked_path), fix)
                     self.assertNotIn(str(set_root), fix)
                     self.assertLess(stdout.index("ranked: ok"), stdout.index(refusal))
@@ -708,10 +711,11 @@ class Command(unittest.TestCase):
                 ),
             )
         self.assertEqual((code, stderr), (1, ""), stdout)
-        retry = report.command("eval run --slice judgments --ranked <file> --assessed <file>")
-        self.assertEqual(_summary_line(stdout, "preconditions: refuse"), (
-            f"preconditions: refuse — root privileges are required Fix: Run {retry}, then retry."
-        ))
+        self.assertEqual(
+            _summary_line(stdout, "preconditions: refuse"),
+            "preconditions: refuse — root privileges are required Fix: Run python3 -m gideon "
+            "eval run --slice judgments --ranked <file> --assessed <file> as root, for example with sudo.",
+        )
         self.assertNotIn(str(assessed_path), stdout + stderr)
 
     def test_set_argument_skips_recording(self) -> None:

@@ -254,7 +254,11 @@ class InstallTests(unittest.TestCase):
                 code, out, err, _, _ = self.run_install(FakeHost(euid=1000))
                 self.assertEqual(code, 1)
                 self.assertEqual(out, "")
-                self.assertIn(f"Fix: Run {prefix} install, then retry.", err)
+                root_prefix = "gideon" if installed else "python3 -m gideon"
+                self.assertEqual(
+                    err,
+                    f"gideon install: root is required. Fix: Run {root_prefix} install as root, for example with sudo.\n",
+                )
                 if installed:
                     self.assertNotIn("python3 -m gideon", err)
 
@@ -572,7 +576,7 @@ class InstallTests(unittest.TestCase):
 
     def test_root_and_site_refusals_run_nothing(self) -> None:
         cases = (
-            (FakeHost(euid=1000), "gideon install: root is required. Fix: Run sudo python3 -m gideon install, then retry."),
+            (FakeHost(euid=1000), "gideon install: root is required. Fix: Run python3 -m gideon install as root, for example with sudo."),
             (FakeHost(site=False), "Fix: Correct /etc/gideon/site.yaml, then retry install."),
         )
         for host, expected in cases:

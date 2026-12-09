@@ -7,19 +7,23 @@ waiting block pass these rows by.
 
 from collections import Counter
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Final
 
 from gideon.host.report import Problem
 from gideon.improvement.feedback import DOWN_REASONS, NO_REASON, FeedbackReading
-from gideon.improvement.sections import Context, Row, RowState, Scope, SectionReport
+from gideon.improvement.sections import (
+    FEEDBACK_WINDOW_DAYS,
+    RATED_STATE,
+    Context,
+    Row,
+    Scope,
+    SectionReport,
+    utc_time,
+    window_cutoff,
+)
 
-FEEDBACK_WINDOW_DAYS: Final[int] = 30
-RATED_STATE: Final[RowState] = "rated"
 HEADER_DETAIL: Final[str] = "{ratings} ratings in the last {days} days, {listed} listed"
 ROW_DETAIL: Final[str] = "up {up}, down {down}{reasons}, newest {newest}"
-_SECONDS_PER_DAY: Final[int] = 24 * 60 * 60
-TIME_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%SZ"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +43,7 @@ class ModelRatings:
 def summarise(reading: FeedbackReading, now: float) -> dict[str, ModelRatings]:
     """Count the window's ratings by model id, in id order."""
 
-    cutoff = now - FEEDBACK_WINDOW_DAYS * _SECONDS_PER_DAY
+    cutoff = window_cutoff(now)
     ups: Counter[str] = Counter()
     newest: dict[str, int] = {}
     downs: dict[str, Counter[str]] = {}
@@ -67,7 +71,7 @@ def summarise(reading: FeedbackReading, now: float) -> dict[str, ModelRatings]:
 
 
 @dataclass(frozen=True, slots=True)
-class RatingsSection:
+class FeedbackSection:
     """Report the ratings the frontend lists, one row per rated model."""
 
     name: str = "feedback"
@@ -99,7 +103,7 @@ class RatingsSection:
                     up=summary.up,
                     down=summary.down,
                     reasons=_reasons_detail(summary),
-                    newest=datetime.fromtimestamp(summary.newest, UTC).strftime(TIME_FORMAT),
+                    newest=utc_time(summary.newest),
                 ),
             )
             for model_id, summary in summaries.items()
@@ -113,4 +117,4 @@ def _reasons_detail(summary: ModelRatings) -> str:
     return " [" + ", ".join(f"{reason} {count}" for reason, count in summary.down_by_reason) + "]"
 
 
-FEEDBACK_SECTION: Final[RatingsSection] = RatingsSection()
+FEEDBACK_SECTION: Final[FeedbackSection] = FeedbackSection()

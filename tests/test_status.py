@@ -13,30 +13,37 @@ import unittest
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from itertools import product
 from pathlib import Path
 from typing import Any, NoReturn, cast
 from unittest.mock import patch
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from test_grafana import canned_grafana_connection
 from test_improvement_upstream import watch_state_row
 
 import gideon
 from gideon import cli
-from gideon.host import backupset, grafana, nogpu, owui, report, secrets, stack
+from gideon.host import backupset, grafana, nogpu, owui, report, secrets, site, stack
 from gideon.host.checks.capacity import DATA_DF_ARGV
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
+from gideon.host.render.worker import METRICS_ROLE
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike, RealHost
-from gideon.improvement import demand, feedback, ratings, trips, upstream
+from gideon.improvement import feedback
 from gideon.improvement.sections import (
     Context,
     Row,
     Scope,
     Section,
     SectionReport,
+    demand,
     read_fix,
+    upstream,
 )
+from gideon.improvement.sections.feedback import FEEDBACK_SECTION
+from gideon.improvement.sections.guardrail import GUARDRAIL_SECTION
 from gideon.status import attention, command, glance
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -50,10 +57,15 @@ NOW = datetime(2099, 1, 3, 12, tzinfo=UTC)
 DEMAND_SQL = demand.statement(NOW.timestamp())
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nFICTITIOUS\n-----END CERTIFICATE-----\n"
 SITE_TEXT = (ROOT / "config/site.example.yaml").read_text(encoding="utf-8")
+_SITE_CONFIG = site.load_site_text(SITE_TEXT).config
+assert _SITE_CONFIG is not None
+OFFICE_TIMEZONE = _SITE_CONFIG.office.timezone
 TRIGGERS_TEXT = (ROOT / "config/triggers.yaml").read_text(encoding="utf-8")
 COMPOSE_TEXT = "services:\n  grafana: {}\n  postgres: {}\n"
 SIBLING_COMPOSE_TEXT = "services:\n  sibling-a: {}\n  sibling-b: {}\n  sibling-c: {}\n"
 SET_LABEL = "20990103T090000Z"
+WINDOW_KEY = "11111111-2222-4333-8444-666666666666"
+WINDOW_ACTOR = "fictitious-window-operator"
 
 
 def _manifest(finished: datetime) -> str:
@@ -95,6 +107,18 @@ def _newest_run(**overrides: object) -> str:
     }
     row.update(overrides)
     return json.dumps(row)
+
+
+def _window_event(starts_at: datetime | None = None, ends_at: datetime | None = None) -> str:
+    return json.dumps({
+        "id": 1,
+        "key": WINDOW_KEY,
+        "at": (NOW - timedelta(days=1)).isoformat(),
+        "act": "withdraw" if starts_at is None else "set",
+        "starts_at": None if starts_at is None else starts_at.astimezone(UTC).isoformat(),
+        "ends_at": None if ends_at is None else ends_at.astimezone(UTC).isoformat(),
+        "actor": WINDOW_ACTOR,
+    })
 
 
 def _developer_lines(stdout: str) -> tuple[str, ...]:
@@ -143,6 +167,7 @@ class ReadOnlyHost:
         sibling_compose_stdout: str | None = None,
         psql_rc: int = 0,
         psql_stdout: str = "",
+        window_reply: tuple[int, str, str] | OSError = (0, "", ""),
         eval_run_rc: int = 0,
         eval_run_stdout: str = "null",
         guardrail_rc: int = 0,
@@ -182,6 +207,7 @@ class ReadOnlyHost:
         )
         self.psql_rc = psql_rc
         self.psql_stdout = psql_stdout
+        self.window_reply = window_reply
         self.eval_run_rc = eval_run_rc
         self.eval_run_stdout = eval_run_stdout
         self.guardrail_rc = guardrail_rc
@@ -220,6 +246,10 @@ class ReadOnlyHost:
         self.calls.append((command_argv, input))
         if command_argv[:2] == ("docker", "compose"):
             if "psql" in command_argv:
+                if input is not None and "maintenance_window_events" in input:
+                    if isinstance(self.window_reply, OSError):
+                        raise self.window_reply
+                    return self._completed(command_argv, *self.window_reply)
                 if input is not None and "FROM eval_runs" in input:
                     return self._completed(
                         command_argv, self.eval_run_rc, self.eval_run_stdout
@@ -448,6 +478,7 @@ class Status(unittest.TestCase):
         owui_factory: Any = None,
         site_path: PathLike = SITE_PATH,
         triggers_path: PathLike = TRIGGERS_PATH,
+        now: datetime = NOW,
     ) -> tuple[int, str, str, list[object]]:
         out, err = io.StringIO(), io.StringIO()
         factory_calls: list[object] = []
@@ -472,7 +503,7 @@ class Status(unittest.TestCase):
                 client_factory=make_client,
                 owui_client_factory=owui_factory,
                 sections=cast(Sequence[Section] | None, sections or ()),
-                now=NOW,
+                now=now,
             )
         return code, out.getvalue(), err.getvalue(), factory_calls
 
@@ -525,7 +556,10 @@ class Status(unittest.TestCase):
 
         self.assertEqual((code, stderr), (0, ""))
         self.assertIn("needs attention\nnone\nwaiting on you\nnone", stdout)
-        self.assertIn(f"version: {gideon.__version__}", stdout)
+        self.assertIn(
+            f"at a glance\nversion: {gideon.__version__}\nmaintenance window: none\n",
+            stdout,
+        )
         self.assertIn("services: 1 of 2 up; not running: postgres", stdout)
         self.assertIn(f"backup set: {SET_LABEL}, 3h ago", stdout)
         self.assertIn("off-box push: recorded-set pushed 1h ago", stdout)
@@ -534,7 +568,123 @@ class Status(unittest.TestCase):
         self.assertIn("/data: 0.5 GB free of 2.0 GB (25.0%)", stdout)
         self.assertTrue(stdout.rstrip().endswith("status: nothing needs attention"))
         self.assertEqual(fake.reads, 1)
-        self.assertEqual(sum("psql" in argv for argv, _ in host.calls), 1)
+        psql_calls = [(argv, sql) for argv, sql in host.calls if "psql" in argv]
+        self.assertEqual(len(psql_calls), 2)
+        window_reads = [
+            (argv, sql) for argv, sql in psql_calls
+            if sql is not None and "maintenance_window_events" in sql
+        ]
+        self.assertEqual(len(window_reads), 1)
+        [(argv, sql)] = window_reads
+        self.assertEqual(argv[argv.index("-U") + 1], METRICS_ROLE)
+        self.assertRegex(
+            sql, r"\ASELECT\b[^;]*\bFROM public\.maintenance_window_events\b[^;]*;\s*\Z"
+        )
+        self.assertNotRegex(sql, r"\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE)\b")
+        self.assertFalse(host.write_attempted)
+
+    def test_window_line_uses_office_time_at_the_phase_edges(self) -> None:
+        """The start's instant is under way and the end's instant reads none."""
+
+        zone = ZoneInfo(OFFICE_TIMEZONE)
+        start = datetime(2099, 1, 3, 17, 15, tzinfo=zone).astimezone(UTC)
+        end = datetime(2099, 1, 3, 19, 45, tzinfo=zone).astimezone(UTC)
+        self.assertNotEqual(start.hour, start.astimezone(zone).hour)
+        event = _window_event(start, end)
+        minute = timedelta(minutes=1)
+        under_way = "under way until Saturday, January 3 at 7:45 PM"
+        cases = (
+            ("no event", "", start, "none"),
+            ("withdrawn", _window_event(), start, "none"),
+            ("before start", event, start - minute, "next from Saturday, January 3 at 5:15 PM"),
+            ("at start", event, start, under_way),
+            ("inside", event, start + minute, under_way),
+            ("at end", event, end, "none"),
+            ("after end", event, end + minute, "none"),
+        )
+        for case, record, now, detail in cases:
+            with self.subTest(case=case):
+                host = self.make_host(window_reply=(0, record, ""))
+                fact = glance.window_fact(host, RENDERED, OFFICE_TIMEZONE, now)
+                self.assertEqual(fact, glance.Fact("maintenance window", detail, ""))
+
+                code, stdout, stderr, _ = self.run_status(host, now=now)
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertIn(f"maintenance window: {detail}", stdout.splitlines())
+                self.assertNotIn(WINDOW_KEY, stdout)
+                self.assertNotIn(WINDOW_ACTOR, stdout)
+
+    def test_unreadable_window_records_have_the_apply_fix(self) -> None:
+        valid_row = _window_event(NOW, NOW + timedelta(hours=1))
+        cases = (
+            ((3, valid_row, WINDOW_ACTOR), "maintenance window reader failed: exit 3"),
+            ((3, "", "ERROR:  42P01"), "the maintenance window event table is missing."),
+            ((0, WINDOW_ACTOR, ""), "maintenance window reader returned an unreadable event."),
+            (
+                FileNotFoundError("fictitious command"),
+                "maintenance window reader failed: command could not run",
+            ),
+        )
+        for reply, problem in cases:
+            with self.subTest(problem=problem):
+                host = self.make_host(window_reply=reply)
+                fact = glance.window_fact(host, RENDERED, OFFICE_TIMEZONE, NOW)
+                detail = f"could not read — {problem}"
+                fix = report.apply_fix()
+                self.assertEqual(fact, glance.Fact("maintenance window", detail, fix))
+
+                code, stdout, stderr, _ = self.run_status(host)
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertIn(f"maintenance window: {detail} Fix: {fix}", stdout.splitlines())
+                self.assertNotIn(WINDOW_KEY, stdout)
+                self.assertNotIn(WINDOW_ACTOR, stdout)
+
+    def test_invalid_office_timezone_refuses_before_printing_blocks(self) -> None:
+        host = self.make_host()
+        host.files[os.fspath(SITE_PATH)] = SITE_TEXT.replace(
+            OFFICE_TIMEZONE, "Fictitious/Office", 1
+        )
+        code, stdout, stderr, _ = self.run_status(host)
+
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertIn("office.timezone", stderr)
+        self.assertIn("expected a valid IANA timezone", stderr)
+        self.assertIn("Fix: Correct the site file", stderr)
+        self.assertEqual(host.calls, [])
+
+    def test_window_line_does_not_change_the_page_exit_rule(self) -> None:
+        """The exit code follows the page read alone, on a GPU host and the build box."""
+
+        hour = timedelta(hours=1)
+        windows = (
+            ("none", (0, "", "")),
+            ("under way until ", (0, _window_event(NOW, NOW + hour), "")),
+            ("next from ", (0, _window_event(NOW + hour, NOW + 2 * hour), "")),
+            ("could not read", (3, "", "")),
+        )
+        pages = (
+            (0, FakeGrafana(), "status: nothing needs attention"),
+            (
+                1,
+                FakeGrafana((_alert("FictitiousPage", NOW.isoformat()),)),
+                "status: 1 need attention",
+            ),
+            (
+                2,
+                FakeGrafana(error=grafana.GrafanaError("fictitious Grafana failure")),
+                "status: could not check",
+            ),
+        )
+        for build_box, (detail, reply), (expected_code, grafana_reader, closing) in product(
+            (False, True), windows, pages
+        ):
+            with self.subTest(build_box=build_box, window=detail, page_exit=expected_code):
+                host = self.make_host(build_box=build_box, window_reply=reply)
+                code, stdout, stderr, _ = self.run_status(host, grafana_reader)
+
+                self.assertEqual((code, stderr), (expected_code, ""))
+                self.assertIn(f"\nmaintenance window: {detail}", stdout)
+                self.assertEqual(stdout.splitlines()[-1], closing)
 
     def test_developer_block_order_and_build_box_marker_gate(self) -> None:
         for mode in ("build box", "no marker", "marker pair"):
@@ -983,8 +1133,11 @@ class Status(unittest.TestCase):
         code, stdout, stderr, _ = self.run_status(host)
         self.assertEqual(code, 2)
         self.assertEqual(stdout, "")
-        self.assertIn("root privileges are required", stderr)
-        self.assertIn("sudo python3 -m gideon status", stderr)
+        self.assertEqual(
+            stderr,
+            "gideon status: root privileges are required. "
+            "Fix: Run python3 -m gideon status as root, for example with sudo.\n",
+        )
 
         invalid = self.make_host()
         invalid.files[os.fspath(BAD_SITE_PATH)] = "hostname: []\n"
@@ -1016,15 +1169,19 @@ class Status(unittest.TestCase):
                         code = cli.main(["status"])
                     self.assertEqual(code, 2)
                     self.assertEqual(out.getvalue(), "")
-                    expected = "gideon status" if installed else "sudo python3 -m gideon status"
-                    self.assertIn(f"Fix: Run {expected}.", err.getvalue())
+                    root_prefix = "gideon" if installed else "python3 -m gideon"
+                    self.assertEqual(
+                        err.getvalue(),
+                        "gideon status: root privileges are required. "
+                        f"Fix: Run {root_prefix} status as root, for example with sudo.\n",
+                    )
             self.assertEqual(geteuid.call_count, 2)
             read_text.assert_not_called()
 
     def test_every_status_command_fix_uses_the_runs_form(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())
         command_pattern = re.compile(
-            r"(?:sudo python3 -m )?gideon "
+            r"(?:(?:sudo )?python3 -m )?gideon "
             r"(?P<path>backup run|backup push|backup drill|proposals|status|apply)\b"
         )
         expected_paths = {"status", "apply", "backup run", "backup push", "backup drill", "proposals"}
@@ -1041,6 +1198,7 @@ class Status(unittest.TestCase):
         for installed in (True, False):
             with self.subTest(installed=installed):
                 report.set_installed_form(installed)
+                prefix = "gideon" if installed else "sudo python3 -m gideon"
                 printed: list[str] = []
 
                 # The installed wrapper re-executes under sudo before status,
@@ -1062,6 +1220,7 @@ class Status(unittest.TestCase):
                     compose_rc=1,
                     sibling_compose_rc=1,
                     psql_rc=1,
+                    window_reply=(1, "", ""),
                     guardrail_rc=1,
                     eval_run_rc=1,
                     df_rc=1,
@@ -1070,10 +1229,31 @@ class Status(unittest.TestCase):
                 del failed_readers.files[os.fspath(secrets.secret_path("grafana_admin_password"))]
                 code, stdout, stderr, _ = self.run_status(
                     failed_readers,
-                    sections=(ratings.FEEDBACK_SECTION, trips.TRIPS_SECTION),
+                    sections=(FEEDBACK_SECTION, GUARDRAIL_SECTION),
                 )
                 self.assertEqual(code, 2)
+                self.assertIn(
+                    "maintenance window: could not read — maintenance window reader failed: exit 1 "
+                    f"Fix: Run {prefix} apply, then retry.",
+                    stdout.splitlines(),
+                )
                 printed.extend((stdout, stderr))
+
+                unreadable_zone = self.make_host()
+                with patch.object(glance, "ZoneInfo", side_effect=ZoneInfoNotFoundError):
+                    code, stdout, stderr, _ = self.run_status(unreadable_zone)
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertIn(
+                    "maintenance window: could not read — the office timezone could not be loaded. "
+                    "Fix: Install timezone data or correct office.timezone in the site file, "
+                    f"then run {prefix} status.",
+                    stdout.splitlines(),
+                )
+                self.assertFalse(any(
+                    sql is not None and "maintenance_window_events" in sql
+                    for _, sql in unreadable_zone.calls
+                ))
+                printed.append(stdout)
 
                 unreadable_registry = self.make_host()
                 unreadable_registry.files[os.fspath(TRIGGERS_PATH)] = "version: [not valid\n"
@@ -1089,13 +1269,12 @@ class Status(unittest.TestCase):
                 missing_compose.files[os.fspath(secrets.secret_path("gideon_admin_api_key"))] = "fictitious-key"
                 code, stdout, stderr, _ = self.run_status(
                     missing_compose,
-                    sections=(ratings.FEEDBACK_SECTION,),
+                    sections=(FEEDBACK_SECTION,),
                     owui_factory=malformed_feedback,
                 )
                 self.assertEqual((code, stderr), (0, ""))
                 printed.append(stdout)
 
-                prefix = "gideon" if installed else "sudo python3 -m gideon"
                 found: set[str] = set()
                 for line in "\n".join(printed).splitlines():
                     if installed:
@@ -1106,7 +1285,10 @@ class Status(unittest.TestCase):
                     for match in command_pattern.finditer(fix):
                         path = match.group("path")
                         found.add(path)
-                        self.assertEqual(match.group(0), f"{prefix} {path}")
+                        expected_prefix = prefix
+                        if fix.endswith("as root, for example with sudo."):
+                            expected_prefix = "gideon" if installed else "python3 -m gideon"
+                        self.assertEqual(match.group(0), f"{expected_prefix} {path}")
                 self.assertEqual(found, expected_paths)
 
     def test_push_uses_the_audit_row_not_a_newer_staging_push_record(self) -> None:
@@ -1227,7 +1409,7 @@ class Status(unittest.TestCase):
             code, stdout, stderr, _ = self.run_status(
                 host,
                 FakeGrafana(),
-                sections=(ratings.FEEDBACK_SECTION, trips.TRIPS_SECTION),
+                sections=(FEEDBACK_SECTION, GUARDRAIL_SECTION),
             )
 
         waiting = stdout.split("waiting on you\n", 1)[1].split("\nat a glance", 1)[0]
@@ -1242,7 +1424,7 @@ class Status(unittest.TestCase):
     def test_refused_guardrail_read_is_one_waiting_line_with_its_fix(self) -> None:
         host = self.make_host(guardrail_rc=1)
         code, stdout, stderr, _ = self.run_status(
-            host, FakeGrafana(), sections=(trips.TRIPS_SECTION,)
+            host, FakeGrafana(), sections=(GUARDRAIL_SECTION,)
         )
 
         waiting = stdout.split("waiting on you\n", 1)[1].split("\nat a glance", 1)[0]

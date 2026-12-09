@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import cast
 
 from gideon.host.sysio import Command, Host, PathLike
-from gideon.improvement import demand, proposals, ratings, tally, triggers, watch
-from gideon.improvement.sections import Row, SectionReport
+from gideon.improvement import proposals, tally, triggers
+from gideon.improvement.sections import Row, SectionReport, demand, feedback
+from gideon.improvement.sections import triggers as triggers_section
 
 CHECKOUT = Path("/tmp/fictional-checkout")
 
@@ -55,17 +56,17 @@ class TallyCase(unittest.TestCase):
             ruled=None,
             baseline=None,
         )
-        row = watch.render_row(
-            watch.evaluate_trigger(trigger, {"fictional_figure": (2,)})
+        row = triggers_section.render_row(
+            triggers_section.evaluate_trigger(trigger, {"fictional_figure": (2,)})
         )
         demand_row = Row("court/fictional-missing-court/lookup", "counted", "2 objects in 2 turns")
         walk = proposals.WalkResult(
             outcomes=(
                 proposals.SectionOutcome(
-                    watch.TRIGGERS_SECTION, SectionReport("fictional figures", (row,))
+                    triggers_section.TRIGGERS_SECTION, SectionReport("fictional figures", (row,))
                 ),
                 proposals.SectionOutcome(
-                    ratings.FEEDBACK_SECTION,
+                    feedback.FEEDBACK_SECTION,
                     SectionReport("fictional ratings", (Row("fictional-office", "rated", "3"),)),
                 ),
                 proposals.SectionOutcome(
@@ -109,7 +110,7 @@ class TallyCase(unittest.TestCase):
 
     def test_skipped_product_section_has_no_trigger_rows(self) -> None:
         walk = proposals.WalkResult(
-            (proposals.SectionOutcome(watch.TRIGGERS_SECTION, None),),
+            (proposals.SectionOutcome(triggers_section.TRIGGERS_SECTION, None),),
             fired=0,
             skipped=1,
             refused=0,
@@ -143,7 +144,7 @@ class TallyCase(unittest.TestCase):
         walk = proposals.WalkResult(
             (
                 proposals.SectionOutcome(
-                    watch.TRIGGERS_SECTION,
+                    triggers_section.TRIGGERS_SECTION,
                     SectionReport("fictional figures", (Row("fictional", "fired", "bad\nfigure"),)),
                 ),
             ),

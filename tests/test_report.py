@@ -1,4 +1,4 @@
-"""The refusal shape and detail returned for a failed command."""
+"""The shared refusal shape, detail, and fix sentences."""
 
 import os
 import subprocess
@@ -39,6 +39,25 @@ class CommandDetail(unittest.TestCase):
                     report.refusal("eval run", "unavailable", "Retry."),
                     "gideon eval run: unavailable Fix: Retry.",
                 )
+
+    def test_fix_sentences_follow_the_command_form(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        for installed, apply_sentence, root_sentence in (
+            (
+                False,
+                "Run sudo python3 -m gideon apply, then retry.",
+                "Run python3 -m gideon host provision as root, for example with sudo.",
+            ),
+            (
+                True,
+                "Run gideon apply, then retry.",
+                "Run gideon host provision as root, for example with sudo.",
+            ),
+        ):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                self.assertEqual(report.apply_fix(), apply_sentence)
+                self.assertEqual(report.root_fix("host provision"), root_sentence)
 
 
 class FailureLines(unittest.TestCase):

@@ -13,11 +13,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from gideon.host import owuiturn, report, retention, site
+from gideon.host import owuifeedbackshapes, owuiturn, report, retention, site
 from gideon.host.owui import Client, OwuiError, Response
-from gideon.host.render.owui import BREAK_GLASS, FEEDBACK_LIST_ROUTE
+from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE
+from gideon.host.render.owui import BREAK_GLASS
 from gideon.host.stack import exec_argv
 from gideon.host.sysio import Command, PathLike
 
@@ -208,15 +209,16 @@ class Frontend:
         if (method, route) == ("GET", FEEDBACK_LIST_ROUTE):
             items = list(self.feedback.values())
             return Response(200, {"items": items[(page - 1) * 30:page * 30], "total": len(items)})
+        identifier = route.rsplit("/", 1)[1]
         if route.startswith("/api/v1/chats/"):
             records = self.chats
         elif route.startswith("/api/v1/files/"):
             records = self.uploads
         elif route.startswith("/api/v1/evaluations/feedback/"):
             records = self.feedback
+            identifier = unquote(identifier)
         else:
             raise AssertionError(f"Unexpected frontend request: {method} {path}")
-        identifier = route.rsplit("/", 1)[1]
         if identifier not in records:
             return Response(404, None)
         if method == "GET":
@@ -635,6 +637,87 @@ class Feedback(SweepCase):
         self.assertEqual(self.rows("chat_swept")[0]["detail"]["feedback"], ["fixture-linked-rating"])
         self.assertEqual(self.rows("retention_sweep")[0]["detail"]["feedback_candidates"], 2)
 
+    def test_bad_feedback_listing_leaves_feedback_and_still_sweeps_chats(self) -> None:
+        for failure in (
+            owuifeedbackshapes.ID_KEY,
+            owuifeedbackshapes.USER_ID_KEY,
+            owuifeedbackshapes.UPDATED_AT_KEY,
+            "HTTP 404",
+        ):
+            with self.subTest(failure=failure):
+                self.reset_case()
+                self.front.add_chat("fixture-chat", self.boundary - 1)
+                self.front.add_feedback("fixture-valid-rating", self.boundary - 1, chat_id="fixture-chat")
+                self.front.add_feedback("fixture-other-rating", self.boundary - 1)
+                other = self.front.feedback["fixture-other-rating"]
+                if failure == "HTTP 404":
+                    self.front.overrides[("GET", f"{FEEDBACK_LIST_ROUTE}?page=1")] = Response(404, None)
+                    read = 0
+                elif failure == owuifeedbackshapes.UPDATED_AT_KEY:
+                    other[failure] = "fictional time"
+                    read = 2
+                else:
+                    del other[failure]
+                    read = 2
+
+                code, out, err = self.sweep()
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["feedback"])
+                self.assertEqual(
+                    self.stage("feedback").detail,
+                    f"read={read}, swept-by-age=0, swept-with-chat=0, failed=1; "
+                    "Open WebUI feedback listing could not be read.",
+                )
+                self.assertIn("logs open-webui", self.stage("feedback").fix)
+                self.assertEqual(
+                    [request for request in self.front.requests if request[0] == "DELETE"],
+                    [("DELETE", "/api/v1/chats/fixture-chat")],
+                )
+                self.assertEqual(set(self.front.feedback), {"fixture-valid-rating", "fixture-other-rating"})
+                self.assertEqual(self.rows("feedback_swept"), [])
+                self.assertEqual(self.rows("chat_swept")[0]["detail"]["feedback"], [])
+
+    def test_age_sweep_preserves_only_readable_chat_references(self) -> None:
+        surviving_chat = "fixture-surviving-chat"
+        self.front.add_chat(surviving_chat, int(NOW))
+        expected_chats = {
+            "fixture-absent-meta": None,
+            "fixture-bad-meta": None,
+            "fixture-bad-chat-reference": None,
+            "fixture-bad-data": surviving_chat,
+        }
+        for feedback_id in expected_chats:
+            self.front.add_feedback(feedback_id, self.boundary - 1, chat_id=surviving_chat)
+        del self.front.feedback["fixture-absent-meta"][owuifeedbackshapes.META_KEY]
+        self.front.feedback["fixture-bad-meta"][owuifeedbackshapes.META_KEY] = "fictional metadata"
+        self.front.feedback["fixture-bad-chat-reference"][owuifeedbackshapes.META_KEY] = {
+            owuifeedbackshapes.CHAT_ID_KEY: 42,
+        }
+        self.front.feedback["fixture-bad-data"][owuifeedbackshapes.DATA_KEY] = "fictional data"
+
+        self.assert_success()
+        self.assertEqual(self.front.feedback, {})
+        self.assertEqual(set(self.front.chats), {surviving_chat})
+        self.assertEqual(self.counts("feedback")["swept-by-age"], len(expected_chats))
+        self.assertEqual(
+            [row["detail"] for row in self.rows("feedback_swept")],
+            [{"feedback_id": feedback_id, "chat_id": chat_id} for feedback_id, chat_id in expected_chats.items()],
+        )
+        self.assertEqual(
+            [request for request in self.front.requests if request[0] == "DELETE"],
+            [("DELETE", owuifeedbackshapes.delete_path(feedback_id)) for feedback_id in expected_chats],
+        )
+
+    def test_delete_path_percent_quotes_the_whole_feedback_id(self) -> None:
+        feedback_id = "fixture/rating?mark#hash%value"
+        self.front.add_feedback(feedback_id, self.boundary - 1)
+        path = owuifeedbackshapes.delete_path(feedback_id)
+        self.assertEqual(path, "/api/v1/evaluations/feedback/fixture%2Frating%3Fmark%23hash%25value")
+
+        self.assert_success()
+        self.assertEqual(self.front.feedback, {})
+        self.assertEqual([request for request in self.front.requests if request[0] == "DELETE"], [("DELETE", path)])
+
     def test_age_alone_drops_non_id_chat_references(self) -> None:
         for chat_id in (None, 42, {"text": MESSAGE}, MESSAGE):
             with self.subTest(chat_id=chat_id):
@@ -784,7 +867,7 @@ class Refusals(SweepCase):
                         expected = "Correct the site file, then retry."
                     elif failure == "missing-password":
                         del self.host.files[PASSWORD_PATH]
-                        expected = f"the break-glass password is missing. Fix: Run {apply_command} apply, then retry"
+                        expected = f"the break-glass password is missing. Fix: Run {apply_command} apply, then retry."
                     elif failure == "unreadable-password":
                         self.host.unreadable.add(PASSWORD_PATH)
                         expected = "Correct the secret file, then retry."

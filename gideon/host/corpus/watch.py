@@ -40,7 +40,7 @@ def _preconditions(
     if host.geteuid() != 0:
         return StageResult(
             "preconditions", False, "root privileges are required",
-            f"Run {report.command('corpus watch')}, then retry.",
+            report.root_fix("corpus watch"),
         ), None, {}
     declared = stack.declared_services(host, rendered_dir)
     if isinstance(declared, Problem):

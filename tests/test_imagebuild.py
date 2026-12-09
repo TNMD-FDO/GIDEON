@@ -13,6 +13,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from unittest.mock import patch as mock_patch
 
+from forms_harness import COMMAND_PREFIXES
+
+from gideon.host import report
 from gideon.host.images import (
     BuiltImagePin,
     RegistryTarget,
@@ -751,14 +754,24 @@ class Refusals(unittest.TestCase):
         self.assertIn("allow these hosts from the box, or set egress_proxy", err)
         self.assertEqual(host.calls, [])
 
-    def test_docker_permission_denied_is_a_stderr_refusal(self) -> None:
-        commands = build_commands()
-        first = next(iter(commands))
-        commands[first] = done(first, 1, stderr="permission denied while trying to connect")
-        host = FakeHost(commands, files=files())
-        code, out, err = run_tool(host)
-        self.assertEqual((code, out), (1, ""))
-        self.assertIn("Docker access", err)
+    def test_docker_unavailable_and_permission_denied_are_stderr_refusals(self) -> None:
+        for installed, prefix in COMMAND_PREFIXES.items():
+            with self.subTest(installed=installed), mock_patch.object(report, "_installed_form", installed):
+                cases = (
+                    (127, "fictitious Docker unavailable", "Docker build is not available",
+                     f"Run {prefix} host provision --only docker-engine, then re-run image build."),
+                    (1, "permission denied while trying to connect",
+                     "Docker refused build: permission denied while trying to connect",
+                     "Run image build as a user with Docker access (the docker group, or sudo), then re-run it."),
+                )
+                for status, diagnostic, problem, fix in cases:
+                    with self.subTest(status=status):
+                        commands = build_commands()
+                        first = next(iter(commands))
+                        commands[first] = done(first, status, stderr=diagnostic)
+                        host = FakeHost(commands, files=files())
+                        code, out, err = run_tool(host)
+                        self.assertEqual((code, out, err), (1, "", f"tools.imagebuild: {problem}. Fix: {fix}\n"))
 
     def test_dry_run_makes_no_network_or_docker_call_and_writes_nothing(self) -> None:
         host = FakeHost(files=files())

@@ -15,8 +15,18 @@ from pathlib import Path
 from typing import Final, Literal
 from urllib.parse import quote
 
-from gideon.host import audit, owui, owuiturn, report, secrets, site, stack, tls
-from gideon.host.render.owui import BREAK_GLASS, FEEDBACK_LIST_ROUTE
+from gideon.host import (
+    audit,
+    owui,
+    owuifeedbackshapes,
+    owuiturn,
+    report,
+    secrets,
+    site,
+    stack,
+    tls,
+)
+from gideon.host.render.owui import BREAK_GLASS
 from gideon.host.report import Problem, StageResult
 from gideon.host.sysio import Host, PathLike, RealHost
 
@@ -101,11 +111,11 @@ def cutoff(clock_now: float, value: str) -> int:
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('retention sweep', sudo=False)} as root, for example with sudo."
+    return report.root_fix("retention sweep")
 
 
 def _password_fix() -> str:
-    return f"Run {report.command('apply')}, then retry"
+    return report.apply_fix()
 
 
 def _refuse(problem: str, fix: str) -> int:
@@ -123,8 +133,7 @@ def _identifier(value: object) -> str:
     return value
 
 
-def _expired(item: Mapping[str, object], boundary: int) -> bool:
-    updated_at = item.get("updated_at")
+def _expired(updated_at: object, boundary: int) -> bool:
     if isinstance(updated_at, bool) or not isinstance(updated_at, int):
         raise _invalid()
     return updated_at < boundary
@@ -154,7 +163,7 @@ def _chat_record(client: owui.Client, chat_id: str, boundary: int) -> _ChatRecor
     if not isinstance(body, Mapping):
         raise _invalid()
     # The listing may be minutes old: a chat resumed since is judged afresh.
-    expired = _expired(body, boundary)
+    expired = _expired(body.get("updated_at"), boundary)
     chat = body.get("chat")
     if not isinstance(chat, Mapping):
         raise _invalid()
@@ -261,18 +270,18 @@ class _Sweep:
             self.fail("files", "Open WebUI knowledge file listing could not be read.")
 
         try:
-            items = self.client.paged_items(FEEDBACK_LIST_ROUTE)
+            items = self.client.paged_items(owuifeedbackshapes.FEEDBACK_LIST_ROUTE)
             self.summary = replace(self.summary, feedback_read=len(items))
             feedback: dict[str, _Feedback] = {}
             for item in items:
-                identifier = _identifier(item.get("id"))
-                meta = item.get("meta")
-                chat_id = meta.get("chat_id") if isinstance(meta, Mapping) else None
+                listed = owuifeedbackshapes.read_listed_item(item)
+                identifier = _identifier(listed.id)
+                chat_id = listed.chat_id
                 feedback[identifier] = _Feedback(
                     identifier,
-                    _identifier(item.get("user_id")),
+                    _identifier(listed.user_id),
                     chat_id if isinstance(chat_id, str) else None,
-                    _expired(item, self.boundary),
+                    _expired(listed.updated_at, self.boundary),
                 )
             self.feedback = tuple(feedback.values())
         except (owui.OwuiError, OSError):
@@ -292,7 +301,7 @@ class _Sweep:
                 if not isinstance(item, Mapping):
                     raise _invalid()
                 chat_id = _identifier(item.get("id"))
-                chats[chat_id] = _ListedChat(chat_id, _expired(item, self.boundary))
+                chats[chat_id] = _ListedChat(chat_id, _expired(item.get("updated_at"), self.boundary))
             if len(body) < _CHAT_PAGE_SIZE:
                 self.summary = replace(
                     self.summary,
@@ -482,9 +491,9 @@ class _Sweep:
                 continue
             try:
                 response = self.client.request(
-                    "DELETE", f"/api/v1/evaluations/feedback/{quote(item.feedback_id, safe='')}"
+                    "DELETE", owuifeedbackshapes.delete_path(item.feedback_id)
                 )
-                if _body(response) is not True:
+                if _body(response) is not owuifeedbackshapes.FEEDBACK_DELETE_CONFIRMATION:
                     raise _invalid()
             except (owui.OwuiError, OSError):
                 self.fail("feedback", "Open WebUI did not confirm feedback deletion.")

@@ -552,12 +552,13 @@ class PreparationRoutes(unittest.TestCase):
                         (code, stdout, stderr), contexts, _target = _invoke_planted(
                             host, checkout, ranked_path, frozenset({CallSurface.IMAGE})
                         )
-                    command_text = "gideon registry mirror" if installed else "python3 -m gideon registry mirror"
+                    prefix = "gideon" if installed else "sudo python3 -m gideon"
+                    fix = f"Fix: Run {prefix} registry mirror, then retry."
                     self.assertEqual((code, stderr, contexts), (1, "", []))
                     self.assertIn(
-                        f"Fix: Run {command_text}, then retry.", stdout
+                        f"preconditions: refuse — gideon image is absent from the Docker daemon {fix}",
+                        stdout.splitlines(),
                     )
-                    self.assertNotIn("sudo python3 -m gideon registry mirror", stdout)
 
                     with (
                         patch.dict(os.environ, environment, clear=True),
@@ -567,8 +568,10 @@ class PreparationRoutes(unittest.TestCase):
                             EvalHost(), checkout, ranked_path, frozenset({CallSurface.IMAGE})
                         )
                     self.assertEqual((code, stderr, contexts), (1, "", []))
-                    self.assertIn("image presence could not be checked", stdout)
-                    self.assertIn(f"Fix: Run {command_text}, then retry.", stdout)
+                    self.assertIn(
+                        f"preconditions: refuse — gideon image presence could not be checked {fix}",
+                        stdout.splitlines(),
+                    )
 
     def test_every_admissible_surface_set_prepares_context_and_profile(self) -> None:
         spec = replace(

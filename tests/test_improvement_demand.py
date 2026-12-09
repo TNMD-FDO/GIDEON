@@ -13,9 +13,14 @@ from gideon.guardrail import writer
 from gideon.host.courts import default_courts_path, load_court_map
 from gideon.host.report import Problem
 from gideon.host.sysio import Host
-from gideon.improvement import demand, ratings
 from gideon.improvement.feedback import FeedbackReading
-from gideon.improvement.sections import Context, SectionReport, read_fix
+from gideon.improvement.sections import (
+    FEEDBACK_WINDOW_DAYS,
+    Context,
+    SectionReport,
+    demand,
+    read_fix,
+)
 from gideon.improvement.triggers import TriggerRegistry
 from gideon.turn import finalset, plan, turnlog
 
@@ -44,7 +49,7 @@ def _context(query: Callable[[str], tuple[str, ...] | Problem]) -> Context:
 
 class DemandMap(unittest.TestCase):
     def test_statement_projects_only_group_keys_and_counts_with_fixed_utc_cutoff(self) -> None:
-        cutoff = NOW - timedelta(days=ratings.FEEDBACK_WINDOW_DAYS)
+        cutoff = NOW - timedelta(days=FEEDBACK_WINDOW_DAYS)
         utc_literal = cutoff.isoformat(timespec="seconds").replace("+00:00", "Z")
         self.assertEqual(
             " ".join(demand.statement(NOW.timestamp()).split()),
@@ -160,7 +165,7 @@ class DemandMap(unittest.TestCase):
         self.assertEqual(queries, [demand.statement(NOW.timestamp())])
         self.assertEqual(
             result.detail,
-            f"13 turns in the last {ratings.FEEDBACK_WINDOW_DAYS} days, "
+            f"13 turns in the last {FEEDBACK_WINDOW_DAYS} days, "
             "9 turns with out-of-corpus objects, 13 objects, 3 at none, 5 at thin, "
             "1 without a support level",
         )
@@ -200,7 +205,7 @@ class DemandMap(unittest.TestCase):
     def test_empty_window_renders_zero_totals_and_no_rows(self) -> None:
         result = demand.DEMAND_SECTION.render(_context(lambda _sql: ()))
         self.assertEqual(result, SectionReport(
-            f"0 turns in the last {ratings.FEEDBACK_WINDOW_DAYS} days, "
+            f"0 turns in the last {FEEDBACK_WINDOW_DAYS} days, "
             "0 turns with out-of-corpus objects, 0 objects, 0 at none, 0 at thin, "
             "0 without a support level",
             (),

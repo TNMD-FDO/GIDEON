@@ -1035,6 +1035,40 @@ groups:
           runbook: docs/runbooks/observability.md §4
         labels: {class: page}
         isPaused: false
+      - uid: gideon-audit-row-unconfirmed
+        title: Audit row unconfirmed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 900, to: 0}
+            datasourceUid: prometheus
+            model:
+              datasource: {type: prometheus, uid: prometheus}
+              expr: 'sum by (kind) (increase(gideon_turn_audit_rows_unconfirmed_total{job="api-metrics"}[15m]))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - {evaluator: {params: [0], type: gt}, operator: {type: and}, query: {params: [A, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        annotations:
+          summary: 'An audit row of kind {{ $labels.kind }} was not confirmed kept'
+          runbook: docs/runbooks/observability.md §4
+        labels: {class: page}
+        isPaused: false
       - uid: gideon-engine-down
         title: Engine down
         condition: B

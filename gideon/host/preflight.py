@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from gideon.host import nogpu
+from gideon.host import nogpu, report
 from gideon.host.checks import (
     CHECKS,
     CheckReport,
@@ -32,7 +32,7 @@ from gideon.host.models import load_models_lock, select_profile
 from gideon.host.models import render_errors as render_models_errors
 from gideon.host.nogpu import NOT_BUILD_BOX_DETAIL
 from gideon.host.provision import check_step
-from gideon.host.report import Problem, command, refusal
+from gideon.host.report import Problem, refusal
 from gideon.host.site import load_site
 from gideon.host.site import render_errors as render_site_errors
 from gideon.host.steps import (
@@ -48,7 +48,7 @@ _SITE_PATH: Final = "/etc/gideon/site.yaml"
 
 
 def _root_fix() -> str:
-    return f"Run {command('preflight', sudo=False)} as root, for example with sudo."
+    return report.root_fix("preflight")
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +160,7 @@ def run_preflight(
     io = host or RealHost()
     if io.geteuid() != 0:
         print(
-            refusal("preflight", "root is required", _root_fix()),
+            refusal("preflight", "root is required.", _root_fix()),
             file=sys.stderr,
         )
         return 1
@@ -254,9 +254,9 @@ def run_preflight(
         tuple(CHECKS if checks is None else checks), preflight_context
     )
     reports = step_reports + check_reports
-    for index, (name, report) in enumerate(reports):
-        _render_report(name, report)
+    for index, (name, check_report) in enumerate(reports):
+        _render_report(name, check_report)
         if observer is not None:
-            observer(ObservedRow(name, report, index < len(step_reports)))
-    _render_summary([report for _, report in reports])
-    return int(any(report.severity is Severity.REFUSE for _, report in reports))
+            observer(ObservedRow(name, check_report, index < len(step_reports)))
+    _render_summary([check_report for _, check_report in reports])
+    return int(any(check_report.severity is Severity.REFUSE for _, check_report in reports))

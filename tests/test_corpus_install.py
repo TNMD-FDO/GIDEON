@@ -2974,7 +2974,11 @@ class Install(unittest.TestCase):
         code, out, err = self.run_install()
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
-        self.assertIn("root privileges", err)
+        self.assertEqual(
+            err,
+            "preconditions: refuse — root privileges are required "
+            "Fix: Run python3 -m gideon corpus install as root, for example with sudo.\n",
+        )
         self.assertEqual(self.host.calls, [])
 
     def test_held_lock_refuses_and_success_releases(self) -> None:

@@ -186,6 +186,10 @@ TURN_FAILED_OUTCOME: Final = "failed"
 TURN_NO_LIVE_GENERATION_STATE: Final = "no_live_generation"
 # exempt: sampling window, a starting value for observing unavailable Legal search.
 SEARCH_UNAVAILABLE_WINDOW_MINUTES: Final = 15
+# Matches the turn service's count of unconfirmed audit rows.
+AUDIT_ROWS_UNCONFIRMED_METRIC: Final = "gideon_turn_audit_rows_unconfirmed_total"
+# exempt: sampling window, a starting value for observing unconfirmed audit rows.
+AUDIT_UNCONFIRMED_WINDOW_MINUTES: Final = 15
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,6 +437,9 @@ class GrafanaRulesArtifact(Artifact):
                     "turn_no_live_generation_state": TURN_NO_LIVE_GENERATION_STATE,
                     "search_unavailable_window_minutes": SEARCH_UNAVAILABLE_WINDOW_MINUTES,
                     "search_unavailable_window_seconds": SEARCH_UNAVAILABLE_WINDOW_MINUTES * 60,
+                    "audit_rows_unconfirmed_metric": AUDIT_ROWS_UNCONFIRMED_METRIC,
+                    "audit_unconfirmed_window_minutes": AUDIT_UNCONFIRMED_WINDOW_MINUTES,
+                    "audit_unconfirmed_window_seconds": AUDIT_UNCONFIRMED_WINDOW_MINUTES * 60,
                 },
             ).removesuffix("\n")
             if api_enabled(inputs.no_gpu)

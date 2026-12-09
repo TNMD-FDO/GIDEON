@@ -15,6 +15,7 @@ from psycopg import AsyncConnection, DatabaseError
 from psycopg.types.json import Jsonb
 
 from gideon.guardrail import writer
+from gideon.turn import measures
 from gideon.turn.generation import Connect
 
 AUDIT_LOG_TABLE: Final = "audit_log"
@@ -78,7 +79,7 @@ def _clock() -> datetime:
 
 async def write_row(
     row: AuditRow, *, connect: Connect = AsyncConnection.connect, timeout: float = WRITE_TIMEOUT_SECONDS,
-    clock: Callable[[], datetime] = _clock,
+    clock: Callable[[], datetime] = _clock, collector: measures.TurnMeasures | None = None,
 ) -> Outcome:
     """Write and confirm one audit row under a deadline, without exposing diagnostics."""
     connection: AsyncConnection[tuple[object, ...]] | None = None
@@ -126,7 +127,8 @@ async def write_row(
     async def write_and_report() -> Outcome:
         outcome = await write_with_deadline()
         if outcome != "kept":
-            # Logged here and not by the caller, so a request cancelled mid-write still leaves its line.
+            # Report within the write task so cancellation of the request leaves both the count and the line.
+            measures.count_unconfirmed_audit_row(collector, row.kind, outcome)
             _LOG.error(error_line(row.kind, row.log_reason, outcome, row.run_id))
         return outcome
 

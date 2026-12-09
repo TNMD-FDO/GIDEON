@@ -82,7 +82,7 @@ _GUIDE: Final[tuple[str, ...]] = (
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('eval candidates --out <dir>')}, then retry."
+    return report.root_fix("eval candidates --out <dir>")
 
 
 @dataclass(frozen=True, slots=True)

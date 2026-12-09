@@ -331,7 +331,7 @@ def _span(start: object, end: object) -> bool:
 def _generation(io: DraftHost, name: str | None) -> tuple[indexrecord.GenerationRow, tuple[tuple[str, str, str], ...]]:
     rows = indexrecord.read_generations(io, CI_ROOT, command_path="index build caselaw --sample")
     if isinstance(rows, report.Problem):
-        raise DraftError("generation", rows.problem, f"Run {report.command('apply')}, then retry. {rows.fix}")
+        raise DraftError("generation", rows.problem, f"{report.apply_fix()} {rows.fix}")
     candidates = [
         row for row in rows if row.collection == "caselaw"
         and row.gen_id.endswith(f"__{indexsample.SAMPLE_SUFFIX}")
@@ -345,7 +345,7 @@ def _generation(io: DraftHost, name: str | None) -> tuple[indexrecord.Generation
         raise DraftError("generation", "sample generation creation time is invalid", _sample_fix()) from error
     documents = indexrecord.read_manifest_rows(io, CI_ROOT, selected.gen_id, "index build caselaw --sample")
     if isinstance(documents, report.Problem):
-        raise DraftError("generation", documents.problem, f"Run {report.command('apply')}, then retry. {documents.fix}")
+        raise DraftError("generation", documents.problem, f"{report.apply_fix()} {documents.fix}")
     return selected, documents
 
 
@@ -357,7 +357,7 @@ def _production_generation(io: DraftHost, rendered_dir: PathLike, name: str | No
         raise DraftError("generation", "treatment and trap require a production generation, not a sample", fix)
     rows = indexrecord.read_generations(io, rendered_dir, command_path="index report")
     if isinstance(rows, report.Problem):
-        raise DraftError("generation", rows.problem, f"Run {report.command('apply')}, then retry. {rows.fix} {fix}")
+        raise DraftError("generation", rows.problem, f"{report.apply_fix()} {rows.fix} {fix}")
     candidates = [
         row for row in rows if row.collection == "caselaw"
         and not row.gen_id.endswith(f"__{indexsample.SAMPLE_SUFFIX}")

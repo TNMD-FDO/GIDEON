@@ -11,42 +11,29 @@ from typing import Final
 from gideon.host import audit, nogpu, owui, report, stack
 from gideon.host.report import Problem, one_line, refusal
 from gideon.host.sysio import Host, PathLike, RealHost
-from gideon.improvement import (
-    demand,
-    owuifeedback,
-    pairs,
-    ratings,
-    triggers,
-    trips,
-    upstream,
-)
+from gideon.improvement import owuifeedback, triggers
 from gideon.improvement.sections import (
     Context,
     Row,
-    RowState,
     Section,
     SectionReport,
     once,
     read_rows,
 )
-from gideon.improvement.watch import TRIGGERS_SECTION
+from gideon.improvement.sections.challenger import CHALLENGER_SECTION
+from gideon.improvement.sections.demand import DEMAND_SECTION
+from gideon.improvement.sections.feedback import FEEDBACK_SECTION
+from gideon.improvement.sections.guardrail import GUARDRAIL_SECTION
+from gideon.improvement.sections.triggers import TRIGGERS_SECTION
+from gideon.improvement.sections.upstream import UPSTREAM_SECTION
 
 SECTIONS: Final[tuple[Section, ...]] = (
     TRIGGERS_SECTION,
-    ratings.FEEDBACK_SECTION,
-    trips.TRIPS_SECTION,
-    upstream.UPSTREAM_SECTION,
-    demand.DEMAND_SECTION,
-    pairs.CHALLENGER_SECTION,
-)
-ROW_STATES: Final[tuple[RowState, ...]] = (
-    "fired",
-    "not fired",
-    "not yet measurable",
-    "skipped",
-    "refuse",
-    "rated",
-    "counted",
+    FEEDBACK_SECTION,
+    GUARDRAIL_SECTION,
+    UPSTREAM_SECTION,
+    DEMAND_SECTION,
+    CHALLENGER_SECTION,
 )
 SECTION_HEADER: Final[str] = "section {name} ({scope}): {detail}"
 CLOSING_LINE: Final[str] = "proposals: {fired} fired, {sections} sections, {skipped} skipped"
@@ -55,8 +42,7 @@ RECORDED_LINE: Final[str] = "proposals: recorded {fired} fired"
 
 
 def _root_fix() -> str:
-    record_command = report.command("proposals --record", sudo=False)
-    return f"Run {record_command} as root, for example with sudo."
+    return report.root_fix("proposals --record")
 
 
 @dataclass(frozen=True, slots=True)

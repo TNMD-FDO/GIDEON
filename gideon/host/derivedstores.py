@@ -173,7 +173,7 @@ def store_secret(io: Host, name: str) -> str | report.Problem:
     read = secrets.read_secret(io, name)
     if read.problem is not None:
         fix = (
-            f"Run {report.command('apply')}, then retry." if read.missing else read.fix
+            report.apply_fix() if read.missing else read.fix
         )
         return report.Problem(read.problem, fix)
     if not read.value or not read.value.strip():

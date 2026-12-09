@@ -13,14 +13,13 @@ import re
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from itertools import takewhile
 from typing import TYPE_CHECKING, Final
 
 from gideon.host.render.ci import PRODUCTION_STACK
 from gideon.host.report import Problem
-from gideon.improvement.ratings import TIME_FORMAT
-from gideon.improvement.sections import Context, read_fix
+from gideon.improvement.sections import Context, parse_lines, utc_time, window_cutoff
 
 if TYPE_CHECKING:
     from gideon.improvement.measures import Figures
@@ -110,8 +109,7 @@ class RunRow:
 def statement(now: float) -> str:
     """Build the per-run query with a UTC cutoff from the report clock."""
 
-    cutoff = datetime.fromtimestamp(now, UTC) - timedelta(days=LOOKBACK_DAYS)
-    return OMISSION_STATEMENT.format(cutoff=cutoff.strftime(TIME_FORMAT))
+    return OMISSION_STATEMENT.format(cutoff=utc_time(window_cutoff(now, LOOKBACK_DAYS)))
 
 
 def _parse_row(line: str) -> RunRow | None:
@@ -138,17 +136,7 @@ def _parse_row(line: str) -> RunRow | None:
 def parse_rows(lines: tuple[str, ...]) -> tuple[RunRow, ...] | Problem:
     """Parse the run columns and report unreadable lines by count only."""
 
-    parsed: list[RunRow] = []
-    unreadable = 0
-    for line in lines:
-        row = _parse_row(line)
-        if row is None:
-            unreadable += 1
-        else:
-            parsed.append(row)
-    if unreadable:
-        return Problem(PARSE_PROBLEM.format(count=unreadable), read_fix())
-    return tuple(parsed)
+    return parse_lines(lines, _parse_row, PARSE_PROBLEM)
 
 
 def _tag_commits(stdout: str) -> dict[str, str]:

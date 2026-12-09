@@ -771,7 +771,8 @@ class Rotation(unittest.TestCase):
                     select_directory(original_directory)
 
                 root = ensure_generated(FakeHost(euid=1000))
-                self.assertEqual(root.fix, f"Run `{prefix} apply` as root, then retry.")
+                root_prefix = "gideon" if installed else "python3 -m gideon"
+                self.assertEqual(root.fix, f"Run {root_prefix} apply as root, for example with sudo.")
                 directory = ensure_generated(FakeHost(dirs=set()))
                 self.assertEqual(
                     directory.fix,

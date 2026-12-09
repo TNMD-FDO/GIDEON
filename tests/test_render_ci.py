@@ -80,6 +80,7 @@ from gideon.host.render.ci import (
     ci_instruction,
     ci_manifest,
     ci_relays,
+    ci_service_names,
 )
 from gideon.host.render.compose import (
     INTERNAL_NETWORK_NAME,
@@ -610,6 +611,19 @@ class Compose(unittest.TestCase):
                     )
                 }
             )
+
+    def test_service_names_cover_the_rendered_services_in_both_directions(self) -> None:
+        gpu = inputs()
+        projection = ci_service_names()
+        rendered: set[str] = set()
+        for host_kind, render_inputs in (
+            ("with reranker", gpu), ("without reranker", trial_inputs()), ("no GPU", replace(gpu, no_gpu=True)),
+        ):
+            with self.subTest(host_kind=host_kind):
+                names = mapping(ci_compose_document(render_inputs)["services"])
+                self.assertEqual(tuple(names), tuple(name for name in projection if name in names))
+                rendered.update(names)
+        self.assertCountEqual(projection, rendered)
 
     def test_sibling_without_a_reranker_pin_has_three_relays_and_no_reranker_settings(self) -> None:
         """A sibling follows its profile's reranker membership."""

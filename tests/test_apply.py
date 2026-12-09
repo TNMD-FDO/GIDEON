@@ -1816,7 +1816,7 @@ class Refusals(unittest.TestCase):
                 code, out, _ = apply(ApplyHost(commands, base_files()))
                 self.assertEqual(code, 1)
                 self.assertIn(
-                    f"Fix: Run {root_prefix} registry mirror on the box, then re-run apply.",
+                    f"Fix: Run {prefix} registry mirror on the box, then re-run apply.",
                     out,
                 )
 

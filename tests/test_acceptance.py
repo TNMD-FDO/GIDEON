@@ -21,7 +21,16 @@ from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import backuproots, backupset, cas, derivedstores, stack, stages, sysio
+from gideon.host import (
+    backuproots,
+    backupset,
+    cas,
+    derivedstores,
+    report,
+    stack,
+    stages,
+    sysio,
+)
 from gideon.host import install as host_install
 from gideon.host import restore as host_restore
 from gideon.host import site as host_site
@@ -636,14 +645,15 @@ class HarnessCli(unittest.TestCase):
         self.assertEqual(host.chowns, [])
 
     def test_preconditions_refuse_each_missing_requirement_with_its_fix(self) -> None:
+        kvm_fix = "Run sudo python3 -m gideon host provision --only kvm, then retry acceptance."
         cases: list[tuple[str, FakeHost, FakeFetcher, str]] = []
         cases.append(("root", FakeHost(euid=1000, commands=base_commands(), files=base_files()), FakeFetcher(), "sudo python3 -m tools.acceptance"))
         for command in TOOL_COMMANDS:
             commands = base_commands()
             del commands[command]
-            cases.append((command[0], FakeHost(commands=commands, files=base_files()), FakeFetcher(), "host provision --only kvm"))
+            cases.append((command[0], FakeHost(commands=commands, files=base_files()), FakeFetcher(), kvm_fix))
         bad_image = FakeHost(commands=base_commands(checksum="f" * 64), files=base_files())
-        cases.append(("image", bad_image, FakeFetcher(), "host provision --only kvm"))
+        cases.append(("image", bad_image, FakeFetcher(), kvm_fix))
         cases.append(("registry", FakeHost(commands=base_commands(), files=base_files()), FakeFetcher(fail=True), "registry"))
         bad_site_files = base_files()
         bad_site_files[str(SITE)] = "not: [valid"
@@ -660,7 +670,10 @@ class HarnessCli(unittest.TestCase):
                 code, out, _err, _ = invoke(host, fetcher=fetcher)
                 self.assertEqual(code, 1)
                 self.assertIn("preconditions: refuse", out)
-                self.assertIn(expected, out)
+                if expected == kvm_fix:
+                    self.assertEqual(out.splitlines()[0].partition(" Fix: ")[2], expected)
+                else:
+                    self.assertIn(expected, out)
 
     def test_a_tool_that_fails_its_version_probe_is_still_present(self) -> None:
         """Only the seam's 127 means absent (cloud-localds has no --version)."""
@@ -935,7 +948,9 @@ class FullRestoreContracts(unittest.TestCase):
 
         self.assertFalse(result.ok)
         self.assertIn(str(AGE_IDENTITY_PATH), result.detail)
-        self.assertIn("host provision --only age-identity", result.fix)
+        self.assertEqual(
+            result.fix, "Run sudo python3 -m gideon host provision --only age-identity, then retry acceptance."
+        )
         self.assertNotIn("age-keygen", [call[0][0] for call in host.calls])
         self.assertTrue(any(manifest.label in path for path in host.files))
 
@@ -945,7 +960,11 @@ class FullRestoreContracts(unittest.TestCase):
 
         self.assertFalse(result.ok)
         self.assertIn(manifest.label, result.detail)
-        self.assertIn("backup run --full", result.fix)
+        self.assertEqual(
+            result.fix,
+            "Run sudo python3 -m gideon backup run --full so the newest set is sealed "
+            "to the box identity, then retry acceptance.",
+        )
         self.assertFalse(
             any(call[0][0] in {"virsh", "ssh", "qemu-img"} for call in host.calls)
         )
@@ -3201,6 +3220,39 @@ class DomainContracts(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("image: refuse — internal error: RuntimeError: boom Fix: Inspect the image stage.", out.getvalue())
         self.assertIn("teardown: ok", out.getvalue())
+
+    def test_internal_error_renders_registered_stage_fix_in_the_current_form(self) -> None:
+        from tools.acceptance import run as run_module
+
+        def explode(_ctx: HarnessContext) -> StageResult:
+            raise RuntimeError("boom")
+
+        spec = RunSpec("HEAD", "", "gideon-acceptance", HARNESS_ROOT / "gideon-acceptance", OUT, False, None)
+        out = io.StringIO()
+        with (
+            patch.object(report, "_installed_form", False),
+            patch.dict(os.environ, {}, clear=True),
+            contextlib.redirect_stdout(out),
+        ):
+            stage = replace(STAGES[0], callable=explode)
+            report.set_installed_form(True)
+            code = run_module.run(
+                spec,
+                host=FakeHost(commands=base_commands(), files=base_files()),
+                fetcher=FakeFetcher(),
+                checkout=CHECKOUT,
+                site_path=SITE,
+                template_path=CHECKOUT / "tools/acceptance/domain.xml.tmpl",
+                sleep=lambda _seconds: None,
+                stages=(stage,),
+            )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            out.getvalue().splitlines()[0],
+            "preconditions: refuse — internal error: RuntimeError: boom "
+            "Fix: Run gideon host provision --only kvm, then retry acceptance.",
+        )
 
     def test_stage_identifiers_include_both_provision_entries(self) -> None:
         self.assertEqual(STAGE_IDENTIFIERS.count("provision"), 1)

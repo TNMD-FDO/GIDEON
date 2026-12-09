@@ -19,6 +19,7 @@ import stat
 from pathlib import Path
 from typing import Final
 
+import gideon.host.report as report
 from gideon.host.report import Problem
 from gideon.host.sysio import BytesHost, PathLike, ReadBytesHost
 
@@ -27,19 +28,29 @@ DIRECTORY_MODE: Final = 0o2770
 OBJECT_MODE: Final = 0o440
 
 _NAME: Final = re.compile(r"[0-9a-f]{64}")
-PROVISION_FIX: Final = (
-    "Run sudo python3 -m gideon host provision --only disk-layout, then retry."
-)
-_SOURCE_FIX: Final = (
-    "Write the object's bytes again from their source, or run sudo python3 -m gideon "
-    "restore --from staging --set <label> to return the whole system to a backup set that holds it."
-)
-_CORRUPT_FIX: Final = (
-    "Move the object's path aside, then write its bytes again from their source or run "
-    "sudo python3 -m gideon restore --from staging --set <label> to return the whole "
-    "system to a backup set that holds it."
-)
 _IO_FIX: Final = "Free space or repair the store root, then retry."
+
+
+def provision_fix() -> str:
+    """Tell the operator how to provision the store root."""
+
+    return f"Run {report.command('host provision --only disk-layout')}, then retry."
+
+
+def _source_fix() -> str:
+    return (
+        "Write the object's bytes again from their source, or run "
+        f"{report.command('restore --from staging --set <label>')} "
+        "to return the whole system to a backup set that holds it."
+    )
+
+
+def _corrupt_fix() -> str:
+    return (
+        "Move the object's path aside, then write its bytes again from their source or run "
+        f"{report.command('restore --from staging --set <label>')} "
+        "to return the whole system to a backup set that holds it."
+    )
 
 
 def object_path(name: str, root: PathLike = ROOT) -> Path:
@@ -70,7 +81,7 @@ def put(host: BytesHost, data: bytes, *, root: PathLike = ROOT) -> str | Problem
         if present.st_size != len(data):
             return Problem(
                 f"object {path} differs in size from the bytes that name it",
-                _CORRUPT_FIX,
+                _corrupt_fix(),
             )
     # Flushed whoever made the object and however far they got, so a recorded
     # name never precedes its object's durability.
@@ -97,11 +108,11 @@ def get(host: ReadBytesHost, name: str, *, root: PathLike = ROOT) -> bytes | Pro
     try:
         data = host.read_bytes(path)
     except FileNotFoundError:
-        return Problem(f"no object {name} at {path}", _SOURCE_FIX)
+        return Problem(f"no object {name} at {path}", _source_fix())
     except OSError as error:
         return _io_problem(error, path)
     if hashlib.sha256(data).hexdigest() != name:
-        return Problem(f"object {path} does not hash to its name", _CORRUPT_FIX)
+        return Problem(f"object {path} does not hash to its name", _corrupt_fix())
     return data
 
 
@@ -145,12 +156,12 @@ def _root_problem(host: ReadBytesHost, root: Path) -> Problem | None:
         state = host.stat(root)
     except (FileNotFoundError, NotADirectoryError, PermissionError):
         return Problem(
-            f"store root {root} is absent or closed to this process", PROVISION_FIX
+            f"store root {root} is absent or closed to this process", provision_fix()
         )
     except OSError as error:
         return _io_problem(error, root)
     if not stat.S_ISDIR(state.st_mode):
-        return Problem(f"store root {root} is not a directory", PROVISION_FIX)
+        return Problem(f"store root {root} is not a directory", provision_fix())
     return None
 
 

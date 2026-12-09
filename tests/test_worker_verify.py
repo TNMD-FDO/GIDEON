@@ -112,10 +112,12 @@ class WorkerVerify(unittest.TestCase):
             with self.subTest(installed=installed):
                 report.set_installed_form(installed)
                 command = "gideon" if installed else "sudo python3 -m gideon"
+                root_command = "gideon" if installed else "python3 -m gideon"
                 for host, expected in (
                     (
                         FakeHost(euid=1000),
-                        f"preconditions: refuse — root privileges are required Fix: Run {command} worker verify, then retry.\n",
+                        "preconditions: refuse — root privileges are required "
+                        f"Fix: Run {root_command} worker verify as root, for example with sudo.\n",
                     ),
                     (
                         FakeHost(declared=False),
@@ -203,7 +205,7 @@ class WorkerVerify(unittest.TestCase):
 
     def test_precondition_refusals_print_only_to_stderr_with_fixes(self) -> None:
         for host, phrase, fix in (
-            (FakeHost(euid=1000), "root privileges", "sudo python3 -m gideon worker verify"),
+            (FakeHost(euid=1000), "root privileges", "python3 -m gideon worker verify"),
             (FakeHost(declared=False), "no worker", "sudo python3 -m gideon apply"),
             (FakeHost(state="exited"), "not running", "logs gideon-worker"),
             (FakeHost(health="unhealthy"), "not running and healthy", "logs gideon-worker"),

@@ -3990,9 +3990,16 @@ class ThinkingBudgetFlags(unittest.TestCase):
             "--generation", generation_name, "--tuning",
         ], **_run_kwargs(host))
         self.assertEqual((code, stderr), (1, ""), stdout)
-        match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stdout)
-        assert match is not None, stdout
-        retry = build_parser().parse_args(shlex.split(match.group(1)))
+        command_path = (
+            f"eval run --slice {slice_name} --thinking-budget {budget} "
+            f"--generation {generation_name} --tuning"
+        )
+        self.assertEqual(
+            stdout.splitlines()[-1],
+            "preconditions: refuse — root privileges are required "
+            f"Fix: Run python3 -m gideon {command_path} as root, for example with sudo.",
+        )
+        retry = build_parser().parse_args(shlex.split(command_path))
         self.assertEqual((retry.slice, retry.thinking_budget, retry.generation), ([slice_name], budget, generation_name))
         self.assertTrue(retry.tuning)
 
@@ -4381,9 +4388,13 @@ class SelectionFlags(unittest.TestCase):
                     "--generation", generation_name,
                 ], **_run_kwargs(host))
                 self.assertEqual((code, stderr), (1, ""), stdout)
-                match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stdout)
-                assert match is not None, stdout
-                retry = build_parser().parse_args(shlex.split(match.group(1)))
+                command_path = f"eval run --slice {self.slice_name} --baseline off --generation {generation_name} {flag}"
+                self.assertEqual(
+                    stdout.splitlines()[-1],
+                    "preconditions: refuse — root privileges are required "
+                    f"Fix: Run python3 -m gideon {command_path} as root, for example with sudo.",
+                )
+                retry = build_parser().parse_args(shlex.split(command_path))
                 self.assertEqual((retry.unsigned, retry.tuning), (flag == "--unsigned", flag == "--tuning"))
                 self.assertEqual((retry.slice, retry.baseline, retry.generation), ([self.slice_name], "off", generation_name))
 
@@ -4472,7 +4483,7 @@ class ChallengerPair(unittest.TestCase):
                         paired_problem=None,
                     )
                     retry = "eval run --slice smoke --stack ci --kind nightly --force"
-                    self.assertEqual(request.engine_root_fix(), f"Run {prefix} {retry}, then retry.")
+                    self.assertEqual(request.challenger_retry_fix(), f"Run {prefix} {retry}, then retry.")
                     self.assertEqual(
                         request.record_root_fix(SLICE_RUNNERS["smoke"]),
                         f"Run {prefix} {retry} as root with the stack up, then retry.",

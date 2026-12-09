@@ -251,7 +251,7 @@ class Sweep(unittest.TestCase):
                  if path not in before_locks and path not in self.host.lock_errors]
         self.assertEqual(self.host.releases[releases:], list(reversed(taken)))
         for line in (out.getvalue() + err.getvalue()).splitlines():
-            if " Fix: " in line:
+            if " Fix: " in line and code != 2:
                 self.assertIn(self.retry(), line.split(" Fix: ", 1)[1])
         for argv, sql in self.host.calls:
             if argv != worker.psql_argv(self.host.directory):
@@ -500,7 +500,12 @@ class Sweep(unittest.TestCase):
                 self.host.euid = 1000
                 code, out, err = self.run_gc()
                 self.assertEqual((code, out), (2, ""))
-                self.assertIn("root privileges are required", err)
+                flags = f" --stack {CI_STACK}" if sibling else ""
+                self.assertEqual(
+                    err,
+                    "gideon index gc: root privileges are required. "
+                    f"Fix: Run python3 -m gideon index gc{flags} as root, for example with sudo.\n",
+                )
                 self.assertEqual((self.host.calls, self.host.reads, self.host.lock_paths), ([], [], []))
 
     def test_foreign_unreadable_nested_and_inaccessible_locks_preserve_the_holder(self) -> None:

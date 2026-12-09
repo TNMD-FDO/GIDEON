@@ -1686,7 +1686,7 @@ class RestoreContracts(RenderedRestoreCase):
                 record = backuplock.parse(outer_records[0])
                 self.assertIsNotNone(record)
                 assert record is not None
-                self.assertEqual(record.command, "restore")
+                self.assertEqual(record.command, report.command_name("restore"))
                 self.assertEqual(record.started, NOW)
                 self.assertEqual(
                     len(nested_returns), 2 if source == "target" else 1

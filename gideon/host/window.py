@@ -49,7 +49,7 @@ def _site_clock(
     if io.geteuid() != 0:
         return Problem(
             "root is required.",
-            f"Run {report.command(command_path, sudo=False)} as root, for example with sudo.",
+            report.root_fix(command_path),
         )
     started = aware_now(now)
     if started is None:

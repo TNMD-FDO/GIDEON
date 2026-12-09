@@ -5,13 +5,16 @@ scope, printed everywhere. Rows contain only ids, section numbers, register
 tags, figure names, and numbers. Sections never read the build-box marker, and
 this module's query seam is the report's only path to Postgres. A runner wraps
 an input two sections read, the frontend's ratings, in ``once``.
+The row states, the window with its cutoff and UTC format, and the metrics-row
+parse loop live here so that no section imports another section module.
 """
 
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Final, Literal, Protocol, get_args
 
 from gideon.evaluation.record import (
     EVAL_DATABASE,
@@ -28,6 +31,7 @@ type Scope = Literal["product", "office"]
 type RowState = Literal[
     "fired", "not fired", "not yet measurable", "skipped", "refuse", "rated", "counted"
 ]
+ROW_STATES: Final[tuple[RowState, ...]] = get_args(RowState.__value__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,3 +129,39 @@ def read_rows(
             f"metrics reader failed with exit code {result.returncode}", read_fix()
         )
     return tuple(line.strip() for line in result.stdout.splitlines() if line.strip())
+
+
+RATED_STATE: Final[RowState] = "rated"
+FEEDBACK_WINDOW_DAYS: Final[int] = 30
+TIME_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%SZ"
+_SECONDS_PER_DAY: Final[int] = 24 * 60 * 60
+
+
+def window_cutoff(now: float, days: int = FEEDBACK_WINDOW_DAYS) -> float:
+    """Return the window's cutoff in epoch seconds."""
+
+    return now - days * _SECONDS_PER_DAY
+
+
+def utc_time(seconds: float) -> str:
+    """Format epoch seconds as a UTC timestamp."""
+
+    return datetime.fromtimestamp(seconds, UTC).strftime(TIME_FORMAT)
+
+
+def parse_lines[T](
+    lines: tuple[str, ...], read: Callable[[str], T | None], problem: str
+) -> tuple[T, ...] | Problem:
+    """Read metrics rows in order and report unreadable rows by count."""
+
+    parsed: list[T] = []
+    unreadable = 0
+    for line in lines:
+        row = read(line)
+        if row is None:
+            unreadable += 1
+        else:
+            parsed.append(row)
+    if unreadable:
+        return Problem(problem.format(count=unreadable), read_fix())
+    return tuple(parsed)

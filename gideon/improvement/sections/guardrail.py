@@ -9,7 +9,6 @@ waiting block pass them by. The eval identity's deliberate trips are outside it.
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from typing import Final
 
 from gideon.guardrail.writer import (
@@ -18,16 +17,18 @@ from gideon.guardrail.writer import (
     TRIP_CHAT_ID_PATTERN,
 )
 from gideon.host.report import Problem
-from gideon.improvement import ratings
 from gideon.improvement.feedback import FeedbackReading
-from gideon.improvement.ratings import RATED_STATE
 from gideon.improvement.sections import (
+    FEEDBACK_WINDOW_DAYS,
+    RATED_STATE,
     Context,
     Row,
     RowState,
     Scope,
     SectionReport,
-    read_fix,
+    parse_lines,
+    utc_time,
+    window_cutoff,
 )
 
 TRIPS_STATEMENT: Final[str] = (
@@ -89,43 +90,35 @@ class Review:
     unkeyed: int
 
 
-def _cutoff(now: float) -> datetime:
-    return datetime.fromtimestamp(now, UTC) - timedelta(days=ratings.FEEDBACK_WINDOW_DAYS)
-
-
 def statement(now: float) -> str:
     """Build the trip query with a UTC cutoff literal from the caller's clock,
     never the server's, so both sides of the join share one window."""
 
-    return TRIPS_STATEMENT.format(cutoff=_cutoff(now).strftime(ratings.TIME_FORMAT))
+    return TRIPS_STATEMENT.format(cutoff=utc_time(window_cutoff(now)))
+
+
+def _read_row(line: str) -> TripCount | None:
+    columns = line.split("|")
+    if len(columns) != 4:
+        return None
+    family, pattern_id, chat_text, trips_text = columns
+    if (
+        not _NAME_PATTERN.fullmatch(family)
+        or not _NAME_PATTERN.fullmatch(pattern_id)
+        or (chat_text and not TRIP_CHAT_ID_PATTERN.fullmatch(chat_text))
+        or not trips_text.isascii()
+        or not trips_text.isdecimal()
+        or int(trips_text) < 1
+    ):
+        return None
+    return TripCount(family, pattern_id, chat_text or None, int(trips_text))
 
 
 def parse_rows(lines: tuple[str, ...]) -> tuple[TripCount, ...] | Problem:
     """Parse the reader's grouped rows; any unreadable row refuses the read,
     naming how many and never quoting one."""
 
-    parsed: list[TripCount] = []
-    unreadable = 0
-    for line in lines:
-        columns = line.split("|")
-        if len(columns) != 4:
-            unreadable += 1
-            continue
-        family, pattern_id, chat_text, trips_text = columns
-        if (
-            not _NAME_PATTERN.fullmatch(family)
-            or not _NAME_PATTERN.fullmatch(pattern_id)
-            or (chat_text and not TRIP_CHAT_ID_PATTERN.fullmatch(chat_text))
-            or not trips_text.isascii()
-            or not trips_text.isdecimal()
-            or int(trips_text) < 1
-        ):
-            unreadable += 1
-            continue
-        parsed.append(TripCount(family, pattern_id, chat_text or None, int(trips_text)))
-    if unreadable:
-        return Problem(PARSE_PROBLEM.format(count=unreadable), read_fix())
-    return tuple(parsed)
+    return parse_lines(lines, _read_row, PARSE_PROBLEM)
 
 
 def review(
@@ -133,7 +126,7 @@ def review(
 ) -> Review:
     """Join recent down ratings to trips by chat id, without reading text."""
 
-    cutoff = _cutoff(now)
+    cutoff = window_cutoff(now)
     pattern_trips: dict[str, int] = {}
     pattern_rated: dict[str, int] = {}
     chat_patterns: dict[str, set[str]] = {}
@@ -152,10 +145,7 @@ def review(
     reports: list[Report] = []
     elsewhere = 0
     for record in reading.records:
-        if (
-            record.rating != "down"
-            or datetime.fromtimestamp(record.created_at, UTC) < cutoff
-        ):
+        if record.rating != "down" or record.created_at < cutoff:
             continue
         pattern_ids = chat_patterns.get(record.chat_id)
         if not pattern_ids:
@@ -198,9 +188,7 @@ def _rows(result: Review) -> tuple[Row, ...]:
             RATED_STATE,
             REPORT_DETAIL.format(
                 message_id=item.message_id,
-                created_at=datetime.fromtimestamp(item.created_at, UTC).strftime(
-                    ratings.TIME_FORMAT
-                ),
+                created_at=utc_time(item.created_at),
                 pattern_ids=", ".join(item.pattern_ids),
             ),
         )
@@ -233,7 +221,7 @@ class GuardrailSection:
         result = review(trip_counts, reading, now)
         detail = HEADER_DETAIL.format(
             trips=result.trips,
-            days=ratings.FEEDBACK_WINDOW_DAYS,
+            days=FEEDBACK_WINDOW_DAYS,
             rated=len(result.reports),
             elsewhere=result.elsewhere,
             unkeyed=result.unkeyed,
@@ -243,4 +231,4 @@ class GuardrailSection:
         return SectionReport(detail, _rows(result))
 
 
-TRIPS_SECTION: Final[GuardrailSection] = GuardrailSection()
+GUARDRAIL_SECTION: Final[GuardrailSection] = GuardrailSection()

@@ -12,9 +12,8 @@ from gideon.host import stack
 from gideon.host.corpus import record
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, Host, PathLike
-from gideon.improvement import upstream
 from gideon.improvement.feedback import FeedbackReading
-from gideon.improvement.sections import Context, SectionReport, read_rows
+from gideon.improvement.sections import Context, SectionReport, read_rows, upstream
 from gideon.improvement.triggers import TriggerRegistry
 
 RENDERED = Path("/tmp/fictional-rendered")

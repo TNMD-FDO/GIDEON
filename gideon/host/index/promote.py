@@ -125,7 +125,7 @@ def run_index_promote(
     flipped = False
     try:
         if io.geteuid() != 0:
-            problem = Problem("root privileges are required.", f"Run {report.command(command_path)}.")
+            problem = Problem("root privileges are required.", report.root_fix(command_path))
             print(report.refusal(COMMAND_PATH, problem.problem, problem.fix), file=sys.stderr)
             return 2
         match = re.fullmatch(GENERATION_PATTERN, name)

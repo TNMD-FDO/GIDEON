@@ -33,11 +33,11 @@ _READY_ATTEMPTS: Final[int] = 12
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('users reconcile', sudo=False)} as root, for example with sudo."
+    return report.root_fix("users reconcile")
 
 
 def _admin_key_fix() -> str:
-    return f"Run {report.command('apply')}, then retry"
+    return report.apply_fix()
 
 
 @dataclass(frozen=True, slots=True)

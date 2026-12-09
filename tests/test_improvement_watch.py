@@ -17,7 +17,7 @@ from gideon.improvement import triggers
 from gideon.improvement.feedback import FeedbackReading
 from gideon.improvement.measures import READERS
 from gideon.improvement.sections import Context, SectionReport
-from gideon.improvement.watch import (
+from gideon.improvement.sections.triggers import (
     TRIGGERS_SECTION,
     evaluate_clause,
     evaluate_trigger,

@@ -27,7 +27,8 @@ from gideon.host import cli as host_cli
 from gideon.host import report
 from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.index.generations import COLLECTIONS
-from gideon.host.render.ci import PRODUCTION_STACK, STACKS
+from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK, STACKS
+from gideon.host.render.drill import DRILL_STACK
 from gideon.host.render.grafana import START_HERE_CARD
 
 _EVERYTHING_ELSE: Final = "Everything else\n  gideon --help, and the start-here card at "
@@ -662,6 +663,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     status = commands.add_parser("status", help=status_help, description=status_help)
     status.set_defaults(handler=_run_status, command_path="status")
+
+    logs_help = (
+        "Print GIDEON's log lines from the system journal for services and scheduled jobs. "
+        "Needs root and writes nothing."
+    )
+    logs = commands.add_parser("logs", help=logs_help, description=logs_help)
+    logs.add_argument("names", nargs="+", metavar="<name>", help="service or scheduled job name")
+    logs.add_argument("--since", metavar="<time>", help="show entries at or after this time")
+    logs.add_argument("--follow", action="store_true", help="keep printing new entries as they arrive")
+    logs.add_argument(
+        "--grep", metavar="<pattern>",
+        help="match a regular expression, case-insensitive when the pattern is all lowercase",
+    )
+    logs.add_argument(
+        "--stack", choices=(CI_STACK, DRILL_STACK), help="select a stack (default: this box's own stack)",
+    )
+    logs.set_defaults(handler=host_cli.run_logs, command_path="logs")
 
     backup = commands.add_parser("backup", help="backup set, off-box push, drill")
     backup_sub = backup.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)

@@ -12,10 +12,11 @@ from gideon.improvement.sections import (
     RowState,
     Scope,
     SectionReport,
-    read_fix,
+    parse_lines,
 )
 
 STATEMENT: Final[str] = record.WATCH_STATE_STATEMENT
+PARSE_PROBLEM: Final[str] = "metrics reader returned {count} unreadable upstream rows"
 
 
 def _utc_date(timestamp: str) -> date:
@@ -25,13 +26,7 @@ def _utc_date(timestamp: str) -> date:
 def parse_rows(lines: tuple[str, ...]) -> tuple[record.WatchState, ...] | Problem:
     """Count unreadable rows without echoing database output."""
 
-    states = tuple(record.parse_watch_state(line) for line in lines)
-    unreadable = sum(state is None for state in states)
-    if unreadable:
-        return Problem(
-            f"metrics reader returned {unreadable} unreadable upstream rows", read_fix()
-        )
-    return tuple(state for state in states if state is not None)
+    return parse_lines(lines, record.parse_watch_state, PARSE_PROBLEM)
 
 
 def _row(state: record.WatchState, build_box: bool) -> Row:

@@ -28,6 +28,7 @@ from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
+from starlette.routing import Route
 from starlette.types import Message, Receive, Scope, Send
 from test_api_completions import ASGISession, FixtureStream, GatedStream
 from test_lock_coupling import MODELS_LOCK_PATH
@@ -2938,16 +2939,17 @@ class TurnEndpoint(TurnEndpointFixture):
         path = KNOWLEDGE_ROUTE + KB_ID
         body = {**FULL_TURN, "session_token": token, "kb_ids": [KB_ID]}
         self.frontend_replies = {SESSION_ROUTE: session_reply(token), path: httpx.Response(401)}
-        kept = self.request(payload=body, eval_caller=False, private_values=(token,))
+        kept = self.request(payload=body, eval_caller=False, private_values=(token,), scrape=True)
         self.assert_refused(kept, 403, "kb_access_denied", "kb_ids")
         run_ids = {self.audit_row()["run_id"]}
+        self.assert_audit_metrics()
 
         for outcome in ("not_kept", "unknown"):
             with self.subTest(outcome=outcome):
                 self.frontend_replies = {SESSION_ROUTE: session_reply(token), path: httpx.Response(401)}
                 self.audit_connect.side_effect = OperationalError(token) if outcome == "not_kept" else None
                 self.audit_connection.execute.side_effect = [None, OperationalError(token)] if outcome == "unknown" else None
-                response = self.request(payload=body, eval_caller=False, private_values=(token,))
+                response = self.request(payload=body, eval_caller=False, private_values=(token,), scrape=True)
                 _, error = self.turn_logs
                 run_id = UUID(error.getMessage().rpartition(" run_id=")[2])
                 self.assertEqual(run_id.version, 4)
@@ -2958,6 +2960,7 @@ class TurnEndpoint(TurnEndpointFixture):
                     incident_error=f"state={denial.DENIAL_KIND} reason=kb_not_readable outcome={outcome} run_id={run_id}",
                 )
                 self.assertEqual((response.status_code, response.content), (kept.status_code, kept.content))
+                self.assert_audit_metrics((denial.DENIAL_KIND, outcome))
                 self.audit_connect.assert_awaited_once()
                 if outcome == "unknown":
                     row = self.audit_row()
@@ -3192,16 +3195,18 @@ class TurnEndpoint(TurnEndpointFixture):
 
     def test_unconfirmed_turn_audit_leaves_one_error_and_the_same_reply(self) -> None:
         self.enterContext(patch.object(objects, "extract_objects", AsyncMock(return_value=objects.TurnExtraction((), ()))))
-        baseline = self.request()
+        baseline = self.request(scrape=True)
         self.assertEqual(baseline.status_code, 200, baseline.text)
+        self.assert_audit_metrics()
         for outcome in ("not_kept", "unknown"):
             with self.subTest(outcome=outcome):
                 self.audit_connect.side_effect = OperationalError(MESSAGE) if outcome == "not_kept" else None
                 self.audit_connection.execute.side_effect = [None, OperationalError(MESSAGE)] if outcome == "unknown" else None
-                response = self.request()
+                response = self.request(scrape=True)
                 self.assertEqual((response.status_code, response.content), (baseline.status_code, baseline.content))
                 self.assertEqual(self.turn_row()["outcome"], "reply")
                 run_id = self.assert_turn_audit_error("reply", outcome)
+                self.assert_audit_metrics((turnaudit.TURN_KIND, outcome))
                 self.audit_connect.assert_awaited_once()
                 if outcome == "unknown":
                     self.assertEqual(self.audit_row()["run_id"], run_id)
@@ -3214,14 +3219,52 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(baseline.status_code, 200, baseline.text)
         for module, function in ((turnlog, "kept_values"), (turnaudit, "build_row")):
             with self.subTest(function=function), patch.object(module, function, side_effect=RuntimeError(MESSAGE)):
-                response = self.request()
+                response = self.request(scrape=True)
                 self.assertEqual((response.status_code, response.content), (baseline.status_code, baseline.content))
                 self.assert_turn_audit_error("reply", "not_built")
+                self.assert_audit_metrics((turnaudit.TURN_KIND, "not_built"))
                 self.audit_connect.assert_not_called()
                 if module is turnaudit:
                     self.assertEqual(self.turn_row()["outcome"], "reply")
                 else:
                     self.dispatch.assert_not_called()
+
+    def test_raising_audit_writer_counts_unknown_and_preserves_the_reply(self) -> None:
+        """An audit writer exception leaves the row's confirmation unknown."""
+        self.enterContext(patch.object(objects, "extract_objects", AsyncMock(return_value=objects.TurnExtraction((), ()))))
+        baseline = self.request()
+        self.assertEqual(baseline.status_code, 200, baseline.text)
+        build_app = self.app
+        attempted: list[auditlog.AuditRow] = []
+
+        async def fail_write(row: auditlog.AuditRow, *, collector: measures.TurnMeasures | None = None) -> auditlog.Outcome:
+            attempted.append(row)
+            raise RuntimeError(MESSAGE)
+
+        def app_with_raising_writer(settings: Settings, rows: Sequence[LiveRow] | None) -> Starlette:
+            app = build_app(settings, rows)
+            route, = (route for route in app.routes if isinstance(route, Route) and route.path == "/turn")
+            self.enterContext(patch.object(route.endpoint, "_write_audit", new=fail_write))
+            return app
+
+        with patch.object(self, "app", side_effect=app_with_raising_writer):
+            response = self.request(scrape=True)
+
+        row, = attempted
+        self.assertEqual((response.status_code, response.content), (baseline.status_code, baseline.content))
+        self.assertEqual(self.turn_row()["outcome"], "reply")
+        self.assertEqual(self.assert_turn_audit_error("reply", "unknown"), row.run_id)
+        self.assert_audit_metrics((row.kind, "unknown"))
+        self.audit_connect.assert_not_called()
+
+    def assert_audit_metrics(self, counted_pair: tuple[str, str] | None = None) -> None:
+        metric = measures.AUDIT_ROWS_UNCONFIRMED_METRIC
+        expected = {
+            f'{metric}{{kind="{kind}",outcome="{outcome}"}}': int((kind, outcome) == counted_pair)
+            for kind, outcome in measures.AUDIT_UNCONFIRMED_PAIRS
+        }
+        actual = {series: value for series, value in self.metrics_after.items() if series.startswith(f"{metric}{{")}
+        self.assertEqual(actual, expected)
 
     def assert_turn_audit_error(self, reason: str, outcome: str) -> UUID:
         error, = self.turn_logs

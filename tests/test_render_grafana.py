@@ -43,6 +43,8 @@ from gideon.host.render.engine import ENGINE_JOB_NAME
 from gideon.host.render.facts import HostFacts
 from gideon.host.render.grafana import (
     ARCHIVE_PUSH_OVERDUE_SECONDS,
+    AUDIT_ROWS_UNCONFIRMED_METRIC,
+    AUDIT_UNCONFIRMED_WINDOW_MINUTES,
     BACKUP_PUSH_AGE_TITLE,
     BACKUP_SET_AGE_TITLE,
     BACKUP_TEMPLATE,
@@ -1314,6 +1316,7 @@ class Alerting(unittest.TestCase):
             "gideon-rerank-timeouts",
             "gideon-turn-slo-breach",
             "gideon-search-unavailable",
+            "gideon-audit-row-unconfirmed",
             "gideon-nightly-run-failed",
             "gideon-nightly-run-aborted",
             "gideon-nightly-run-overdue",
@@ -1614,6 +1617,7 @@ class Alerting(unittest.TestCase):
             ("gideon-rerank-timeouts", "0s", RERANK_TIMEOUTS_WINDOW_MINUTES, "gt", 0),
             ("gideon-turn-slo-breach", TURN_SLO_PENDING_PERIOD, TURN_SLO_WINDOW_MINUTES, "lt", TURN_SLO_SHARE),
             ("gideon-search-unavailable", "0s", SEARCH_UNAVAILABLE_WINDOW_MINUTES, "gt", 0),
+            ("gideon-audit-row-unconfirmed", "0s", AUDIT_UNCONFIRMED_WINDOW_MINUTES, "gt", 0),
         ):
             with self.subTest(rule=uid):
                 rule = rules[uid]
@@ -1657,6 +1661,18 @@ class Alerting(unittest.TestCase):
             rule["data"][0]["model"]["expr"],
             f'sum(increase({TURNS_METRIC}{{job="{API_METRICS_JOB_NAME}",outcome="{TURN_FAILED_OUTCOME}",'
             f'state="{TURN_NO_LIVE_GENERATION_STATE}"}}[{SEARCH_UNAVAILABLE_WINDOW_MINUTES}m]))',
+        )
+
+    def test_unconfirmed_audit_rule_groups_counter_increases_by_kind(self) -> None:
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
+        rule = next(rule for group in groups for rule in group["rules"] if rule["uid"] == "gideon-audit-row-unconfirmed")
+        self.assertEqual(rule["title"], "Audit row unconfirmed")
+        self.assertEqual(rule["annotations"]["summary"], "An audit row of kind {{ $labels.kind }} was not confirmed kept")
+        self.assertEqual(AUDIT_ROWS_UNCONFIRMED_METRIC, measures.AUDIT_ROWS_UNCONFIRMED_METRIC)
+        self.assertEqual(
+            rule["data"][0]["model"]["expr"],
+            f'sum by (kind) (increase({AUDIT_ROWS_UNCONFIRMED_METRIC}{{job="{API_METRICS_JOB_NAME}"}}'
+            f'[{AUDIT_UNCONFIRMED_WINDOW_MINUTES}m]))',
         )
 
     def test_turn_slo_query_uses_exact_user_buckets_and_guards_empty_windows(self) -> None:
@@ -1779,6 +1795,7 @@ class Alerting(unittest.TestCase):
             "gideon-rerank-timeouts",
             "gideon-turn-slo-breach",
             "gideon-search-unavailable",
+            "gideon-audit-row-unconfirmed",
         }
         self.assertEqual(uids_by_host[True], uids_by_host[False] - gpu_only_rules)
 

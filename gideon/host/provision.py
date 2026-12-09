@@ -60,7 +60,7 @@ _SITE_PATH: Final = "/etc/gideon/site.yaml"
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('host provision', sudo=False)} as root, for example with sudo."
+    return report.root_fix("host provision")
 
 
 def _one_line(value: str) -> str:
@@ -411,7 +411,7 @@ def run_provision(
     io = host or RealHost()
     if io.geteuid() != 0:
         print(
-            refusal("host provision", "root is required", _root_fix()),
+            refusal("host provision", "root is required.", _root_fix()),
             file=sys.stderr,
         )
         return 1

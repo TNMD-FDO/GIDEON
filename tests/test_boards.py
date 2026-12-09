@@ -1239,12 +1239,16 @@ class BoardRows(unittest.TestCase):
         self.assertEqual(len(stdout.splitlines()), 1)
 
     def test_no_provisioned_board_without_uid_refuses_with_fix(self) -> None:
-        host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
-        host.files.pop(str(BOARD_PATH))
-        code, stdout, _ = self.invoke(host, FakePage(host, []))
-        self.assertEqual(code, 1)
-        self.assertIn("preconditions: refuse — no provisioned boards", stdout)
-        self.assertIn("Fix: Run sudo python3 -m gideon apply", stdout)
+        for installed, prefix in ((False, "sudo python3 -m gideon"), (True, "gideon")):
+            with self.subTest(installed=installed), patch.object(report, "_installed_form", installed):
+                host = FakeHost(board_document("example-board", [("Figure", "timeseries")]))
+                host.files.pop(str(BOARD_PATH))
+                code, stdout, stderr = self.invoke(host, FakePage(host, []))
+                self.assertEqual((code, stderr), (1, ""))
+                self.assertEqual(
+                    stdout,
+                    f"preconditions: refuse — no provisioned boards are rendered Fix: Run {prefix} apply, then retry.\n",
+                )
 
     def test_navigation_failure_continues_to_next_board(self) -> None:
         first_uid, second_uid = "first-board", "second-board"

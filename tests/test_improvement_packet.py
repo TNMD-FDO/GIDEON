@@ -21,7 +21,7 @@ from gideon import guardrail
 from gideon.api import stamp
 from gideon.cli import main
 from gideon.evaluation import record
-from gideon.host import backupset, report, stores
+from gideon.host import backupset, owuifeedbackshapes, report, stores
 from gideon.host.render.owui import LEGAL_PIPE_ID
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, CompletedText, Host, PathLike
@@ -398,24 +398,44 @@ class SnapshotAdapter(unittest.TestCase):
         self.assertEqual(command[command.index("-d") + 1], owuisnapshot.FRONTEND_DATABASE)
 
         sql = owuisnapshot.statement(100, 200)
+        messages = "".join(f"->'{key}'" for key in owuifeedbackshapes.SNAPSHOT_MESSAGES_PATH)
         for selected in (
-            "data->'rating'",
-            "data->'reason' AS reason",
-            "'reason', reason",
-            "data->>'model_id'",
-            "meta->>'chat_id'",
-            "meta->>'message_id'",
-            "snapshot->'chat'->'chat'->'history'->'messages'",
-            "rated_message->>'parentId'",
-            "rated_message->>'content'",
-            "rated_message->>'role'",
+            f"FROM {owuifeedbackshapes.FEEDBACK_TABLE}\n",
+            f"WHERE {owuifeedbackshapes.TYPE_KEY} = '{owuifeedbackshapes.RATING_TYPE}'",
+            f"        {owuifeedbackshapes.ID_KEY},",
+            f"        {owuifeedbackshapes.CREATED_AT_KEY},",
+            f"{owuifeedbackshapes.DATA_KEY}->'{owuifeedbackshapes.RATING_KEY}'",
+            f"{owuifeedbackshapes.DATA_KEY}->'{owuifeedbackshapes.REASON_KEY}'"
+            f" AS {owuifeedbackshapes.REASON_KEY}",
+            f"'{owuifeedbackshapes.REASON_KEY}', {owuifeedbackshapes.REASON_KEY}",
+            f"{owuifeedbackshapes.DATA_KEY}->>'{owuifeedbackshapes.MODEL_ID_KEY}'",
+            f"{owuifeedbackshapes.META_KEY}->>'{owuifeedbackshapes.CHAT_ID_KEY}'",
+            f"{owuifeedbackshapes.META_KEY}->>'{owuifeedbackshapes.MESSAGE_ID_KEY}'",
+            f"{owuifeedbackshapes.SNAPSHOT_KEY}{messages}",
+            f"rated_message->>'{owuifeedbackshapes.PARENT_ID_KEY}'",
+            f"rated_message->>'{owuifeedbackshapes.CONTENT_KEY}'",
+            f"rated_message->>'{owuifeedbackshapes.ROLE_KEY}'",
         ):
             with self.subTest(selected=selected):
                 self.assertIn(selected, sql)
+        for key in (
+            owuifeedbackshapes.ID_KEY,
+            owuifeedbackshapes.CREATED_AT_KEY,
+            owuifeedbackshapes.RATING_KEY,
+            owuifeedbackshapes.REASON_KEY,
+            owuifeedbackshapes.MODEL_ID_KEY,
+            owuifeedbackshapes.CHAT_ID_KEY,
+            owuifeedbackshapes.MESSAGE_ID_KEY,
+            owuifeedbackshapes.ANSWER_KEY,
+            owuifeedbackshapes.ANSWER_ROLE_KEY,
+            owuifeedbackshapes.QUESTION_KEY,
+        ):
+            with self.subTest(projected=key):
+                self.assertIn(f"\n    '{key}', ", sql)
         for excluded in ("comment", "tags", "user_id", "message_index", "sibling_model_ids"):
             with self.subTest(excluded=excluded):
                 self.assertNotIn(excluded, sql)
-        self.assertNotIn("data->>'reason'", sql)
+        self.assertNotIn(f"{owuifeedbackshapes.DATA_KEY}->>'{owuifeedbackshapes.REASON_KEY}'", sql)
 
         host = FakeHost()
         reading = owuisnapshot.read(cast(Host, host), "/tmp/fictional-rendered", 100, 200)
@@ -424,6 +444,80 @@ class SnapshotAdapter(unittest.TestCase):
         argv, stdin = host.run_calls[0]
         self.assertEqual(stdin, sql)
         self.assertNotIn(sql, argv)
+
+    def test_statement_matches_the_recorded_bytes(self) -> None:
+        recorded = r"""\set snapshot_start 1700000000
+\set snapshot_end 1700086400
+WITH selected AS (
+    SELECT
+        id,
+        created_at,
+        data->'rating' AS rating,
+        data->'reason' AS reason,
+        data->>'model_id' AS model_id,
+        meta->>'chat_id' AS chat_id,
+        meta->>'message_id' AS message_id,
+        snapshot->'chat'->'chat'->'history'->'messages' AS messages
+    FROM feedback
+    WHERE type = 'rating'
+      AND created_at >= :snapshot_start
+      AND created_at < :snapshot_end
+), rated AS (
+    SELECT
+        id,
+        created_at,
+        rating,
+        reason,
+        model_id,
+        chat_id,
+        message_id,
+        messages,
+        messages->message_id AS rated_message
+    FROM selected
+)
+SELECT json_build_object(
+    'id', id,
+    'created_at', created_at,
+    'rating', rating,
+    'reason', reason,
+    'model_id', model_id,
+    'chat_id', chat_id,
+    'message_id', message_id,
+    'answer', rated_message->>'content',
+    'answer_role', rated_message->>'role',
+    'question', messages->(rated_message->>'parentId')->>'content'
+)::text
+FROM rated
+ORDER BY created_at, id;"""
+        self.assertEqual(owuisnapshot.statement(1700000000, 1700086400).encode(), recorded.encode())
+
+    def test_statement_refuses_invalid_bounds(self) -> None:
+        invalid_bounds: tuple[object, ...] = (-1, True, 1.5)
+        for value in invalid_bounds:
+            for bound, start, end in (("start", value, 200), ("end", 100, value)):
+                with self.subTest(bound=bound, value=value):
+                    with self.assertRaises(ValueError) as raised:
+                        owuisnapshot.statement(cast(int, start), cast(int, end))
+                    self.assertEqual(str(raised.exception), f"{bound} must be a non-negative integer")
+
+    def test_projected_rows_missing_a_required_key_are_skipped(self) -> None:
+        row = _fixture_rows()[0]
+        reading = owuisnapshot.decode_lines([json.dumps(row)])
+        self.assertEqual(len(reading.turns), 1)
+        self.assertEqual(reading.skipped, 0)
+        for key in (
+            owuifeedbackshapes.ID_KEY,
+            owuifeedbackshapes.CREATED_AT_KEY,
+            owuifeedbackshapes.RATING_KEY,
+            owuifeedbackshapes.MODEL_ID_KEY,
+            owuifeedbackshapes.CHAT_ID_KEY,
+            owuifeedbackshapes.MESSAGE_ID_KEY,
+        ):
+            with self.subTest(missing=key):
+                incomplete = row.copy()
+                del incomplete[key]
+                reading = owuisnapshot.decode_lines([json.dumps(incomplete)])
+                self.assertEqual(reading, SnapshotReading((), 1))
 
     def test_decode_lines_counts_bad_rows_and_constant_values_follow_registries(self) -> None:
         lines = FIXTURE.read_text(encoding="utf-8").splitlines()
@@ -551,12 +645,12 @@ class CandidateCommand(unittest.TestCase):
                 host = FakeHost(euid=1000)
                 with patch.dict(os.environ, environment, clear=True):
                     code, stdout, stderr = self._invoke(host, FixtureSource([]))
-                prefix = "gideon" if installed else "sudo python3 -m gideon"
+                prefix = "gideon" if installed else "python3 -m gideon"
                 self.assertEqual((code, stdout), (1, ""))
                 self.assertEqual(
                     stderr,
                     "gideon eval candidates: this command must run as root "
-                    f"Fix: Run {prefix} eval candidates --out <dir>, then retry.\n",
+                    f"Fix: Run {prefix} eval candidates --out <dir> as root, for example with sudo.\n",
                 )
                 self.assertEqual((host.reads, host.events), ([], []))
 
@@ -624,7 +718,7 @@ class CandidateCommand(unittest.TestCase):
 
     def test_each_preflight_refusal_has_a_fix_and_writes_nothing(self) -> None:
         cases: list[tuple[str, FakeHost, str, str | None, str]] = [
-            ("root", FakeHost(euid=1000), str(OUTPUT_PATH), MONTH, "sudo python3 -m gideon eval candidates --out <dir>"),
+            ("root", FakeHost(euid=1000), str(OUTPUT_PATH), MONTH, "python3 -m gideon eval candidates --out <dir>"),
             ("site", FakeHost(site_text=None), str(OUTPUT_PATH), MONTH, "Correct the site file, then retry."),
             ("month", FakeHost(), str(OUTPUT_PATH), "2023-13", "Supply --month YYYY-MM, then retry."),
             ("output", FakeHost(), "/opt/gideon/candidates", MONTH, "under /root"),

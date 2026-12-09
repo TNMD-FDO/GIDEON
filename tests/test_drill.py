@@ -1161,7 +1161,7 @@ class StoreChecks(unittest.TestCase):
         self.assertEqual(sleeps, [drill._ENGINE_POLL_SECONDS] * 2)
         claim_record = backuplock.parse(host.lock_records[-1])
         assert claim_record is not None
-        self.assertEqual(claim_record.command, report.command("backup drill", sudo=False))
+        self.assertEqual(claim_record.command, report.command_name("backup drill"))
         self._assert_engine_released_before_teardown(host)
 
     def test_engine_wait_refuses_at_the_bound_with_the_last_holder(self) -> None:

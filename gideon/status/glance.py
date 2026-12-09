@@ -4,10 +4,11 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import gideon
 from gideon.evaluation import record
-from gideon.host import backupset, report, stack, tls
+from gideon.host import announcements, backupset, report, stack, tls, windowrecord
 from gideon.host.checks import format_gb
 from gideon.host.checks.capacity import DATA_DF_ARGV, parse_size_and_available
 from gideon.host.report import Problem, one_line
@@ -70,6 +71,31 @@ def version_fact() -> Fact:
     return Fact("version", gideon.__version__, "")
 
 
+def window_fact(host: Host, rendered_dir: PathLike, timezone: str, now: datetime) -> Fact:
+    """Report the standing maintenance window in office time."""
+
+    name = "maintenance window"
+    try:
+        zone = ZoneInfo(timezone)
+    except ZoneInfoNotFoundError:
+        return failure(
+            name,
+            "the office timezone could not be loaded.",
+            "Install timezone data or correct office.timezone in the site file, "
+            f"then run {report.command('status')}.",
+        )
+
+    event = windowrecord.newest(host, rendered_dir)
+    if isinstance(event, Problem):
+        return failure(name, event.problem, event.fix)
+    window = windowrecord.standing_window(event, now)
+    if window is None:
+        return Fact(name, "none", "")
+    if windowrecord.phase(window, now) == "ahead":
+        return Fact(name, f"next from {announcements.office_time(window.starts_at, zone)}", "")
+    return Fact(name, f"under way until {announcements.office_time(window.ends_at, zone)}", "")
+
+
 def service_counts(
     host: Host, rendered_dir: PathLike
 ) -> tuple[tuple[str, ...], int, tuple[str, ...]] | Problem:
@@ -80,7 +106,7 @@ def service_counts(
         return declared
     running = stack.running_services(host, rendered_dir)
     if running is None:
-        return Problem("Compose service status is unavailable.", _retry_fix("apply"))
+        return Problem("Compose service status is unavailable.", report.apply_fix())
     active = set(running)
     missing = tuple(service for service in declared if service not in active)
     return declared, len(declared) - len(missing), missing

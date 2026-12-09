@@ -228,7 +228,7 @@ class _Request:
         set_flag = " --set <dir>" if self.supplied_set else ""
         return f"eval run --slice {self.slice_name}{set_flag}{ranked_flag}{assessed_flag}{command_flags}"
 
-    def engine_root_fix(self, slice_spec: SliceSpec | None = None) -> str:
+    def challenger_retry_fix(self, slice_spec: SliceSpec | None = None) -> str:
         return f"Run {report.command(self.retry_command(slice_spec=slice_spec))}, then retry."
 
     def record_root_fix(self, slice_spec: SliceSpec) -> str:
@@ -1198,12 +1198,12 @@ def _prepare_image(seams: _Seams, registry: str) -> ImageAccess | Problem:
     except (OSError, subprocess.SubprocessError):
         return Problem(
             "gideon image presence could not be checked",
-            f"Run {report.command('registry mirror', sudo=False)}, then retry.",
+            f"Run {report.command('registry mirror')}, then retry.",
         )
     if probe.returncode != 0:
         return Problem(
             "gideon image is absent from the Docker daemon",
-            f"Run {report.command('registry mirror', sudo=False)}, then retry.",
+            f"Run {report.command('registry mirror')}, then retry.",
         )
     return ImageAccess(reference, seams.checkout)
 
@@ -1429,7 +1429,7 @@ def _prepare_on_box(
                 "preconditions",
                 False,
                 "root privileges are required",
-                request.engine_root_fix(slice_spec),
+                report.root_fix(request.retry_command(slice_spec=slice_spec)),
             )
         )
         return None
@@ -2617,7 +2617,7 @@ def run_eval(
                         False,
                         f"challenger run {challenger_id} did not start: release run {release_id} "
                         "was not recorded or was partial, so nothing can pair",
-                        request.engine_root_fix(),
+                        request.challenger_retry_fix(),
                     )
                 )
                 return 1

@@ -22,7 +22,7 @@ from test_owui import Frontend, factory_for
 from test_render import artifact_source_files, trial_inputs
 from test_render_ci import inputs
 
-from gideon.host import nogpu, owui
+from gideon.host import nogpu, owui, report
 from gideon.host import stack as host_stack
 from gideon.host.render import ARTIFACTS, RenderInputs
 from gideon.host.render.api import (
@@ -345,20 +345,23 @@ class Preconditions(unittest.TestCase):
         )
 
     def test_each_production_network_refusal_names_the_network_and_apply_fix(self) -> None:
-        for key in (INTEGRATION_NETWORK_NAME, INTERNAL_NETWORK_NAME):
-            for outcome in (1, OSError("docker unavailable")):
-                with self.subTest(network=key, outcome=outcome):
-                    host = FakeHost()
-                    host.network_results[network_name(key)] = outcome
+        for installed, prefix in ((False, "sudo python3 -m gideon"), (True, "gideon")):
+            with patch.object(report, "_installed_form", installed):
+                for key in (INTEGRATION_NETWORK_NAME, INTERNAL_NETWORK_NAME):
+                    for outcome in (1, OSError("docker unavailable")):
+                        with self.subTest(installed=installed, network=key, outcome=outcome):
+                            host = FakeHost()
+                            command = ("docker", "network", "inspect", network_name(key))
+                            host.network_results[network_name(key)] = outcome
 
-                    result = self.result(host)
+                            result = self.result(host)
 
-                    self.assertFalse(result.ok)
-                    self.assertEqual(result.name, "preconditions")
-                    self.assertIn(f"{key} Docker network", result.detail)
-                    self.assertEqual(result.fix, "Run sudo python3 -m gideon apply, then retry.")
-                    self.assertEqual(host.commands[-1], ("docker", "network", "inspect", network_name(key)))
-                    self.assertEqual(host.writes, [])
+                            self.assertFalse(result.ok)
+                            self.assertEqual(result.name, "preconditions")
+                            self.assertIn(f"{key} Docker network", result.detail)
+                            self.assertEqual(result.fix, f"Run {prefix} apply, then retry.")
+                            self.assertEqual(host.commands[-1], command)
+                            self.assertEqual(host.writes, [])
 
     def test_refusal_matrix_names_the_fix_and_stops_at_preconditions(self) -> None:
         cases = (
@@ -376,6 +379,8 @@ class Preconditions(unittest.TestCase):
                 if name == "network":
                     self.assertIn("integration Docker network", result.detail)
                     self.assertEqual(result.fix, "Run sudo python3 -m gideon apply, then retry.")
+                elif name == "data root":
+                    self.assertEqual(result.fix, "Run sudo python3 -m gideon host provision, then retry.")
 
     @staticmethod
     def _no_gpu_host() -> FakeHost:

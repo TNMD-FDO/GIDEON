@@ -372,7 +372,7 @@ class Reload(unittest.TestCase):
                 self.assertEqual((code, out), (1, ""))
                 self.assertEqual(
                     err,
-                    f"gideon tls reload: rendered Compose file is missing: {RENDERED}/compose.yaml. Fix: Run {apply_command} apply first, then re-run tls reload.\n",
+                    f"gideon tls reload: rendered Compose file is missing: {RENDERED}/compose.yaml. Fix: Run {apply_command} apply, then retry.\n",
                 )
                 if installed:
                     self.assertNotIn("python3 -m gideon", err)

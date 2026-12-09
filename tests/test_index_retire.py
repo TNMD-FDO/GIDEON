@@ -304,8 +304,11 @@ class Retire(unittest.TestCase):
         before = copy.deepcopy(self.host.rows)
         code, out, err = self.run_retire()
         self.assertEqual((code, out), (2, ""))
-        self.assertIn("gideon index retire: root privileges are required.", err)
-        self.assertIn(f"Fix: Run {report.command(f'index retire {self.host.name}')}", err)
+        self.assertEqual(
+            err,
+            "gideon index retire: root privileges are required. "
+            f"Fix: Run python3 -m gideon index retire {self.host.name} as root, for example with sudo.\n",
+        )
         self.assertEqual(self.host.lock_paths, [])
         self.assertEqual(self.host.calls, [])
         self.assert_untouched(before)

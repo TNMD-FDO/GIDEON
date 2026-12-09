@@ -15,13 +15,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 type PathLike = str | os.PathLike[str]
 type Command = Sequence[str]
 type CompletedText = subprocess.CompletedProcess[str]
+
+_STREAM_STDERR_LIMIT = 4096
+_STREAM_TERMINATE_TIMEOUT = 1.0
 
 
 class Host(Protocol):
@@ -107,6 +110,33 @@ class WritableBytesHost(BytesHost, Protocol):
     def write_bytes(self, path: PathLike, data: bytes, *, mode: int = 0o644) -> None: ...
 
 
+class CommandStream(Iterator[str]):
+    """A child's stdout lines, with returncode and stderr set at exhaustion."""
+
+    def __init__(
+        self, lines: Iterator[str], finish: Callable[[], tuple[int, str]]
+    ) -> None:
+        self._lines = lines
+        self._finish = finish
+        self.returncode: int | None = None
+        self.stderr = ""
+
+    def __next__(self) -> str:
+        if self.returncode is not None:
+            raise StopIteration
+        try:
+            return next(self._lines)
+        except StopIteration:
+            self.returncode, self.stderr = self._finish()
+            raise
+
+
+class StreamingHost(Host, Protocol):
+    """The host operations plus a context-managed read of a child's stdout."""
+
+    def stream(self, argv: Command) -> contextlib.AbstractContextManager[CommandStream]: ...
+
+
 class RealHost:
     """The production host operations, advisory lock, and byte-object I/O."""
 
@@ -154,14 +184,54 @@ class RealHost:
         except FileNotFoundError:
             # An absent binary is a normal pre-converge state (docker, nvidia-ctk
             # before their steps run); degrade to the shell's 127, never a crash.
+            returncode, stderr = _command_not_found(argv)
             result: CompletedText = subprocess.CompletedProcess(
-                list(argv), 127, "", f"{argv[0]}: command not found"
+                list(argv), returncode, "", stderr
             )
             if check:
                 raise subprocess.CalledProcessError(
                     result.returncode, list(argv), result.stdout, result.stderr
                 ) from None
             return result
+
+    @contextlib.contextmanager
+    def stream(self, argv: Command) -> Iterator[CommandStream]:
+        args = list(argv)
+        with tempfile.TemporaryFile() as stderr:
+            try:
+                process = subprocess.Popen(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            except FileNotFoundError:
+                yield CommandStream(iter(()), lambda: _command_not_found(args))
+                return
+
+            def finish() -> tuple[int, str]:
+                returncode = process.wait()
+                stderr.seek(0)
+                return returncode, stderr.read(_STREAM_STDERR_LIMIT).decode(
+                    "utf-8", errors="replace"
+                )
+
+            with process:
+                assert process.stdout is not None
+                try:
+                    yield CommandStream(process.stdout, finish)
+                finally:
+                    if process.poll() is None:
+                        try:
+                            process.terminate()
+                            with contextlib.suppress(subprocess.TimeoutExpired):
+                                process.wait(timeout=_STREAM_TERMINATE_TIMEOUT)
+                        finally:
+                            if process.poll() is None:
+                                process.kill()
+                                process.wait()
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         return Path(path).read_text(encoding=encoding)
@@ -322,6 +392,10 @@ class RealHost:
         descriptor = self._lock_descriptors.pop(os.fspath(path), None)
         if descriptor is not None:
             os.close(descriptor)
+
+
+def _command_not_found(argv: Command) -> tuple[int, str]:
+    return 127, f"{argv[0]}: command not found"
 
 
 def _read_descriptor(descriptor: int) -> str:

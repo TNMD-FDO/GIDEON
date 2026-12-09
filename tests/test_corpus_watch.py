@@ -410,9 +410,16 @@ class Watch(unittest.TestCase):
                 code, out, err = self.run_watch()
                 self.assertEqual(code, 1)
                 self.assertEqual(out, "")
-                self.assertIn(detail, err)
-                self.assertIn("Fix:", err)
-                self.assertIn(report.command("corpus watch"), err)
+                if detail == "root privileges":
+                    self.assertEqual(
+                        err,
+                        "preconditions: refuse — root privileges are required "
+                        "Fix: Run python3 -m gideon corpus watch as root, for example with sudo.\n",
+                    )
+                else:
+                    self.assertIn(detail, err)
+                    self.assertIn("Fix:", err)
+                    self.assertIn(report.command("corpus watch"), err)
                 self.assertEqual(self.host.calls, [])
 
     def test_held_lock_refuses_then_a_run_releases_it(self) -> None:

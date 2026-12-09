@@ -10,9 +10,16 @@ from typing import Literal, cast
 from gideon.guardrail import writer
 from gideon.host.report import Problem
 from gideon.host.sysio import Host
-from gideon.improvement import ratings, trips
 from gideon.improvement.feedback import FeedbackReading, FeedbackRecord
-from gideon.improvement.sections import Context, SectionReport, read_fix
+from gideon.improvement.sections import (
+    FEEDBACK_WINDOW_DAYS,
+    RATED_STATE,
+    TIME_FORMAT,
+    Context,
+    SectionReport,
+    guardrail,
+    read_fix,
+)
 from gideon.improvement.triggers import TriggerRegistry
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,11 +29,11 @@ TRIP_LINES = (
     "fictional-family|fictional-pattern-b||4",
 )
 TRIPS = (
-    trips.TripCount("fictional-family", "fictional-pattern-a", "fictional-chat-a", 2),
-    trips.TripCount("fictional-family", "fictional-pattern-b", "fictional-chat-a", 1),
-    trips.TripCount("fictional-family", "fictional-pattern-c", "fictional-chat-b", 3),
-    trips.TripCount("fictional-family", "fictional-pattern-d", None, 4),
-    trips.TripCount("fictional-family", "fictional-pattern-e", "fictional-chat-e", 1),
+    guardrail.TripCount("fictional-family", "fictional-pattern-a", "fictional-chat-a", 2),
+    guardrail.TripCount("fictional-family", "fictional-pattern-b", "fictional-chat-a", 1),
+    guardrail.TripCount("fictional-family", "fictional-pattern-c", "fictional-chat-b", 3),
+    guardrail.TripCount("fictional-family", "fictional-pattern-d", None, 4),
+    guardrail.TripCount("fictional-family", "fictional-pattern-e", "fictional-chat-e", 1),
 )
 
 
@@ -43,7 +50,7 @@ def _record(
 
 
 def _reading() -> FeedbackReading:
-    cutoff = NOW - ratings.FEEDBACK_WINDOW_DAYS * 24 * 60 * 60
+    cutoff = NOW - FEEDBACK_WINDOW_DAYS * 24 * 60 * 60
     return FeedbackReading(
         (
             _record("down", "fictional-chat-a", "fictional-message-b", int(NOW - 10)),
@@ -77,10 +84,10 @@ def _context(
 class GuardrailTrips(unittest.TestCase):
     def test_statement_uses_fixed_utc_cutoff_and_writer_constants(self) -> None:
         fixed_clock = datetime.fromtimestamp(NOW, UTC)
-        cutoff = (fixed_clock - timedelta(days=ratings.FEEDBACK_WINDOW_DAYS)).strftime(
-            ratings.TIME_FORMAT
+        cutoff = (fixed_clock - timedelta(days=FEEDBACK_WINDOW_DAYS)).strftime(
+            TIME_FORMAT
         )
-        query = trips.statement(NOW)
+        query = guardrail.statement(NOW)
 
         self.assertEqual(query.count(cutoff), 1)
         self.assertIn(writer.GUARDRAIL_TRIPS_TABLE, query)
@@ -89,54 +96,54 @@ class GuardrailTrips(unittest.TestCase):
         self.assertIn("ORDER BY family, pattern_id, chat_id", query)
 
     def test_parser_reads_group_columns_and_empty_chat_id(self) -> None:
-        parsed = trips.parse_rows(TRIP_LINES)
+        parsed = guardrail.parse_rows(TRIP_LINES)
 
         self.assertEqual(
             parsed,
             (
-                trips.TripCount(
+                guardrail.TripCount(
                     "fictional-family", "fictional-pattern-a", "fictional-chat-a", 2
                 ),
-                trips.TripCount("fictional-family", "fictional-pattern-b", None, 4),
+                guardrail.TripCount("fictional-family", "fictional-pattern-b", None, 4),
             ),
         )
 
     def test_parser_counts_malformed_rows_without_quoting_them(self) -> None:
         malformed = "FICTIONAL_READER_SENTINEL|not-a-row"
-        result = trips.parse_rows(
+        result = guardrail.parse_rows(
             (TRIP_LINES[0], malformed, "fictional-family|fictional-pattern|fictional-chat|x")
         )
 
         self.assertIsInstance(result, Problem)
         assert isinstance(result, Problem)
-        self.assertEqual(result.problem, trips.PARSE_PROBLEM.format(count=2))
+        self.assertEqual(result.problem, guardrail.PARSE_PROBLEM.format(count=2))
         self.assertEqual(result.fix, read_fix())
         self.assertNotIn(malformed, result.problem)
         self.assertNotIn(malformed, result.fix)
 
     def test_review_joins_recent_down_ratings_by_chat_id(self) -> None:
-        result = trips.review(TRIPS, _reading(), NOW)
+        result = guardrail.review(TRIPS, _reading(), NOW)
 
         self.assertEqual(
             result.patterns,
             (
-                trips.PatternTrips("fictional-pattern-a", 2, 2),
-                trips.PatternTrips("fictional-pattern-b", 1, 2),
-                trips.PatternTrips("fictional-pattern-c", 3, 0),
-                trips.PatternTrips("fictional-pattern-d", 4, 0),
-                trips.PatternTrips("fictional-pattern-e", 1, 0),
+                guardrail.PatternTrips("fictional-pattern-a", 2, 2),
+                guardrail.PatternTrips("fictional-pattern-b", 1, 2),
+                guardrail.PatternTrips("fictional-pattern-c", 3, 0),
+                guardrail.PatternTrips("fictional-pattern-d", 4, 0),
+                guardrail.PatternTrips("fictional-pattern-e", 1, 0),
             ),
         )
         self.assertEqual(
             result.reports,
             (
-                trips.Report(
+                guardrail.Report(
                     "fictional-chat-a",
                     "fictional-message-a",
                     int(NOW - 20),
                     ("fictional-pattern-a", "fictional-pattern-b"),
                 ),
-                trips.Report(
+                guardrail.Report(
                     "fictional-chat-a",
                     "fictional-message-b",
                     int(NOW - 10),
@@ -148,15 +155,15 @@ class GuardrailTrips(unittest.TestCase):
 
     def test_section_renders_ordered_content_free_rows(self) -> None:
         context = _context(lambda _sql: TRIP_LINES, _reading)
-        rendered = trips.TRIPS_SECTION.render(context)
+        rendered = guardrail.GUARDRAIL_SECTION.render(context)
 
         self.assertIsInstance(rendered, SectionReport)
         assert isinstance(rendered, SectionReport)
-        self.assertEqual(trips.TRIPS_SECTION.name, "guardrail")
-        self.assertEqual(trips.TRIPS_SECTION.scope, "office")
+        self.assertEqual(guardrail.GUARDRAIL_SECTION.name, "guardrail")
+        self.assertEqual(guardrail.GUARDRAIL_SECTION.scope, "office")
         self.assertEqual(
             rendered.detail,
-            f"6 trips in the last {ratings.FEEDBACK_WINDOW_DAYS} days, "
+            f"6 trips in the last {FEEDBACK_WINDOW_DAYS} days, "
             "2 rated down in tripped chats, "
             "1 rated down in other chats, 4 trips without a chat id, 2 unreadable",
         )
@@ -178,7 +185,7 @@ class GuardrailTrips(unittest.TestCase):
         )
         reading = _reading()
         context = _context(lambda _sql: query_rows, lambda: reading)
-        rendered = trips.TRIPS_SECTION.render(context)
+        rendered = guardrail.GUARDRAIL_SECTION.render(context)
 
         self.assertIsInstance(rendered, SectionReport)
         assert isinstance(rendered, SectionReport)
@@ -194,21 +201,21 @@ class GuardrailTrips(unittest.TestCase):
                     "fictional-chat-a",
                     "rated",
                     "message fictional-message-a, down "
-                    f"{datetime.fromtimestamp(NOW - 20, UTC).strftime(ratings.TIME_FORMAT)}, "
+                    f"{datetime.fromtimestamp(NOW - 20, UTC).strftime(TIME_FORMAT)}, "
                     "fictional-pattern-a, fictional-pattern-b",
                 ),
                 (
                     "fictional-chat-a",
                     "rated",
                     "message fictional-message-b, down "
-                    f"{datetime.fromtimestamp(NOW - 10, UTC).strftime(ratings.TIME_FORMAT)}, "
+                    f"{datetime.fromtimestamp(NOW - 10, UTC).strftime(TIME_FORMAT)}, "
                     "fictional-pattern-a, fictional-pattern-b",
                 ),
             ),
         )
         self.assertEqual(
             {row.state for row in rendered.rows},
-            {ratings.RATED_STATE, trips.NOT_FIRED_STATE},
+            {RATED_STATE, guardrail.NOT_FIRED_STATE},
         )
 
     def test_rows_and_statement_never_include_reading_text(self) -> None:
@@ -228,7 +235,7 @@ class GuardrailTrips(unittest.TestCase):
             0,
         )
         context = _context(lambda _sql: rows, lambda: reading)
-        rendered = trips.TRIPS_SECTION.render(context)
+        rendered = guardrail.GUARDRAIL_SECTION.render(context)
         self.assertIsInstance(rendered, SectionReport)
         assert isinstance(rendered, SectionReport)
 
@@ -247,7 +254,7 @@ class GuardrailTrips(unittest.TestCase):
             self.assertIsNotNone(name_pattern.fullmatch(row.name), row.name)
             detail = report_detail if row.name.startswith("fictional-chat") else pattern_detail
             self.assertIsNotNone(detail.fullmatch(row.detail), row.detail)
-        query = trips.statement(NOW)
+        query = guardrail.statement(NOW)
         self.assertNotIn("fictional-reading-sentinel-4d8a", query)
         self.assertNotIn("fictional-chat-a", query)
 
@@ -266,7 +273,7 @@ class GuardrailTrips(unittest.TestCase):
             feedback_calls += 1
             return _reading()
 
-        result = trips.TRIPS_SECTION.render(
+        result = guardrail.GUARDRAIL_SECTION.render(
             _context(refused_query, feedback_after_query_refusal)
         )
         self.assertIs(result, query_problem)
@@ -287,7 +294,7 @@ class GuardrailTrips(unittest.TestCase):
             feedback_calls += 1
             return feedback_problem
 
-        result = trips.TRIPS_SECTION.render(
+        result = guardrail.GUARDRAIL_SECTION.render(
             _context(successful_query, refused_feedback)
         )
         self.assertIs(result, feedback_problem)

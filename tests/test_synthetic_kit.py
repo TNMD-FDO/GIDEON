@@ -30,7 +30,7 @@ from test_segmenter_kit import DraftHost
 
 from gideon.evaluation import evalset, record, sampling, synthetic
 from gideon.evaluation.window import refusal_text, window_judgement
-from gideon.host import backuplock, courts, engine, site, weights, worker
+from gideon.host import backuplock, courts, engine, site, stack, weights, worker
 from gideon.host.index import buildreport
 from gideon.host.index import sample as indexsample
 from gideon.host.render.ci import CI_ROOT
@@ -2327,7 +2327,13 @@ class TreatmentDraft(unittest.TestCase):
             self.assert_private_absent(output + errors)
 
     def test_production_generation_record_failures_refuse_without_retry(self) -> None:
-        for scenario in ("exit", "unavailable", "json"):
+        rerun = "then run sudo python3 -m gideon index report again."
+        unavailable_fix = f"Restore Docker Compose and psql, {rerun}"
+        for scenario, problem, repair in (
+            ("exit", "generation record command is unavailable (exit 127)", unavailable_fix),
+            ("unavailable", "generation record command could not run (FileNotFoundError)", unavailable_fix),
+            ("json", "generation record row is invalid", f"Run {stack.logs_fix(RENDERED, 'postgres')}, {rerun}"),
+        ):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 host = TreatmentHost(1)
@@ -2339,9 +2345,11 @@ class TreatmentDraft(unittest.TestCase):
                     host.responses["generations"] = REASON
                 code, output, errors = _run(host, root, root / "draft", category="treatment", count=1)
                 self.assertEqual((code, output), (1, WINDOW_ROW))
-                self.assertIn("generation: refused", errors)
-                self.assertIn("Fix:", errors)
-                self.assertIn("production caselaw generation", errors)
+                self.assertEqual(
+                    errors,
+                    f"generation: refused — {problem}. Fix: Run sudo python3 -m gideon apply, then retry. {repair} "
+                    "For treatment and trap, name a built or live production caselaw generation with --generation, then retry.\n",
+                )
                 self.assertEqual(len(host.calls), 1)
                 self.assertEqual((host.bodies, host.fetched), ([], []))
                 self.assertEqual(host.released, [backuplock.ENGINE_LOCK.path])

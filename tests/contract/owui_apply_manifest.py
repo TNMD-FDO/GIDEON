@@ -22,6 +22,9 @@ are visible through signed-in config routes and return to their rendered values
 after a frontend restart clears the panel edits. The banner list follows the
 supplied set and starts empty after a restart.
 
+The feedback cases read a rated turn through the snapshot statement and list
+and delete another account's rating with the break-glass session.
+
 The session reader retains socket access to GIDEON, lacks access to the frontend
 database, creates no large object, and can only set a password that stays expired
 until reconvergence clears it.
@@ -43,7 +46,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -55,7 +58,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stackguard
 
 import gideon.host.secrets as secret_files
-from gideon.host import owui, owuiturn, stores
+from gideon.host import owui, owuifeedbackshapes, owuiturn, stores
 from gideon.host.announcements import Announcement
 from gideon.host.images import load_image_lock, parse_registry, reference
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
@@ -76,8 +79,9 @@ from gideon.host.render.owui import (
 from gideon.host.report import Problem
 from gideon.host.site import group_name, load_site
 from gideon.host.sysio import RealHost
-from gideon.improvement import owuifeedback
-from gideon.improvement.feedback import DOWN_REASONS, FeedbackReading
+from gideon.improvement import owuifeedback, owuisnapshot
+from gideon.improvement.feedback import DOWN_REASONS, FeedbackReading, FeedbackRecord
+from gideon.improvement.snapshot import RatedTurn, SnapshotReading
 
 MANIFEST = ROOT / "tests/fixtures/render/example/open-webui/manifest.yaml"
 COMPOSE_TEMPLATE = ROOT / "tests/contract/compose.yaml"
@@ -876,51 +880,81 @@ class ApplyManifestContract(FrontendContract):
         self.assertEqual(cleared.removed_banners, (_BANNER.id,))
         self._assert_banner_list(admin.request("GET", BANNERS_ROUTE), ())
 
-    def test_rating_round_trip_reads_the_reason_and_the_export_is_refused(self) -> None:
-        """Read the six rating fields and hold the export route closed."""
+    @staticmethod
+    def _listed_rating(admin: owui.Client, feedback_id: str) -> owuifeedbackshapes.ListedItem | None:
+        for row in admin.paged_items(owuifeedbackshapes.FEEDBACK_LIST_ROUTE):
+            item = owuifeedbackshapes.read_listed_item(row)
+            if item.id == feedback_id:
+                return item
+        return None
 
-        # Sorted after the hand-added case, whose first bootstrap asserts the
-        # mint; converged again here so the case also runs alone.
-        converged = owui.bootstrap(ContractHost(), client_factory, self.manifest(), rendered_dir=self.stack.directory)
-        self.assertTrue(converged.ok, converged)
-        sentinel = "FICTIONAL_FEEDBACK_BODY_SENTINEL_8K"
+    def _cleanup_rating(self, feedback_id: str) -> None:
+        admin = self.admin_session()
+        response = admin.request("DELETE", owuifeedbackshapes.delete_path(feedback_id))
+        if response.status != 200 or response.body is not owuifeedbackshapes.FEEDBACK_DELETE_CONFIRMATION:
+            self.assertIsNone(
+                self._listed_rating(admin, feedback_id),
+                f"Feedback cleanup returned HTTP {response.status}",
+            )
+
+    def _post_rating(
+        self,
+        chat_id: str,
+        message_id: str,
+        *,
+        data: Mapping[str, object] | None = None,
+        snapshot: Mapping[str, object] | None = None,
+    ) -> tuple[str, dict[str, object]]:
         token = client_factory().signin(
             EVAL_IDENTITY.email,
             self.stack.passwords["gideon_eval_password"],
         )
         user = client_factory(token=token)
-        chat_id = "fictional-feedback-chat"
-        message_id = "fictional-feedback-message"
-        reason = DOWN_REASONS[0]
-        posted = user.request(
-            "POST",
-            "/api/v1/evaluations/feedback",
-            {
-                "type": "rating",
-                "data": {
-                    "rating": -1,
-                    "model_id": GENERAL_MODEL_ID,
-                    "reason": reason,
-                    "comment": sentinel,
-                    "tags": [sentinel],
-                },
-                "meta": {
-                    "arena": False,
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                    "message_index": 0,
-                    "model_id": GENERAL_MODEL_ID,
-                },
-                "snapshot": {
-                    "chat": {"messages": [{"role": "user", "content": sentinel}]}
-                },
+        payload: dict[str, object] = {
+            "type": "rating",
+            "data": {"rating": -1, "model_id": GENERAL_MODEL_ID, **(data or {})},
+            "meta": {
+                "arena": False,
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "message_index": 0,
+                "model_id": GENERAL_MODEL_ID,
             },
-        )
+        }
+        if snapshot is not None:
+            payload["snapshot"] = snapshot
+        posted = user.request("POST", "/api/v1/evaluations/feedback", payload)
         self.assertEqual(posted.status, 200, posted.body)
         self.assertIsInstance(posted.body, dict)
         assert isinstance(posted.body, dict)
-        created_at = posted.body["created_at"]
+        feedback_id = posted.body[owuifeedbackshapes.ID_KEY]
+        assert isinstance(feedback_id, str) and feedback_id
+        self.addCleanup(self._cleanup_rating, feedback_id)
+        return feedback_id, posted.body
+
+    def test_rating_round_trip_reads_the_reason_and_the_export_is_refused(self) -> None:
+        """Read the six rating fields and hold the export route closed."""
+
+        # Sorted after the hand-added case, whose first bootstrap asserts the
+        # mint; converged again here so the case also runs alone.
+        admin_api = self._bootstrap_admin()
+        sentinel = "FICTIONAL_FEEDBACK_BODY_SENTINEL_8K"
+        chat_id = "fictional-feedback-chat"
+        message_id = "fictional-feedback-message"
+        reason = DOWN_REASONS[0]
+        feedback_id, posted = self._post_rating(
+            chat_id,
+            message_id,
+            data={"reason": reason, "comment": sentinel, "tags": [sentinel]},
+            snapshot={"chat": {"messages": [{"role": "user", "content": sentinel}]}},
+        )
+        created_at = posted[owuifeedbackshapes.CREATED_AT_KEY]
         self.assertIs(type(created_at), int)
+        assert type(created_at) is int
+        listed = self._listed_rating(admin_api, feedback_id)
+        self.assertIsNotNone(listed, feedback_id)
+        assert listed is not None
+        self.assertEqual((listed.chat_id, listed.message_id), (chat_id, message_id))
 
         reading = owuifeedback.read(
             ContractHost(), self.stack.site_path, client_factory
@@ -928,27 +962,80 @@ class ApplyManifestContract(FrontendContract):
         self.assertNotIsInstance(reading, Problem)
         self.assertIsInstance(reading, FeedbackReading)
         assert isinstance(reading, FeedbackReading)
-        self.assertEqual(len(reading.records), 1)
-        record = reading.records[0]
+        # Every rating case deletes its own row, so this one is the only record.
         self.assertEqual(
-            (
-                record.rating,
-                record.chat_id,
-                record.message_id,
-                record.model_id,
-                record.created_at,
-                record.reason,
-            ),
-            ("down", chat_id, message_id, GENERAL_MODEL_ID, created_at, reason),
+            reading.records,
+            (FeedbackRecord("down", chat_id, message_id, GENERAL_MODEL_ID, created_at, reason),),
         )
         self.assertNotIn(sentinel, repr(reading))
 
-        admin_key = (self.stack.secrets / "gideon_admin_api_key").read_text().strip()
-        admin_api = client_factory(api_key=admin_key)
         exported = admin_api.request(
             "GET", "/api/v1/evaluations/feedbacks/all/export"
         )
         self.assertEqual(exported.status, 403)
+
+    def test_rating_snapshot_statement_reads_the_rated_message_and_its_parent(self) -> None:
+        self._bootstrap_admin()
+        chat_id = "fictional-snapshot-chat"
+        message_id = "fictional-rated-message"
+        parent_id = "fictional-parent-message"
+        question = "Could an invented moon library lend paper stars?"
+        answer = "The invented moon library lends paper stars on Tuesdays."
+        comment = "FICTIONAL_SNAPSHOT_COMMENT_SENTINEL"
+        tag = "FICTIONAL_SNAPSHOT_TAG_SENTINEL"
+        reason = DOWN_REASONS[-1]
+        messages = {
+            parent_id: {"role": "user", "content": question},
+            message_id: {"role": "assistant", "content": answer, "parentId": parent_id},
+        }
+        feedback_id, posted = self._post_rating(
+            chat_id,
+            message_id,
+            data={"reason": reason, "comment": comment, "tags": [tag]},
+            snapshot={"chat": {"chat": {"history": {"messages": messages}}}},
+        )
+        created_at = posted[owuifeedbackshapes.CREATED_AT_KEY]
+        assert type(created_at) is int
+        start, end = created_at - 1, created_at + 1
+        reading = owuisnapshot.read(ContractHost(), self.stack.directory, start, end)
+        self.assertIsInstance(reading, SnapshotReading)
+        assert isinstance(reading, SnapshotReading)
+        self.assertEqual(
+            [turn for turn in reading.turns if turn.feedback_id == feedback_id],
+            [RatedTurn(
+                FeedbackRecord("down", chat_id, message_id, GENERAL_MODEL_ID, created_at, reason),
+                feedback_id, question, answer, "assistant",
+            )],
+        )
+        values = json.dumps(asdict(reading))
+        for sentinel in (comment, tag):
+            self.assertNotIn(sentinel, values)
+            self.assertNotIn(sentinel, repr(reading))
+
+    def test_rating_sweep_lists_and_deletes_another_accounts_row(self) -> None:
+        self._bootstrap_admin()
+        chat_id = "fictional-sweep-chat"
+        feedback_id, _ = self._post_rating(chat_id, "fictional-sweep-message")
+        admin = self.admin_session()
+        users = {user.email: user for user in admin.users_all()}
+        listed = self._listed_rating(admin, feedback_id)
+        self.assertIsNotNone(listed, feedback_id)
+        assert listed is not None
+        self.assertEqual(listed.id, feedback_id)
+        self.assertEqual(listed.user_id, users[EVAL_IDENTITY.email].id)
+        self.assertNotEqual(listed.user_id, users[BREAK_GLASS.email].id)
+        self.assertIs(type(listed.updated_at), int)
+        self.assertEqual(listed.chat_id, chat_id)
+
+        path = owuifeedbackshapes.delete_path(feedback_id)
+        deleted = admin.request("DELETE", path)
+        self.assertEqual(deleted.status, 200)
+        self.assertIs(deleted.body, owuifeedbackshapes.FEEDBACK_DELETE_CONFIRMATION)
+        self.assertIsNone(self._listed_rating(admin, feedback_id))
+        repeated = admin.request("DELETE", path)
+        self.assertFalse(
+            repeated.status == 200 and repeated.body is owuifeedbackshapes.FEEDBACK_DELETE_CONFIRMATION,
+        )
 
     def test_session_reader_stays_off_the_network_after_setting_a_password(self) -> None:
         password_env = {"PGPASSWORD": token_secrets.token_urlsafe(24)}

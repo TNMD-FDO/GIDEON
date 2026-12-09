@@ -18,6 +18,7 @@ from urllib.parse import quote, urlsplit
 
 import yaml  # type: ignore[import-untyped]
 
+from gideon.host import owuifeedbackshapes
 from gideon.host.images import NO_PROXY_LOCAL
 from gideon.host.ldap import bind_identity, filter_value
 from gideon.host.render import Artifact, RenderInputs, template_text
@@ -64,12 +65,6 @@ GENERAL_MODEL_ID: Final = "gideon-general"
 GENERAL_FILTER_IDS: Final[tuple[str, ...]] = ()
 # An explicit empty list clears a live Action attachment even if sync merges meta.
 GENERAL_ACTION_IDS: Final[tuple[str, ...]] = ()
-# The feedback adapter reads only the admin list route, which answers each
-# rating without its chat snapshot. The frontend admits a key's request when
-# the path equals an entry or begins with it and a slash; the admin role gets
-# no bypass. This exact entry admits the one GET and leaves the export twin,
-# deletes, and arena configuration under the evaluations router out.
-FEEDBACK_LIST_ROUTE: Final[str] = "/api/v1/evaluations/feedbacks/list"
 # This exact path admits the banner list's read and set alone. Its parent
 # prefix would admit config import and export.
 BANNERS_ROUTE: Final[str] = "/api/v1/configs/banners"
@@ -86,7 +81,12 @@ ALLOWED_ENDPOINTS: Final[tuple[str, ...]] = (
     "/api/v1/auths/add",
     "/api/chat/completions",
     "/api/models",
-    FEEDBACK_LIST_ROUTE,
+    # The feedback adapter reads only the admin list route, which answers each
+    # rating without its chat snapshot. The frontend admits a key's request when
+    # the path equals an entry or begins with it and a slash; the admin role gets
+    # no bypass. This exact entry admits the one GET and leaves the export twin,
+    # deletes, and arena configuration under the evaluations router out.
+    owuifeedbackshapes.FEEDBACK_LIST_ROUTE,
     BANNERS_ROUTE,
 )
 SERVICE_GROUP: Final = "gideon-service"

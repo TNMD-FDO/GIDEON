@@ -121,7 +121,7 @@ def _read_row(reply: str) -> WindowEvent:
 def _read_event(
     io: Host, rendered_dir: PathLike, *, key: str | None = None, timeout: float | None = None,
 ) -> WindowEvent | None | report.Problem:
-    fix = f"Run {report.command('apply')}, then retry."
+    fix = report.apply_fix()
     binding = ""
     where = ""
     if key is not None:

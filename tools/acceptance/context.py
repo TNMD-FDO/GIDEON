@@ -114,7 +114,7 @@ class Stage:
 
     name: str
     callable: StageCallable
-    fix: str
+    fix: str | Callable[[], str]
     key: str | None = None
 
     @property

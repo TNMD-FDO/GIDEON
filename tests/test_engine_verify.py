@@ -910,7 +910,12 @@ class CommandTests(unittest.TestCase):
 
                 code, output, _backend = self.run_command(self.make_host(euid=1000))
                 self.assertEqual(code, 1)
-                self.assertIn(f"Fix: Run {prefix} engine verify.", output)
+                root_prefix = "gideon" if installed else "python3 -m gideon"
+                self.assertEqual(
+                    output,
+                    "preconditions: refuse — root privileges are required. "
+                    f"Fix: Run {root_prefix} engine verify as root, for example with sudo.\n",
+                )
 
                 compose = str(Path(RENDERED) / "compose.yaml")
                 code, output, _backend = self.run_command(
@@ -2832,7 +2837,7 @@ class CommandTests(unittest.TestCase):
 
     def test_precondition_refusals_have_their_fixes(self) -> None:
         cases: list[tuple[str, FakeHost, str]] = [
-            ("root", self.make_host(euid=1000), "sudo python3 -m gideon engine verify"),
+            ("root", self.make_host(euid=1000), "python3 -m gideon engine verify"),
             ("site", self.make_host(files={SITE_PATH: "not: [valid"}), "Correct the site file, then retry"),
             ("rendered", self.make_host(files={str(Path(RENDERED) / "compose.yaml"): "services: {}"}), "sudo python3 -m gideon apply"),
             ("profile", self.make_host(files={SITE_PATH: site_text("1x1v-2d")}), "models.lock"),

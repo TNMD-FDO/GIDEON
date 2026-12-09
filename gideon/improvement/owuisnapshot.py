@@ -1,4 +1,4 @@
-"""The pinned Open WebUI's rated turns: the one module that knows its feedback row.
+"""The snapshot adapter that reads rated turns from the pinned Open WebUI.
 
 It runs one statement as the database superuser over the Postgres container's
 socket and projects each rating's direction, ids, time, and stored reason,
@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from gideon.evaluation import record
-from gideon.host import report, stack
+from gideon.host import owuifeedbackshapes, report, stack
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 from gideon.improvement import owuifeedback
@@ -24,9 +24,6 @@ from gideon.improvement.snapshot import RatedTurn, SnapshotReading, SnapshotSour
 POSTGRES_SERVICE: Final[str] = record.POSTGRES_SERVICE
 SUPERUSER: Final[str] = "postgres"
 FRONTEND_DATABASE: Final[str] = "openwebui"
-FEEDBACK_TABLE: Final[str] = "feedback"
-START_VARIABLE: Final[str] = "snapshot_start"
-END_VARIABLE: Final[str] = "snapshot_end"
 
 
 def _stack_fix() -> str:
@@ -41,54 +38,7 @@ def _read_fix() -> str:
 def statement(start: int, end: int) -> str:
     """Build the one-row-per-rating query for the requested time window."""
 
-    for name, value in (("start", start), ("end", end)):
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"{name} must be a non-negative integer")
-    # The snapshot holds the whole chat object, whose own ``chat`` field keeps
-    # the message map by id; the rated message names its question by parentId.
-    return f"""\\set {START_VARIABLE} {start}
-\\set {END_VARIABLE} {end}
-WITH selected AS (
-    SELECT
-        id,
-        created_at,
-        data->'rating' AS rating,
-        data->'reason' AS reason,
-        data->>'model_id' AS model_id,
-        meta->>'chat_id' AS chat_id,
-        meta->>'message_id' AS message_id,
-        snapshot->'chat'->'chat'->'history'->'messages' AS messages
-    FROM {FEEDBACK_TABLE}
-    WHERE type = 'rating'
-      AND created_at >= :{START_VARIABLE}
-      AND created_at < :{END_VARIABLE}
-), rated AS (
-    SELECT
-        id,
-        created_at,
-        rating,
-        reason,
-        model_id,
-        chat_id,
-        message_id,
-        messages,
-        messages->message_id AS rated_message
-    FROM selected
-)
-SELECT json_build_object(
-    'id', id,
-    'created_at', created_at,
-    'rating', rating,
-    'reason', reason,
-    'model_id', model_id,
-    'chat_id', chat_id,
-    'message_id', message_id,
-    'answer', rated_message->>'content',
-    'answer_role', rated_message->>'role',
-    'question', messages->(rated_message->>'parentId')->>'content'
-)::text
-FROM rated
-ORDER BY created_at, id;"""
+    return owuifeedbackshapes.snapshot_statement(start, end)
 
 
 def argv(rendered_dir: PathLike) -> list[str]:
@@ -121,13 +71,13 @@ def _decode_line(line: str) -> RatedTurn | None:
         return None
     if not isinstance(row, Mapping):
         return None
-    rating_value = row.get("rating")
+    rating_value = row.get(owuifeedbackshapes.RATING_KEY)
     rating = owuifeedback.decode_rating(rating_value)
-    created_at = row.get("created_at")
-    feedback_id = row.get("id")
-    chat_id = row.get("chat_id")
-    message_id = row.get("message_id")
-    model_id = row.get("model_id")
+    created_at = row.get(owuifeedbackshapes.CREATED_AT_KEY)
+    feedback_id = row.get(owuifeedbackshapes.ID_KEY)
+    chat_id = row.get(owuifeedbackshapes.CHAT_ID_KEY)
+    message_id = row.get(owuifeedbackshapes.MESSAGE_ID_KEY)
+    model_id = row.get(owuifeedbackshapes.MODEL_ID_KEY)
     if (
         rating is None
         or isinstance(created_at, bool)
@@ -142,13 +92,13 @@ def _decode_line(line: str) -> RatedTurn | None:
         or not model_id
     ):
         return None
-    reason = owuifeedback.decode_reason(rating, row.get("reason"))
+    reason = owuifeedback.decode_reason(rating, row.get(owuifeedbackshapes.REASON_KEY))
     return RatedTurn(
         FeedbackRecord(rating, chat_id, message_id, model_id, created_at, reason),
         feedback_id,
-        _text(row.get("question")),
-        _text(row.get("answer")),
-        _text(row.get("answer_role")),
+        _text(row.get(owuifeedbackshapes.QUESTION_KEY)),
+        _text(row.get(owuifeedbackshapes.ANSWER_KEY)),
+        _text(row.get(owuifeedbackshapes.ANSWER_ROLE_KEY)),
     )
 
 

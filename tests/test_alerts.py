@@ -355,10 +355,12 @@ class CommandTests(unittest.TestCase):
             with self.subTest(installed=installed):
                 report.set_installed_form(installed)
                 command = "gideon" if installed else "sudo python3 -m gideon"
+                root_command = "gideon" if installed else "python3 -m gideon"
                 for host, expected in (
                     (
                         FakeHost(euid=1000),
-                        f"preconditions: refuse — root privileges are required. Fix: Run {command} alerts test.\n",
+                        "preconditions: refuse — root privileges are required. "
+                        f"Fix: Run {root_command} alerts test as root, for example with sudo.\n",
                     ),
                     (
                         FakeHost(compose="services: {}\n"),

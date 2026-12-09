@@ -487,8 +487,11 @@ class Promote(unittest.TestCase):
         self.host.euid = 1000
         code, out, err = self.run_promote()
         self.assertEqual((code, out), (2, ""))
-        self.assertIn("root privileges are required", err)
-        self.assertIn(report.command(f"index promote {NAME}"), err.split("Fix: ", 1)[1])
+        self.assertEqual(
+            err,
+            "gideon index promote: root privileges are required. "
+            f"Fix: Run python3 -m gideon index promote {NAME} as root, for example with sudo.\n",
+        )
         self.host.euid = 0
         long_name = f"caselaw__{LABEL}__" + "x" * 255
         for name in ("invalid", "caselaw__bad__space", NAME + "__unknown", long_name):

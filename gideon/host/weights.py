@@ -733,7 +733,7 @@ def _tool_fix() -> str:
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('models pull')}."
+    return report.root_fix("models pull")
 
 
 def _format_gb(byte_count: int) -> str:

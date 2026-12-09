@@ -22,11 +22,11 @@ _GRAFANA_FIX: Final[str] = stack.logs_fix(_RENDERED_DIR, "grafana")
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('alerts test')}."
+    return report.root_fix("alerts test")
 
 
 def _apply_fix() -> str:
-    return f"Run {report.command('apply')}, then retry."
+    return report.apply_fix()
 
 
 def _failed(name: str, detail: str, fix: str) -> StageResult:

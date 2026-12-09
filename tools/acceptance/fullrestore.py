@@ -15,6 +15,7 @@ from gideon.host import (
     cas,
     derivedstores,
     nogpu,
+    report,
     restore,
     stack,
     stages,
@@ -34,9 +35,6 @@ from tools.acceptance import rehearsal, seed, services, vm
 from tools.acceptance.context import HARNESS_ROOT, HarnessContext
 
 SET_FIX: Final = "Inspect the box's backup staging tree and identity, then retry acceptance."
-_IDENTITY_FIX: Final = (
-    "Run sudo python3 -m gideon host provision --only age-identity, then retry acceptance."
-)
 FULL_RESTORE_FIX: Final = (
     "Inspect the full-restore transcripts and the acceptance VM, then retry acceptance."
 )
@@ -86,6 +84,10 @@ _COUNTS_SQL: Final = (
     "SELECT schemaname||'.'||relname FROM pg_stat_user_tables "
     "ORDER BY schemaname, relname;\n"
 )
+
+
+def _identity_fix() -> str:
+    return f"Run {report.command('host provision --only age-identity')}, then retry acceptance."
 
 
 def _failure(detail: str, fix: str = SET_FIX) -> StageResult:
@@ -153,7 +155,7 @@ def select_set(ctx: HarnessContext) -> StageResult:
     if not ctx.host.exists(AGE_IDENTITY_PATH):
         return _failure(
             f"the box identity is missing: {AGE_IDENTITY_PATH}",
-            _IDENTITY_FIX,
+            _identity_fix(),
         )
     derive_argv = ["age-keygen", "-y", str(AGE_IDENTITY_PATH)]
     try:
@@ -161,24 +163,24 @@ def select_set(ctx: HarnessContext) -> StageResult:
     except (OSError, subprocess.SubprocessError) as exc:
         return _failure(
             f"the box identity could not be read: {AGE_IDENTITY_PATH} ({exc})",
-            _IDENTITY_FIX,
+            _identity_fix(),
         )
     if derived.returncode != 0:
         return _failure(
             f"the box identity could not be read: {AGE_IDENTITY_PATH} ({command_detail(derived)})",
-            _IDENTITY_FIX,
+            _identity_fix(),
         )
     recipient = derived.stdout.strip()
     if recipient not in manifest.recipients:
         return _failure(
             f"set {manifest.label} is not sealed to the box identity recipient",
-            "Run sudo python3 -m gideon backup run --full so the newest set is sealed "
+            f"Run {report.command('backup run --full')} so the newest set is sealed "
             "to the box identity, then retry acceptance.",
         )
     if manifest.gideon_ids is None:
         return _failure(
             f"set {manifest.label} records no gideon ids",
-            "Run sudo python3 -m gideon backup run from the release's checkout so the "
+            f"Run {report.command('backup run')} from the release's checkout so the "
             "newest set records them, then retry acceptance.",
         )
 

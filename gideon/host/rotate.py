@@ -89,7 +89,7 @@ def _pending_fix() -> str:
 
 
 def _apply_fix() -> str:
-    return f"Run {_apply_command()}, then retry."
+    return report.apply_fix()
 
 
 @dataclass(frozen=True, slots=True)
@@ -482,7 +482,7 @@ def run_secrets_rotate(
     name = str(getattr(args, "name", ""))
     io = host or RealHost()
     if io.geteuid() != 0:
-        return _refuse("root is required.", f"Run {_rotate_command()} {name}.")
+        return _refuse("root is required.", report.root_fix(f"secrets rotate {name}"))
     refusal_code = _pre_run_refusal(name)
     if refusal_code is not None:
         return refusal_code

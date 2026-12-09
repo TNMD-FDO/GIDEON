@@ -139,7 +139,7 @@ def run_index_gc(
     backup_lock: backuplock.Outcome | None = None
     try:
         if io.geteuid() != 0:
-            problem = Problem("root privileges are required.", f"Run {report.command(command_path)}.")
+            problem = Problem("root privileges are required.", report.root_fix(command_path))
             print(report.refusal(COMMAND_PATH, problem.problem, problem.fix), file=sys.stderr)
             return 2
         if stack_name == CI_STACK:

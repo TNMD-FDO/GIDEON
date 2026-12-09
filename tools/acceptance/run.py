@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Final
 
-from gideon.host import install, site, tls
+from gideon.host import install, report, site, tls
 from gideon.host.lock import load_host_lock
 from gideon.host.lock import render_errors as render_lock_errors
 from gideon.host.report import StageResult, print_stage, stage_line
@@ -49,8 +49,6 @@ _TOOLS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("git", ("git", "--version")),
 )
 _ROOT_FIX = "Run sudo python3 -m tools.acceptance <ref>, then retry."
-_KVM_FIX = "Run sudo python3 -m gideon host provision --only kvm, then retry acceptance."
-_IMAGE_FIX = _KVM_FIX
 _NETWORK_FIX = "Start and autostart libvirt's default network, then retry acceptance."
 _REGISTRY_FIX = "Start the provisioned registry on the libvirt bridge, then retry acceptance."
 _SITE_FIX = "Correct /etc/gideon/site.yaml, then retry acceptance."
@@ -63,6 +61,10 @@ _INSTALL_TIMEOUT_SECONDS: Final = 3600
 # alerts test waits for Grafana's readiness itself before sending.
 _ALERTS_TIMEOUT_SECONDS: Final = 300
 _PROBE_FIX = "Inspect openssl s_client and the VM's console.log, then retry acceptance."
+
+
+def _kvm_fix() -> str:
+    return f"Run {report.command('host provision --only kvm')}, then retry acceptance."
 
 
 def _stage_refusal(detail: str, fix: str) -> StageResult:
@@ -110,9 +112,9 @@ def preconditions(ctx: HarnessContext) -> StageResult:
     try:
         lock_result = load_host_lock(ctx.checkout / "host.lock", host=ctx.host)
     except (OSError, UnicodeError) as exc:
-        return _stage_refusal(f"host.lock could not be loaded: {exc}", _KVM_FIX)
+        return _stage_refusal(f"host.lock could not be loaded: {exc}", _kvm_fix())
     if lock_result.errors or lock_result.lock is None:
-        return _stage_refusal(render_lock_errors(lock_result.errors), _KVM_FIX)
+        return _stage_refusal(render_lock_errors(lock_result.errors), _kvm_fix())
     ctx.lock = lock_result.lock
 
     # Only the seam's 127 means absent: a tool that answers its version probe
@@ -121,16 +123,16 @@ def preconditions(ctx: HarnessContext) -> StageResult:
         try:
             result = ctx.host.run(argv)
         except (OSError, subprocess.SubprocessError) as exc:
-            return _stage_refusal(f"required tool is unavailable: {name} ({exc})", _KVM_FIX)
+            return _stage_refusal(f"required tool is unavailable: {name} ({exc})", _kvm_fix())
         if result.returncode == 127:
-            return _stage_refusal(f"required tool is not installed: {name}", _KVM_FIX)
+            return _stage_refusal(f"required tool is not installed: {name}", _kvm_fix())
 
     image = acceptance_image_path(ctx.lock)
     if not ctx.host.exists(image):
-        return _stage_refusal(f"pinned acceptance image is missing: {image}", _IMAGE_FIX)
+        return _stage_refusal(f"pinned acceptance image is missing: {image}", _kvm_fix())
     if not _sha256_matches(ctx.host, image, ctx.lock.acceptance_vm_image.sha256):
         return _stage_refusal(
-            f"pinned acceptance image checksum mismatch: {image}", _IMAGE_FIX
+            f"pinned acceptance image checksum mismatch: {image}", _kvm_fix()
         )
 
     network = ctx.host.run(["virsh", "net-info", "default"])
@@ -384,7 +386,7 @@ def _probe_stage(ctx: HarnessContext) -> StageResult:
 
 
 STAGES: Final[tuple[Stage, ...]] = (
-    Stage("preconditions", preconditions, _KVM_FIX),
+    Stage("preconditions", preconditions, _kvm_fix),
     Stage("image", image.build, image.IMAGE_FIX),
     Stage("seed", seed.build, seed.SEED_FIX),
     Stage("services", _services_stage, services.SERVICE_FIX),
@@ -619,8 +621,10 @@ def run(
             try:
                 result = stage.callable(ctx)
             except Exception as exc:  # noqa: BLE001  # the command boundary: a traceback is a bug
+                fix = stage.fix
                 result = StageResult(
-                    stage.name, False, f"internal error: {type(exc).__name__}: {exc}", stage.fix
+                    stage.name, False, f"internal error: {type(exc).__name__}: {exc}",
+                    fix() if callable(fix) else fix,
                 )
             print_stage(result)
             if not result.ok:

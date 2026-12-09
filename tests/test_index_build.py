@@ -300,10 +300,11 @@ class Build(unittest.TestCase):
             self.assertEqual(arguments["embedding_space"], bare.embedding_space)
             self.assertNotIn("header", arguments)
 
-    def assert_sample_fix(self, output: str, label: str) -> None:
+    def assert_sample_fix(self, output: str, label: str, *, root_required: bool = False) -> None:
         """Every refusal includes a complete sample retry that the CLI accepts."""
 
-        retry = report.command(f"index build caselaw --sample --lockfile {label}")
+        path = f"index build caselaw --sample --lockfile {label}"
+        retry = f"python3 -m gideon {path}" if root_required else report.command(path)
         fixes = [line.split("Fix:", 1)[1] for line in output.splitlines() if "Fix:" in line]
         self.assertTrue(fixes, output)
         for fix in fixes:
@@ -888,9 +889,14 @@ class Build(unittest.TestCase):
         self.host.euid = 1
         code, out, err = self.run_build(label, sample=self.sample_inputs())
         self.assertEqual((code, out), (1, ""))
-        self.assertIn("root privileges", err)
+        self.assertEqual(
+            err,
+            "preconditions: refuse — root privileges are required "
+            f"Fix: Run python3 -m gideon index build caselaw --sample --lockfile {label} "
+            "as root, for example with sudo.\n",
+        )
         self.assertEqual((self.host.engine_releases, self.host.executions), (0, []))
-        self.assert_sample_fix(err, label)
+        self.assert_sample_fix(err, label, root_required=True)
         self.host.euid = 0
         original_site = self.host.site_text
         self.host.site_text = (ROOT / "config/site.example.yaml").read_text() + "\nhardware_profile: 1000x96v-256d\n"
@@ -1509,7 +1515,11 @@ class Build(unittest.TestCase):
         self.host.euid = 1
         code, out, err = self.run_build()
         self.assertEqual((code, out), (1, ""))
-        self.assertIn("root privileges", err)
+        self.assertEqual(
+            err,
+            "preconditions: refuse — root privileges are required "
+            "Fix: Run python3 -m gideon index build caselaw as root, for example with sudo.\n",
+        )
         self.assertEqual(self.host.calls, [])
         self.host.euid = 0
         for pid in (os.getpid() + 1000, os.getpid()):

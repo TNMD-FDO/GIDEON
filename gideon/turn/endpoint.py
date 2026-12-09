@@ -265,6 +265,7 @@ class TurnEndpoint:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope, receive)
+        collector: measures.TurnMeasures | None = getattr(request.app.state, "turn_measures", None)
         settings = self._settings
         started = self._clock()
         claimed: str | None = None
@@ -293,7 +294,7 @@ class TurnEndpoint:
                 assert claimed is not None
                 chat_id = judged.id_for_header(request.headers.getlist(settings.chat_header))
                 # An outcome other than kept leaves the write's own error line.
-                await self._write_audit(denial.build_row(incident, claimed, chat_id))
+                await self._write_audit(denial.build_row(incident, claimed, chat_id), collector=collector)
             await JSONResponse(refusal.to_body(), status_code=refusal.status)(scope, receive, send)
             return
 
@@ -540,11 +541,13 @@ class TurnEndpoint:
             except Exception as error:  # noqa: BLE001 - observation cannot affect the response.
                 _LOG.error("Turn metrics observation failed: %s", type(error).__name__)
             if row is None:
+                measures.count_unconfirmed_audit_row(collector, turnaudit.TURN_KIND, "not_built")
                 _LOG.error(auditlog.error_line(turnaudit.TURN_KIND, turn_log.outcome or "disconnected", "not_built", uuid4()))
             else:
                 try:
-                    await self._write_audit(row)
+                    await self._write_audit(row, collector=collector)
                 except Exception:  # noqa: BLE001 - an unexpected writer failure leaves confirmation unknown.
+                    measures.count_unconfirmed_audit_row(collector, row.kind, "unknown")
                     _LOG.error(auditlog.error_line(row.kind, row.log_reason, "unknown", row.run_id))
 
     def _resolve_stated_scope(

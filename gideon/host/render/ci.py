@@ -179,6 +179,23 @@ CI_WIPE_PATHS: Final[tuple[str, ...]] = (
 )
 
 
+def ci_service_names() -> tuple[str, ...]:
+    """Return every service name the CI document can contain, in document order."""
+
+    return (
+        PostgresService.name,
+        OpenWebuiService.name,
+        QdrantService.name,
+        OpensearchService.name,
+        API_SERVICE_NAME,
+        WorkerService.name,
+        RELAY_SERVICE_NAME,
+        RECORD_RELAY_SERVICE_NAME,
+        EMBED_RELAY_SERVICE_NAME,
+        RERANK_RELAY_SERVICE_NAME,
+    )
+
+
 def ci_relays(inputs: RenderInputs) -> tuple[relay.RelayRow, ...]:
     """Return the ordered relay table read by the document and tools.cistack."""
 

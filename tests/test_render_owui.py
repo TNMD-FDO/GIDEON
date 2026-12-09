@@ -23,6 +23,7 @@ from gideon.host.models import (
     load_models_lock,
     select_profile,
 )
+from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE
 from gideon.host.render import ARTIFACTS, RenderInputs, render_all
 from gideon.host.render.api import (
     API_INSTRUCTION_PATH,
@@ -52,7 +53,6 @@ from gideon.host.render.owui import (
     BREAK_GLASS,
     CONTENT_SECURITY_POLICY,
     EVAL_IDENTITY,
-    FEEDBACK_LIST_ROUTE,
     GENERAL_CAPABILITIES,
     GENERAL_FUNCTION_CALLING,
     GENERAL_MODEL_ID,

@@ -2147,7 +2147,11 @@ class RollbackTests(CommandRunner):
     def test_rollback_pre_run_refusals(self) -> None:
         code, _, err, _, _ = self.run_rollback(FakeHost(euid=1000))
         self.assertEqual(code, 1)
-        self.assertIn("gideon upgrade: root is required. Fix: Run sudo python3 -m gideon upgrade --rollback as root.", err)
+        self.assertEqual(
+            err,
+            "gideon upgrade: root is required. "
+            "Fix: Run python3 -m gideon upgrade --rollback as root, for example with sudo.\n",
+        )
         code, _, err, _, _ = self.run_rollback(FakeHost(), tag="1.2.3")
         self.assertEqual(code, 1)
         self.assertIn("gideon upgrade: target tag is invalid: 1.2.3. Fix: Use a tag matching v<major>.<minor>.<patch>", err)

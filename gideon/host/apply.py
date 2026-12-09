@@ -89,7 +89,7 @@ ANNOUNCE_PS_TIMEOUT_SECONDS: Final = 30.0
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('apply', sudo=False)} as root, for example with sudo."
+    return report.root_fix("apply")
 
 
 def _docker_fix() -> str:
@@ -97,7 +97,7 @@ def _docker_fix() -> str:
 
 
 def _registry_fix() -> str:
-    return f"Run {report.command('registry mirror', sudo=False)} on the box, then re-run apply."
+    return f"Run {report.command('registry mirror')} on the box, then re-run apply."
 
 
 @dataclass(slots=True)

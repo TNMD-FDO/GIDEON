@@ -288,7 +288,7 @@ class Refusals(unittest.TestCase):
                 self.assertEqual((code, out), (1, ""))
                 self.assertEqual(
                     err,
-                    f"gideon users reconcile: the break-glass API key is missing. Fix: Run {apply_command} apply, then retry\n",
+                    f"gideon users reconcile: the break-glass API key is missing. Fix: Run {apply_command} apply, then retry.\n",
                 )
                 if installed:
                     self.assertNotIn("python3 -m gideon", err)

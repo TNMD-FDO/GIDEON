@@ -34,7 +34,7 @@ _SMTP_CODE = re.compile(r"(?<!\d)(?:[245]\d{2})(?!\d)")
 
 
 def _apply_fix() -> str:
-    return f"Run {report.command('apply')}, then retry."
+    return report.apply_fix()
 
 
 def _administrator_secret_fix(*, missing: bool) -> str:

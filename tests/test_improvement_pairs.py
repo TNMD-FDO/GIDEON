@@ -14,9 +14,9 @@ from gideon.evaluation import challenger, cross_judge, decision, evalset
 from gideon.evaluation.results import JSONValue
 from gideon.host.report import Problem
 from gideon.host.sysio import Host
-from gideon.improvement import pairs
 from gideon.improvement.feedback import FeedbackReading
 from gideon.improvement.sections import Context, Row, SectionReport, read_fix, read_rows
+from gideon.improvement.sections import challenger as challenger_section
 from gideon.improvement.triggers import TriggerRegistry
 
 CHALLENGER_FILE = ROOT / challenger.CHALLENGER_PATH
@@ -34,8 +34,8 @@ def _id(number: int) -> str:
     return str(UUID(int=number))
 
 
-def _pair(number: int = 1, *, partner: bool = True) -> pairs.PairRow:
-    return pairs.PairRow(
+def _pair(number: int = 1, *, partner: bool = True) -> challenger_section.PairRow:
+    return challenger_section.PairRow(
         _id(number),
         START,
         "nightly",
@@ -51,7 +51,7 @@ def _pair(number: int = 1, *, partner: bool = True) -> pairs.PairRow:
     )
 
 
-def _pair_line(pair: pairs.PairRow) -> str:
+def _pair_line(pair: challenger_section.PairRow) -> str:
     return "|".join(
         (
             pair.release_id,
@@ -76,11 +76,11 @@ def _pair_line(pair: pairs.PairRow) -> str:
 
 def _result(
     run_id: str, case_id: str, in_band: bool | None, *, repeat: int = 1
-) -> pairs.ResultRow:
-    return pairs.ResultRow(run_id, case_id, repeat, in_band, in_band is None, 3, 2)
+) -> challenger_section.ResultRow:
+    return challenger_section.ResultRow(run_id, case_id, repeat, in_band, in_band is None, 3, 2)
 
 
-def _result_line(row: pairs.ResultRow) -> str:
+def _result_line(row: challenger_section.ResultRow) -> str:
     return "|".join(
         (
             row.run_id,
@@ -95,10 +95,10 @@ def _result_line(row: pairs.ResultRow) -> str:
 
 
 def _side_results(
-    pair: pairs.PairRow,
+    pair: challenger_section.PairRow,
     release: tuple[bool | None, ...],
     candidate: tuple[bool | None, ...],
-) -> tuple[pairs.ResultRow, ...]:
+) -> tuple[challenger_section.ResultRow, ...]:
     assert pair.partner_id is not None
     return tuple(
         _result(run_id, f"judge-{index:03d}", flag)
@@ -137,7 +137,7 @@ def _host(text: str | None = CHALLENGER_TEXT) -> ReadOnlyHost:
 
 class StatementsAndParsers(unittest.TestCase):
     def test_statements_use_validated_identifiers_and_select_only_figures(self) -> None:
-        pair_sql = pairs.pairs_statement(ENTRY.name)
+        pair_sql = challenger_section.pairs_statement(ENTRY.name)
         self.assertEqual(pair_sql.count(f"= '{ENTRY.name}'"), 2)
         for field in (
             challenger.OVERRIDE_KEY,
@@ -154,7 +154,7 @@ class StatementsAndParsers(unittest.TestCase):
         self.assertIn("AT TIME ZONE 'UTC'", pair_sql)
         self.assertIn("ORDER BY release_run.started_at DESC", pair_sql)
 
-        result_sql = pairs.results_statement((_id(2), _id(1), _id(1)))
+        result_sql = challenger_section.results_statement((_id(2), _id(1), _id(1)))
         self.assertEqual(result_sql.count(f"'{_id(1)}'::uuid"), 1)
         self.assertEqual(result_sql.count(f"'{_id(2)}'::uuid"), 1)
         self.assertIn("judge->>'in_band'", result_sql)
@@ -174,20 +174,20 @@ class StatementsAndParsers(unittest.TestCase):
                 self.assertIsNone(re.search(rf"\b{forbidden}\b", sql), sql)
             self.assertIsNone(re.search(r"\bjudge\b(?!\s*(?:->|\?))", sql), sql)
         with self.assertRaises(ValueError):
-            pairs.pairs_statement("fictional'; DROP TABLE eval_runs; --")
+            challenger_section.pairs_statement("fictional'; DROP TABLE eval_runs; --")
         with self.assertRaises(ValueError):
-            pairs.results_statement((_id(1), "fictional-not-a-uuid"))
+            challenger_section.results_statement((_id(1), "fictional-not-a-uuid"))
 
     def test_pair_parser_accepts_empty_partner_and_refuses_each_unreadable_kind(
         self,
     ) -> None:
         pair = _pair()
         self.assertEqual(
-            pairs.parse_pairs((_pair_line(pair), _pair_line(_pair(partner=False)))),
+            challenger_section.parse_pairs((_pair_line(pair), _pair_line(_pair(partner=False)))),
             (pair, _pair(partner=False)),
         )
         cross = replace(_pair(partner=False), kind=cross_judge.KIND)
-        self.assertEqual(pairs.parse_pairs((_pair_line(cross),)), (cross,))
+        self.assertEqual(challenger_section.parse_pairs((_pair_line(cross),)), (cross,))
         valid = _pair_line(pair).split("|")
         changes = (
             (0, "FICTIONAL_BAD_UUID"),
@@ -208,11 +208,11 @@ class StatementsAndParsers(unittest.TestCase):
             altered = valid.copy()
             altered[column] = value
             malformed.append("|".join(altered))
-        result = pairs.parse_pairs((_pair_line(pair), *malformed))
+        result = challenger_section.parse_pairs((_pair_line(pair), *malformed))
         self.assertIsInstance(result, Problem)
         assert isinstance(result, Problem)
         self.assertEqual(
-            result.problem, pairs.PARSE_PAIRS_PROBLEM.format(count=len(malformed))
+            result.problem, challenger_section.PARSE_PAIRS_PROBLEM.format(count=len(malformed))
         )
         self.assertEqual(result.fix, read_fix())
         self.assertNotIn("FICTIONAL_", result.problem + result.fix)
@@ -221,9 +221,9 @@ class StatementsAndParsers(unittest.TestCase):
         self,
     ) -> None:
         good = _result(_id(1), "judge-001", True)
-        failed = pairs.ResultRow(_id(1), "judge-002", 1, None, True, None, None)
+        failed = challenger_section.ResultRow(_id(1), "judge-002", 1, None, True, None, None)
         self.assertEqual(
-            pairs.parse_results((_result_line(good), _result_line(failed))),
+            challenger_section.parse_results((_result_line(good), _result_line(failed))),
             (good, failed),
         )
         valid = _result_line(good).split("|")
@@ -244,11 +244,11 @@ class StatementsAndParsers(unittest.TestCase):
         missing_band = valid.copy()
         missing_band[3] = ""
         malformed.append("|".join(missing_band))
-        result = pairs.parse_results((_result_line(good), *malformed))
+        result = challenger_section.parse_results((_result_line(good), *malformed))
         self.assertIsInstance(result, Problem)
         assert isinstance(result, Problem)
         self.assertEqual(
-            result.problem, pairs.PARSE_RESULTS_PROBLEM.format(count=len(malformed))
+            result.problem, challenger_section.PARSE_RESULTS_PROBLEM.format(count=len(malformed))
         )
         self.assertEqual(result.fix, read_fix())
         self.assertNotIn("FICTIONAL_", result.problem + result.fix)
@@ -262,7 +262,7 @@ class PairFigures(unittest.TestCase):
         older_version = replace(_pair(4), product_version="999.0.0")
         older_set = replace(_pair(5), set_version="eval-v999")
         complete = tuple(_pair(number) for number in range(6, 13))
-        selected = pairs.select_pairs(
+        selected = challenger_section.select_pairs(
             (
                 newest,
                 partial_partner,
@@ -273,19 +273,19 @@ class PairFigures(unittest.TestCase):
             )
         )
         self.assertIs(selected.newest, newest)
-        self.assertEqual(selected.pooled, complete[: pairs.POOLED_NIGHTS])
-        self.assertEqual(pairs.select_pairs(()), pairs.Selection(None, ()))
+        self.assertEqual(selected.pooled, complete[: challenger_section.POOLED_NIGHTS])
+        self.assertEqual(challenger_section.select_pairs(()), challenger_section.Selection(None, ()))
 
     def test_night_counts_failed_grading_without_a_defined_measurement(self) -> None:
         run_id = _id(1)
         rows = (
-            pairs.ResultRow(run_id, "judge-001", 1, True, False, 3, 2),
-            pairs.ResultRow(run_id, "judge-001", 2, True, False, 4, 3),
-            pairs.ResultRow(run_id, "judge-002", 1, True, False, 5, 4),
-            pairs.ResultRow(run_id, "judge-002", 2, None, True, None, None),
+            challenger_section.ResultRow(run_id, "judge-001", 1, True, False, 3, 2),
+            challenger_section.ResultRow(run_id, "judge-001", 2, True, False, 4, 3),
+            challenger_section.ResultRow(run_id, "judge-002", 1, True, False, 5, 4),
+            challenger_section.ResultRow(run_id, "judge-002", 2, None, True, None, None),
         )
         self.assertEqual(
-            pairs.night_figures(rows, 2), pairs.NightFigures(2, 1, 4, 1, 12, 9)
+            challenger_section.night_figures(rows, 2), challenger_section.NightFigures(2, 1, 4, 1, 12, 9)
         )
 
     def test_pooled_statistic_uses_case_values_and_never_calls_metric_reader(
@@ -296,8 +296,8 @@ class PairFigures(unittest.TestCase):
         def forbidden_reader(_metrics: Mapping[str, JSONValue]) -> float | None:
             raise AssertionError("metric reader was called")
 
-        metric = decision.DecisionMetric(pairs.FIGURE_NAME, True, forbidden_reader)
-        with patch.object(pairs, "IN_BAND_METRIC", metric):
+        metric = decision.DecisionMetric(challenger_section.FIGURE_NAME, True, forbidden_reader)
+        with patch.object(challenger_section, "IN_BAND_METRIC", metric):
             for release, candidate, verdict, mean in (
                 ((False,) * 20, (True,) * 20, decision.WINS, 1.0),
                 ((True,) * 20, (False,) * 20, decision.LOSES, -1.0),
@@ -309,7 +309,7 @@ class PairFigures(unittest.TestCase):
             ):
                 paired = len(release)
                 with self.subTest(verdict=verdict, paired=paired):
-                    outcome = pairs.pooled_decision(
+                    outcome = challenger_section.pooled_decision(
                         (pair,),
                         _side_results(pair, release, candidate),
                         against=pair.release_value,
@@ -327,18 +327,18 @@ class PairFigures(unittest.TestCase):
                         self.assertIsNone(outcome.ci_high)
                     self.assertEqual(
                         (outcome.requested_repeats, outcome.completed_repeats),
-                        (pairs.POOLED_NIGHTS, 1),
+                        (challenger_section.POOLED_NIGHTS, 1),
                     )
                     self.assertTrue(outcome.digest_equal)
                     self.assertIn(outcome.verdict, decision.describe(outcome))
 
             undefined = _side_results(pair, (False, False), (True, None))
-            outcome = pairs.pooled_decision(
+            outcome = challenger_section.pooled_decision(
                 (pair,), undefined, against=pair.release_value
             )
             self.assertEqual((outcome.paired, outcome.comparand_only), (1, 1))
             different = replace(_pair(2), set_digest="b" * 64)
-            outcome = pairs.pooled_decision(
+            outcome = challenger_section.pooled_decision(
                 (pair, different),
                 undefined + _side_results(different, (False,), (True,)),
                 against=pair.release_value,
@@ -364,7 +364,7 @@ class PairFigures(unittest.TestCase):
             for run_id, in_band in ((pair.release_id, False), (pair.partner_id, True))
             for case_id in case_ids
         )
-        outcome = pairs.pooled_decision((pair,), results, against=pair.release_value)
+        outcome = challenger_section.pooled_decision((pair,), results, against=pair.release_value)
         self.assertEqual(len(case_ids), 8)
         self.assertEqual(outcome.paired, len(case_ids))
         self.assertEqual(outcome.clusters, len(case_ids))
@@ -385,7 +385,7 @@ class SectionOverHost(unittest.TestCase):
                 finding = challenger.load_challenger(
                     CHALLENGER_FILE, host=cast(Host, host)
                 ).findings[0]
-                report = pairs.CHALLENGER_SECTION.render(_context(host))
+                report = challenger_section.CHALLENGER_SECTION.render(_context(host))
                 self.assertIsInstance(report, Problem)
                 assert isinstance(report, Problem)
                 self.assertIn("1 findings", report.problem)
@@ -396,7 +396,7 @@ class SectionOverHost(unittest.TestCase):
 
     def test_none_set_is_one_skipped_row_without_a_query(self) -> None:
         host = _host("version: 1\nchallenger: null\n")
-        report = pairs.CHALLENGER_SECTION.render(_context(host))
+        report = challenger_section.CHALLENGER_SECTION.render(_context(host))
         self.assertEqual(
             report, SectionReport("none set", (Row("newest", "skipped", "none set"),))
         )
@@ -409,7 +409,7 @@ class SectionOverHost(unittest.TestCase):
         self,
     ) -> None:
         host = _host()
-        report = pairs.CHALLENGER_SECTION.render(_context(host))
+        report = challenger_section.CHALLENGER_SECTION.render(_context(host))
         self.assertIsInstance(report, SectionReport)
         assert isinstance(report, SectionReport)
         self.assertIn(ENTRY.name, report.detail)
@@ -421,15 +421,15 @@ class SectionOverHost(unittest.TestCase):
             ("not yet measurable", "not yet measurable"),
         )
         self.assertIn("no pair recorded", report.rows[0].detail)
-        self.assertEqual(report.rows[1].detail, f"0 of {pairs.POOLED_NIGHTS} nights")
+        self.assertEqual(report.rows[1].detail, f"0 of {challenger_section.POOLED_NIGHTS} nights")
         self.assertEqual(
-            host.calls, [(_reader_argv(), pairs.pairs_statement(ENTRY.name))]
+            host.calls, [(_reader_argv(), challenger_section.pairs_statement(ENTRY.name))]
         )
         self._assert_content_free(report)
 
         newest = replace(_pair(partner=False), release_partial=True)
         host = _host()
-        report = pairs.CHALLENGER_SECTION.render(
+        report = challenger_section.CHALLENGER_SECTION.render(
             _context(host, pair_lines=(_pair_line(newest),))
         )
         self.assertIsInstance(report, SectionReport)
@@ -445,7 +445,7 @@ class SectionOverHost(unittest.TestCase):
         self.assertIn("no challenger row pairs it, partial", report.rows[0].detail)
         self.assertEqual(len(host.calls), 1)
         self.assertEqual(
-            host.calls[0], (_reader_argv(), pairs.pairs_statement(ENTRY.name))
+            host.calls[0], (_reader_argv(), challenger_section.pairs_statement(ENTRY.name))
         )
         self._assert_content_free(report, newest)
 
@@ -453,7 +453,7 @@ class SectionOverHost(unittest.TestCase):
         pair = _pair()
         results = _side_results(pair, (False, False, False), (True, True, True))
         host = _host()
-        report = pairs.CHALLENGER_SECTION.render(
+        report = challenger_section.CHALLENGER_SECTION.render(
             _context(
                 host,
                 pair_lines=(_pair_line(pair),),
@@ -465,17 +465,17 @@ class SectionOverHost(unittest.TestCase):
         self.assertEqual(
             host.calls,
             [
-                (_reader_argv(), pairs.pairs_statement(ENTRY.name)),
+                (_reader_argv(), challenger_section.pairs_statement(ENTRY.name)),
                 (
                     _reader_argv(),
-                    pairs.results_statement(
+                    challenger_section.results_statement(
                         (pair.release_id, cast(str, pair.partner_id))
                     ),
                 ),
             ],
         )
         self.assertEqual(
-            tuple(row.name for row in report.rows), (pairs.NEWEST_ROW, pairs.POOLED_ROW)
+            tuple(row.name for row in report.rows), (challenger_section.NEWEST_ROW, challenger_section.POOLED_ROW)
         )
         self.assertEqual(
             tuple(row.state for row in report.rows), ("not fired", "not yet measurable")
@@ -498,7 +498,7 @@ class SectionOverHost(unittest.TestCase):
         )
         self.assertIn(f"kind {pair.kind}, start {pair.start}", newest.detail)
         self.assertIn(
-            f"in_band over 1 of {pairs.POOLED_NIGHTS} nights: ", pooled.detail
+            f"in_band over 1 of {challenger_section.POOLED_NIGHTS} nights: ", pooled.detail
         )
         self.assertIn("3 clusters below the floor of 20", pooled.detail)
         self.assertIn(decision.REFUSED, pooled.detail)
@@ -518,7 +518,7 @@ class SectionOverHost(unittest.TestCase):
             with self.subTest(state=state, verdict=verdict, cases=len(release)):
                 results = _side_results(pair, release, candidate)
                 host = _host()
-                report = pairs.CHALLENGER_SECTION.render(
+                report = challenger_section.CHALLENGER_SECTION.render(
                     _context(
                         host,
                         pair_lines=(_pair_line(pair),),
@@ -536,7 +536,7 @@ class SectionOverHost(unittest.TestCase):
                 self._assert_content_free(report, pair)
 
     def _assert_content_free(
-        self, report: SectionReport, pair: pairs.PairRow | None = None
+        self, report: SectionReport, pair: challenger_section.PairRow | None = None
     ) -> None:
         allowed = {ENTRY.name, ENTRY.subject, ENTRY.release, ENTRY.challenger}
         if pair is not None:

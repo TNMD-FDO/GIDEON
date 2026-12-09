@@ -19,6 +19,16 @@ CONTENT_TYPE: Final = "text/plain; version=0.0.4; charset=utf-8"
 SOURCE_VOCABULARY: Final = ("user", "eval")
 OUTCOME_VOCABULARY: Final = ("reply", "complete", "truncated", "tripped", "abstained", "unverified", "failed", "disconnected")
 
+# Kinds copy turnaudit.TURN_KIND and denial.DENIAL_KIND.
+# Outcomes copy endpoint's not_built and auditlog.Outcome's not_kept and unknown.
+AUDIT_UNCONFIRMED_PAIRS: Final = (
+    ("research_turn", "not_built"),
+    ("research_turn", "not_kept"),
+    ("research_turn", "unknown"),
+    ("conflicts_wall_denial", "not_kept"),
+    ("conflicts_wall_denial", "unknown"),
+)
+
 RETRIEVAL_METRIC: Final = "gideon_turn_retrieval_seconds"
 THROUGH_RERANK_METRIC: Final = "gideon_turn_through_rerank_seconds"
 RERANK_IN_FLIGHT_METRIC: Final = "gideon_turn_rerank_in_flight"
@@ -27,6 +37,7 @@ RERANK_QUEUE_TIMEOUTS_METRIC: Final = "gideon_turn_rerank_queue_timeouts_total"
 FIRST_PARAGRAPH_METRIC: Final = "gideon_turn_first_paragraph_seconds"
 COMPLETE_METRIC: Final = "gideon_turn_complete_seconds"
 TURNS_METRIC: Final = "gideon_turn_turns_total"
+AUDIT_ROWS_UNCONFIRMED_METRIC: Final = "gideon_turn_audit_rows_unconfirmed_total"
 
 RETRIEVAL_HELP: Final = "M1 Retrieval latency for stores and fusion in seconds."
 THROUGH_RERANK_HELP: Final = "M2 Retrieval service latency through rerank in seconds."
@@ -36,6 +47,7 @@ RERANK_QUEUE_TIMEOUTS_HELP: Final = "M3 Turns that timed out waiting for a reran
 FIRST_PARAGRAPH_HELP: Final = "M4 Time to the first paragraph in seconds."
 COMPLETE_HELP: Final = "M5 Time to the end of a generated answer in seconds."
 TURNS_HELP: Final = "Turns observed by source, outcome, and failure state."
+AUDIT_ROWS_UNCONFIRMED_HELP: Final = "Audit rows not confirmed kept, by kind and outcome."
 
 # M1 and M2 include their bounds. Other edges are exempt: histogram resolution.
 RETRIEVAL_BUCKETS: Final = (0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0, 10.0)
@@ -79,6 +91,7 @@ class TurnMeasures:
             for outcome in OUTCOME_VOCABULARY
             for state in (failed_states if outcome == "failed" else ("",))
         }
+        self._audit_rows_unconfirmed = dict.fromkeys(AUDIT_UNCONFIRMED_PAIRS, 0)
 
 
 def _seconds(milliseconds: object) -> float | None:
@@ -129,6 +142,16 @@ def observe_turn(
             histogram.total += seconds
 
 
+def count_unconfirmed_audit_row(measures: TurnMeasures | None, kind: object, outcome: object) -> None:
+    """Count an unconfirmed audit row for a supported kind and outcome."""
+
+    if measures is None or not isinstance(kind, str) or not isinstance(outcome, str):
+        return
+    pair = (kind, outcome)
+    if pair in measures._audit_rows_unconfirmed:
+        measures._audit_rows_unconfirmed[pair] += 1
+
+
 def _format_histogram(lines: list[str], measures: TurnMeasures, metric: str) -> None:
     help_text, edges = _HISTOGRAMS[metric]
     lines.extend((f"# HELP {metric} {help_text}", f"# TYPE {metric} histogram"))
@@ -160,4 +183,10 @@ def format_metrics(measures: TurnMeasures, gate: _GateMetrics) -> str:
     lines.extend((f"# HELP {TURNS_METRIC} {TURNS_HELP}", f"# TYPE {TURNS_METRIC} counter"))
     for (source, outcome, state), count in measures._turns.items():
         lines.append(f'{TURNS_METRIC}{{source="{source}",outcome="{outcome}",state="{state}"}} {count}')
+    lines.extend((
+        f"# HELP {AUDIT_ROWS_UNCONFIRMED_METRIC} {AUDIT_ROWS_UNCONFIRMED_HELP}",
+        f"# TYPE {AUDIT_ROWS_UNCONFIRMED_METRIC} counter",
+    ))
+    for (kind, outcome), count in measures._audit_rows_unconfirmed.items():
+        lines.append(f'{AUDIT_ROWS_UNCONFIRMED_METRIC}{{kind="{kind}",outcome="{outcome}"}} {count}')
     return "\n".join(lines) + "\n"

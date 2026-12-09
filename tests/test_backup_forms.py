@@ -5,7 +5,6 @@ import contextlib
 import io
 import os
 from dataclasses import asdict, replace
-from unittest.mock import patch
 
 import test_backup
 import test_backup_push
@@ -14,14 +13,13 @@ import test_backupset
 import test_derivedstores
 import test_drill
 import test_restore
+from forms_harness import COMMAND_PREFIXES, PLAIN_COMMAND_PREFIXES, run_entry
 from test_index_level import generation
 
-from gideon import cli
 from gideon.host import (
     backup,
     backuproots,
     backupset,
-    cas,
     derivedstores,
     drill,
     pgbackrest,
@@ -31,7 +29,8 @@ from gideon.host import (
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME
 from gideon.host.report import Problem
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH, age_identity_fix
-from gideon.host.sysio import RealHost
+
+_ROOT_SENTENCE = "Run {prefix} {path} as root, for example with sudo."
 
 
 class BackupForms(test_restore.RenderedRestoreCase):
@@ -70,11 +69,12 @@ class BackupForms(test_restore.RenderedRestoreCase):
             assert isinstance(value, Problem)
             return value.fix
 
+        root_prefix = PLAIN_COMMAND_PREFIXES[False]
         cases = (
             ("rehash", backupset._rehash_fix, "Re-run sudo python3 -m gideon backup run to regenerate the inventory hashes."),
             ("no set", lambda: problem_fix(backupset.select_set(backupset.list_sets(test_backupset.FakeHost()))), "Run sudo python3 -m gideon backup run, then retry."),
             ("unknown label", lambda: problem_fix(backupset.select_set_by_label(backupset.list_sets(test_backupset.FakeHost()), "pre-missing")), "Choose one of them, then retry sudo python3 -m gideon restore --from staging --set <label>."),
-            ("root", restore._root_fix, "Run sudo python3 -m gideon restore --from <staging|target>, then retry."),
+            ("root", restore._root_fix, _ROOT_SENTENCE.format(prefix=root_prefix, path="restore --from <staging|target>")),
             ("apply", restore._apply_fix, "Run sudo python3 -m gideon apply, then retry."),
             ("set", restore._set_fix, "Run sudo python3 -m gideon backup run, then retry."),
             ("archive fallback", restore._archive_fallback_fix, "Run sudo python3 -m gideon restore --from staging, then sudo python3 -m gideon apply, then sudo python3 -m gideon backup run --full."),
@@ -90,19 +90,19 @@ class BackupForms(test_restore.RenderedRestoreCase):
             ("incomplete staging", restore._incomplete_staging_fix, "Run sudo python3 -m gideon backup run to complete a set, or on a rebuilt box stop the stack with docker compose -f /etc/gideon/rendered/compose.yaml down, then retry restore."),
             ("next with ids", lambda: next_line(True), "Next: sudo python3 -m gideon apply, then sudo python3 -m gideon backup run --full"),
             ("next without ids", lambda: next_line(False), "Next: sudo python3 -m gideon host provision (the first provision's mode flags), because this set records no gideon ids, then sudo python3 -m gideon apply, then sudo python3 -m gideon backup run --full"),
-            ("backup root", backup._root_fix, "Run sudo python3 -m gideon backup run as root, then retry."),
+            ("backup root", backup._root_fix, _ROOT_SENTENCE.format(prefix=root_prefix, path="backup run")),
             ("backup apply", backup._apply_fix, "Run sudo python3 -m gideon apply, then retry."),
             ("backup tools", backup._tools_fix, "Run sudo python3 -m gideon host provision --only host-tools, then retry."),
             ("backup recipient", backup._recipient_fix, "Run sudo python3 -m gideon host provision --only age-recipient, then retry."),
             ("backup identity", backup._identity_fix, "Run sudo python3 -m gideon host provision --only age-identity, then retry."),
             ("backup account", backup._account_fix, "Run sudo python3 -m gideon host provision, then retry."),
             ("backup stage", backup._stage_fix, "Run sudo python3 -m gideon apply, then retry."),
-            ("push root", backup._push_root_fix, "Run sudo python3 -m gideon backup push as root, then retry."),
+            ("push root", backup._push_root_fix, _ROOT_SENTENCE.format(prefix=root_prefix, path="backup push")),
             ("push set", backup._push_set_fix, "Run sudo python3 -m gideon backup run, then retry."),
             ("push tools", backup._push_tools_fix, "Run sudo python3 -m gideon host provision --only host-tools, then retry."),
             ("push stage", backup._push_stage_fix, "Run sudo python3 -m gideon backup push, then retry."),
             ("push check", backup._push_check_fix, "Re-run sudo python3 -m gideon backup push --verify-all; if it fails again, the target's copy is corrupt — check the target's disk per docs/runbooks/office-services-setup.md §3."),
-            ("drill root", drill._root_fix, "Run sudo python3 -m gideon backup drill as root, then retry."),
+            ("drill root", drill._root_fix, _ROOT_SENTENCE.format(prefix=root_prefix, path="backup drill")),
             ("drill apply", drill._apply_fix, "Run sudo python3 -m gideon apply, then retry."),
             ("drill tools", drill._tools_fix, "Run sudo python3 -m gideon host provision --only host-tools, then retry."),
             ("drill set", drill._set_fix, "Run sudo python3 -m gideon backup run, then retry."),
@@ -121,14 +121,10 @@ class BackupForms(test_restore.RenderedRestoreCase):
             for name, render, long_sentence in cases:
                 with self.subTest(installed=installed, sentence=name):
                     expected = (
-                        long_sentence.replace("sudo python3 -m gideon", "gideon")
-                        if installed else long_sentence
+                        long_sentence.replace(COMMAND_PREFIXES[False], COMMAND_PREFIXES[installed])
+                        .replace(root_prefix, PLAIN_COMMAND_PREFIXES[installed])
                     )
                     self.assertEqual(render(), expected)
-
-    def test_store_root_long_sentence_matches_worker_copy(self) -> None:
-        report.set_installed_form(False)
-        self.assertEqual(backuproots._store_root_fix(), cas.PROVISION_FIX)
 
     def test_backup_identity_refusal_and_held_store_problem_follow_the_form(self) -> None:
         derive = ("age-keygen", "-y", os.fspath(AGE_IDENTITY_PATH))
@@ -180,35 +176,20 @@ class BackupForms(test_restore.RenderedRestoreCase):
     def test_restore_entry_reads_both_forms_before_box_access(self) -> None:
         # The installed wrapper re-executes as root; its non-root refusal is
         # reachable only through this in-process entry test.
-        with (
-            patch.object(RealHost, "geteuid", return_value=1000) as geteuid,
-            patch.object(RealHost, "read_text", side_effect=AssertionError("box read")) as read_text,
-            patch.object(RealHost, "exists", side_effect=AssertionError("box exists")) as exists,
-            patch.object(RealHost, "listdir", side_effect=AssertionError("box list")) as listdir,
-            patch.object(RealHost, "run", side_effect=AssertionError("box command")) as run,
-        ):
-            for installed in (True, False):
-                with self.subTest(installed=installed):
-                    environment = (
-                        {report.GIDEON_INSTALLED_COMMAND: "/fictitious/gideon"}
-                        if installed else {}
-                    )
-                    out, err = io.StringIO(), io.StringIO()
-                    with (
-                        patch.dict(os.environ, environment, clear=True),
-                        contextlib.redirect_stdout(out),
-                        contextlib.redirect_stderr(err),
-                    ):
-                        code = cli.main(["restore", "--from", "staging"])
-                    command = "gideon" if installed else "sudo python3 -m gideon"
-                    self.assertEqual(code, 1)
-                    self.assertEqual(out.getvalue(), "")
-                    self.assertEqual(err.getvalue(), f"gideon restore: root is required. Fix: Run {command} restore --from <staging|target>, then retry.\n")
-            self.assertEqual(geteuid.call_count, 2)
-            read_text.assert_not_called()
-            exists.assert_not_called()
-            listdir.assert_not_called()
-            run.assert_not_called()
+        for installed in (True, False):
+            with self.subTest(installed=installed):
+                code, out, err = run_entry(
+                    self, ["restore", "--from", "staging"], installed=installed
+                )
+                fix = _ROOT_SENTENCE.format(
+                    prefix=PLAIN_COMMAND_PREFIXES[installed], path="restore --from <staging|target>"
+                )
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(
+                    err,
+                    f"gideon restore: root is required. Fix: {fix}\n",
+                )
 
     def test_backup_entries_read_both_forms_before_box_access(self) -> None:
         # The installed wrapper re-executes as root, so these non-root
@@ -218,39 +199,17 @@ class BackupForms(test_restore.RenderedRestoreCase):
             (["backup", "push"], "backup push"),
             (["backup", "drill"], "backup drill"),
         )
-        with (
-            patch.object(RealHost, "geteuid", return_value=1000) as geteuid,
-            patch.object(RealHost, "read_text", side_effect=AssertionError("box read")) as read_text,
-            patch.object(RealHost, "exists", side_effect=AssertionError("box exists")) as exists,
-            patch.object(RealHost, "listdir", side_effect=AssertionError("box list")) as listdir,
-            patch.object(RealHost, "run", side_effect=AssertionError("box command")) as run,
-        ):
-            for installed in (True, False):
-                environment = (
-                    {report.GIDEON_INSTALLED_COMMAND: "/fictitious/gideon"}
-                    if installed else {}
-                )
-                command = "gideon" if installed else "sudo python3 -m gideon"
-                for argv, path in cases:
-                    with self.subTest(installed=installed, path=path):
-                        out, err = io.StringIO(), io.StringIO()
-                        with (
-                            patch.dict(os.environ, environment, clear=True),
-                            contextlib.redirect_stdout(out),
-                            contextlib.redirect_stderr(err),
-                        ):
-                            code = cli.main(argv)
-                        self.assertEqual(code, 1)
-                        self.assertEqual(out.getvalue(), "")
-                        self.assertEqual(
-                            err.getvalue(),
-                            f"gideon {path}: root is required. Fix: Run {command} {path} as root, then retry.\n",
-                        )
-            self.assertEqual(geteuid.call_count, 6)
-            read_text.assert_not_called()
-            exists.assert_not_called()
-            listdir.assert_not_called()
-            run.assert_not_called()
+        for installed in (True, False):
+            for argv, path in cases:
+                with self.subTest(installed=installed, path=path):
+                    code, out, err = run_entry(self, argv, installed=installed)
+                    fix = _ROOT_SENTENCE.format(prefix=PLAIN_COMMAND_PREFIXES[installed], path=path)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out, "")
+                    self.assertEqual(
+                        err,
+                        f"gideon {path}: root is required. Fix: {fix}\n",
+                    )
 
     def test_backup_run_push_and_drill_rows_follow_the_form(self) -> None:
         for installed in (False, True):

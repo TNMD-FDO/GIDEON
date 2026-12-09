@@ -59,7 +59,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "4b45678858a22bbf44acae7822e30a467fb8c06d78658691e56204f888319c6b"
+    sha256: "a95540fb9a2fdc707126452cb6a8b3a4e881569c518f1a5232d9b750482197df"
     mode: "0644"
     owners:
       - "grafana"

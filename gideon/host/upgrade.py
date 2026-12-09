@@ -1899,9 +1899,10 @@ def run_upgrade(
     audit_api = audit if audit is not None else audit_module
     rollback = bool(getattr(args, "rollback", False))
     tag = getattr(args, "tag", None)
-    retry = _rollback() if rollback else f"{_upgrade()} {tag or '<tag>'}"
+    command_path = "upgrade --rollback" if rollback else f"upgrade {tag or '<tag>'}"
     if io.geteuid() != 0:
-        return _refuse("root is required.", f"Run {retry} as root.")
+        return _refuse("root is required.", report.root_fix(command_path))
+    retry = report.command(command_path)
     loaded = site.load_site(Path(site_path), host=io)
     if loaded.errors or loaded.config is None:
         return _refuse(

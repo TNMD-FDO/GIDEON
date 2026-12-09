@@ -204,7 +204,7 @@ def worker_preconditions(
     if host.geteuid() != 0:
         return StageResult(
             "preconditions", False, "root privileges are required",
-            f"Run {report.command(command_path)}, then retry.",
+            report.root_fix(command_path),
         )
     declared = stack.declared_services(host, rendered_dir)
     if isinstance(declared, Problem):
@@ -212,7 +212,7 @@ def worker_preconditions(
     if WORKER_SERVICE_NAME not in declared:
         return StageResult(
             "preconditions", False, "rendered stack has no worker",
-            f"Run {report.command('apply')}, then retry.",
+            report.apply_fix(),
         )
     stage, result = _command_stage(
         host,

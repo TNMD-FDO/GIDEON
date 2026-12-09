@@ -13,7 +13,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
-from gideon.host import backup, backuplock, backupset, site, sshtarget, stack
+from gideon.host import backup, backuplock, backupset, report, site, sshtarget, stack
 from gideon.host.steps.site_dirs import AGE_RECIPIENT_PATH
 from gideon.host.sysio import Command, PathLike
 
@@ -495,7 +495,7 @@ class PushContracts(unittest.TestCase):
         record = backuplock.parse(records[0])
         self.assertIsNotNone(record)
         assert record is not None
-        self.assertEqual(record.command, "backup push")
+        self.assertEqual(record.command, report.command_name("backup push"))
         self.assertEqual(record.started, NOW)
         self.assertNotIn(backuplock.BACKUP_LOCK.path, fake.locks)
         self.assertEqual(

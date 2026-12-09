@@ -46,7 +46,7 @@ def _stage_refusal(stage: str, problem: Problem) -> int:
 
 def _kept_path(io: Host, path: Path, checkout: Path) -> Path | Problem:
     if io.geteuid() != 0:
-        return Problem("root privileges are required", f"Run {report.command(_COMMAND)} as root, then retry.")
+        return Problem("root privileges are required", report.root_fix(_COMMAND))
     if not path.is_absolute():
         return Problem("the kept path must be absolute", _KEPT_PATH_FIX)
     try:

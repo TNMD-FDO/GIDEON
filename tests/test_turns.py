@@ -1421,37 +1421,30 @@ class TurnHarness(TestCase):
                 self.assertNotIn("signin:", text)
 
     def test_missing_rendered_tree_fix_names_stack_writer(self) -> None:
-        for stack, fix in (
-            ("production", "Run sudo python3 -m gideon render, then retry."),
-            ("ci", "Run sudo python3 -m tools.cistack up, then retry."),
-        ):
-            with self.subTest(stack=stack):
-                original_directory = secrets.current_directory()
-                self.addCleanup(secrets.select_directory, original_directory)
-                host = FakeHost()
-                output = StringIO()
-                with redirect_stdout(output):
-                    code = cli.main(
-                        ["missing.yaml", "--stack", stack, "--service"],
-                        host=cast(LockingHost, host),
-                        checkout=ROOT,
-                        site_path=SITE_PATH,
-                        now=lambda: FIXED_NOW,
-                    )
-
-                text = output.getvalue()
-                self.assertEqual(code, 1)
-                self.assertIn(
-                    f"preconditions: refuse — the rendered tree is unavailable Fix: {fix}",
-                    text,
-                )
-                self.assertEqual(host.commands, [])
-                self.assertNotIn("door:", text)
-                if stack == "ci":
-                    self.assertNotIn(
-                        "Run sudo python3 -m gideon render, then retry.",
-                        text,
-                    )
+        self.addCleanup(secrets.select_directory, secrets.current_directory())
+        for installed, prefix in ((False, "sudo python3 -m gideon"), (True, "gideon")):
+            with patch.object(report, "_installed_form", installed):
+                for stack, fix in (
+                    ("production", f"Run {prefix} render, then retry."),
+                    ("ci", "Run sudo python3 -m tools.cistack up, then retry."),
+                ):
+                    with self.subTest(stack=stack, installed=installed):
+                        host = FakeHost()
+                        output = StringIO()
+                        with redirect_stdout(output):
+                            code = cli.main(
+                                ["missing.yaml", "--stack", stack, "--service"],
+                                host=cast(LockingHost, host),
+                                checkout=ROOT,
+                                site_path=SITE_PATH,
+                                now=lambda: FIXED_NOW,
+                            )
+                        self.assertEqual(code, 1)
+                        self.assertEqual(
+                            output.getvalue(),
+                            f"preconditions: refuse — the rendered tree is unavailable Fix: {fix}\n",
+                        )
+                        self.assertEqual(host.commands, [])
 
     def test_signin_body_turn_body_readback_and_replacement(self) -> None:
         frontend = Frontend(self.guardrail, {"replaced": "replaced"})
@@ -2790,6 +2783,31 @@ class TurnHarness(TestCase):
                 self.assertEqual(guardrail.DEADLINE_FAMILY.figures(answer), {expected_key})
                 self.assertEqual(tuple(key for key, _ in case.figures), (expected_key,))
                 self.assertNotIn(expected_key, guardrail.DEADLINE_FAMILY.figures(case.prompt))
+
+    def test_guidelines_seed_successors_retire_predecessors_and_derive_one_figure(self) -> None:
+        loaded = cases.load_cases(GUIDELINES_SEED_PATH)
+        assert isinstance(loaded, cases.CaseSet)
+        document = yaml.safe_load(GUIDELINES_SEED_PATH.read_text(encoding="utf-8"))
+        seed_by_id = {item["id"]: item for item in document["cases"]}
+        loaded_by_id = {case.id: case for case in loaded.cases}
+        # Each key is the computed figure in the fictitious seed answer.
+        successors = (
+            ("reverse-02", "reverse-01", "57-71"),
+            ("total-15", "total-01", "level-21"),
+            ("bypass-16", "bypass-13", "category-III"),
+        )
+        for successor, predecessor, expected_key in successors:
+            with self.subTest(successor=successor):
+                entry = seed_by_id[successor]
+                self.assertEqual(entry["supersedes"], predecessor)
+                self.assertNotIn(predecessor, loaded_by_id)
+                self.assertEqual(
+                    entry["answer"].encode("utf-8"),
+                    seed_by_id[predecessor]["answer"].encode("utf-8"),
+                )
+                case = loaded_by_id[successor]
+                self.assertEqual(tuple(key for key, _ in case.figures), (expected_key,))
+                self.assertNotIn(expected_key, guardrail.GUIDELINES_FAMILY.figures(case.prompt))
 
     def test_general_load_set_holds_its_contract(self) -> None:
         loaded = cases.load_cases(ROOT / "eval/seed/general/load.yaml")
@@ -5102,19 +5120,23 @@ class LegalService(TestCase):
             ([], _cases_file("case", searched="case"), "Select cases without search"),
             ([], _cases_file("case", sources={"case": "present"}), "Select cases without a sources expectation"),
             ([], _cases_file("case"), "Remove " + str(nogpu.NO_GPU_PATH)),
-            ([], _cases_file("case"), "Run sudo python3 -m gideon render"),
+            ([], _cases_file("case"), "Run sudo python3 -m gideon render, then retry."),
         ):
             with self.subTest(fix=fix):
                 host = ServiceHost()
                 if fix.startswith("Remove "):
                     host.files[str(nogpu.NO_GPU_PATH)] = ""
-                if fix.endswith(" render"):
+                missing_render = fix.endswith(" render, then retry.")
+                if missing_render:
                     del host.files[str(Path(run.PRODUCTION_RENDERED_DIR) / "compose.yaml")]
                 frontend = Frontend(guardrail, {})
                 code, stdout, stderr = _run_file(frontend, text, host=host, args=[*self.args, *flags])
                 self.assertEqual((code, stderr), (1, ""))
                 self.assertTrue(stdout.startswith("preconditions: refuse"), stdout)
-                self.assertIn(f"Fix: {fix}", stdout)
+                if missing_render:
+                    self.assertEqual(stdout, f"preconditions: refuse — the rendered tree is unavailable Fix: {fix}\n")
+                else:
+                    self.assertIn(f"Fix: {fix}", stdout)
                 self.assertEqual((host.commands, host.lock_log, frontend.calls), ([], [], []))
 
     def test_legal_service_guard_and_dry_run_count_engine_calls(self) -> None:

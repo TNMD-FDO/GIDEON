@@ -33,6 +33,7 @@ from gideon.host.render.drill import (
     DRILL_ROOT,
     drill_compose_document,
     drill_relays,
+    drill_service_names,
 )
 from gideon.host.render.engine import (
     EMBED,
@@ -69,6 +70,19 @@ def _production_secrets(services: Mapping[str, Mapping[str, object]]) -> dict[st
 
 
 class Compose(unittest.TestCase):
+    def test_service_names_cover_the_rendered_services_in_both_directions(self) -> None:
+        gpu = inputs()
+        projection = drill_service_names()
+        rendered: set[str] = set()
+        for host_kind, render_inputs in (
+            ("with reranker", gpu), ("without reranker", trial_inputs()), ("no GPU", replace(gpu, no_gpu=True)),
+        ):
+            with self.subTest(host_kind=host_kind):
+                names = cast(Mapping[str, object], drill_compose_document(render_inputs)["services"])
+                self.assertEqual(tuple(names), tuple(name for name in projection if name in names))
+                rendered.update(names)
+        self.assertCountEqual(projection, rendered)
+
     def test_gpu_stores_follow_their_definitions_with_drill_mounts_and_network(self) -> None:
         for fixture, site_path, no_gpu, build_box in FIXTURE_CASES:
             if no_gpu:

@@ -213,11 +213,11 @@ def _failed_reply(problem: Problem) -> EngineReply:
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('engine verify')}."
+    return report.root_fix("engine verify")
 
 
 def _apply_fix() -> str:
-    return f"Run {report.command('apply')}, then retry."
+    return report.apply_fix()
 
 
 def _sample_fix() -> str:

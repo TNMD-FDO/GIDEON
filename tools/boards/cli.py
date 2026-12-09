@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Final
 
 from gideon.evaluation.turns import chromium
-from gideon.host import grafana, site
+from gideon.host import grafana, report, site
 from gideon.host.report import Problem, StageResult, print_stage
 from gideon.host.sysio import Host, RealHost
 from tools.boards import inventory, page
@@ -22,7 +22,6 @@ _OUT_FIX: Final = "Pass --out with a new or empty directory, then retry."
 _WIDTH_FIX: Final = "Pass --width with a positive pixel count, then retry."
 _ROOT_FIX: Final = "Run sudo .venv/bin/python -m tools.boards --out <dir>, then retry."
 _SITE_FIX: Final = "Correct /etc/gideon/site.yaml, then retry."
-_RENDER_FIX: Final = "Run sudo python3 -m gideon apply, then retry."
 _LAUNCH_FIX: Final = (
     "Run .venv/bin/playwright install-deps chromium for the shared libraries and "
     f"check {chromium.BROWSERS_DIR}, then retry."
@@ -49,6 +48,10 @@ _SUMMARY_FIX: Final = "Correct the failing rows, then rerun the board check."
 type PageFactory = Callable[
     [str, chromium.RequestLog], tuple[page.BoardPage, Callable[[], None]]
 ]
+
+
+def _render_fix() -> str:
+    return report.apply_fix()
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -239,7 +242,7 @@ def _run(
     available = inventory.provisioned_boards(host, rendered_root=rendered_root)
     if not options.uids and not available:
         _refuse(
-            "preconditions", Problem("no provisioned boards are rendered", _RENDER_FIX)
+            "preconditions", Problem("no provisioned boards are rendered", _render_fix())
         )
         return 1
     selected = _selected(options.uids, available)

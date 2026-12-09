@@ -18,9 +18,11 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import UUID
 
+from forms_harness import COMMAND_PREFIXES
 from test_evaluation_record import PSQL, READER_PSQL, FakeHost, read_psql_set
 
 from gideon.evaluation import judge, kept_answers, panel_record
+from gideon.host import report
 from gideon.host.sysio import Command, PathLike
 from tools import panel
 from tools.panel import intake, packets
@@ -818,6 +820,26 @@ class RoundTrip(KitTestCase):
         self.assert_refusal(result, "write: refused — panel write failed (exit 3)", "Run docker compose")
         self.assertEqual(fixture.host.events[before:], ["run", "sitting", "write", "sitting"])
         self.assertEqual(fixture.host.rows, [])
+
+    def test_missing_read_back_names_the_tables_read_command_in_both_forms(self) -> None:
+        fixture = self.fixture
+        grades = fixture.grades_file(self.build())
+        for installed, prefix in COMMAND_PREFIXES.items():
+            with (
+                self.subTest(installed=installed),
+                patch.object(report, "_installed_form", installed),
+                patch.object(panel_record, "read_sitting", return_value=None) as read_sitting,
+            ):
+                fixture.host.rows.clear()
+                result = fixture.take(grades)
+                self.assertEqual((result.code, result.stderr), (1, ""))
+                self.assertEqual(
+                    result.stdout.splitlines()[-1],
+                    "read-back: refused — recorded sitting differs from the write. "
+                    f"Fix: Check this packet digest in panel_grades with {prefix} tables read before retrying.",
+                )
+                self.assertTrue(fixture.host.rows)
+                self.assertEqual(read_sitting.call_count, 2)
 
 
 class KitContracts(TestCase):

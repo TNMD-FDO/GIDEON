@@ -71,7 +71,7 @@ _SMTP_PASSWORD_MISSING_FIX: Final = (
 
 
 def _root_fix() -> str:
-    return f"Run {report.command('render', sudo=False)} as root, for example with sudo."
+    return report.root_fix("render")
 
 
 def _generated_secret_fix() -> str:

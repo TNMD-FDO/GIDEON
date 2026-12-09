@@ -109,9 +109,11 @@ class Inventory(unittest.TestCase):
         code, out, err = run_report(host)
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
-        self.assertEqual(err, report.refusal(
-            "index report", "root privileges are required.", f"Run {report.command('index report')}.",
-        ) + "\n")
+        self.assertEqual(
+            err,
+            "gideon index report: root privileges are required. "
+            "Fix: Run python3 -m gideon index report as root, for example with sudo.\n",
+        )
         self.assertEqual(host.calls, [])
 
     def test_empty_record_prints_none_and_each_collection_without_a_live_generation(self) -> None:

@@ -125,7 +125,7 @@ def _read_rows(io: Host, rendered_dir: PathLike, sql: str) -> list[str] | Proble
         return _reader_problem("audit log reader failed: command could not run.")
     if result.returncode != 0:
         if "42P01" in result.stderr.split():  # undefined_table
-            return Problem("the audit log table is missing.", f"Run {report.command('apply')}, then retry.")
+            return Problem("the audit log table is missing.", report.apply_fix())
         return _reader_problem(f"audit log reader failed: exit {result.returncode}.")
     return [line for line in result.stdout.split("\n") if line.strip()]
 
@@ -192,7 +192,7 @@ def run_audit_query(
     if io.geteuid() != 0:
         return _refuse(Problem(
             "root is required.",
-            f"Run {report.command(_COMMAND, sudo=False)} as root, for example with sudo.",
+            report.root_fix(_COMMAND),
         ))
     path = Path(_SITE_PATH if site_path is None else site_path)
     loaded = site.load_site(path, host=io)

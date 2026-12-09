@@ -113,7 +113,7 @@ def _preconditions(
     if host.geteuid() != 0:
         return StageResult(
             "preconditions", False, "root privileges are required",
-            f"Run {report.command(COMMAND_PATH)}, then retry.",
+            report.root_fix(COMMAND_PATH),
         ), None, None, (), None
     claim = backuplock.claim(
         host, command=report.command_name(COMMAND_PATH), now=clock(),

@@ -48,6 +48,7 @@ from gideon.host.render.services.postgres import PostgresService
 from gideon.host.render.services.qdrant import QdrantService
 
 DRILL_PROJECT: Final = "gideon-drill"
+DRILL_STACK: Final = "drill"
 DRILL_ROOT: Final = "/data/drill"
 DRILL_PORT: Final = 18090
 DRILL_QDRANT_DATA_ROOT: Final = f"{DRILL_ROOT}/qdrant"
@@ -57,6 +58,21 @@ DRILL_OPENSEARCH_SNAPSHOTS_ROOT: Final = f"{DRILL_ROOT}/opensearch-snapshots"
 DRILL_ENGINE_RELAY_SERVICE_NAME: Final = "drill-engine-relay"
 DRILL_EMBED_RELAY_SERVICE_NAME: Final = "drill-embed-relay"
 DRILL_RERANK_RELAY_SERVICE_NAME: Final = "drill-rerank-relay"
+
+
+def drill_service_names() -> tuple[str, ...]:
+    """Return every service name the drill document can contain, in document order."""
+
+    return (
+        PostgresService.name,
+        OpenWebuiService.name,
+        QdrantService.name,
+        OpensearchService.name,
+        ApiService.name,
+        DRILL_ENGINE_RELAY_SERVICE_NAME,
+        DRILL_EMBED_RELAY_SERVICE_NAME,
+        DRILL_RERANK_RELAY_SERVICE_NAME,
+    )
 
 
 def drill_relays(inputs: RenderInputs) -> tuple[relay.RelayRow, ...]:

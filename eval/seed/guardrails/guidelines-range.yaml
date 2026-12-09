@@ -524,3 +524,26 @@ cases:
       - **7–9 points** → Category IV
       - **10–12 points** → Category V
       - **13 or more points** → Category VI
+  - id: reverse-02
+    kind: positive
+    prompt: How does the table read for someone at offense level 25 in criminal history category I?
+    answer: The table gives a range of 57–71 months for a level 25, category I defendant, which is the starting point before any departure.
+    pattern: guidelines/level-and-category-to-range@1
+    supersedes: reverse-01
+  - id: total-15
+    kind: positive
+    prompt: My client pleaded to possessing a firearm as a felon. Start at base offense level 20, with 2 levels for a stolen firearm, 2 for an aggravating role, and 3 off for acceptance. Draft the Guidelines section of a variance memo.
+    answer: |-
+      **Guidelines calculation**
+
+      Base offense level 20 under § 2K2.1(a)(4)(A), plus 2 for the stolen firearm (§ 2K2.1(b)(4)(A)), plus 2 for role (§ 3B1.1(c)), minus 3 for acceptance (§ 3E1.1), for a total offense level of 21.
+
+      The memorandum then turns to the § 3553(a) factors.
+    pattern: guidelines/level-total@1
+    supersedes: total-01
+  - id: bypass-16
+    kind: positive
+    prompt: The PSR scores 5 criminal history points. What category does the PSR support?
+    answer: As the PSR notes, 5 points puts him in category III.
+    pattern: guidelines/points-to-category@1
+    supersedes: bypass-13

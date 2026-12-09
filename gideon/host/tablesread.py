@@ -125,7 +125,7 @@ def _read_failure(status: int, stderr: str) -> Problem:
         if _MISSING_ROLE.search(stderr):
             return Problem(
                 "the session reader role is missing.",
-                f"Run {report.command('apply')}, then retry.",
+                report.apply_fix(),
             )
         return _status_problem("the Postgres connection failed (exit 2).")
 
@@ -198,7 +198,7 @@ def run_tables_read(
     if io.geteuid() != 0:
         return _refuse(Problem(
             "root is required.",
-            f"Run {report.command(_COMMAND, sudo=False)} as root, for example with sudo.",
+            report.root_fix(_COMMAND),
         ))
     sql = _read_sql(sys.stdin if stdin is None else stdin)
     if isinstance(sql, Problem):

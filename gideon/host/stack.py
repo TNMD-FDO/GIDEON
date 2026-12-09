@@ -15,7 +15,7 @@ from gideon.host.sysio import Host, PathLike
 
 
 def _apply_fix() -> str:
-    return f"Run {report.command('apply')}, then retry."
+    return report.apply_fix()
 
 
 def compose_argv(rendered_dir: PathLike, *args: str) -> list[str]:

@@ -637,7 +637,7 @@ class BackupRun(unittest.TestCase):
         record = backuplock.parse(records[0])
         self.assertIsNotNone(record)
         assert record is not None
-        self.assertEqual(record.command, "backup run")
+        self.assertEqual(record.command, report.command_name("backup run"))
         self.assertEqual(record.started, NOW)
         self.assertNotIn(backuplock.BACKUP_LOCK.path, host.locks)
         self.assertEqual(

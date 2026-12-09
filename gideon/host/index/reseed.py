@@ -263,7 +263,7 @@ def _check_project(io: Host, rendered_dir: PathLike, command_path: str) -> None:
     if OPENSEARCH_SERVICE_NAME not in services:
         raise _Refusal(Problem(
             "the rendered Compose file declares no OpenSearch service",
-            f"Run {report.command('apply')}, then retry.",
+            report.apply_fix(),
         ))
 
 
@@ -639,7 +639,7 @@ def run_index_reseed(
     command_path = _ROLLBACK_PATH if args.rollback else COMMAND_PATH
     if io.geteuid() != 0:
         print(report.refusal(COMMAND_PATH, "root privileges are required.",
-                             f"Run {report.command(command_path)}."), file=sys.stderr)
+                             report.root_fix(command_path)), file=sys.stderr)
         return 2
 
     stage = _Stage("preconditions", monotonic(), monotonic)

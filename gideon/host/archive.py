@@ -618,7 +618,7 @@ def run_archive_push(
     io = host or RealHost()
     if io.geteuid() != 0:
         _print_stage(StageResult("preconditions", False, "root privileges are required",
-                                 f"Run {report.command('archive push')} as root, then retry."))
+                                 report.root_fix("archive push")))
         return 1
     started = aware_now(now)
     if started is None:

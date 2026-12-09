@@ -13,20 +13,21 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from typing import Final
 
 from gideon.extraction import contract
 from gideon.guardrail.writer import TRIP_CHAT_ID_PATTERN, USER_SOURCE
 from gideon.host.report import Problem
-from gideon.improvement import ratings
 from gideon.improvement.sections import (
+    FEEDBACK_WINDOW_DAYS,
     Context,
     Row,
     RowState,
     Scope,
     SectionReport,
-    read_fix,
+    parse_lines,
+    utc_time,
+    window_cutoff,
 )
 
 # Held equal to the turn writer's by test; importing them would load the turn
@@ -124,8 +125,7 @@ class Summary:
 def statement(now: float) -> str:
     """Build the grouped read with a UTC cutoff from the caller's clock."""
 
-    cutoff = datetime.fromtimestamp(now, UTC) - timedelta(days=ratings.FEEDBACK_WINDOW_DAYS)
-    return DEMAND_STATEMENT.format(cutoff=cutoff.strftime(ratings.TIME_FORMAT))
+    return DEMAND_STATEMENT.format(cutoff=utc_time(window_cutoff(now)))
 
 
 def _parse_objects(value: object) -> tuple[tuple[str, str], ...] | None:
@@ -181,17 +181,7 @@ def _parse_row(line: str) -> DemandGroup | None:
 def parse_rows(lines: tuple[str, ...]) -> tuple[DemandGroup, ...] | Problem:
     """Read grouped rows and refuse with the count of unreadable lines."""
 
-    parsed: list[DemandGroup] = []
-    unreadable = 0
-    for line in lines:
-        group = _parse_row(line)
-        if group is None:
-            unreadable += 1
-        else:
-            parsed.append(group)
-    if unreadable:
-        return Problem(PARSE_PROBLEM.format(count=unreadable), read_fix())
-    return tuple(parsed)
+    return parse_lines(lines, _parse_row, PARSE_PROBLEM)
 
 
 def summarise(groups: tuple[DemandGroup, ...]) -> Summary:
@@ -265,7 +255,7 @@ class DemandSection:
         result = summarise(groups)
         detail = HEADER_DETAIL.format(
             turns=result.turns,
-            days=ratings.FEEDBACK_WINDOW_DAYS,
+            days=FEEDBACK_WINDOW_DAYS,
             turns_with_objects=result.turns_with_objects,
             objects=result.objects,
             none=result.none,

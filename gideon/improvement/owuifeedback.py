@@ -1,22 +1,20 @@
-"""The pinned Open WebUI's feedback source: the one module that knows its shape.
+"""The feedback source that reads ratings from the pinned Open WebUI.
 
 It reads the admin ``/feedbacks/list`` route with the break-glass key, 30 rows
 per page, and copies six values from each rating. The optional reason is one
 word from a closed list. Comments, tags, raters, and chats are excluded.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, cast
 
-from gideon.host import owui, report, secrets, site, tls
-from gideon.host.render.owui import FEEDBACK_LIST_ROUTE
+from gideon.host import owui, owuifeedbackshapes, report, secrets, site, tls
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 from gideon.improvement import sections
 from gideon.improvement.feedback import (
-    DOWN_REASONS,
     DownReason,
     FeedbackReading,
     FeedbackRecord,
@@ -25,9 +23,6 @@ from gideon.improvement.feedback import (
 )
 
 ADMIN_KEY_SECRET: Final[str] = "gideon_admin_api_key"
-RATING_TYPE: Final[str] = "rating"
-# The frontend's integers; a boolean is an int to Python and is refused.
-RATING_VALUES: Final[Mapping[int, Rating]] = {1: "up", -1: "down"}
 # The route answers 30 items a page; 100 pages is a starting bound.
 FEEDBACK_PAGE_LIMIT: Final[int] = 100
 _SITE_FIX: Final[str] = "Correct the site file, then retry."
@@ -54,39 +49,31 @@ def _text(value: object) -> str | None:
 def decode_rating(value: object) -> Rating | None:
     """Return the known direction for an integer rating, excluding booleans."""
 
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return RATING_VALUES.get(value)
+    return cast(Rating | None, owuifeedbackshapes.decode_rating(value))
 
 
 def decode_reason(rating: Rating, value: object) -> DownReason | None:
     """Return the stored reason when it is a listed word on a down rating."""
 
-    if rating == "down" and isinstance(value, str) and value in DOWN_REASONS:
-        return cast(DownReason, value)
-    return None
+    return cast(DownReason | None, owuifeedbackshapes.decode_reason(rating, value))
 
 
 def _record(item: object) -> FeedbackRecord | None:
-    if not isinstance(item, Mapping) or item.get("type") != RATING_TYPE:
+    listed = owuifeedbackshapes.read_listed_item(item)
+    if listed.type != owuifeedbackshapes.RATING_TYPE:
         return None
-    data = item.get("data")
-    meta = item.get("meta")
-    if not isinstance(data, Mapping) or not isinstance(meta, Mapping):
-        return None
-    value = data.get("rating")
-    created_at = item.get("created_at")
-    rating = decode_rating(value)
+    rating = decode_rating(listed.rating)
     if rating is None:
         return None
+    created_at = listed.created_at
     if isinstance(created_at, bool) or not isinstance(created_at, int):
         return None
-    chat_id = _text(meta.get("chat_id"))
-    message_id = _text(meta.get("message_id"))
-    model_id = _text(data.get("model_id"))
+    chat_id = _text(listed.chat_id)
+    message_id = _text(listed.message_id)
+    model_id = _text(listed.model_id)
     if chat_id is None or message_id is None or model_id is None:
         return None
-    reason = decode_reason(rating, data.get("reason"))
+    reason = decode_reason(rating, listed.reason)
     return FeedbackRecord(rating, chat_id, message_id, model_id, created_at, reason)
 
 
@@ -98,14 +85,13 @@ def decode_items(items: Sequence[object]) -> FeedbackReading:
 
 
 def _envelope(body: object) -> tuple[Sequence[object], int] | Problem:
-    items = body.get("items") if isinstance(body, Mapping) else None
-    total = body.get("total") if isinstance(body, Mapping) else None
-    if not isinstance(items, list) or isinstance(total, bool) or not isinstance(total, int):
+    envelope = owuifeedbackshapes.read_envelope(body)
+    if envelope is None:
         return Problem(
-            f"Open WebUI answered {FEEDBACK_LIST_ROUTE} without its items and total.",
+            f"Open WebUI answered {owuifeedbackshapes.FEEDBACK_LIST_ROUTE} without its items and total.",
             f"Run {report.command('apply')} to converge the pinned frontend, then retry.",
         )
-    return items, total
+    return envelope
 
 
 def decode_page(body: object) -> FeedbackReading | Problem:
@@ -124,10 +110,10 @@ def _walk(client: owui.Client) -> FeedbackReading | Problem:
     seen: set[str] = set()
     fresh: list[object] = []
     for page in range(1, FEEDBACK_PAGE_LIMIT + 1):
-        response = client.request("GET", f"{FEEDBACK_LIST_ROUTE}?page={page}")
+        response = client.request("GET", owuifeedbackshapes.page_path(page))
         if not 200 <= response.status < 300:
             return Problem(
-                f"Open WebUI answered {FEEDBACK_LIST_ROUTE} with HTTP {response.status}.",
+                f"Open WebUI answered {owuifeedbackshapes.FEEDBACK_LIST_ROUTE} with HTTP {response.status}.",
                 _FRONTEND_FIX,
             )
         envelope = _envelope(response.body)
@@ -137,7 +123,7 @@ def _walk(client: owui.Client) -> FeedbackReading | Problem:
         if not items:
             break
         for item in items:
-            identifier = _text(item.get("id")) if isinstance(item, Mapping) else None
+            identifier = _text(owuifeedbackshapes.read_listed_item(item).id)
             if identifier is not None:
                 if identifier in seen:
                     continue
@@ -181,7 +167,10 @@ def read(
     except owui.OwuiError as exc:
         return Problem(exc.problem, exc.fix or _FRONTEND_FIX)
     except OSError:
-        return Problem(f"Open WebUI request failed for {FEEDBACK_LIST_ROUTE}.", _FRONTEND_FIX)
+        return Problem(
+            f"Open WebUI request failed for {owuifeedbackshapes.FEEDBACK_LIST_ROUTE}.",
+            _FRONTEND_FIX,
+        )
 
 
 @dataclass(frozen=True, slots=True)

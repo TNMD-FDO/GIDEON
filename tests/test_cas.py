@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
-from gideon.host import cas
+from forms_harness import COMMAND_PREFIXES
+
+from gideon.host import cas, report
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, CompletedText, PathLike, RealHost
 
@@ -310,28 +312,37 @@ class FakeStore(unittest.TestCase):
                 self.assert_no_object_mutation(path)
 
     def test_get_refuses_hash_mismatch_absence_and_invalid_name(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
         data = b"named bytes"
         name = self.put_name(data)
         path = cas.object_path(name, self.root)
         self.host.files[path].data = b"wrong bytes"
-        mismatch = cas.get(self.host, name, root=self.root)
-        self.assertIsInstance(mismatch, Problem)
-        assert isinstance(mismatch, Problem)
-        self.assertIn("does not hash", mismatch.problem)
-        self.assertIn(str(path), mismatch.problem)
-        self.assertIn("source", mismatch.fix)
-        self.assertIn("Move the object's path aside", mismatch.fix)
-        self.assertIn("restore --from staging --set <label>", mismatch.fix)
-        self.assertIn("whole system to a backup set that holds it", mismatch.fix)
-
         absent_name = hashlib.sha256(b"not stored").hexdigest()
-        absent = cas.get(self.host, absent_name, root=self.root)
-        self.assertIsInstance(absent, Problem)
-        assert isinstance(absent, Problem)
-        self.assertIn("no object", absent.problem)
-        self.assertIn("source", absent.fix)
-        self.assertIn("restore --from staging --set <label>", absent.fix)
-        self.assertIn("whole system to a backup set that holds it", absent.fix)
+        for installed, prefix in COMMAND_PREFIXES.items():
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                mismatch = cas.get(self.host, name, root=self.root)
+                self.assertIsInstance(mismatch, Problem)
+                assert isinstance(mismatch, Problem)
+                self.assertIn("does not hash", mismatch.problem)
+                self.assertIn(str(path), mismatch.problem)
+                self.assertEqual(
+                    mismatch.fix,
+                    "Move the object's path aside, then write its bytes again from their source or run "
+                    f"{prefix} restore --from staging --set <label> "
+                    "to return the whole system to a backup set that holds it.",
+                )
+
+                absent = cas.get(self.host, absent_name, root=self.root)
+                self.assertIsInstance(absent, Problem)
+                assert isinstance(absent, Problem)
+                self.assertIn("no object", absent.problem)
+                self.assertEqual(
+                    absent.fix,
+                    "Write the object's bytes again from their source, or run "
+                    f"{prefix} restore --from staging --set <label> "
+                    "to return the whole system to a backup set that holds it.",
+                )
 
         invalid = "../private matter text"
         self.host.calls.clear()
@@ -344,18 +355,23 @@ class FakeStore(unittest.TestCase):
         self.assertEqual(self.host.calls, [])
 
     def test_missing_root_names_provision_and_does_not_create_it(self) -> None:
-        host = FakeBytesHost(self.root, with_root=False)
-        result = cas.put(host, b"bytes", root=self.root)
-        self.assertIsInstance(result, Problem)
-        assert isinstance(result, Problem)
-        self.assertIn("host provision --only disk-layout", result.fix)
-        self.assertEqual(host.directories, {})
-        self.assertEqual([call.operation for call in host.calls], ["stat"])
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
         name = hashlib.sha256(b"bytes").hexdigest()
-        read = cas.get(host, name, root=self.root)
-        self.assertIsInstance(read, Problem)
-        assert isinstance(read, Problem)
-        self.assertIn("host provision --only disk-layout", read.fix)
+        for installed, prefix in COMMAND_PREFIXES.items():
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                expected = f"Run {prefix} host provision --only disk-layout, then retry."
+                host = FakeBytesHost(self.root, with_root=False)
+                result = cas.put(host, b"bytes", root=self.root)
+                self.assertIsInstance(result, Problem)
+                assert isinstance(result, Problem)
+                self.assertEqual(result.fix, expected)
+                self.assertEqual(host.directories, {})
+                self.assertEqual([call.operation for call in host.calls], ["stat"])
+                read = cas.get(host, name, root=self.root)
+                self.assertIsInstance(read, Problem)
+                assert isinstance(read, Problem)
+                self.assertEqual(read.fix, expected)
 
     def test_new_and_found_shards_are_held_to_mode(self) -> None:
         for existing_mode in (None, 0o2750, cas.DIRECTORY_MODE):

@@ -107,7 +107,7 @@ def run_status(
     del args
     io = RealHost() if host is None else host
     if io.geteuid() != 0:
-        print(refusal("status", "root privileges are required.", f"Run {report.command('status')}."), file=sys.stderr)
+        print(refusal("status", "root privileges are required.", report.root_fix("status")), file=sys.stderr)
         return 2
 
     loaded_site = site.load_site(Path(site_path), host=io)
@@ -169,6 +169,7 @@ def run_status(
     _print_line(_HEADERS[2])
     facts = (
         glance.version_fact(),
+        glance.window_fact(io, rendered, config.office.timezone, current),
         glance.services_fact(io, rendered),
         glance.backup_set_fact(io, staging, current),
         *glance.record_facts(io, rendered, current),

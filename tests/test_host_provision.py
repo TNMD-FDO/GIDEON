@@ -480,7 +480,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(output, "")
                 self.assertEqual(
                     error,
-                    f"gideon host provision: root is required Fix: Run {command} host provision as root, for example with sudo.\n",
+                    f"gideon host provision: root is required. Fix: Run {command} host provision as root, for example with sudo.\n",
                 )
                 if installed:
                     self.assertNotIn("python3 -m gideon", error)

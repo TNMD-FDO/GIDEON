@@ -1472,8 +1472,11 @@ class Cut(unittest.TestCase):
         code, out, err = self.run_cut()
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
-        self.assertIn("root privileges", err)
-        self.assertIn("corpus cut", err)
+        self.assertEqual(
+            err,
+            "preconditions: refuse — root privileges are required "
+            "Fix: Run python3 -m gideon corpus cut as root, for example with sudo.\n",
+        )
         self.assertEqual(self.host.calls, [])
 
         self.host.euid = 0

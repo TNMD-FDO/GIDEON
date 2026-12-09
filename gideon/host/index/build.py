@@ -955,7 +955,7 @@ def run_index_build(
     try:
         started_at = monotonic()
         if io.geteuid() != 0:
-            return _refuse(active_stage[0], Problem("root privileges are required", f"Run {report.command(command_path)}, then retry."))
+            return _refuse(active_stage[0], Problem("root privileges are required", report.root_fix(command_path)))
         if sample is None:
             claim = backuplock.claim(io, command=report.command_name(COMMAND_PATH), now=clock(), lock=backuplock.CORPUS_LOCK)
             if claim.refusal is not None:

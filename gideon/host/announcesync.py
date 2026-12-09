@@ -82,7 +82,7 @@ def _sync_round(
 
     key = secrets.read_secret(io, "gideon_admin_api_key")
     if key.missing:
-        return Problem("the break-glass API key is missing.", f"Run {report.command('apply')}, then retry.")
+        return Problem("the break-glass API key is missing.", report.apply_fix())
     if not key.ok or key.value is None:
         return Problem(
             key.problem or "the break-glass API key is unavailable.",
@@ -250,7 +250,7 @@ def run_announcements_sync(
     if io.geteuid() != 0:
         return _refuse(Problem(
             "root is required.",
-            f"Run {report.command(_COMMAND, sudo=False)} as root, for example with sudo.",
+            report.root_fix(_COMMAND),
         ))
     loaded = site.load_site(Path(site_path), host=io)
     if loaded.errors or loaded.config is None:
