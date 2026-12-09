@@ -18,6 +18,7 @@ from gideon.host.report import Problem
 RUN = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 SITTING_ID = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff"
 PACKET = hashlib.sha256(b"fictitious moon court packet").hexdigest()
+SET_DIGEST = hashlib.sha256(b"fictitious moon court eval set").hexdigest()
 STARTED = datetime(2026, 11, 25, 3, 0, tzinfo=UTC)
 RECORDED = datetime(2026, 12, 12, 16, 0, tzinfo=UTC)
 VERSION = "0.0.0-fictitious-moon"
@@ -48,6 +49,7 @@ def _run_row(kept_pin: KeptPin | None) -> dict[str, object]:
     return {
         "run_id": RUN, "slice": "research-qa-synthesis", "stack": "ci", "product_version": VERSION,
         "started_at": STARTED.astimezone(timezone(timedelta(hours=-6))).isoformat(),
+        "set_digest": SET_DIGEST,
         "kept_lines": None if kept_pin is None else kept_pin.lines,
         "kept_sha256": None if kept_pin is None else kept_pin.sha256,
         "gradings": [
@@ -86,6 +88,30 @@ class Disagreement(unittest.TestCase):
         self.assertEqual(figures[panel_record.RANDOM].share, 0.5)
         self.assertEqual(figures[panel_record.FAILURE_ENRICHED], panel_record.PartFigures(1, 1, 1, 1))
         self.assertIsNone(panel_record.part_figures(grades[-1:])[panel_record.RANDOM].share)
+
+    def test_reference_check_figures_by_part_and_arm(self) -> None:
+        random, enriched = panel_record.RANDOM, panel_record.FAILURE_ENRICHED
+        shown, blind = panel_record.ARMS
+        holds, wrong = panel_record.REFERENCE_CHECKS
+        reference, answer, *_ = panel_record.REASON_CODES
+        grades = (
+            panel_record.PanelGrade(1, "moon-case", 1, random, 1, 3, shown, wrong, reference),
+            panel_record.PanelGrade(2, "moon-case", 2, random, 2, 3, shown, wrong),
+            panel_record.PanelGrade(3, "mars-case", 1, random, 3, 1, blind, wrong, answer),
+            panel_record.PanelGrade(4, "venus-case", 1, random, 0, 3),
+            panel_record.PanelGrade(5, "mars-case", 2, enriched, 0, 2, blind, holds, answer),
+        )
+        zero_codes = dict.fromkeys(panel_record.REASON_CODES, 0)
+        self.assertEqual(panel_record.check_figures(iter(grades)), {
+            random: panel_record.PartCheckFigures(
+                {shown: panel_record.ArmFigures(2, 1), blind: panel_record.ArmFigures(1, 1)},
+                ("mars-case", "moon-case"), {**zero_codes, reference: 1, answer: 1},
+            ),
+            enriched: panel_record.PartCheckFigures(
+                {shown: panel_record.ArmFigures(0, 0), blind: panel_record.ArmFigures(1, 1)},
+                (), {**zero_codes, answer: 1},
+            ),
+        })
 
     def test_wilson_score_bounds_for_six_disagreements_in_thirty_items(self) -> None:
         interval = panel_record.wilson_interval(6, 30)
@@ -158,19 +184,21 @@ class Reads(unittest.TestCase):
         self.assertNotRegex(statement, r"\breason\b|\bdetail\b|\bmetrics\b|\bSELECT\s+\*")
         return statement
 
-    def test_gradings_returns_only_the_pin_and_grading_facts_from_the_run(self) -> None:
+    def test_gradings_returns_the_set_digest_pin_and_grading_facts_from_the_run(self) -> None:
         kept_pin = pin(b'{"header":"fictitious"}\n{"case":"moon"}\n')
         for stored_pin in (kept_pin, None):
             with self.subTest(pinned=stored_pin is not None):
                 host = FakeHost(stdout=json.dumps(_run_row(stored_pin)))
                 result = panel_record.read_gradings(host, RENDERED, RUN.upper())
                 self.assertEqual(result, panel_record.RunGradings(
-                    "research-qa-synthesis", "ci", VERSION, STARTED, stored_pin,
+                    "research-qa-synthesis", "ci", VERSION, STARTED, SET_DIGEST, stored_pin,
                     (panel_record.RunGrading("moon-case", 1, PROMPT, 0),
                      panel_record.RunGrading("moon-case", 2, PROMPT, None)),
                 ))
                 statement = self._statement(host, RUN)
                 self.assertIn("FROM public.eval_runs", statement)
+                self.assertIn("started_at, set_digest, kept_lines", statement)
+                self.assertIn("run.set_digest, run.kept_lines", statement)
                 self.assertIn("result.run_id = run.run_id AND result.run_started_at = run.started_at", statement)
                 self.assertIn("result.judge IS NOT NULL", statement)
                 self.assertCountEqual(re.findall(r"result\.judge\s*(?:->>?|\?)\s*'([^']+)'", statement),
@@ -180,16 +208,55 @@ class Reads(unittest.TestCase):
 
         empty = FakeHost(stdout=json.dumps({**_run_row(None), "gradings": [], "slice": None}))
         self.assertEqual(panel_record.read_gradings(empty, RENDERED, RUN),
-                         panel_record.RunGradings(None, "ci", VERSION, STARTED, None, ()))
+                         panel_record.RunGradings(None, "ci", VERSION, STARTED, SET_DIGEST, None, ()))
 
     def test_sitting_reads_one_packet_and_preserves_each_ordinal(self) -> None:
+        older = _sitting_fixture()
+        random, enriched = older.grades
+        shown, blind = panel_record.ARMS
+        holds, wrong = panel_record.REFERENCE_CHECKS
+        checked = replace(older, grades=(
+            replace(random, arm=shown, reference_check=wrong, reason_code=panel_record.REASON_CODES[0]),
+            replace(enriched, arm=blind, reference_check=holds),
+        ))
+        for sitting in (older, checked):
+            with self.subTest(arm=sitting.grades[0].arm):
+                host = FakeHost(stdout=json.dumps(_sitting_row(sitting)))
+                self.assertEqual(panel_record.read_sitting(host, RENDERED, PACKET), sitting)
+                statement = self._statement(host, PACKET)
+                self.assertIn("FROM public.panel_grades", statement)
+                self.assertIn("WHERE packet_digest IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))", statement)
+                self.assertIn("ORDER BY ordinal", statement)
+                for field in ("arm", "reference_check", "reason_code"):
+                    self.assertIn(f"'{field}', {field}", statement)
+
+    def test_rejects_all_invalid_mixes_of_sitting_check_fields(self) -> None:
         sitting = _sitting_fixture()
-        host = FakeHost(stdout=json.dumps(_sitting_row(sitting)))
-        self.assertEqual(panel_record.read_sitting(host, RENDERED, PACKET), sitting)
-        statement = self._statement(host, PACKET)
-        self.assertIn("FROM public.panel_grades", statement)
-        self.assertIn("WHERE packet_digest IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))", statement)
-        self.assertIn("ORDER BY ordinal", statement)
+        grade = sitting.grades[0]
+        arm = panel_record.ARMS[0]
+        check = panel_record.REFERENCE_CHECKS[0]
+        code = panel_record.REASON_CODES[0]
+        for fields in (
+            (arm, None, None), (None, check, None), (None, None, code), (arm, None, code), (None, check, code),
+            (PRIVATE, check, None), (arm, PRIVATE, None), (arm, check, PRIVATE),
+        ):
+            with self.subTest(fields=fields):
+                invalid = replace(grade, arm=fields[0], reference_check=fields[1], reason_code=fields[2])
+                host = FakeHost(stdout=json.dumps(_sitting_row(replace(sitting, grades=(invalid,)))))
+                result = panel_record.read_sitting(host, RENDERED, PACKET)
+                self.assertIsInstance(result, Problem)
+                self.assertIn("row is invalid", repr(result))
+                self.assertNotIn(PRIVATE, repr(result))
+
+    def test_gradings_rejects_missing_or_malformed_set_digest(self) -> None:
+        run = _run_row(None)
+        del run["set_digest"]
+        for row in (run, *({**run, "set_digest": value} for value in (None, SET_DIGEST.upper(), SET_DIGEST[:-1], PRIVATE))):
+            with self.subTest(row=row):
+                result = panel_record.read_gradings(FakeHost(stdout=json.dumps(row)), RENDERED, RUN)
+                self.assertIsInstance(result, Problem)
+                self.assertIn("row is invalid", repr(result))
+                self.assertNotIn(PRIVATE, repr(result))
 
     def test_absence_and_invalid_keys_are_distinct(self) -> None:
         host = FakeHost()
@@ -239,8 +306,18 @@ class Reads(unittest.TestCase):
 
 
 class Writes(unittest.TestCase):
+    def setUp(self) -> None:
+        sitting = _sitting_fixture()
+        random, enriched = sitting.grades
+        shown, blind = panel_record.ARMS
+        holds, wrong = panel_record.REFERENCE_CHECKS
+        self.sitting = replace(sitting, grades=(
+            replace(random, arm=shown, reference_check=wrong, reason_code=panel_record.REASON_CODES[0]),
+            replace(enriched, arm=blind, reference_check=holds),
+        ))
+
     def test_binds_values_on_stdin_in_one_partitioned_transaction(self) -> None:
-        sitting = replace(_sitting_fixture(), at=None)
+        sitting = replace(self.sitting, at=None)
         host = FakeHost(stdout=PRIVATE)
         self.assertIsNone(panel_record.write_sitting(host, RENDERED, replace(sitting, grades=sitting.grades[::-1])))
         [(argv, sql)] = host.calls
@@ -262,17 +339,30 @@ class Writes(unittest.TestCase):
         expected = _sitting_row(replace(sitting, at=RECORDED))
         del expected["at"], expected["grades"]
         self.assertEqual(bound_rows, [
-            {key: str(value) for key, value in {**expected, **asdict(grade)}.items()} for grade in sitting.grades
+            {key: "" if value is None else str(value) for key, value in {**expected, **asdict(grade)}.items()}
+            for grade in sitting.grades
         ])
         for insert in sql.split("INSERT INTO public.panel_grades (")[1:]:
             columns, _, placeholders = insert.partition(") VALUES (")
             self.assertEqual(re.findall(r":'([a-z_]+)'", placeholders.split(");", 1)[0]),
                              [column.strip() for column in columns.split(",")])
+            self.assertIn("NULLIF(:'reason_code', '')", placeholders)
         self.assertNotRegex(sql, r"\b(?:BEGIN|COMMIT|ON CONFLICT|RETURNING|UPDATE|DELETE)\b")
         self.assertNotIn(PRIVATE, sql)
 
+    def test_writer_refuses_missing_arm_or_reference_check_before_psql(self) -> None:
+        host = FakeHost()
+        first, second = self.sitting.grades
+        for field, invalid in (("arm", replace(second, arm=None)), ("reference_check", replace(second, reference_check=None))):
+            with self.subTest(field=field):
+                result = panel_record.write_sitting(host, RENDERED, replace(self.sitting, grades=(first, invalid)))
+                assert isinstance(result, Problem)
+                self.assertIn("require a valid arm and reference check", result.problem)
+                self.assertIn("completed grades file", result.fix)
+                self.assertEqual(host.calls, [])
+
     def test_writer_refuses_line_controls_before_starting_psql(self) -> None:
-        sitting = _sitting_fixture()
+        sitting = self.sitting
         host = FakeHost()
         for character in "\r\n\x00":
             for invalid in (
@@ -288,7 +378,7 @@ class Writes(unittest.TestCase):
 
     def test_writer_reports_status_and_a_fix_without_reading_back_or_retrying(self) -> None:
         host = FakeHost(rc=3, stdout=PRIVATE)
-        sitting = _sitting_fixture()
+        sitting = self.sitting
         result = panel_record.write_sitting(host, RENDERED, sitting)
         assert isinstance(result, Problem)
         self.assertEqual(result.problem, "panel write failed (exit 3)")

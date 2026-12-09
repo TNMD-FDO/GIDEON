@@ -1,0 +1,516 @@
+"""Terminal menu sessions over scripted input and child output."""
+
+import contextlib
+import io
+import os
+import re
+import shlex
+import sys
+import unittest
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from test_host_steps import FakeHost
+
+from gideon.cli import build_parser
+from gideon.host import logs, menu, report, startscreen
+from gideon.host.sysio import Command, CommandStream, PathLike
+
+ROOT = Path("/fictitious-menu-tree")
+ENTRIES = tuple(entry for situation in startscreen.SITUATIONS for entry in situation.entries)
+
+
+def entry_number(path: str) -> int:
+    return next(number for number, entry in enumerate(ENTRIES, 1) if entry.path == path)
+
+
+class FlushedOutput(io.StringIO):
+    """Record the text visible to the operator after a flush."""
+
+    visible = ""
+
+    def flush(self) -> None:
+        self.visible = self.getvalue()
+        super().flush()
+
+
+class ScriptedHost(FakeHost):
+    """Record launches and yield each line after the preceding one can be flushed."""
+
+    def __init__(self, lines: tuple[str | KeyboardInterrupt, ...], code: int, error: OSError | None) -> None:
+        super().__init__()
+        self.lines = lines
+        self.code = code
+        self.error = error
+        self.output = FlushedOutput()
+        self.visible_lines: list[str] = []
+        self.launches: list[tuple[tuple[str, ...], Path, dict[str, str] | None]] = []
+        self.closed_streams: list[int | None] = []
+
+    @contextlib.contextmanager
+    def stream_merged(
+        self, argv: Command, *, cwd: PathLike, env: Mapping[str, str] | None = None,
+    ) -> Iterator[CommandStream]:
+        self.launches.append((tuple(argv), Path(cwd), dict(env) if env is not None else None))
+        if self.error is not None:
+            raise self.error
+
+        first_run = len(self.launches) == 1
+        events = iter(self.lines if first_run else ())
+        visible_end = len(self.output.visible)
+
+        def read_line() -> str:
+            nonlocal visible_end
+            if len(self.output.visible) > visible_end:
+                self.visible_lines.append(self.output.visible[visible_end:])
+                visible_end = len(self.output.visible)
+            event = next(events, "")
+            if isinstance(event, KeyboardInterrupt):
+                raise event
+            return event
+
+        stream = CommandStream(iter(read_line, ""), lambda: (self.code if first_run else 0, ""))
+        try:
+            yield stream
+        finally:
+            self.closed_streams.append(stream.returncode)
+
+
+class Menu(unittest.TestCase):
+    def session(
+        self, keys: str | io.StringIO, *, installed: bool = True, uid: int = 0,
+        no_bytecode: bool = False, lines: tuple[str | KeyboardInterrupt, ...] = (), code: int = 0,
+        error: OSError | None = None,
+    ) -> tuple[str, ScriptedHost, dict[str, str]]:
+        host = ScriptedHost(lines, code, error)
+        stdin = io.StringIO(keys) if isinstance(keys, str) else keys
+        environment = {"FIXTURE_MARKER": "fictitious menu child"}
+        if installed:
+            environment[report.GIDEON_INSTALLED_COMMAND] = "/fictitious/bin/gideon"
+        interpreter = SimpleNamespace(executable=sys.executable, flags=SimpleNamespace(dont_write_bytecode=no_bytecode))
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(report, "_installed_form", installed),
+            patch.object(menu, "sys", interpreter),
+        ):
+            status = menu.run_menu(build_parser(), stdin=stdin, stdout=host.output, host=host, tree_root=ROOT, uid=uid)
+        self.assertEqual(status, 0)
+        return host.output.getvalue(), host, environment
+
+    def test_menu_numbers_the_screen_in_order_and_keeps_its_guidance(self) -> None:
+        transcript, host, _ = self.session("q\n")
+        screen, prompt, _ = transcript.partition("\nChoose a command by number")
+        self.assertTrue(prompt)
+        numbers = [int(number) for number in re.findall(r"(?m)^  (\d+)\. ", screen)]
+        self.assertEqual(numbers, list(range(1, len(ENTRIES) + 1)))
+        self.assertEqual(re.sub(r"(?m)^  \d+\. ", "  ", screen), startscreen.start_screen(ROOT))
+        self.assertEqual(host.launches, [])
+
+    def test_each_entry_reaches_its_command_with_the_answer_in_place(self) -> None:
+        services, units = logs.source_names()
+        log_names = (*services, *units)
+        answers = {
+            ("logs", "<service>"): (f"{len(log_names)}\n", (log_names[-1],)),
+            ("eval candidates", "--out <dir>"): ("/fictitious/packet folder\n", ("--out", "/fictitious/packet folder")),
+            ("restore", "--from staging|target"): ("2\n", ("--from", "target")),
+            ("upgrade", "<tag>"): ("v9.9.9-fixture\n", ("v9.9.9-fixture",)),
+        }
+        for number, entry in enumerate(ENTRIES, 1):
+            with self.subTest(path=entry.path, hint=entry.hint):
+                answer, value_args = answers.get((entry.path, entry.hint), ("", ()))
+                argv = (*entry.path.split(), *entry.fixed_args, *value_args)
+                confirmation = "" if entry.guard is None else entry.guard.word
+                transcript, host, env = self.session(f"{number}\n{answer}{confirmation}\nq\n")
+                self.assertEqual(host.launches, [((sys.executable, "-u", "-m", "gideon", *argv), ROOT, env)])
+                self.assertIn(f"$ gideon {shlex.join(argv)}\n", transcript)
+                if entry.path == "upgrade":
+                    self.assertIn("\nexit code 0\nRun gideon to start the menu again.\n", transcript)
+                else:
+                    self.assertIn("\nexit code 0\nWhere to start:", transcript)
+                if entry.path == "logs":
+                    self.assertIn("\n".join(f"  {i}. {name}" for i, name in enumerate(log_names, 1)), transcript)
+                if entry.path == "restore":
+                    self.assertIn("  1. staging\n  2. target\n", transcript)
+
+    def test_confirm_line_and_child_use_the_run_form_and_interpreter_flags(self) -> None:
+        for installed, uid, no_bytecode, prefix, sudo in (
+            (True, 0, False, "gideon", ()),
+            (True, 1000, False, "gideon", ()),
+            (False, 0, False, "sudo python3 -m gideon", ()),
+            (False, 1000, True, "sudo python3 -m gideon", ("sudo",)),
+        ):
+            with self.subTest(installed=installed, uid=uid):
+                transcript, host, env = self.session(
+                    f"{entry_number('status')}\n\nq\n", installed=installed, uid=uid, no_bytecode=no_bytecode,
+                    lines=("fixture first line\n", "fixture last line"), code=23,
+                )
+                flags = ("-u", "-B") if no_bytecode else ("-u",)
+                self.assertEqual(host.launches, [((*sudo, sys.executable, *flags, "-m", "gideon", "status"), ROOT, env)])
+                self.assertIn(f"$ {prefix} status\nEnter to run · o for options · b to go back: ", transcript)
+                self.assertEqual(host.visible_lines, ["fixture first line\n", "fixture last line\n"])
+                self.assertIn("fixture first line\nfixture last line\n\nexit code 23\nWhere to start:", transcript)
+
+    def test_usage_error_returns_to_the_value_and_only_the_corrected_argv_runs(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            build_parser().parse_args(["eval", "candidates", "--out", "--fixture-invalid"])
+        transcript, host, env = self.session(
+            f"{entry_number('eval candidates')}\n--fixture-invalid\n/fictitious/packet\n\nq\n",
+        )
+        self.assertIn(err.getvalue(), transcript)
+        self.assertEqual(transcript.count("Enter dir"), 2)
+        self.assertEqual(transcript.count("$ "), 1)
+        argv = (sys.executable, "-u", "-m", "gideon", "eval", "candidates", "--out", "/fictitious/packet")
+        self.assertEqual(host.launches, [(argv, ROOT, env)])
+
+    def test_help_prints_the_parser_help_and_returns_to_the_menu(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            help_text = build_parser().format_help()
+        transcript, host, _ = self.session("?\nq\n")
+        self.assertIn(f"{help_text}Where to start:", transcript)
+        self.assertEqual(transcript.count("Choose a command by number (? for help, q to quit): "), 2)
+        self.assertEqual(host.launches, [])
+
+    def test_options_print_command_help_and_append_quoted_arguments_for_confirmation(self) -> None:
+        help_output = io.StringIO()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            contextlib.redirect_stdout(help_output),
+            self.assertRaises(SystemExit) as help_exit,
+        ):
+            build_parser().parse_args(["logs", "--help"])
+        self.assertEqual(help_exit.exception.code, 0)
+        service = logs.source_names()[0][0]
+        pattern = "fixture two words $HOME ; literal"
+        keys = f"{entry_number('logs')}\n1\no\n--grep '{pattern}'\no\n--follow\n\nq\n"
+        transcript, host, env = self.session(keys)
+        self.assertIn(help_output.getvalue(), transcript)
+        confirm = "Enter to run · o for options · b to go back: "
+        self.assertIn(f"$ gideon logs {service}\n{confirm}", transcript)
+        self.assertIn(f"$ gideon logs {service} --grep '{pattern}'\n{confirm}", transcript)
+        self.assertIn(f"$ gideon logs {service} --grep '{pattern}' --follow\n{confirm}", transcript)
+        argv = (sys.executable, "-u", "-m", "gideon", "logs", service, "--grep", pattern, "--follow")
+        self.assertEqual(host.launches, [(argv, ROOT, env)])
+
+    def test_quotes_and_usage_errors_reask_options_without_appending_them(self) -> None:
+        err = io.StringIO()
+        service = logs.source_names()[0][0]
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            build_parser().parse_args(["logs", service, "--fixture-invalid"])
+        transcript, host, env = self.session(
+            f"{entry_number('logs')}\n1\no\n--grep 'unfinished\n--fixture-invalid\n--follow\n\nq\n",
+        )
+        self.assertIn("No closing quotation", transcript)
+        self.assertIn(err.getvalue(), transcript)
+        self.assertEqual(transcript.count("Enter options"), 3)
+        self.assertEqual(transcript.count("$ "), 2)
+        argv = (sys.executable, "-u", "-m", "gideon", "logs", service, "--follow")
+        self.assertEqual(host.launches, [(argv, ROOT, env)])
+
+    def test_back_from_options_returns_to_confirmation(self) -> None:
+        transcript, host, _ = self.session(f"{entry_number('status')}\no\nb\nb\nq\n")
+        self.assertEqual(transcript.count("$ gideon status\n"), 2)
+        self.assertEqual(transcript.count("Where to start:"), 2)
+        self.assertEqual(host.launches, [])
+
+    def test_an_option_shaped_positional_value_stays_a_value(self) -> None:
+        transcript, host, env = self.session(f"{entry_number('upgrade')}\n--rollback\nupgrade\nq\n")
+        argv = (sys.executable, "-u", "-m", "gideon", "upgrade", "--", "--rollback")
+        self.assertEqual(host.launches, [(argv, ROOT, env)])
+        self.assertIn("$ gideon upgrade -- --rollback\nType upgrade to run", transcript)
+
+    def test_each_guard_displays_its_reference_and_requires_its_exact_word(self) -> None:
+        values = {"restore": ("1\n", ("--from", "staging")), "upgrade": ("v9.9.9-fixture\n", ("v9.9.9-fixture",))}
+        guards = [(number, entry, entry.guard) for number, entry in enumerate(ENTRIES, 1) if entry.guard is not None]
+        self.assertEqual([guard.word for _, _, guard in guards], ["restore", "upgrade", "rollback"])
+        for number, entry, guard in guards:
+            value, value_args = values.get(guard.word, ("", ()))
+            argv = (*entry.path.split(), *entry.fixed_args, *value_args)
+            for answer in (guard.word, "", "fictitious-word", guard.word.upper(), "q"):
+                with self.subTest(guard=guard.word, answer=answer):
+                    transcript, host, env = self.session(f"{number}\n{value}{answer}\nq\n")
+                    self.assertIn(
+                        f"{guard.sentence}\n{guard.runbook}\n$ gideon {shlex.join(argv)}\nType {guard.word} to run",
+                        transcript,
+                    )
+                    if answer == guard.word:
+                        self.assertEqual(host.launches, [((sys.executable, "-u", "-m", "gideon", *argv), ROOT, env)])
+                        self.assertNotIn("Nothing ran.", transcript)
+                    else:
+                        self.assertEqual(host.launches, [])
+                        self.assertIn("Nothing ran.\nWhere to start:", transcript)
+                        self.assertNotIn("Fix:", transcript)
+
+    def test_rollback_option_changes_the_guard_even_when_abbreviated(self) -> None:
+        for option in ("--rollback", "--roll"):
+            for answer in ("upgrade", "rollback"):
+                with self.subTest(option=option, answer=answer):
+                    transcript, host, env = self.session(
+                        f"{entry_number('upgrade')}\nv9.9.9-fixture\no\n{option}\n{answer}\nq\n",
+                    )
+                    self.assertIn("$ gideon upgrade v9.9.9-fixture\nType upgrade to run", transcript)
+                    self.assertIn(f"$ gideon upgrade v9.9.9-fixture {option}\nType rollback to run", transcript)
+                    if answer == "rollback":
+                        argv = (sys.executable, "-u", "-m", "gideon", "upgrade", "v9.9.9-fixture", option)
+                        self.assertEqual(host.launches, [(argv, ROOT, env)])
+                    else:
+                        self.assertEqual(host.launches, [])
+                        self.assertIn("Nothing ran.\nWhere to start:", transcript)
+
+    def test_back_from_a_guard_returns_to_the_menu_without_launching(self) -> None:
+        transcript, host, _ = self.session(f"{entry_number('restore')}\n1\nb\nq\n")
+        self.assertEqual(host.launches, [])
+        self.assertEqual(transcript.count("Where to start:"), 2)
+        self.assertNotIn("Nothing ran.", transcript)
+
+    def test_invalid_input_reasks_and_back_from_a_value_or_confirmation_never_launches(self) -> None:
+        transcript, host, _ = self.session(
+            f"0\n{entry_number('logs')}\n0\nb\n{entry_number('eval candidates')}\n\nb\n"
+            f"{entry_number('status')}\nlater\nb\nq\n",
+        )
+        self.assertIn("Enter a number from the list, ? for help, or q to quit.", transcript)
+        self.assertIn("Enter a number from the list, b to go back, or q to quit.", transcript)
+        self.assertIn("Enter dir, b to go back, or q to quit.", transcript)
+        self.assertIn("Press Enter to run, o for options, b to go back, or q to quit.", transcript)
+        self.assertEqual(transcript.count("Where to start:"), 4)
+        self.assertEqual(host.launches, [])
+
+    def test_quit_eof_and_interrupt_at_each_prompt_end_the_session(self) -> None:
+        for keys in ("", f"{entry_number('logs')}\n", f"{entry_number('status')}\n", f"{entry_number('status')}\no\n"):
+            for ending in ("q", "eof", "interrupt"):
+                stdin = io.StringIO(f"{keys}q\n" if ending == "q" else keys)
+                with self.subTest(keys=keys, ending=ending), contextlib.ExitStack() as contexts:
+                    if ending == "interrupt":
+                        contexts.enter_context(patch.object(
+                            stdin, "readline", side_effect=[*keys.splitlines(keepends=True), KeyboardInterrupt],
+                        ))
+                    _transcript, host, _ = self.session(stdin)
+                    self.assertEqual(host.launches, [])
+
+    def test_launch_failure_shows_its_exit_code_and_returns_to_the_menu(self) -> None:
+        for code, error, expected in ((127, None, 127), (0, PermissionError(), 126)):
+            with self.subTest(expected=expected):
+                transcript, host, _ = self.session(f"{entry_number('status')}\n\nq\n", code=code, error=error)
+                self.assertEqual("could not be started" in transcript, error is not None)
+                self.assertNotIn("Fix:", transcript)
+                self.assertIn(f"\nexit code {expected}\nWhere to start:", transcript)
+                self.assertEqual(len(host.launches), 1)
+
+    def test_status_offers_every_fix_in_order_and_can_open_a_numbered_step(self) -> None:
+        first = "Run gideon alerts test, then retry."
+        second = "Run gideon backup run, then gideon status."
+        text = "Read the fictitious runbook."
+        transcript, host, env = self.session(
+            f"{entry_number('status')}\n\n2\n\nq\n", code=2,
+            lines=(
+                f"Fixture alert. Fix: {first}\n",
+                "Fixture progress. Next: Run gideon proposals.\n",
+                f"Another alert. Fix: {second}\n",
+                "An unrelated line.\n",
+                f"Fix: {text}\n",
+            ),
+        )
+        self.assertIn(
+            f"\nexit code 2\n  1. gideon alerts test — {first}\n"
+            f"  2. gideon backup run — {second}\n  3. gideon status — {second}\n{text}\n",
+            transcript,
+        )
+        self.assertIn("$ gideon backup run\nEnter to run", transcript)
+        self.assertNotIn("  4. ", transcript.partition("\nexit code 2\n")[2].split("Choose a next step")[0])
+        self.assertEqual(host.launches, [
+            ((sys.executable, "-u", "-m", "gideon", "status"), ROOT, env),
+            ((sys.executable, "-u", "-m", "gideon", "backup", "run"), ROOT, env),
+        ])
+
+    def test_other_runs_offer_only_the_last_fix_or_next_line_in_the_run_form(self) -> None:
+        for marker in ("Fix:", "Next:"):
+            with self.subTest(marker=marker):
+                final = "Run python3 -m gideon status, then retry."
+                transcript, host, _ = self.session(
+                    f"{entry_number('proposals')}\n\nq\n", installed=False,
+                    lines=(
+                        "Fix: Run gideon alerts test.\n",
+                        "Next: Run gideon backup run.\n",
+                        f"Fixture ending. {marker} {final}\n",
+                        "Unrelated final output.\n",
+                    ),
+                )
+                steps = transcript.partition("\nexit code 0\n")[2]
+                self.assertTrue(steps.startswith(f"  1. sudo python3 -m gideon status — {final}\n"))
+                self.assertNotIn("  2. ", steps)
+                self.assertNotIn("Where to start:", steps)
+                self.assertEqual(len(host.launches), 1)
+
+    def test_restore_next_step_keeps_its_selector_and_requires_the_guard_word(self) -> None:
+        sentence = "Run gideon restore --from staging --set <label>, then retry."
+        for confirmation in ("restore", ""):
+            with self.subTest(confirmation=confirmation):
+                transcript, host, env = self.session(
+                    f"{entry_number('status')}\n\n1\nfictitious-set\n{confirmation}\nq\n",
+                    lines=(f"Fixture alert. Fix: {sentence}\n",),
+                )
+                self.assertIn(f"  1. gideon restore --from staging --set <label> — {sentence}\n", transcript)
+                confirm = "$ gideon restore --from staging --set fictitious-set\nType restore to run"
+                self.assertIn(confirm, transcript)
+                self.assertLess(transcript.index("Enter <label>"), transcript.index(confirm))
+                if confirmation:
+                    argv = (sys.executable, "-u", "-m", "gideon", "restore", "--from", "staging", "--set", "fictitious-set")
+                    self.assertEqual(host.launches[1:], [(argv, ROOT, env)])
+                else:
+                    self.assertEqual(len(host.launches), 1)
+                    self.assertIn("Nothing ran.\nWhere to start:", transcript)
+
+    def test_next_step_prompts_once_for_the_whole_angle_bracket_span(self) -> None:
+        sentence = "Run gideon eval pair --run fixture-tested --against <run id>, then compare."
+        transcript, host, env = self.session(
+            f"{entry_number('proposals')}\n\n1\nfixture comparand\n\nq\n",
+            lines=(f"Next: {sentence}\n",),
+        )
+        self.assertIn(f"  1. gideon eval pair --run fixture-tested --against <run id> — {sentence}\n", transcript)
+        self.assertEqual(transcript.count("Enter <run id>"), 1)
+        self.assertIn("$ gideon eval pair --run fixture-tested --against 'fixture comparand'\n", transcript)
+        argv = (sys.executable, "-u", "-m", "gideon", "eval", "pair", "--run", "fixture-tested", "--against", "fixture comparand")
+        self.assertEqual(host.launches[1:], [(argv, ROOT, env)])
+
+    def test_completed_step_is_parsed_again_before_confirmation(self) -> None:
+        transcript, host, env = self.session(
+            f"{entry_number('proposals')}\n\n1\n--fixture-invalid\nfixture-comparand\n\nq\n",
+            lines=("Fix: Run gideon eval pair --run fixture-tested --against <run id>.\n",),
+        )
+        self.assertIn("argument --against: expected one argument", transcript)
+        self.assertEqual(transcript.count("Enter <run id>"), 2)
+        self.assertEqual(transcript.count("$ gideon eval pair"), 1)
+        argv = (sys.executable, "-u", "-m", "gideon", "eval", "pair", "--run", "fixture-tested", "--against", "fixture-comparand")
+        self.assertEqual(host.launches[1:], [(argv, ROOT, env)])
+
+    def test_a_quoted_value_in_a_step_reaches_the_child_whole(self) -> None:
+        at = "2026-09-02 10:30:00+00"
+        sentence = f"Run gideon {shlex.join(['restore', '--from', 'staging', '--at', at])}, then retry."
+        transcript, host, env = self.session(
+            f"{entry_number('status')}\n\n1\nrestore\nq\n", lines=(f"Fix: {sentence}\n",),
+        )
+        self.assertIn(f"  1. gideon restore --from staging --at '{at}' — {sentence}\n", transcript)
+        argv = (sys.executable, "-u", "-m", "gideon", "restore", "--from", "staging", "--at", at)
+        self.assertEqual(host.launches[1:], [(argv, ROOT, env)])
+
+    def test_two_commands_joined_by_or_are_two_numbered_steps(self) -> None:
+        sentence = "Run gideon backup run --full or gideon users reconcile --now, then retry."
+        transcript, host, env = self.session(
+            f"{entry_number('status')}\n\n2\n\nq\n", lines=(f"Fix: {sentence}\n",),
+        )
+        self.assertIn(f"  1. gideon backup run --full — {sentence}\n", transcript)
+        self.assertIn(f"  2. gideon users reconcile --now — {sentence}\n", transcript)
+        argv = (sys.executable, "-u", "-m", "gideon", "users", "reconcile", "--now")
+        self.assertEqual(host.launches[1:], [(argv, ROOT, env)])
+
+    def test_a_sentence_with_a_cut_selector_stays_unnumbered(self) -> None:
+        sentences = (
+            "Run gideon restore --from staging later --archive-end.",
+            "Run gideon status using <description>.",
+            "Run gideon status, then gideon restore --from staging later --set <label>.",
+        )
+        transcript, host, _ = self.session(
+            f"{entry_number('status')}\n\n\nq\n", lines=tuple(f"Fix: {sentence}\n" for sentence in sentences),
+        )
+        text = "\n".join(sentences)
+        self.assertIn(f"\nexit code 0\n{text}\nPress Enter for the menu or q to quit:", transcript)
+        steps = transcript.partition("\nexit code 0\n")[2].partition("Where to start:")[0]
+        self.assertNotRegex(steps, r"(?m)^  \d+\.")
+        self.assertNotIn("usage:", steps)
+        self.assertEqual(len(host.launches), 1)
+
+    def test_logs_name_bounds_the_step_and_a_missing_name_uses_the_menu_value(self) -> None:
+        services, units = logs.source_names()
+        service = services[0]
+        choice = len(services) + len(units)
+        selected = (*services, *units)[choice - 1]
+        named = f"Run gideon logs {service} for more detail."
+        unnamed = "Run gideon logs for more detail."
+        transcript, host, env = self.session(
+            f"{entry_number('status')}\n\n2\n{choice}\n\nq\n",
+            lines=(f"Fix: {named}\n", f"Fix: {unnamed}\n"),
+        )
+        self.assertIn(f"  1. gideon logs {service} — {named}\n", transcript)
+        self.assertIn(f"  2. gideon logs <service> — {unnamed}\n", transcript)
+        self.assertIn(f"  {choice}. {selected}\nChoose service by number", transcript)
+        self.assertEqual(host.launches[1:], [((sys.executable, "-u", "-m", "gideon", "logs", selected), ROOT, env)])
+
+    def test_logs_offers_a_step_from_its_refusal_but_not_from_journal_rows(self) -> None:
+        service = logs.source_names()[0][0]
+        keys = f"{entry_number('logs')}\n1\n\nq\n"
+        journal = f"2097-03-04 05:06:07+00:00 {service} fixture message. Fix: Run gideon backup run.\n"
+        fix = "Run gideon status, then retry."
+        refusal = report.refusal("logs", "fictitious journal refusal.", fix) + "\n"
+        for lines, code in (((journal,), 0), ((refusal, journal), 1)):
+            with self.subTest(code=code):
+                transcript, host, env = self.session(keys, lines=lines, code=code)
+                self.assertIn(journal, transcript)
+                self.assertEqual(host.launches, [((sys.executable, "-u", "-m", "gideon", "logs", service), ROOT, env)])
+                _, exit_line, after_run = transcript.partition(f"\nexit code {code}\n")
+                self.assertTrue(exit_line)
+                if code == 0:
+                    self.assertTrue(after_run.startswith("Where to start:\n"))
+                    self.assertNotIn("Choose a next step", after_run)
+                else:
+                    self.assertIn(refusal, transcript)
+                    self.assertTrue(after_run.startswith(f"  1. gideon status — {fix}\nChoose a next step"))
+                    self.assertNotIn("backup run", after_run)
+
+    def test_upgrade_prints_text_steps_and_ends_the_session_after_success_or_failure(self) -> None:
+        for number, entry in enumerate(ENTRIES, 1):
+            if entry.path != "upgrade":
+                continue
+            guard = entry.guard
+            assert guard is not None
+            value = "v9.9.9-fixture\n" if entry.value is not None else ""
+            for installed, bare in ((True, "gideon"), (False, "sudo python3 -m gideon")):
+                for code, marker in ((0, "Next:"), (23, "Fix:")):
+                    with self.subTest(hint=entry.hint, installed=installed, code=code):
+                        sentence = f"Run {bare} status, then read the fictitious report."
+                        transcript, host, _ = self.session(
+                            f"{number}\n{value}{guard.word}\n{entry_number('status')}\n\n",
+                            installed=installed, code=code, lines=(f"{marker} {sentence}\n",),
+                        )
+                        self.assertTrue(transcript.endswith(
+                            f"\nexit code {code}\n{sentence}\nRun {bare} to start the menu again.\n"
+                        ))
+                        self.assertEqual(len(host.launches), 1)
+                        self.assertEqual(transcript.count("Where to start:"), 1)
+
+    def test_first_child_interrupt_keeps_reading_through_the_actual_exit(self) -> None:
+        transcript, host, _ = self.session(
+            f"{entry_number('status')}\n\nq\n", code=23,
+            lines=("Fixture before interrupt.\n", KeyboardInterrupt(), "Fixture after interrupt.\n"),
+        )
+        self.assertIn("Fixture before interrupt.\nFixture after interrupt.\n\nexit code 23\n", transcript)
+        self.assertEqual(host.closed_streams, [23])
+
+    def test_second_child_interrupt_exits_the_stream_context_before_exhaustion(self) -> None:
+        transcript, host, _ = self.session(
+            f"{entry_number('status')}\n\nq\n", code=23,
+            lines=(KeyboardInterrupt(), "Fixture child still running.\n", KeyboardInterrupt(), "Fixture unread line.\n"),
+        )
+        self.assertIn("Fixture child still running.\n\nexit code 130\nWhere to start:", transcript)
+        self.assertNotIn("Fixture unread line.", transcript)
+        self.assertEqual(host.closed_streams, [None])
+
+    def test_an_interrupt_while_a_child_line_prints_is_the_child_own(self) -> None:
+        write = FlushedOutput.write
+        interrupted: list[str] = []
+
+        def interrupt_once(output: FlushedOutput, text: str) -> int:
+            if text == "Fixture interrupted while printed.\n" and not interrupted:
+                interrupted.append(text)
+                raise KeyboardInterrupt
+            return write(output, text)
+
+        with patch.object(FlushedOutput, "write", interrupt_once):
+            transcript, host, _ = self.session(
+                f"{entry_number('status')}\n\nq\n", code=23,
+                lines=("Fixture interrupted while printed.\n", "Fixture after interrupt.\n"),
+            )
+        self.assertEqual(interrupted, ["Fixture interrupted while printed.\n"])
+        self.assertIn("Fixture after interrupt.\n\nexit code 23\nWhere to start:", transcript)
+        self.assertEqual(host.closed_streams, [23])

@@ -1,10 +1,22 @@
 """Operator-facing report and refusal text shared by the host commands."""
 
+import re
+import shlex
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 GIDEON_INSTALLED_COMMAND = "GIDEON_INSTALLED_COMMAND"
+_INSTALLED_COMMAND = "gideon"
+_PLAIN_COMMAND = "python3 -m gideon"
+_SUDO_COMMAND = f"sudo {_PLAIN_COMMAND}"
+_COMMAND_FORMS = "|".join(map(re.escape, (_SUDO_COMMAND, _PLAIN_COMMAND, _INSTALLED_COMMAND)))
+# Match complete placeholders as a unit before looking for a command prefix.
+_COMMAND_PREFIX = re.compile(rf"<[^>]*>|(?<![\w./-])(?P<command>{_COMMAND_FORMS})(?=\s|$)")
+# A word is bare characters, placeholders, and shell-quoted spans, as shlex.join writes a value with a space.
+_COMMAND_WORD = re.compile(r"""\s*((?:<[^>]*>|'[^']*'|"[^"]*"|[^\s<'"])+)""")
+# A closing backtick ends a command set in code marks as sentence punctuation does.
+_SENTENCE_PUNCTUATION = ".,;:!?)]`"
 _installed_form = False
 
 
@@ -21,7 +33,13 @@ def set_form_from_environment(environment: Mapping[str, str]) -> None:
     set_installed_form(GIDEON_INSTALLED_COMMAND in environment)
 
 
-def command(path: str, *, sudo: bool = True) -> str:
+def installed_form() -> bool:
+    """Return whether this run started through the installed command."""
+
+    return _installed_form
+
+
+def command(path: str = "", *, sudo: bool = True) -> str:
     """Render a command path as the run's command form.
 
     ``sudo=False`` is reserved for ``root_fix``, whose sentence explains how
@@ -29,9 +47,47 @@ def command(path: str, *, sudo: bool = True) -> str:
     """
 
     if _installed_form:
-        return f"gideon {path}"
-    prefix = "sudo python3 -m gideon" if sudo else "python3 -m gideon"
-    return f"{prefix} {path}"
+        prefix = _INSTALLED_COMMAND
+    else:
+        prefix = _SUDO_COMMAND if sudo else _PLAIN_COMMAND
+    return f"{prefix} {path}" if path else prefix
+
+
+def _unquoted(word: str) -> str:
+    if word.startswith("<") and word.endswith(">"):
+        return word
+    try:
+        parts = shlex.split(word)
+    except ValueError:
+        return word
+    return parts[0] if len(parts) == 1 else word
+
+
+def _command_words(sentence: str, start: int, end: int) -> tuple[str, ...]:
+    words = []
+    # Match only at the current position so an unclosed bracket or quote ends the run.
+    while match := _COMMAND_WORD.match(sentence, start, end):
+        word = match[1]
+        stem = word.rstrip(_SENTENCE_PUNCTUATION)
+        if stem:
+            words.append(_unquoted(stem) if "'" in stem or '"' in stem else stem)
+        if stem != word:
+            break
+        start = match.end()
+    return tuple(words)
+
+
+def command_runs(sentence: str) -> tuple[tuple[str, ...], ...]:
+    """Read words after each command prefix up to closing punctuation, the next prefix, or sentence end."""
+
+    prefixes = [match for match in _COMMAND_PREFIX.finditer(sentence) if match["command"] is not None]
+    if not prefixes:
+        return ()
+    ends =[match.start() for match in prefixes[1:]] + [len(sentence)]
+    return tuple(
+        words for match, end in zip(prefixes, ends, strict=True)
+        if (words := _command_words(sentence, match.end(), end))
+    )
 
 
 def apply_fix() -> str:
@@ -55,7 +111,7 @@ def command_name(path: str) -> str:
     A name says what is running; a fix says what to type, through command().
     """
 
-    return f"gideon {path}"
+    return f"{_INSTALLED_COMMAND} {path}"
 
 
 def one_line(value: object) -> str:

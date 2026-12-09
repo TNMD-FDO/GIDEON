@@ -1,6 +1,6 @@
 # Command reference
 
-This reference holds an entry for each `gideon` command and each build-box tool, explaining what it does and why, who runs it and when, and giving its command line and the runbook section with its steps. Running `gideon` alone prints where to start.
+This reference holds an entry for each `gideon` command and each build-box tool, explaining what it does and why, who runs it and when, and giving its command line and the runbook section with its steps. Running `gideon` alone on a terminal opens a numbered menu of where to start, which asks a command's values, shows it, and runs it when confirmed; to a pipe it prints the same list and reads nothing.
 
 ## 1. The gideon command
 

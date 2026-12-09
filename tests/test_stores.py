@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import call, patch
 
-from gideon.evaluation import cross_judge, record
+from gideon.evaluation import cross_judge, panel_record, record
 from gideon.host import models
 from gideon.host.index import header, sample
 from gideon.host.render import worker
@@ -71,6 +71,7 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0044_eval_runs_cross_judge_kind.sql": (
         ROOT / "migrations/0044_eval_runs_cross_judge_kind.sql"
     ).read_text(),
+    f"{ROOT}/migrations/0045_panel_grades_checks.sql": (ROOT / "migrations/0045_panel_grades_checks.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -236,6 +237,7 @@ class Converge(unittest.TestCase):
                 "0042_citation_signals_actor",
                 "0043_panel_grades",
                 "0044_eval_runs_cross_judge_kind",
+                "0045_panel_grades_checks",
             ),
         )
 
@@ -496,6 +498,7 @@ class Converge(unittest.TestCase):
                 "0042_citation_signals_actor",
                 "0043_panel_grades",
                 "0044_eval_runs_cross_judge_kind",
+                "0045_panel_grades_checks",
             ),
         )
 
@@ -1182,3 +1185,19 @@ class Migration0044(unittest.TestCase):
         add = "ALTER TABLE eval_runs ADD CONSTRAINT eval_runs_kind_check CHECK (kind IN ("
         self.assertLess(sql.index(drop), sql.index(add))
         self.assertIn(f"written by {record.EVAL_ROLE} from eval {cross_judge.KIND}", sql)
+
+
+class Migration0045(unittest.TestCase):
+    def test_panel_grades_adds_nullable_columns_with_closed_words(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0045_panel_grades_checks.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        columns = {
+            "arm": panel_record.ARMS,
+            "reference_check": panel_record.REFERENCE_CHECKS,
+            "reason_code": panel_record.REASON_CODES,
+        }
+        clauses = [
+            f"ADD COLUMN IF NOT EXISTS {name} text CHECK ({name} IN ({', '.join(map(repr, words))}))"
+            for name, words in columns.items()
+        ]
+        self.assertEqual(sql, "ALTER TABLE panel_grades " + ", ".join(clauses) + ";")

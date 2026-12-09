@@ -137,6 +137,14 @@ class StreamingHost(Host, Protocol):
     def stream(self, argv: Command) -> contextlib.AbstractContextManager[CommandStream]: ...
 
 
+class MergedStreamingHost(Host, Protocol):
+    """The host operations plus a context-managed read of both child streams."""
+
+    def stream_merged(
+        self, argv: Command, *, cwd: PathLike, env: Mapping[str, str] | None = None,
+    ) -> contextlib.AbstractContextManager[CommandStream]: ...
+
+
 class RealHost:
     """The production host operations, advisory lock, and byte-object I/O."""
 
@@ -232,6 +240,47 @@ class RealHost:
                             if process.poll() is None:
                                 process.kill()
                                 process.wait()
+
+    @contextlib.contextmanager
+    def stream_merged(
+        self, argv: Command, *, cwd: PathLike, env: Mapping[str, str] | None = None,
+    ) -> Iterator[CommandStream]:
+        """Read a child's stdout and stderr from one pipe in the order written."""
+
+        args = list(argv)
+        try:
+            process = subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                cwd=cwd,
+                env=env,
+                shell=False,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except FileNotFoundError as exc:
+            if exc.filename != args[0]:
+                raise
+            returncode, message = _command_not_found(args)
+            yield CommandStream(iter((f"{message}\n",)), lambda: (returncode, ""))
+            return
+
+        with process:
+            assert process.stdout is not None
+            try:
+                yield CommandStream(process.stdout, lambda: (process.wait(), ""))
+            finally:
+                if process.poll() is None:
+                    try:
+                        process.terminate()
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            process.wait(timeout=_STREAM_TERMINATE_TIMEOUT)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         return Path(path).read_text(encoding=encoding)

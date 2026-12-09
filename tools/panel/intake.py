@@ -1,4 +1,4 @@
-"""Validate returned panel grades, append one sitting, and report its figures."""
+"""Record panel grades with their arm, reference check, and reason code, then report the sitting's figures."""
 
 import argparse
 import re
@@ -28,7 +28,8 @@ from tools.panel import (
 
 _COMMAND: Final = "sudo python3 -B -m tools.panel.intake"
 _MANIFEST_FIX: Final = "Use the original manifest from the packet build, then retry."
-_GRADES_FIX: Final = "Use this packet's grades file with a valid date and one grade per item, then retry."
+_FORMAT_FIX: Final = "Build the packet again with this release's panel packet builder, then retry."
+_GRADES_FIX: Final = "Use this packet's completed grades file with a valid date and one line per item, then retry."
 _ALREADY_RECORDED_FIX: Final = "Use the existing record for this packet, or build a different packet for a new sitting."
 _PARTS: Final = (panel_record.RANDOM, panel_record.FAILURE_ENRICHED)
 
@@ -40,6 +41,8 @@ class _Item:
     repeat: int
     part: str
     judge_grade: int
+    arm: str
+    basis: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,14 +84,15 @@ def _items(value: object) -> tuple[_Item, ...]:
         ordinal, case_id, repeat, part, grade = (
             raw["ordinal"], raw["case_id"], raw["repeat"], raw["part"], raw["judge_grade"],
         )
+        arm, basis = raw["arm"], raw["basis"]
         if (
             type(ordinal) is not int or ordinal < 1 or not _identifier(case_id)
             or type(repeat) is not int or repeat < 1 or part not in _PARTS
             or type(grade) is not int or not 0 <= grade <= 3 or not kits.is_hex(raw["content_hash"])
-            or (case_id, repeat) in identities
+            or arm not in panel_record.ARMS or basis not in panel_record.BASES or (case_id, repeat) in identities
         ):
             raise _invalid_manifest()
-        items.append(_Item(ordinal, case_id, repeat, part, grade))
+        items.append(_Item(ordinal, case_id, repeat, part, grade, arm, basis))
         identities.add((case_id, repeat))
     items.sort(key=lambda item: item.ordinal)
     if any(item.ordinal != ordinal for ordinal, item in enumerate(items, 1)):
@@ -102,7 +106,7 @@ def _load_manifest(path: Path, *, rehearsal: bool) -> _Manifest:
             path, keys=MANIFEST_KEYS, format_field="packet_format", format_value=PACKET_FORMAT,
             unreadable=lambda: kits.IntakeError("manifest", "manifest cannot be read as UTF-8", _MANIFEST_FIX),
             not_json=lambda: kits.IntakeError("manifest", "manifest is not JSON", _MANIFEST_FIX),
-            unsupported_format=lambda: kits.IntakeError("manifest", "unsupported packet format", _MANIFEST_FIX),
+            unsupported_format=lambda: kits.IntakeError("manifest", "unsupported packet format", _FORMAT_FIX),
             invalid_shape=_invalid_manifest,
         )
     except RecursionError as error:
@@ -116,6 +120,7 @@ def _load_manifest(path: Path, *, rehearsal: bool) -> _Manifest:
         or not isinstance(raw_run, str) or not isinstance(raw_start, str) or stack not in (PRODUCTION_STACK, CI_STACK)
         or not _identifier(version) or not _identifier(prompt)
         or type(manifest["seed"]) is not int or not kits.is_hex(manifest["digest"])
+        or not kits.is_hex(manifest["set_digest"])
         or not _counts(manifest["asked"]) or not _counts(manifest["drawn"])
     ):
         raise _invalid_manifest()
@@ -172,10 +177,11 @@ def _read_grades(path: Path, manifest: _Manifest) -> tuple[date, tuple[panel_rec
         if sat_on is None:
             findings.append("header date is not a valid YYYY-MM-DD date")
 
-    expected = {item.ordinal for item in manifest.items}
+    expected = {item.ordinal: item for item in manifest.items}
     seen: set[int] = set()
-    grades: dict[int, int] = {}
+    grades: dict[int, panel_record.PanelGrade] = {}
     for number, fields in rows:
+        previous_findings = len(findings)
         ordinal = None
         if fields[0].isascii() and fields[0].isdecimal():
             with suppress(ValueError):
@@ -190,21 +196,39 @@ def _read_grades(path: Path, manifest: _Manifest) -> tuple[date, tuple[panel_rec
             seen.add(ordinal)
 
         location = f"ordinal {ordinal}" if ordinal is not None else f"line {number}"
-        if len(fields) != 2:
-            findings.append(f"{location} must have two fields")
-        if len(fields) < 2 or fields[1] not in ("0", "1", "2", "3"):
+        if len(fields) != 4:
+            findings.append(f"{location} must have four fields")
+        grade = int(fields[1]) if len(fields) >= 2 and fields[1] in ("0", "1", "2", "3") else None
+        if grade is None:
             findings.append(f"{location} has an invalid grade (expected 0 through 3)")
-        elif ordinal is not None:
-            grades[ordinal] = int(fields[1])
+        reference_check = fields[2] if len(fields) >= 3 else None
+        if reference_check is None:
+            findings.append(f"{location} is missing a reference check")
+        elif reference_check not in panel_record.REFERENCE_CHECKS:
+            findings.append(f"{location} has an unknown reference check")
+        reason_code = fields[3] if len(fields) >= 4 and fields[3] != "-" else None
+        if reason_code is not None and reason_code not in panel_record.REASON_CODES:
+            findings.append(f"{location} has an unknown reason code")
 
-    findings.extend(f"ordinal {ordinal} is missing" for ordinal in sorted(expected - seen))
+        item = expected.get(ordinal) if ordinal is not None else None
+        if item is None or grade is None:
+            continue
+        disagrees = (grade >= panel_record.RIGHT_FLOOR) != (item.judge_grade >= panel_record.RIGHT_FLOOR)
+        if disagrees and reason_code is None:
+            findings.append(f"{location} is missing a reason code on a disagreeing item")
+        elif not disagrees and reason_code is not None:
+            findings.append(f"{location} has a reason code on an agreeing item")
+        if len(findings) == previous_findings:
+            grades[item.ordinal] = panel_record.PanelGrade(
+                item.ordinal, item.case_id, item.repeat, item.part, grade, item.judge_grade,
+                item.arm, reference_check, reason_code,
+            )
+
+    findings.extend(f"ordinal {ordinal} is missing" for ordinal in sorted(expected.keys() - seen))
     if findings:
         raise kits.IntakeError("grades", f"{len(findings)} findings ({' | '.join(findings)})", _GRADES_FIX)
     assert sat_on is not None
-    return sat_on, tuple(
-        panel_record.PanelGrade(item.ordinal, item.case_id, item.repeat, item.part, grades[item.ordinal], item.judge_grade)
-        for item in manifest.items
-    )
+    return sat_on, tuple(grades[item.ordinal] for item in manifest.items)
 
 
 def _hold_record(host: Host, production_dir: PathLike, manifest: _Manifest) -> None:
@@ -247,8 +271,12 @@ def _write(host: Host, production_dir: PathLike, sitting: panel_record.Sitting, 
     return recorded
 
 
-def _summary(grades: tuple[panel_record.PanelGrade, ...], *, proposed: bool, kind: str, stdout: TextIO) -> None:
+def _summary(
+    grades: tuple[panel_record.PanelGrade, ...], items: tuple[_Item, ...], *, proposed: bool, kind: str, stdout: TextIO,
+) -> None:
     figures = panel_record.part_figures(grades)
+    checks_by_part = panel_record.check_figures(grades)
+    case_bases = {(item.part, item.case_id): item.basis for item in items}
     prefix = "proposed " if proposed else ""
     for part, counts in figures.items():
         print(
@@ -262,6 +290,20 @@ def _summary(grades: tuple[panel_record.PanelGrade, ...], *, proposed: bool, kin
         for reader_grade, row in enumerate(table):
             counts_by_judge = " ".join(map(str, row))
             print(f"summary: {prefix}{part} reader {reader_grade} → {counts_by_judge} (judge 0–3)", file=stdout)
+        checks = checks_by_part[part]
+        by_basis = ", ".join(
+            f"{basis} " + (", ".join(
+                case_id for case_id in checks.wrong_or_incomplete if case_bases[part, case_id] == basis
+            ) or "none")
+            for basis in panel_record.BASES
+        )
+        by_arm = ", ".join(
+            f"{arm} {arm_counts.disagreements}/{arm_counts.items}" for arm, arm_counts in checks.arms.items()
+        )
+        by_code = ", ".join(f"{code} {count}" for code, count in checks.reason_counts.items())
+        print(f"summary: {prefix}{part} references {panel_record.WRONG_OR_INCOMPLETE} → {by_basis}", file=stdout)
+        print(f"summary: {prefix}{part} disagreements by arm → {by_arm}", file=stdout)
+        print(f"summary: {prefix}{part} reason codes → {by_code}", file=stdout)
     random = figures[panel_record.RANDOM]
     share = random.share
     interval = panel_record.wilson_interval(random.disagreements, random.items)
@@ -282,7 +324,7 @@ def _run(host: Host, production_dir: PathLike, root: Path, options: argparse.Nam
     _hold_record(host, production_dir, manifest)
     print("record: ok → run matches, packet is unrecorded", file=stdout)
     if options.dry_run:
-        _summary(grades, proposed=True, kind=manifest.kind, stdout=stdout)
+        _summary(grades, manifest.items, proposed=True, kind=manifest.kind, stdout=stdout)
         return
 
     sitting = panel_record.Sitting(
@@ -291,7 +333,7 @@ def _run(host: Host, production_dir: PathLike, root: Path, options: argparse.Nam
         stack=manifest.stack, reader=manifest.reader, judge_prompt=manifest.judge_prompt, grades=grades,
     )
     recorded = _write(host, production_dir, sitting, stdout)
-    _summary(recorded.grades, proposed=False, kind=recorded.kind, stdout=stdout)
+    _summary(recorded.grades, manifest.items, proposed=False, kind=recorded.kind, stdout=stdout)
 
 
 def _parser(errors: TextIO) -> argparse.ArgumentParser:

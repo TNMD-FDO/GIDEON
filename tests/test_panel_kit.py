@@ -20,9 +20,18 @@ from uuid import UUID
 
 from forms_harness import COMMAND_PREFIXES
 from test_evaluation_record import PSQL, READER_PSQL, FakeHost, read_psql_set
+from test_evaluation_set import (
+    _research_qa_case,
+    _signoff,
+    _synthetic_case,
+    _write_research_cases,
+    _write_signoffs,
+)
 
-from gideon.evaluation import judge, kept_answers, panel_record
+from gideon.evaluation import evalset, judge, kept_answers, panel_record
 from gideon.host import report
+from gideon.host.index.sample import source_id
+from gideon.host.render.worker import PRECEDENTIAL_VALUES
 from gideon.host.sysio import Command, PathLike
 from tools import panel
 from tools.panel import intake, packets
@@ -36,8 +45,14 @@ VERSION = "0.0.0-fictitious-panel"
 SLICE = "research-qa-synthesis"
 READER = "CHU-attorney-1"
 PROMPT = judge.PROMPT_REGISTRY["synthesis@1"].id
-SEED = 3
+SEED = 7
 SENTINEL = "FICTITIOUS_PANEL_TEXT"
+EVIDENCE_CASE = 5
+
+
+def _case_id(number: int) -> str:
+    series = "research-qa" if number == EVIDENCE_CASE else "research-qa-synthesis"
+    return f"{series}-{number:03d}"
 
 
 def _text(kind: str, number: int, repeat: int) -> str:
@@ -53,7 +68,7 @@ def _answer(number: int, repeat: int, grade: int | None) -> kept_answers.KeptAns
             "reason": _text("reason", number, repeat) + " </script><img src='fictitious'>",
         }))
     return kept_answers.KeptAnswer(
-        f"research-qa-{number:03d}", repeat, f"fictitious-message-{number}-{repeat}",
+        _case_id(number), repeat, f"fictitious-message-{number}-{repeat}",
         _text("question", number, repeat), _text("reference", number, repeat), _text("answer", number, repeat),
         (kept_answers.KeptPassage(1, f"fictitious-chunk-{number}", f"fictitious-document-{number}",
                                   _text("caption", number, repeat), _text("passage", number, repeat)),),
@@ -62,7 +77,7 @@ def _answer(number: int, repeat: int, grade: int | None) -> kept_answers.KeptAns
 
 
 class PanelHost(FakeHost):
-    """Serve the record's two reads and apply inserts at the transaction boundary."""
+    """Serve run, caption, and sitting reads and apply inserts at the transaction boundary."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -71,9 +86,11 @@ class PanelHost(FakeHost):
         assert key is not None
         self.key_columns = tuple(key[1].split(", "))
         self.run_row: dict[str, Any] = {}
+        self.opinions: dict[int, dict[str, Any]] = {}
+        self.caption_requests: list[list[int]] = []
         self.uid = 0
-        self.rows: list[dict[str, str]] = []
-        self.attempts: list[list[dict[str, str]]] = []
+        self.rows: list[dict[str, str | None]] = []
+        self.attempts: list[list[dict[str, str | None]]] = []
         self.events: list[str] = []
         self.before_write: Callable[[], None] | None = None
         self.fail_write = False
@@ -83,6 +100,11 @@ class PanelHost(FakeHost):
 
     def _read(self, sql: str) -> str:
         binding, statement = sql.split("\n", 1)
+        if "FROM opinions" in statement:
+            self.events.append("captions")
+            ids = json.loads(read_psql_set(binding, "opinion_ids"))
+            self.caption_requests.append(ids)
+            return json.dumps([self.opinions[key] for key in ids if key in self.opinions])
         [key] = json.loads(read_psql_set(binding, "v_ids"))
         if "FROM public.eval_runs" in statement:
             self.events.append("run")
@@ -94,22 +116,25 @@ class PanelHost(FakeHost):
             return ""
         grade_keys = {field.name for field in fields(panel_record.PanelGrade)}
         grades = [
-            {name: int(value) if name in ("ordinal", "repeat", "reader_grade", "judge_grade") else value
+            {name: int(str(value)) if name in ("ordinal", "repeat", "reader_grade", "judge_grade") else value
              for name, value in row.items() if name in grade_keys}
-            for row in sorted(rows, key=lambda row: int(row["ordinal"]))
+            for row in sorted(rows, key=lambda row: int(str(row["ordinal"])))
         ]
         metadata = {name: value for name, value in rows[0].items() if name not in grade_keys}
         return json.dumps({**metadata, "at": RECORDED.isoformat(), "grades": grades})
 
     def _write(self, sql: str) -> int:
         variables: dict[str, str] = {}
-        rows: list[dict[str, str]] = []
+        rows: list[dict[str, str | None]] = []
         for block in re.split(r"(INSERT INTO public\.panel_grades \(.*?\);)", sql, flags=re.S):
             if block.startswith("INSERT INTO"):
                 columns, _, values = block.partition(") VALUES (")
                 names = re.findall(r"\b[a-z_]+\b", columns.removeprefix("INSERT INTO public.panel_grades ("))
                 bindings = re.findall(r":'([a-z_]+)'", values)
-                rows.append(dict(zip(names, (variables[name] for name in bindings), strict=True)))
+                row: dict[str, str | None] = dict(zip(names, (variables[name] for name in bindings), strict=True))
+                if "NULLIF(:'reason_code', '')" in values and row["reason_code"] == "":
+                    row["reason_code"] = None
+                rows.append(row)
             else:
                 for line in block.splitlines():
                     if line.startswith("\\set "):
@@ -170,10 +195,46 @@ class PanelFixture:
         self.output = self.directory / "packet"
         self.manifest_path = self.output / "manifest.json"
         case.enterContext(patch.object(packets.ownership, "sudo_ids", return_value=None))
+        self.cases = self.make_cases(range(1, 7))
+        self.write_set(self.cases)
         self.answers = tuple(_answer(*entry) for entry in (
             (1, 1, 3), (2, 1, 0), (3, 1, 1), (4, 1, 2), (5, 1, 0), (5, 2, 1), (6, 1, None),
         ))
         self.record_answers(self.answers)
+
+    def make_cases(self, numbers: Iterable[int]) -> dict[str, dict[str, Any]]:
+        cases: dict[str, dict[str, Any]] = {}
+        for number in numbers:
+            case_id = _case_id(number)
+            if number == EVIDENCE_CASE:
+                cases[case_id] = _research_qa_case(case_id, "synthesis")
+                continue
+            source = f"fictional/panel-{number}"
+            identifier = source_id(source, number)
+            quote = _text("gold_quote", number, 1)
+            digest = sha256(quote.encode()).hexdigest()
+            case = _synthetic_case(case_id, category="synthesis")
+            case.update(
+                expected={"answer": _text("gold_reference", number, 1), "must_cite": [identifier]},
+                gold=[{"source_id": identifier, "sha256": digest, "start": 0, "end": len(quote), "quote": quote}],
+                cluster_id=identifier,
+            )
+            cases[case_id] = case
+            self.host.opinions[number] = {
+                "opinion_id": number, "doc_id": sha256(_text("gold_document", number, 1).encode()).hexdigest(),
+                "source": source, "status": "ready", "canonical_sha256": digest, "court": "fictional",
+                "decided_date": "2001-01-02", "reporter_cites": ["1 Fictional Reporter 2"],
+                "precedential": PRECEDENTIAL_VALUES[0], "case_name": _text("gold_caption", number, 1),
+            }
+        return cases
+
+    def write_set(self, cases: Mapping[str, dict[str, Any]]) -> evalset.LoadedSet:
+        root = self.checkout / evalset.SET_ROOT
+        _write_research_cases(root, tuple(cases.values()))
+        _write_signoffs(root, tuple(_signoff(case_id) for case_id, case in cases.items() if "gold" not in case))
+        loaded = evalset.load_set(root)
+        assert loaded.ok and loaded.loaded is not None, [finding.text() for finding in loaded.findings]
+        return loaded.loaded
 
     def rewrite_kept(
         self, header: kept_answers.KeptHeader, answers: Iterable[kept_answers.KeptAnswer],
@@ -185,10 +246,12 @@ class PanelFixture:
 
     def record_answers(self, answers: Sequence[kept_answers.KeptAnswer]) -> None:
         pin = self.rewrite_kept(self.header, answers)
+        result = evalset.load_set(self.checkout / evalset.SET_ROOT)
+        assert result.loaded is not None, result.findings
         self.host.run_row = {
             "run_id": self.header.run_id, "slice": self.header.slice, "stack": "ci",
             "product_version": self.header.product_version, "started_at": START.isoformat(),
-            "kept_lines": pin.lines, "kept_sha256": pin.sha256,
+            "kept_lines": pin.lines, "kept_sha256": pin.sha256, "set_digest": result.loaded.digest,
             "gradings": [
                 {"case_id": answer.case_id, "repeat": answer.repeat, "prompt": answer.judge["prompt"],
                  "score": answer.judge.get("score"), "failed": "failed" in answer.judge}
@@ -201,11 +264,11 @@ class PanelFixture:
 
     def build(
         self, *flags: str, kept: Path | None = None, out: Path | None = None, run: str = RUN, reader: str = READER,
-        random: int = 2, enriched: int = 2,
+        random: int = 2, enriched: int = 2, seed: int = SEED,
     ) -> RunResult:
         stdout, stderr = StringIO(), StringIO()
         code = packets.main([
-            str(self.kept if kept is None else kept), "--run", run, "--reader", reader, "--seed", str(SEED),
+            str(self.kept if kept is None else kept), "--run", run, "--reader", reader, "--seed", str(seed),
             "--random", str(random), "--enriched", str(enriched), "--out", str(self.output if out is None else out), *flags,
         ], root=self.checkout, host=self.host, stdout=stdout, stderr=stderr)
         return RunResult(code, stdout.getvalue(), stderr.getvalue())
@@ -215,15 +278,19 @@ class PanelFixture:
 
     def grades_file(
         self, manifest: Mapping[str, Any], grades: Mapping[int, int] | None = None, *,
+        checks: Mapping[int, str] | None = None, codes: Mapping[int, str] | None = None,
         sat_on: date = SAT_ON, name: str = "grades.txt",
     ) -> Path:
         path = self.directory / name
         prefix = manifest["digest"][:panel.DIGEST_PREFIX_LENGTH]
         lines = [f"panel: {manifest['reader']} {prefix} {sat_on.isoformat()}"]
+        holds = next(word for word in panel_record.REFERENCE_CHECKS if word != panel_record.WRONG_OR_INCOMPLETE)
         for item in manifest["items"]:
             ordinal = item["ordinal"]
             grade = item["judge_grade"] if grades is None else grades[ordinal]
-            lines.append(f"{ordinal} {grade}")
+            check = holds if checks is None else checks.get(ordinal, holds)
+            code = "-" if codes is None else codes.get(ordinal, "-")
+            lines.append(f"{ordinal} {grade} {check} {code}")
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return path
 
@@ -286,6 +353,77 @@ class DrawAndBlindness(KitTestCase):
         ])
         self.assertEqual(manifest["drawn"], {panel_record.RANDOM: len(random), panel_record.FAILURE_ENRICHED: len(enriched)})
 
+        self.assertEqual(manifest["packet_format"], 2)
+        self.assertEqual(manifest["set_digest"], fixture.host.run_row["set_digest"])
+        gold, evidence = panel_record.BASES
+        drawn = {item["case_id"] for item in manifest["items"]}
+        present = {case_id: fixture.cases[case_id].get("gold", []) for case_id in drawn}
+        self.assertEqual({item["basis"] for item in manifest["items"]}, {gold, evidence})
+        self.assertTrue(all(item["arm"] in panel_record.ARMS for item in manifest["items"]))
+        self.assertEqual([item["basis"] for item in manifest["items"]],
+                         [gold if present[item["case_id"]] else evidence for item in manifest["items"]])
+        sources = {span["source_id"] for spans in present.values() for span in spans}
+        requested = sorted(number for number, opinion in fixture.host.opinions.items()
+                           if source_id(opinion["source"], number) in sources)
+        self.assertEqual(fixture.host.caption_requests, [requested, requested])
+        self.assertNotIn(SENTINEL, fixture.manifest_path.read_text(encoding="utf-8"))
+
+    def test_blind_third_by_seed_rounds_in_each_part(self) -> None:
+        fixture = self.fixture
+        numbers = range(1, 45)
+        fixture.write_set(fixture.make_cases(numbers))
+        fixture.record_answers(tuple(_answer(number, 1, 0) for number in numbers))
+        _, blind = panel_record.ARMS
+        for size, target in ((22, 7), (11, 4), (2, 1), (1, 0)):
+            chosen: list[set[str]] = []
+            for seed in (SEED, SEED + 1):
+                with self.subTest(size=size, seed=seed):
+                    out = fixture.directory / f"draw-{size}-{seed}"
+                    result = fixture.build(random=size, enriched=size, seed=seed, out=out)
+                    self.assert_success(result)
+                    items = fixture.manifest(out)["items"]
+                    self.assertEqual(len(items), 2 * size)
+                    for part in (panel_record.RANDOM, panel_record.FAILURE_ENRICHED):
+                        part_items = [item for item in items if item["part"] == part]
+                        self.assertEqual(len(part_items), size)
+                        case_ids = sorted((item["case_id"] for item in part_items), key=lambda case_id: (
+                            sha256(json.dumps(["arm", seed, case_id], separators=(",", ":")).encode()).hexdigest(), case_id,
+                        ))
+                        self.assertCountEqual(
+                            [item["case_id"] for item in part_items if item["arm"] == blind], case_ids[:target],
+                        )
+                        self.assertIn(f"{part} {blind} {target}/{target}", result.stdout)
+                    chosen.append({item["case_id"] for item in items if item["arm"] == blind})
+            if target and len(chosen) == 2:
+                self.assertNotEqual(chosen[0], chosen[1])
+
+    def test_repeats_share_an_arm_within_and_across_parts(self) -> None:
+        fixture = self.fixture
+        shown, blind = panel_record.ARMS
+        repeated = [answer for answer in fixture.answers if answer.case_id == _case_id(EVIDENCE_CASE)]
+        other = _answer(4, 1, 0)
+        fixture.record_answers((*repeated, other))
+        out = fixture.directory / "across-parts"
+        result = fixture.build(random=1, enriched=2, out=out)
+        self.assert_success(result)
+        items = fixture.manifest(out)["items"]
+        siblings = [item for item in items if item["case_id"] == repeated[0].case_id]
+        self.assertCountEqual([item["part"] for item in siblings], (panel_record.RANDOM, panel_record.FAILURE_ENRICHED))
+        self.assertCountEqual([item["repeat"] for item in siblings], [answer.repeat for answer in repeated])
+        # The repeated case has priority in the seeded order, but its random item would exceed that part's target.
+        self.assertEqual([item["arm"] for item in siblings], [shown, shown])
+        [single] = [item for item in items if item["case_id"] == other.case_id]
+        self.assertEqual((single["part"], single["arm"]), (panel_record.FAILURE_ENRICHED, blind))
+        self.assertIn(f"random {blind} 0/0, failure-enriched {blind} 1/1", result.stdout)
+
+        fixture.record_answers(repeated)
+        result = fixture.build(random=2, enriched=0)
+        self.assert_success(result)
+        items = fixture.manifest()["items"]
+        self.assertCountEqual([item["repeat"] for item in items], [answer.repeat for answer in repeated])
+        self.assertEqual([(item["part"], item["arm"]) for item in items], [(panel_record.RANDOM, shown)] * 2)
+        self.assertIn(f"random {blind} 0/1, failure-enriched {blind} 0/0", result.stdout)
+
     def test_shuffling_unpinned_rehearsal_lines_preserves_the_packet(self) -> None:
         fixture = self.fixture
         fixture.unpin()
@@ -320,13 +458,30 @@ class DrawAndBlindness(KitTestCase):
         self.assertIn(f"random {len(scored)}/{requested}, failure-enriched 0/2, failed gradings 0", result.stdout)
         self.assertEqual(fixture.manifest(empty)["drawn"], {panel_record.RANDOM: len(scored), panel_record.FAILURE_ENRICHED: 0})
 
+
+class Page(KitTestCase):
+    def page(self) -> tuple[str, str]:
+        self.build()
+        source = (self.fixture.output / "packet.html").read_text(encoding="utf-8")
+        [script] = re.findall(r"<script\s*>(.*?)</script\s*>", source, re.S)
+        return source, script
+
+    def function_body(self, script: str, name: str) -> str:
+        match = re.search(rf"\bfunction\s+{name}\s*\([^)]*\)\s*\{{(.*?)"
+                          r"(?=\bfunction\s+\w+\s*\(|\bconst\s+actions\s*=)", script, re.S)
+        self.assertIsNotNone(match, name)
+        assert match is not None
+        return match[1]
+
     def test_page_exposes_only_reader_material_and_holds_the_judge_data_in_json(self) -> None:
         manifest = self.build()
         source = (self.fixture.output / "packet.html").read_text(encoding="utf-8")
-        data_blocks = list(re.finditer(r'<script type="application/json"[^>]*>(.*?)</script>', source, re.S))
-        self.assertEqual(len(data_blocks), 1)
-        block = data_blocks[0]
-        outside = source[:block.start()] + source[block.end():]
+        data_pattern = r'<script type="application/json" id="([^"]+)">(.*?)</script>'
+        data_blocks = re.findall(data_pattern, source, re.S)
+        self.assertEqual(len(data_blocks), 2)
+        blocks = dict(data_blocks)
+        self.assertEqual(set(blocks), {"judge-readings", "blind-references"})
+        outside = re.sub(data_pattern, "", source, flags=re.S)
         visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", outside, flags=re.S)
         self.assertNotRegex(visible, r'<(?:link|iframe|img|embed|object|base)\b|\b(?:src|href|srcset|action|poster)\s*=')
         self.assertNotRegex(outside, r'https?://|\bfetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon|@import|\burl\s*\(')
@@ -335,37 +490,230 @@ class DrawAndBlindness(KitTestCase):
         self.assertIn("<h3>Reference answer</h3>", visible)
         answers = {(answer.case_id, answer.repeat): answer for answer in self.fixture.answers}
         expected_judge = []
+        expected_blind = {}
+        shown, _ = panel_record.ARMS
         for item in manifest["items"]:
             answer = answers[item["case_id"], item["repeat"]]
             passage = answer.passages[0]
-            for text in (answer.question, answer.reference, answer.answer, passage.caption, passage.text):
+            for text in (answer.question, answer.answer, passage.caption, passage.text):
                 self.assertIn(text, visible)
+            gold_passage = None
+            if spans := self.fixture.cases[item["case_id"]].get("gold"):
+                [span] = spans
+                opinion = next(row for row in self.fixture.host.opinions.values()
+                               if source_id(row["source"], row["opinion_id"]) == span["source_id"])
+                caption = " ".join((opinion["case_name"], *opinion["reporter_cites"], opinion["court"], opinion["decided_date"]))
+                gold_passage = {"caption": caption, "text": span["quote"]}
+            if item["arm"] == shown:
+                self.assertIn(answer.reference, visible)
+                if gold_passage is not None:
+                    for text in gold_passage.values():
+                        self.assertIn(text, visible)
+            else:
+                self.assertNotIn(answer.reference, outside)
+                if gold_passage is not None:
+                    for text in gold_passage.values():
+                        self.assertNotIn(text, outside)
+                expected_blind[str(item["ordinal"])] = {"reference": answer.reference, "gold_passage": gold_passage}
             self.assertIn(f"<h2>Item {item['ordinal']}</h2>", visible)
             self.assertNotIn(answer.case_id, visible)
             self.assertNotIn(str(answer.judge["reason"]).split()[0], outside)
             expected_judge.append({"grade": answer.judge["score"], "failure_modes": answer.judge["failure_modes"],
                                    "reason": answer.judge["reason"]})
-        self.assertEqual(json.loads(block[1]), expected_judge)
+        self.assertEqual(json.loads(blocks["judge-readings"]), expected_judge)
+        self.assertEqual(json.loads(blocks["blind-references"]), expected_blind)
         self.assertNotIn(SENTINEL, self.fixture.manifest_path.read_text(encoding="utf-8"))
 
+    def test_phase_table_orders_actions_and_limits_editing_to_the_right_phase(self) -> None:
+        source, script = self.page()
+        [table] = re.findall(r"\bconst\s+phases\s*=\s*\{(.*?)\}\s*;", script, re.S)
+        phases = re.findall(r'"([\w-]+)"\s*:\s*\{([^{}]*)\}', table)
+        actions = {
+            "grading": ["freeze"],
+            "blind-checks": ["finish"],
+            "save": ["download-frozen-again", "reveal"],
+            "reveal-and-codes": ["download-frozen-again", "finish-codes"],
+            "complete": ["download-frozen-again", "download-completed-again"],
+        }
+        self.assertEqual([name for name, _ in phases], list(actions))
+        for name, phase in phases:
+            with self.subTest(phase=name):
+                [controls] = re.findall(r"\bactions\s*:\s*(\[[^\]]*\])", phase)
+                self.assertEqual(ast.literal_eval(controls), actions[name])
+                self.assertEqual(re.findall(r"\bcheckArm\s*:\s*(\w+)", phase), {
+                    "grading": ["shownArm"], "blind-checks": ["blindArm"],
+                }.get(name, []))
+                for flag, enabled in (
+                    ("grade", name == "grading"),
+                    ("code", name == "reveal-and-codes"),
+                    ("showBlind", name != "grading"),
+                    ("showJudge", name in ("reveal-and-codes", "complete")),
+                ):
+                    values = re.findall(rf"\b{flag}\s*:\s*(\w+)", phase)
+                    self.assertIn(values, ([], ["true"], ["false"]))
+                    self.assertEqual(values == ["true"], enabled)
+
+        buttons = re.findall(r"<button\b[^>]*\bdata-action\b[^>]*>", source)
+        ids = []
+        for button in buttons:
+            [button_id] = re.findall(r'\bid\s*=\s*"([^"]+)"', button)
+            ids.append(button_id)
+            self.assertRegex(button, r"\sdisabled\b")
+            self.assertEqual(bool(re.search(r"\shidden\b", button)), button_id != "freeze")
+        self.assertCountEqual(ids, {control for controls in actions.values() for control in controls})
+        self.assertRegex(script, r"\bconst\s+phaseOrder\s*=\s*Object\.keys\(\s*phases\s*\)")
+        refresh = self.function_body(script, "refresh")
+        self.assertRegex(refresh, r"button\.hidden\s*=\s*!phase\.actions\.includes\(\s*button\.id\s*\)")
+        self.assertRegex(refresh, r"button\.disabled\s*=\s*button\.hidden\s*\|\|")
+        self.assertRegex(refresh, r"\bconst\s+blind\s*=\s*item\.dataset\.arm\s*===\s*blindArm\b")
+        [editable] = re.findall(r"\bconst\s+editable\s*=\s*\{([^{}]*)\}", refresh)
+        for field, rule in (
+            ("grades", "phase.grade && (blind || state.checks[index] !== null)"),
+            ("checks", "phase.checkArm === item.dataset.arm"),
+            ("codes", "phase.code"),
+        ):
+            with self.subTest(field=field):
+                [expression] = re.findall(rf"\b{field}\s*:\s*([^,]+)", editable)
+                self.assertEqual(re.sub(r"\s+", "", expression), rule.replace(" ", ""))
+        self.assertRegex(refresh, r"field\.disabled\s*=\s*!editable\[\s*key\s*\]")
+        fields = re.findall(r"<fieldset\b[^>]*\bdata-input\b[^>]*>", source)
+        self.assertTrue(fields)
+        for field in fields:
+            self.assertRegex(field, r"\sdisabled\b")
+
     def test_finish_freezes_and_offers_the_file_and_only_the_save_confirmation_reveals(self) -> None:
-        self.build()
+        source, script = self.page()
+        self.assertRegex(source, r'<button\b[^>]*\bid\s*=\s*"reveal"[^>]*>[^<]*I saved the frozen file')
+        self.assertRegex(script, r'"finish"\s*:\s*saveFrozen\b')
+        self.assertRegex(script, r'"reveal"\s*:\s*reveal\b')
+        self.assertRegex(script, r"if\s*\(\s*!button\.disabled\s*\)\s*\{\s*actions\[\s*button\.id\s*\]\(")
+        advance = self.function_body(script, "advance")
+        self.assertRegex(advance, r"state\.phase\s*=\s*phaseOrder\[\s*phaseOrder\.indexOf\(\s*state\.phase\s*\)\s*\+\s*1\s*\]")
+        save = self.function_body(script, "saveFrozen")
+        self.assertRegex(save, r"\bofferDownload\(\s*false\s*\)")
+        self.assertNotRegex(save, r"\b(?:readComparisons|reveal)\s*\(")
+        self.assertRegex(self.function_body(script, "reveal"), r"\breadComparisons\(\s*state\.grades\s*\)")
+        restore = self.function_body(script, "restore")
+        self.assertRegex(restore, r"if\s*\(\s*phase\.showJudge\s*\)\s*\{[^{}]*\breadComparisons\(")
+        self.assertEqual(len(re.findall(r"\breadComparisons\s*\(", script)), 3)
+
+    def test_code_choices_are_added_once_at_reveal_and_only_for_disagreements(self) -> None:
+        source, script = self.page()
+        [choices] = re.findall(r'<template\s+id\s*=\s*"reason-choices"\s*>(.*?)</template>', source, re.S)
+        self.assertRegex(choices, r'<fieldset\b[^>]*\bdata-input\s*=\s*"codes"')
+        self.assertNotRegex(re.sub(r"<template\b[^>]*>.*?</template>", "", source, flags=re.S),
+                            r'<fieldset\b[^>]*\bdata-input\s*=\s*"codes"')
+        place = self.function_body(script, "placeComparisons")
+        self.assertRegex(place, r'\bif\s*\(\s*disagrees\s*\)\s*\{[^{}]*'
+                                r'getElementById\(\s*"reason-choices"\s*\)\s*\.content\s*\.cloneNode\(\s*true\s*\)')
+        self.assertRegex(place, r"\bcomparison\.append\(\s*choices\s*\)")
+        refresh = self.function_body(script, "refresh")
+        [gate] = re.findall(r"if\s*\(\s*phase\.showJudge\s*&&\s*!comparisonsPlaced\s*\)\s*\{([^{}]*)\}", refresh)
+        self.assertRegex(gate, r"\bplaceComparisons\(\s*\)")
+        self.assertRegex(gate, r"\bcomparisonsPlaced\s*=\s*true\b")
+        self.assertEqual(len(re.findall(r"\bplaceComparisons\s*\(", script)), 2)
+        compare = self.function_body(script, "readComparisons")
+        [expression] = re.findall(r"\bdisagrees\s*:\s*([^,]+),", compare)
+        self.assertEqual(re.sub(r"\s+", "", expression), "(grades[index]>=rightFloor)!==(reading.grade>=rightFloor)")
+        self.assertRegex(refresh, r'querySelector\(\s*"\.comparison"\s*\)\.hidden\s*=\s*!phase\.showJudge')
+
+    def test_page_places_record_words_and_floor_from_substitutions(self) -> None:
+        source, script = self.page()
+        template = packets.TEMPLATE_PATH.read_text(encoding="utf-8")
+        template_script = re.findall(r"<script\s*>(.*?)</script\s*>", template, re.S)[0]
+        for name, placeholder, expected in (
+            ("rightFloor", "RIGHT_FLOOR", panel_record.RIGHT_FLOOR),
+            ("checkWords", "CHECKS_JSON", list(panel_record.REFERENCE_CHECKS)),
+            ("reasonCodes", "CODES_JSON", list(panel_record.REASON_CODES)),
+        ):
+            with self.subTest(name=name):
+                prefix = rf"\bconst\s+{name}\s*=\s*"
+                [rendered] = re.findall(prefix + r"([^;]+);", script)
+                self.assertEqual(json.loads(rendered), expected)
+                self.assertRegex(template_script, prefix + rf"\${placeholder}\s*;")
+        [arms] = re.findall(r"\bconst\s+\[\s*shownArm\s*,\s*blindArm\s*\]\s*=\s*([^;]+);", script)
+        self.assertEqual(json.loads(arms), list(panel_record.ARMS))
+        for kind, words in (("checks", panel_record.REFERENCE_CHECKS), ("codes", panel_record.REASON_CODES)):
+            with self.subTest(kind=kind):
+                groups = re.findall(rf'<fieldset\b[^>]*\bdata-input\s*=\s*"{kind}"[^>]*>(.*?)</fieldset>', source, re.S)
+                count = 1 if kind == "codes" else len(self.fixture.manifest()["items"])
+                self.assertEqual(len(groups), count)
+                for group in groups:
+                    self.assertEqual(re.findall(r'<input\b[^>]*\bvalue\s*=\s*"([^"]+)"', group), list(words))
+        for word in (*panel_record.REFERENCE_CHECKS, *panel_record.REASON_CODES):
+            quoted = rf"""["']{re.escape(word)}["']"""
+            self.assertNotRegex(template, rf"\bvalue\s*=\s*{quoted}")
+            self.assertNotRegex(template_script, quoted)
+
+    def test_both_downloads_use_one_header_and_four_field_line_shape(self) -> None:
+        _, script = self.page()
+        manifest = self.fixture.manifest()
+        download = self.function_body(script, "offerDownload")
+        [(completed, frozen)] = re.findall(r'\bcompleted\s*\?\s*"([^"]+)"\s*:\s*"([^"]+\.txt)"', download)
+        self.assertEqual((completed, frozen), ("panel-grades.txt", "panel-grades-frozen.txt"))
+        prefix = manifest["digest"][:panel.DIGEST_PREFIX_LENGTH]
+        header = re.escape(f'panel: {manifest["reader"]} {prefix} ')
+        self.assertRegex(download, rf'\bconst\s+header\s*=\s*"{header}"\s*\+\s*state\.date')
+        self.assertRegex(download, r"\[\s*header\s*,\s*\.\.\.\s*state\.grades\.map\(")
+        [line] = re.findall(r'\breturn\s+\[(.*?)\]\s*\.join\(\s*" "\s*\)', download, re.S)
+        self.assertEqual([re.sub(r"\s+", "", field) for field in line.split(",")],
+                         ["items[index].dataset.ordinal", "grade", "state.checks[index]", "code"])
+        self.assertRegex(download, r'\bconst\s+code\s*=\s*completed\s*\?\s*state\.codes\[\s*index\s*\]\s*\?\?\s*"-"\s*:\s*"-"')
+        self.assertRegex(download, r"link\.download\s*=\s*name\b")
+        self.assertRegex(self.function_body(script, "complete"), r"\bofferDownload\(\s*true\s*\)")
+        for button, completed_file in (("download-frozen-again", "false"), ("download-completed-again", "true")):
+            self.assertRegex(script, rf'"{button}"\s*:\s*\(\s*\)\s*=>\s*offerDownload\(\s*{completed_file}\s*\)')
+
+    def test_a_phase_moves_only_when_its_save_is_kept(self) -> None:
+        _, script = self.page()
+        remember = self.function_body(script, "remember")
+        # The revision follows the write; a failed write leaves it, and returns false.
+        self.assertLess(remember.index("setItem(storageKey"), remember.index("state.revision = next.revision"))
+        self.assertRegex(remember, r"catch\s*\(\s*error\s*\)\s*\{\s*return false;")
+        step = self.function_body(script, "step")
+        self.assertRegex(step, r"if\s*\(\s*!remember\(\)\s*&&\s*savedExists\(\)\s*\)\s*\{\s*Object\.assign\(\s*state,\s*before\s*\)")
+        self.assertRegex(step, r"const\s+before\s*=\s*\{\s*phase:\s*state\.phase,\s*date:\s*state\.date\s*\}")
+        # Every phase change goes through step: advance() is called only inside a step's change.
+        outside = script
+        for name in ("saveFrozen", "complete", "reveal"):
+            body = self.function_body(script, name)
+            self.assertRegex(body, r"\bstep\(")
+            outside = outside.replace(body, "")
+        start = outside.index("const actions")
+        actions = outside[start:outside.index("for (const button of buttons)", start)]
+        self.assertRegex(actions, r"step\(\s*advance\s*\)")
+        outside = outside.replace(actions, "")
+        self.assertEqual(re.findall(r"(?<!function )\badvance\(\)", outside), [])
+
+    def test_a_stale_tab_reloads_before_any_edit_or_action(self) -> None:
+        _, script = self.page()
+        remember = self.function_body(script, "remember")
+        self.assertRegex(remember, r"revision:\s*state\.revision\s*\+\s*1")
+        stale = self.function_body(script, "stale")
+        self.assertRegex(stale, r"saved\.revision\s*!==\s*state\.revision")
+        restore = self.function_body(script, "restore")
+        self.assertLess(restore.index("state.revision = saved.revision"), restore.index("Object.hasOwn(phases"))
+        guarded = r"if\s*\(\s*stale\(\)\s*\)\s*\{\s*window\.location\.reload\(\);"
+        click = script[script.index('button.addEventListener("click"'):]
+        self.assertRegex(click[:click.index("});")], guarded)
+        change = script[script.index('main.addEventListener("change"'):]
+        self.assertRegex(change[:change.index("const input")], guarded)
+        self.assertRegex(script, r'addEventListener\(\s*"storage"[^}]*event\.key\s*===\s*storageKey\s*\)\s*\{\s*'
+                                 r"window\.location\.reload\(\)")
+
+    def test_noscript_contains_only_the_scripts_needed_notice(self) -> None:
+        source, _ = self.page()
+        [notice] = re.findall(r"<noscript\b[^>]*>(.*?)</noscript>", source, re.S)
+        self.assertEqual(" ".join(notice.split()), "<p>This packet needs scripts enabled to grade and download the completed file.</p>")
+
+    def test_packet_without_blind_items_has_no_blind_rows_or_reference_data(self) -> None:
+        self.assert_success(self.fixture.build(random=1, enriched=1))
         source = (self.fixture.output / "packet.html").read_text(encoding="utf-8")
-        script = re.findall(r"<script>(.*?)</script>", source, re.S)[0]
-
-        def handler(control: str) -> str:
-            start = script.index(f'{control}.addEventListener("click"')
-            return script[start:script.index("});", start)]
-
-        self.assertIn('id="download-again"', source)
-        self.assertIn('id="reveal"', source)
-        self.assertNotIn("reveal()", handler("finish"))
-        self.assertIn("offerDownload()", handler("finish"))
-        self.assertIn("offerDownload()", handler("downloadAgain"))
-        self.assertIn("reveal()", handler("confirmSaved"))
-        # Outside the handlers, only a page restored after a confirmed save reveals.
-        self.assertEqual(script.count("reveal();"), 2)
-        self.assertIn("if (revealed) {\n        reveal();", script)
+        rows = re.findall(r'<section\b[^>]*\bdata-arm\s*=\s*"([^"]+)"', source)
+        self.assertEqual(rows, [panel_record.ARMS[0]] * len(self.fixture.manifest()["items"]))
+        self.assertNotRegex(source, r"<(?:div|p)\b[^>]*\bdata-blind-(?:reference|instructions)\b")
+        [block] = re.findall(r'<script\b[^>]*\bid\s*=\s*"blind-references"[^>]*>(.*?)</script>', source, re.S)
+        self.assertEqual(json.loads(block), {})
 
     def test_page_lists_grades_in_the_selected_prompt_order(self) -> None:
         fixture = self.fixture
@@ -378,7 +726,7 @@ class DrawAndBlindness(KitTestCase):
                 output = fixture.directory / prompt
                 self.assert_success(fixture.build(out=output))
                 source = (output / "packet.html").read_text(encoding="utf-8")
-                fieldsets = re.findall(r"<fieldset>(.*?)</fieldset>", source, re.S)
+                fieldsets = re.findall(r'<fieldset data-input="grades" disabled>(.*?)</fieldset>', source, re.S)
                 self.assertEqual(len(fieldsets), len(fixture.manifest(output)["items"]))
                 for fieldset in fieldsets:
                     self.assertEqual([int(value) for value in re.findall(r'<input type="radio"[^>]+value="(\d)"', fieldset)], order)
@@ -459,7 +807,7 @@ class BuilderRefusals(KitTestCase):
                 self.assert_refusal(result, problem, fix)
                 self.assertFalse(fixture.output.exists())
         self.assertEqual(fixture.host.events, [])
-        self.assertEqual(list(fixture.checkout.iterdir()), [inside])
+        self.assertCountEqual(fixture.checkout.iterdir(), [inside, fixture.checkout / evalset.SET_ROOT.parts[0]])
         self.assertEqual(list(nonempty.iterdir()), [existing])
         self.assertEqual(existing.read_text(encoding="utf-8"), "fictitious pre-existing file")
 
@@ -501,6 +849,69 @@ class BuilderRefusals(KitTestCase):
         self.assertEqual(fixture.host.events, [])
         self.assertFalse(fixture.output.exists())
 
+    def test_gold_refuses_a_set_with_findings_before_caption_read(self) -> None:
+        fixture = self.fixture
+        path = fixture.checkout / evalset.SET_ROOT / "research-qa/cases.jsonl"
+        path.write_text(f"{SENTINEL}_malformed\n", encoding="utf-8")
+        result = fixture.build()
+        self.assert_refusal(result, "gold: refused — the evaluation set has findings", "Run from the checkout")
+        self.assertEqual(fixture.host.events, ["run"])
+        self.assertFalse(fixture.output.exists())
+
+    def test_changed_set_with_every_case_is_refused_for_a_sitting_and_reported_in_rehearsal(self) -> None:
+        fixture = self.fixture
+        original = self.build()
+        case_id = original["items"][0]["case_id"]
+        changed = {**fixture.cases, case_id: {**fixture.cases[case_id], "notes": "A revised fictitious note."}}
+        loaded = fixture.write_set(changed)
+        self.assertNotEqual(loaded.digest, original["set_digest"])
+        self.assertTrue({item["case_id"] for item in original["items"]} <= loaded.cases_by_id.keys())
+        out = fixture.directory / "changed-set"
+        before = len(fixture.host.events)
+        result = fixture.build(out=out)
+        self.assert_refusal(result, "gold: refused — the evaluation set differs", "Run from the checkout")
+        self.assertEqual(fixture.host.events[before:], ["run"])
+        self.assertFalse(out.exists())
+        result = fixture.build("--rehearsal", out=out)
+        self.assert_success(result)
+        revised = fixture.manifest(out)
+        self.assertEqual(revised["set_digest"], loaded.digest)
+        self.assertEqual(revised["items"], original["items"])
+        self.assertIn(f"set digest {loaded.digest}, set differs from the recorded run's set", result.stdout)
+
+    def test_gold_refuses_missing_cases_and_multiple_spans_before_caption_read(self) -> None:
+        fixture = self.fixture
+        case_id = _case_id(1)
+        case = fixture.cases[case_id]
+        [span] = case["gold"]
+        second = {**span, "start": span["end"], "end": span["end"] + len(span["quote"])}
+        fixture.record_answers((_answer(1, 1, 0),))
+        for cases, problem, fix in (
+            ({key: item for key, item in fixture.cases.items() if key != case_id},
+             f"the evaluation set does not hold cases {case_id}", "Run from the checkout"),
+            ({**fixture.cases, case_id: {**case, "gold": [span, second]}},
+             f"case {case_id} has more than one gold span", "Choose a seed or run"),
+        ):
+            with self.subTest(problem=problem):
+                loaded = fixture.write_set(cases)
+                fixture.host.run_row["set_digest"] = loaded.digest
+                before = len(fixture.host.events)
+                result = fixture.build()
+                self.assert_refusal(result, f"gold: refused — {problem}", fix)
+                self.assertEqual(fixture.host.events[before:], ["run"])
+                self.assertFalse(fixture.output.exists())
+
+    def test_gold_refuses_a_caption_the_record_lacks(self) -> None:
+        fixture = self.fixture
+        fixture.record_answers((_answer(1, 1, 0),))
+        opinion = fixture.host.opinions.pop(1)
+        result = fixture.build()
+        identifier = source_id(opinion["source"], opinion["opinion_id"])
+        self.assert_refusal(result, f"gold: refused — the record does not hold facts for source {identifier}", "Run ")
+        self.assertIn("logs postgres", result.stdout)
+        self.assertEqual(fixture.host.events, ["run", "captions"])
+        self.assertFalse(fixture.output.exists())
+
 
 class Digest(KitTestCase):
     def test_digest_moves_for_each_bound_field_in_the_loaded_manifest(self) -> None:
@@ -519,6 +930,7 @@ class Digest(KitTestCase):
             "judge_prompt": next(key for key in judge.PROMPT_REGISTRY if key.startswith("synthesis@") and key != PROMPT),
             "reader": "TRAD-attorney-2",
             "seed": manifest["seed"] + 1,
+            "set_digest": sha256(b"fictitious replacement eval set").hexdigest(),
         }
         self.assertEqual(set(changes), set(panel.MANIFEST_KEYS) - {"kept_pin", "items", "asked", "drawn", "digest"})
         for key, value in changes.items():
@@ -534,6 +946,8 @@ class Digest(KitTestCase):
             "repeat": first["repeat"] + 1,
             "part": panel_record.RANDOM if first["part"] == panel_record.FAILURE_ENRICHED else panel_record.FAILURE_ENRICHED,
             "judge_grade": (first["judge_grade"] + 1) % 4,
+            "arm": next(arm for arm in panel_record.ARMS if arm != first["arm"]),
+            "basis": next(basis for basis in panel_record.BASES if basis != first["basis"]),
             "content_hash": different_hash,
         }
         self.assertEqual(set(fields_to_change), set(panel.ITEM_KEYS))
@@ -570,21 +984,66 @@ class Digest(KitTestCase):
                 self.assertEqual(revised, expected)
                 self.assertNotEqual(revised["digest"], manifest["digest"])
 
-    def test_intake_recomputes_the_digest_and_refuses_moved_ordinals_and_changed_parts(self) -> None:
+    def test_gold_caption_and_text_each_move_the_item_hash_and_packet_digest(self) -> None:
+        fixture = self.fixture
+        manifest = self.build()
+        gold, _ = panel_record.BASES
+        first = next(item for item in manifest["items"] if item["basis"] == gold)
+        ordinal = first["ordinal"]
+        case_id = first["case_id"]
+        [span] = fixture.cases[case_id]["gold"]
+        opinion = next(row for row in fixture.host.opinions.values() if
+                       source_id(row["source"], row["opinion_id"]) == span["source_id"])
+
+        caption_out = fixture.directory / "revised-gold-caption"
+        with patch.dict(opinion, case_name=opinion["case_name"] + " Revised"):
+            self.assert_success(fixture.build(out=caption_out))
+        caption = fixture.manifest(caption_out)
+        self.assertEqual(caption["set_digest"], manifest["set_digest"])
+
+        quote_out = fixture.directory / "revised-gold-quote"
+        # Preserve the caption and span coordinates and vary the committed quote alone.
+        quote = span["quote"].swapcase()
+        self.assertNotEqual(quote, span["quote"])
+        revised_case = {**fixture.cases[case_id], "gold": [{**span, "quote": quote}]}
+        loaded = fixture.write_set({**fixture.cases, case_id: revised_case})
+        fixture.host.run_row["set_digest"] = loaded.digest
+        self.assert_success(fixture.build(out=quote_out))
+        text_manifest = fixture.manifest(quote_out)
+        self.assertEqual(text_manifest["set_digest"], loaded.digest)
+        self.assertNotEqual(text_manifest["set_digest"], manifest["set_digest"])
+
+        for changed in (caption, text_manifest):
+            with self.subTest(set_digest=changed["set_digest"]):
+                expected = deepcopy(manifest)
+                self.assertNotEqual(changed["items"][ordinal - 1]["content_hash"], first["content_hash"])
+                expected["items"][ordinal - 1]["content_hash"] = changed["items"][ordinal - 1]["content_hash"]
+                self.assertNotEqual(panel.packet_digest(expected), manifest["digest"])
+                expected.update(digest=changed["digest"], set_digest=changed["set_digest"])
+                self.assertEqual(changed, expected)
+                self.assertNotEqual(changed["digest"], manifest["digest"])
+
+    def test_intake_recomputes_the_digest_and_refuses_item_or_set_tampering(self) -> None:
         fixture = self.fixture
         manifest = self.build()
         grades = fixture.grades_file(manifest)
         original = fixture.manifest_path.read_bytes()
         tampered = fixture.directory / "tampered.json"
         original_events = fixture.host.events.copy()
-        for change in ("ordinal", "part"):
+        for change in ("ordinal", "part", "arm", "basis", "set_digest"):
             with self.subTest(change=change):
                 mutated = deepcopy(manifest)
                 first, second = mutated["items"][:2]
                 if change == "ordinal":
                     first["ordinal"], second["ordinal"] = second["ordinal"], first["ordinal"]
-                else:
+                elif change == "part":
                     first["part"] = panel_record.RANDOM if first["part"] == panel_record.FAILURE_ENRICHED else panel_record.FAILURE_ENRICHED
+                elif change == "arm":
+                    first["arm"] = next(arm for arm in panel_record.ARMS if arm != first["arm"])
+                elif change == "basis":
+                    first["basis"] = next(basis for basis in panel_record.BASES if basis != first["basis"])
+                else:
+                    mutated["set_digest"] = sha256(b"fictitious different set").hexdigest()
                 tampered.write_text(json.dumps(mutated), encoding="utf-8")
                 result = fixture.take(grades, manifest=tampered)
                 self.assert_refusal(result, "manifest: refused — packet digest does not match", "Use the original manifest")
@@ -600,14 +1059,17 @@ class IntakeRefusals(KitTestCase):
         grades = fixture.grades_file(manifest)
         bad = fixture.directory / "bad-manifest.json"
         before = fixture.host.events.copy()
-        for text, problem in (
-            ("fictitious malformed json", "manifest is not JSON"),
-            (json.dumps({"packet_format": manifest["packet_format"] + 1}), "unsupported packet format"),
-            (json.dumps({"packet_format": manifest["packet_format"]}), "invalid packet shape"),
+        for text, problem, fix in (
+            ("fictitious malformed json", "manifest is not JSON", "Use the original manifest"),
+            (json.dumps({"packet_format": 1}), "unsupported packet format", "Build the packet again with this release"),
+            (json.dumps({"packet_format": manifest["packet_format"] + 1}),
+             "unsupported packet format", "Build the packet again with this release"),
+            (json.dumps({"packet_format": manifest["packet_format"]}),
+             "manifest has an invalid packet shape", "Use the original manifest"),
         ):
             with self.subTest(problem=problem):
                 bad.write_text(text, encoding="utf-8")
-                self.assert_refusal(fixture.take(grades, manifest=bad), problem, "Use the original manifest")
+                self.assert_refusal(fixture.take(grades, manifest=bad), f"manifest: refused — {problem}", fix)
         self.assert_refusal(fixture.take(grades, manifest=bad.with_name("missing.json")),
                             "manifest cannot be read", "Use the original manifest")
         self.assert_refusal(fixture.take(grades, "--rehearsal"), "manifest: refused", "Remove --rehearsal")
@@ -619,29 +1081,58 @@ class IntakeRefusals(KitTestCase):
         self.assertEqual(fixture.host.events, before)
         self.assertEqual(fixture.host.rows, [])
 
+    def test_manifest_refuses_unknown_arm_or_basis_and_a_malformed_set_digest(self) -> None:
+        fixture = self.fixture
+        manifest = self.build()
+        grades = fixture.grades_file(manifest)
+        path = fixture.directory / "invalid-format-two.json"
+        before = fixture.host.events.copy()
+        for key in ("arm", "basis", "set_digest"):
+            with self.subTest(key=key):
+                bad = deepcopy(manifest)
+                fields = bad if key == "set_digest" else bad["items"][0]
+                fields[key] = f"{SENTINEL}_unknown"
+                bad["digest"] = panel.packet_digest(bad)
+                path.write_text(json.dumps(bad), encoding="utf-8")
+                self.assert_refusal(fixture.take(grades, manifest=path), "invalid packet shape", "Use the original manifest")
+        self.assertEqual(fixture.host.events, before)
+        self.assertEqual(fixture.host.rows, [])
+
     def test_all_grade_findings_are_reported_before_any_record_access(self) -> None:
         fixture = self.fixture
         manifest = self.build()
         grades = fixture.directory / "invalid-grades.txt"
         outside = len(manifest["items"]) + 1
+        judge_grade = manifest["items"][0]["judge_grade"]
+        cross = 3 - judge_grade
+        check = panel_record.REFERENCE_CHECKS[0]
+        code = panel_record.REASON_CODES[0]
         grades.write_text(
             f"panel: {SENTINEL}_reader {SENTINEL}_prefix 2026-02-30\n"
-            f"1 4\n1 2\n{outside} 3\n{SENTINEL}_ordinal 0\n", encoding="utf-8",
+            f"1 4 {SENTINEL}_check {SENTINEL}_code\n"
+            f"1 {judge_grade}\n{outside} 3 {check} -\n{SENTINEL}_ordinal 0 {check} -\n"
+            f"1 {cross} {check} -\n1 {judge_grade} {check} {code}\n",
+            encoding="utf-8",
         )
         before = fixture.host.events.copy()
         result = fixture.take(grades)
-        self.assert_refusal(result, "grades: refused", "Use this packet's grades file")
+        self.assert_refusal(result, "grades: refused", "Use this packet's completed grades file")
         findings = (
             "header reader differs", "header digest prefix differs", "header date is not a valid YYYY-MM-DD date",
-            "ordinal 1 has an invalid grade", "ordinal 1 appears more than once", f"ordinal {outside} is outside this packet",
-            "line 5 has an invalid ordinal", *(f"ordinal {item['ordinal']} is missing" for item in manifest["items"][1:]),
+            "ordinal 1 has an invalid grade", "ordinal 1 has an unknown reference check", "ordinal 1 has an unknown reason code",
+            "ordinal 1 appears more than once", "ordinal 1 must have four fields", "ordinal 1 is missing a reference check",
+            f"ordinal {outside} is outside this packet", "line 5 has an invalid ordinal",
+            "ordinal 1 appears more than once", "ordinal 1 is missing a reason code on a disagreeing item",
+            "ordinal 1 appears more than once", "ordinal 1 has a reason code on an agreeing item",
+            *(f"ordinal {item['ordinal']} is missing" for item in manifest["items"][1:]),
         )
         self.assertEqual(sum(line.startswith("grades: refused") for line in result.stdout.splitlines()), 1)
         self.assertIn(f"{len(findings)} findings", result.stdout)
-        for finding in findings:
+        for finding in dict.fromkeys(findings):
             with self.subTest(finding=finding):
-                self.assertIn(finding, result.stdout)
-        self.assert_refusal(fixture.take(grades.with_name("missing.txt")), "grades file cannot be read", "Use this packet's grades file")
+                self.assertEqual(result.stdout.count(finding), findings.count(finding))
+        self.assert_refusal(fixture.take(grades.with_name("missing.txt")),
+                            "grades file cannot be read", "Use this packet's completed grades file")
         self.assertEqual(fixture.host.events, before)
         self.assertEqual(fixture.host.rows, [])
 
@@ -653,10 +1144,27 @@ class IntakeRefusals(KitTestCase):
         grades.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
         before = fixture.host.events.copy()
         result = fixture.take(grades)
-        self.assert_refusal(result, "grades: refused", "Use this packet's grades file")
+        self.assert_refusal(result, "grades: refused", "Use this packet's completed grades file")
         self.assertIn(f"ordinal {manifest['items'][-1]['ordinal']} is missing", result.stdout)
         self.assertEqual(fixture.host.events, before)
         self.assertEqual(fixture.host.rows, [])
+
+    def test_frozen_file_is_accepted_only_when_no_reason_code_is_owed(self) -> None:
+        fixture = self.fixture
+        manifest = self.build()
+        first, *_ = manifest["items"]
+        grades = {item["ordinal"]: item["judge_grade"] for item in manifest["items"]}
+        disagreement = {**grades, first["ordinal"]: 3 - first["judge_grade"]}
+        before = fixture.host.events.copy()
+        result = fixture.take(fixture.grades_file(manifest, disagreement, name="frozen-owes-code.txt"))
+        self.assert_refusal(result, f"ordinal {first['ordinal']} is missing a reason code on a disagreeing item",
+                            "Use this packet's completed grades file")
+        self.assertEqual(fixture.host.events, before)
+        self.assertEqual(fixture.host.rows, [])
+        result = fixture.take(fixture.grades_file(manifest, grades, name="frozen-agrees.txt"))
+        self.assert_success(result)
+        self.assertEqual(fixture.host.events[len(before):], ["run", "sitting", "write", "sitting"])
+        self.assertEqual([row["reason_code"] for row in fixture.host.rows], [None] * len(grades))
 
     def test_run_identity_mismatch_refuses_before_sitting_reads_or_writes(self) -> None:
         fixture = self.fixture
@@ -696,7 +1204,12 @@ class RoundTrip(KitTestCase):
         grades = {item["ordinal"]: 3 for item in enriched}
         grades[random[0]["ordinal"]] = cross_by_two[random[0]["judge_grade"]]
         grades[random[1]["ordinal"]] = same_side_by_one[random[1]["judge_grade"]]
-        grades_path = fixture.grades_file(manifest, grades)
+        wrong = panel_record.WRONG_OR_INCOMPLETE
+        holds = next(word for word in panel_record.REFERENCE_CHECKS if word != wrong)
+        reference, answer, *_ = panel_record.REASON_CODES
+        checks = {item["ordinal"]: wrong for item in (*random, enriched[0])}
+        codes = {random[0]["ordinal"]: reference, **{item["ordinal"]: answer for item in enriched}}
+        grades_path = fixture.grades_file(manifest, grades, checks=checks, codes=codes)
         fixture.kept.unlink()
         (fixture.output / "packet.html").unlink()
         before = len(fixture.host.events)
@@ -710,6 +1223,7 @@ class RoundTrip(KitTestCase):
         self.assertIn("random → 2 items, 1 disagreements, 2 differing, 1 two or more apart", result.stdout)
         self.assertIn("failure-enriched → 2 items, 2 disagreements, 2 differing, 2 two or more apart", result.stdout)
         self.assertIn("M18: 50.0% (1/2), 95% Wilson interval 9.5% to 90.5%", result.stdout.splitlines())
+        lines = result.stdout.splitlines()
         for part, items in ((panel_record.RANDOM, random), (panel_record.FAILURE_ENRICHED, enriched)):
             pairs = [(grades[item["ordinal"]], item["judge_grade"]) for item in items]
             # Each reader has one grade across both items and the judge grades differ, so chance equals observed.
@@ -719,7 +1233,24 @@ class RoundTrip(KitTestCase):
             table = [f"summary: {part} reader {reader} → "
                      + " ".join(str(pairs.count((reader, judge_grade))) for judge_grade in range(4))
                      + " (judge 0–3)" for reader in range(4)]
-            self.assertEqual([line for line in result.stdout.splitlines() if line.startswith(f"summary: {part} reader ")], table)
+            self.assertEqual([line for line in lines if line.startswith(f"summary: {part} reader ")], table)
+            by_basis = ", ".join(
+                f"{basis} " + (", ".join(sorted({item["case_id"] for item in items
+                                                if item["basis"] == basis and item["ordinal"] in checks})) or "none")
+                for basis in panel_record.BASES
+            )
+            by_arm = ", ".join(
+                f"{arm} {sum(item['arm'] == arm and item['ordinal'] in codes for item in items)}/"
+                f"{sum(item['arm'] == arm for item in items)}" for arm in panel_record.ARMS
+            )
+            code_counts = {reference: 1} if part == panel_record.RANDOM else {answer: 2}
+            by_code = ", ".join(f"{code} {code_counts.get(code, 0)}" for code in panel_record.REASON_CODES)
+            start = lines.index(table[-1]) + 1
+            self.assertEqual(lines[start:start + 3], [
+                f"summary: {part} references {wrong} → {by_basis}",
+                f"summary: {part} disagreements by arm → {by_arm}",
+                f"summary: {part} reason codes → {by_code}",
+            ])
 
         rows = fixture.host.rows
         sitting = rows[0]["sitting"]
@@ -730,8 +1261,10 @@ class RoundTrip(KitTestCase):
                 "packet_digest": manifest["digest"], "run_id": manifest["run_id"], "run_started_at": manifest["run_started_at"],
                 "product_version": manifest["product_version"], "stack": manifest["stack"],
                 "reader": manifest["reader"], "judge_prompt": manifest["judge_prompt"],
-                **{key: str(item[key]) for key in ("ordinal", "case_id", "repeat", "part", "judge_grade")},
+                **{key: str(item[key]) for key in ("ordinal", "case_id", "repeat", "part", "judge_grade", "arm")},
                 "reader_grade": str(grades[item["ordinal"]]),
+                "reference_check": checks.get(item["ordinal"], holds),
+                "reason_code": codes.get(item["ordinal"]),
             }
             for item in manifest["items"]
         ])
@@ -756,6 +1289,15 @@ class RoundTrip(KitTestCase):
         for part in (panel_record.RANDOM, panel_record.FAILURE_ENRICHED):
             self.assertIn(f"summary: proposed {part} quadratic-weighted κ → 1.000", result.stdout.splitlines())
             self.assertEqual(re.findall(rf"^summary: proposed {part} reader (\d) →", result.stdout, re.M), list("0123"))
+            bases = ", ".join(f"{basis} none" for basis in panel_record.BASES)
+            arms = ", ".join(
+                f"{arm} 0/{sum(item['part'] == part and item['arm'] == arm for item in manifest['items'])}"
+                for arm in panel_record.ARMS
+            )
+            codes = ", ".join(f"{code} 0" for code in panel_record.REASON_CODES)
+            self.assertIn(f"summary: proposed {part} references {panel_record.WRONG_OR_INCOMPLETE} → {bases}", result.stdout)
+            self.assertIn(f"summary: proposed {part} disagreements by arm → {arms}", result.stdout)
+            self.assertIn(f"summary: proposed {part} reason codes → {codes}", result.stdout)
             self.assertNotRegex(result.stdout, rf"(?m)^summary: {part} ")
         self.assertIn("rehearsal, no reading counts it", result.stdout)
         self.assertNotRegex(result.stdout, r"(?m)^(?:write|read-back):")

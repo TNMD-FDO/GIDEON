@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Final
 
+from gideon.host import tree
 from gideon.host.index.reserve import ALERT_RESERVE_MULTIPLIER
 from gideon.host.ldap import bind_identity
 from gideon.host.render import (
@@ -99,9 +100,7 @@ OVERVIEW_SENTINELS: Final = (
 )
 # The Overview's home dashboard path inside the container.
 HOME_DASHBOARD_PATH: Final = DASHBOARDS_MOUNT + "/" + PurePosixPath(OVERVIEW_PATH).name
-# The card's relative path under the install home and the public export's
-# repository URL. export_tree_url owns the link shape for the card and page email.
-START_HERE_CARD: Final = "docs/runbooks/start-here.md"
+# export_tree_url owns the public export link shape for the card and page email.
 PUBLIC_REPOSITORY_URL: Final = "https://github.com/TNMD-FDO/GIDEON"
 
 
@@ -667,7 +666,7 @@ def start_here_markdown(inputs: RenderInputs) -> str:
         if board.applies(inputs):
             dashboard = json.loads(template_text(inputs, board.template_paths[0]))
             links.append(f"- [{dashboard['title']}]({GRAFANA_SUB_PATH}d/{dashboard['uid']})")
-    card_url = f"{export_tree_url(inputs.release)}/{START_HERE_CARD}"
+    card_url = f"{export_tree_url(inputs.release)}/{tree.START_HERE_CARD}"
     paragraphs = (
         # One paragraph: the panel's fixed height holds every line only so.
         "On the box, run `gideon status` for what needs attention now. "
@@ -675,7 +674,7 @@ def start_here_markdown(inputs: RenderInputs) -> str:
         f"({GRAFANA_SUB_PATH}{GRAFANA_SILENCES_ROUTE}).",
         "The other boards on this host:",
         "\n".join(links),
-        f"The start-here card: `{INSTALL_HOME / START_HERE_CARD}` on the box, "
+        f"The start-here card: `{INSTALL_HOME / tree.START_HERE_CARD}` on the box, "
         f'or <a href="{card_url}" target="_blank">in the public export at this release</a>.',
     )
     return "\n\n".join(paragraphs)

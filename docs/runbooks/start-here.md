@@ -35,7 +35,7 @@ Each item gives a command, when there is one, and the runbook section with its s
 
 ## 6. Something looks wrong
 
-- Start with `gideon status` and follow the reported rule; it also names any recorded maintenance window. [docs/runbooks/observability.md §4](observability.md)
+- Start with `gideon status` and follow the reported rule; it also names any recorded maintenance window. Use `gideon logs <service>` for a service's lines. [docs/runbooks/observability.md §4](observability.md)
 - After a site-file edit, run `gideon apply`, which brings the running stack in line with the site file; after an `alerts.*` change, also run `gideon alerts test`. For a renewed certificate, run `gideon tls reload`. [docs/runbooks/install-upgrade.md §4](install-upgrade.md); [docs/runbooks/office-services-setup.md §4](office-services-setup.md)
 - For backups by hand, run `gideon backup run`, `gideon backup push`, or `gideon backup drill`; read their rows. [docs/runbooks/backup-restore.md §3](backup-restore.md)
 - To go back in time, run `gideon restore --from staging` or `gideon restore --from target`; for a cluster that does not answer, run `gideon restore --from staging --archive-end`. [docs/runbooks/backup-restore.md §4](backup-restore.md)

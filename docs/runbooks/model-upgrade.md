@@ -107,19 +107,29 @@ Hold a sitting for each release that changes Research behavior, the judge, or th
 
 For a counted sitting, use a recorded synthesis run that kept its answers and recorded their file pin. The evaluation run option to keep answers is still pending. Use the run ID, the approved reader's role ID and sample counts, and an integer seed. Keep the answers file and the empty output directory outside the checkout.
 
+Build from a checkout whose evaluation set is the run's set. While the run's release is installed, that checkout is the install directory. After an upgrade that moved the set, use a checkout of the run's tag. The builder reads each drawn case's gold passage from that set and refuses a counted build whose set differs from the run's. A rehearsal still builds and reports that the set differs.
+
 ```sh
 sudo python3 -B -m tools.panel.packets "<kept file>" --run "<run id>" \
   --reader "<role id>" --random "<random count>" --enriched "<enriched count>" \
   --seed "<seed>" --out "<output directory>"
 ```
 
-Keep `manifest.json` and give the attorney `packet.html`. The attorney grades each answer against its reference and evidence before seeing the judge's grade and reason. Finish freezes the grades, downloads `panel-grades.txt`, and then reveals the judge's reading. Take in the returned grades file with its matching manifest.
+Keep `manifest.json` and give the attorney `packet.html`. The page works in a fixed order:
+
+1. On an item that shows its reference, the attorney first checks the reference as holding or as wrong or incomplete. The check is against the case's gold passage, or against the answer's evidence where the case has none. The grade opens after the check.
+2. About a third of the items hide the reference. The attorney grades those on their own reading of the question.
+3. Freezing the grades shows the hidden references for their checks.
+4. The attorney saves the frozen grades file, `panel-grades-frozen.txt`, and confirms the save to see the judge's grade and reason.
+5. The attorney chooses one reason code for each item where the grades disagree, then saves the completed grades file, `panel-grades.txt`, and returns it.
+
+Take in the completed file with its matching manifest. Intake refuses the frozen file while a code is owed. It also refuses a packet built before this release's packet format; rebuild such a packet.
 
 ```sh
 sudo python3 -B -m tools.panel.intake "<output directory>/manifest.json" "<grades file>"
 ```
 
-Check that intake reads back the recorded grades and reports M18. A later sitting for the same release replaces the earlier sitting's figure on the Eval board. To try the kit, add `--rehearsal` to both commands. Rehearsal grades never count toward M18.
+Check that intake reads back the recorded grades and reports M18. For each part, intake also lists the references marked wrong or incomplete by case ID, separating gold from evidence checks. It counts disagreements by reference arm and reports each reason code's count. Nothing reads these figures. A later sitting for the same release replaces the earlier sitting's figure on the Eval board. To try the kit, add `--rehearsal` to both commands. Rehearsal grades never count toward M18.
 
 Once the panel packet is built and every judge has graded the answers, remove the kept file with `gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from the install directory. The command checks the kept file against its recorded pin before removing it.
 

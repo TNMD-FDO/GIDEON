@@ -1,6 +1,7 @@
 """The shared refusal shape, detail, and fix sentences."""
 
 import os
+import shlex
 import subprocess
 import unittest
 from dataclasses import fields
@@ -29,6 +30,7 @@ class CommandDetail(unittest.TestCase):
         ):
             with self.subTest(installed=installed):
                 report.set_installed_form(installed)
+                self.assertEqual(report.command(), command_prefix)
                 self.assertEqual(report.command("apply"), f"{command_prefix} apply")
                 self.assertEqual(
                     report.command("registry mirror", sudo=False),
@@ -58,6 +60,73 @@ class CommandDetail(unittest.TestCase):
                 report.set_installed_form(installed)
                 self.assertEqual(report.apply_fix(), apply_sentence)
                 self.assertEqual(report.root_fix("host provision"), root_sentence)
+
+
+class CommandRuns(unittest.TestCase):
+    def test_reads_all_three_rendered_forms_regardless_of_run_form(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        sentences = (
+            "Run gideon alerts test, then retry.",
+            "Run sudo python3 -m gideon alerts test, then retry.",
+            "Run python3 -m gideon alerts test as root, for example with sudo.",
+        )
+        for installed in (False, True):
+            report.set_installed_form(installed)
+            for sentence, words in zip(sentences, (
+                ("alerts", "test"), ("alerts", "test"), ("alerts", "test", "as", "root"),
+            ), strict=True):
+                with self.subTest(installed=installed, sentence=sentence):
+                    self.assertEqual(report.command_runs(sentence), (words,))
+
+    def test_stops_at_first_closing_punctuation_or_the_end(self) -> None:
+        for suffix in (", then retry.", ". Continue later.", "; then retry", ": follow its output", "?!", ")", ""):
+            with self.subTest(suffix=suffix):
+                sentence = f"Run gideon upgrade v9.9.9-fixture{suffix}"
+                self.assertEqual(report.command_runs(sentence), (("upgrade", "v9.9.9-fixture"),))
+
+    def test_angle_span_is_one_word_even_with_spaces_and_punctuation(self) -> None:
+        sentence = "Run gideon eval pair --against <fixture run, id>, then read its output."
+        self.assertEqual(report.command_runs(sentence), (("eval", "pair", "--against", "<fixture run, id>"),))
+        sentence = "Run gideon restore --set <fixture gideon status label>."
+        self.assertEqual(report.command_runs(sentence), (("restore", "--set", "<fixture gideon status label>"),))
+
+    def test_unclosed_angle_bracket_ends_the_run_before_it(self) -> None:
+        sentence = "Run gideon eval pair --against <fixture unfinished run, then retry."
+        self.assertEqual(report.command_runs(sentence), (("eval", "pair", "--against"),))
+
+    def test_returns_two_commands_in_sentence_order(self) -> None:
+        sentence = "Run sudo python3 -m gideon status, then gideon logs fixture-service."
+        self.assertEqual(report.command_runs(sentence), (("status",), ("logs", "fixture-service")))
+
+    def test_shell_quoted_value_is_one_unquoted_word(self) -> None:
+        path = shlex.join(["restore", "--from", "staging", "--at", "2026-09-02 10:30:00+00"])
+        sentence = f"Run gideon {path}, then retry."
+        self.assertEqual(
+            report.command_runs(sentence), (("restore", "--from", "staging", "--at", "2026-09-02 10:30:00+00"),),
+        )
+
+    def test_unclosed_quote_ends_the_run_before_it(self) -> None:
+        sentence = "Run gideon restore --at '2026-09-02 fixture, then retry."
+        self.assertEqual(report.command_runs(sentence), (("restore", "--at"),))
+
+    def test_a_run_ends_where_the_next_command_begins(self) -> None:
+        sentence = (
+            "Run sudo python3 -m gideon eval run --slice fixture --unsigned or "
+            "sudo python3 -m gideon eval run --slice fixture --tuning, then retry."
+        )
+        self.assertEqual(report.command_runs(sentence), (
+            ("eval", "run", "--slice", "fixture", "--unsigned", "or"),
+            ("eval", "run", "--slice", "fixture", "--tuning"),
+        ))
+
+    def test_closing_backtick_ends_the_run(self) -> None:
+        sentence = "Run `gideon host provision --only secrets-dirs`, then retry."
+        self.assertEqual(report.command_runs(sentence), (("host", "provision", "--only", "secrets-dirs"),))
+
+    def test_no_command_returns_no_runs(self) -> None:
+        for sentence in ("Check the fixture log and retry.", "Read /tmp/gideon fixture status.", "Use gideon-generated data."):
+            with self.subTest(sentence=sentence):
+                self.assertEqual(report.command_runs(sentence), ())
 
 
 class FailureLines(unittest.TestCase):

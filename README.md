@@ -18,7 +18,7 @@ GIDEON is a public-domain work of the United States government, so any office ma
 
 ## Status
 
-GIDEON is pre-release: it installs, runs the general-purpose assistant, backs up, upgrades, and holds an indexed case-law corpus of the Supreme Court and the Sixth Circuit on its first server, but no staff use it yet. The legal research that will search that corpus is partly built and answers only the project's own evaluation, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.4.33`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
+GIDEON is pre-release: it installs, runs the general-purpose assistant, backs up, upgrades, and holds an indexed case-law corpus of the Supreme Court and the Sixth Circuit on its first server, but no staff use it yet. The legal research that will search that corpus is partly built and answers only the project's own evaluation, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.4.34`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
 
 ## Install
 
@@ -90,7 +90,7 @@ Step 1 creates your checkout, `/opt/gideon`, and the later steps run from it.
 
 From provision on, you can re-run every command. A refusal prints its fix, so make that fix and run the same command again. The [command reference](docs/commands.md) explains the corpus and index commands you run after install, and every other command.
 
-Provision also installs the `gideon` command: from any directory, `gideon <command>` runs `sudo python3 -m gideon <command>` from `/opt/gideon`. Running `gideon` alone prints where to start. The [install runbook](docs/runbooks/install-upgrade.md) gives this sequence in full and every refusal's fix.
+Provision also installs the `gideon` command: from any directory, `gideon <command>` runs `sudo python3 -m gideon <command>` from `/opt/gideon`. Running `gideon` alone opens a numbered menu of where to start on a terminal, and prints the same list to a pipe. The [install runbook](docs/runbooks/install-upgrade.md) gives this sequence in full and every refusal's fix.
 
 ## Upgrading
 

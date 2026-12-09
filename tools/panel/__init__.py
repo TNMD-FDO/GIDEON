@@ -5,14 +5,14 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Final, cast
 
-PACKET_FORMAT: Final[int] = 1  # exempt: a file format's number
+PACKET_FORMAT: Final[int] = 2  # exempt: a file format's number
 DIGEST_PREFIX_LENGTH: Final[int] = 16  # exempt: an identifier's length, the grading kit's
 
 _DIGEST_FIELDS: Final = (
     "packet_format", "kind", "run_id", "run_started_at", "product_version", "stack",
-    "kept_pin", "judge_prompt", "reader", "seed",
+    "kept_pin", "judge_prompt", "reader", "seed", "set_digest",
 )
-ITEM_KEYS: Final = ("ordinal", "case_id", "repeat", "part", "judge_grade", "content_hash")
+ITEM_KEYS: Final = ("ordinal", "case_id", "repeat", "part", "judge_grade", "arm", "basis", "content_hash")
 MANIFEST_KEYS: Final = (*_DIGEST_FIELDS, "items", "asked", "drawn", "digest")
 
 

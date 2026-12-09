@@ -101,3 +101,77 @@ signal.pause()
                         raise EarlyExit
                 with self.assertRaises(ChildProcessError):
                     os.waitpid(pid, os.WNOHANG)
+
+
+class MergedStream(unittest.TestCase):
+    def test_both_streams_arrive_before_exit_in_written_order(self) -> None:
+        child = """
+import os
+import signal
+import sys
+
+signal.alarm(10)
+if sys.stdin.buffer.read(1):
+    raise SystemExit(90)
+os.write(1, (os.getcwd() + '\\n').encode())
+os.write(2, (os.environ['FIXTURE_STREAM_MARKER'] + '\\n').encode())
+with open('fixture-gate', 'rb', buffering=0) as gate:
+    if gate.read(1) != b'x':
+        raise SystemExit(91)
+os.write(2, b'fixture diagnostic \\xff\\n')
+os.write(1, b'last fixture line')
+raise SystemExit(23)
+"""
+        with tempfile.TemporaryDirectory() as root:
+            cwd = Path(root).resolve()
+            gate = cwd / "fixture-gate"
+            os.mkfifo(gate)
+            fd = os.open(gate, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                with RealHost().stream_merged(
+                    [sys.executable, "-B", "-c", child], cwd=cwd, env={"FIXTURE_STREAM_MARKER": "fixture env"},
+                ) as stream:
+                    self.assertEqual(next(stream), f"{cwd}\n")
+                    self.assertEqual(next(stream), "fixture env\n")
+                    self.assertIsNone(stream.returncode)
+                    os.write(fd, b"x")
+                    self.assertEqual(list(stream), ["fixture diagnostic \ufffd\n", "last fixture line"])
+                    self.assertEqual(stream.returncode, 23)
+            finally:
+                os.close(fd)
+
+    def test_absent_binary_reports_command_not_found_and_status_127(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            absent = str(Path(root) / "fictitious-missing-command")
+            with RealHost().stream_merged([absent], cwd=root) as stream:
+                self.assertEqual(list(stream), [f"{absent}: command not found\n"])
+                self.assertEqual(stream.returncode, 127)
+
+    def test_leaving_with_a_live_child_terminates_and_reaps_it(self) -> None:
+        child = """
+import os
+import signal
+from pathlib import Path
+
+def terminate(signum, frame):
+    Path('fixture-terminated').touch()
+    raise SystemExit(0)
+
+signal.alarm(10)
+signal.signal(signal.SIGTERM, terminate)
+print(os.getpid(), flush=True)
+signal.pause()
+"""
+        for exceptional in (False, True):
+            with self.subTest(exceptional=exceptional), tempfile.TemporaryDirectory() as cwd:
+                exit_context = self.assertRaises(EarlyExit) if exceptional else nullcontext()
+                argv = [sys.executable, "-B", "-c", child]
+                with exit_context, RealHost().stream_merged(argv, cwd=cwd) as stream:
+                    pid = int(next(stream))
+                    self.addCleanup(reap_if_left, pid)
+                    self.assertEqual(os.waitpid(pid, os.WNOHANG), (0, 0))
+                    if exceptional:
+                        raise EarlyExit
+                self.assertTrue((Path(cwd) / "fixture-terminated").is_file())
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(pid, os.WNOHANG)

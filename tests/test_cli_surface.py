@@ -1,8 +1,8 @@
 """The recorded CLI surface, with `backup drill` beside it.
 
 ``--help`` lists every command group, and every stub prints "not
-implemented" and exits non-zero. A bare invocation prints the start screen,
-and every stub names where it lands.
+implemented" and exits non-zero. A bare invocation opens the terminal menu
+or prints the start screen. Every stub names where it lands.
 """
 
 import argparse
@@ -14,16 +14,16 @@ from unittest.mock import patch
 
 from gideon.cli import (
     BASELINE_CHOICES,
-    SITUATIONS,
     _label_stub_groups,
     _stub,
     build_parser,
     main,
-    start_screen,
 )
 from gideon.evaluation.baselines import BASELINES
 from gideon.host.index.generations import COLLECTIONS
+from gideon.host.startscreen import SITUATIONS, start_screen
 from gideon.host.steps import STEPS
+from gideon.host.tree import START_HERE_CARD
 
 TOP_LEVEL = [
     "host", "render", "apply", "preflight", "install", "upgrade", "uninstall", "tls",
@@ -60,41 +60,72 @@ def help_entries(text: str) -> dict[str, str]:
 
 
 class Start(unittest.TestCase):
-    def test_bare_invocation_prints_start_screen(self) -> None:
-        out = io.StringIO()
-        err = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = main([])
+    def test_bare_invocation_with_either_side_piped_prints_screen_without_reading(self) -> None:
+        for input_terminal, output_terminal in ((False, False), (True, False), (False, True)):
+            with self.subTest(input_terminal=input_terminal, output_terminal=output_terminal):
+                stdin = io.StringIO("unread fixture input\n")
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    patch("sys.stdin", stdin),
+                    patch.object(stdin, "isatty", return_value=input_terminal),
+                    patch.object(out, "isatty", return_value=output_terminal),
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    code = main([])
+                self.assertEqual(code, 0)
+                self.assertEqual(err.getvalue(), "")
+                self.assertEqual(stdin.tell(), 0)
+                self.assertEqual(out.getvalue(), f"{start_screen()}\n")
         screen = out.getvalue()
-        self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(screen.splitlines()[2:5], [
+            "An alert email arrived, or something looks wrong",
+            "  gideon status",
+            "  gideon logs <service>",
+        ])
         commands = [line.strip() for line in screen.splitlines() if line.startswith("  gideon ")]
-        self.assertEqual(commands[0], "gideon status")
         root = Path(__file__).resolve().parent.parent
         self.assertEqual(
             commands[-1],
-            f"gideon --help, and the start-here card at {root}/docs/runbooks/start-here.md",
+            f"gideon --help, and the start-here card at {root / START_HERE_CARD}",
         )
         self.assertIn("runs as root", screen)
         self.assertIn("at most once a sitting", collapsed(screen))
 
+    def test_bare_invocation_with_both_sides_terminal_opens_the_menu(self) -> None:
+        stdin = io.StringIO("1\nb\nq\n")
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch("sys.stdin", stdin),
+            patch.object(stdin, "isatty", return_value=True),
+            patch.object(out, "isatty", return_value=True),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = main([])
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertIn("  1. gideon status\n  2. gideon logs <service>\n", out.getvalue())
+        self.assertIn("Enter to run", out.getvalue())
+        self.assertEqual(stdin.read(), "")
+
     def test_start_screen_names_the_card_under_a_given_tree(self) -> None:
-        screen = start_screen(Path("/tmp/fictitious-tree"))
+        root = Path("/tmp/fictitious-tree")
+        screen = start_screen(root)
         self.assertIn(
-            "  gideon --help, and the start-here card at "
-            "/tmp/fictitious-tree/docs/runbooks/start-here.md",
+            f"  gideon --help, and the start-here card at {root / START_HERE_CARD}",
             screen.splitlines(),
         )
 
     def test_situation_commands_parse_and_are_not_stubs(self) -> None:
         stub_paths = {" ".join(argv[:2]) for argv, _ in STUBS}
         for situation in SITUATIONS:
-            for path, _hint in situation.entries:
-                with self.subTest(path=path):
-                    self.assertNotIn(path, stub_paths)
+            for entry in situation.entries:
+                with self.subTest(path=entry.path):
+                    self.assertNotIn(entry.path, stub_paths)
                     out = io.StringIO()
                     with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
-                        main([*path.split(), "--help"])
+                        main([*entry.path.split(), "--help"])
                     self.assertEqual(ctx.exception.code, 0)
 
 

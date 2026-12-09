@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
-from gideon.host import backupset, grafana, nogpu, owui, report, site
+from gideon.host import backupset, grafana, nogpu, owui, report, site, tree
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.report import Problem, one_line, refusal
 from gideon.host.sysio import Host, PathLike, RealHost
@@ -117,11 +117,7 @@ def run_status(
         return 2
     config = loaded_site.config
     rendered = Path(rendered_dir)
-    checkout = (
-        Path(__file__).parents[2]
-        if checkout_root is None
-        else Path(checkout_root)
-    )
+    checkout = tree.tree_root() if checkout_root is None else Path(checkout_root)
     current = datetime.now(UTC) if now is None else now
 
     _print_line(_HEADERS[0])

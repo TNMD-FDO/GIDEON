@@ -1,7 +1,8 @@
 """The one product CLI: ``python3 -m gideon <command>``.
 
-A bare invocation prints the start screen and exits 0. A command is a stub
-until its behaviour lands: its help names where it lands, and it prints
+A bare invocation opens the command menu with terminal input and output.
+Otherwise it prints the start screen and exits 0. A command is a stub until
+its behaviour lands: its help names where it lands, and it prints
 "not implemented" with the same text and exits non-zero. A group holding only
 stubs carries their landing in the top-level help.
 ``preflight.sh``, ``install.sh``, and ``upgrade.sh`` at the repo root are thin
@@ -18,67 +19,20 @@ import argparse
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from pathlib import Path
+from functools import partial
 from typing import Final, Literal
 
 import gideon
 from gideon.host import cli as host_cli
-from gideon.host import report
+from gideon.host import menu, report, startscreen
 from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.index.generations import COLLECTIONS
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK, STACKS
 from gideon.host.render.drill import DRILL_STACK
-from gideon.host.render.grafana import START_HERE_CARD
 
-_EVERYTHING_ELSE: Final = "Everything else\n  gideon --help, and the start-here card at "
-_ROOT_LINE: Final = (
-    "Every command runs as root: sudo asks for the password at most once a sitting,\n"
-    "how often being the office's policy."
-)
 # The eval run's named baselines, held equal to the evaluation registry by the CLI
 # surface test, so the parser stays free of evaluation imports.
 BASELINE_CHOICES: Final = ("off", "plan-off", "plan-on")
-
-
-@dataclass(frozen=True, slots=True)
-class Situation:
-    """A start-screen heading and the ``(command path, argument hint)`` pairs under it."""
-
-    heading: str
-    entries: tuple[tuple[str, str], ...]
-
-
-SITUATIONS: Final = (
-    Situation("An alert email arrived, or something looks wrong", (("status", ""),)),
-    Situation(
-        "A decision is waiting on a person",
-        (("proposals", ""), ("eval candidates", "--out <dir>")),
-    ),
-    Situation(
-        "The site file, a certificate, or the mail relay changed",
-        (("apply", ""), ("tls reload", ""), ("alerts test", "")),
-    ),
-    Situation(
-        "Backups, and going back in time",
-        (("backup run", ""), ("backup push", ""), ("backup drill", ""), ("restore", "--from staging|target")),
-    ),
-    Situation("Upgrade day", (("upgrade", "<tag>"), ("upgrade", "--rollback"))),
-    Situation("After an engine or driver change", (("engine verify", ""),)),
-    Situation("Someone joined or left", (("users reconcile", "--now"),)),
-)
-
-
-def start_screen(tree_root: Path | None = None) -> str:
-    """What a bare ``gideon`` prints: the situations, the everything-else line, the root line."""
-    root = Path(__file__).parents[1] if tree_root is None else tree_root
-    blocks = [
-        "\n".join([situation.heading, *(f"  gideon {path} {hint}".rstrip() for path, hint in situation.entries)])
-        for situation in SITUATIONS
-    ]
-    everything_else = f"{_EVERYTHING_ELSE}{root / START_HERE_CARD}"
-    return "\n\n".join(["Where to start:", "\n".join([*blocks, everything_else]), _ROOT_LINE])
-
 
 _LANDING: Final = {
     "host gpu": "the escape hatch, pulled only on eval evidence of reranker latency during bulk embedding",
@@ -86,8 +40,10 @@ _LANDING: Final = {
 }
 
 
-def _start(_args: argparse.Namespace) -> int:
-    print(start_screen())
+def _start(_args: argparse.Namespace, *, parser: argparse.ArgumentParser) -> int:
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        return menu.run_menu(parser)
+    print(startscreen.start_screen())
     return 0
 
 
@@ -203,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="gideon",
         description="GIDEON product CLI. Run gideon alone to see where to start.",
     )
-    parser.set_defaults(handler=_start, command_path="")
+    parser.set_defaults(handler=partial(_start, parser=parser), command_path="")
     parser.add_argument(
         "--version", action="version", version=f"gideon {gideon.__version__}"
     )

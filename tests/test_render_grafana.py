@@ -72,7 +72,6 @@ from gideon.host.render.grafana import (
     PUBLIC_REPOSITORY_URL,
     RERANK_TIMEOUTS_WINDOW_MINUTES,
     SEARCH_UNAVAILABLE_WINDOW_MINUTES,
-    START_HERE_CARD,
     START_HERE_TITLE,
     TURN_FAILED_OUTCOME,
     TURN_NO_LIVE_GENERATION_STATE,
@@ -106,6 +105,7 @@ from gideon.host.render.systemd import NIGHTLY_SUITES, ArchivePushServiceArtifac
 from gideon.host.render.worker import WORKER_JOB_NAME
 from gideon.host.site import load_site
 from gideon.host.steps.command import INSTALL_HOME
+from gideon.host.tree import START_HERE_CARD
 from gideon.improvement import tally
 from gideon.status import attention
 from gideon.turn import caller, denial, measures, turnaudit

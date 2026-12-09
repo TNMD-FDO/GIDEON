@@ -14,7 +14,7 @@
     .item { margin-bottom: 1.25rem; padding: clamp(1rem, 3vw, 1.75rem); background: #fff; border: 1px solid #c8d0d8; border-radius: .5rem; }
     .text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 1.25rem; }
     .reference, .comparison { padding: 1rem; margin-bottom: 1.25rem; background: #edf2f7; border-radius: .25rem; }
-    .reference .text, .passage .text, .comparison .text { margin-bottom: 0; }
+    .passage .text, .comparison .text { margin-bottom: 0; }
     .passage { margin-bottom: 1.25rem; padding-left: 1rem; border-left: .2rem solid #71869c; }
     fieldset { min-width: 0; padding: .5rem 0 0; border: 0; }
     legend { font-weight: 700; }
@@ -22,206 +22,455 @@
     input { accent-color: #264d72; }
     .comparison { margin: 1rem 0 0; }
     .comparison p { margin: 0 0 .5rem; }
-    button { font: inherit; font-weight: 700; padding: .55rem 1rem; border: 1px solid #264d72; border-radius: .3rem; background: #264d72; color: white; }
+    button { font: inherit; font-weight: 700; padding: .55rem 1rem; border: 1px solid #264d72; border-radius: .3rem; background: #264d72; color: white; margin-bottom: .5rem; }
     button:enabled { cursor: pointer; }
     button:disabled { background: #e0e5eb; color: #47576a; border-color: #bcc7d1; }
     :focus-visible { outline: 3px solid #286793; outline-offset: 3px; }
-    pre { overflow-x: auto; }
   </style>
 </head>
 <body>
   <header>
     <h1>$TITLE</h1>
-    <p>Grade each answer against its reference. Finish freezes your grades and downloads them; once you confirm the file is saved, the judge’s reading appears.</p>
+    <p>Check each reference you can see before grading the answer. For an item with its reference hidden, grade from the question and the passages.</p>
+    <p>Freeze your grades, then check the references that were hidden. Save the frozen grades file and confirm that you saved it to see the judge’s readings. Give a reason wherever your grade disagrees with the judge’s. Return the completed grades file, <strong>panel-grades.txt</strong>.</p>
     <p>$GUIDANCE</p>
+    <noscript><p>This packet needs scripts enabled to grade and download the completed file.</p></noscript>
   </header>
   <main>
     $ITEMS
   </main>
   <footer>
-    <p id="progress" aria-live="polite">Graded 0 of $ITEM_COUNT</p>
-    <button id="finish" type="button" disabled>Finish</button>
-    <button id="download-again" type="button" hidden>Download the grades file again</button>
-    <button id="reveal" type="button" hidden>I have saved the grades file: show the judge’s reading</button>
-    <p id="finish-status" role="status"></p>
-    <noscript>
-      <p>Type one line per item and return the completed file as <code>panel-grades.txt</code>.</p>
-      <pre>panel: $READER $PREFIX &lt;YYYY-MM-DD&gt;
-&lt;ordinal&gt; &lt;grade from 0 to 3&gt;</pre>
-    </noscript>
+    <p id="progress" aria-live="polite">Graded 0 of $ITEM_COUNT.</p>
+    <button id="freeze" data-action type="button" disabled>Freeze grades</button>
+    <button id="finish" data-action type="button" hidden disabled>Save frozen grades file</button>
+    <button id="download-frozen-again" data-action type="button" hidden disabled>Download the frozen grades file again</button>
+    <button id="reveal" data-action type="button" hidden disabled>I saved the frozen file. Show the judge’s readings.</button>
+    <button id="finish-codes" data-action type="button" hidden disabled>Download the completed grades file</button>
+    <button id="download-completed-again" data-action type="button" hidden disabled>Download the completed grades file again</button>
+    <p id="download-status" role="status"></p>
   </footer>
+  <template id="gold-passage">$GOLD_TEMPLATE</template>
+  <template id="no-gold">$NO_GOLD</template>
+  <template id="reason-choices">
+    <fieldset data-input="codes" disabled>
+      <legend>Why did the grades disagree?</legend>
+      $CODE_CHOICES
+    </fieldset>
+  </template>
   <script type="application/json" id="judge-readings">$JUDGE_JSON</script>
+  <script type="application/json" id="blind-references">$BLIND_JSON</script>
   <script>
     (() => {
       "use strict";
       const storageKey = "synthesis-panel-$DIGEST";
-      const items = Array.from(document.querySelectorAll(".item"));
-      const fields = items.map(item => item.querySelector("fieldset"));
-      const finish = document.getElementById("finish");
+      const [shownArm, blindArm] = $ARMS_JSON;
+      const checkWords = $CHECKS_JSON;
+      const reasonCodes = $CODES_JSON;
+      const rightFloor = $RIGHT_FLOOR;
+      const main = document.querySelector("main");
+      const items = Array.from(main.querySelectorAll(".item"));
+      const blindItems = items.filter(item => item.dataset.arm === blindArm);
+      const buttons = Array.from(document.querySelectorAll("[data-action]"));
       const progress = document.getElementById("progress");
-      const status = document.getElementById("finish-status");
-      const downloadAgain = document.getElementById("download-again");
-      const confirmSaved = document.getElementById("reveal");
-      let grades = Array(items.length).fill(null);
-      let savedDate = null;
-      let revealed = false;
+      const status = document.getElementById("download-status");
+
+      const phases = {
+        "grading": {
+          actions: ["freeze"], grade: true, checkArm: shownArm,
+          progress: () => "Graded " + state.grades.filter(isGrade).length + " of " + items.length + ".",
+        },
+        "blind-checks": {
+          actions: ["finish"], showBlind: true, checkArm: blindArm,
+          progress: () => "Check the references that were hidden, then save the frozen file.",
+        },
+        "save": {
+          actions: ["download-frozen-again", "reveal"], showBlind: true, dated: true,
+          progress: () => "Save the frozen grades file, then confirm to see the judge’s readings.",
+        },
+        "reveal-and-codes": {
+          actions: ["download-frozen-again", "finish-codes"], showBlind: true, showJudge: true, dated: true, code: true,
+          progress: () => "Choose a reason for each disagreement, then download the completed file.",
+        },
+        "complete": {
+          actions: ["download-frozen-again", "download-completed-again"], showBlind: true, showJudge: true, dated: true,
+          progress: () => "Return the completed grades file, panel-grades.txt.",
+        },
+      };
+      const phaseOrder = Object.keys(phases);
+      let state = {
+        phase: phaseOrder[0],
+        grades: Array(items.length).fill(null),
+        checks: Array(items.length).fill(null),
+        codes: Array(items.length).fill(null),
+        date: null,
+        revision: 0,
+      };
+      let comparisons = null;
+      let blindReferencesPlaced = false;
+      let comparisonsPlaced = false;
+
+      function indexOfItem(item) {
+        return Number(item.dataset.ordinal) - 1;
+      }
 
       function isGrade(value) {
         return Number.isInteger(value) && value >= 0 && value <= 3;
       }
 
+      function isDate(value) {
+        if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$$/.test(value) || value.startsWith("0000")) {
+          return false;
+        }
+        const date = new Date(value + "T00:00:00Z");
+        return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
+      }
+
+      function readComparisons(grades) {
+        const readings = JSON.parse(document.getElementById("judge-readings").textContent);
+        return readings.map((reading, index) => ({
+          reading,
+          disagrees: (grades[index] >= rightFloor) !== (reading.grade >= rightFloor),
+        }));
+      }
+
       function restore() {
         try {
           const saved = JSON.parse(window.localStorage.getItem(storageKey));
-          if (!saved || !Array.isArray(saved.grades) || saved.grades.length !== items.length ||
-              !saved.grades.every(grade => grade === null || isGrade(grade))) {
+          if (!saved || !Number.isInteger(saved.revision) || saved.revision < 0) {
             return;
           }
-          grades = saved.grades;
-          if (grades.every(isGrade) && typeof saved.date === "string" && /^\d{4}-\d{2}-\d{2}$$/.test(saved.date)) {
-            savedDate = saved.date;
-            revealed = saved.revealed === true;
+          // A saved state this page refuses is still the revision its next write replaces.
+          state.revision = saved.revision;
+          if (typeof saved.phase !== "string" || !Object.hasOwn(phases, saved.phase)) {
+            return;
           }
+          const {phase: name, grades, checks, codes, date, revision} = saved;
+          const phase = phases[name];
+          const validArray = (values, valid) => Array.isArray(values) && values.length === items.length &&
+            values.every(value => value === null || valid(value));
+          if (!validArray(grades, isGrade) || !validArray(checks, check => checkWords.includes(check)) ||
+              !validArray(codes, code => reasonCodes.includes(code)) || (phase.dated ? !isDate(date) : date !== null)) {
+            return;
+          }
+          if ((!phase.grade && !grades.every(isGrade)) || (phase.checkArm === blindArm && !blindItems.length) ||
+              items.some((item, index) => {
+                const blind = item.dataset.arm === blindArm;
+                const check = checks[index];
+                if (blind) {
+                  return phase.grade ? check !== null : phase.dated && check === null;
+                }
+                return check === null && (!phase.grade || grades[index] !== null);
+              })) {
+            return;
+          }
+          if (phase.showJudge) {
+            const restored = readComparisons(grades);
+            if ((phase.code && !restored.some(result => result.disagrees)) ||
+                restored.some((result, index) => result.disagrees ? !phase.code && codes[index] === null : codes[index] !== null)) {
+              return;
+            }
+            comparisons = restored;
+          } else if (codes.some(code => code !== null)) {
+            return;
+          }
+          state = {phase: name, grades, checks, codes, date, revision};
         } catch (error) {
-          // The grading page also works when storage is unavailable.
+          // The current page can hold grades even when local storage is unavailable.
         }
       }
 
+      // The revision moves only with a write the browser kept, so a failed write never makes this
+      // tab read its own earlier save as another tab's.
       function remember() {
+        const next = {...state, revision: state.revision + 1};
         try {
-          window.localStorage.setItem(storageKey, JSON.stringify({grades, date: savedDate, revealed}));
+          window.localStorage.setItem(storageKey, JSON.stringify(next));
         } catch (error) {
-          // The current page still holds the grades.
+          return false;
         }
+        state.revision = next.revision;
+        return true;
+      }
+
+      function savedExists() {
+        try {
+          return window.localStorage.getItem(storageKey) !== null;
+        } catch (error) {
+          return false;
+        }
+      }
+
+      // Another tab of this packet may have saved since this one read; its state wins, so a stale
+      // tab reloads instead of writing an earlier phase over a later one.
+      function stale() {
+        try {
+          const saved = JSON.parse(window.localStorage.getItem(storageKey));
+          return Number.isInteger(saved?.revision) && saved.revision !== state.revision;
+        } catch (error) {
+          return false;
+        }
+      }
+
+      function placeBlindReferences() {
+        const references = JSON.parse(document.getElementById("blind-references").textContent);
+        for (const item of blindItems) {
+          const {reference, gold_passage: passage} = references[item.dataset.ordinal];
+          item.querySelector("[data-blind-text]").textContent = reference;
+          const basis = document.getElementById(passage === null ? "no-gold" : "gold-passage").content.cloneNode(true);
+          if (passage !== null) {
+            basis.querySelector("[data-gold-caption]").textContent = passage.caption;
+            basis.querySelector("[data-gold-text]").textContent = passage.text;
+          }
+          item.querySelector("[data-blind-basis]").append(basis);
+        }
+      }
+
+      function placeComparisons() {
+        items.forEach((item, index) => {
+          const {reading, disagrees} = comparisons[index];
+          const comparison = item.querySelector(".comparison");
+          comparison.querySelector("[data-scores]").textContent =
+            "Your grade: " + state.grades[index] + " · Judge’s grade: " + reading.grade;
+          comparison.querySelector("[data-modes]").textContent =
+            "Judge’s failure modes: " + (reading.failure_modes.join(", ") || "None");
+          comparison.querySelector("[data-reason-text]").textContent = "Judge’s reason: " + reading.reason;
+          if (disagrees) {
+            const choices = document.getElementById("reason-choices").content.cloneNode(true);
+            choices.querySelectorAll("input").forEach(input => { input.name = "reason-code-" + item.dataset.ordinal; });
+            comparison.append(choices);
+          }
+        });
       }
 
       function refresh() {
-        const count = grades.filter(isGrade).length;
-        progress.textContent = "Graded " + count + " of " + items.length;
-        finish.disabled = savedDate !== null || count !== items.length;
-        downloadAgain.hidden = savedDate === null;
-        confirmSaved.hidden = savedDate === null || revealed;
-        fields.forEach((field, index) => {
-          field.disabled = savedDate !== null;
-          field.querySelectorAll("input").forEach(input => {
-            input.checked = Number(input.value) === grades[index];
-          });
+        const phase = phases[state.phase];
+        if (phase.showBlind && !blindReferencesPlaced) {
+          placeBlindReferences();
+          blindReferencesPlaced = true;
+        }
+        if (phase.showJudge && !comparisonsPlaced) {
+          placeComparisons();
+          comparisonsPlaced = true;
+        }
+
+        const ready = {
+          "freeze": state.grades.every(isGrade),
+          "finish": state.checks.every(check => checkWords.includes(check)),
+          "finish-codes": comparisons?.every((result, index) => !result.disagrees || state.codes[index] !== null),
+        };
+        for (const button of buttons) {
+          button.hidden = !phase.actions.includes(button.id);
+          button.disabled = button.hidden || ready[button.id] === false;
+        }
+        items.forEach((item, index) => {
+          const blind = item.dataset.arm === blindArm;
+          if (blind) {
+            item.querySelector("[data-blind-reference]").hidden = !phase.showBlind;
+            item.querySelector("[data-blind-instructions]").hidden = !!phase.showBlind;
+          }
+          item.querySelector(".comparison").hidden = !phase.showJudge;
+          const editable = {
+            grades: phase.grade && (blind || state.checks[index] !== null),
+            checks: phase.checkArm === item.dataset.arm,
+            codes: phase.code,
+          };
+          for (const field of item.querySelectorAll("fieldset[data-input]")) {
+            const key = field.dataset.input;
+            field.disabled = !editable[key];
+            field.querySelectorAll("input").forEach(input => {
+              const value = key === "grades" ? Number(input.value) : input.value;
+              input.checked = state[key][index] === value;
+            });
+          }
         });
+        progress.textContent = phase.progress();
+      }
+
+      function commit() {
+        remember();
+        refresh();
+      }
+
+      // A phase moves forward only when the browser keeps it, or keeps nothing a reload could
+      // restore: an earlier save outliving a freeze would reopen the grades after the hidden
+      // references were shown.
+      function step(change) {
+        const before = {phase: state.phase, date: state.date};
+        change();
+        if (!remember() && savedExists()) {
+          Object.assign(state, before);
+          status.textContent = "This page could not save its progress in the browser, so it has not moved on. " +
+            "Free some browser storage, then try again.";
+          refresh();
+          return false;
+        }
+        status.textContent = "";
+        refresh();
+        return true;
+      }
+
+      function advance() {
+        state.phase = phaseOrder[phaseOrder.indexOf(state.phase) + 1];
       }
 
       function localDate() {
         const now = new Date();
-        const pad = value => String(value).padStart(2, "0");
-        return now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate());
+        const pad = (value, digits = 2) => String(value).padStart(digits, "0");
+        return pad(now.getFullYear(), 4) + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate());
       }
 
-      function download(date) {
-        const header = "panel: $READER $PREFIX " + date;
-        const lines = [header, ...grades.map((grade, index) => (index + 1) + " " + grade)];
-        const blob = new Blob([lines.join("\n") + "\n"], {type: "text/plain;charset=utf-8"});
-        const link = document.createElement("a");
-        link.href = URL.createObjectURL(blob);
-        link.download = "panel-grades.txt";
+      function offerDownload(completed) {
+        const name = completed ? "panel-grades.txt" : "panel-grades-frozen.txt";
         try {
-          link.click();
-        } finally {
-          window.setTimeout(() => URL.revokeObjectURL(link.href), 0);
+          const header = "panel: $READER $PREFIX " + state.date;
+          const lines = [header, ...state.grades.map((grade, index) => {
+            const code = completed ? state.codes[index] ?? "-" : "-";
+            return [items[index].dataset.ordinal, grade, state.checks[index], code].join(" ");
+          })];
+          const blob = new Blob([lines.join("\n") + "\n"], {type: "text/plain;charset=utf-8"});
+          const link = document.createElement("a");
+          const url = URL.createObjectURL(blob);
+          link.href = url;
+          link.download = name;
+          try {
+            link.click();
+          } finally {
+            window.setTimeout(() => URL.revokeObjectURL(url), 0);
+          }
+          status.textContent = "Download requested for " + name + ".";
+        } catch (error) {
+          status.textContent = "Could not download " + name + ". Use its download-again button.";
+        }
+      }
+
+      function saveFrozen(phases = 1) {
+        const saved = step(() => {
+          for (let count = 0; count < phases; count += 1) {
+            advance();
+          }
+          state.date = localDate();
+        });
+        if (saved) {
+          offerDownload(false);
+        }
+      }
+
+      function complete() {
+        if (step(advance)) {
+          offerDownload(true);
         }
       }
 
       function reveal() {
-        const readings = JSON.parse(document.getElementById("judge-readings").textContent);
-        items.forEach((item, index) => {
-          const reading = readings[index];
-          const comparison = document.createElement("aside");
-          comparison.className = "comparison";
-          const scores = document.createElement("p");
-          scores.textContent = "Your grade: " + grades[index] + " · Judge’s grade: " + reading.grade;
-          const modes = document.createElement("p");
-          modes.textContent = "Judge’s failure modes: " + (reading.failure_modes.join(", ") || "None");
-          const reason = document.createElement("p");
-          reason.className = "text";
-          reason.textContent = "Judge’s reason: " + reading.reason;
-          comparison.append(scores, modes, reason);
-          item.append(comparison);
-        });
-        status.textContent = "Grades frozen. Return the grades file from your downloads.";
-      }
-
-      function offerDownload() {
-        try {
-          download(savedDate);
-          status.textContent = "Grades frozen. Save the grades file, then confirm to see the judge’s reading.";
-        } catch (error) {
-          status.textContent = "Could not download the grades. Use Download the grades file again.";
-        }
-      }
-
-      fields.forEach((field, index) => {
-        field.addEventListener("change", event => {
-          if (savedDate === null && event.target.checked) {
-            grades[index] = Number(event.target.value);
-            remember();
-            refresh();
+        comparisons = readComparisons(state.grades);
+        const disagreeing = comparisons.some(result => result.disagrees);
+        const saved = step(() => {
+          advance();
+          if (!disagreeing) {
+            advance();
           }
         });
+        if (saved && !disagreeing) {
+          offerDownload(true);
+        }
+      }
+
+      const actions = {
+        "freeze": () => {
+          if (blindItems.length) {
+            step(advance);
+          } else {
+            saveFrozen(2);
+          }
+        },
+        "finish": saveFrozen,
+        "download-frozen-again": () => offerDownload(false),
+        "reveal": reveal,
+        "finish-codes": complete,
+        "download-completed-again": () => offerDownload(true),
+      };
+      for (const button of buttons) {
+        button.addEventListener("click", () => {
+          if (stale()) {
+            window.location.reload();
+          } else if (!button.disabled) {
+            actions[button.id]();
+          }
+        });
+      }
+      window.addEventListener("storage", event => {
+        if (event.key === storageKey) {
+          window.location.reload();
+        }
       });
-      finish.addEventListener("click", () => {
-        if (finish.disabled) {
+      main.addEventListener("change", event => {
+        if (stale()) {
+          window.location.reload();
           return;
         }
-        // The grades freeze here and stay blind until the reader confirms the file is saved,
-        // since a page cannot tell a saved download from a cancelled one.
-        savedDate = localDate();
-        remember();
-        refresh();
-        offerDownload();
-      });
-      downloadAgain.addEventListener("click", () => {
-        if (savedDate !== null) {
-          offerDownload();
-        }
-      });
-      confirmSaved.addEventListener("click", () => {
-        if (savedDate === null || revealed) {
+        const input = event.target;
+        const field = input.closest("fieldset[data-input]");
+        if (!field || field.disabled || !input.checked) {
           return;
         }
-        revealed = true;
-        remember();
-        refresh();
-        reveal();
+        const key = field.dataset.input;
+        const index = indexOfItem(field.closest(".item"));
+        state[key][index] = key === "grades" ? Number(input.value) : input.value;
+        commit();
       });
 
       restore();
       refresh();
-      if (revealed) {
-        reveal();
-      } else if (savedDate !== null) {
-        status.textContent = "Grades frozen. Download the grades file again if it was not saved, then confirm.";
-      }
     })();
   </script>
 </body>
 </html>
 
-<!-- row:item -->
-<section class="item">
+<!-- row:shown_item -->
+<section class="item" data-ordinal="$ORDINAL" data-arm="$ARM">
   <h2>Item $ORDINAL</h2>
   <h3>Question</h3>
   <p class="text">$QUESTION</p>
   <div class="reference">
     <h3>Reference answer</h3>
     <p class="text">$REFERENCE</p>
+    $BASIS
+    $CHECK
   </div>
-  <h3>Answer</h3>
-  <p class="text">$ANSWER</p>
-  $PASSAGES
-  <fieldset>
-    <legend>Your grade</legend>
-    $GRADES
-  </fieldset>
+  $CONTENT
 </section>
-<!-- end-row:item -->
+<!-- end-row:shown_item -->
+
+<!-- row:blind_item -->
+<section class="item" data-ordinal="$ORDINAL" data-arm="$ARM">
+  <h2>Item $ORDINAL</h2>
+  <h3>Question</h3>
+  <p class="text">$QUESTION</p>
+  <p data-blind-instructions>No reference is shown for this item. Apply the same tests, with your own reading of the question and the passages below in the reference’s place. The reference appears after you freeze the grades.</p>
+  <div class="reference" data-blind-reference hidden>
+    <h3>Reference answer</h3>
+    <p class="text" data-blind-text></p>
+    <div data-blind-basis></div>
+    $CHECK
+  </div>
+  $CONTENT
+</section>
+<!-- end-row:blind_item -->
+
+<!-- row:item_content -->
+<h3>Answer</h3>
+<p class="text">$ANSWER</p>
+$PASSAGES
+<fieldset data-input="grades" disabled>
+  <legend>Your grade</legend>
+  $GRADES
+</fieldset>
+<aside class="comparison" hidden>
+  <p data-scores></p>
+  <p data-modes></p>
+  <p class="text" data-reason-text></p>
+</aside>
+<!-- end-row:item_content -->
 
 <!-- row:passage -->
 <section class="passage">
@@ -230,6 +479,30 @@
 </section>
 <!-- end-row:passage -->
 
+<!-- row:gold_passage -->
+<section class="passage">
+  <h3>Gold passage</h3>
+  <p data-gold-caption>$CAPTION</p>
+  <p class="text" data-gold-text>$TEXT</p>
+</section>
+<!-- end-row:gold_passage -->
+
+<!-- row:no_gold -->
+<p>No gold passage is available. Check the reference against the answer’s evidence passages.</p>
+<!-- end-row:no_gold -->
+
+<!-- row:check -->
+<fieldset data-input="checks" disabled>
+  <legend>Reference check</legend>
+  <label><input type="radio" name="check-$ORDINAL" value="$HOLDS"><span>The reference holds.</span></label>
+  <label><input type="radio" name="check-$ORDINAL" value="$WRONG"><span>The reference is wrong or incomplete.</span></label>
+</fieldset>
+<!-- end-row:check -->
+
 <!-- row:grade -->
 <label><input type="radio" name="grade-$ORDINAL" value="$GRADE"><span><strong>$GRADE</strong> $WORDS</span></label>
 <!-- end-row:grade -->
+
+<!-- row:code -->
+<label><input type="radio" value="$CODE"><span><strong>$CODE</strong> · $WORDS</span></label>
+<!-- end-row:code -->

@@ -13,11 +13,13 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from gideon.cli import SITUATIONS, build_parser, start_screen
+from gideon.cli import build_parser
+from gideon.host.startscreen import SITUATIONS, start_screen
+from gideon.host.tree import START_HERE_CARD
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parent.parent
-CARD = Path("docs/runbooks/start-here.md")
+CARD = Path(START_HERE_CARD)
 README = Path("README.md")
 OBSERVABILITY = CARD.with_name("observability.md")
 WORD_CAP = 800
@@ -199,8 +201,46 @@ def rule_start_screen(root: Path) -> list[Finding]:
         parsed, _error = _parse(parser, args)
         if parsed is not None and getattr(parsed, "command_path", None) and not getattr(parsed, "landing", None):
             paths.add(parsed.command_path)
-    expected = {path for situation in SITUATIONS for path, _hint in situation.entries}
+    expected = {entry.path for situation in SITUATIONS for entry in situation.entries}
     return [Finding(CARD, 1, f"start-screen command {path} is absent") for path in sorted(expected - paths)]
+
+
+def rule_guard_runbooks(root: Path) -> list[Finding]:
+    """Hold each guard's runbook and section to a card item for its command."""
+
+    source = _card_text(root)
+    if source is None:
+        return [Finding(CARD, 1, "card is missing or unreadable")]
+    lines = source.splitlines()
+    parser = build_parser()
+    items: dict[tuple[str, bool], list[int]] = {}
+    for number, _snippet, args in _commands(source):
+        if not lines[number - 1].startswith("- "):
+            continue
+        parsed, _error = _parse(parser, args)
+        if parsed is None:
+            continue
+        rollback = getattr(parsed, "rollback", False)
+        if parsed.command_path == "upgrade" and not rollback and parsed.tag is None:
+            continue
+        items.setdefault((parsed.command_path, rollback), []).append(number)
+
+    findings: list[Finding] = []
+    for situation in SITUATIONS:
+        for entry in situation.entries:
+            guard = entry.guard
+            if guard is None:
+                continue
+            matching = items.get((entry.path, "--rollback" in entry.fixed_args), [])
+            references = {
+                f"{CARD.parent / match['name']} §{match['section']}"
+                for number in matching
+                for match in _REFERENCE.finditer(lines[number - 1])
+            }
+            if guard.runbook not in references:
+                line = matching[0] if matching else 1
+                findings.append(Finding(CARD, line, f"{guard.word} guard requires {guard.runbook} on its card item"))
+    return findings
 
 
 def rule_size(root: Path) -> list[Finding]:
@@ -239,9 +279,10 @@ def rule_links(root: Path) -> list[Finding]:
     if CARD.as_posix() not in readme:
         findings.append(Finding(README, 1, "README does not name the card"))
     if root == ROOT and CARD.as_posix() not in start_screen():
-        cli_source = (root / "gideon/cli.py").read_text(encoding="utf-8")
-        line = next((number for number, text in enumerate(cli_source.splitlines(), 1) if "_EVERYTHING_ELSE" in text), 1)
-        findings.append(Finding(Path("gideon/cli.py"), line, "start screen does not name the card"))
+        screen_path = Path("gideon/host/startscreen.py")
+        source = (root / screen_path).read_text(encoding="utf-8")
+        line = next((number for number, text in enumerate(source.splitlines(), 1) if "_EVERYTHING_ELSE" in text), 1)
+        findings.append(Finding(screen_path, line, "start screen does not name the card"))
     return findings
 
 
@@ -392,9 +433,9 @@ def _seed(root: Path) -> None:
         encoding="utf-8",
     )
     examples = [
-        f"gideon {path} {hint}".strip()
+        f"gideon {entry.path} {entry.hint}".strip()
         for situation in SITUATIONS
-        for path, hint in situation.entries
+        for entry in situation.entries
     ]
     examples = [
         example.replace("staging|target", "staging").replace("<tag>", "v9.9.9").replace("<dir>", "/root/example-packet")
@@ -425,6 +466,7 @@ class CommittedTree(unittest.TestCase):
             *rule_commands(ROOT),
             *rule_pointers(ROOT),
             *rule_start_screen(ROOT),
+            *rule_guard_runbooks(ROOT),
             *rule_size(ROOT),
             *rule_root_line(ROOT),
             *rule_links(ROOT),
@@ -540,6 +582,44 @@ class SeededTrees(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0].line, 1)
         self.assertIn("status is absent", findings[0].problem)
+
+    def test_guard_runbooks_name_the_item_with_a_wrong_file_or_swapped_section(self) -> None:
+        references = {
+            entry.guard.word: entry.guard.runbook
+            for situation in SITUATIONS
+            for entry in situation.entries
+            if entry.guard is not None
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            card = root / CARD
+            source = (
+                "# Fictitious maintenance card\n\n## 1. Example work\n\n"
+                f"- Run `gideon restore --from staging`. {references['restore']}\n"
+                f"- Run `gideon upgrade <tag>`. {references['upgrade']}\n"
+                f"- Run `gideon upgrade --rollback`. {references['rollback']}\n"
+            )
+            card.write_text(source, encoding="utf-8")
+            self.assertEqual(rule_guard_runbooks(root), [])
+            restore_line = _line_of(root, "`gideon restore --from staging`")
+            upgrade_line = _line_of(root, "`gideon upgrade <tag>`")
+            rollback_line = _line_of(root, "`gideon upgrade --rollback`")
+
+            wrong_file = source.replace(references["restore"].split(" §")[0], "docs/runbooks/fictitious.md")
+            card.write_text(wrong_file, encoding="utf-8")
+            self.assertEqual(rule_guard_runbooks(root), [
+                Finding(CARD, restore_line, f"restore guard requires {references['restore']} on its card item"),
+            ])
+
+            swapped = source.splitlines(keepends=True)
+            swapped[upgrade_line - 1] = swapped[upgrade_line - 1].replace(references["upgrade"], references["rollback"])
+            swapped[rollback_line - 1] = swapped[rollback_line - 1].replace(references["rollback"], references["upgrade"])
+            card.write_text("".join(swapped), encoding="utf-8")
+            self.assertEqual(rule_guard_runbooks(root), [
+                Finding(CARD, upgrade_line, f"upgrade guard requires {references['upgrade']} on its card item"),
+                Finding(CARD, rollback_line, f"rollback guard requires {references['rollback']} on its card item"),
+            ])
 
     def test_size_cap_names_crossing_line(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -42,9 +42,14 @@ RANDOM: Final = "random"
 FAILURE_ENRICHED: Final = "failure-enriched"
 SITTING: Final = "sitting"
 REHEARSAL: Final = "rehearsal"
+ARMS: Final = ("shown", "blind")
+BASES: Final = ("gold", "evidence")
+WRONG_OR_INCOMPLETE: Final = "wrong-or-incomplete"
+REFERENCE_CHECKS: Final = ("holds", WRONG_OR_INCOMPLETE)
+REASON_CODES: Final = ("reference", "answer", "evidence", "rubric", "reader")
 
 _GRADINGS_SQL: Final = """WITH selected_run AS (
-    SELECT run_id, slice, stack, product_version, started_at, kept_lines, kept_sha256
+    SELECT run_id, slice, stack, product_version, started_at, set_digest, kept_lines, kept_sha256
     FROM public.eval_runs
     WHERE run_id IN (SELECT value::uuid FROM jsonb_array_elements_text(:'v_ids'::jsonb) AS ids(value))
     ORDER BY started_at DESC
@@ -52,7 +57,7 @@ _GRADINGS_SQL: Final = """WITH selected_run AS (
 )
 SELECT row_to_json(document) FROM (
     SELECT run.run_id, run.slice, run.stack, run.product_version, run.started_at,
-           run.kept_lines, run.kept_sha256,
+           run.set_digest, run.kept_lines, run.kept_sha256,
            COALESCE((
                SELECT json_agg(json_build_object(
                           'case_id', result.case_id,
@@ -72,7 +77,8 @@ _SITTING_SQL: Final = """SELECT row_to_json(document) FROM (
     SELECT sitting, kind, at, sat_on, packet_digest, run_id, run_started_at,
            product_version, stack, reader, judge_prompt,
            json_agg(json_build_object('ordinal', ordinal, 'case_id', case_id, 'repeat', repeat,
-                                     'part', part, 'reader_grade', reader_grade, 'judge_grade', judge_grade)
+                                     'part', part, 'reader_grade', reader_grade, 'judge_grade', judge_grade,
+                                     'arm', arm, 'reference_check', reference_check, 'reason_code', reason_code)
                     ORDER BY ordinal) AS grades
     FROM public.panel_grades
     WHERE packet_digest IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
@@ -82,12 +88,13 @@ _SITTING_SQL: Final = """SELECT row_to_json(document) FROM (
 
 _INSERT_SQL: Final = """INSERT INTO public.panel_grades (
     sitting, kind, sat_on, packet_digest, ordinal, run_id, run_started_at, product_version,
-    stack, case_id, repeat, part, reader, reader_grade, judge_grade, judge_prompt
+    stack, case_id, repeat, part, reader, reader_grade, judge_grade, judge_prompt,
+    arm, reference_check, reason_code
 ) VALUES (
     :'sitting'::uuid, :'kind', :'sat_on'::date, :'packet_digest', :'ordinal'::integer,
     :'run_id'::uuid, :'run_started_at'::timestamptz, :'product_version', :'stack',
     :'case_id', :'repeat'::integer, :'part', :'reader', :'reader_grade'::integer,
-    :'judge_grade'::integer, :'judge_prompt'
+    :'judge_grade'::integer, :'judge_prompt', :'arm', :'reference_check', NULLIF(:'reason_code', '')
 );"""
 
 
@@ -99,6 +106,9 @@ class PanelGrade:
     part: str
     reader_grade: int
     judge_grade: int
+    arm: str | None = None
+    reference_check: str | None = None
+    reason_code: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +123,19 @@ class PartFigures:
         """The disagreeing share of this part, undefined for an empty part."""
 
         return self.disagreements / self.items if self.items else None
+
+
+@dataclass(frozen=True, slots=True)
+class ArmFigures:
+    items: int
+    disagreements: int
+
+
+@dataclass(frozen=True, slots=True)
+class PartCheckFigures:
+    arms: dict[str, ArmFigures]
+    wrong_or_incomplete: tuple[str, ...]
+    reason_counts: dict[str, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +170,7 @@ class RunGradings:
     stack: str
     product_version: str
     started_at: datetime
+    set_digest: str
     kept_pin: KeptPin | None
     gradings: tuple[RunGrading, ...]
 
@@ -162,6 +186,32 @@ def part_figures(grades: Iterable[PanelGrade]) -> dict[str, PartFigures]:
         figures[grade.part] = PartFigures(
             counts.items + 1, counts.disagreements + disagrees,
             counts.differing + (distance != 0), counts.two_apart + (distance >= 2),
+        )
+    return figures
+
+
+def check_figures(grades: Iterable[PanelGrade]) -> dict[str, PartCheckFigures]:
+    """Count items and disagreements by arm, list distinct flagged case ids, and count codes per part.
+
+    Both parts include every arm and code even when their counts are zero.
+    Older grades with no check fields contribute to none of these figures.
+    Nothing reads these figures.
+    """
+
+    by_part: dict[str, list[PanelGrade]] = {RANDOM: [], FAILURE_ENRICHED: []}
+    for grade in grades:
+        by_part[grade.part].append(grade)
+
+    figures: dict[str, PartCheckFigures] = {}
+    for part, items in by_part.items():
+        arms = {}
+        for arm in ARMS:
+            counts = part_figures(grade for grade in items if grade.arm == arm)[part]
+            arms[arm] = ArmFigures(counts.items, counts.disagreements)
+        figures[part] = PartCheckFigures(
+            arms,
+            tuple(sorted({grade.case_id for grade in items if grade.reference_check == WRONG_OR_INCOMPLETE})),
+            {code: sum(grade.reason_code == code for grade in items) for code in REASON_CODES},
         )
     return figures
 
@@ -255,15 +305,16 @@ def _run_grading(row: object) -> RunGrading | None:
 
 def _run_gradings(row: dict[str, object]) -> tuple[str, RunGradings] | None:
     if row.keys() != {
-        "run_id", "slice", "stack", "product_version", "started_at", "kept_lines", "kept_sha256", "gradings",
+        "run_id", "slice", "stack", "product_version", "started_at", "set_digest", "kept_lines", "kept_sha256", "gradings",
     }:
         return None
     run_id, slice_name, run_stack, version = row["run_id"], row["slice"], row["stack"], row["product_version"]
     started_at, raw_gradings = _timestamp(row["started_at"]), row["gradings"]
+    set_digest = row["set_digest"]
     if (
         not _text(run_id) or (slice_name is not None and not _text(slice_name))
         or not isinstance(run_stack, str) or run_stack not in (PRODUCTION_STACK, CI_STACK)
-        or not _text(version) or started_at is None or not isinstance(raw_gradings, list)
+        or not _text(version) or started_at is None or not _digest(set_digest) or not isinstance(raw_gradings, list)
     ):
         return None
     kept_lines, kept_sha256 = row["kept_lines"], row["kept_sha256"]
@@ -279,11 +330,11 @@ def _run_gradings(row: dict[str, object]) -> tuple[str, RunGradings] | None:
         if grading is None:
             return None
         gradings.append(grading)
-    return run_id, RunGradings(slice_name, run_stack, version, started_at, kept_pin, tuple(gradings))
+    return run_id, RunGradings(slice_name, run_stack, version, started_at, set_digest, kept_pin, tuple(gradings))
 
 
 def read_gradings(host: Host, production_dir: PathLike, run_id: str) -> RunGradings | Problem | None:
-    """Read a run's identity, kept pin, and grading facts from production's record."""
+    """Read a run's identity, set digest, kept pin, and grading facts from production's record."""
 
     try:
         key = str(UUID(run_id))
@@ -296,7 +347,10 @@ def read_gradings(host: Host, production_dir: PathLike, run_id: str) -> RunGradi
 
 
 def _panel_grade(row: object) -> PanelGrade | None:
-    if not isinstance(row, dict) or row.keys() != {"ordinal", "case_id", "repeat", "part", "reader_grade", "judge_grade"}:
+    if not isinstance(row, dict) or row.keys() != {
+        "ordinal", "case_id", "repeat", "part", "reader_grade", "judge_grade",
+        "arm", "reference_check", "reason_code",
+    }:
         return None
     ordinal, case_id, repeat = row["ordinal"], row["case_id"], row["repeat"]
     part, reader_grade, judge_grade = row["part"], row["reader_grade"], row["judge_grade"]
@@ -305,7 +359,13 @@ def _panel_grade(row: object) -> PanelGrade | None:
         or part not in (RANDOM, FAILURE_ENRICHED) or not _score(reader_grade) or not _score(judge_grade)
     ):
         return None
-    return PanelGrade(ordinal, case_id, repeat, part, reader_grade, judge_grade)
+    arm, reference_check, reason_code = row["arm"], row["reference_check"], row["reason_code"]
+    if (arm, reference_check, reason_code) != (None, None, None) and (
+        arm not in ARMS or reference_check not in REFERENCE_CHECKS
+        or (reason_code is not None and reason_code not in REASON_CODES)
+    ):
+        return None
+    return PanelGrade(ordinal, case_id, repeat, part, reader_grade, judge_grade, arm, reference_check, reason_code)
 
 
 def _sitting(row: dict[str, object]) -> tuple[str, Sitting] | None:
@@ -372,6 +432,8 @@ def write_sitting(host: Host, production_dir: PathLike, sitting: Sitting) -> Pro
         {
             "ordinal": str(grade.ordinal), "case_id": grade.case_id, "repeat": str(grade.repeat),
             "part": grade.part, "reader_grade": str(grade.reader_grade), "judge_grade": str(grade.judge_grade),
+            "arm": grade.arm or "", "reference_check": grade.reference_check or "",
+            "reason_code": grade.reason_code or "",
         }
         for grade in sorted(sitting.grades, key=lambda grade: grade.ordinal)
     ]
@@ -379,6 +441,15 @@ def write_sitting(host: Host, production_dir: PathLike, sitting: Sitting) -> Pro
         character in value for fields in (metadata, *items) for value in fields.values() for character in "\r\n\x00"
     ):
         return Problem("panel row value contains CR, LF, or NUL", "Correct the packet identifiers and retry.")
+    if any(
+        grade.arm not in ARMS or grade.reference_check not in REFERENCE_CHECKS
+        or (grade.reason_code is not None and grade.reason_code not in REASON_CODES)
+        for grade in sitting.grades
+    ):
+        return Problem(
+            "panel grades require a valid arm and reference check and, if supplied, a valid reason code",
+            "Use the completed grades file and its matching packet manifest, then retry.",
+        )
 
     lines = [bind(name, value) for name, value in metadata.items()]
     lines.append("SELECT public.panel_grades_ensure_partition(:'run_started_at'::timestamptz);")
