@@ -81,6 +81,7 @@ ROLLBACK_GUARD: Final = Guard(
 # A command that prints other programs' lines, any of which may carry a fix of
 # its own, offers a next step only from its own refusal, which begins with its name.
 REFUSAL_STEP_COMMANDS: Final = frozenset({"logs"})
+TERMINAL_COMMANDS: Final = frozenset({"feedback review"})
 
 SITUATIONS: Final = (
     Situation(
@@ -89,7 +90,11 @@ SITUATIONS: Final = (
     ),
     Situation(
         "A decision is waiting on a person",
-        (Entry("proposals"), Entry("eval candidates", "--out <dir>", value=Value("dir", flag="--out"))),
+        (
+            Entry("proposals"),
+            Entry("feedback review", "--reviewer <role-id>", value=Value("role ID", flag="--reviewer")),
+            Entry("eval candidates", "--out <dir>", value=Value("dir", flag="--out")),
+        ),
     ),
     Situation(
         "The site file, a certificate, or the mail relay changed",

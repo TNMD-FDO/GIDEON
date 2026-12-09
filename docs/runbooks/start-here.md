@@ -25,6 +25,7 @@ Each item gives a command, when there is one, and the runbook section with its s
 - First, run `gideon eval candidates --out /root/candidates/<YYYY-MM>`; read the page with `less` on the box and write candidates in your own words. [docs/runbooks/feedback-packet.md §1](feedback-packet.md)
 - Next, run `gideon proposals`; read its guardrail section, inspect each report in the same packet, and bring reports to the developer. [docs/runbooks/guardrail.md §3](guardrail.md)
 - Last, delete that month's packet after both reviews. [docs/runbooks/feedback-packet.md §8](feedback-packet.md)
+- When reviewing kept ratings, run `gideon feedback review --reviewer <role-id>` and write candidate questions in your own words. [docs/runbooks/feedback-packet.md §6](feedback-packet.md)
 
 ## 5. Upgrade day
 

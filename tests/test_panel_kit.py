@@ -5,8 +5,9 @@ import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, fields, replace
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from hashlib import sha256
 from importlib.util import resolve_name
 from io import StringIO
@@ -34,7 +35,7 @@ from gideon.host.index.sample import source_id
 from gideon.host.render.worker import PRECEDENTIAL_VALUES
 from gideon.host.sysio import Command, PathLike
 from tools import panel
-from tools.panel import intake, packets
+from tools.panel import intake, manifest, packets
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN = "11111111-2222-4333-8444-555555555555"
@@ -44,6 +45,7 @@ SAT_ON = date(2026, 12, 5)
 VERSION = "0.0.0-fictitious-panel"
 SLICE = "research-qa-synthesis"
 READER = "CHU-attorney-1"
+SECOND_READER = "TRAD-attorney-2"
 PROMPT = judge.PROMPT_REGISTRY["synthesis@1"].id
 SEED = 7
 SENTINEL = "FICTITIOUS_PANEL_TEXT"
@@ -132,8 +134,9 @@ class PanelHost(FakeHost):
                 names = re.findall(r"\b[a-z_]+\b", columns.removeprefix("INSERT INTO public.panel_grades ("))
                 bindings = re.findall(r":'([a-z_]+)'", values)
                 row: dict[str, str | None] = dict(zip(names, (variables[name] for name in bindings), strict=True))
-                if "NULLIF(:'reason_code', '')" in values and row["reason_code"] == "":
-                    row["reason_code"] = None
+                for name in re.findall(r"NULLIF\(:'([a-z_]+)', ''\)", values):
+                    if row[name] == "":
+                        row[name] = None
                 rows.append(row)
             else:
                 for line in block.splitlines():
@@ -194,6 +197,7 @@ class PanelFixture:
         self.kept = self.directory / "answers.jsonl"
         self.output = self.directory / "packet"
         self.manifest_path = self.output / "manifest.json"
+        self.second_output = self.directory / "second-packet"
         case.enterContext(patch.object(packets.ownership, "sudo_ids", return_value=None))
         self.cases = self.make_cases(range(1, 7))
         self.write_set(self.cases)
@@ -263,15 +267,27 @@ class PanelFixture:
         self.host.run_row.update(kept_lines=None, kept_sha256=None)
 
     def build(
-        self, *flags: str, kept: Path | None = None, out: Path | None = None, run: str = RUN, reader: str = READER,
-        random: int = 2, enriched: int = 2, seed: int = SEED,
+        self, *flags: str, kept: Path | None = None, out: Path | None = None, run: str | None = RUN, reader: str = READER,
+        random: int = 2, enriched: int | None = 2, seed: int = SEED,
     ) -> RunResult:
+        run_args = [] if run is None else ["--run", run]
+        enriched_args = [] if enriched is None else ["--enriched", str(enriched)]
         stdout, stderr = StringIO(), StringIO()
         code = packets.main([
-            str(self.kept if kept is None else kept), "--run", run, "--reader", reader, "--seed", str(seed),
-            "--random", str(random), "--enriched", str(enriched), "--out", str(self.output if out is None else out), *flags,
+            str(self.kept if kept is None else kept), *run_args, "--reader", reader, "--seed", str(seed),
+            "--random", str(random), *enriched_args, "--out", str(self.output if out is None else out), *flags,
         ], root=self.checkout, host=self.host, stdout=stdout, stderr=stderr)
         return RunResult(code, stdout.getvalue(), stderr.getvalue())
+
+    def build_second(
+        self, *flags: str, first: Path | None = None, kept: Path | None = None, out: Path | None = None,
+        reader: str = SECOND_READER, random: int = 2, seed: int = SEED,
+    ) -> RunResult:
+        return self.build(
+            "--first", str(self.manifest_path if first is None else first), *flags,
+            kept=kept, out=self.second_output if out is None else out, run=None, reader=reader,
+            random=random, enriched=None, seed=seed,
+        )
 
     def manifest(self, out: Path | None = None) -> dict[str, Any]:
         return json.loads(((self.output if out is None else out) / "manifest.json").read_text(encoding="utf-8"))
@@ -317,9 +333,13 @@ class KitTestCase(TestCase):
         self.assertNotIn(SENTINEL, result.streams)
         self.assertNotIn("internal error", result.streams)
 
-    def build(self, *flags: str) -> dict[str, Any]:
-        self.assert_success(self.fixture.build(*flags))
+    def build(self, *flags: str, random: int = 2) -> dict[str, Any]:
+        self.assert_success(self.fixture.build(*flags, random=random))
         return self.fixture.manifest()
+
+    def build_second(self, *flags: str, random: int = 2) -> dict[str, Any]:
+        self.assert_success(self.fixture.build_second(*flags, random=random))
+        return self.fixture.manifest(self.fixture.second_output)
 
 
 class DrawAndBlindness(KitTestCase):
@@ -353,7 +373,9 @@ class DrawAndBlindness(KitTestCase):
         ])
         self.assertEqual(manifest["drawn"], {panel_record.RANDOM: len(random), panel_record.FAILURE_ENRICHED: len(enriched)})
 
-        self.assertEqual(manifest["packet_format"], 2)
+        self.assertEqual(manifest["packet_format"], panel.PACKET_FORMAT)
+        self.assertIsNone(manifest["first_digest"])
+        self.assertEqual(manifest["kept_file_pin"], asdict(kept_answers.pin(fixture.kept.read_bytes())))
         self.assertEqual(manifest["set_digest"], fixture.host.run_row["set_digest"])
         gold, evidence = panel_record.BASES
         drawn = {item["case_id"] for item in manifest["items"]}
@@ -424,17 +446,27 @@ class DrawAndBlindness(KitTestCase):
         self.assertEqual([(item["part"], item["arm"]) for item in items], [(panel_record.RANDOM, shown)] * 2)
         self.assertIn(f"random {blind} 0/1, failure-enriched {blind} 0/0", result.stdout)
 
-    def test_shuffling_unpinned_rehearsal_lines_preserves_the_packet(self) -> None:
+    def test_shuffling_unpinned_rehearsal_lines_changes_only_the_file_pin_and_packet_digest(self) -> None:
         fixture = self.fixture
         fixture.unpin()
-        self.build("--rehearsal")
+        manifest = self.build("--rehearsal")
         original = fixture.kept.read_bytes()
         fixture.rewrite_kept(fixture.header, reversed(fixture.answers))
-        self.assertNotEqual(fixture.kept.read_bytes(), original)
+        shuffled = fixture.kept.read_bytes()
+        self.assertNotEqual(shuffled, original)
         second = fixture.directory / "shuffled"
         self.assert_success(fixture.build("--rehearsal", out=second))
-        for name in ("packet.html", "manifest.json"):
-            self.assertEqual((fixture.output / name).read_bytes(), (second / name).read_bytes())
+        revised = fixture.manifest(second)
+        self.assertNotEqual(revised["digest"], manifest["digest"])
+        self.assertEqual(revised, {
+            **manifest, "kept_file_pin": asdict(kept_answers.pin(shuffled)), "digest": panel.packet_digest(revised),
+        })
+        original_page = (fixture.output / "packet.html").read_text(encoding="utf-8")
+        prefix_length = panel.DIGEST_PREFIX_LENGTH
+        expected_page = original_page.replace(manifest["digest"], revised["digest"]).replace(
+            manifest["digest"][:prefix_length], revised["digest"][:prefix_length],
+        )
+        self.assertEqual((second / "packet.html").read_text(encoding="utf-8"), expected_page)
 
     def test_short_parts_and_failed_gradings_are_counted(self) -> None:
         fixture = self.fixture
@@ -457,6 +489,76 @@ class DrawAndBlindness(KitTestCase):
         self.assert_success(result)
         self.assertIn(f"random {len(scored)}/{requested}, failure-enriched 0/2, failed gradings 0", result.stdout)
         self.assertEqual(fixture.manifest(empty)["drawn"], {panel_record.RANDOM: len(scored), panel_record.FAILURE_ENRICHED: 0})
+
+
+class SecondDraw(KitTestCase):
+    def test_second_draw_keeps_the_first_random_items_content_and_uses_its_own_seed(self) -> None:
+        fixture = self.fixture
+        first = self.build(random=4)
+        first_random = [item for item in first["items"] if item["part"] == panel_record.RANDOM]
+        self.assertLess(len(first_random), len(first["items"]))
+        second = self.build_second()
+        rebuild = fixture.directory / "rebuild"
+        self.assert_success(fixture.build_second(out=rebuild))
+        for name in ("packet.html", "manifest.json"):
+            self.assertEqual((fixture.second_output / name).read_bytes(), (rebuild / name).read_bytes())
+
+        other_seed = SEED + 1
+        other = fixture.directory / "other-seed"
+        self.assert_success(fixture.build_second(out=other, seed=other_seed))
+        other_manifest = fixture.manifest(other)
+        self.assertNotEqual(
+            {(item["case_id"], item["repeat"]) for item in second["items"]},
+            {(item["case_id"], item["repeat"]) for item in other_manifest["items"]},
+        )
+
+        def page_items(out: Path) -> tuple[list[str], list[Any], dict[str, Any]]:
+            page = (out / "packet.html").read_text(encoding="utf-8")
+            sections = re.findall(r'(<section class="item" .*?)(?=<section class="item" |</main>)', page, re.S)
+            blocks = dict(re.findall(r'<script type="application/json" id="([^"]+)">(.*?)</script>', page, re.S))
+            return sections, json.loads(blocks["judge-readings"]), json.loads(blocks["blind-references"])
+
+        def order(item: Mapping[str, Any], domain: str, seed: int) -> str:
+            payload = json.dumps([domain, seed, item["case_id"], item["repeat"]], separators=(",", ":"))
+            return sha256(payload.encode()).hexdigest()
+
+        first_sections, first_judge, first_blind = page_items(fixture.output)
+        count = 2
+        for packet, out, seed in ((second, fixture.second_output, SEED), (other_manifest, other, other_seed)):
+            with self.subTest(seed=seed):
+                sections, readings, blind = page_items(out)
+                expected_counts = {panel_record.RANDOM: count, panel_record.FAILURE_ENRICHED: 0}
+                self.assertEqual(packet["asked"], expected_counts)
+                self.assertEqual(packet["drawn"], expected_counts)
+                bound = set(panel.MANIFEST_KEYS) - {"kind", "reader", "seed", "first_digest", "items", "asked", "drawn", "digest"}
+                self.assertEqual({key: packet[key] for key in bound}, {key: first[key] for key in bound})
+                self.assertEqual((packet["kind"], packet["reader"], packet["seed"], packet["first_digest"]),
+                                 (panel_record.SECOND_READER, SECOND_READER, seed, first["digest"]))
+
+                drawn = sorted(first_random, key=partial(order, domain=panel_record.SECOND_READER, seed=seed))[:count]
+                expected = sorted(drawn, key=partial(order, domain="display", seed=seed))
+                stable_keys = set(panel.ITEM_KEYS) - {"ordinal", "content_hash"}
+                for ordinal, (item, original) in enumerate(zip(packet["items"], expected, strict=True), 1):
+                    self.assertEqual(item["ordinal"], ordinal)
+                    self.assertEqual({key: item[key] for key in stable_keys}, {key: original[key] for key in stable_keys})
+                    old = original["ordinal"]
+                    self.assertEqual(item["content_hash"] == original["content_hash"], ordinal == old)
+                    ordinal_markup = rf'(data-ordinal="|Item |name="(?:check|grade)-){old}\b'
+                    renumbered = re.sub(ordinal_markup, rf"\g<1>{ordinal}", first_sections[old - 1])
+                    self.assertEqual(sections[ordinal - 1].strip(), renumbered.strip())
+                    self.assertEqual(readings[ordinal - 1], first_judge[old - 1])
+                    self.assertEqual(blind.get(str(ordinal)), first_blind.get(str(old)))
+
+    def test_second_packet_digest_binds_the_first_digest_and_file_pin_separately(self) -> None:
+        first = self.build(random=4)
+        second = self.build_second()
+        digest = second["digest"]
+        self.assertEqual(second["first_digest"], first["digest"])
+        self.assertEqual(panel.packet_digest(second), digest)
+        other_packet = sha256(b"fictitious replacement first packet").hexdigest()
+        other_pin = asdict(kept_answers.pin(b"fictitious other kept answers\n"))
+        self.assertNotEqual(panel.packet_digest({**second, "first_digest": other_packet}), digest)
+        self.assertNotEqual(panel.packet_digest({**second, "kept_file_pin": other_pin}), digest)
 
 
 class Page(KitTestCase):
@@ -913,12 +1015,153 @@ class BuilderRefusals(KitTestCase):
         self.assertFalse(fixture.output.exists())
 
 
+class SecondBuilderRefusals(KitTestCase):
+    def test_first_refuses_equal_reader_wrong_rehearsal_and_conflicting_arguments(self) -> None:
+        fixture = self.fixture
+        first = self.build()
+        rehearsal = fixture.directory / "rehearsal"
+        self.assert_success(fixture.build("--rehearsal", out=rehearsal))
+        out = fixture.second_output
+        before = fixture.host.events.copy()
+        for attempt, problem, fix in (
+            (lambda: fixture.build_second(reader=first["reader"]),
+             "first: refused — the second reader is the first packet's reader", "Use a different attorney's role id"),
+            (lambda: fixture.build_second("--rehearsal"),
+             "first: refused — --rehearsal does not match", "Remove --rehearsal"),
+            (lambda: fixture.build_second(first=rehearsal / "manifest.json"),
+             "first: refused — --rehearsal does not match", "Pass --rehearsal"),
+            (lambda: fixture.build_second("--run", first["run_id"]),
+             "--run and --enriched cannot be used with --first", "Use sudo python3 -B -m tools.panel.packets <kept file> --first"),
+            (lambda: fixture.build_second("--enriched", "0"),
+             "--run and --enriched cannot be used with --first", "Use sudo python3 -B -m tools.panel.packets <kept file> --first"),
+        ):
+            with self.subTest(problem=problem, fix=fix):
+                self.assert_refusal(attempt(), problem, fix)
+                self.assertFalse(out.exists())
+                self.assertEqual(fixture.host.events, before)
+
+    def test_first_manifest_refusals_stop_before_the_kept_file_and_record(self) -> None:
+        fixture = self.fixture
+        first = self.build()
+        self.build_second()
+        inside = fixture.checkout / "manifest.json"
+        inside.write_bytes(fixture.manifest_path.read_bytes())
+        before = fixture.host.events.copy()
+        out = fixture.directory / "refused"
+        for path, problem, fix in (
+            (fixture.second_output / "manifest.json", "the manifest is for a second-reader packet",
+             "Use the first reader's original packet manifest"),
+            (inside, "first manifest is inside the checkout", "Move the first packet's manifest outside the checkout"),
+        ):
+            with self.subTest(problem=problem):
+                self.assert_refusal(fixture.build_second(first=path, out=out), f"first: refused — {problem}", fix)
+                self.assertFalse(out.exists())
+        bad = fixture.directory / "invalid-manifest.json"
+        for text, problem, fix in (
+            (json.dumps({"packet_format": 2}), "unsupported packet format", "Build the packet again with this release"),
+            ("fictitious malformed json", "manifest is not JSON", "Use the original manifest"),
+            (json.dumps({"packet_format": first["packet_format"]}), "manifest has an invalid packet shape",
+             "Use the original manifest"),
+            (json.dumps({**first, "seed": first["seed"] + 1}), "packet digest does not match", "Use the original manifest"),
+        ):
+            with self.subTest(problem=problem):
+                bad.write_text(text, encoding="utf-8")
+                result = fixture.build_second(first=bad, out=out)
+                self.assert_refusal(result, f"first: refused — {problem}", fix)
+                self.assertNotIn("kept:", result.streams)
+                self.assertFalse(out.exists())
+        self.assertEqual(fixture.host.events, before)
+
+    def test_kept_file_from_another_run_refuses_before_record(self) -> None:
+        fixture = self.fixture
+        self.build()
+        other = fixture.directory / "another-run.jsonl"
+        kept_answers.write(other, replace(fixture.header, run_id=str(UUID(int=33))), fixture.answers)
+        before = fixture.host.events.copy()
+        self.assert_refusal(fixture.build_second(kept=other), "kept: refused — kept header does not name",
+                            "Use the kept answers file the first packet was built from")
+        self.assertFalse(fixture.second_output.exists())
+        self.assertEqual(fixture.host.events, before)
+
+    def test_file_pin_refuses_changed_bytes_inside_and_outside_the_draw(self) -> None:
+        for rehearsal in (False, True):
+            fixture = PanelFixture(self) if rehearsal else self.fixture
+            flags = ("--rehearsal",) if rehearsal else ()
+            if rehearsal:
+                fixture.unpin()
+            self.assert_success(fixture.build(*flags, random=4))
+            first = fixture.manifest()
+            self.assertEqual(first["kept_pin"], None if rehearsal else first["kept_file_pin"])
+            self.assert_success(fixture.build_second(*flags))
+            drawn = {(item["case_id"], item["repeat"]) for item in fixture.manifest(fixture.second_output)["items"]}
+            out = fixture.directory / "refused"
+            before = fixture.host.events.copy()
+            for inside in (True, False):
+                with self.subTest(rehearsal=rehearsal, inside_draw=inside):
+                    original = next(answer for answer in fixture.answers if "score" in answer.judge
+                                    and ((answer.case_id, answer.repeat) in drawn) == inside)
+                    updated = replace(original, answer=original.answer + " Revised")
+                    changed = fixture.directory / f"changed-{inside}.jsonl"
+                    pin = kept_answers.write(changed, fixture.header,
+                                             (updated if answer == original else answer for answer in fixture.answers))
+                    self.assertNotEqual(asdict(pin), first["kept_file_pin"])
+                    result = fixture.build_second(*flags, kept=changed, out=out)
+                    self.assert_refusal(result, "kept: refused — kept file differs from the first packet's kept file pin",
+                                        "Use the kept answers file the first packet was built from")
+                    self.assertEqual(fixture.host.events, before)
+                    self.assertFalse(out.exists())
+
+    def test_second_draw_count_must_fit_the_first_random_part(self) -> None:
+        first = self.build(random=4)
+        available = first["drawn"][panel_record.RANDOM]
+        for count in (0, available + 1):
+            with self.subTest(count=count):
+                self.assert_refusal(self.fixture.build_second(random=count), "draw: refused — requested count is outside",
+                                    f"Ask for at least one item and at most the first packet's {available} random items")
+                self.assertFalse(self.fixture.second_output.exists())
+
+    def test_second_build_holds_the_set_and_the_drawn_gold_content(self) -> None:
+        fixture = self.fixture
+        fixture.unpin()
+        first = self.build("--rehearsal", random=4)
+        count = first["drawn"][panel_record.RANDOM]
+        item = next(item for item in first["items"] if item["part"] == panel_record.RANDOM and item["basis"] == "gold")
+        case_id = item["case_id"]
+        [span] = fixture.cases[case_id]["gold"]
+        opinion = next(row for row in fixture.host.opinions.values()
+                       if source_id(row["source"], row["opinion_id"]) == span["source_id"])
+        kept = fixture.kept.read_bytes()
+        write_problem = f"write: refused — 1 items differ from the first packet's content (first packet ordinals: {item['ordinal']})"
+        write_fix = "Use the kept answers file and checkout the first packet was built from"
+        with patch.dict(opinion, case_name=opinion["case_name"] + " Revised"):
+            self.assert_refusal(fixture.build_second("--rehearsal", random=count), write_problem, write_fix)
+        self.assertFalse(fixture.second_output.exists())
+
+        quote = span["quote"].swapcase()
+        self.assertNotEqual(quote, span["quote"])
+        revised_case = {**fixture.cases[case_id], "gold": [{**span, "quote": quote}]}
+        loaded = fixture.write_set({**fixture.cases, case_id: revised_case})
+        self.assertNotEqual(loaded.digest, first["set_digest"])
+        self.assert_refusal(fixture.build_second("--rehearsal", random=count),
+                            "gold: refused — the evaluation set differs from the first packet's set",
+                            "Run from the checkout the first packet was built from")
+        self.assertFalse(fixture.second_output.exists())
+
+        # Bind the rewritten set so the original item's content hash is the remaining hold.
+        rebound = {**first, "set_digest": loaded.digest}
+        rebound["digest"] = panel.packet_digest(rebound)
+        path = fixture.directory / "rebound-first.json"
+        path.write_text(json.dumps(rebound), encoding="utf-8")
+        self.assert_refusal(fixture.build_second("--rehearsal", first=path, random=count), write_problem, write_fix)
+        self.assertEqual(fixture.kept.read_bytes(), kept)
+        self.assertFalse(fixture.second_output.exists())
+
+
 class Digest(KitTestCase):
     def test_digest_moves_for_each_bound_field_in_the_loaded_manifest(self) -> None:
         manifest = self.build()
         original = manifest["digest"]
         self.assertEqual(panel.packet_digest(manifest), original)
-        pin = manifest["kept_pin"]
         different_hash = sha256(b"fictitious replacement content").hexdigest()
         changes = {
             "packet_format": manifest["packet_format"] + 1,
@@ -931,14 +1174,18 @@ class Digest(KitTestCase):
             "reader": "TRAD-attorney-2",
             "seed": manifest["seed"] + 1,
             "set_digest": sha256(b"fictitious replacement eval set").hexdigest(),
+            "first_digest": sha256(b"fictitious first reader's packet").hexdigest(),
         }
-        self.assertEqual(set(changes), set(panel.MANIFEST_KEYS) - {"kept_pin", "items", "asked", "drawn", "digest"})
+        pin_fields = ("kept_pin", "kept_file_pin")
+        self.assertEqual(set(changes), set(panel.MANIFEST_KEYS) - {*pin_fields, "items", "asked", "drawn", "digest"})
         for key, value in changes.items():
             with self.subTest(key=key):
                 self.assertNotEqual(panel.packet_digest({**manifest, key: value}), original)
-        for changed_pin in ({**pin, "lines": pin["lines"] + 1}, {**pin, "sha256": different_hash}, None):
-            with self.subTest(kept_pin=changed_pin):
-                self.assertNotEqual(panel.packet_digest({**manifest, "kept_pin": changed_pin}), original)
+        for key in pin_fields:
+            pin = manifest[key]
+            for changed_pin in ({**pin, "lines": pin["lines"] + 1}, {**pin, "sha256": different_hash}, None):
+                with self.subTest(key=key, pin=changed_pin):
+                    self.assertNotEqual(panel.packet_digest({**manifest, key: changed_pin}), original)
         first, *rest = manifest["items"]
         fields_to_change = {
             "ordinal": len(manifest["items"]) + 1,
@@ -955,7 +1202,7 @@ class Digest(KitTestCase):
             with self.subTest(item_key=key):
                 self.assertNotEqual(panel.packet_digest({**manifest, "items": [{**first, key: value}, *rest]}), original)
 
-    def test_each_reader_text_changes_its_content_hash_without_a_kept_pin(self) -> None:
+    def test_each_reader_text_changes_its_content_hash_without_a_recorded_kept_pin(self) -> None:
         fixture = self.fixture
         fixture.unpin()
         manifest = self.build("--rehearsal")
@@ -980,6 +1227,7 @@ class Digest(KitTestCase):
                 self.assertNotEqual(revised["items"][0]["content_hash"], first["content_hash"])
                 expected = deepcopy(manifest)
                 expected["digest"] = revised["digest"]
+                expected["kept_file_pin"] = asdict(kept_answers.pin(fixture.kept.read_bytes()))
                 expected["items"][0]["content_hash"] = revised["items"][0]["content_hash"]
                 self.assertEqual(revised, expected)
                 self.assertNotEqual(revised["digest"], manifest["digest"])
@@ -1061,7 +1309,8 @@ class IntakeRefusals(KitTestCase):
         before = fixture.host.events.copy()
         for text, problem, fix in (
             ("fictitious malformed json", "manifest is not JSON", "Use the original manifest"),
-            (json.dumps({"packet_format": 1}), "unsupported packet format", "Build the packet again with this release"),
+            (json.dumps({"packet_format": 2}),
+             "unsupported packet format", "Build the packet again with this release"),
             (json.dumps({"packet_format": manifest["packet_format"] + 1}),
              "unsupported packet format", "Build the packet again with this release"),
             (json.dumps({"packet_format": manifest["packet_format"]}),
@@ -1078,6 +1327,60 @@ class IntakeRefusals(KitTestCase):
         self.assert_success(fixture.build("--rehearsal", out=rehearsal))
         before = fixture.host.events.copy()
         self.assert_refusal(fixture.take(grades, manifest=rehearsal / "manifest.json"), "manifest: refused", "Pass --rehearsal")
+        self.assertEqual(fixture.host.events, before)
+        self.assertEqual(fixture.host.rows, [])
+
+    def test_manifest_requires_a_file_pin_with_a_positive_count_and_full_digest(self) -> None:
+        fixture = self.fixture
+        first = self.build()
+        grades = fixture.grades_file(first)
+        bad = fixture.directory / "invalid-file-pin.json"
+        pin = first["kept_file_pin"]
+        before = fixture.host.events.copy()
+        for invalid in (
+            None, {"sha256": pin["sha256"]}, {"lines": pin["lines"]}, {**pin, "lines": 0}, {**pin, "lines": -1},
+            {**pin, "lines": True}, {**pin, "lines": str(pin["lines"])}, {**pin, "sha256": pin["sha256"][:-1]},
+            {**pin, "sha256": pin["sha256"].upper()}, {**pin, "sha256": SENTINEL},
+        ):
+            with self.subTest(kept_file_pin=invalid):
+                changed = {**first, "kept_file_pin": invalid}
+                changed["digest"] = panel.packet_digest(changed)
+                bad.write_text(json.dumps(changed), encoding="utf-8")
+                self.assert_refusal(fixture.take(grades, manifest=bad), "manifest: refused — manifest has an invalid packet shape",
+                                    "Use the original manifest")
+        self.assertEqual(fixture.host.events, before)
+        self.assertEqual(fixture.host.rows, [])
+
+    def test_manifest_holds_first_digest_to_kind_and_second_items_to_the_random_part(self) -> None:
+        fixture = self.fixture
+        first = self.build()
+        second = self.build_second()
+        grades = fixture.grades_file(second)
+        path = fixture.directory / "invalid-second-manifest.json"
+        before = fixture.host.events.copy()
+        enriched = panel_record.FAILURE_ENRICHED
+        variants = {
+            "sitting with first digest": {**first, "first_digest": first["digest"]},
+            "rehearsal with first digest": {**first, "kind": panel_record.REHEARSAL, "first_digest": first["digest"]},
+            "second reader without first digest": {**second, "first_digest": None},
+            "short first digest": {**second, "first_digest": first["digest"][:-1]},
+            "nonhex first digest": {**second, "first_digest": SENTINEL},
+            "uppercase first digest": {**second, "first_digest": first["digest"].upper()},
+            "unknown kind": {**second, "kind": SENTINEL},
+            "enriched item": {**second, "items": [{**second["items"][0], "part": enriched}, *second["items"][1:]]},
+            "enriched asked count": {**second, "asked": {**second["asked"], enriched: 1}},
+            "enriched drawn count": {**second, "drawn": {**second["drawn"], enriched: 1}},
+        }
+        for changed in variants.values():
+            changed["digest"] = panel.packet_digest(changed)
+        variants["self reference"] = {**second, "first_digest": second["digest"]}
+        for key in ("first_digest", "kept_file_pin"):
+            variants[f"missing {key}"] = {name: value for name, value in second.items() if name != key}
+        for label, changed in variants.items():
+            with self.subTest(shape=label):
+                path.write_text(json.dumps(changed), encoding="utf-8")
+                self.assert_refusal(fixture.take(grades, manifest=path), "manifest: refused — manifest has an invalid packet shape",
+                                    "Use the original manifest")
         self.assertEqual(fixture.host.events, before)
         self.assertEqual(fixture.host.rows, [])
 
@@ -1192,7 +1495,210 @@ class IntakeRefusals(KitTestCase):
         self.assertEqual(fixture.host.rows, [])
 
 
+class SecondIntake(KitTestCase):
+    def test_pairing_refuses_the_first_sitting_of_the_wrong_kind_reader_or_run(self) -> None:
+        fixture = self.fixture
+        first = self.build(random=4)
+        second = self.build_second()
+        grades = fixture.grades_file(second, name="second-grades.txt")
+        path = fixture.second_output / "manifest.json"
+        self.assert_success(fixture.take(fixture.grades_file(first)))
+        before = deepcopy(fixture.host.attempts)
+        for change, problem, fix in (
+            ({"kind": panel_record.SECOND_READER, "first_packet_digest": sha256(b"fictitious earlier packet").hexdigest()},
+             "the first packet is recorded as a second-reader sitting", "Use a second-reader packet built from a first reader's"),
+            ({"reader": second["reader"]}, "the second reader is the first sitting's reader",
+             "Use a second-reader packet for a different attorney's role id"),
+            ({"run_id": str(UUID(int=19))}, "the first sitting is from another run",
+             "Use the second-reader packet built for the first sitting's run"),
+            ({"run_started_at": (START + timedelta(seconds=1)).isoformat()}, "the first sitting is from another run",
+             "Use the second-reader packet built for the first sitting's run"),
+        ):
+            with self.subTest(change=change):
+                rows = [{**row, **change} for row in fixture.host.rows]
+                with patch.object(fixture.host, "rows", rows):
+                    self.assert_refusal(fixture.take(grades, manifest=path), f"record: refused — {problem}", fix)
+                self.assertEqual(fixture.host.attempts, before)
+
+    def test_rehearsal_must_match_the_recorded_first_kind_in_both_directions(self) -> None:
+        for rehearsal in (False, True):
+            with self.subTest(rehearsal=rehearsal):
+                fixture = PanelFixture(self) if rehearsal else self.fixture
+                flags = ("--rehearsal",) if rehearsal else ()
+                self.assert_success(fixture.build(*flags))
+                self.assert_success(fixture.build_second(*flags))
+                first = fixture.manifest()
+                second = fixture.manifest(fixture.second_output)
+                first_grades = fixture.grades_file(first, name="first-grades.txt")
+                grades = fixture.grades_file(second, name="second-grades.txt")
+                self.assert_success(fixture.take(first_grades, *flags))
+                before = deepcopy(fixture.host.attempts)
+                wrong = () if rehearsal else ("--rehearsal",)
+                result = fixture.take(grades, *wrong, manifest=fixture.second_output / "manifest.json")
+                action = "Pass" if rehearsal else "Remove"
+                self.assert_refusal(result, "record: refused — --rehearsal does not match the first sitting's kind",
+                                    f"{action} --rehearsal")
+                self.assertEqual(fixture.host.attempts, before)
+
+    def test_pairing_reports_missing_random_partners_and_grade_or_arm_differences_together(self) -> None:
+        fixture = self.fixture
+        first = self.build(random=4)
+        second = self.build_second(random=4)
+        grades = fixture.grades_file(second, name="second-grades.txt")
+        self.assert_success(fixture.take(fixture.grades_file(first)))
+        before = deepcopy(fixture.host.attempts)
+        missing, enriched, other_grade, other_arm = second["items"]
+        changes = (
+            {"repeat": str(max(item["repeat"] for item in first["items"]) + 1)},
+            {"part": panel_record.FAILURE_ENRICHED},
+            {"judge_grade": str((other_grade["judge_grade"] + 1) % 4)},
+            {"arm": next(arm for arm in panel_record.ARMS if arm != other_arm["arm"])},
+        )
+        rows = deepcopy(fixture.host.rows)
+        for second_item, change in zip((missing, enriched, other_grade, other_arm), changes, strict=True):
+            [row] = [row for row in rows if (row["case_id"], row["repeat"]) == (second_item["case_id"], str(second_item["repeat"]))]
+            row.update(change)
+        with patch.object(fixture.host, "rows", rows):
+            result = fixture.take(grades, manifest=fixture.second_output / "manifest.json")
+        self.assert_refusal(result, "record: refused — 4 items do not match the first sitting's random part",
+                            "Use the second-reader manifest the builder wrote from that first packet")
+        self.assertIn("(second packet ordinals: 1, 2, 3, 4)", result.stdout)
+        self.assertEqual(fixture.host.attempts, before)
+
+    def test_second_intake_waits_for_first_then_reports_and_records_the_paired_grades(self) -> None:
+        for rehearsal in (False, True):
+            with self.subTest(rehearsal=rehearsal):
+                fixture = PanelFixture(self) if rehearsal else self.fixture
+                flags = ("--rehearsal",) if rehearsal else ()
+                if rehearsal:
+                    fixture.unpin()
+                self.assert_success(fixture.build(*flags, random=5))
+                self.assert_success(fixture.build_second(*flags, random=4))
+                first = fixture.manifest()
+                second = fixture.manifest(fixture.second_output)
+                path = fixture.second_output / "manifest.json"
+
+                pairs = ((0, 0), (0, 0), (1, 2), (3, 1))
+                first_by_case = {(item["case_id"], item["repeat"]): left
+                                 for item, (left, _) in zip(second["items"], pairs, strict=True)}
+                first_grades = {item["ordinal"]: first_by_case.get((item["case_id"], item["repeat"]), item["judge_grade"])
+                                for item in first["items"]}
+                second_grades = {item["ordinal"]: right for item, (_, right) in zip(second["items"], pairs, strict=True)}
+
+                def codes(packet: Mapping[str, Any], grades: Mapping[int, int]) -> dict[int, str]:
+                    return {item["ordinal"]: panel_record.REASON_CODES[-1] for item in packet["items"]
+                            if (grades[item["ordinal"]] >= 2) != (item["judge_grade"] >= 2)}
+
+                first_file = fixture.grades_file(first, first_grades, codes=codes(first, first_grades), name="first-grades.txt")
+                second_codes = codes(second, second_grades)
+                second_file = fixture.grades_file(second, second_grades, codes=second_codes, name="second-grades.txt")
+                early = fixture.take(second_file, *flags, manifest=path)
+                self.assert_refusal(
+                    early, "record: refused — the first packet's sitting is not recorded",
+                    "Record the first packet with sudo python3 -B -m tools.panel.intake <first manifest> <first grades file>",
+                )
+                self.assertIn("then retry.", early.stdout)
+                self.assertEqual(fixture.host.attempts, [])
+                self.assertEqual(fixture.host.rows, [])
+
+                self.assert_success(fixture.take(first_file, *flags))
+                first_rows = deepcopy(fixture.host.rows)
+                self.assertEqual({row["first_packet_digest"] for row in first_rows}, {None})
+                dry = fixture.take(second_file, *flags, "--dry-run", manifest=path)
+                self.assert_success(dry)
+                self.assertNotRegex(dry.stdout, r"(?m)^(?:write|read-back):")
+                self.assertEqual(fixture.host.rows, first_rows)
+                self.assertEqual(len(fixture.host.attempts), 1)
+
+                recorded = fixture.take(second_file, *flags, manifest=path)
+                self.assert_success(recorded)
+                self.assertIn("read-back: ok → 4 grades match", recorded.stdout)
+                rows = fixture.host.rows[len(first_rows):]
+                self.assertEqual(fixture.host.rows[:len(first_rows)], first_rows)
+                self.assertEqual(len(rows), len(second["items"]))
+                for row, item in zip(rows, second["items"], strict=True):
+                    self.assertEqual(
+                        {key: row[key] for key in ("kind", "packet_digest", "first_packet_digest", "reader", "part", "reader_grade")},
+                        {"kind": panel_record.SECOND_READER, "packet_digest": second["digest"],
+                         "first_packet_digest": first["digest"], "reader": second["reader"], "part": panel_record.RANDOM,
+                         "reader_grade": str(second_grades[item["ordinal"]])},
+                    )
+
+                # Two pairs cross the cut. For n=4 the Wilson half-width at 50% is about 0.35.
+                # The observed squared distances total 5 and the expected total is 9.
+                agreement_lines = [
+                    "paired items → 4",
+                    "reader disagreements → 50.0% (2/4), 95% Wilson interval 15.0% to 85.0%",
+                    f"quadratic-weighted κ → {1 - 5 / 9:.3f}",
+                    "first reader 0 → 2 0 0 0 (second reader 0–3)",
+                    "first reader 1 → 0 0 1 0 (second reader 0–3)",
+                    "first reader 2 → 0 0 0 0 (second reader 0–3)",
+                    "first reader 3 → 0 1 0 0 (second reader 0–3)",
+                ]
+                summaries = []
+                for result, prefix in ((dry, "proposed "), (recorded, "")):
+                    lines = result.stdout.splitlines()
+                    self.assertIn(f"first packet {first['digest'][:panel.DIGEST_PREFIX_LENGTH]}, 4 paired items", result.stdout)
+                    self.assertNotRegex(result.stdout, r"(?m)^M18:")
+                    self.assertNotIn(panel_record.FAILURE_ENRICHED, result.stdout)
+                    rehearsal_line = "summary: rehearsal, no reading counts it"
+                    self.assertEqual(rehearsal_line in lines, rehearsal)
+                    summary = [line for line in lines if line.startswith(("agreement:", "summary:"))]
+                    self.assertEqual(summary[:len(agreement_lines)], [f"agreement: {prefix}{line}" for line in agreement_lines])
+                    against_judge = summary[len(agreement_lines):]
+                    if rehearsal:
+                        self.assertEqual(against_judge.pop(), rehearsal_line)
+                    self.assertEqual(len(against_judge), 9)
+                    label = f"summary: {prefix}random (second reader against the judge)"
+                    self.assertTrue(all(line.startswith(label) for line in against_judge))
+                    self.assertIn(f"4 items, {len(second_codes)} disagreements", against_judge[0])
+                    self.assertTrue(against_judge[1].startswith(f"{label} quadratic-weighted κ → "))
+                    for grade in range(4):
+                        table_row = " ".join(str(sum(
+                            second_grades[item["ordinal"]] == grade and item["judge_grade"] == judge_grade
+                            for item in second["items"]
+                        )) for judge_grade in range(4))
+                        self.assertEqual(against_judge[grade + 2], f"{label} reader {grade} → {table_row} (judge 0–3)")
+                    for line, facet in zip(against_judge[6:], ("references wrong-or-incomplete", "disagreements by arm", "reason codes"),
+                                           strict=True):
+                        self.assertTrue(line.startswith(f"{label} {facet} → "))
+                    summaries.append([line.replace(": proposed ", ": ", 1) for line in summary])
+                dry_summary, recorded_summary = summaries
+                self.assertEqual(dry_summary, recorded_summary)
+
+                again = fixture.take(second_file, *flags, manifest=path)
+                self.assert_refusal(again, "record: refused — packet is already recorded", "Use the existing record")
+                self.assertEqual(len(fixture.host.attempts), 2)
+
+
 class RoundTrip(KitTestCase):
+    def test_first_reader_summary_keeps_its_literal_output(self) -> None:
+        first = self.build()
+        result = self.fixture.take(self.fixture.grades_file(first))
+        self.assert_success(result)
+        start = result.stdout.index("summary: ")
+        self.assertEqual(result.stdout[start:], (
+            "summary: random → 2 items, 0 disagreements, 0 differing, 0 two or more apart\n"
+            "summary: random quadratic-weighted κ → 1.000\n"
+            "summary: random reader 0 → 0 0 0 0 (judge 0–3)\n"
+            "summary: random reader 1 → 0 1 0 0 (judge 0–3)\n"
+            "summary: random reader 2 → 0 0 1 0 (judge 0–3)\n"
+            "summary: random reader 3 → 0 0 0 0 (judge 0–3)\n"
+            "summary: random references wrong-or-incomplete → gold none, evidence none\n"
+            "summary: random disagreements by arm → shown 0/1, blind 0/1\n"
+            "summary: random reason codes → reference 0, answer 0, evidence 0, rubric 0, reader 0\n"
+            "summary: failure-enriched → 2 items, 0 disagreements, 0 differing, 0 two or more apart\n"
+            "summary: failure-enriched quadratic-weighted κ → 1.000\n"
+            "summary: failure-enriched reader 0 → 1 0 0 0 (judge 0–3)\n"
+            "summary: failure-enriched reader 1 → 0 1 0 0 (judge 0–3)\n"
+            "summary: failure-enriched reader 2 → 0 0 0 0 (judge 0–3)\n"
+            "summary: failure-enriched reader 3 → 0 0 0 0 (judge 0–3)\n"
+            "summary: failure-enriched references wrong-or-incomplete → gold none, evidence none\n"
+            "summary: failure-enriched disagreements by arm → shown 0/1, blind 0/1\n"
+            "summary: failure-enriched reason codes → reference 0, answer 0, evidence 0, rubric 0, reader 0\n"
+            "M18: 0.0% (0/2), 95% Wilson interval 0.0% to 65.8%\n"
+        ))
+
     def test_grades_round_trip_to_rows_and_the_random_part_supplies_m18(self) -> None:
         fixture = self.fixture
         manifest = self.build()
@@ -1259,6 +1765,7 @@ class RoundTrip(KitTestCase):
             {
                 "sitting": sitting, "kind": manifest["kind"], "sat_on": SAT_ON.isoformat(),
                 "packet_digest": manifest["digest"], "run_id": manifest["run_id"], "run_started_at": manifest["run_started_at"],
+                "first_packet_digest": manifest["first_digest"],
                 "product_version": manifest["product_version"], "stack": manifest["stack"],
                 "reader": manifest["reader"], "judge_prompt": manifest["judge_prompt"],
                 **{key: str(item[key]) for key in ("ordinal", "case_id", "repeat", "part", "judge_grade", "arm")},
@@ -1401,7 +1908,7 @@ class KitContracts(TestCase):
 
     def test_imports_keep_the_panel_independent_of_the_other_attorney_kits(self) -> None:
         forbidden = tuple(f"tools.{name}" for name in ("judgments", "signoffs"))
-        for module in (panel, packets, intake):
+        for module in (panel, manifest, packets, intake):
             assert module.__file__ is not None
             tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
             imports: set[str] = set()
@@ -1424,3 +1931,15 @@ class KitContracts(TestCase):
                 self.assertEqual(stdout.getvalue(), "")
                 self.assertIn("usage: panel", stderr.getvalue())
                 self.assertIn("Fix: Run sudo python3 -B -m", stderr.getvalue())
+        fixture = PanelFixture(self)
+        for flag, result, fix in (
+            ("--run", fixture.build(run=None), "Pass the recorded synthesis run id with --run, then retry."),
+            ("--enriched", fixture.build(enriched=None), "Pass the failure-enriched count with --enriched, then retry."),
+        ):
+            with self.subTest(flag=flag):
+                self.assertEqual(result.code, 1, result.streams)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"{flag} is required for a first-reader packet", result.stderr)
+                self.assertIn(f"Fix: {fix}", result.stderr)
+                self.assertFalse(fixture.output.exists())
+        self.assertEqual(fixture.host.events, [])

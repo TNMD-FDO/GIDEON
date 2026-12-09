@@ -1,4 +1,4 @@
-"""Build a blind synthesis panel packet from a kept run and its recorded grades."""
+"""Build a synthesis panel packet from a kept run, or draw a second reader's packet from the first."""
 
 import argparse
 import json
@@ -6,7 +6,7 @@ import os
 import re
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from html import escape
@@ -28,6 +28,7 @@ from tools.panel import (
     hash_json,
     packet_digest,
 )
+from tools.panel.manifest import Manifest, ManifestError, load_manifest
 
 DEFAULT_ROOT: Final = Path(__file__).resolve().parents[2]
 TEMPLATE_PATH: Final = Path(__file__).with_name("templates") / "packet.html"
@@ -36,6 +37,9 @@ _SLICE: Final = "research-qa-synthesis"
 _KEPT_FIX: Final = "Use the original kept answers file for the selected synthesis run, then retry."
 _RUN_FIX: Final = "Use the id of the recorded synthesis run named in the kept file, then retry."
 _SET_FIX: Final = "Run from the checkout of the release that made the evaluation run, then retry."
+_FIRST_MANIFEST_FIX: Final = "Use the first reader's original packet manifest, then retry."
+_FIRST_KEPT_FIX: Final = "Use the kept answers file the first packet was built from, then retry."
+_FIRST_RECORD_FIX: Final = "Use the first packet's original manifest and kept answers file, then retry."
 _ROW: Final = re.compile(r"<!-- row:(\w+) -->(.*?)<!-- end-row:\1 -->", re.DOTALL)
 # exempt: a starting share from the grading research, one item in three of each part blind.
 _BLIND_SHARE: Final[int] = 3
@@ -124,8 +128,25 @@ def _prepare(host: Host, root: Path, options: argparse.Namespace) -> tuple[Path,
         raise kits.DraftError("kept", "root privileges are required", f"Run {_COMMAND} with the packet arguments.")
     if ATTORNEY_ROLE_PATTERN.fullmatch(options.reader) is None:
         raise kits.DraftError("kept", "reader is not an attorney role id", "Use a CHU or TRAD attorney role id with --reader.")
-    if options.random < 0 or options.enriched < 0:
-        raise kits.DraftError("draw", "draw counts cannot be negative", "Set --random and --enriched to non-negative counts.")
+    if options.first is None:
+        if options.run is None:
+            raise kits.DraftError(
+                "kept", "--run is required for a first-reader packet",
+                "Pass the recorded synthesis run id with --run, then retry.",
+            )
+        if options.enriched is None:
+            raise kits.DraftError(
+                "draw", "--enriched is required for a first-reader packet",
+                "Pass the failure-enriched count with --enriched, then retry.",
+            )
+        if options.random < 0 or options.enriched < 0:
+            raise kits.DraftError("draw", "draw counts cannot be negative", "Set --random and --enriched to non-negative counts.")
+    elif options.run is not None or options.enriched is not None:
+        raise kits.DraftError(
+            "first", "--run and --enriched cannot be used with --first",
+            f"Use {_COMMAND} <kept file> --first <manifest> --reader <role id> --random <n> --seed <int> --out <dir> "
+            "[--rehearsal] and retry.",
+        )
     try:
         checkout = root.expanduser().resolve()
         kept_path = options.kept.expanduser().resolve()
@@ -141,7 +162,39 @@ def _prepare(host: Host, root: Path, options: argparse.Namespace) -> tuple[Path,
     return checkout, kept_path, out
 
 
-def _read_kept(path: Path, run_id: str) -> tuple[kept_answers.KeptHeader, tuple[kept_answers.KeptAnswer, ...], kept_answers.KeptPin]:
+def _read_first(path: Path, checkout: Path, *, reader: str, rehearsal: bool) -> Manifest:
+    try:
+        path = path.expanduser().resolve()
+    except (OSError, ValueError, RuntimeError) as error:
+        raise kits.DraftError("first", "first manifest path cannot be resolved", _FIRST_MANIFEST_FIX) from error
+    if path.is_relative_to(checkout):
+        raise kits.DraftError(
+            "first", "first manifest is inside the checkout", "Move the first packet's manifest outside the checkout, then retry.",
+        )
+    try:
+        first = load_manifest(path)
+    except ManifestError as error:
+        raise kits.DraftError("first", error.problem, error.fix) from error
+    if first.kind == panel_record.SECOND_READER:
+        raise kits.DraftError("first", "the manifest is for a second-reader packet", _FIRST_MANIFEST_FIX)
+    first_is_rehearsal = first.kind == panel_record.REHEARSAL
+    if rehearsal != first_is_rehearsal:
+        action = "Pass" if first_is_rehearsal else "Remove"
+        raise kits.DraftError(
+            "first", "--rehearsal does not match the first packet's kind",
+            f"{action} --rehearsal for this first packet, then retry.",
+        )
+    if reader == first.reader:
+        raise kits.DraftError(
+            "first", "the second reader is the first packet's reader",
+            "Use a different attorney's role id with --reader, then retry.",
+        )
+    return first
+
+
+def _read_kept(
+    path: Path, run_id: str, *, run_fix: str,
+) -> tuple[kept_answers.KeptHeader, tuple[kept_answers.KeptAnswer, ...], kept_answers.KeptPin]:
     try:
         is_file = path.is_file()
     except OSError as error:
@@ -154,7 +207,7 @@ def _read_kept(path: Path, run_id: str) -> tuple[kept_answers.KeptHeader, tuple[
         raise kits.DraftError("kept", f"{len(kept.findings)} findings ({details})", _KEPT_FIX)
     assert kept.header is not None and kept.pin is not None
     if kept.header.run_id != run_id or kept.header.slice != _SLICE:
-        raise kits.DraftError("kept", "kept header does not name the selected synthesis run", _RUN_FIX)
+        raise kits.DraftError("kept", "kept header does not name the selected synthesis run", run_fix)
     if kept.header.judge_prompt not in _RUBRICS:
         raise kits.DraftError("kept", "judge prompt has no packet grading scale", "Use a kept run with a supported synthesis judge prompt.")
     return kept.header, kept.answers, kept.pin
@@ -166,13 +219,19 @@ def _identities(cases: set[tuple[str, int]]) -> str:
 
 def _hold_record(
     host: Host, production_dir: PathLike, header: kept_answers.KeptHeader,
-    answers: Sequence[kept_answers.KeptAnswer], pin: kept_answers.KeptPin, *, rehearsal: bool,
+    answers: Sequence[kept_answers.KeptAnswer], pin: kept_answers.KeptPin, *, rehearsal: bool, first: Manifest | None,
 ) -> panel_record.RunGradings:
     run = panel_record.read_gradings(host, production_dir, header.run_id)
     if isinstance(run, Problem):
         raise kits.DraftError("record", run.problem, run.fix)
     if run is None or run.slice != header.slice:
         raise kits.DraftError("record", "selected run has no matching recorded synthesis run", _RUN_FIX)
+    if first is not None and (run.started_at, run.product_version, run.stack, header.judge_prompt, run.kept_pin) != (
+        first.run_started_at, first.product_version, first.stack, first.judge_prompt, first.kept_pin,
+    ):
+        raise kits.DraftError(
+            "record", "run identity, judge prompt, or recorded kept pin differs from the first manifest", _FIRST_RECORD_FIX,
+        )
     if run.kept_pin is None and not rehearsal:
         raise kits.DraftError("record", "run has no recorded kept pin", "Use a pinned run or pass --rehearsal to try the kit.")
     if run.kept_pin is not None and run.kept_pin != pin:
@@ -193,6 +252,12 @@ def _hold_record(
     if differing:
         raise kits.DraftError("record", f"{len(differing)} gradings differ ({_identities(differing)})", _KEPT_FIX)
     return run
+
+
+def _order_picks(picks: Iterable[_Pick], *, domain: str, seed: int) -> tuple[_Pick, ...]:
+    return tuple(sorted(picks, key=lambda pick: (
+        hash_json([domain, seed, pick.answer.case_id, pick.answer.repeat]), pick.answer.case_id, pick.answer.repeat,
+    )))
 
 
 def _draw(
@@ -230,10 +295,36 @@ def _draw(
             blind_cases.add(case_id)
     detail += ", " + ", ".join(f"{part} {blind} {blind_counts[part]}/{target}" for part, target in targets.items())
     marked = (replace(pick, arm=blind) if pick.answer.case_id in blind_cases else pick for pick in picks)
-    display = sorted(marked, key=lambda item: (
-        hash_json(["display", seed, item.answer.case_id, item.answer.repeat]), item.answer.case_id, item.answer.repeat,
-    ))
-    return tuple(display), counts, detail
+    return _order_picks(marked, domain="display", seed=seed), counts, detail
+
+
+def _draw_second(
+    first: Manifest, answers: Sequence[kept_answers.KeptAnswer], *, seed: int, random_count: int,
+) -> tuple[tuple[_Pick, ...], dict[str, int], str]:
+    random_items = [item for item in first.items if item.part == panel_record.RANDOM]
+    available = len(random_items)
+    if not 1 <= random_count <= available:
+        raise kits.DraftError(
+            "draw", "requested count is outside the first packet's random part",
+            f"Ask for at least one item and at most the first packet's {available} random items, then retry.",
+        )
+    kept = {(answer.case_id, answer.repeat): answer for answer in answers}
+    candidates: list[_Pick] = []
+    for item in random_items:
+        answer = kept.get((item.case_id, item.repeat))
+        if answer is not None and answer.judge.get("score") == item.judge_grade:
+            candidates.append(_Pick(answer, item.part, item.judge_grade, item.arm))
+    if missing := available - len(candidates):
+        raise kits.DraftError(
+            "draw", f"{missing} first packet items are missing from the kept file or have a different judge grade",
+            _FIRST_RECORD_FIX,
+        )
+
+    selected = _order_picks(candidates, domain=panel_record.SECOND_READER, seed=seed)[:random_count]
+    counts = {panel_record.RANDOM: len(selected), panel_record.FAILURE_ENRICHED: 0}
+    arms = Counter(pick.arm for pick in selected)
+    detail = f"random {len(selected)}/{available}, " + ", ".join(f"{arm} {arms[arm]}" for arm in panel_record.ARMS)
+    return _order_picks(selected, domain="display", seed=seed), counts, detail
 
 
 def _gold_captions(host: Host, production_dir: PathLike, sources: set[str]) -> dict[str, str]:
@@ -258,12 +349,17 @@ def _gold_captions(host: Host, production_dir: PathLike, sources: set[str]) -> d
 
 def _gold(
     host: Host, production_dir: PathLike, checkout: Path, picks: Sequence[_Pick], recorded_digest: str,
-    *, rehearsal: bool, stdout: TextIO,
+    *, rehearsal: bool, first_set_digest: str | None, stdout: TextIO,
 ) -> tuple[str, dict[str, _GoldPassage]]:
     result = evalset.load_set(checkout / evalset.SET_ROOT)
     loaded = result.loaded
     if not result.ok or loaded is None:
         raise kits.DraftError("gold", "the evaluation set has findings", _SET_FIX)
+    if first_set_digest is not None and loaded.digest != first_set_digest:
+        raise kits.DraftError(
+            "gold", "the evaluation set differs from the first packet's set",
+            "Run from the checkout the first packet was built from, then retry.",
+        )
     differs = loaded.digest != recorded_digest
     if differs and not rehearsal:
         raise kits.DraftError("gold", "the evaluation set differs from the recorded run's set", _SET_FIX)
@@ -315,7 +411,7 @@ def _page_json(value: object) -> str:
     return json.dumps(value, separators=(",", ":")).replace("<", r"\u003c")
 
 
-def _render_page(items: Sequence[_Item], *, reader: str, kind: str, digest: str) -> bytes:
+def _render_page(items: Sequence[_Item], *, reader: str, rehearsal: bool, digest: str) -> bytes:
     source = TEMPLATE_PATH.read_text(encoding="utf-8")
     rows = {match[1]: Template(match[2]) for match in _ROW.finditer(source)}
     body = Template(_ROW.sub("", source))
@@ -353,7 +449,7 @@ def _render_page(items: Sequence[_Item], *, reader: str, kind: str, digest: str)
                 ORDINAL=ordinal, ARM=escape(blind), QUESTION=escape(item.question), CHECK=check, CONTENT=content,
             ))
     return body.substitute(
-        TITLE="Synthesis panel rehearsal" if kind == panel_record.REHEARSAL else "Synthesis panel",
+        TITLE="Synthesis panel rehearsal" if rehearsal else "Synthesis panel",
         READER=escape(reader), DIGEST=digest, PREFIX=digest[:DIGEST_PREFIX_LENGTH], GUIDANCE=escape(items[0].rubric.guidance),
         ITEM_COUNT=str(len(items)), ITEMS="".join(rendered_items),
         JUDGE_JSON=_page_json([item.judge for item in items]), BLIND_JSON=_page_json(blind_references),
@@ -385,18 +481,35 @@ def _publish(out: Path, page: bytes, manifest: bytes) -> None:
 
 def _write_packet(
     out: Path, header: kept_answers.KeptHeader, run: panel_record.RunGradings, picks: Sequence[_Pick],
-    *, set_digest: str, gold_passages: Mapping[str, _GoldPassage],
-    kind: str, reader: str, seed: int, asked: dict[str, int], drawn: dict[str, int],
+    *, set_digest: str, kept_file_pin: kept_answers.KeptPin, gold_passages: Mapping[str, _GoldPassage],
+    first: Manifest | None, rehearsal: bool, reader: str, seed: int, asked: dict[str, int], drawn: dict[str, int],
 ) -> str:
-    items = tuple(
-        _item(ordinal, pick, _RUBRICS[header.judge_prompt], gold_passages.get(pick.answer.case_id))
-        for ordinal, pick in enumerate(picks, 1)
-    )
+    originals = {} if first is None else {(item.case_id, item.repeat): item for item in first.items}
+    rubric = _RUBRICS[header.judge_prompt]
+    items: list[_Item] = []
+    differing: list[int] = []
+    for ordinal, pick in enumerate(picks, 1):
+        original = originals[(pick.answer.case_id, pick.answer.repeat)] if first is not None else None
+        item = _item(ordinal if original is None else original.ordinal, pick, rubric, gold_passages.get(pick.answer.case_id))
+        if original is not None and item.content_hash() != original.content_hash:
+            differing.append(original.ordinal)
+        items.append(item)
+    if differing:
+        ordinals = ", ".join(map(str, sorted(differing)))
+        raise kits.DraftError(
+            "write", f"{len(differing)} items differ from the first packet's content (first packet ordinals: {ordinals})",
+            "Use the kept answers file and checkout the first packet was built from, then retry.",
+        )
+    kind = panel_record.REHEARSAL if rehearsal else panel_record.SITTING
+    if first is not None:
+        items = [replace(item, ordinal=ordinal) for ordinal, item in enumerate(items, 1)]
+        kind = panel_record.SECOND_READER
     manifest: dict[str, object] = {
         "packet_format": PACKET_FORMAT, "kind": kind, "run_id": header.run_id,
         "run_started_at": run.started_at.isoformat(), "product_version": run.product_version, "stack": run.stack,
-        "kept_pin": None if run.kept_pin is None else {"lines": run.kept_pin.lines, "sha256": run.kept_pin.sha256},
+        "kept_pin": None if run.kept_pin is None else asdict(run.kept_pin),
         "judge_prompt": header.judge_prompt, "reader": reader, "seed": seed, "set_digest": set_digest,
+        "first_digest": None if first is None else first.digest, "kept_file_pin": asdict(kept_file_pin),
         "items": [
             {"ordinal": item.ordinal, "case_id": pick.answer.case_id, "repeat": pick.answer.repeat,
              "part": pick.part, "judge_grade": pick.score, "arm": item.arm, "basis": item.basis,
@@ -408,7 +521,7 @@ def _write_packet(
     digest = packet_digest(manifest)
     manifest["digest"] = digest
     try:
-        page = _render_page(items, reader=reader, kind=kind, digest=digest)
+        page = _render_page(items, reader=reader, rehearsal=rehearsal, digest=digest)
     except (OSError, KeyError, ValueError) as error:
         raise kits.DraftError("write", "packet template could not be rendered", "Restore the kit's packet template, then retry.") from error
     payload = json.dumps({key: manifest[key] for key in MANIFEST_KEYS}, separators=(",", ":")) + "\n"
@@ -425,21 +538,36 @@ def _run(
     host: Host, production_dir: PathLike, checkout: Path, kept_path: Path, out: Path,
     options: argparse.Namespace, stdout: TextIO,
 ) -> None:
-    header, answers, pin = _read_kept(kept_path, options.run)
+    first = None
+    if options.first is not None:
+        first = _read_first(options.first, checkout, reader=options.reader, rehearsal=options.rehearsal)
+        first_random_count = sum(item.part == panel_record.RANDOM for item in first.items)
+        print(f"first: ok → {first.kind}, {first.digest[:DIGEST_PREFIX_LENGTH]}, random {first_random_count}", file=stdout)
+
+    if first is None:
+        header, answers, pin = _read_kept(kept_path, options.run, run_fix=_RUN_FIX)
+    else:
+        header, answers, pin = _read_kept(kept_path, first.run_id, run_fix=_FIRST_KEPT_FIX)
+        if pin != first.kept_file_pin:
+            raise kits.DraftError("kept", "kept file differs from the first packet's kept file pin", _FIRST_KEPT_FIX)
     print(f"kept: ok → {len(answers)} answers", file=stdout)
-    run = _hold_record(host, production_dir, header, answers, pin, rehearsal=options.rehearsal)
+    run = _hold_record(host, production_dir, header, answers, pin, rehearsal=options.rehearsal, first=first)
     pin_status = "unpinned rehearsal" if run.kept_pin is None else "kept pin matches"
     print(f"record: ok → {len(run.gradings)} gradings match, {pin_status}", file=stdout)
-    picks, drawn, detail = _draw(answers, seed=options.seed, random_count=options.random, enriched_count=options.enriched)
+    enriched_count = options.enriched if first is None else 0
+    if first is None:
+        picks, drawn, detail = _draw(answers, seed=options.seed, random_count=options.random, enriched_count=enriched_count)
+    else:
+        picks, drawn, detail = _draw_second(first, answers, seed=options.seed, random_count=options.random)
     print(f"draw: ok → {detail}", file=stdout)
     set_digest, passages = _gold(
-        host, production_dir, checkout, picks, run.set_digest, rehearsal=options.rehearsal, stdout=stdout,
+        host, production_dir, checkout, picks, run.set_digest, rehearsal=options.rehearsal,
+        first_set_digest=None if first is None else first.set_digest, stdout=stdout,
     )
-    kind = panel_record.REHEARSAL if options.rehearsal else panel_record.SITTING
     digest = _write_packet(
-        out, header, run, picks, set_digest=set_digest, gold_passages=passages,
-        kind=kind, reader=options.reader, seed=options.seed,
-        asked={panel_record.RANDOM: options.random, panel_record.FAILURE_ENRICHED: options.enriched}, drawn=drawn,
+        out, header, run, picks, set_digest=set_digest, kept_file_pin=pin, gold_passages=passages,
+        first=first, rehearsal=options.rehearsal, reader=options.reader, seed=options.seed,
+        asked={panel_record.RANDOM: options.random, panel_record.FAILURE_ENRICHED: enriched_count}, drawn=drawn,
     )
     print(f"write: ok → packet.html and manifest.json, {digest}", file=stdout)
 
@@ -450,10 +578,11 @@ def _parser(errors: TextIO) -> argparse.ArgumentParser:
         description="Build a synthesis panel packet from a recorded run's kept answers.",
     )
     parser.add_argument("kept", type=Path, metavar="KEPT_FILE")
-    parser.add_argument("--run", required=True, metavar="RUN_ID")
+    parser.add_argument("--run", metavar="RUN_ID")
+    parser.add_argument("--first", type=Path, metavar="MANIFEST", help="Build a second-reader packet from the first packet's manifest.")
     parser.add_argument("--reader", required=True, metavar="ROLE_ID")
     parser.add_argument("--random", type=int, required=True, metavar="N")
-    parser.add_argument("--enriched", type=int, required=True, metavar="N")
+    parser.add_argument("--enriched", type=int, metavar="N")
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True, metavar="DIR")
     parser.add_argument("--rehearsal", action="store_true")

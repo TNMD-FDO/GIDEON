@@ -115,7 +115,16 @@ sudo python3 -B -m tools.panel.packets "<kept file>" --run "<run id>" \
   --seed "<seed>" --out "<output directory>"
 ```
 
-Keep `manifest.json` and give the attorney `packet.html`. The page works in a fixed order:
+Keep `manifest.json` and give the attorney `packet.html`.
+
+When the approved request asks for a second reader, build that attorney's packet from the first packet's manifest and the same kept file before closing the kept file. The builder draws the requested count from the first packet's random part by the second seed, and keeps each item's arm and content. Use a different attorney's role ID. Pass `--rehearsal` only when the first packet is a rehearsal. Send both packets together.
+
+```sh
+sudo python3 -B -m tools.panel.packets "<kept file>" --first "<first output directory>/manifest.json" \
+  --reader "<second role id>" --random "<second count>" --seed "<second seed>" --out "<second output directory>"
+```
+
+The page works in a fixed order:
 
 1. On an item that shows its reference, the attorney first checks the reference as holding or as wrong or incomplete. The check is against the case's gold passage, or against the answer's evidence where the case has none. The grade opens after the check.
 2. About a third of the items hide the reference. The attorney grades those on their own reading of the question.
@@ -123,7 +132,7 @@ Keep `manifest.json` and give the attorney `packet.html`. The page works in a fi
 4. The attorney saves the frozen grades file, `panel-grades-frozen.txt`, and confirms the save to see the judge's grade and reason.
 5. The attorney chooses one reason code for each item where the grades disagree, then saves the completed grades file, `panel-grades.txt`, and returns it.
 
-Take in the completed file with its matching manifest. Intake refuses the frozen file while a code is owed. It also refuses a packet built before this release's packet format; rebuild such a packet.
+Take in the completed file with its matching manifest. Intake refuses the frozen file while a code is owed. It also refuses a packet built before this release's packet format; rebuild such a packet. Take in the first reader's file first. Intake refuses a second reader's file until the first packet's sitting is recorded; that refusal writes nothing.
 
 ```sh
 sudo python3 -B -m tools.panel.intake "<output directory>/manifest.json" "<grades file>"
@@ -131,7 +140,9 @@ sudo python3 -B -m tools.panel.intake "<output directory>/manifest.json" "<grade
 
 Check that intake reads back the recorded grades and reports M18. For each part, intake also lists the references marked wrong or incomplete by case ID, separating gold from evidence checks. It counts disagreements by reference arm and reports each reason code's count. Nothing reads these figures. A later sitting for the same release replaces the earlier sitting's figure on the Eval board. To try the kit, add `--rehearsal` to both commands. Rehearsal grades never count toward M18.
 
-Once the panel packet is built and every judge has graded the answers, remove the kept file with `gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from the install directory. The command checks the kept file against its recorded pin before removing it.
+A second reader's intake records the grades as a second-reader sitting paired to the first packet. It prints the two readers' agreement on M18's cut: the disagreements with their 95 % Wilson interval, the quadratic-weighted κ, and a 4×4 table with the first reader by rows. It then prints the second reader's random part against the judge. It prints no M18 line, and a second reader's grades never enter M18 or replace a sitting. Nothing reads the agreement.
+
+Once every requested packet is built, the second reader's included, and every judge has graded the answers, remove the kept file with `gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from the install directory. The command checks the kept file against its recorded pin before removing it. A second reader's packet cannot be built after the close.
 
 ## 11. Merge and tag
 

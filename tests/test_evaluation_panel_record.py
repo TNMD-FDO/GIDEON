@@ -18,6 +18,7 @@ from gideon.host.report import Problem
 RUN = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 SITTING_ID = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff"
 PACKET = hashlib.sha256(b"fictitious moon court packet").hexdigest()
+FIRST_PACKET = hashlib.sha256(b"fictitious first moon court packet").hexdigest()
 SET_DIGEST = hashlib.sha256(b"fictitious moon court eval set").hexdigest()
 STARTED = datetime(2026, 11, 25, 3, 0, tzinfo=UTC)
 RECORDED = datetime(2026, 12, 12, 16, 0, tzinfo=UTC)
@@ -171,6 +172,53 @@ class Disagreement(unittest.TestCase):
         for ordered in ((original, tied), (tied, original)):
             self.assertEqual(panel_record.standing_sittings(ordered), {VERSION: (original, 1)})
 
+    def test_second_reader_neither_stands_nor_supersedes_a_sitting(self) -> None:
+        first = replace(_sitting_fixture(), packet_digest=FIRST_PACKET)
+        second = replace(
+            first, kind=panel_record.SECOND_READER, packet_digest=PACKET, first_packet_digest=first.packet_digest,
+            at=RECORDED + timedelta(days=1), reader="attorney-mars", grades=first.grades[:1],
+        )
+        self.assertEqual(panel_record.standing_sittings((second, first)), {VERSION: (first, 0)})
+        self.assertEqual(panel_record.standing_sittings((first, second)), {VERSION: (first, 0)})
+        self.assertEqual(panel_record.standing_sittings((second,)), {})
+
+
+class ReaderAgreement(unittest.TestCase):
+    def test_every_pair_uses_the_same_disagreement_cut_and_orients_the_table(self) -> None:
+        crossing = {(0, 2), (0, 3), (1, 2), (1, 3), (2, 0), (2, 1), (3, 0), (3, 1)}
+        grade = _sitting_fixture().grades[0]
+        for first in range(4):
+            for second in range(4):
+                with self.subTest(first=first, second=second):
+                    figures = panel_record.agreement_figures(
+                        (replace(grade, reader_grade=first),), (replace(grade, reader_grade=second),),
+                    )
+                    table = tuple(tuple(int((row, column) == (first, second)) for column in range(4)) for row in range(4))
+                    self.assertEqual(figures, panel_record.AgreementFigures(
+                        1, int((first, second) in crossing), int(first != second), int(abs(first - second) >= 2),
+                        None if first == second else 0.0, table,
+                    ))
+
+    def test_kappa_pairs_by_case_and_repeat_across_different_ordinals(self) -> None:
+        grade = _sitting_fixture().grades[0]
+        pairs = (("moon-case", 1, 0, 0), ("moon-case", 2, 0, 0), ("mars-case", 1, 1, 2), ("mars-case", 2, 3, 1))
+        first = [replace(grade, ordinal=n, case_id=case, repeat=repeat, reader_grade=left)
+                 for n, (case, repeat, left, _) in enumerate(pairs, 1)]
+        second = [replace(grade, ordinal=n, case_id=case, repeat=repeat, reader_grade=right)
+                  for n, (case, repeat, _, right) in enumerate(reversed(pairs), 1)]
+        figures = panel_record.agreement_figures(iter(first), iter(second))
+        self.assertEqual((figures.items, figures.disagreements, figures.differing, figures.two_apart), (4, 2, 2, 1))
+        self.assertEqual(figures.table, ((2, 0, 0, 0), (0, 0, 1, 0), (0, 0, 0, 0), (0, 1, 0, 0)))
+        # The observed squared distances total 5 and the marginal products yield 9 after dividing by 4.
+        assert figures.kappa is not None
+        self.assertAlmostEqual(figures.kappa, 1 - 5 / 9)
+
+    def test_an_item_without_a_partner_raises(self) -> None:
+        first = _sitting_fixture().grades[0]
+        for grade in (replace(first, case_id="mars-case"), replace(first, repeat=first.repeat + 1)):
+            with self.subTest(grade=grade), self.assertRaisesRegex(ValueError, "has no first reader's grade"):
+                panel_record.agreement_figures((first,), (first, grade))
+
 
 class Reads(unittest.TestCase):
     def _statement(self, host: FakeHost, key: str) -> str:
@@ -247,6 +295,25 @@ class Reads(unittest.TestCase):
                 self.assertIsInstance(result, Problem)
                 self.assertIn("row is invalid", repr(result))
                 self.assertNotIn(PRIVATE, repr(result))
+
+    def test_sitting_projects_and_groups_the_first_digest_and_validates_each_kind(self) -> None:
+        original = _sitting_fixture()
+        for kind in (*panel_record.KINDS, PRIVATE):
+            for digest in (None, FIRST_PACKET, FIRST_PACKET[:-1], FIRST_PACKET.upper(), "", PRIVATE):
+                with self.subTest(kind=kind, first_packet_digest=digest):
+                    sitting = replace(original, kind=kind, first_packet_digest=digest)
+                    host = FakeHost(stdout=json.dumps(_sitting_row(sitting)))
+                    result = panel_record.read_sitting(host, RENDERED, PACKET)
+                    expected = FIRST_PACKET if kind == panel_record.SECOND_READER else None
+                    if kind in panel_record.KINDS and digest == expected:
+                        self.assertEqual(result, sitting)
+                        statement = self._statement(host, PACKET)
+                        self.assertRegex(statement.split("json_agg", 1)[0], r"\bfirst_packet_digest\b")
+                        self.assertRegex(statement.split("GROUP BY", 1)[1], r"\bfirst_packet_digest\b")
+                    else:
+                        assert isinstance(result, Problem)
+                        self.assertIn("row is invalid", result.problem)
+                        self.assertNotIn(PRIVATE, repr(result))
 
     def test_gradings_rejects_missing_or_malformed_set_digest(self) -> None:
         run = _run_row(None)
@@ -359,6 +426,41 @@ class Writes(unittest.TestCase):
                 assert isinstance(result, Problem)
                 self.assertIn("require a valid arm and reference check", result.problem)
                 self.assertIn("completed grades file", result.fix)
+                self.assertEqual(host.calls, [])
+
+    def test_each_kind_binds_the_first_digest_or_converts_an_empty_binding_to_null(self) -> None:
+        for kind, digest in (
+            (panel_record.SITTING, None), (panel_record.REHEARSAL, None), (panel_record.SECOND_READER, FIRST_PACKET),
+        ):
+            with self.subTest(kind=kind):
+                grades = self.sitting.grades if digest is None else self.sitting.grades[:1]
+                sitting = replace(self.sitting, kind=kind, first_packet_digest=digest, grades=grades)
+                host = FakeHost()
+                self.assertIsNone(panel_record.write_sitting(host, RENDERED, sitting))
+                [(argv, sql)] = host.calls
+                self.assertEqual(argv, PSQL)
+                self.assertNotIn(FIRST_PACKET, " ".join(argv))
+                assert sql is not None
+                [binding] = re.findall(r"^\\set first_packet_digest .+$", sql, re.M)
+                self.assertEqual(read_psql_set(binding, "first_packet_digest"), digest or "")
+                self.assertEqual(sql.count("NULLIF(:'first_packet_digest', '')"), len(grades))
+
+    def test_writer_refuses_first_digest_errors_before_psql(self) -> None:
+        host = FakeHost()
+        for kind, digest, problem in (
+            (panel_record.SECOND_READER, None, "requires the first packet's full SHA-256 digest"),
+            (panel_record.SECOND_READER, PRIVATE, "requires the first packet's full SHA-256 digest"),
+            (panel_record.SITTING, FIRST_PACKET, "only a second-reader sitting can carry a first packet digest"),
+            (panel_record.REHEARSAL, FIRST_PACKET, "only a second-reader sitting can carry a first packet digest"),
+            (panel_record.SECOND_READER, self.sitting.packet_digest, "must differ from the sitting's packet digest"),
+        ):
+            with self.subTest(kind=kind, first_packet_digest=digest):
+                invalid = replace(self.sitting, kind=kind, first_packet_digest=digest)
+                result = panel_record.write_sitting(host, RENDERED, invalid)
+                assert isinstance(result, Problem)
+                self.assertIn(problem, result.problem)
+                self.assertEqual(result.fix, "Use the packet's original manifest from the build, then retry.")
+                self.assertNotIn(PRIVATE, repr(result))
                 self.assertEqual(host.calls, [])
 
     def test_writer_refuses_line_controls_before_starting_psql(self) -> None:

@@ -1,18 +1,41 @@
-"""The host stream's output, child status, and process lifetime over real pipes."""
+"""Host child streams and metadata reads over real descriptors and files."""
 
 import os
 import signal
+import stat
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext, suppress
+from collections.abc import Iterator
+from contextlib import (
+    ExitStack,
+    contextmanager,
+    nullcontext,
+    redirect_stderr,
+    redirect_stdout,
+    suppress,
+)
 from pathlib import Path
+from typing import TextIO
+from unittest.mock import patch
 
-from gideon.host.sysio import _STREAM_STDERR_LIMIT, RealHost
+from gideon.host.sysio import _STREAM_STDERR_LIMIT, LstatHost, RealHost, TerminalHost
 
 
 class EarlyExit(Exception):
     """A failure raised by the consumer while the child is still running."""
+
+
+class NonFollowingStat(unittest.TestCase):
+    def test_lstat_reads_the_link_and_stat_reads_its_target(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "fixture-file"
+            target.touch()
+            link = Path(root) / "fixture-link"
+            link.symlink_to(target)
+            host: LstatHost = RealHost()
+            self.assertTrue(stat.S_ISLNK(host.lstat(link).st_mode))
+            self.assertTrue(stat.S_ISREG(host.stat(link).st_mode))
 
 
 def reap_if_left(pid: int) -> None:
@@ -22,6 +45,75 @@ def reap_if_left(pid: int) -> None:
             with suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
+
+
+@contextmanager
+def inherited_descriptors(*streams: TextIO) -> Iterator[None]:
+    """Give a child fixture files on descriptors zero, one, and two."""
+
+    with ExitStack() as restore:
+        for descriptor, stream in enumerate(streams):
+            previous = os.dup(descriptor)
+            restore.callback(os.close, previous)
+            restore.callback(os.dup2, previous, descriptor)
+            os.dup2(stream.fileno(), descriptor)
+        yield
+
+
+class AttachedRun(unittest.TestCase):
+    def test_child_inherits_all_streams_after_the_parent_flushes(self) -> None:
+        child = """
+import os
+import sys
+
+print(sys.stdin.read().strip())
+print(os.getcwd())
+print(os.environ['FIXTURE_ATTACHED_MARKER'], file=sys.stderr)
+raise SystemExit(23)
+"""
+        host: TerminalHost = RealHost()
+        with (
+            tempfile.TemporaryDirectory() as root,
+            tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stdin,
+            tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stdout,
+            tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr,
+        ):
+            cwd = Path(root).resolve()
+            stdin.write("fictitious child input\n")
+            stdin.seek(0)
+            with inherited_descriptors(stdin, stdout, stderr), redirect_stdout(stdout), redirect_stderr(stderr):
+                print("fictitious parent output")
+                print("fictitious parent diagnostic", file=sys.stderr)
+                code = host.run_attached(
+                    [sys.executable, "-B", "-c", child], cwd=cwd,
+                    env={"FIXTURE_ATTACHED_MARKER": "fictitious child diagnostic"},
+                )
+            self.assertEqual(code, 23)
+            stdout.seek(0)
+            stderr.seek(0)
+            self.assertEqual(stdout.read(), f"fictitious parent output\nfictitious child input\n{cwd}\n")
+            self.assertEqual(stderr.read(), "fictitious parent diagnostic\nfictitious child diagnostic\n")
+
+    def test_interrupt_while_waiting_continues_waiting_for_the_same_child(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch("gideon.host.sysio.subprocess.Popen") as launch:
+            child = launch.return_value
+            child.wait.side_effect = [KeyboardInterrupt, 23]
+            argv = ["fictitious-attached-command"]
+            self.assertEqual(RealHost().run_attached(argv, cwd=root), 23)
+            launch.assert_called_once_with(argv, cwd=root, env=None)
+            self.assertEqual(child.wait.call_count, 2)
+            child.terminate.assert_not_called()
+            child.kill.assert_not_called()
+
+    def test_absent_binary_returns_127_but_a_missing_working_directory_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            absent = str(Path(root) / "fictitious-missing-attached-command")
+            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr, redirect_stderr(stderr):
+                self.assertEqual(RealHost().run_attached([absent], cwd=root), 127)
+                stderr.seek(0)
+                self.assertEqual(stderr.read(), f"{absent}: command not found\n")
+            with self.assertRaises(FileNotFoundError):
+                RealHost().run_attached([sys.executable], cwd=absent)
 
 
 class Stream(unittest.TestCase):

@@ -1,149 +1,27 @@
-"""Record panel grades with their arm, reference check, and reason code, then report the sitting's figures."""
+"""Record panel grades and report sitting figures, pairing a second reader with the first sitting."""
 
 import argparse
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
-from datetime import date, datetime
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from typing import Final, TextIO
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from gideon.evaluation import panel_record
-from gideon.evaluation.judgments import ATTORNEY_ROLE_PATTERN
 from gideon.host import report
-from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike, RealHost
 from tools import kits
-from tools.panel import (
-    DIGEST_PREFIX_LENGTH,
-    ITEM_KEYS,
-    MANIFEST_KEYS,
-    PACKET_FORMAT,
-    packet_digest,
-)
+from tools.panel import DIGEST_PREFIX_LENGTH
+from tools.panel.manifest import Item, Manifest, ManifestError, load_manifest
 
 _COMMAND: Final = "sudo python3 -B -m tools.panel.intake"
-_MANIFEST_FIX: Final = "Use the original manifest from the packet build, then retry."
-_FORMAT_FIX: Final = "Build the packet again with this release's panel packet builder, then retry."
 _GRADES_FIX: Final = "Use this packet's completed grades file with a valid date and one line per item, then retry."
 _ALREADY_RECORDED_FIX: Final = "Use the existing record for this packet, or build a different packet for a new sitting."
-_PARTS: Final = (panel_record.RANDOM, panel_record.FAILURE_ENRICHED)
-
-
-@dataclass(frozen=True, slots=True)
-class _Item:
-    ordinal: int
-    case_id: str
-    repeat: int
-    part: str
-    judge_grade: int
-    arm: str
-    basis: str
-
-
-@dataclass(frozen=True, slots=True)
-class _Manifest:
-    kind: str
-    run_id: str
-    run_started_at: datetime
-    product_version: str
-    stack: str
-    judge_prompt: str
-    reader: str
-    digest: str
-    items: tuple[_Item, ...]
-
-
-def _invalid_manifest() -> kits.IntakeError:
-    return kits.IntakeError("manifest", "manifest has an invalid packet shape", _MANIFEST_FIX)
-
-
-def _identifier(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and not any(character in value for character in "\r\n\x00")
-
-
-def _counts(value: object) -> bool:
-    return (
-        isinstance(value, Mapping) and value.keys() == set(_PARTS)
-        and all(type(count) is int and count >= 0 for count in value.values())
-    )
-
-
-def _items(value: object) -> tuple[_Item, ...]:
-    if not isinstance(value, list) or not value:
-        raise _invalid_manifest()
-    items: list[_Item] = []
-    identities: set[tuple[str, int]] = set()
-    for raw in value:
-        if not isinstance(raw, dict) or raw.keys() != set(ITEM_KEYS):
-            raise _invalid_manifest()
-        ordinal, case_id, repeat, part, grade = (
-            raw["ordinal"], raw["case_id"], raw["repeat"], raw["part"], raw["judge_grade"],
-        )
-        arm, basis = raw["arm"], raw["basis"]
-        if (
-            type(ordinal) is not int or ordinal < 1 or not _identifier(case_id)
-            or type(repeat) is not int or repeat < 1 or part not in _PARTS
-            or type(grade) is not int or not 0 <= grade <= 3 or not kits.is_hex(raw["content_hash"])
-            or arm not in panel_record.ARMS or basis not in panel_record.BASES or (case_id, repeat) in identities
-        ):
-            raise _invalid_manifest()
-        items.append(_Item(ordinal, case_id, repeat, part, grade, arm, basis))
-        identities.add((case_id, repeat))
-    items.sort(key=lambda item: item.ordinal)
-    if any(item.ordinal != ordinal for ordinal, item in enumerate(items, 1)):
-        raise _invalid_manifest()
-    return tuple(items)
-
-
-def _load_manifest(path: Path, *, rehearsal: bool) -> _Manifest:
-    try:
-        manifest = kits.read_manifest(
-            path, keys=MANIFEST_KEYS, format_field="packet_format", format_value=PACKET_FORMAT,
-            unreadable=lambda: kits.IntakeError("manifest", "manifest cannot be read as UTF-8", _MANIFEST_FIX),
-            not_json=lambda: kits.IntakeError("manifest", "manifest is not JSON", _MANIFEST_FIX),
-            unsupported_format=lambda: kits.IntakeError("manifest", "unsupported packet format", _FORMAT_FIX),
-            invalid_shape=_invalid_manifest,
-        )
-    except RecursionError as error:
-        raise _invalid_manifest() from error
-    kind, reader = manifest["kind"], manifest["reader"]
-    raw_run, raw_start, stack = manifest["run_id"], manifest["run_started_at"], manifest["stack"]
-    version, prompt, kept_pin = manifest["product_version"], manifest["judge_prompt"], manifest["kept_pin"]
-    if (
-        kind not in (panel_record.SITTING, panel_record.REHEARSAL)
-        or not isinstance(reader, str) or ATTORNEY_ROLE_PATTERN.fullmatch(reader) is None
-        or not isinstance(raw_run, str) or not isinstance(raw_start, str) or stack not in (PRODUCTION_STACK, CI_STACK)
-        or not _identifier(version) or not _identifier(prompt)
-        or type(manifest["seed"]) is not int or not kits.is_hex(manifest["digest"])
-        or not kits.is_hex(manifest["set_digest"])
-        or not _counts(manifest["asked"]) or not _counts(manifest["drawn"])
-    ):
-        raise _invalid_manifest()
-    if kept_pin is not None and (
-        not isinstance(kept_pin, dict) or kept_pin.keys() != {"lines", "sha256"}
-        or type(kept_pin["lines"]) is not int or kept_pin["lines"] < 1 or not kits.is_hex(kept_pin["sha256"])
-    ):
-        raise _invalid_manifest()
-    items = _items(manifest["items"])
-    try:
-        run_id = str(UUID(raw_run))
-        started = datetime.fromisoformat(raw_start)
-        digest = packet_digest(manifest)
-    except (ValueError, OverflowError) as error:
-        raise _invalid_manifest() from error
-    if started.utcoffset() is None:
-        raise _invalid_manifest()
-    if digest != manifest["digest"]:
-        raise kits.IntakeError("manifest", "packet digest does not match the manifest", _MANIFEST_FIX)
-    if rehearsal != (kind == panel_record.REHEARSAL):
-        fix = "Pass --rehearsal for this packet." if kind == panel_record.REHEARSAL else "Remove --rehearsal for this packet."
-        raise kits.IntakeError("manifest", "--rehearsal does not match the packet kind", fix)
-    return _Manifest(kind, run_id, started, version, stack, prompt, reader, digest, items)
 
 
 def _date(text: str) -> date | None:
@@ -155,7 +33,7 @@ def _date(text: str) -> date | None:
         return None
 
 
-def _read_grades(path: Path, manifest: _Manifest) -> tuple[date, tuple[panel_record.PanelGrade, ...]]:
+def _read_grades(path: Path, manifest: Manifest) -> tuple[date, tuple[panel_record.PanelGrade, ...]]:
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except (OSError, ValueError) as error:
@@ -231,7 +109,7 @@ def _read_grades(path: Path, manifest: _Manifest) -> tuple[date, tuple[panel_rec
     return sat_on, tuple(grades[item.ordinal] for item in manifest.items)
 
 
-def _hold_record(host: Host, production_dir: PathLike, manifest: _Manifest) -> None:
+def _hold_record(host: Host, production_dir: PathLike, manifest: Manifest) -> None:
     run = panel_record.read_gradings(host, production_dir, manifest.run_id)
     if isinstance(run, Problem):
         raise kits.IntakeError("record", run.problem, run.fix)
@@ -248,6 +126,54 @@ def _hold_record(host: Host, production_dir: PathLike, manifest: _Manifest) -> N
         raise kits.IntakeError("record", existing.problem, existing.fix)
     if existing is not None:
         raise kits.IntakeError("record", "packet is already recorded", _ALREADY_RECORDED_FIX)
+
+
+def _hold_first(host: Host, production_dir: PathLike, manifest: Manifest, *, rehearsal: bool) -> panel_record.Sitting:
+    assert manifest.first_digest is not None
+    first = panel_record.read_sitting(host, production_dir, manifest.first_digest)
+    if isinstance(first, Problem):
+        raise kits.IntakeError("record", first.problem, first.fix)
+    if first is None:
+        raise kits.IntakeError(
+            "record", "the first packet's sitting is not recorded",
+            f"Record the first packet with {_COMMAND} <first manifest> <first grades file> [--rehearsal], then retry.",
+        )
+    if first.kind == panel_record.SECOND_READER:
+        raise kits.IntakeError(
+            "record", "the first packet is recorded as a second-reader sitting",
+            "Use a second-reader packet built from a first reader's manifest, then retry.",
+        )
+    first_is_rehearsal = first.kind == panel_record.REHEARSAL
+    if rehearsal != first_is_rehearsal:
+        action = "Pass" if first_is_rehearsal else "Remove"
+        raise kits.IntakeError(
+            "record", "--rehearsal does not match the first sitting's kind",
+            f"{action} --rehearsal for this packet, then retry.",
+        )
+    if first.reader == manifest.reader:
+        raise kits.IntakeError(
+            "record", "the second reader is the first sitting's reader",
+            "Use a second-reader packet for a different attorney's role id, then retry.",
+        )
+    if (first.run_id, first.run_started_at) != (manifest.run_id, manifest.run_started_at):
+        raise kits.IntakeError(
+            "record", "the first sitting is from another run",
+            "Use the second-reader packet built for the first sitting's run, then retry.",
+        )
+
+    by_item = {(grade.case_id, grade.repeat): grade for grade in first.grades if grade.part == panel_record.RANDOM}
+    differing: list[int] = []
+    for item in manifest.items:
+        grade = by_item.get((item.case_id, item.repeat))
+        if grade is None or (grade.judge_grade, grade.arm) != (item.judge_grade, item.arm):
+            differing.append(item.ordinal)
+    if differing:
+        ordinals = ", ".join(map(str, differing))
+        raise kits.IntakeError(
+            "record", f"{len(differing)} items do not match the first sitting's random part (second packet ordinals: {ordinals})",
+            "Use the second-reader manifest the builder wrote from that first packet, then retry.",
+        )
+    return first
 
 
 def _write(host: Host, production_dir: PathLike, sitting: panel_record.Sitting, stdout: TextIO) -> panel_record.Sitting:
@@ -271,25 +197,56 @@ def _write(host: Host, production_dir: PathLike, sitting: panel_record.Sitting, 
     return recorded
 
 
+def _disagreement_share(disagreements: int, items: int) -> str:
+    interval = panel_record.wilson_interval(disagreements, items)
+    if interval is None:
+        return "not measurable"
+    low, high = interval
+    return f"{disagreements / items:.1%} ({disagreements}/{items}), 95% Wilson interval {low:.1%} to {high:.1%}"
+
+
+def _agreement_summary(
+    first: panel_record.Sitting, grades: tuple[panel_record.PanelGrade, ...], *, prefix: str, stdout: TextIO,
+) -> None:
+    first_grades = (grade for grade in first.grades if grade.part == panel_record.RANDOM)
+    figures = panel_record.agreement_figures(first_grades, grades)
+    label = f"agreement: {prefix}"
+    print(f"{label}paired items → {figures.items}", file=stdout)
+    print(f"{label}reader disagreements → {_disagreement_share(figures.disagreements, figures.items)}", file=stdout)
+    kappa = "not measurable" if figures.kappa is None else f"{figures.kappa:.3f}"
+    print(f"{label}quadratic-weighted κ → {kappa}", file=stdout)
+    for first_grade, row in enumerate(figures.table):
+        counts_by_second = " ".join(map(str, row))
+        print(f"{label}first reader {first_grade} → {counts_by_second} (second reader 0–3)", file=stdout)
+
+
 def _summary(
-    grades: tuple[panel_record.PanelGrade, ...], items: tuple[_Item, ...], *, proposed: bool, kind: str, stdout: TextIO,
+    grades: tuple[panel_record.PanelGrade, ...], items: tuple[Item, ...],
+    *, proposed: bool, kind: str, first: panel_record.Sitting | None, stdout: TextIO,
 ) -> None:
     figures = panel_record.part_figures(grades)
     checks_by_part = panel_record.check_figures(grades)
     case_bases = {(item.part, item.case_id): item.basis for item in items}
     prefix = "proposed " if proposed else ""
-    for part, counts in figures.items():
+    if first is not None:
+        _agreement_summary(first, grades, prefix=prefix, stdout=stdout)
+    parts = tuple(figures) if first is None else (panel_record.RANDOM,)
+    for part in parts:
+        counts = figures[part]
+        label = f"summary: {prefix}{part}"
+        if first is not None:
+            label += " (second reader against the judge)"
         print(
-            f"summary: {prefix}{part} → {counts.items} items, {counts.disagreements} disagreements, "
+            f"{label} → {counts.items} items, {counts.disagreements} disagreements, "
             f"{counts.differing} differing, {counts.two_apart} two or more apart",
             file=stdout,
         )
         kappa, table = panel_record.quadratic_weighted_kappa(grade for grade in grades if grade.part == part)
         agreement = "not measurable" if kappa is None else f"{kappa:.3f}"
-        print(f"summary: {prefix}{part} quadratic-weighted κ → {agreement}", file=stdout)
+        print(f"{label} quadratic-weighted κ → {agreement}", file=stdout)
         for reader_grade, row in enumerate(table):
             counts_by_judge = " ".join(map(str, row))
-            print(f"summary: {prefix}{part} reader {reader_grade} → {counts_by_judge} (judge 0–3)", file=stdout)
+            print(f"{label} reader {reader_grade} → {counts_by_judge} (judge 0–3)", file=stdout)
         checks = checks_by_part[part]
         by_basis = ", ".join(
             f"{basis} " + (", ".join(
@@ -301,39 +258,48 @@ def _summary(
             f"{arm} {arm_counts.disagreements}/{arm_counts.items}" for arm, arm_counts in checks.arms.items()
         )
         by_code = ", ".join(f"{code} {count}" for code, count in checks.reason_counts.items())
-        print(f"summary: {prefix}{part} references {panel_record.WRONG_OR_INCOMPLETE} → {by_basis}", file=stdout)
-        print(f"summary: {prefix}{part} disagreements by arm → {by_arm}", file=stdout)
-        print(f"summary: {prefix}{part} reason codes → {by_code}", file=stdout)
-    random = figures[panel_record.RANDOM]
-    share = random.share
-    interval = panel_record.wilson_interval(random.disagreements, random.items)
-    m18 = "not measurable"
-    if share is not None and interval is not None:
-        low, high = interval
-        m18 = f"{share:.1%} ({random.disagreements}/{random.items}), 95% Wilson interval {low:.1%} to {high:.1%}"
-    print(f"M18: {prefix}{m18}", file=stdout)
-    if kind == panel_record.REHEARSAL:
+        print(f"{label} references {panel_record.WRONG_OR_INCOMPLETE} → {by_basis}", file=stdout)
+        print(f"{label} disagreements by arm → {by_arm}", file=stdout)
+        print(f"{label} reason codes → {by_code}", file=stdout)
+    if first is None:
+        random = figures[panel_record.RANDOM]
+        print(f"M18: {prefix}{_disagreement_share(random.disagreements, random.items)}", file=stdout)
+    if (kind if first is None else first.kind) == panel_record.REHEARSAL:
         print("summary: rehearsal, no reading counts it", file=stdout)
 
 
 def _run(host: Host, production_dir: PathLike, root: Path, options: argparse.Namespace, stdout: TextIO) -> None:
-    manifest = _load_manifest(root / options.manifest, rehearsal=options.rehearsal)
+    try:
+        manifest = load_manifest(root / options.manifest)
+    except ManifestError as error:
+        raise kits.IntakeError("manifest", error.problem, error.fix) from error
+    second_reader = manifest.kind == panel_record.SECOND_READER
+    rehearsal = manifest.kind == panel_record.REHEARSAL
+    if not second_reader and options.rehearsal != rehearsal:
+        fix = "Pass --rehearsal for this packet." if rehearsal else "Remove --rehearsal for this packet."
+        raise kits.IntakeError("manifest", "--rehearsal does not match the packet kind", fix)
     print(f"manifest: ok → {manifest.kind}, {len(manifest.items)} items", file=stdout)
     sat_on, grades = _read_grades(root / options.grades, manifest)
     print(f"grades: ok → {len(grades)} grades", file=stdout)
     _hold_record(host, production_dir, manifest)
-    print("record: ok → run matches, packet is unrecorded", file=stdout)
+    detail = "run matches, packet is unrecorded"
+    first = None
+    if second_reader:
+        first = _hold_first(host, production_dir, manifest, rehearsal=options.rehearsal)
+        detail += f", first packet {first.packet_digest[:DIGEST_PREFIX_LENGTH]}, {len(grades)} paired items"
+    print(f"record: ok → {detail}", file=stdout)
     if options.dry_run:
-        _summary(grades, manifest.items, proposed=True, kind=manifest.kind, stdout=stdout)
+        _summary(grades, manifest.items, proposed=True, kind=manifest.kind, first=first, stdout=stdout)
         return
 
     sitting = panel_record.Sitting(
         sitting=str(uuid4()), kind=manifest.kind, sat_on=sat_on, packet_digest=manifest.digest,
         run_id=manifest.run_id, run_started_at=manifest.run_started_at, product_version=manifest.product_version,
         stack=manifest.stack, reader=manifest.reader, judge_prompt=manifest.judge_prompt, grades=grades,
+        first_packet_digest=manifest.first_digest,
     )
     recorded = _write(host, production_dir, sitting, stdout)
-    _summary(recorded.grades, manifest.items, proposed=False, kind=recorded.kind, stdout=stdout)
+    _summary(recorded.grades, manifest.items, proposed=False, kind=recorded.kind, first=first, stdout=stdout)
 
 
 def _parser(errors: TextIO) -> argparse.ArgumentParser:

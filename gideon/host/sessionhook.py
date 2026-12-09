@@ -7,6 +7,7 @@ data-path        Postgres, frontend uploads, backup and drill data, age identity
 rendered-secret  Rendered environment files carrying secrets
 secret           Fenced host secrets and their mounts in GIDEON containers
 packet           The feedback packet's page, conventional home, and writer
+review           The feedback review command, which shows users' text
 kept-turns       The kept-turns table in a command that also names database access
 container        Data-bearing container access and disclosure of secret env files
 database-client  Clients aimed at production or drill Postgres
@@ -101,6 +102,8 @@ PACKET_MONTH: Final = r"[0-9]{4}-(?:0[1-9]|1[0-2])"
 PACKET_COMMAND: Final = ("eval", "candidates")
 _PACKET_NAME = re.escape(PACKET_PAGE).replace(r"\{month\}", PACKET_MONTH)
 _PACKET_WORD = re.compile(rf"(?<![\w.+-]){_PACKET_NAME}(?![\w.+-])")
+# gideon/improvement/review.py owns the review command's path.
+REVIEW_COMMAND: Final = ("feedback", "review")
 KEPT_TURNS_TABLE: Final = "kept_turns"
 _KEPT_TURNS_WORD = re.compile(rf"\b{re.escape(KEPT_TURNS_TABLE)}\b", re.IGNORECASE)
 
@@ -301,12 +304,14 @@ _CONFIG_METADATA = frozenset({
 })
 _PATH_OPTIONS = frozenset({"-C", "-f"})
 _OPEN_SECRET_PATHS = frozenset(f"{SECRETS_DIR}/{name}" for name in OPEN_SECRETS)
+CLAUDE_HARNESS: Final = "claude"
 
 _REFUSALS = {
     "data-path": "This call touches a path used to store or recover users' data.",
     "rendered-secret": "This call touches a rendered environment file carrying secrets.",
     "secret": "This call touches a fenced secret or secret mount.",
     "packet": "This call touches the feedback packet, which carries users' text.",
+    "review": "This call runs the feedback review command, which shows users' text.",
     "kept-turns": "The kept-turns table carries users' text.",
     "container": "This call accesses a protected container or its secret environment.",
     "database-client": "This call directs a database client to protected Postgres.",
@@ -1184,10 +1189,12 @@ def _command_rule(
         for pair in zip(words, words[1:], strict=False):
             if pair == PACKET_COMMAND:
                 return Refusal("packet", " ".join(pair))
+            if pair == REVIEW_COMMAND:
+                return Refusal("review", " ".join(pair))
         # An exported or prefixed assignment holds for the later segments too.
         assignments.extend(word for word in words if _ASSIGNMENT.match(word))
         minimal_mode |= "CLAUDE_CODE_SIMPLE" in _assigned(words)
-        if any(posixpath.basename(word) == "claude" for word in words) and (
+        if any(posixpath.basename(word) == CLAUDE_HARNESS for word in words) and (
             minimal_mode or "--bare" in words
         ):
             return Refusal("harness")

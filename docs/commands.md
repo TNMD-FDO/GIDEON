@@ -375,6 +375,13 @@ Proposals reads waiting proposals, trigger measurements, feedback counts by mode
 **Command.** `gideon proposals [--record]`.\
 **Steps.** [docs/runbooks/release-files.md §7](runbooks/release-files.md); for testing the tally, [docs/runbooks/observability.md §7](runbooks/observability.md).
 
+### gideon feedback review
+
+Feedback review shows kept rated Legal turns one at a time, oldest rating first. A CSA runs it when the office is ready to review feedback, as root at a terminal on the server outside any agent session. The reviewer can reject a turn or write a candidate question in their own words. The command appends adopted questions to `/etc/gideon/candidates.txt`. A turn whose content changes after review returns to the queue.
+
+**Command.** `gideon feedback review --reviewer CSA-1`.\
+**Steps.** The path and role ID format above supersede the runbook's examples until it is updated. See the rule on writing a candidate in your own words in [docs/runbooks/feedback-packet.md §6](runbooks/feedback-packet.md#6-writing-a-candidate).
+
 The unimplemented commands `gideon host gpu` and `gideon registry gc` each print "not implemented" and exit 1.
 
 ## 2. The build-box tools

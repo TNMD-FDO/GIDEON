@@ -10,13 +10,17 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import TextIO
+from typing import Protocol, TextIO
 
-from gideon.host import logs, report, startscreen, tree
-from gideon.host.sysio import MergedStreamingHost, RealHost
+from gideon.host import agentsession, logs, report, startscreen, tree
+from gideon.host.sysio import MergedStreamingHost, RealHost, TerminalHost
 
 _STEP_MARKER = re.compile(r"Fix:|Next:")
 type _Command = tuple[list[str], argparse.Namespace]
+
+
+class MenuHost(MergedStreamingHost, TerminalHost, Protocol):
+    """The host operations for streamed and terminal-attached menu commands."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +119,7 @@ def _with_options(
 
 def _run_child(
     argv: Sequence[str], parsed: argparse.Namespace, *,
-    host: MergedStreamingHost, root: Path, stdout: TextIO, sudo: bool,
+    host: MenuHost, root: Path, stdout: TextIO, sudo: bool,
 ) -> list[str]:
     child = [sys.executable, "-u"]
     if sys.flags.dont_write_bytecode:
@@ -126,15 +130,24 @@ def _run_child(
 
     sentences: list[str] = []
     path = parsed.command_path
-    status = path == "status"
-    refusal_prefix = f"{report.command_name(path)}:" if path in startscreen.REFUSAL_STEP_COMMANDS else None
+    attached = path in startscreen.TERMINAL_COMMANDS
+    if attached and agentsession.in_agent_session(host):
+        print("This command runs at a terminal outside any agent session.", file=stdout)
+        return sentences
+
+    code = 126
+    stream = None
     with ExitStack() as contexts:
         try:
-            stream = contexts.enter_context(host.stream_merged(child, cwd=root, env=os.environ))
+            if attached:
+                code = host.run_attached(child, cwd=root, env=os.environ)
+            else:
+                stream = contexts.enter_context(host.stream_merged(child, cwd=root, env=os.environ))
         except OSError:
             print("The command could not be started.", file=stdout)
-            code = 126
-        else:
+        if stream is not None:
+            status = path == "status"
+            refusal_prefix = f"{report.command_name(path)}:" if path in startscreen.REFUSAL_STEP_COMMANDS else None
             interrupted = False
             code = 130
             while True:
@@ -311,7 +324,7 @@ def _choose_step(
 
 def _open_entry(
     entry: startscreen.Entry, entries: Sequence[startscreen.Entry], parser: argparse.ArgumentParser, *,
-    stdin: TextIO, stdout: TextIO, host: MergedStreamingHost, root: Path, sudo: bool,
+    stdin: TextIO, stdout: TextIO, host: MenuHost, root: Path, sudo: bool,
 ) -> None:
     command = _entry_command(entry, parser, stdin, stdout)
     while command is not None:
@@ -330,7 +343,7 @@ def _open_entry(
 
 def run_menu(
     parser: argparse.ArgumentParser, *, stdin: TextIO | None = None, stdout: TextIO | None = None,
-    host: MergedStreamingHost | None = None, tree_root: Path | None = None, uid: int | None = None,
+    host: MenuHost | None = None, tree_root: Path | None = None, uid: int | None = None,
 ) -> int:
     """Offer the start-screen commands and run them after confirmation."""
 

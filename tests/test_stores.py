@@ -74,6 +74,10 @@ MIGRATIONS = {
     ).read_text(),
     f"{ROOT}/migrations/0045_panel_grades_checks.sql": (ROOT / "migrations/0045_panel_grades_checks.sql").read_text(),
     f"{ROOT}/migrations/0046_kept_turns.sql": (ROOT / "migrations/0046_kept_turns.sql").read_text(),
+    f"{ROOT}/migrations/0047_panel_grades_second_reader.sql": (
+        ROOT / "migrations/0047_panel_grades_second_reader.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0048_kept_turns_review.sql": (ROOT / "migrations/0048_kept_turns_review.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -241,6 +245,8 @@ class Converge(unittest.TestCase):
                 "0044_eval_runs_cross_judge_kind",
                 "0045_panel_grades_checks",
                 "0046_kept_turns",
+                "0047_panel_grades_second_reader",
+                "0048_kept_turns_review",
             ),
         )
 
@@ -508,6 +514,8 @@ class Converge(unittest.TestCase):
                 "0044_eval_runs_cross_judge_kind",
                 "0045_panel_grades_checks",
                 "0046_kept_turns",
+                "0047_panel_grades_second_reader",
+                "0048_kept_turns_review",
             ),
         )
 
@@ -1246,3 +1254,42 @@ class Migration0046(unittest.TestCase):
                         tables = {name.strip().removeprefix("PUBLIC.") for name in relations.split(",")}
                         reaches_table = table in tables
                     self.assertFalse(reaches_table, f"Remove the grant on {targets} to {names}.")
+
+
+class Migration0047(unittest.TestCase):
+    def test_second_reader_widens_kind_and_requires_a_first_packet_digest(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0047_panel_grades_second_reader.sql"]
+        sql = re.sub(r"--[^\n]*", "", text)
+        statements = [" ".join(statement.split()) for statement in sql.split(";") if statement.strip()]
+        kinds = ", ".join(map(repr, panel_record.KINDS))
+        self.assertEqual(statements, [
+            "ALTER TABLE panel_grades DROP CONSTRAINT IF EXISTS panel_grades_kind_check",
+            f"ALTER TABLE panel_grades ADD CONSTRAINT panel_grades_kind_check CHECK (kind IN ({kinds}))",
+            "ALTER TABLE panel_grades ADD COLUMN IF NOT EXISTS first_packet_digest text",
+            "ALTER TABLE panel_grades DROP CONSTRAINT IF EXISTS panel_grades_first_packet_digest_check",
+            "ALTER TABLE panel_grades ADD CONSTRAINT panel_grades_first_packet_digest_check "
+            f"CHECK ((kind = {panel_record.SECOND_READER!r}) = (first_packet_digest IS NOT NULL))",
+        ])
+
+
+class Migration0048(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0048_kept_turns_review.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.statements = sql.removesuffix(";").split("; ")
+
+    def test_review_columns_have_no_constraints_or_defaults(self) -> None:
+        self.assertEqual(self.statements[0], (
+            f"ALTER TABLE {keptturns.KEPT_TURNS_TABLE} "
+            "ADD COLUMN IF NOT EXISTS reviewed_at timestamptz, "
+            "ADD COLUMN IF NOT EXISTS review text, "
+            "ADD COLUMN IF NOT EXISTS reviewed_content_at timestamptz, "
+            "ADD COLUMN IF NOT EXISTS review_block text"
+        ))
+
+    def test_ledger_holds_only_block_ids_and_times_and_grants_only_the_keeper(self) -> None:
+        self.assertEqual(self.statements[1:], [
+            "CREATE TABLE IF NOT EXISTS adopted_blocks ( block_id text PRIMARY KEY, "
+            "adopted_at timestamptz DEFAULT now() )",
+            f"GRANT SELECT, INSERT, DELETE ON TABLE adopted_blocks TO {keptturns.KEEPER_ROLE}",
+        ])

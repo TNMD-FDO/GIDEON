@@ -15,8 +15,9 @@ from unittest.mock import patch
 from test_host_steps import FakeHost
 
 from gideon.cli import build_parser
-from gideon.host import logs, menu, report, startscreen
+from gideon.host import agentsession, logs, menu, report, startscreen
 from gideon.host.sysio import Command, CommandStream, PathLike
+from gideon.improvement import review
 
 ROOT = Path("/fictitious-menu-tree")
 ENTRIES = tuple(entry for situation in startscreen.SITUATIONS for entry in situation.entries)
@@ -39,15 +40,32 @@ class FlushedOutput(io.StringIO):
 class ScriptedHost(FakeHost):
     """Record launches and yield each line after the preceding one can be flushed."""
 
-    def __init__(self, lines: tuple[str | KeyboardInterrupt, ...], code: int, error: OSError | None) -> None:
-        super().__init__()
+    def __init__(
+        self, lines: tuple[str | KeyboardInterrupt, ...], code: int, error: OSError | None,
+        *, ancestor: str, attached_lines: tuple[str, ...],
+    ) -> None:
+        super().__init__(files={
+            "/proc/101/stat": "101 (fictitious-shell) S 100 0 0\n",
+            "/proc/100/stat": f"100 ({ancestor}) S 1 0 0\n",
+            "/proc/1/stat": "1 (fictitious-init) S 0 0 0\n",
+        })
         self.lines = lines
+        self.attached_lines = attached_lines
         self.code = code
         self.error = error
         self.output = FlushedOutput()
+        self.terminal_output = io.StringIO()
         self.visible_lines: list[str] = []
         self.launches: list[tuple[tuple[str, ...], Path, dict[str, str] | None]] = []
+        self.attached_launches: list[tuple[tuple[str, ...], Path, dict[str, str] | None]] = []
         self.closed_streams: list[int | None] = []
+
+    def run_attached(self, argv: Command, *, cwd: PathLike, env: Mapping[str, str] | None = None) -> int:
+        self.attached_launches.append((tuple(argv), Path(cwd), dict(env) if env is not None else None))
+        if self.error is not None:
+            raise self.error
+        self.terminal_output.writelines(self.attached_lines)
+        return self.code
 
     @contextlib.contextmanager
     def stream_merged(
@@ -82,9 +100,9 @@ class Menu(unittest.TestCase):
     def session(
         self, keys: str | io.StringIO, *, installed: bool = True, uid: int = 0,
         no_bytecode: bool = False, lines: tuple[str | KeyboardInterrupt, ...] = (), code: int = 0,
-        error: OSError | None = None,
+        error: OSError | None = None, ancestor: str = "fictitious-terminal", attached_lines: tuple[str, ...] = (),
     ) -> tuple[str, ScriptedHost, dict[str, str]]:
-        host = ScriptedHost(lines, code, error)
+        host = ScriptedHost(lines, code, error, ancestor=ancestor, attached_lines=attached_lines)
         stdin = io.StringIO(keys) if isinstance(keys, str) else keys
         environment = {"FIXTURE_MARKER": "fictitious menu child"}
         if installed:
@@ -94,6 +112,8 @@ class Menu(unittest.TestCase):
             patch.dict(os.environ, environment, clear=True),
             patch.object(report, "_installed_form", installed),
             patch.object(menu, "sys", interpreter),
+            patch.object(agentsession.os, "getppid", return_value=101),
+            patch.object(stdin, "isatty", return_value=True),
         ):
             status = menu.run_menu(build_parser(), stdin=stdin, stdout=host.output, host=host, tree_root=ROOT, uid=uid)
         self.assertEqual(status, 0)
@@ -113,6 +133,7 @@ class Menu(unittest.TestCase):
         log_names = (*services, *units)
         answers = {
             ("logs", "<service>"): (f"{len(log_names)}\n", (log_names[-1],)),
+            (review.COMMAND_PATH, "--reviewer <role-id>"): ("CSA-17\n", ("--reviewer", "CSA-17")),
             ("eval candidates", "--out <dir>"): ("/fictitious/packet folder\n", ("--out", "/fictitious/packet folder")),
             ("restore", "--from staging|target"): ("2\n", ("--from", "target")),
             ("upgrade", "<tag>"): ("v9.9.9-fixture\n", ("v9.9.9-fixture",)),
@@ -123,7 +144,13 @@ class Menu(unittest.TestCase):
                 argv = (*entry.path.split(), *entry.fixed_args, *value_args)
                 confirmation = "" if entry.guard is None else entry.guard.word
                 transcript, host, env = self.session(f"{number}\n{answer}{confirmation}\nq\n")
-                self.assertEqual(host.launches, [((sys.executable, "-u", "-m", "gideon", *argv), ROOT, env)])
+                expected = [((sys.executable, "-u", "-m", "gideon", *argv), ROOT, env)]
+                if entry.path == review.COMMAND_PATH:
+                    self.assertEqual(host.attached_launches, expected)
+                    self.assertEqual(host.launches, [])
+                else:
+                    self.assertEqual(host.launches, expected)
+                    self.assertEqual(host.attached_launches, [])
                 self.assertIn(f"$ gideon {shlex.join(argv)}\n", transcript)
                 if entry.path == "upgrade":
                     self.assertIn("\nexit code 0\nRun gideon to start the menu again.\n", transcript)
@@ -297,6 +324,54 @@ class Menu(unittest.TestCase):
                 self.assertNotIn("Fix:", transcript)
                 self.assertIn(f"\nexit code {expected}\nWhere to start:", transcript)
                 self.assertEqual(len(host.launches), 1)
+
+    def test_review_inherits_the_terminal_and_returns_without_offering_a_next_step(self) -> None:
+        child_line = "Fictitious review text. Next: Run gideon status.\n"
+        transcript, host, env = self.session(
+            f"{entry_number(review.COMMAND_PATH)}\nCSA-17\n\nq\n",
+            installed=False, uid=1000, no_bytecode=True, code=23, attached_lines=(child_line,),
+        )
+        argv = ("sudo", sys.executable, "-u", "-B", "-m", "gideon", *review.COMMAND_PATH.split(), "--reviewer", "CSA-17")
+        self.assertEqual(host.attached_launches, [(argv, ROOT, env)])
+        self.assertEqual(host.launches, [])
+        self.assertEqual(host.terminal_output.getvalue(), child_line)
+        self.assertNotIn(child_line, transcript)
+        self.assertNotIn("Choose a next step", transcript)
+        self.assertIn("\nexit code 23\nWhere to start:", transcript)
+
+    def test_review_chosen_as_a_next_step_is_also_attached(self) -> None:
+        sentence = f"Run gideon {review.COMMAND_PATH} --reviewer <role-id>."
+        transcript, host, env = self.session(
+            f"{entry_number('proposals')}\n\n1\nTRAD-attorney-2\n\nq\n", lines=(f"Next: {sentence}\n",),
+        )
+        prefix = (sys.executable, "-u", "-m", "gideon")
+        argv = (*prefix, *review.COMMAND_PATH.split(), "--reviewer", "TRAD-attorney-2")
+        self.assertEqual(host.launches, [((*prefix, "proposals"), ROOT, env)])
+        self.assertEqual(host.attached_launches, [(argv, ROOT, env)])
+        self.assertEqual(transcript.count("Choose a next step"), 1)
+        self.assertIn("\nexit code 0\nWhere to start:", transcript)
+
+    def test_review_refuses_inside_an_agent_session_with_its_own_terminal(self) -> None:
+        for harness in sorted(agentsession.HARNESS_NAMES):
+            with self.subTest(harness=harness), patch.object(FlushedOutput, "isatty", return_value=True):
+                transcript, host, _ = self.session(
+                    f"{entry_number(review.COMMAND_PATH)}\nCSA-17\n\nq\n", ancestor=harness,
+                )
+                self.assertEqual(host.launches, [])
+                self.assertEqual(host.attached_launches, [])
+                self.assertIn(("read_text", "/proc/100/stat"), host.calls)
+                self.assertIn("This command runs at a terminal outside any agent session.\nWhere to start:", transcript)
+                self.assertNotIn("exit code", transcript)
+
+    def test_attached_launch_failure_reports_126_and_returns_to_the_menu(self) -> None:
+        transcript, host, _ = self.session(
+            f"{entry_number(review.COMMAND_PATH)}\nCSA-17\n\nq\n", error=PermissionError("fictitious launch failure"),
+        )
+        self.assertEqual(host.launches, [])
+        self.assertEqual(len(host.attached_launches), 1)
+        self.assertNotIn("fictitious launch failure", transcript)
+        self.assertNotIn("Choose a next step", transcript)
+        self.assertIn("The command could not be started.\n\nexit code 126\nWhere to start:", transcript)
 
     def test_status_offers_every_fix_in_order_and_can_open_a_numbered_step(self) -> None:
         first = "Run gideon alerts test, then retry."

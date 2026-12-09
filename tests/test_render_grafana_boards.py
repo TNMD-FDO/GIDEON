@@ -1103,6 +1103,7 @@ class EvalBoard(unittest.TestCase):
         self.assertIn(f"FROM panel_grades CROSS JOIN definition WHERE kind = {kind}", sql)
         self.assertEqual(sql.count(kind), 1)
         self.assertNotIn(f"'{panel_record.REHEARSAL}'", sql)
+        self.assertNotIn(panel_record.SECOND_READER, sql)
         self.assertIn(f"SELECT {panel_record.RIGHT_FLOOR} AS right_floor", sql)
         self.assertIn(f", {panel_record.WILSON_Z} AS wilson_z", sql)
         self.assertEqual(sql.count(str(panel_record.WILSON_Z)), 1)

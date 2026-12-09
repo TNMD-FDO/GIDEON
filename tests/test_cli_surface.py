@@ -27,8 +27,8 @@ from gideon.host.tree import START_HERE_CARD
 
 TOP_LEVEL = [
     "host", "render", "apply", "preflight", "install", "upgrade", "uninstall", "tls",
-    "users", "secrets", "engine", "worker", "models", "corpus", "index", "registry", "eval", "proposals", "status",
-    "logs", "backup", "archive", "restore", "audit", "tables", "retention", "window", "announcements", "alerts",
+    "users", "secrets", "engine", "worker", "models", "corpus", "index", "registry", "eval", "proposals", "feedback",
+    "status", "logs", "backup", "archive", "restore", "audit", "tables", "retention", "window", "announcements", "alerts",
 ]
 
 # Each stub with the phrase its help and refusal must carry: the slice it
@@ -570,6 +570,37 @@ class AnnouncementsCommands(unittest.TestCase):
         self.assertIn("gideon announcements sync: internal error", error.getvalue())
         self.assertIn("Fix:", error.getvalue())
         self.assertNotIn("Traceback", error.getvalue())
+
+
+class FeedbackCommands(unittest.TestCase):
+    def test_feedback_lists_review_with_terminal_root_and_candidates_file_help(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            main(["feedback", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(set(help_entries(out.getvalue())), {"review"})
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            main(["feedback", "review", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        text = collapsed(out.getvalue())
+        for phrase in ("--reviewer <role-id>", "one at a time at a terminal", "candidates file", "Needs root"):
+            self.assertIn(phrase, text)
+
+    def test_review_requires_reviewer_and_passes_its_raw_value_to_the_handler(self) -> None:
+        argv = ["feedback", "review"]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+            main(argv)
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("required: --reviewer", err.getvalue())
+
+        with patch("gideon.improvement.review.run_review", return_value=0) as run:
+            self.assertEqual(main([*argv, "--reviewer", "<role-id>"]), 0)
+            run.assert_called_once()
+            args = run.call_args.args[0]
+            self.assertEqual((args.command_path, args.reviewer), ("feedback review", "<role-id>"))
 
 
 class EvalPairCommands(unittest.TestCase):

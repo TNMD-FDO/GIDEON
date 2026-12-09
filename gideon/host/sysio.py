@@ -77,6 +77,12 @@ class Host(Protocol):
     def geteuid(self) -> int: ...
 
 
+class LstatHost(Host, Protocol):
+    """The host operations plus stat that inspects a symbolic link itself."""
+
+    def lstat(self, path: PathLike) -> os.stat_result: ...
+
+
 class LockingHost(Host, Protocol):
     """The host operations plus the shared advisory lock pair."""
 
@@ -145,6 +151,12 @@ class MergedStreamingHost(Host, Protocol):
     ) -> contextlib.AbstractContextManager[CommandStream]: ...
 
 
+class TerminalHost(Host, Protocol):
+    """The host operations plus a child with inherited terminal streams."""
+
+    def run_attached(self, argv: Command, *, cwd: PathLike, env: Mapping[str, str] | None = None) -> int: ...
+
+
 class RealHost:
     """The production host operations, advisory lock, and byte-object I/O."""
 
@@ -168,10 +180,11 @@ class RealHost:
             sys.stdout.flush()
             sys.stderr.flush()
         try:
-            # No host command is interactive, so a child never gets
-            # the terminal as stdin: with no tty on any descriptor a nested sudo
-            # allocates no pty, and a docker compose exec reads nothing — the two
-            # that, together, stopped an upgrade's readiness probe with SIGTTIN.
+            # The one interactive command the menu starts goes through
+            # run_attached; every other child keeps the terminal off stdin.
+            # With no tty on any descriptor a nested sudo allocates no pty and
+            # docker compose exec reads nothing, avoiding the SIGTTIN that
+            # stopped an upgrade's readiness probe.
             completed = subprocess.run(
                 list(argv),
                 check=check,
@@ -201,6 +214,28 @@ class RealHost:
                     result.returncode, list(argv), result.stdout, result.stderr
                 ) from None
             return result
+
+    def run_attached(self, argv: Command, *, cwd: PathLike, env: Mapping[str, str] | None = None) -> int:
+        """Run a child with the caller's stdin, stdout, and stderr."""
+
+        sys.stdout.flush()
+        sys.stderr.flush()
+        args = list(argv)
+        try:
+            process = subprocess.Popen(args, cwd=cwd, env=env)
+        except FileNotFoundError as exc:
+            if exc.filename != args[0]:
+                raise
+            code, message = _command_not_found(args)
+            print(message, file=sys.stderr)
+            return code
+
+        while True:
+            try:
+                return process.wait()
+            except KeyboardInterrupt:
+                # The child shares the terminal and handles its own interrupt.
+                continue
 
     @contextlib.contextmanager
     def stream(self, argv: Command) -> Iterator[CommandStream]:
@@ -395,6 +430,9 @@ class RealHost:
 
     def stat(self, path: PathLike) -> os.stat_result:
         return os.stat(path)
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        return os.lstat(path)
 
     def chmod(self, path: PathLike, mode: int) -> None:
         os.chmod(path, mode)

@@ -148,6 +148,12 @@ def _run_proposals(args: argparse.Namespace) -> int:
     return host_cli._guarded("proposals", proposals.run_proposals, args)
 
 
+def _run_review(args: argparse.Namespace) -> int:
+    from gideon.improvement import review
+
+    return host_cli._guarded(review.COMMAND_PATH, review.run_review, args)
+
+
 def _run_status(args: argparse.Namespace) -> int:
     from gideon.status import command
 
@@ -620,6 +626,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="write the count as one row; needs root (bare form reads and writes nothing)",
     )
     proposals.set_defaults(handler=_run_proposals, command_path="proposals")
+
+    feedback = commands.add_parser("feedback", help="review kept feedback")
+    feedback_sub = feedback.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
+    review_help = (
+        "Review kept rated turns one at a time at a terminal and write adopted questions to the candidates file. "
+        "Needs root."
+    )
+    review = feedback_sub.add_parser("review", help=review_help, description=review_help)
+    review.add_argument("--reviewer", required=True, metavar="<role-id>", help="the reviewer's role ID")
+    review.set_defaults(handler=_run_review, command_path="feedback review")
 
     status_help = (
         "the box status: needs attention, waiting on you, "

@@ -85,6 +85,7 @@ EXCLUDED = {
     "test_evaluation_preparation": "The module reads a pin file as one input of a command test.",
     "test_evaluation_run": "The module reads a pin file as one input of a command test.",
     "test_evaluation_sampling": "The module names a fictitious pin file as one input of the sampling hold.",
+    "test_improvement_review": "The module names its fake host's lock_host.locks and reads no pin file.",
     "test_index_build": "The module reads a pin file as one input of a command test.",
     "test_judgments_pool": "The module reads a pin file as one input of a command test.",
     "test_judgments_slice": "The module reads a pin file as one input of a command test.",

@@ -177,7 +177,7 @@ def _decode_turns(rows: Sequence[str]) -> list[KeptTurn]:
     return list(turns.values())
 
 
-def _psql_argv(rendered_dir: PathLike, role: str, database: str, *flags: str) -> list[str]:
+def psql_argv(rendered_dir: PathLike, role: str, database: str, *flags: str) -> list[str]:
     return stack.exec_argv(
         rendered_dir, POSTGRES_SERVICE, "psql",
         "-X", "-q", "-U", role, "-d", database,
@@ -185,7 +185,7 @@ def _psql_argv(rendered_dir: PathLike, role: str, database: str, *flags: str) ->
     )
 
 
-def _run_psql(host: Host, argv: Sequence[str], sql: str, action: str, fix: str) -> str | Problem:
+def run_psql(host: Host, argv: Sequence[str], sql: str, action: str, fix: str) -> str | Problem:
     try:
         result = host.run(argv, input=sql)
     except (OSError, subprocess.SubprocessError, UnicodeError):
@@ -216,8 +216,8 @@ def capture(host: Host, rendered_dir: PathLike) -> CaptureResult:
     """Read the frontend's Legal ratings and confirm each successful batch."""
 
     fix = f"Run {stack.logs_fix(rendered_dir, POSTGRES_SERVICE)}, then retry."
-    read_argv = _psql_argv(rendered_dir, SUPERUSER, FRONTEND_DATABASE)
-    source = _run_psql(
+    read_argv = psql_argv(rendered_dir, SUPERUSER, FRONTEND_DATABASE)
+    source = run_psql(
         host, read_argv, owuifeedbackshapes.capture_statement(owui.LEGAL_PIPE_ID), "read", fix,
     )
     if isinstance(source, Problem):
@@ -233,13 +233,13 @@ def capture(host: Host, rendered_dir: PathLike) -> CaptureResult:
     confirm_before = read_second - CONFIRMATION_MARGIN_SECONDS
     turns = _decode_turns(rows)
 
-    write_argv = _psql_argv(rendered_dir, KEEPER_ROLE, KEEPER_DATABASE, "--single-transaction", "-F", "|")
+    write_argv = psql_argv(rendered_dir, KEEPER_ROLE, KEEPER_DATABASE, "--single-transaction", "-F", "|")
     confirmed: dict[str, int] = {}
     counts: Counter[str] = Counter()
     problem: Problem | None = None
     for start in range(0, len(turns), BATCH_SIZE):
         batch = turns[start:start + BATCH_SIZE]
-        written = _run_psql(host, write_argv, _write_script(batch), "write", fix)
+        written = run_psql(host, write_argv, _write_script(batch), "write", fix)
         if isinstance(written, Problem):
             problem = written
             break

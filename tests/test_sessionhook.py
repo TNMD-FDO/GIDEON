@@ -19,7 +19,7 @@ from unittest.mock import patch
 from test_render_ci import inputs as ci_inputs
 from test_render_ci import mapping
 
-from gideon.host import backupset, keptturns, secrets, sessionhook, stores
+from gideon.host import agentsession, backupset, keptturns, secrets, sessionhook, stores
 from gideon.host.render import ARTIFACTS, ci, compose, drill
 from gideon.host.render.command import _RENDERED_DIR
 from gideon.host.render.services import all_service_names
@@ -27,7 +27,7 @@ from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.postgres import PostgresService
 from gideon.host.steps import command as command_step
 from gideon.host.steps import services, site_dirs
-from gideon.improvement import packet
+from gideon.improvement import candidatesfile, packet, review
 
 SOURCE = Path(sessionhook.__file__)
 CWD = "/fictitious-workspace"
@@ -331,6 +331,24 @@ class DecisionTests(unittest.TestCase):
             command("python3 -m gideon eval run --help"),
         ])
 
+    def test_feedback_review_command_is_fenced_and_the_candidates_file_is_open(self) -> None:
+        path = review.COMMAND_PATH
+        first, second = path.split()
+        candidates = candidatesfile.CANDIDATES_PATH
+        self.check_rule("review", refused=[
+            command(f"gideon {path}"),
+            command(f"sudo gideon {path} --reviewer CSA-17"),
+            command(f"python3 -m gideon {path} --reviewer CSA-17"),
+            command(f"sudo python3 -m gideon {path} --reviewer CSA-17"),
+            command(f"bash -c 'gideon {path} --reviewer CSA-17'"),
+        ], allowed=[
+            command(f"gideon {first} --help"),
+            command(f"printf '%s' {second}"),
+            command(f"printf '%s' {first} fictitious {second}"),
+            read(str(candidates)),
+            command(f"cat {candidates}"),
+        ])
+
     def test_kept_turns_requires_the_table_word_and_database_access(self) -> None:
         table = keptturns.KEPT_TURNS_TABLE
         self.check_rule("kept-turns", refused=[
@@ -606,6 +624,10 @@ class OwnerTests(unittest.TestCase):
         assert home is not None
         self.assertEqual(sessionhook.PACKET_HOME, home[1])
 
+    def test_review_command_words_and_claude_harness_name_match_their_owners(self) -> None:
+        self.assertEqual(sessionhook.REVIEW_COMMAND, tuple(review.COMMAND_PATH.split()))
+        self.assertEqual(agentsession.HARNESS_NAMES, {sessionhook.CLAUDE_HARNESS, "codex"})
+
     def test_projects_containers_documents_and_networks(self) -> None:
         render_inputs = ci_inputs()
         production = compose._compose_document(render_inputs)
@@ -672,6 +694,15 @@ def run_hook(
 
 
 class EntrypointTests(unittest.TestCase):
+    def test_review_refusal_says_that_the_command_shows_user_text(self) -> None:
+        path = review.COMMAND_PATH
+        with tempfile.TemporaryDirectory() as directory:
+            status, stdout, stderr = run_hook(json.dumps(command(f"gideon {path}")), Path(directory) / "missing-log")
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertIn("(review)", stderr)
+        self.assertIn("shows users' text", stderr)
+        self.assertIn(f"It matched {path}.", stderr)
+
     def test_kept_turns_refusal_shows_the_word_only_to_the_session(self) -> None:
         table = keptturns.KEPT_TURNS_TABLE.upper()
         payload = command(f"psql -d fictitious -c 'SELECT id FROM public.{table}'")

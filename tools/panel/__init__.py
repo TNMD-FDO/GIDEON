@@ -1,16 +1,16 @@
-"""The synthesis panel kit's packet format and manifest digest."""
+"""The synthesis panel kit's packet format and manifest digest for both readers."""
 
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from typing import Final, cast
 
-PACKET_FORMAT: Final[int] = 2  # exempt: a file format's number
+PACKET_FORMAT: Final[int] = 3  # exempt: a file format's number
 DIGEST_PREFIX_LENGTH: Final[int] = 16  # exempt: an identifier's length, the grading kit's
 
 _DIGEST_FIELDS: Final = (
     "packet_format", "kind", "run_id", "run_started_at", "product_version", "stack",
-    "kept_pin", "judge_prompt", "reader", "seed", "set_digest",
+    "kept_pin", "judge_prompt", "reader", "seed", "set_digest", "first_digest", "kept_file_pin",
 )
 ITEM_KEYS: Final = ("ordinal", "case_id", "repeat", "part", "judge_grade", "arm", "basis", "content_hash")
 MANIFEST_KEYS: Final = (*_DIGEST_FIELDS, "items", "asked", "drawn", "digest")

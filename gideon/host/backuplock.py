@@ -77,6 +77,11 @@ RETENTION_LOCK = Lock(
     "retention sweep",
     "Wait for the running retention sweep to finish, then retry.",
 )
+REVIEW_LOCK = Lock(
+    f"{LOCK_DIR}/review.lock",
+    "feedback review",
+    "Another review sitting is open. Retry when it ends.",
+)
 UNAVAILABLE_LOCK = Lock(
     f"{LOCK_DIR}/unavailable.lock",
     "unavailability announcement",

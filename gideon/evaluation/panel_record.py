@@ -42,6 +42,8 @@ RANDOM: Final = "random"
 FAILURE_ENRICHED: Final = "failure-enriched"
 SITTING: Final = "sitting"
 REHEARSAL: Final = "rehearsal"
+SECOND_READER: Final = "second-reader"
+KINDS: Final = (SITTING, REHEARSAL, SECOND_READER)
 ARMS: Final = ("shown", "blind")
 BASES: Final = ("gold", "evidence")
 WRONG_OR_INCOMPLETE: Final = "wrong-or-incomplete"
@@ -74,7 +76,7 @@ SELECT row_to_json(document) FROM (
 ) AS document;"""
 
 _SITTING_SQL: Final = """SELECT row_to_json(document) FROM (
-    SELECT sitting, kind, at, sat_on, packet_digest, run_id, run_started_at,
+    SELECT sitting, kind, at, sat_on, packet_digest, first_packet_digest, run_id, run_started_at,
            product_version, stack, reader, judge_prompt,
            json_agg(json_build_object('ordinal', ordinal, 'case_id', case_id, 'repeat', repeat,
                                      'part', part, 'reader_grade', reader_grade, 'judge_grade', judge_grade,
@@ -82,16 +84,16 @@ _SITTING_SQL: Final = """SELECT row_to_json(document) FROM (
                     ORDER BY ordinal) AS grades
     FROM public.panel_grades
     WHERE packet_digest IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
-    GROUP BY sitting, kind, at, sat_on, packet_digest, run_id, run_started_at,
+    GROUP BY sitting, kind, at, sat_on, packet_digest, first_packet_digest, run_id, run_started_at,
              product_version, stack, reader, judge_prompt
 ) AS document;"""
 
 _INSERT_SQL: Final = """INSERT INTO public.panel_grades (
-    sitting, kind, sat_on, packet_digest, ordinal, run_id, run_started_at, product_version,
+    sitting, kind, sat_on, packet_digest, first_packet_digest, ordinal, run_id, run_started_at, product_version,
     stack, case_id, repeat, part, reader, reader_grade, judge_grade, judge_prompt,
     arm, reference_check, reason_code
 ) VALUES (
-    :'sitting'::uuid, :'kind', :'sat_on'::date, :'packet_digest', :'ordinal'::integer,
+    :'sitting'::uuid, :'kind', :'sat_on'::date, :'packet_digest', NULLIF(:'first_packet_digest', ''), :'ordinal'::integer,
     :'run_id'::uuid, :'run_started_at'::timestamptz, :'product_version', :'stack',
     :'case_id', :'repeat'::integer, :'part', :'reader', :'reader_grade'::integer,
     :'judge_grade'::integer, :'judge_prompt', :'arm', :'reference_check', NULLIF(:'reason_code', '')
@@ -139,6 +141,16 @@ class PartCheckFigures:
 
 
 @dataclass(frozen=True, slots=True)
+class AgreementFigures:
+    items: int
+    disagreements: int
+    differing: int
+    two_apart: int
+    kappa: float | None
+    table: tuple[tuple[int, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Sitting:
     sitting: str
     kind: str
@@ -152,6 +164,7 @@ class Sitting:
     judge_prompt: str
     grades: tuple[PanelGrade, ...]
     at: datetime | None = None
+    first_packet_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,19 +245,52 @@ def wilson_interval(successes: int, trials: int) -> tuple[float, float] | None:
 def quadratic_weighted_kappa(grades: Iterable[PanelGrade]) -> tuple[float | None, tuple[tuple[int, ...], ...]]:
     """Return kappa for one part and its table of reader rows by judge columns."""
 
+    return _quadratic_weighted_kappa((grade.reader_grade, grade.judge_grade) for grade in grades)
+
+
+def _quadratic_weighted_kappa(pairs: Iterable[tuple[int, int]]) -> tuple[float | None, tuple[tuple[int, ...], ...]]:
     scale = range(4)
     counts = [[0 for _ in scale] for _ in scale]
-    for grade in grades:
-        counts[grade.reader_grade][grade.judge_grade] += 1
+    for row, column in pairs:
+        counts[row][column] += 1
     table = tuple(tuple(row) for row in counts)
-    reader_totals = [sum(row) for row in table]
-    judge_totals = [sum(column) for column in zip(*table, strict=True)]
-    observed = sum((reader - judge) ** 2 * table[reader][judge] for reader in scale for judge in scale)
-    expected = sum((reader - judge) ** 2 * reader_totals[reader] * judge_totals[judge]
-                   for reader in scale for judge in scale)
+    row_totals = [sum(row) for row in table]
+    column_totals = [sum(column) for column in zip(*table, strict=True)]
+    observed = sum((row - column) ** 2 * table[row][column] for row in scale for column in scale)
+    expected = sum((row - column) ** 2 * row_totals[row] * column_totals[column]
+                   for row in scale for column in scale)
     # The common scale factor cancels. Chance counts use marginal products divided by the item count.
-    kappa = 1 - observed * sum(reader_totals) / expected if expected else None
+    kappa = 1 - observed * sum(row_totals) / expected if expected else None
     return kappa, table
+
+
+def agreement_figures(first_grades: Iterable[PanelGrade], second_grades: Iterable[PanelGrade]) -> AgreementFigures:
+    """Count paired items, disagreements, differing grades, and grades at least two apart.
+
+    Pair by case and repeat. Disagreements cross the 2–3 versus 0–1 cut.
+    Quadratic-weighted kappa is None when undefined. The 4×4 table has the
+    first reader by rows and the second by columns. A second reader's item
+    without a first reader's grade raises ValueError. The intake reports
+    these figures once. Nothing reads them, and they enter neither M18 nor
+    the standing rule.
+    """
+
+    first_by_item = {(grade.case_id, grade.repeat): grade.reader_grade for grade in first_grades}
+    pairs = []
+    for grade in second_grades:
+        first_grade = first_by_item.get((grade.case_id, grade.repeat))
+        if first_grade is None:
+            raise ValueError("second reader's item has no first reader's grade")
+        pairs.append((first_grade, grade.reader_grade))
+
+    kappa, table = _quadratic_weighted_kappa(pairs)
+    return AgreementFigures(
+        len(pairs),
+        sum((first >= RIGHT_FLOOR) != (second >= RIGHT_FLOOR) for first, second in pairs),
+        sum(first != second for first, second in pairs),
+        sum(abs(first - second) >= 2 for first, second in pairs),
+        kappa, table,
+    )
 
 
 def standing_sittings(sittings: Iterable[Sitting]) -> dict[str, tuple[Sitting, int]]:
@@ -370,7 +416,7 @@ def _panel_grade(row: object) -> PanelGrade | None:
 
 def _sitting(row: dict[str, object]) -> tuple[str, Sitting] | None:
     if row.keys() != {
-        "sitting", "kind", "at", "sat_on", "packet_digest", "run_id", "run_started_at",
+        "sitting", "kind", "at", "sat_on", "packet_digest", "first_packet_digest", "run_id", "run_started_at",
         "product_version", "stack", "reader", "judge_prompt", "grades",
     }:
         return None
@@ -380,12 +426,15 @@ def _sitting(row: dict[str, object]) -> tuple[str, Sitting] | None:
     )
     at, started = _timestamp(row["at"]), _timestamp(row["run_started_at"])
     raw_grades = row["grades"]
+    first_packet_digest = row["first_packet_digest"]
     if (
-        not _text(sitting) or not isinstance(kind, str) or kind not in (SITTING, REHEARSAL)
+        not _text(sitting) or not isinstance(kind, str) or kind not in KINDS
         or not isinstance(sat_on, str) or not _digest(packet_digest) or not _text(run_id)
         or not _text(version) or not isinstance(run_stack, str) or run_stack not in (PRODUCTION_STACK, CI_STACK)
         or not _text(reader) or not _text(prompt) or at is None or started is None
         or not isinstance(raw_grades, list) or not raw_grades
+        or (first_packet_digest is not None and not _digest(first_packet_digest))
+        or (kind == SECOND_READER) != (first_packet_digest is not None)
     ):
         return None
     try:
@@ -400,6 +449,7 @@ def _sitting(row: dict[str, object]) -> tuple[str, Sitting] | None:
         grades.append(grade)
     return packet_digest, Sitting(
         sitting, kind, date_sat, packet_digest, run_id, started, version, run_stack, reader, prompt, tuple(grades), at,
+        first_packet_digest=first_packet_digest,
     )
 
 
@@ -422,9 +472,19 @@ def write_sitting(host: Host, production_dir: PathLike, sitting: Sitting) -> Pro
             "panel sitting requires grades and a run start with a time zone",
             "Use the graded packet and its recorded run start, then retry.",
         )
+    manifest_fix = "Use the packet's original manifest from the build, then retry."
+    if sitting.kind not in KINDS:
+        return Problem("panel sitting kind is invalid", manifest_fix)
+    first_packet_digest = sitting.first_packet_digest
+    if sitting.kind == SECOND_READER and not _digest(first_packet_digest):
+        return Problem("second-reader sitting requires the first packet's full SHA-256 digest", manifest_fix)
+    if sitting.kind != SECOND_READER and first_packet_digest is not None:
+        return Problem("only a second-reader sitting can carry a first packet digest", manifest_fix)
+    if first_packet_digest == sitting.packet_digest:
+        return Problem("the first packet digest must differ from the sitting's packet digest", manifest_fix)
     metadata = {
         "sitting": sitting.sitting, "kind": sitting.kind, "sat_on": sitting.sat_on.isoformat(),
-        "packet_digest": sitting.packet_digest, "run_id": sitting.run_id,
+        "packet_digest": sitting.packet_digest, "first_packet_digest": first_packet_digest or "", "run_id": sitting.run_id,
         "run_started_at": sitting.run_started_at.isoformat(), "product_version": sitting.product_version,
         "stack": sitting.stack, "reader": sitting.reader, "judge_prompt": sitting.judge_prompt,
     }
