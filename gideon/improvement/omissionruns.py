@@ -15,10 +15,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import takewhile
-from typing import TYPE_CHECKING, Final
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, Protocol
 
 from gideon.host.render.ci import PRODUCTION_STACK
 from gideon.host.report import Problem
+from gideon.host.sysio import Host
 from gideon.improvement.sections import Context, parse_lines, utc_time, window_cutoff
 
 if TYPE_CHECKING:
@@ -48,8 +50,27 @@ TAG_PROBLEM: Final[str] = "release tags could not be read"
 TAG_FIX: Final[str] = "Restore access to the git tags in the release checkout, then retry."
 PARSE_PROBLEM: Final[str] = "metrics reader returned {count} unreadable omission run rows"
 
-_SLICES_SQL: Final[str] = ", ".join(f"'{name}'" for name in SLICES)
 _KINDS_SQL: Final[str] = ", ".join(f"'{kind}'" for kind in KINDS)
+
+
+def qualifying_runs(slices: tuple[str, ...]) -> str:
+    """Join results to qualifying runs, with a shared UTC cutoff placeholder."""
+
+    slices_sql = ", ".join(f"'{name}'" for name in slices)
+    return f"""\
+    FROM eval_runs AS run
+    JOIN index_generations AS generation ON generation.gen_id = run.generation_id
+    LEFT JOIN eval_results AS result ON result.run_id = run.run_id
+                                   AND result.run_started_at = run.started_at
+                                   AND result.run_started_at >= '{{cutoff}}'
+    WHERE run.stack = '{PRODUCTION_STACK}' AND NOT run.partial
+      AND run.kind IN ({_KINDS_SQL}) AND run.slice IN ({slices_sql})
+      AND run.git_dirty IS FALSE AND run.git_sha IS NOT NULL
+      AND generation.promoted_at <= run.started_at
+      AND (generation.retired_at IS NULL OR generation.retired_at >= run.started_at)
+      AND run.started_at >= '{{cutoff}}'"""
+
+
 OMISSION_STATEMENT: Final[str] = f"""
 WITH run_results AS (
     SELECT run.run_id, run.started_at, run.slice, run.product_version,
@@ -57,17 +78,7 @@ WITH run_results AS (
            CASE WHEN jsonb_typeof(result.metrics->'omission') = 'object'
                      AND result.metrics->'omission'->>'definition' = '{DEFINITION_ID}'
                 THEN result.metrics->'omission' END AS omission
-    FROM eval_runs AS run
-    JOIN index_generations AS generation ON generation.gen_id = run.generation_id
-    LEFT JOIN eval_results AS result ON result.run_id = run.run_id
-                                   AND result.run_started_at = run.started_at
-                                   AND result.run_started_at >= '{{cutoff}}'
-    WHERE run.stack = '{PRODUCTION_STACK}' AND NOT run.partial
-      AND run.kind IN ({_KINDS_SQL}) AND run.slice IN ({_SLICES_SQL})
-      AND run.git_dirty IS FALSE AND run.git_sha IS NOT NULL
-      AND generation.promoted_at <= run.started_at
-      AND (generation.retired_at IS NULL OR generation.retired_at >= run.started_at)
-      AND run.started_at >= '{{cutoff}}'
+{qualifying_runs(SLICES)}
 )
 SELECT run_id, to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
        slice, product_version, git_sha, verdict, overrides::text,
@@ -109,7 +120,13 @@ class RunRow:
 def statement(now: float) -> str:
     """Build the per-run query with a UTC cutoff from the report clock."""
 
-    return OMISSION_STATEMENT.format(cutoff=utc_time(window_cutoff(now, LOOKBACK_DAYS)))
+    return OMISSION_STATEMENT.format(cutoff=run_cutoff(now))
+
+
+def run_cutoff(now: float) -> str:
+    """Format the UTC cutoff shared by the release run readers."""
+
+    return utc_time(window_cutoff(now, LOOKBACK_DAYS))
 
 
 def _parse_row(line: str) -> RunRow | None:
@@ -139,7 +156,9 @@ def parse_rows(lines: tuple[str, ...]) -> tuple[RunRow, ...] | Problem:
     return parse_lines(lines, _parse_row, PARSE_PROBLEM)
 
 
-def _tag_commits(stdout: str) -> dict[str, str]:
+def tag_commits(stdout: str) -> dict[str, str]:
+    """Read the commit of each lightweight or annotated release tag."""
+
     commits: dict[str, str] = {}
     for line in stdout.splitlines():
         columns = line.split("\t")
@@ -151,6 +170,51 @@ def _tag_commits(stdout: str) -> dict[str, str]:
         if kind == "commit" and re.fullmatch(_SHA_PATTERN, sha):
             commits[tag] = sha
     return commits
+
+
+def read_tag_commits(host: Host, checkout_root: Path) -> Mapping[str, str] | Problem:
+    """List release tags from the checkout and read their commits."""
+
+    from gideon.evaluation.command import git_argv
+
+    try:
+        result = host.run(git_argv(checkout_root, *TAG_ARGS))
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return Problem(TAG_PROBLEM, TAG_FIX)
+    if result.returncode != 0:
+        return Problem(TAG_PROBLEM, TAG_FIX)
+    return tag_commits(result.stdout)
+
+
+class _RunProvenance(Protocol):
+    @property
+    def slice(self) -> str: ...
+
+    @property
+    def product_version(self) -> str: ...
+
+    @property
+    def git_sha(self) -> str: ...
+
+    @property
+    def overrides(self) -> Mapping[str, object]: ...
+
+
+def released_plain_runs[T: _RunProvenance](
+    runs: tuple[T, ...], context: Context,
+) -> list[T] | Problem:
+    """Keep runs with the released commit and their slice's plain settings."""
+
+    from gideon.evaluation.slices import SLICE_RUNNERS, is_plain_run
+
+    commits = context.release_tags()
+    if isinstance(commits, Problem):
+        return commits
+    return [
+        run for run in runs
+        if commits.get(f"v{run.product_version}") == run.git_sha
+        and is_plain_run(SLICE_RUNNERS[run.slice], run.overrides)
+    ]
 
 
 def _figures(runs: list[RunRow]) -> Figures:
@@ -188,18 +252,5 @@ def read(context: Context) -> Figures | Problem:
     if isinstance(runs, Problem):
         return runs
 
-    from gideon.evaluation.command import git_argv
-    from gideon.evaluation.slices import SLICE_RUNNERS, is_plain_run
-
-    try:
-        result = context.host.run(git_argv(context.checkout_root, *TAG_ARGS))
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        return Problem(TAG_PROBLEM, TAG_FIX)
-    if result.returncode != 0:
-        return Problem(TAG_PROBLEM, TAG_FIX)
-    commits = _tag_commits(result.stdout)
-    return _figures([
-        run for run in runs
-        if commits.get(f"v{run.product_version}") == run.git_sha
-        and is_plain_run(SLICE_RUNNERS[run.slice], run.overrides)
-    ])
+    released = released_plain_runs(runs, context)
+    return released if isinstance(released, Problem) else _figures(released)

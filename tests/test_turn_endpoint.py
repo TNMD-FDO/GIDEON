@@ -852,6 +852,9 @@ class TurnEndpointFixture(unittest.TestCase):
                 self.assertIsInstance(risk_parenthetical, str)
                 self.assertIn(risk_parenthetical, rendered)
             badges, bare_citation = data["badges"], data["bare_citation"]
+            attribution = data["attribution"]
+            self.assertIsInstance(attribution, str)
+            self.assertTrue(attribution)
             self.assertIsInstance(badges, list)
             self.assertTrue(all(key in citation.BADGE_KEYS for key in badges))
             self.assertIsInstance(bare_citation, str)
@@ -863,6 +866,7 @@ class TurnEndpointFixture(unittest.TestCase):
             expected = {
                 "number": hit["number"], "chunk_id": hit["chunk_id"], "pool_rank": hit["pool_rank"],
                 "name": name, "citation": rendered, "document": source["text"],
+                "attribution": attribution,
                 "risk_state": risk_state, "risk_parenthetical": risk_parenthetical,
                 "badges": badges, "bare_citation": bare_citation,
                 "treatment_panel": treatment_panel,
@@ -4403,7 +4407,11 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertNotIn(heading, "\n".join(evidence_lines))
                 cluster_panels: dict[int, events.TreatmentPanelPayload] = {}
                 for hit, passage_event in zip(final_set, passage_events, strict=True):
-                    evidence_heading, = (line for line in evidence_lines if line.startswith(f"[SRC:{hit['number']}] "))
+                    tag = f"[SRC:{hit['number']}] "
+                    evidence_heading, = (line for line in evidence_lines if line.startswith(tag))
+                    self.assertEqual(
+                        passage_event["attribution"], evidence_heading.removeprefix(tag).partition(" | Treatment signal: ")[0],
+                    )
                     cluster_id = self.opinion_cluster_ids[hit["doc_id"]]
                     flagged = cluster_id == flagged_cluster
                     self.assertEqual(
@@ -5118,6 +5126,14 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(unresolved, "The statute identified as object 1 in the question is not in GIDEON's corpus.")
         question["content"] = "\n\n".join((carried, "\n".join(common), question_block))
         self.assertEqual(frozen_request, retrieved_request)
+
+        for event_stream, request in ((retrieved_events, retrieved_request), (frozen_reply, frozen_request)):
+            evidence_lines = request["messages"][-1]["content"].splitlines()
+            for kind, data in event_stream:
+                if kind == "passage":
+                    tag = f"[SRC:{data['number']}] "
+                    heading, = (line for line in evidence_lines if line.startswith(tag))
+                    self.assertEqual(data["attribution"], heading.removeprefix(tag))
 
         fields = ("citation", "badges", "bare_citation")
         retrieved_citations = [tuple(data[key] for key in fields) for kind, data in retrieved_events if kind == "passage"]

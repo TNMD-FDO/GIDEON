@@ -1,5 +1,5 @@
-"""The office ``guardrail`` section: the window's trips beside the thumbs-downs
-given in the chats they tripped in, joined by chat id, ids and figures alone.
+"""The office ``guardrail`` section joins Legal's trips to its down ratings
+by chat id and reports ids and figures.
 
 A thumbs-down in a tripped chat is a user's report of a false trip, which a
 person reads and rules on at the monthly review. Its rows are ``rated`` or
@@ -16,11 +16,13 @@ from gideon.guardrail.writer import (
     SOURCE_VOCABULARY,
     TRIP_CHAT_ID_PATTERN,
 )
+from gideon.host.render.owui import LEGAL_PIPE_ID
 from gideon.host.report import Problem
-from gideon.improvement.feedback import FeedbackReading
+from gideon.improvement.feedback import SectionRatings
 from gideon.improvement.sections import (
     FEEDBACK_WINDOW_DAYS,
     RATED_STATE,
+    RATINGS_SOURCE_WORDS,
     Context,
     Row,
     RowState,
@@ -34,6 +36,7 @@ from gideon.improvement.sections import (
 TRIPS_STATEMENT: Final[str] = (
     f"SELECT family, pattern_id, chat_id, count(*) FROM {GUARDRAIL_TRIPS_TABLE} "
     f"WHERE at >= '{{cutoff}}' AND source = '{SOURCE_VOCABULARY[0]}' "
+    f"AND branch = '{LEGAL_PIPE_ID}' "
     "GROUP BY family, pattern_id, chat_id "
     "ORDER BY family, pattern_id, chat_id"
 )
@@ -43,8 +46,9 @@ _NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_./@-]+")
 NOT_FIRED_STATE: Final[RowState] = "not fired"
 PARSE_PROBLEM: Final[str] = "metrics reader returned {count} unreadable trip rows"
 HEADER_DETAIL: Final[str] = (
-    "{trips} trips in the last {days} days, {rated} rated down in tripped chats, "
-    "{elsewhere} rated down in other chats, {unkeyed} trips without a chat id"
+    "{trips} trips in the last {trip_days} days, {rated} rated down in tripped chats, "
+    "{elsewhere} rated down in other chats, {unkeyed} trips without a chat id; "
+    "down ratings from {source} over the last {days} days"
 )
 PATTERN_DETAIL: Final[str] = "{trips} trips, {rated} rated down"
 REPORT_DETAIL: Final[str] = "message {message_id}, down {created_at}, {pattern_ids}"
@@ -81,7 +85,7 @@ class Report:
 
 @dataclass(frozen=True, slots=True)
 class Review:
-    """The ordered pattern summaries and down ratings in the trip window."""
+    """The ordered trip summaries and the down ratings joined to them."""
 
     patterns: tuple[PatternTrips, ...]
     reports: tuple[Report, ...]
@@ -91,8 +95,7 @@ class Review:
 
 
 def statement(now: float) -> str:
-    """Build the trip query with a UTC cutoff literal from the caller's clock,
-    never the server's, so both sides of the join share one window."""
+    """Build the Legal trip query with a UTC cutoff from the caller's clock."""
 
     return TRIPS_STATEMENT.format(cutoff=utc_time(window_cutoff(now)))
 
@@ -122,11 +125,11 @@ def parse_rows(lines: tuple[str, ...]) -> tuple[TripCount, ...] | Problem:
 
 
 def review(
-    trips: tuple[TripCount, ...], reading: FeedbackReading, now: float
+    trips: tuple[TripCount, ...], reading: SectionRatings, now: float
 ) -> Review:
     """Join recent down ratings to trips by chat id, without reading text."""
 
-    cutoff = window_cutoff(now)
+    cutoff = window_cutoff(now, reading.days)
     pattern_trips: dict[str, int] = {}
     pattern_rated: dict[str, int] = {}
     chat_patterns: dict[str, set[str]] = {}
@@ -221,10 +224,12 @@ class GuardrailSection:
         result = review(trip_counts, reading, now)
         detail = HEADER_DETAIL.format(
             trips=result.trips,
-            days=FEEDBACK_WINDOW_DAYS,
+            trip_days=FEEDBACK_WINDOW_DAYS,
             rated=len(result.reports),
             elsewhere=result.elsewhere,
             unkeyed=result.unkeyed,
+            source=RATINGS_SOURCE_WORDS[reading.source],
+            days=reading.days,
         )
         if reading.skipped:
             detail += f", {reading.skipped} unreadable"

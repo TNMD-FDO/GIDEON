@@ -39,6 +39,8 @@ class FieldSpec:
     ``office_value`` marks a leaf that names a machine, network, directory
     object, mailbox, or account of the office. Evidence redaction replaces its
     value with the leaf's site-key placeholder.
+    ``enum_floor`` pairs the shortest allowed interval with the rejected values
+    that receive a floor-specific refusal.
     """
 
     path: str
@@ -51,6 +53,7 @@ class FieldSpec:
     derived: bool = False
     minimum: int | None = None
     office_value: bool = False
+    enum_floor: tuple[str, tuple[str, ...]] | None = None
 
 
 def _field(
@@ -65,6 +68,7 @@ def _field(
     derived: bool = False,
     minimum: int | None = None,
     office_value: bool = False,
+    enum_floor: tuple[str, tuple[str, ...]] | None = None,
 ) -> FieldSpec:
     return FieldSpec(
         path=path,
@@ -77,10 +81,13 @@ def _field(
         derived=derived,
         minimum=minimum,
         office_value=office_value,
+        enum_floor=enum_floor,
     )
 
 
-_RETENTION_VALUES: Final = ("1d", "7d", "30d", "60d", "90d", "180d", "1y")
+_SHORT_RETENTION_INTERVALS: Final = ("1d", "7d", "30d")
+_KEPT_TURN_INTERVALS: Final = ("60d", "90d", "180d", "1y")
+_RETENTION_VALUES: Final = (*_SHORT_RETENTION_INTERVALS, *_KEPT_TURN_INTERVALS)
 _DRILL_INTERVAL_VALUES: Final = ("1w", "2w", "1m", "3m", "6m", "1y")
 _PROMPT_LOGGING_VALUES: Final = ("metadata_only", "full")
 _WEB_SEARCH_VALUES: Final = ("on", "off")
@@ -375,6 +382,17 @@ FIELD_REGISTRY: Final[tuple[FieldSpec, ...]] = (
         description="Chat retention duration from last activity.",
     ),
     _field(
+        "retention.kept_turns",
+        kind="enum",
+        default="off",
+        allowed_values=("off", *_KEPT_TURN_INTERVALS),
+        enum_floor=(_KEPT_TURN_INTERVALS[0], _SHORT_RETENTION_INTERVALS),
+        description=(
+            "Rated Legal turns kept from the rating's last update; off keeps none and drops "
+            "every copy nightly; 60d is the floor."
+        ),
+    ),
+    _field(
         "prompt_logging",
         kind="enum",
         default="metadata_only",
@@ -526,6 +544,9 @@ class Web:
 @dataclass(frozen=True, slots=True)
 class Retention:
     chats: str = field(default_factory=lambda: _default_string("retention.chats"))
+    kept_turns: str = field(
+        default_factory=lambda: _default_string("retention.kept_turns")
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -640,7 +661,8 @@ class SiteConfig:
                 ),
             ),
             retention=Retention(
-                chats=retention.get("chats", _default("retention.chats"))
+                chats=retention.get("chats", _default("retention.chats")),
+                kept_turns=retention.get("kept_turns", _default("retention.kept_turns")),
             ),
             prompt_logging=cast(
                 str, document.get("prompt_logging", _default("prompt_logging"))
@@ -894,6 +916,20 @@ def _validate_leaf(spec: FieldSpec, value: object) -> SiteError | None:
     if kind == "enum":
         if isinstance(value, str) and value in spec.allowed_values:
             return None
+        if spec.enum_floor is not None:
+            floor, below_floor = spec.enum_floor
+            if value in below_floor:
+                return SiteError(
+                    key_path=spec.path,
+                    problem=(
+                        f"Invalid value for '{spec.path}': expected {spec.default!r} "
+                        f"or an interval of at least {floor} (got {value!r})."
+                    ),
+                    fix=(
+                        f"Set {spec.path} to {spec.default!r} or an interval of at least "
+                        f"{floor} in /etc/gideon/site.yaml; consult config/site.example.yaml."
+                    ),
+                )
         allowed = ", ".join(spec.allowed_values)
         return _invalid_value_error(
             spec, value, f"expected one of: {allowed}"

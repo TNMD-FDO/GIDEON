@@ -167,7 +167,7 @@ class CommittedArtifact(unittest.TestCase):
                 ("slip-path", "watching", "unavailable", "M20"),
                 ("hyde", "watching", "unavailable", None),
                 ("re-plan", "watching", "omission", None),
-                ("support-check", "watching", "unavailable", None),
+                ("support-check", "watching", "span-grounding", None),
                 ("stage-1-reranker", "watching", "omission", "E5"),
                 ("embed-bulk", "watching", "unavailable", "E7"),
             ],
@@ -176,6 +176,9 @@ class CommittedArtifact(unittest.TestCase):
             [trigger.id for trigger in result.registry.watching],
             [trigger.id for trigger in result.registry.triggers],
         )
+        says = result.registry.by_id["support-check"].says
+        self.assertIn("unsupported share of source claims on the answerable categories", says)
+        self.assertIn("above zero, a starting line", says)
 
     def test_committed_conditions_have_the_ruled_grammar(self) -> None:
         result = load_trigger_registry(ARTIFACT)

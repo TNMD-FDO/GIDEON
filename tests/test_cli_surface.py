@@ -19,6 +19,7 @@ from gideon.cli import (
     build_parser,
     main,
 )
+from gideon.evaluation import self_agreement
 from gideon.evaluation.baselines import BASELINES
 from gideon.host.index.generations import COLLECTIONS
 from gideon.host.startscreen import SITUATIONS, start_screen
@@ -438,6 +439,8 @@ class Help(unittest.TestCase):
         for phrase in (
             "--run <run id>", "--kept <file>", "--judge <repository>", "--rehearsal", "--force",
             "--close verify and remove the kept file", "without recording",
+            f"--self-agreement {{{','.join(self_agreement.DECODINGS)}}}", "--seed <int>", "never 0",
+            "regrade with the generator that wrote the kept answers", "shipped settings or sampling every grading",
         ):
             self.assertIn(phrase, help_text)
 
@@ -672,6 +675,17 @@ class WindowCommands(unittest.TestCase):
 
 
 class EvalCrossJudgeCommands(unittest.TestCase):
+    def test_cross_judge_parser_accepts_each_decoding_and_an_integer_seed(self) -> None:
+        parser = build_parser()
+        argv = ["eval", "cross-judge", "--run", "fictional-run", "--kept", "/fictional-kept.jsonl"]
+        args = parser.parse_args(argv)
+        self.assertIsNone(args.self_agreement)
+        self.assertIsNone(args.seed)
+        for decoding in self_agreement.DECODINGS:
+            with self.subTest(decoding=decoding):
+                args = parser.parse_args([*argv, "--self-agreement", decoding, "--seed", "23"])
+                self.assertEqual((args.self_agreement, args.seed), (decoding, 23))
+
     def test_cross_judge_requires_the_run_and_kept_file(self) -> None:
         for supplied, missing in (("--run", "--kept"), ("--kept", "--run")):
             with self.subTest(missing=missing):

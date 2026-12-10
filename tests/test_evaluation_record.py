@@ -2,8 +2,8 @@
 
 The binding's round trip runs through a test-side model of ``psql``'s
 single-quote substitution, byte for byte. The id-taking reads bind the run id
-as the reader role; the metrics read's statement never names ``judge``, and
-the newest-run read's statement is restricted; none selects the engine columns.
+as the reader role. The metrics and support statements never name ``judge``.
+The newest-run read's statement is restricted. None selects the engine columns.
 """
 
 import json
@@ -17,8 +17,9 @@ from typing import Any
 from unittest.mock import patch
 
 import gideon
-from gideon.evaluation import record
+from gideon.evaluation import record, span_grounding
 from gideon.host import audit, stack, stores
+from gideon.host.report import Problem
 from gideon.host.stack import exec_argv
 from gideon.host.sysio import Command, PathLike
 
@@ -328,6 +329,11 @@ class WriteRows(unittest.TestCase):
                 problem = record.write_rows(host, RENDERED, run_row(run_id=value), ())
                 self.assertIn("CR, LF, or NUL", problem or "")
                 self.assertEqual(host.calls, [])
+                problem = record.write_rows(
+                    host, RENDERED, run_row(), (result_row("case", support={"claims": [{"chunk_ids": [value]}]}),),
+                )
+                self.assertIn("CR, LF, or NUL", problem or "")
+                self.assertEqual(host.calls, [])
                 host = FakeHost()
                 problem = record.write_rows(
                     host,
@@ -370,10 +376,33 @@ class WriteRows(unittest.TestCase):
         sql = host.calls[0][1]
         assert sql is not None
         result_insert = sql[sql.index("INSERT INTO eval_results") :]
-        # latency_ms is the last column, so a row without one ends in NULL and
-        # binds no latency variable of its own.
-        self.assertTrue(result_insert.rstrip().endswith("NULL);"))
+        self.assertIn("latency_ms, support) VALUES (", result_insert)
+        self.assertTrue(result_insert.rstrip().endswith(", NULL, NULL);"))
         self.assertNotIn("result_0_latency_ms", sql)
+
+    def test_support_binding_sorts_and_escapes_json_or_writes_sql_null(self) -> None:
+        reading = span_grounding.Reading((
+            span_grounding.ClaimOutcome(1, (1,), ("fictitious's\\chunk-§",), "supported"),
+        ), unread=0, citation_only=0)
+        support = span_grounding.row_mapping(reading)
+        absent = result_row("fictitious-b")
+        self.assertIsNone(absent.support)
+        host = FakeHost()
+        self.assertIsNone(record.write_rows(host, RENDERED, run_row(), (
+            result_row("fictitious-a", support=support), absent,
+        )))
+        (argv, sql), = host.calls
+        self.assertEqual(argv, PSQL)
+        assert sql is not None
+        name = "result_0_support"
+        lines = sql.splitlines()
+        binding = next(line for line in lines if line.startswith(f"\\set {name} "))
+        self.assertEqual(read_psql_set(binding, name), json.dumps(support, sort_keys=True, ensure_ascii=True))
+        present_insert, absent_insert = (line for line in lines if line.startswith("INSERT INTO eval_results"))
+        self.assertIn("latency_ms, support) VALUES (", present_insert)
+        self.assertTrue(present_insert.endswith(f", :'{name}'::jsonb);"))
+        self.assertTrue(absent_insert.endswith(", :'result_1_latency_ms'::double precision, NULL);"))
+        self.assertNotIn("\\set result_1_support ", sql)
 
     def test_metrics_and_nested_overrides_round_trip_through_bindings(self) -> None:
         metrics = {"figure": 0.625, "undefined": None}
@@ -640,6 +669,70 @@ class ReadRows(unittest.TestCase):
         assert problem is not None
         self.assertIn("not a UUID", problem.problem)
         self.assertEqual(host.calls, [])
+
+
+class ReadRunSupport(unittest.TestCase):
+    def test_support_read_binds_the_run_and_projects_only_the_support_fields(self) -> None:
+        run_id = run_row().run_id
+        reading = span_grounding.Reading((
+            span_grounding.ClaimOutcome(2, (1,), ("fictitious-chunk",), "unsupported"),
+        ), unread=1, citation_only=0)
+        support = span_grounding.row_mapping(reading)
+        case_id = "fictitious-case"
+        documents = (
+            {"case_id": case_id, "repeat": 1, "problem": False, "support": support},
+            {"case_id": case_id, "repeat": 2, "problem": True, "support": support},
+            {"case_id": case_id, "repeat": 3, "problem": False, "support": None},
+            {"case_id": case_id, "repeat": 4, "problem": False, "support": {"claims": "fictitious malformed document"}},
+        )
+        host = FakeHost(stdout="\n".join(map(json.dumps, documents)) + "\n")
+
+        self.assertEqual(record.read_run_support(host, RENDERED, run_id), (
+            span_grounding.Row(case_id, 1, False, reading),
+            span_grounding.Row(case_id, 2, True, reading),
+            span_grounding.Row(case_id, 3, False, None),
+            span_grounding.Row(case_id, 4, False, None),
+        ))
+        (argv, sql), = host.calls
+        self.assertEqual(argv, READER_PSQL)
+        self.assertNotIn(run_id, argv)
+        assert sql is not None
+        binding, statement = sql.split("\n", 1)
+        self.assertEqual(read_psql_set(binding, "run_id"), run_id)
+        self.assertNotIn(run_id, statement)
+        self.assertIn("WHERE result.run_id = :'run_id'::uuid", statement)
+        self.assertIn("SELECT max(started_at) FROM eval_runs WHERE run_id = :'run_id'::uuid", statement)
+        self.assertIn("ORDER BY result.case_id, result.repeat", statement)
+        projection = statement.split("\nFROM eval_results", 1)[0]
+        self.assertEqual(" ".join(projection.split()), (
+            "SELECT json_build_object( 'case_id', result.case_id, 'repeat', result.repeat, "
+            "'problem', result.metrics ? 'problem', 'support', result.support )"
+        ))
+        self.assertNotIn("judge", statement)
+        self.assertNotIn("reason", statement)
+
+    def test_support_read_refuses_a_malformed_run_id_before_io(self) -> None:
+        host = FakeHost()
+        refused = record.read_run_support(host, RENDERED, "not-a-uuid")
+        assert isinstance(refused, Problem)
+        self.assertIn("not a UUID", refused.problem)
+        self.assertEqual(refused.fix, "Supply the id of a recorded evaluation run, then retry.")
+        self.assertEqual(host.calls, [])
+
+    def test_support_read_distinguishes_empty_results_from_a_failed_read(self) -> None:
+        run_id = run_row().run_id
+        self.assertEqual(record.read_run_support(FakeHost(), RENDERED, run_id), ())
+        for host, detail in (
+            (FakeHost(rc=2), "exit 2"),
+            (FakeHost(stdout="fictitious non-JSON"), "row is invalid"),
+            (FakeHost(stdout=json.dumps({"case_id": "fictitious-case", "repeat": 1, "problem": 0})), "row is invalid"),
+        ):
+            with self.subTest(detail=detail):
+                refused = record.read_run_support(host, RENDERED, run_id)
+                assert isinstance(refused, Problem)
+                self.assertIn(detail, refused.problem)
+                self.assertEqual(refused.fix, record.reader_logs_fix(RENDERED))
+                self.assertNotIn("diagnostic with row values", refused.problem)
 
 
 class ReadNewestRun(unittest.TestCase):

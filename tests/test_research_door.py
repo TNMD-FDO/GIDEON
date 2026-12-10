@@ -617,12 +617,14 @@ def stream_envelope(frames: Sequence[bytes], elapsed: float) -> subprocess.Compl
     return subprocess.CompletedProcess(("fixture",), 0, "\n".join(map(json.dumps, records)), "")
 
 
-def passage_frame(number: int, chunk_id: str, pool_rank: int, document: str, *, doc_id: str = PASSAGE_DOC_ID) -> bytes:
+def passage_frame(
+    number: int, chunk_id: str, pool_rank: int, document: str, *, doc_id: str = PASSAGE_DOC_ID, attribution: str = "",
+) -> bytes:
     """Encode a passage fixture with fictitious chip content."""
 
     return events.passage(
         number, chunk_id, pool_rank, name=f"Fictitious party [{number}]",
-        citation=f"Fictitious case [{number}]", document=document,
+        citation=f"Fictitious case [{number}]", document=document, attribution=attribution,
         payload={
             "number": number, "chunk_id": chunk_id, "pool_rank": pool_rank,
             "doc_id": doc_id, "section_type": "majority",
@@ -806,6 +808,25 @@ class FullResearchTurn(unittest.TestCase):
         self.assertEqual((reply.released, reply.displayed), (clean, inline))
         self.assertEqual((reply.streamed, reply.streamed_displayed), (clean + self.delta, inline + self.delta))
         self.assertEqual(reply.text_events, 2)
+        self.assertEqual(reply.sentences, (research_door.SentenceSpan(0, len(clean), "source_claim", "sentence", (1,)),))
+
+    def test_passage_attributions_are_kept_out_of_reprs(self) -> None:
+        headings = (
+            "Fictitious Quay v. Paper Harbor (Imaginary Court 2099) | Persuasive authority | Majority opinion",
+            "Fictitious Bay v. Cardboard Island (Imaginary Court 2098) | Persuasive authority | Dissenting opinion",
+        )
+        passages = tuple(
+            passage_frame(number, entry["chunk_id"], entry["pool_rank"], "Fictitious passage body.", attribution=heading)
+            for number, (entry, heading) in enumerate(zip(self.selected, headings, strict=True), start=1)
+        )
+        terminal = events.answer(self.answer, "complete", self.timings)
+        frames = (*passages, self.retrieve, self.generate, terminal)
+        reply = self.send(stream_envelope(frames, self.elapsed))
+        assert isinstance(reply, research_door.FullReply)
+        self.assertEqual(tuple(passage.attribution for passage in reply.passages), headings)
+        for value in (reply, reply.passages, *reply.passages):
+            for heading in headings:
+                self.assertNotIn(heading, repr(value))
 
     def test_scope_sentence_counts_only_in_the_terminal_reach_part_of_a_generated_answer(self) -> None:
         scope = notice.EXISTENCE_SCOPE
@@ -830,11 +851,40 @@ class FullResearchTurn(unittest.TestCase):
                 self.assertNotIn(self.answer, repr(reply))
                 self.assertNotIn(scope, repr(reply))
 
-    def test_terminal_text_without_sentences_passes_through(self) -> None:
+    def test_older_stream_without_sentences_or_attribution_passes_through(self) -> None:
         terminal = events.encode("answer", {"text": self.answer, "end": "complete", "timings_ms": self.timings})
-        reply = self.send(stream_envelope((*self.prefix, terminal), self.elapsed))
+        first, second = (json.loads(frame.splitlines()[1].removeprefix(b"data: ")) for frame in self.passages)
+        del first["attribution"]
+        del second["attribution"]
+        frames = (events.encode("passage", first), events.encode("passage", second), self.retrieve, self.generate, terminal)
+        reply = self.send(stream_envelope(frames, self.elapsed))
         assert isinstance(reply, research_door.FullReply)
         self.assertEqual(reply.answer, self.answer)
+        self.assertEqual(reply.sentences, ())
+        self.assertTrue(all(passage.attribution is None for passage in reply.passages))
+
+    def test_unreadable_sentence_metadata_and_attribution_do_not_refuse_the_answer(self) -> None:
+        first, second = (json.loads(frame.splitlines()[1].removeprefix(b"data: ")) for frame in self.passages)
+        first["attribution"] = {"heading": "Fictitious wrong wire type."}
+        second["attribution"] = ""
+        boundary = self.answer.index(" ")
+        length = len(self.answer)
+        terminal = events.encode("answer", {
+            "text": self.answer, "end": "complete", "timings_ms": self.timings,
+            "sentences": [
+                {"start": 0, "end": boundary, "kind": ["source_claim"], "shown": "fictitious-shown"},
+                {"start": boundary, "end": length, "kind": "analysis", "shown": "sentence", "citations": []},
+            ],
+        })
+        frames = (events.encode("passage", first), events.encode("passage", second), self.retrieve, self.generate, terminal)
+        reply = self.send(stream_envelope(frames, self.elapsed))
+        assert isinstance(reply, research_door.FullReply)
+        self.assertEqual((reply.answer, reply.released, reply.displayed), (self.answer,) * 3)
+        self.assertTrue(all(passage.attribution is None for passage in reply.passages))
+        self.assertEqual(reply.sentences, (
+            research_door.SentenceSpan(0, boundary, None, None, None),
+            research_door.SentenceSpan(boundary, length, "analysis", "sentence", ()),
+        ))
 
     def test_text_and_terminal_spans_refuse_malformed_composition(self) -> None:
         citation = {"offset": 2, "passage": 1, "before": " ", "text": self.delta}

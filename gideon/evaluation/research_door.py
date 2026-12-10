@@ -41,6 +41,8 @@ PROBE_MESSAGE: Final = "Research availability probe."
 SIBLING_FIX_COMMAND: Final = "sudo python3 -m tools.cistack up"
 _EVENT_KINDS: Final = get_args(events.EventKind)
 _END_WORDS: Final = get_args(events.EndWord)
+_SENTENCE_KINDS: Final = get_args(events.SentenceKind)
+_SENTENCE_SHOWN: Final = get_args(events.SentenceShown)
 _VOTING_LEGS: Final = frozenset(
     leg if index == 0 else f"{leg}_{index}"
     for leg in ("dense", "lexical")
@@ -78,6 +80,18 @@ class Passage:
     chunk_id: str
     doc_id: str
     text: str = field(repr=False)
+    attribution: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SentenceSpan:
+    """A terminal answer span with absent or unreadable fields held as None."""
+
+    start: int | None
+    end: int | None
+    kind: events.SentenceKind | None
+    shown: events.SentenceShown | None
+    passages: tuple[int, ...] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +116,7 @@ class FullReply:
     streamed: str = field(default="", repr=False)
     streamed_displayed: str = field(default="", repr=False)
     refusal: str | None = field(default=None, repr=False)
+    sentences: tuple[SentenceSpan, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,6 +363,17 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
     )
 
 
+def _read_sentence_span(span: Mapping[str, object]) -> SentenceSpan:
+    # Inline composition has already checked offsets and any supplied citations.
+    kind, shown, citations = span.get("kind"), span.get("shown"), span.get("citations")
+    return SentenceSpan(
+        start=cast(int, span["start"]), end=cast(int, span["end"]),
+        kind=cast(events.SentenceKind, kind) if kind in _SENTENCE_KINDS else None,
+        shown=cast(events.SentenceShown, shown) if shown in _SENTENCE_SHOWN else None,
+        passages=tuple(citation["passage"] for citation in citations) if isinstance(citations, list) else None,
+    )
+
+
 def _parse_answer(
     data: dict[str, object], retrieval: Reply, passages: tuple[Passage, ...], attempts: int,
     text_events: int, elapsed: float | None, *, repair_seen: bool,
@@ -404,6 +430,7 @@ def _parse_answer(
         scope_line=scope_line, repair_seen=repair_seen,
         released=released, displayed=displayed, streamed=streamed, streamed_displayed=streamed_displayed,
         refusal=refusals[0] if refusals else None,
+        sentences=tuple(_read_sentence_span(span) for span in cast(list[dict[str, object]], sentences)),
     )
 
 
@@ -431,7 +458,11 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
                     or not isinstance(doc_id, str) or not doc_id
                 ):
                     return Failure("turn-reply-invalid")
-                passages.append((rank, Passage(number, chunk_id, doc_id, document)))
+                attribution = data.get("attribution")
+                passages.append((rank, Passage(
+                    number, chunk_id, doc_id, document,
+                    attribution=attribution if isinstance(attribution, str) and attribution else None,
+                )))
             case "phase" if stage == "retrieve" and retrieval is None:
                 body = data.get("retrieval")
                 if not isinstance(body, dict):

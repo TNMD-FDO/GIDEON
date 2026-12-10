@@ -48,10 +48,11 @@ class CallSurface(Enum):
 
 @dataclass(frozen=True, slots=True)
 class CaseResult:
-    """One content-free case result, with judge-derived values kept in ``judge``.
+    """One case result with judge-derived values in ``judge`` and ``support`` alone.
 
     Everything except ``judge`` is content-free, and nothing derived from a
-    judge's score may sit outside ``judge``.
+    judge's score may sit outside those two fields. ``support`` holds the span
+    grounding document when the answer was measured.
     """
 
     case_id: str
@@ -61,6 +62,7 @@ class CaseResult:
     judge: Mapping[str, JSONValue] | None = None
     latency_ms: float | None = None
     provenance_ref: str | None = None
+    support: Mapping[str, JSONValue] | None = None
 
     def __repr__(self) -> str:
         """Keep the judge's reason out of diagnostic representations.
@@ -114,7 +116,8 @@ class RunContext:
     ``turns_dir`` is the rendered directory of the stack whose turns run.
     ``production_dir`` is the rendered directory of the project whose engine the judge calls.
     ``started`` bounds record reads to rows written since the run began.
-    ``judge_retry`` holds the sampling settings and seed for a slice that names a judge prompt.
+    ``support_prompt_id`` names the registered prompt for span grounding when enabled.
+    ``judge_retry`` holds the sampling settings and seed for either grading prompt.
     ``checkout`` is the tree the run takes its cases, reference, and provenance
     from; a runner reads release content such as seeds beneath it, never beside
     its own module. It is none when no command supplied a checkout.
@@ -132,8 +135,7 @@ class RunContext:
     ``assessments`` is the optional judge-derived input with grades by query
     and coordinates, the prompt, and the model. Runners may put facts derived
     from it under ``judge`` alone in case results.
-    When the optional ``keep`` sink is set, a runner that grades calls it once
-    per grading with the case's texts. Runners that read no sink are unchanged.
+    The optional ``keep`` sink receives the case's texts for each reference grading.
     ``checkpoint`` is called by a runner between cases and before a case's
     further turns, and a runner never catches what it raises: past the run's
     deadline it raises ``window.WindowOverrun``, so no turn starts after the
@@ -154,6 +156,7 @@ class RunContext:
     ranked: Mapping[str, tuple[Coordinates, ...]] | None = None
     assessments: Assessments | None = field(default=None, kw_only=True)
     judge_retry: HeldSet | None = field(default=None, kw_only=True)
+    support_prompt_id: str | None = field(default=None, kw_only=True)
     turns: TurnAccess | None = None
     checkpoint: Callable[[], None] = no_checkpoint
     checkout: PathLike | None = None

@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import call, patch
 
-from gideon.evaluation import cross_judge, panel_record, record
+from gideon.evaluation import cross_judge, panel_record, record, self_agreement
 from gideon.host import keptturns, models
 from gideon.host.index import header, sample
 from gideon.host.render import worker
@@ -17,6 +17,7 @@ from gideon.host.secrets import read_secret
 from gideon.host.stack import exec_argv, logs_fix
 from gideon.host.stores import _PASSWORDLESS_VALID_UNTIL, ROLE_SPECS, converge
 from gideon.host.sysio import Command, PathLike
+from gideon.improvement import keptfeedback
 
 ROOT = Path(__file__).resolve().parent.parent
 RENDERED = "/etc/gideon/rendered"
@@ -78,6 +79,16 @@ MIGRATIONS = {
         ROOT / "migrations/0047_panel_grades_second_reader.sql"
     ).read_text(),
     f"{ROOT}/migrations/0048_kept_turns_review.sql": (ROOT / "migrations/0048_kept_turns_review.sql").read_text(),
+    f"{ROOT}/migrations/0049_kept_turns_exits.sql": (ROOT / "migrations/0049_kept_turns_exits.sql").read_text(),
+    f"{ROOT}/migrations/0050_eval_results_support.sql": (
+        ROOT / "migrations/0050_eval_results_support.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0051_eval_runs_self_agreement_kind.sql": (
+        ROOT / "migrations/0051_eval_runs_self_agreement_kind.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0052_kept_turns_metrics_columns.sql": (
+        ROOT / "migrations/0052_kept_turns_metrics_columns.sql"
+    ).read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -247,6 +258,10 @@ class Converge(unittest.TestCase):
                 "0046_kept_turns",
                 "0047_panel_grades_second_reader",
                 "0048_kept_turns_review",
+                "0049_kept_turns_exits",
+                "0050_eval_results_support",
+                "0051_eval_runs_self_agreement_kind",
+                "0052_kept_turns_metrics_columns",
             ),
         )
 
@@ -516,6 +531,10 @@ class Converge(unittest.TestCase):
                 "0046_kept_turns",
                 "0047_panel_grades_second_reader",
                 "0048_kept_turns_review",
+                "0049_kept_turns_exits",
+                "0050_eval_results_support",
+                "0051_eval_runs_self_agreement_kind",
+                "0052_kept_turns_metrics_columns",
             ),
         )
 
@@ -1031,6 +1050,10 @@ class SessionReaderGrants(unittest.TestCase):
                         continue
                     match = table_grant.fullmatch(privilege)
                     if session in roles:
+                        self.assertNotIn(
+                            "(", privilege.partition(" ON ")[0],
+                            f"Remove the column grant {privilege} to {session}.",
+                        )
                         self.assertFalse(default_privileges, "Keep default privileges off the session reader.")
                         self.assertEqual(grantees, names, "Keep grant options off the session reader.")
                         if privilege == "USAGE ON SCHEMA PUBLIC":
@@ -1228,17 +1251,20 @@ class Migration0046(unittest.TestCase):
             "GRANT SELECT, INSERT, UPDATE ON TABLE kept_turns TO gideon_keeper;",
         ])
 
-    def test_no_migration_grants_kept_turns_to_a_reader_or_public(self) -> None:
+    def test_only_the_metrics_reader_can_select_named_kept_turn_columns(self) -> None:
         table = keptturns.KEPT_TURNS_TABLE.upper()
+        metrics = record.METRICS_ROLE.upper()
+        allowed_columns = {column.upper() for column in keptfeedback.GRANTED_COLUMNS} - {"QUESTION", "ANSWER"}
         readers = {"PUBLIC", *(spec.name.upper() for spec in ROLE_SPECS if spec.name.startswith("gideon_ro_"))}
-        grant = re.compile(r"\b(ALTER DEFAULT PRIVILEGES(?: [^;]+?)? )?GRANT [^;]+? ON ([^;]+?) TO ([^;]+);")
+        grant = re.compile(r"\b(ALTER DEFAULT PRIVILEGES(?: [^;]+?)? )?GRANT ([^;]+?) ON ([^;]+?) TO ([^;]+);")
+        column_select = re.compile(r"SELECT\s*\(([^()]+)\)")
         all_tables = "ALL TABLES IN SCHEMA "
 
         for path in sorted((ROOT / "migrations").glob("*.sql")):
             with self.subTest(migration=path.name):
                 sql = re.sub(r"--[^\n]*|/\*.*?\*/", " ", path.read_text(encoding="utf-8"), flags=re.S)
                 sql = " ".join(sql.replace('"', "").upper().split())
-                for default, targets, grantees in grant.findall(sql):
+                for default, privilege, targets, grantees in grant.findall(sql):
                     names = re.split(r" WITH | GRANTED BY ", grantees, maxsplit=1)[0]
                     roles = {name.strip().removeprefix("GROUP ") for name in names.split(",")}
                     if readers.isdisjoint(roles):
@@ -1253,7 +1279,17 @@ class Migration0046(unittest.TestCase):
                         relations = re.sub(r" *\. *", ".", targets.removeprefix("TABLE "))
                         tables = {name.strip().removeprefix("PUBLIC.") for name in relations.split(",")}
                         reaches_table = table in tables
-                    self.assertFalse(reaches_table, f"Remove the grant on {targets} to {names}.")
+                    if not reaches_table:
+                        continue
+                    columns = column_select.fullmatch(privilege)
+                    if columns is None or default or targets.startswith(all_tables):
+                        self.fail(f"Remove the {privilege} grant on {targets} to {names}.")
+                    for column in columns[1].split(","):
+                        column = column.strip()
+                        self.assertTrue(
+                            roles == {metrics} and grantees == names and column in allowed_columns,
+                            f"Remove the grant on column {column.lower()} of {targets} to {grantees}.",
+                        )
 
 
 class Migration0047(unittest.TestCase):
@@ -1293,3 +1329,54 @@ class Migration0048(unittest.TestCase):
             "adopted_at timestamptz DEFAULT now() )",
             f"GRANT SELECT, INSERT, DELETE ON TABLE adopted_blocks TO {keptturns.KEEPER_ROLE}",
         ])
+
+
+class Migration0049(unittest.TestCase):
+    def test_adds_nullable_marks_and_grants_delete_only_to_the_keeper(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0049_kept_turns_exits.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.assertEqual(sql.removesuffix(";").split("; "), [
+            f"ALTER TABLE {keptturns.KEPT_TURNS_TABLE} "
+            "ADD COLUMN IF NOT EXISTS rating_swept_at timestamptz, "
+            "ADD COLUMN IF NOT EXISTS chat_swept_at timestamptz",
+            f"GRANT DELETE ON TABLE {keptturns.KEPT_TURNS_TABLE} TO {keptturns.KEEPER_ROLE}",
+        ])
+
+
+class Migration0050(unittest.TestCase):
+    def test_support_is_a_nullable_object_on_the_partitioned_parent(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0050_eval_results_support.sql"]
+        sql = re.sub(r"--[^\n]*", "", text)
+        statements = [" ".join(statement.split()) for statement in sql.split(";") if statement.strip()]
+        self.assertEqual(statements, [
+            "ALTER TABLE eval_results ADD COLUMN support jsonb "
+            "CHECK (support IS NULL OR jsonb_typeof(support) = 'object')",
+        ])
+
+
+class Migration0051(unittest.TestCase):
+    def test_self_agreement_widens_the_existing_kind_constraint_on_each_apply(self) -> None:
+        old = MIGRATIONS[f"{ROOT}/migrations/0044_eval_runs_cross_judge_kind.sql"]
+        new = MIGRATIONS[f"{ROOT}/migrations/0051_eval_runs_self_agreement_kind.sql"]
+        old_kinds = re.search(r"kind IN \(([^)]+)\)", old)
+        new_kinds = re.search(r"kind IN \(([^)]+)\)", new)
+        assert old_kinds is not None and new_kinds is not None
+        self.assertEqual(re.findall(r"'([^']+)'", new_kinds[1]), [
+            *re.findall(r"'([^']+)'", old_kinds[1]), self_agreement.KIND,
+        ])
+        sql = " ".join(new.split())
+        drop = "ALTER TABLE eval_runs DROP CONSTRAINT IF EXISTS eval_runs_kind_check;"
+        add = "ALTER TABLE eval_runs ADD CONSTRAINT eval_runs_kind_check CHECK (kind IN ("
+        self.assertTrue(sql.startswith(f"{drop} {add}"))
+        self.assertIn(f"written by {record.EVAL_ROLE} from eval {cross_judge.KIND}", sql)
+
+
+class Migration0052(unittest.TestCase):
+    def test_grants_only_select_on_the_readers_columns(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0052_kept_turns_metrics_columns.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.assertEqual(
+            sql,
+            f"GRANT SELECT ({', '.join(keptfeedback.GRANTED_COLUMNS)}) "
+            f"ON TABLE {keptturns.KEPT_TURNS_TABLE} TO {record.METRICS_ROLE};",
+        )

@@ -14,6 +14,8 @@ from unittest.mock import patch
 
 from gideon.evaluation import judgments, segmenter_labels, signoffs, synthetic
 from gideon.evaluation.evalset import (
+    CANDIDATE_CATEGORIES,
+    CANDIDATE_ORIGIN,
     GOLD_COORDINATE_KEYS,
     GUARDRAIL_ID_PATTERN,
     SEGMENTER_TEXT_SOURCES,
@@ -23,6 +25,7 @@ from gideon.evaluation.evalset import (
     Finding,
     LoadedSet,
     ShapeSpec,
+    case_files,
     case_findings,
     held_out_path,
     load_set,
@@ -178,6 +181,22 @@ def _research_qa_case(
         "notes": "",
         "review": {"by": "CSA-1", "on": "2026-09-21", "accepted_flags": []},
     }
+
+
+def _candidate_case(category: str = "retrieval", *, authorities: list[str] | None = None) -> dict[str, object]:
+    case_id = "research-qa-002"
+    record: dict[str, object] = {
+        "id": case_id,
+        "suite": "research-qa",
+        "category": category,
+        "branch": "legal",
+        "question": SENTINEL,
+        "labels": [CANDIDATE_ORIGIN, "rewritten"],
+    }
+    if authorities is not None:
+        record["authorities"] = authorities
+    record.update(cluster_id=case_id, notes="", review={"by": "CSA-1", "on": "2089-01-02", "accepted_flags": []})
+    return record
 
 
 def _signoff(
@@ -1204,6 +1223,96 @@ class CountGateCases(unittest.TestCase):
                 else:
                     self.assertIsNone(result.loaded)
                     self.assertIn("earlier", "\n".join(finding.rule for finding in result.findings))
+
+
+class CandidateCases(unittest.TestCase):
+    """Reviewed candidates carry optional evidence ids and await a sign-off."""
+
+    relative = "research-qa/candidates.jsonl"
+
+    def assert_refused(self, record: dict[str, object], rule: str) -> None:
+        findings = case_findings(record, self.relative, 1)
+        self.assertIn(rule, tuple(finding.rule for finding in findings))
+        for finding in findings:
+            self.assertEqual((finding.file, finding.id, finding.line), (self.relative, record["id"], 1))
+            self.assertNotIn(SENTINEL, finding.text())
+            self.assertNotIn(SENTINEL, repr(finding))
+
+    def test_four_categories_allow_candidate_keys_and_optional_authorities(self) -> None:
+        self.assertCountEqual(CANDIDATE_CATEGORIES, ("lookup", "edition", "retrieval", "synthesis"))
+        for category in CANDIDATE_CATEGORIES:
+            with self.subTest(category=category):
+                self.assertEqual(case_findings(_candidate_case(category), self.relative, 1), ())
+                record = _candidate_case(category, authorities=["fictional_chunk-2", "fictional_chunk-1"])
+                record["supersedes"] = _research_qa_case()["id"]
+                self.assertEqual(case_findings(record, self.relative, 1), ())
+        self.assert_refused(_candidate_case("existence"), "labels.origin")
+
+    def test_labels_require_candidate_then_rewritten_with_no_other_labels(self) -> None:
+        for labels, rule in (
+            ([], "labels"),
+            ([CANDIDATE_ORIGIN], "candidate labels"),
+            ([CANDIDATE_ORIGIN, "verbatim"], "candidate labels"),
+            ([CANDIDATE_ORIGIN, "rewritten", "fictional-extra"], "candidate labels"),
+            (["rewritten", CANDIDATE_ORIGIN], "labels.origin"),
+            ([CANDIDATE_ORIGIN, [SENTINEL]], "candidate labels"),
+        ):
+            with self.subTest(labels=labels):
+                self.assert_refused(_candidate_case() | {"labels": labels}, rule)
+
+    def test_authorities_require_a_nonempty_list_of_distinct_shaped_ids(self) -> None:
+        for authorities in (
+            None, "fictional-id", [], [17], [[SENTINEL]], ["fictional-id", "fictional-id"],
+            [""], ["fictional/id"], [SENTINEL],
+        ):
+            with self.subTest(authorities=authorities):
+                record = _candidate_case(authorities=["fictional-id"])
+                record["authorities"] = authorities
+                self.assert_refused(record, "authorities")
+
+    def test_key_order_seed_and_other_origins_refuse_extra_keys(self) -> None:
+        for record in (_candidate_case(), _research_qa_case(), _synthetic_case()):
+            with self.subTest(labels=record["labels"]):
+                record["authorities"] = ["fictional-id"]
+                self.assert_refused(record, "case keys or order")
+        record = {"supersedes": _research_qa_case()["id"], **_candidate_case()}
+        self.assert_refused(record, "case keys or order")
+        record = _candidate_case() | {"seed": "HARV-100"}
+        self.assert_refused(record, "case keys or order")
+        self.assert_refused(record, "seed forbidden")
+
+    def test_candidate_loads_unsigned_and_outside_existing_slices(self) -> None:
+        candidate = _candidate_case(authorities=["fictional-chunk-2", "fictional-chunk-1"])
+        candidate_id = str(candidate["id"])
+        harvest = _research_qa_case()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, self.relative, json.dumps(candidate))
+            _write_research_cases(root, (harvest,))
+            _write(root, "slices/demo/cases.ids", str(harvest["id"]))
+            result = load_set(root)
+
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        self.assertEqual(result.loaded.cases_by_id[candidate_id], candidate)
+        self.assertIn(candidate_id, result.loaded.active_ids)
+        self.assertIn(candidate_id, result.loaded.unsigned_ids)
+        self.assertEqual(result.loaded.slices, {"demo": (harvest["id"],)})
+        self.assertNotIn(SENTINEL, repr(result))
+
+    def test_discovery_skips_only_the_auxiliary_jsonl_paths_under_suites(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            for path in (judgments.JUDGMENTS_PATH, signoffs.SIGNOFFS_PATH, segmenter_labels.LABELS_PATH):
+                _write(root, path.as_posix(), "fictitious auxiliary data")
+            _write(root, "slices/demo/fictitious.jsonl", "fictitious slice data")
+            _write(root, "fictitious.jsonl", "fictitious data at the set root")
+            later = "research-qa/fictitious/signoffs.jsonl"
+            _write(root, later, "fictitious nested cases")
+            _write(root, self.relative, json.dumps(_candidate_case()))
+            self.assertEqual(case_files(root), (root / self.relative, root / later))
+
+
 class SyntheticCases(unittest.TestCase):
     """Synthetic research cases carry their expected answer and retraced gold."""
 
@@ -1228,8 +1337,11 @@ class SyntheticCases(unittest.TestCase):
                 spec = SHAPE_REGISTRY[("research-qa", category)]
                 self.assertEqual(spec.synthetic_keys, synthetic.CASE_KEYS)
                 self.assertIs(spec.synthetic_keys, SHAPE_REGISTRY[("research-qa", "lookup")].synthetic_keys)
-                self.assertEqual(spec.question_origins, (synthetic.SYNTHETIC_ORIGIN,) if category == "existence"
-                                 else ("harvest", synthetic.SYNTHETIC_ORIGIN))
+                self.assertEqual(
+                    spec.question_origins,
+                    (synthetic.SYNTHETIC_ORIGIN,) if category == "existence"
+                    else ("harvest", synthetic.SYNTHETIC_ORIGIN, CANDIDATE_ORIGIN),
+                )
                 self.assertEqual(spec.review_keys, ("by", "on", "accepted_flags"))
                 self.assertEqual(spec.review_keys_for("harvest"), spec.review_keys)
                 self.assertEqual(spec.review_keys_for(synthetic.SYNTHETIC_ORIGIN),

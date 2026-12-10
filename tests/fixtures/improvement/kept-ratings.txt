@@ -1,0 +1,16 @@
+up|invented-chat-1|invented-message-1|invented-model-a|4073558400|
+down|invented-chat-1|invented-message-2|invented-model-a|4073558401|not_helpful
+down|invented-chat-2|invented-message-3|invented-model-b|4073558402|
+sideways|invented-chat-1|invented-message-1|invented-model-a|4073558400|
+up|invented-chat-1|invented-message-1|invented-model-a|4073558400|not_helpful
+down|invented-chat-1|invented-message-1|invented-model-a|4073558400|FICTIONAL_PRIVATE_INPUT
+up||invented-message-1|invented-model-a|4073558400|
+up|invented-chat!|invented-message-1|invented-model-a|4073558400|
+up|invented-chat-1|invented-message!|invented-model-a|4073558400|
+up|invented-chat-1|invented-message-1|invented-model!|4073558400|
+up|invented-chat-1|invented-message-1|invented-model-a|-4073558400|
+up|invented-chat-1|invented-message-1|invented-model-a|4073558400.5|
+up|invented-chat-1|invented-message-1|invented-model-a|４０７３５５８４００|
+up|invented-chat-1|invented-message-1|invented-model-a|4073558400
+up|invented-chat-1|invented-message-1|invented-model-a|4073558400||extra
+up|invented-chat-1|invented-message-1|invented-model-a||

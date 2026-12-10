@@ -14,13 +14,14 @@ from io import StringIO
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
 from uuid import UUID
 
 from forms_harness import COMMAND_PREFIXES
-from test_evaluation_record import PSQL, READER_PSQL, FakeHost, read_psql_set
+from test_evaluation_record import PSQL, READER_PSQL, RENDERED, FakeHost, read_psql_set
+from test_evaluation_self_agreement import RecordedRegrade, regrade_rows
 from test_evaluation_set import (
     _research_qa_case,
     _signoff,
@@ -29,7 +30,14 @@ from test_evaluation_set import (
     _write_signoffs,
 )
 
-from gideon.evaluation import evalset, judge, kept_answers, panel_record
+from gideon.evaluation import (
+    evalset,
+    judge,
+    kept_answers,
+    panel_record,
+    record,
+    self_agreement,
+)
 from gideon.host import report
 from gideon.host.index.sample import source_id
 from gideon.host.render.worker import PRECEDENTIAL_VALUES
@@ -88,6 +96,8 @@ class PanelHost(FakeHost):
         assert key is not None
         self.key_columns = tuple(key[1].split(", "))
         self.run_row: dict[str, Any] = {}
+        self.regrades: list[RecordedRegrade] = []
+        self.regrade_status = 0
         self.opinions: dict[int, dict[str, Any]] = {}
         self.caption_requests: list[list[int]] = []
         self.uid = 0
@@ -165,6 +175,11 @@ class PanelHost(FakeHost):
         self.calls.append((tuple(argv), input))
         assert input is not None
         if tuple(argv) == READER_PSQL:
+            if input.startswith("\\set source_run "):
+                self.events.append("regrades")
+                source_run = read_psql_set(input.splitlines()[0], "source_run")
+                return CompletedProcess(argv, self.regrade_status, regrade_rows(source_run, self.regrades),
+                                        f"{SENTINEL}_regrade_diagnostic" if self.regrade_status else "")
             return CompletedProcess(argv, 0, self._read(input), "")
         assert tuple(argv) == PSQL, argv
         status = self._write(input)
@@ -265,6 +280,17 @@ class PanelFixture:
 
     def unpin(self) -> None:
         self.host.run_row.update(kept_lines=None, kept_sha256=None)
+
+    def recorded_scores(self) -> dict[tuple[str, int], int | None]:
+        return {(answer.case_id, answer.repeat): cast(int | None, answer.judge.get("score")) for answer in self.answers}
+
+    def record_regrade(
+        self, run_id: str, decoding: str, scores: Mapping[tuple[str, int], int | None], *, partial: bool = False,
+    ) -> None:
+        self.host.regrades.append(RecordedRegrade(run_id, self.header.run_id, decoding, tuple(
+            {"case_id": case_id, "repeat": repeat, "score": score, "failed": score is None}
+            for (case_id, repeat), score in scores.items()
+        ), started_at=START + timedelta(days=1), partial=partial))
 
     def build(
         self, *flags: str, kept: Path | None = None, out: Path | None = None, run: str | None = RUN, reader: str = READER,
@@ -1466,7 +1492,7 @@ class IntakeRefusals(KitTestCase):
         self.assertEqual(fixture.host.rows, [])
         result = fixture.take(fixture.grades_file(manifest, grades, name="frozen-agrees.txt"))
         self.assert_success(result)
-        self.assertEqual(fixture.host.events[len(before):], ["run", "sitting", "write", "sitting"])
+        self.assertEqual(fixture.host.events[len(before):], ["run", "sitting", "regrades", "write", "sitting"])
         self.assertEqual([row["reason_code"] for row in fixture.host.rows], [None] * len(grades))
 
     def test_run_identity_mismatch_refuses_before_sitting_reads_or_writes(self) -> None:
@@ -1483,6 +1509,44 @@ class IntakeRefusals(KitTestCase):
                     result = fixture.take(grades)
                 self.assert_refusal(result, "record: refused", "Use the packet and grades for a run present")
                 self.assertEqual(fixture.host.events[before:], ["run"])
+        self.assertEqual(fixture.host.rows, [])
+
+    def test_failed_regrade_read_refuses_at_record_before_writing(self) -> None:
+        fixture = self.fixture
+        grades = fixture.grades_file(self.build())
+        fixture.host.regrade_status = 17
+        before = len(fixture.host.events)
+
+        result = fixture.take(grades)
+
+        self.assert_refusal(result, "record: refused — self-agreement regrades read failed (exit 17)", record.reader_logs_fix(RENDERED))
+        self.assertEqual(fixture.host.events[before:], ["run", "sitting", "regrades"])
+        self.assertEqual(fixture.host.attempts, [])
+        self.assertEqual(fixture.host.rows, [])
+
+    def test_regrade_missing_packet_items_refuses_by_ordinal_before_writing(self) -> None:
+        fixture = self.fixture
+        packet = self.build()
+        missing = packet["items"][1::2]
+        scores = fixture.recorded_scores()
+        for item in missing:
+            del scores[item["case_id"], item["repeat"]]
+        run_id = str(UUID(int=319))
+        fixture.record_regrade(run_id, self_agreement.SHIPPED, scores)
+        before = len(fixture.host.events)
+
+        result = fixture.take(fixture.grades_file(packet))
+
+        ordinals = ", ".join(str(item["ordinal"]) for item in missing)
+        self.assert_refusal(
+            result, f"record: refused — shipped regrade is missing packet items (ordinals: {ordinals})",
+            "Re-run the regrade over the sitting's kept file, then retry.",
+        )
+        for item in packet["items"]:
+            self.assertNotIn(item["case_id"], result.streams)
+        self.assertNotIn(run_id, result.streams)
+        self.assertEqual(fixture.host.events[before:], ["run", "sitting", "regrades"])
+        self.assertEqual(fixture.host.attempts, [])
         self.assertEqual(fixture.host.rows, [])
 
     def test_a_non_root_intake_refuses_before_reading_the_manifest(self) -> None:
@@ -1601,9 +1665,11 @@ class SecondIntake(KitTestCase):
                 self.assertEqual(fixture.host.attempts, [])
                 self.assertEqual(fixture.host.rows, [])
 
+                fixture.record_regrade(str(UUID(int=320)), self_agreement.SHIPPED, fixture.recorded_scores())
                 self.assert_success(fixture.take(first_file, *flags))
                 first_rows = deepcopy(fixture.host.rows)
                 self.assertEqual({row["first_packet_digest"] for row in first_rows}, {None})
+                before_second = len(fixture.host.events)
                 dry = fixture.take(second_file, *flags, "--dry-run", manifest=path)
                 self.assert_success(dry)
                 self.assertNotRegex(dry.stdout, r"(?m)^(?:write|read-back):")
@@ -1612,6 +1678,7 @@ class SecondIntake(KitTestCase):
 
                 recorded = fixture.take(second_file, *flags, manifest=path)
                 self.assert_success(recorded)
+                self.assertNotIn("regrades", fixture.host.events[before_second:])
                 self.assertIn("read-back: ok → 4 grades match", recorded.stdout)
                 rows = fixture.host.rows[len(first_rows):]
                 self.assertEqual(fixture.host.rows[:len(first_rows)], first_rows)
@@ -1640,6 +1707,7 @@ class SecondIntake(KitTestCase):
                     lines = result.stdout.splitlines()
                     self.assertIn(f"first packet {first['digest'][:panel.DIGEST_PREFIX_LENGTH]}, 4 paired items", result.stdout)
                     self.assertNotRegex(result.stdout, r"(?m)^M18:")
+                    self.assertNotIn(self_agreement.KIND, result.stdout)
                     self.assertNotIn(panel_record.FAILURE_ENRICHED, result.stdout)
                     rehearsal_line = "summary: rehearsal, no reading counts it"
                     self.assertEqual(rehearsal_line in lines, rehearsal)
@@ -1697,7 +1765,61 @@ class RoundTrip(KitTestCase):
             "summary: failure-enriched disagreements by arm → shown 0/1, blind 0/1\n"
             "summary: failure-enriched reason codes → reference 0, answer 0, evidence 0, rubric 0, reader 0\n"
             "M18: 0.0% (0/2), 95% Wilson interval 0.0% to 65.8%\n"
+            "self-agreement shipped → not measured\n"
+            "self-agreement sampled → not measured\n"
         ))
+
+    def test_self_agreement_reports_both_decodings_with_the_same_lines_on_dry_run(self) -> None:
+        fixture = self.fixture
+        packet = self.build("--rehearsal")
+        items = {(item["case_id"], item["repeat"]): item for item in packet["items"]}
+        random = [key for key, item in items.items() if item["part"] == panel_record.RANDOM]
+        enriched = [key for key, item in items.items() if item["part"] == panel_record.FAILURE_ENRICHED]
+        self.assertEqual((len(random), len(enriched)), (2, 2))
+        scores = fixture.recorded_scores()
+        opposite = {0: 3, 1: 2, 2: 1, 3: 0}
+        random_second = items[random[1]]["judge_grade"]
+        shipped = "aabbccdd-0000-4000-8000-000000000010"
+        sampled = "e122aabb-0000-4000-8000-000000000020"
+        fixture.record_regrade(sampled, self_agreement.SAMPLED, {**scores, random[0]: None, enriched[0]: None, enriched[1]: None})
+        fixture.record_regrade(shipped, self_agreement.SHIPPED, {**scores, random[1]: opposite[random_second], enriched[0]: None})
+        changed = {item["ordinal"]: opposite[item["judge_grade"]] for item in packet["items"]}
+        codes = dict.fromkeys(changed, panel_record.REASON_CODES[0])
+        dry_grades = fixture.grades_file(packet, changed, codes=codes, name="dry-grades.txt")
+        dry = fixture.take(dry_grades, "--rehearsal", "--dry-run")
+        self.assertEqual(fixture.host.attempts, [])
+        recorded = fixture.take(fixture.grades_file(packet), "--rehearsal")
+
+        for result, prefix in ((dry, "proposed "), (recorded, "")):
+            with self.subTest(dry_run=bool(prefix)):
+                self.assert_success(result)
+                lines = result.stdout.splitlines()
+                m18 = next(i for i, line in enumerate(lines) if line.startswith("M18:"))
+                self.assertIn(f"M18: {prefix}", lines[m18])
+                self.assertEqual(lines[m18 + 1:], [
+                    "self-agreement shipped random → 50.0% (1/2), 95% Wilson interval 9.5% to 90.5%, "
+                    "regrade failures 0/2, run aabbccdd",
+                    "self-agreement shipped failure-enriched → 100.0% (1/1)",
+                    "self-agreement sampled random → 100.0% (1/1), 95% Wilson interval 20.7% to 100.0%, "
+                    "regrade failures 1/2, run e122aabb",
+                    "self-agreement sampled failure-enriched → not measurable",
+                    "summary: rehearsal, no reading counts it",
+                ])
+
+    def test_only_partial_regrades_are_reported_as_not_measured(self) -> None:
+        fixture = self.fixture
+        packet = self.build()
+        for index, decoding in enumerate(self_agreement.DECODINGS):
+            fixture.record_regrade(str(UUID(int=330 + index)), decoding, {}, partial=True)
+
+        result = fixture.take(fixture.grades_file(packet), "--dry-run")
+
+        self.assert_success(result)
+        self.assertEqual(result.stdout.splitlines()[-2:], [
+            "self-agreement shipped → not measured",
+            "self-agreement sampled → not measured",
+        ])
+        self.assertEqual(fixture.host.attempts, [])
 
     def test_grades_round_trip_to_rows_and_the_random_part_supplies_m18(self) -> None:
         fixture = self.fixture
@@ -1723,7 +1845,7 @@ class RoundTrip(KitTestCase):
             result = fixture.take(grades_path)
         self.assert_success(result)
         mint.assert_called_once_with()
-        self.assertEqual(fixture.host.events[before:], ["run", "sitting", "write", "sitting"])
+        self.assertEqual(fixture.host.events[before:], ["run", "sitting", "regrades", "write", "sitting"])
         self.assertEqual([line.split(":", 1)[0] for line in result.stdout.splitlines()[:5]],
                          ["manifest", "grades", "record", "write", "read-back"])
         self.assertIn("random → 2 items, 1 disagreements, 2 differing, 1 two or more apart", result.stdout)
@@ -1789,7 +1911,7 @@ class RoundTrip(KitTestCase):
             result = fixture.take(grades, "--rehearsal", "--dry-run")
         self.assert_success(result)
         mint.assert_not_called()
-        self.assertEqual(fixture.host.events[before:], ["run", "sitting"])
+        self.assertEqual(fixture.host.events[before:], ["run", "sitting", "regrades"])
         self.assertIn("summary: proposed random", result.stdout)
         count = manifest["drawn"][panel_record.RANDOM]
         self.assertIn(f"M18: proposed 0.0% (0/{count}), 95% Wilson interval 0.0% to 65.8%", result.stdout.splitlines())
@@ -1852,7 +1974,7 @@ class RoundTrip(KitTestCase):
                 self.assertIn("record: ok", loser.stdout)
                 self.assertNotIn("read-back:", loser.stdout)
                 self.assertEqual(fixture.host.events[before:],
-                                 ["run", "sitting", "write", "run", "sitting", "write", "sitting", "sitting"])
+                                 ["run", "sitting", "regrades", "write", "run", "sitting", "regrades", "write", "sitting", "sitting"])
                 rejected, accepted = fixture.host.attempts
                 self.assertEqual(len(rejected), len(manifest["items"]))
                 self.assertEqual({row["sat_on"] for row in rejected}, {SAT_ON.isoformat()})
@@ -1867,7 +1989,7 @@ class RoundTrip(KitTestCase):
         before = len(fixture.host.events)
         result = fixture.take(grades)
         self.assert_refusal(result, "write: refused — panel write failed (exit 3)", "Run docker compose")
-        self.assertEqual(fixture.host.events[before:], ["run", "sitting", "write", "sitting"])
+        self.assertEqual(fixture.host.events[before:], ["run", "sitting", "regrades", "write", "sitting"])
         self.assertEqual(fixture.host.rows, [])
 
     def test_missing_read_back_names_the_tables_read_command_in_both_forms(self) -> None:
@@ -1922,6 +2044,7 @@ class KitContracts(TestCase):
             with self.subTest(module=module.__name__):
                 self.assertEqual({name for name in imports if any(name == prefix or name.startswith(prefix + ".")
                                                                   for prefix in forbidden)}, set())
+                self.assertEqual("gideon.evaluation.self_agreement" in imports, module is intake)
 
     def test_required_arguments_have_usage_and_a_fix(self) -> None:
         for command in (packets.main, intake.main):

@@ -10,10 +10,11 @@ and ``baseline`` are optional in the shape; ``condition`` is required for a
 A condition is one clause or an ``all`` mapping of non-empty clause lists. A
 clause has ``figure``, ``op``, and ``value``, with optional ``runs``. The
 allowed operations are ``above``, ``at-least``, and ``below``. The measure
-vocabulary is ``unavailable``, ``eval-set``, and ``omission``. The ``eval-set``
+vocabulary is ``unavailable``, ``eval-set``, ``omission``, and ``span-grounding``. The ``eval-set``
 measure supplies ``judged_queries`` and ``held_out_ids``. The ``omission``
 measure supplies ``false_abstentions_absent_from_pool``,
-``judgments_gate_failed``, and ``judgments_gold_beyond_depth``. A clause under
+``judgments_gate_failed``, and ``judgments_gold_beyond_depth``. The ``span-grounding``
+measure supplies ``unsupported_claim_share``. A clause under
 ``unavailable`` may name any well-formed figure because that measure has no
 figures yet. Every finding directs the reader to edit the file and consult
 the improvement leaf.
@@ -33,7 +34,7 @@ from gideon.host.sysio import Host, PathLike, RealHost
 
 type TriggerState = Literal["watching", "acted", "retired"]
 type TriggerOp = Literal["above", "at-least", "below"]
-type TriggerMeasure = Literal["unavailable", "eval-set", "omission"]
+type TriggerMeasure = Literal["unavailable", "eval-set", "omission", "span-grounding"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +159,7 @@ MEASURES: Final[Mapping[TriggerMeasure, tuple[str, ...]]] = {
         "judgments_gate_failed",
         "judgments_gold_beyond_depth",
     ),
+    "span-grounding": ("unsupported_claim_share",),
 }
 ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 FIGURE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]*$")

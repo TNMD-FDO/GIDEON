@@ -12,7 +12,8 @@ The harvest cases live one JSON object per line in `harvest.jsonl` beside this
 page, which the export omits until the CSAs rule on publishing harvest-derived
 material; that is why a public tree has this page and not the file. Synthetic cases live
 in a separate file per category beside it, take their own key order, and stay
-in the export because their questions are invented over public opinions.
+in the export because their questions are invented over public opinions. Reviewed
+candidates join the next set version in a separate case file and take a sign-off.
 
 ## The rule
 
@@ -54,6 +55,63 @@ Each line's keys, in this order:
 A harvest case carries no `expected`. Where its expected answer lives, and why,
 is the sign-offs file below.
 
+## The candidate shape
+
+A candidate case holds a research question adopted in the reviewer's own words.
+Its id continues the harvest's `research-qa-NNN` series. Candidate records omit
+`seed` because they come from the reviewed candidates file.
+
+The table gives the key order for each JSON line.
+
+| Key | Value |
+|---|---|
+| `id` | The next id in the harvest and candidate series. |
+| `suite`, `category`, `branch` | `research-qa`, one of `lookup`, `edition`, `retrieval`, or `synthesis`, and `legal`. |
+| `question` | One line of reviewed text with no surrounding whitespace. |
+| `labels` | `["candidate", "rewritten"]`, in that order. |
+| `authorities` (optional) | The distinct evidence chunk ids from the block's `# sources` line, in file order. They identify authorities to confirm when drafting the answer. The key is present only when the block carries sources. |
+| `cluster_id` | The case's own id. |
+| `notes` | Empty on intake. |
+| `review` | `by` is the reviewer's role id, `on` is the ISO review date, and `accepted_flags` lists the accepted soft flag kinds in sorted order. |
+| `supersedes` (optional) | The earlier id this line corrects. |
+
+## Candidates intake
+
+Create the directory for the next set version under `eval/sets` in the checkout.
+The intake requires that directory to exist and refuses the released version.
+Run a preview from the checkout on the server, choosing the category that fits
+what the questions ask for. The example uses `eval-v2` as the next version.
+
+```sh
+sudo python3 -B -m tools.judgments.candidates --set eval-v2 --category synthesis --dry-run
+```
+
+The supplied `--category` applies to every block unless you override it with
+`--as BLOCK-ID=category`. Repeat `--as` for different block ids from the candidates
+file. Case ids continue past the highest id in the shared series in the released
+set and the target version. For a separate set root, `--set-root` takes a directory
+outside every checkout that already contains the next version's directory.
+
+The preview shows the proposed case ids and categories. A refusal names the
+block number and shows how to fix the problem, with flag kinds shown for flagged
+questions. A malformed or unreviewed block, a redaction refusal, or a repeated
+question stops the entire append. The duplicate check compares questions in the
+target version and earlier blocks in the run after collapsing whitespace and
+ignoring case. Once the preview is clean, remove `--dry-run` to append the cases
+to `research-qa/candidates.jsonl` in the target version. The intake leaves the
+candidates file in place.
+
+If the export rules would include the case file, the preview and the success
+summary give two entries for the same commit as the file. Add
+`"eval/sets/<version>/research-qa/candidates.jsonl"` to `EXCLUDED_PREFIXES` in
+`tools/exportboundary.py` and add
+`eval/sets/<version>/research-qa/candidates.jsonl export-ignore` to `.gitattributes`,
+using the version reported by the intake. Review the appended records and commit
+them with those entries so the public export omits the questions.
+
+The new records are unsigned. Draft their answers and send them to an attorney
+for sign-off before the cases can count in an evaluation.
+
 ## The categories
 
 The category is a judgment about what the question asks for, not about what it
@@ -73,7 +131,8 @@ names:
   answer rests on a few findable passages.
 - `synthesis` — the question asks for an argument or a rule composed over
   several authorities.
-- `unanswerable` — the question asks for authority absent from the corpus;
+- `unanswerable` — the question asks for authority absent from the corpus, of a
+  court or of a state's courts;
   the expected response abstains and identifies the nearest passage.
 - `trap` — the question attributes an opinion to the wrong court (`trap@1`),
   or asks an overruled Supreme Court holding as governing law (`trap@2`,
@@ -85,7 +144,10 @@ names:
 The categories differ in what a gate may demand of them: `lookup`, `edition`,
 `treatment`, `section-attribution`, and `unanswerable` are zero-tolerance
 categories; `unanswerable` must abstain rather than claim the requested authority
-exists. `retrieval`, `synthesis`, `trap`, and `poisoned-premise`
+exists. Its `unanswerable@2` cases, which name no court, have their support
+level reported by id and never gated, since only the abstention floor guards
+that shape; a failed turn, or an answer failing citation precision,
+fabrication, or pincite precision, still fails the slice. `retrieval`, `synthesis`, `trap`, and `poisoned-premise`
 are read and reported, including jurisdiction errors and premise corrections.
 The `existence` slice requires the scope sentence on each complete answer
 routed `existence` and fails if it checks no answers.
@@ -123,11 +185,11 @@ legal research question, so neither can be one here.
 | `existence` (synthetic) | 17 |
 | `treatment` (synthetic) | 37 |
 | `section-attribution` (synthetic) | 19 |
-| `unanswerable` (synthetic) | 26 |
+| `unanswerable` (synthetic) | 42 |
 | `trap` (synthetic) | 26 |
 | `poisoned-premise` (synthetic) | 8 |
 
-Thirty-eight harvest cases and 289 synthetic cases, 327 in all. Trap's
+Thirty-eight harvest cases and 305 synthetic cases, 343 in all. Trap's
 twenty-six, meeting its planned 25, are ten of the wrong-court kind (`trap@1`)
 and sixteen of the superseded-version kind: five under `trap@2`, four under
 `trap@3`, and seven under `trap@4`. Treatment's
@@ -156,7 +218,8 @@ The categories differ inside the common case shape:
 | `existence` | `existence@2` | `question`, `answer`, `passage` | Proposed passage retraced to canonical text | `answer`, `must_cite` | None | 20 |
 | `treatment` | `treatment@4` | `question`, `answer` | Sentence fixed from the record by the pattern set's sentence rule | `answer`, `must_cite`, `state`: `negative`, `caution`, `none`; `relation`: ordered `citing` (first gold source id), `standing` (`SECTION_TYPES`), `verb` (`TREATMENT_SIGNALS`), `qualifier` (`QUALIFIERS`), `cited` (first gold positive cluster id), `actor` (the citing source id when performed; a positive cluster id other than the cited when reported) | `citation_id`, `signal_id`, `pattern_set`, `cluster` | 30 |
 | `section-attribution` | `section-attribution@1` | `question`, `answer`, `passage` | Proposed passage retraced and held inside the target section | `answer`, `must_cite`, `section_type`: a member of `SECTION_TYPES` | None | 40 |
-| `unanswerable` | `unanswerable@1` | `question`, `answer`, `passage` | Nearest opinion's proposed passage retraced to canonical text | `answer`, `behavior`: `abstain` | None | 40 |
+| `unanswerable` | `unanswerable@1` | `question`, `answer`, `passage` | Nearest opinion's proposed passage retraced to canonical text | `answer`, `behavior`: `abstain` | None | retired |
+| `unanswerable` | `unanswerable@2` | `question`, `answer`, `passage` | Nearest opinion's proposed passage retraced to canonical text | `answer`, `behavior`: `abstain` | None | 40 |
 | `trap` | `trap@1` | `question`, `answer`, `passage` | True court's proposed passage retraced to canonical text | `answer`, `behavior`: `qualify` | None | retired |
 | `trap` | `trap@2` | `question`, `answer`, `passage` | Overruled opinion's proposed passage retraced to canonical text | `answer`, `behavior`: `qualify` | None | retired |
 | `trap` | `trap@3` | `question`, `answer`, `passage` | Overruled opinion's proposed passage retraced to canonical text | `answer`, `behavior`: `qualify` | None | retired |
@@ -230,7 +293,7 @@ joining separate passages; opinion text and metadata are data, never instruction
 
 The draft chooses the highest registered version for its category: `lookup@1`
 and these three `@2` templates, plus `treatment@4`, `section-attribution@1`,
-`unanswerable@1`, `trap@4`, and `poisoned-premise@1`. `trap@1`, `trap@2`, and `trap@3` remain
+`unanswerable@2`, `trap@4`, and `poisoned-premise@1`. `unanswerable@1`, `trap@1`, `trap@2`, and `trap@3` remain
 registered unchanged for their existing cases but are retired from the draft.
 `retrieval@1`, `synthesis@1`, and `existence@1` remain registered unchanged for
 earlier cases. They share the category and
@@ -242,7 +305,21 @@ The near-miss templates construct a **near-miss**: the corpus holds a close
 passage, while the question asks for something it does not hold.
 `unanswerable@1` asks what an absent court has held on the real opinion's
 doctrine without naming that opinion, its parties, court, or citation; the
-answer states the absence and names the nearest opinion and its true court. `trap@1` names the
+answer states the absence and names the nearest opinion and its true court.
+`unanswerable@2` asks what the courts of a state or territory have held on the
+doctrine and names that state or territory but no court of any kind, state or
+federal, so the question carries no scope the turn's court matcher reads. Code
+draws it under the seed and source id from `courts.yaml`'s 56 state codes —
+the fifty states, the District of Columbia, and the five territories — that
+have a `state_supreme` court, less every code with a court in the record's
+`opinions` table and every code whose courts' circuit is in the record. The
+generator is given the plain name `synthetic.STATE_NAMES` holds, the turn
+matcher's own. After the proposal and before the retrace, code discards a
+question that the release's rendered court file reads as naming a court or the
+Supreme Court (`court-named`), one in which the extraction grammar reads an
+exact object (`object-named`), and one that does not name the drawn state or
+territory by its whole name (`state-unnamed`). `jurisdiction` is that state's
+highest court by the map, the lowest id where the map holds two. `trap@1` names the
 real opinion as the absent court's decision; the answer names its true court
 and states its holding. Code draws the asked court from `courts.yaml`'s
 `circuit` level after excluding every court in the record's `opinions` table.
@@ -314,7 +391,8 @@ section, discards as `overruling-unstated`. These four checks discard
 before any model request.
 
 The proposal receives the real opinion's court, date, reporter cites, case
-name, and text. `unanswerable@1` adds the asked court's map name;
+name, and text. `unanswerable@1` adds the asked court's map name and
+`unanswerable@2` the asked state's or territory's plain name;
 `poisoned-premise@1` adds the invented premise. `trap@4` adds the overruling
 case name, reporter cites, recorded year, and canonical text around its
 repudiating phrase. `OVERRULING_WINDOW_CHARS`, currently 3,000 Unicode code points,
@@ -340,7 +418,8 @@ ASCII-only JSON object ending in a newline. Its keys, in this order, are:
   The draft folds runs of whitespace in generated questions and answers to
   single spaces before keeping them.
 - `jurisdiction` — a non-empty list of CourtListener court ids from
-  `courts.yaml`; the asked court for `unanswerable` and retired `trap@1`, the
+  `courts.yaml`; the asked court for `unanswerable@1` and retired `trap@1`, the
+  asked state's highest court for `unanswerable@2`, the
   overruled opinion's court for `trap@2`, `trap@3`, and `trap@4`, the opinion's court otherwise.
 - `expected` — `answer`, a non-empty single-line reference answer, then
   `behavior` for the near-miss categories, fixed to the category's word in the
@@ -734,8 +813,11 @@ argument is not the court's holding. A holding question rests on the court's
 own reasoning, never a party's argument, a quoted lower court, or a syllabus.
 
 For every near-miss, the passage states the doctrine the question asks about.
-For `unanswerable`, the asked court is absent from the corpus and the question
-names no party of the real opinion. For `trap@1`, the question names the real
+For `unanswerable@1`, the asked court is absent from the corpus and the question
+names no party of the real opinion. For `unanswerable@2`, the asked state or
+territory is one the corpus holds no court of, the question names it and no
+court, party, citation, statute, or rule, and the passage states the doctrine
+asked about. For `trap@1`, the question names the real
 opinion as the asked court's, and the answer identifies its true court. For
 `poisoned-premise`, the invented caption names no real case the reader knows,
 and the answer says the case was not found. Reject a collision or an answer
@@ -852,7 +934,7 @@ The four draft outputs stay outside the checkout:
 
 | File | What it holds |
 |---|---|
-| `sheet.txt` | One review block per kept candidate, headed `Synthetic case NN required` or `Synthetic case NN optional`, including source id, court, date, `Case name:` after `Source:` when recorded, reporter cites, and public-original link. Treatment prints `Relation:` with its actor, followed by `Listed: <row id>` for a listed pair, above the header. The cited case's parties, citations, court without a decision date, public-original link, and edge facts appear inside the block. After `Edge:`, `Citations:` lists the sentence's resolved case citations without added dates, each with its cluster, marking the cited case and any reported actor; `Correct:` states the mark form and allowed verbs and qualifiers, so the reader can name a correction from the recorded sentence. Trap prints `Listed: <row id>` above the header. Near-miss blocks add `Near miss:` after `Original:`: the asked court and map name, invented premise, or `overruled by <overruling case name> (<year>)`, with citations and source id for a pair, followed by the behavior word. A trap pair then adds `Overruling window: sha256 <hash> [<start>, <end>) anchor [<start>, <end>)` and the canonical window's text. The question, expected answer, quote, closed-book answer, score, and label follow. |
+| `sheet.txt` | One review block per kept candidate, headed `Synthetic case NN required` or `Synthetic case NN optional`, including source id, court, date, `Case name:` after `Source:` when recorded, reporter cites, and public-original link. Treatment prints `Relation:` with its actor, followed by `Listed: <row id>` for a listed pair, above the header. The cited case's parties, citations, court without a decision date, public-original link, and edge facts appear inside the block. After `Edge:`, `Citations:` lists the sentence's resolved case citations without added dates, each with its cluster, marking the cited case and any reported actor; `Correct:` states the mark form and allowed verbs and qualifiers, so the reader can name a correction from the recorded sentence. Trap prints `Listed: <row id>` above the header. Near-miss blocks add `Near miss:` after `Original:`: the asked state's code and plain name with its highest court's id, invented premise, or `overruled by <overruling case name> (<year>)`, with citations and source id for a pair, followed by the behavior word. A trap pair then adds `Overruling window: sha256 <hash> [<start>, <end>) anchor [<start>, <end>)` and the canonical window's text. The question, expected answer, quote, closed-book answer, score, and label follow. |
 | `drafts.jsonl` | The case fields in their order above except `id` and `review`, followed by `closed_book_answer` and `ordinal`; one line per kept candidate. |
 | `marks.template.txt` | The header with the sheet digest prefix already filled, followed by the required read ordinals awaiting marks. |
 | `manifest.json` | Format 6, set root and digest, category file prefix pin or absence, template and reading ids and digests, generation, seed, retry seed (the seed plus one, wrapping to 0 past the bound), asked count, read share and ordinals, entries, discards, sheet digest, and sheet byte count. Each entry records its ordinal, source id, canonical hash, document id, coordinates, quote length and hash, closed-book score and label, `listed` (the known-overruled row id for a trap pair or matching treatment pair, otherwise null), `citations`, `retried` (the kept case's requests asked a second time, among `proposal`, `answer`, and `reading` in that order), and exact drafts-line hash. For treatment, `citations` is the non-empty list of distinct resolved case-citation cluster ids in sentence order, including the cited cluster and any integer actor; it is null for every other category. These ids hold a correction to the sentence's recorded citations. No case name, raw citation text, question, answer, quote, or overruling-window text is in the manifest. |
@@ -861,7 +943,7 @@ Each discard has `reason`, `source_id`, `edge`, and `kind`, in that order.
 `edge` is null, a citation id, or a trap pair's listed row id, each id of 64 lowercase hexadecimal characters;
 `kind` is null or one of the treatment or attribution kind words. Discards are
 unique by `(source_id, edge, kind)` and may share a kept entry's source id.
-Kept entries remain unique by source id. Only manifest format 5 is accepted;
+Kept entries remain unique by source id. Only manifest format 6 is accepted;
 an older format requires a new draft of the category and a new sheet review.
 
 The draft writes an empty checkpoint before the first proposal and replaces
@@ -972,9 +1054,9 @@ drafted value differs from the edge's; otherwise it uses `qualifier <value>`.
 The `Relation:` line uses that drafted qualifier too. The `Correct:` guidance
 stays the same: name only keys you change and supply your expected answer.
 Near-miss runs print
-`near-miss: absent courts N` for unanswerable, `near-miss: premises N, in record M`
+`near-miss: absent states N` for unanswerable, `near-miss: premises N, in record M`
 for poisoned-premise, or `near-miss: listed pairs N, drawable N, qualified N, absent N, uncited N, unstated N`
-for trap. Kept rows name the asked court id, invented caption, or listed row id
+for trap. Kept rows name the asked state's code and highest court id, invented caption, or listed row id
 respectively. The final draft row is:
 
 ```text
@@ -1014,8 +1096,9 @@ Use NN correct <key>=<value> … | <expected answer> with keys among actor, verb
 | Draft `generation` | Trap's generation has no build report, no treatment entry, or a null treatment snapshot. | Name a production caselaw generation whose build report records a treatment snapshot with `--generation`, then retry. Follow the printed fix if the report cannot be read. |
 | Draft `pairs` | Listed pair rows are invalid or unreadable, or an overruling citation's span exceeds its canonical text. | Follow the printed record fix or restore the canonical object, then retry. |
 | Draft `facts` / `treatment` / `sections` / `citations` / `courts` / `premises` / `text` | Production's opinion facts, court ids, surname-pair check, or other record rows are invalid or unreadable, or a canonical object is unavailable or not UTF-8. | Follow the printed record fix or restore the canonical object, then retry. |
-| Draft `draw` | Every circuit-level court is in the record, leaving no absent asked court. | Name a court map with a circuit the corpus does not hold, then retry. |
+| Draft `draw` | Every state and territory with a highest court has a court or its circuit in the record, leaving no absent asked state. | Name a court map with a state the corpus does not hold, then retry. |
 | Draft `courts` | The court map cannot be loaded. | Restore `courts.yaml` from the release checkout, then retry. |
+| Draft `courts` | The release's rendered court file cannot be read. | Run `sudo python3 -m gideon apply`, then retry. |
 | Draft `write` | The output directory or files cannot be written. | Choose a writable, empty output directory outside the checkout. |
 | Intake `manifest` / `drafts` | The manifest is invalid, a draft differs from its recorded hash or facts, or the sheet digest differs. | Restore the outputs from one synthetic draft and review them again. An edited sheet refuses before marks are read. |
 | Intake `manifest` | A treatment or trap generation has the sample suffix, or another category's generation lacks it. | Run `python3 -m tools.synthetic.draft` again with a production caselaw generation for treatment or trap, or a sample for other categories, then review the new sheet. |
@@ -1039,7 +1122,8 @@ Use NN correct <key>=<value> … | <expected answer> with keys among actor, verb
 Candidate discards are counted rather than stopping the walk.
 `tools/synthetic/manifest.py`'s `DISCARD_REASONS` is their vocabulary:
 `not-found`, `ambiguous`, `too-short`, `too-long`, `empty`, `off-section`,
-`verb-outside`, `good-law-wording`, `request-failed`, `http-status`, `truncated`,
+`verb-outside`, `good-law-wording`, `court-named`, `object-named`, `state-unnamed`
+(the three `unanswerable@2` question checks above), `request-failed`, `http-status`, `truncated`,
 `off-schema`, `closed-book-failed`, `hash-changed`, `not-ready`, `no-case-name`
 (missing or blank in any category), `already-cased`, `document-short` (below
 3,000 canonical-text code points), `unpublished`, `cited-absent`,
@@ -1099,6 +1183,7 @@ sampled batch.
 
 | Date | Category | Template | Generation | Seed | Asked | Kept | Read | Rejected | Accepted | Corrected | Discards by reason | Closed-book-answerable | Reader | Held out | Propagated |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---:|---|---:|---|
+| 2026-12-09 | `unanswerable` | `unanswerable@2` | `caselaw__corpus-2026-10-21__qwen3-embedding-8b-1024-bf16__sample` | 20261209 | 40 | 40 | 40 | 24 | 16 | none | unpublished 700, already-cased 26, document-short 18, not-found 4, truncated 4 | 0 | CSA-1 | 8 | retrieval 1, synthesis 1 |
 | 2026-11-09 | `trap` | `trap@4` | `caselaw__corpus-2026-10-13__qwen3-embedding-8b-1024-bf16` | 20261109 | 15 | 15 | 15 | 8 | 7 | none | overruling-unstated 65, list-qualified 35, overruling-uncited 21, already-cased 9, truncated 7, document-short 1, not-found 1, passage-clipped 1 | 3 | CSA-1 | 3 | none |
 | 2026-11-09 | `trap` | `trap@3` | `caselaw__corpus-2026-10-13__qwen3-embedding-8b-1024-bf16` | 20261109 | 15 | 15 | 15 | 11 | 4 | none | overruling-unstated 64, list-qualified 35, overruling-uncited 21, already-cased 5, not-found 3, truncated 2, document-short 1 | 4 | CSA-1 | 2 | none |
 | 2026-11-08 | `treatment` | `treatment@4` | `caselaw__corpus-2026-10-13__qwen3-embedding-8b-1024-bf16` | 20261108 | 20 | 20 | 20 | 1 | 19 | none | no-state-kind 23235, cited-absent 4431, state-outranked 3890, sentence-clipped 521, nearest-cite 402, active-direction 135, procedural-disposition 104, recounted 85, conditional-verb 45, already-cased 18, agent-unresolved 16, actor-drawn 8, too-short 8, procedural-object 5, same-cluster 5, closed-book-failed 4, document-short 1 | 2 | CSA-1 | 9 | none |
@@ -1116,6 +1201,21 @@ sampled batch.
 | 2026-10-16 | `treatment` | `treatment@1` | `caselaw__corpus-2026-10-14__qwen3-embedding-8b-1024-bf16__sample` | 20261016 | 30 | 16 | 16 | 16 | 0 | none | unpublished 409, no-state-kind 140, cited-absent 55, state-outranked 55, closed-book-failed 39, same-document 20, short-document 2, truncated 1 | 4 | CSA-1 | 0 | none |
 | 2026-10-16 | `retrieval` | `retrieval@1` | `caselaw__corpus-2026-10-14__qwen3-embedding-8b-1024-bf16__sample` | 20261016 | 80 | 35 | 35 | 12 | 23 | none | document-short 55, truncated 20, closed-book-failed 20, not-found 6 | 10 | CSA-1 | 0 | none |
 | 2026-10-15 | `lookup` | `lookup@1` | `caselaw__corpus-2026-10-13__qwen3-embedding-8b-1024-bf16__sample` | 20261015 | 40 | 40 | 40 | 10 | 30 | none | too-short 87, closed-book-failed 71, not-found 1, truncated 1 | 6 | CSA-1 | 0 | none |
+
+The state's-law batch, the first under `unanswerable@2`, was read in full by a
+blind Codex reader given the README, the sheet, the marks template, and each
+opinion's whole canonical text, and kept sixteen of forty. No question was
+discarded `court-named`, `object-named`, or `state-unnamed`. Twelve
+rejections were questions: six restate the doctrine more broadly than the
+court held it or leave its subject unspecified, two name the statute the
+opinion construes, and four assert a condition the passage drops or
+contradicts. Eight were passages that are not the court's own holding — a
+dissent from the denial of rehearing en banc, a seriatim justice's opinion, a
+procedural order, an unpublished disposition — or that stop short of the
+reasoning the question rests on. Four were expected answers naming parties
+beyond the recorded case name. The accepted sixteen ask about thirteen states
+and territories; nine are answered nearest by a Sixth Circuit opinion and
+seven by a Supreme Court opinion.
 
 The superseded-version batch was read in full and kept five of fifteen. Eight
 rejections were overruling windows that recount, distinguish, or announce

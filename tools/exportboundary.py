@@ -14,6 +14,8 @@ pattern names.
 A case file's ``.held-out.ids`` sidecar leaves with its excluded file, its
 boundary and attributes lines added by the same commit that writes it, as held
 by ``tests/test_export_boundary.py``.
+A ``research-qa/candidates.jsonl`` case file also leaves the export, with its
+boundary and attributes lines added by the commit that writes it.
 """
 
 import re
@@ -72,6 +74,7 @@ EXCLUDED_PREFIXES = (
     "tools/judgments",  # judgment intake tooling that loads the excluded flagger
     "tools/signoffs",  # the sign-off kit tooling
     "tests/test_judgments_assess.py",  # model assessor kit tests
+    "tests/test_judgments_candidates.py",  # candidates intake tests
     "tests/test_judgments_holes.py",  # judgment hole writer tests
     "tests/test_judgments_intake.py",  # judgment intake's excluded tests
     "tests/test_judgments_kit.py",  # judgment packet and grades intake tests

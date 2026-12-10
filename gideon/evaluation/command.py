@@ -28,6 +28,7 @@ from gideon.evaluation import (
     research_door,
     research_qa_slice,
     sampling,
+    span_grounding,
     stacks,
     window,
 )
@@ -325,6 +326,7 @@ class _Prepared:
     generation: GenerationAccess | None = None
     assessments: Assessments | None = None
     judge_retry: sampling.HeldSet | None = None
+    support_prompt_id: str | None = None
     turn_overrides: Mapping[str, JSONValue] | None = None
     turn_generation: str | None = None
     expected_config_hash: str | None = None
@@ -1181,6 +1183,34 @@ def _paired_decision(
     )
 
 
+def _paired_support_line(
+    seams: _Seams, loaded: LoadedSet, run: _RunRepeats, comparand: record.ComparandRun,
+) -> str:
+    """Read the comparand's support and describe the report-only comparison."""
+
+    recorded = record.read_run_support(seams.host, seams.rendered_dir, comparand.run_id)
+    comparand_rows = None if isinstance(recorded, Problem) else recorded
+    candidate = tuple(
+        span_grounding.Row(row.case_id, row.repeat, "problem" in row.metrics, span_grounding.read_document(row.support))
+        for row in run.result.results
+    )
+    case_ids = {row.case_id for row in candidate}
+    case_ids.update(row.case_id for row in comparand_rows or ())
+    # An older comparand can still count a retired case as comparand-only.
+    clusters = {
+        case_id: cluster_id
+        for case_id in case_ids & loaded.cases_by_id.keys()
+        if isinstance(cluster_id := loaded.cases_by_id[case_id].get("cluster_id"), str)
+    }
+    return span_grounding.paired_line(
+        candidate, comparand_rows, clusters,
+        against=comparand.run_id,
+        requested_repeats=run.requested_repeats,
+        completed_repeats=run.completed_repeats,
+        digest_equal=comparand.set_digest == loaded.digest,
+    )
+
+
 def _prepare_image(seams: _Seams, registry: str) -> ImageAccess | Problem:
     """Resolve and probe the built service image used by an image-backed slice."""
 
@@ -1670,8 +1700,9 @@ def _prepare_on_box(
         return None
 
     prompt_id = pass_value.prompt_id if request.mode.challenger else slice_spec.judge_prompt
+    support_prompt_id = None if request.mode.challenger else slice_spec.support_prompt
     judge_retry: sampling.HeldSet | None = None
-    if prompt_id is not None:
+    if prompt_id is not None or support_prompt_id is not None:
         held = sampling.hold_running(
             seams.host, seams.rendered_dir, seams.models_path, target.profile_name, sampling.DEFAULT_SEED,
             models_root=seams.models_root,
@@ -1749,6 +1780,8 @@ def _prepare_on_box(
     # states the guarantee and no more: the probe proves the role connects, so a
     # write can still fail after the run and is reported at the record stage.
     prompt_detail = f"prompt {prompt_id or 'none'}"
+    if support_prompt_id is not None:
+        prompt_detail += f", support prompt {support_prompt_id}"
     if judge_retry is not None:
         prompt_detail += f", judge retry seed {judge_retry.seed}"
     window_detail = window.passing_detail(judgement, request.force)
@@ -1787,6 +1820,7 @@ def _prepare_on_box(
         image=image,
         generation=resolved_generation,
         judge_retry=judge_retry,
+        support_prompt_id=support_prompt_id,
         turn_overrides=turn_overrides,
         turn_generation=turn_generation,
         expected_config_hash=expected_config_hash,
@@ -2023,6 +2057,7 @@ def _record(
             judge=result.judge,
             provenance_ref=result.provenance_ref,
             latency_ms=result.latency_ms,
+            support=result.support,
         )
         for result in slice_result.results
     )
@@ -2183,6 +2218,7 @@ def _run_body(
         served_model_name=prepared.served_model_name,
         judge_prompt_id=slice_spec.judge_prompt,
         judge_retry=prepared.judge_retry,
+        support_prompt_id=prepared.support_prompt_id,
         repeats=slice_spec.repeats,
         progress=print,
         ranked=prepared.ranked,
@@ -2306,6 +2342,8 @@ def _run_body(
             completed_repeats=run_result.completed_repeats,
         )
         print_stage(StageResult("decision", True, decision_stats.describe(paired), ""))
+        if slice_spec.support_prompt is not None:
+            print_stage(StageResult("span-grounding", True, _paired_support_line(seams, loaded, run_result, comparand), ""))
     # A refused comparison judges nothing, so the run row carries the slice
     # gate's verdict alone; the gate row still refuses, and its fix is the
     # writer's or the restore. Refusing at load would leave the first run of a

@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from test_backuplock import LockFake
 
 from gideon.host import (
+    audit,
     backuplock,
     keptturns,
     owuifeedbackshapes,
@@ -31,6 +32,7 @@ from gideon.host import (
 from gideon.host.owui import Client, OwuiError, Response
 from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE
 from gideon.host.render.owui import BREAK_GLASS, GENERAL_MODEL_ID, LEGAL_PIPE_ID
+from gideon.host.render.worker import METRICS_ROLE
 from gideon.host.stack import exec_argv
 from gideon.host.sysio import Command, PathLike
 
@@ -65,13 +67,28 @@ CAPTURE_WRITE_PSQL = tuple(exec_argv(
     "-X", "-q", "-U", keptturns.KEEPER_ROLE, "-d", keptturns.KEEPER_DATABASE,
     "-v", "ON_ERROR_STOP=1", "-tA", "--single-transaction", "-F", "|", "-f", "-",
 ))
+EXITS_PSQL = tuple(keptturns.psql_argv(
+    RENDERED, keptturns.KEEPER_ROLE, keptturns.KEEPER_DATABASE, "--single-transaction",
+))
+METRICS_PSQL = tuple(keptturns.psql_argv(
+    RENDERED, METRICS_ROLE, keptturns.KEEPER_DATABASE, "-v", "VERBOSITY=sqlstate",
+))
 
 
-def files(interval: str = "7d") -> dict[str, str]:
+def files(interval: str = "7d", *, kept_turns: str | None = None) -> dict[str, str]:
+    site_text = EXAMPLE.read_text() + f"\nretention:\n  chats: {interval}\n"
+    if kept_turns is not None:
+        site_text += f"  kept_turns: {kept_turns}\n"
     return {
-        SITE: EXAMPLE.read_text() + f"\nretention:\n  chats: {interval}\n",
+        SITE: site_text,
         PASSWORD_PATH: PASSWORD + "\n",
     }
+
+
+def bound_json(sql: str) -> Any:
+    (bind,) = (line for line in sql.splitlines() if line.startswith("\\bind '"))
+    assert bind.endswith("'")
+    return json.loads(re.sub(r"\\\\|''", lambda match: match[0][0], bind[7:-1]))
 
 
 class FakeHost:
@@ -85,22 +102,85 @@ class FakeHost:
         self.capture_read_rc = 0
         self.capture_rows: list[dict[str, object]] = []
         self.capture_write_replies: deque[tuple[int, str]] = deque()
+        self.kept_rows: dict[str, int] = {}
+        self.kept_chats: dict[str, str | None] = {}
+        self.kept_marks: dict[str, set[str]] = {"rating_swept_at": set(), "chat_swept_at": set()}
+        self.exits_rc = 0
+        self.metrics_rc = 0
         self.fail_writes: set[int] = set()
         self.writes = 0
         self.audit_sql: list[str] = []
         self.committed_sql: list[str] = []
         self.calls: list[tuple[str, ...]] = []
 
-    def add_capture_row(self, feedback_id: str, updated_at: int) -> None:
+    def add_capture_row(
+        self, feedback_id: str, updated_at: int, *, rating: object = 1,
+        chat_id: str | None = None, chat_present: bool | None = None,
+    ) -> None:
         self.capture_rows.append({
             owuifeedbackshapes.ID_KEY: feedback_id,
             owuifeedbackshapes.MODEL_ID_KEY: LEGAL_PIPE_ID,
-            owuifeedbackshapes.RATING_KEY: 1,
+            owuifeedbackshapes.RATING_KEY: rating,
             owuifeedbackshapes.CREATED_AT_KEY: updated_at,
             owuifeedbackshapes.UPDATED_AT_KEY: updated_at,
+            owuifeedbackshapes.CHAT_ID_KEY: chat_id,
+            owuifeedbackshapes.CHAT_PRESENT_KEY: chat_present,
             owuifeedbackshapes.QUESTION_KEY: "A fictitious question about a paper moon?",
             owuifeedbackshapes.ANSWER_KEY: "A fictitious answer about a cardboard sky.",
         })
+
+    def _drop_copies(self, ids: list[str]) -> None:
+        for rating_id in ids:
+            del self.kept_rows[rating_id]
+            self.kept_chats.pop(rating_id, None)
+            for marks in self.kept_marks.values():
+                marks.discard(rating_id)
+
+    def _exits_stdout(self, sql: str) -> str:
+        if sql.startswith("SELECT json_build_array("):
+            return "".join(json.dumps([
+                rating_id, self.kept_chats.get(rating_id),
+                rating_id in self.kept_marks["rating_swept_at"],
+                rating_id in self.kept_marks["chat_swept_at"],
+            ]) + "\n" for rating_id in self.kept_rows)
+        if sql.startswith("SELECT rating_id FROM "):
+            return "".join(rating_id + "\n" for rating_id in self.kept_rows)
+        if sql.startswith("WITH marked AS ("):
+            column = "rating_swept_at" if "SET rating_swept_at" in sql else "chat_swept_at"
+            marks = self.kept_marks[column]
+            before = len(marks)
+            marks.update(entry["rating_id"] for entry in bound_json(sql))
+            return f"{len(marks) - before}\n"
+        if sql.startswith("WITH withdrawn AS ("):
+            ids = bound_json(sql)
+            self._drop_copies(ids)
+            return f"{len(ids)}\n"
+        if sql.startswith("WITH dropped AS ("):
+            dropped = list(self.kept_rows)
+        else:
+            assert sql.startswith("WITH expired AS (")
+            cutoff = bound_json(sql)
+            dropped = [rating_id for rating_id, stamp in self.kept_rows.items() if stamp < cutoff]
+        self._drop_copies(dropped)
+        return f"{len(dropped)}\n{len(self.kept_rows)}\n"
+
+    def _audit_evidence(self, sql: str) -> str:
+        requested = bound_json(sql)
+        ratings: set[str] = set()
+        chats: set[str] = set()
+        for batch in audit_batches(self):
+            for row in batch:
+                if row["kind"] == "feedback_swept":
+                    ratings.add(row["detail"]["feedback_id"])
+                elif row["kind"] == "chat_swept":
+                    chats.add(row["chat_id"])
+                    ratings.update(row["detail"]["feedback"])
+        at = datetime.fromtimestamp(NOW, UTC).isoformat()
+        return "".join(
+            json.dumps([kind, identifier, at]) + "\n"
+            for kind, ids in (("ratings", ratings), ("chats", chats))
+            for identifier in requested[kind] if identifier in ids
+        )
 
     def run(self, argv: Command, *, check: bool = False, input: str | None = None,
             cwd: PathLike | None = None, env: Mapping[str, str] | None = None,
@@ -119,7 +199,25 @@ class FakeHost:
             if not self.capture_write_replies:
                 raise AssertionError("Unexpected capture write")
             rc, stdout = self.capture_write_replies.popleft()
+            if rc == 0:
+                outcomes = dict(line.split("|") for line in stdout.splitlines())
+                for entry in bound_json(input or ""):
+                    rating_id = entry["rating_id"]
+                    if outcomes.get(rating_id) in ("new", "changed", "unchanged"):
+                        self.kept_rows[rating_id] = entry["updated_at"]
+                        self.kept_chats[rating_id] = entry["chat_id"]
             return subprocess.CompletedProcess(list(command), rc, stdout, "fictitious capture write diagnostic")
+        if command == METRICS_PSQL:
+            sql = input or ""
+            self.events.append(("audit-read", sql))
+            stdout = self._audit_evidence(sql) if self.metrics_rc == 0 else ""
+            return subprocess.CompletedProcess(list(command), self.metrics_rc, stdout, "fictitious audit read diagnostic")
+        if command == EXITS_PSQL:
+            sql = input or ""
+            self.events.append(("exits", sql))
+            if self.exits_rc != 0:
+                return subprocess.CompletedProcess(list(command), self.exits_rc, "", MESSAGE)
+            return subprocess.CompletedProcess(list(command), 0, self._exits_stdout(sql), "")
         if command != AUDIT_PSQL:
             raise AssertionError(f"Unexpected host command: {command}")
         sql = input or ""
@@ -325,6 +423,8 @@ def audit_batches(host: FakeHost) -> list[list[dict[str, Any]]]:
 
 
 class SweepCase(unittest.TestCase):
+    kept_turns: str | None = None
+
     def setUp(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())
         report.set_installed_form(False)
@@ -332,7 +432,7 @@ class SweepCase(unittest.TestCase):
 
     def reset_case(self, interval: str = "7d") -> None:
         self.events: list[tuple[str, str]] = []
-        self.host = FakeHost(self.events, files(interval))
+        self.host = FakeHost(self.events, files(interval, kept_turns=self.kept_turns))
         self.front = Frontend(self.events)
         self.stages: list[report.StageResult] = []
         self.sleeps: list[float] = []
@@ -381,7 +481,9 @@ class SweepCase(unittest.TestCase):
         code, out, err = self.sweep()
         self.assertEqual((code, err), (0, ""), out)
         self.assertTrue(all(stage.ok for stage in self.stages), out)
-        self.assertEqual([stage.name for stage in self.stages], ["capture", "signin", "chats", "files", "feedback", "audit"])
+        self.assertEqual([stage.name for stage in self.stages], [
+            "capture", "signin", "exits", "chats", "files", "feedback", "audit",
+        ])
         self.assertEqual(self.stage("signin").detail, "signed in as the break-glass administrator")
         self.assertEqual(self.front.signins, previous_signins + 1)
         return out
@@ -405,6 +507,17 @@ class Selection(SweepCase):
         code, out, err = self.sweep()
         self.assertEqual((code, out), (1, ""))
         self.assertIn("retention.chats", err)
+        self.assertIn("Correct the site file", err)
+        self.assertEqual(self.front.requests, [])
+        self.assertEqual(self.host.calls, [])
+
+    def test_unknown_kept_turn_interval_refuses_before_any_request(self) -> None:
+        self.host.files[SITE] = files(kept_turns="fictitious-interval")[SITE]
+
+        code, out, err = self.sweep()
+
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("retention.kept_turns", err)
         self.assertIn("Correct the site file", err)
         self.assertEqual(self.front.requests, [])
         self.assertEqual(self.host.calls, [])
@@ -688,7 +801,8 @@ class Feedback(SweepCase):
         self.assert_success()
         self.assertEqual(set(self.front.feedback), {"fixture-equal-rating", "fixture-young-rating"})
         self.assertEqual(self.counts("feedback"), {
-            "read": 4, "swept-by-age": 1, "swept-with-chat": 1, "held": 0, "gone": 0, "failed": 0,
+            "read": 4, "swept-by-age": 1, "swept-with-chat": 1, "swept-orphaned": 0,
+            "held": 0, "gone": 0, "failed": 0,
         })
         aged = self.rows("feedback_swept")
         self.assertEqual(len(aged), 1)
@@ -726,7 +840,8 @@ class Feedback(SweepCase):
                 self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["feedback"])
                 self.assertEqual(
                     self.stage("feedback").detail,
-                    f"read={read}, swept-by-age=0, swept-with-chat=0, held=0, gone=0, failed=1; "
+                    f"read={read}, swept-by-age=0, swept-with-chat=0, swept-orphaned=0, "
+                    "held=0, gone=0, failed=1; "
                     "Open WebUI feedback listing could not be read.",
                 )
                 self.assertIn("logs open-webui", self.stage("feedback").fix)
@@ -805,6 +920,8 @@ class Feedback(SweepCase):
 
 
 class CapturedFeedback(SweepCase):
+    kept_turns = "60d"
+
     def _confirmed_rating(self) -> tuple[str, int]:
         feedback_id = "fixture-captured-rating"
         updated_at = self.boundary - 2
@@ -821,6 +938,11 @@ class CapturedFeedback(SweepCase):
         self.front.add_feedback(linked, int(NOW), chat_id=chat_id, model_id=LEGAL_PIPE_ID)
         self.front.add_feedback(general, self.boundary - 1, model_id=GENERAL_MODEL_ID)
         self.host.capture_read_rc = 2
+        kept_boundary = retention.cutoff(NOW, self.kept_turns)
+        self.host.kept_rows = {
+            "fixture-expired-copy": kept_boundary - 1,
+            "fixture-retained-copy": kept_boundary,
+        }
 
         code, out, err = self.sweep()
 
@@ -839,12 +961,13 @@ class CapturedFeedback(SweepCase):
         for feedback_id in (aged, linked):
             self.assertNotIn(("GET", owuifeedbackshapes.delete_path(feedback_id)), self.front.requests)
         self.assertEqual(self.counts("feedback"), {
-            "read": 3, "swept-by-age": 1, "swept-with-chat": 0, "held": 2, "gone": 0, "failed": 0,
+            "read": 3, "swept-by-age": 1, "swept-with-chat": 0, "swept-orphaned": 0,
+            "held": 2, "gone": 0, "failed": 0,
         })
         self.assertEqual(self.rows("retention_sweep")[0]["detail"]["feedback_unconfirmed"], 2)
         self.assertEqual(self.rows("chat_swept")[0]["detail"]["feedback"], [])
         self.assertEqual([row["detail"]["feedback_id"] for row in self.rows("feedback_swept")], [general])
-        counts = {"read": 0, "new": 0, "changed": 0, "unchanged": 0, "stale": 0, "unreadable": 0}
+        counts = {"read": 0, "new": 0, "changed": 0, "unchanged": 0, "stale": 0, "unreadable": 0, "uncopied": 0}
         self.assertEqual(self.counts("capture"), counts)
         capture, = self.rows("kept_turns_capture")
         self.assertEqual(capture["detail"], {**counts, "outcome": "failed"})
@@ -852,6 +975,182 @@ class CapturedFeedback(SweepCase):
             (capture["actor_user_id"], capture["user_id"], capture["chat_id"], capture["kb_ids"]),
             (None, None, None, "{}"),
         )
+        self.assertEqual(self.host.kept_rows, {"fixture-retained-copy": kept_boundary})
+        exits_counts = {"expired": 1, "withdrawn": 0, "marked": 0, "dropped": 0, "kept": 1}
+        self.assertEqual(self.counts("exits"), exits_counts)
+        exits, = self.rows("kept_turns_exits")
+        self.assertEqual(exits["detail"], {**exits_counts, "interval": self.kept_turns, "outcome": "ok"})
+
+    def test_ratings_past_the_kept_turn_cutoff_are_swept_only_past_the_chat_cutoff(self) -> None:
+        chat_interval = "90d"
+        self.reset_case(chat_interval)
+        chat_boundary = retention.cutoff(NOW, chat_interval)
+        aged, equal = "fixture-aged-uncopied-rating", "fixture-equal-uncopied-rating"
+        stamps = {aged: chat_boundary - 1, equal: chat_boundary}
+        for rating_id, stamp in stamps.items():
+            self.front.add_feedback(rating_id, stamp, model_id=LEGAL_PIPE_ID)
+            self.host.add_capture_row(rating_id, stamp)
+        self.host.kept_rows = dict(stamps)
+
+        out = self.assert_success()
+
+        self.assertNotIn(CAPTURE_WRITE_PSQL, self.host.calls)
+        self.assertEqual(self.host.kept_rows, {})
+        self.assertEqual(set(self.front.feedback), {equal})
+        paths = {owuifeedbackshapes.delete_path(rating_id) for rating_id in stamps}
+        aged_path = owuifeedbackshapes.delete_path(aged)
+        self.assertEqual([request for request in self.front.requests if request[1] in paths], [
+            ("GET", aged_path), ("DELETE", aged_path),
+        ])
+        expiry = next(index for index, (kind, sql) in enumerate(self.events)
+                      if kind == "exits" and sql.startswith("WITH expired AS ("))
+        self.assertLess(expiry, self.events.index(("GET", aged_path)))
+        self.assertEqual(self.counts("feedback")["held"], 0)
+        self.assertEqual(self.counts("exits")["expired"], len(stamps))
+        self.assertEqual([row["detail"]["feedback_id"] for row in self.rows("feedback_swept")], [aged])
+        counts = {
+            "read": len(stamps), "new": 0, "changed": 0, "unchanged": 0,
+            "stale": 0, "unreadable": 0, "uncopied": len(stamps),
+        }
+        self.assertEqual(self.counts("capture"), counts)
+        self.assertEqual([row["detail"] for row in self.rows("kept_turns_capture")], [{**counts, "outcome": "ok"}])
+        for rating_id in stamps:
+            self.assertNotIn(rating_id, out)
+
+    def test_orphan_is_swept_after_confirmation_while_a_recent_orphan_is_held(self) -> None:
+        chat_id, unnamed_chat = "fixture-swept-chat", "fixture-user-deleted-chat"
+        confirmed, recent = "fixture-confirmed-orphan", "fixture-recent-orphan"
+        general, absent = "fixture-general-rating", "fixture-chat-absent-rating"
+        settled_at = int(NOW) - keptturns.CONFIRMATION_MARGIN_SECONDS - 1
+        recent_at = settled_at + 1
+        prior = audit.AuditRow(
+            run_id=str(uuid.uuid4()), kind="chat_swept", actor_user_id=ADMIN,
+            user_id=ALICE, chat_id=chat_id, kb_ids=(), detail={"files": [], "feedback": []},
+        )
+        self.assertIsNone(audit.write_rows(self.host, RENDERED, (prior,)))
+        for rating_id, stamp in ((confirmed, settled_at), (recent, recent_at)):
+            self.front.add_feedback(rating_id, stamp, chat_id=chat_id, model_id=LEGAL_PIPE_ID)
+            self.host.add_capture_row(rating_id, stamp, chat_id=chat_id, chat_present=False)
+        self.front.add_feedback(general, settled_at, chat_id=chat_id, model_id=GENERAL_MODEL_ID)
+        self.front.add_feedback(absent, settled_at, chat_id=unnamed_chat, model_id=LEGAL_PIPE_ID)
+        self.host.add_capture_row(absent, settled_at, chat_id=unnamed_chat, chat_present=False)
+        self.host.capture_write_replies.append((0, f"{confirmed}|new\n{recent}|new\n"))
+
+        self.assert_success()
+
+        capture_read = self.events.index(("capture", "read"))
+        capture_write = self.events.index(("capture", "write"))
+        (lookup,) = [sql for kind, sql in self.events[capture_read:capture_write] if kind == "audit-read"]
+        self.assertEqual(bound_json(lookup), {"ratings": [], "chats": sorted([chat_id, unnamed_chat])})
+        self.assertEqual(self.host.kept_rows, {confirmed: settled_at, recent: recent_at})
+        self.assertEqual(self.counts("capture")["uncopied"], 1)
+        self.assertEqual(set(self.front.feedback), {recent, general, absent})
+        confirmed_path = owuifeedbackshapes.delete_path(confirmed)
+        paths = {owuifeedbackshapes.delete_path(rating_id) for rating_id in (confirmed, recent, general, absent)}
+        self.assertEqual([request for request in self.front.requests if request[1] in paths], [
+            ("GET", confirmed_path), ("DELETE", confirmed_path),
+        ])
+        feedback, = self.rows("feedback_swept")
+        self.assertEqual(feedback["detail"], {"feedback_id": confirmed, "chat_id": chat_id})
+        intent, = self.rows("retention_sweep")
+        self.assertEqual(intent["detail"]["feedback_candidates"], 2)
+        self.assertEqual(intent["detail"]["feedback_unconfirmed"], 1)
+        self.assertEqual(self.counts("feedback"), {
+            "read": 4, "swept-by-age": 0, "swept-with-chat": 0, "swept-orphaned": 1,
+            "held": 1, "gone": 0, "failed": 0,
+        })
+        exits_counts = {"expired": 0, "withdrawn": 0, "marked": 2, "dropped": 0, "kept": 2}
+        self.assertEqual(self.counts("exits"), exits_counts)
+        exits, = self.rows("kept_turns_exits")
+        self.assertEqual(exits["detail"], {**exits_counts, "interval": self.kept_turns, "outcome": "ok"})
+
+    def test_failed_capture_audit_read_holds_absent_chat_rating_and_keeps_other_confirmation(self) -> None:
+        ordinary, stamp = self._confirmed_rating()
+        absent, chat_id = "fixture-absent-chat-rating", "fixture-absent-chat"
+        self.front.add_feedback(absent, stamp, chat_id=chat_id, model_id=LEGAL_PIPE_ID)
+        self.host.add_capture_row(absent, stamp, chat_id=chat_id, chat_present=False)
+        self.host.metrics_rc = 3
+
+        code, out, err = self.sweep()
+
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["capture"])
+        self.assertIn("kept turn audit read failed with exit code 3", self.stage("capture").detail)
+        self.assertEqual(self.counts("capture")["new"], 1)
+        self.assertEqual(self.counts("capture")["uncopied"], 0)
+        self.assertEqual(self.host.kept_rows, {ordinary: stamp})
+        self.assertEqual(set(self.front.feedback), {absent})
+        paths = {owuifeedbackshapes.delete_path(rating_id) for rating_id in (ordinary, absent)}
+        ordinary_path = owuifeedbackshapes.delete_path(ordinary)
+        self.assertEqual([request for request in self.front.requests if request[1] in paths], [
+            ("GET", ordinary_path), ("DELETE", ordinary_path),
+        ])
+        self.assertEqual(self.counts("feedback")["held"], 1)
+        capture, = self.rows("kept_turns_capture")
+        self.assertEqual(capture["detail"]["outcome"], "failed")
+
+    def test_unrated_feedback_waits_for_its_copy_to_be_withdrawn_on_retry(self) -> None:
+        for failure in ("keeper", "audit"):
+            with self.subTest(failure=failure):
+                self.reset_case()
+                rating_id = "fixture-unrated-rating"
+                stamp = self.boundary - 1
+                self.front.add_feedback(rating_id, stamp, model_id=LEGAL_PIPE_ID, chat_id=None)
+                self.host.add_capture_row(rating_id, stamp, rating=0)
+                self.host.kept_rows[rating_id] = stamp
+                path = owuifeedbackshapes.delete_path(rating_id)
+                if failure == "keeper":
+                    self.host.exits_rc = 3
+                else:
+                    self.host.metrics_rc = 3
+
+                code, out, err = self.sweep()
+
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["exits"])
+                self.assertEqual(self.host.kept_rows, {rating_id: stamp})
+                self.assertIn(rating_id, self.front.feedback)
+                self.assertEqual([request for request in self.front.requests if request[1] == path], [])
+                self.assertEqual(self.counts("capture")["uncopied"], 1)
+                self.assertEqual(self.counts("feedback")["held"], 1)
+                self.assertEqual(self.rows("feedback_swept"), [])
+                self.assertEqual(self.rows("chat_swept"), [])
+                first_exits, = self.rows("kept_turns_exits")
+                # A failed first statement leaves the remaining count unknown, never zero.
+                unknown = {"kept": None} if failure == "keeper" else {}
+                self.assertEqual("kept=unknown" in self.stage("exits").detail, failure == "keeper")
+                self.assertEqual(first_exits["detail"], {
+                    **self.counts("exits"), **unknown, "interval": self.kept_turns, "outcome": "failed",
+                })
+                self.assertEqual(first_exits["detail"]["withdrawn"], 0)
+
+                self.host.exits_rc = self.host.metrics_rc = 0
+                self.stages.clear()
+                self.front.requests.clear()
+                self.events.clear()
+                self.assert_success()
+
+                self.assertEqual(self.host.kept_rows, {})
+                self.assertEqual(self.front.feedback, {})
+                self.assertEqual([request for request in self.front.requests if request[1] == path], [
+                    ("GET", path), ("DELETE", path),
+                ])
+                withdrawn = next(index for index, (kind, sql) in enumerate(self.events)
+                                 if kind == "exits" and sql.startswith("WITH withdrawn AS ("))
+                self.assertLess(withdrawn, self.events.index(("GET", path)))
+                self.assertNotIn(CAPTURE_WRITE_PSQL, self.host.calls)
+                self.assertEqual(self.counts("feedback")["held"], 0)
+                self.assertEqual(self.counts("feedback")["swept-by-age"], 1)
+                self.assertEqual([row["detail"]["feedback_unconfirmed"] for row in self.rows("retention_sweep")],
+                                 [1, 0])
+                feedback, = self.rows("feedback_swept")
+                self.assertEqual(feedback["detail"], {"feedback_id": rating_id, "chat_id": None})
+                exits_counts = {"expired": 0, "withdrawn": 1, "marked": 0, "dropped": 0, "kept": 0}
+                self.assertEqual(self.counts("exits"), exits_counts)
+                self.assertEqual(self.rows("kept_turns_exits")[-1]["detail"], {
+                    **exits_counts, "interval": self.kept_turns, "outcome": "ok",
+                })
+                self.assertFalse(any("WITH marked AS (" in (sql or "") for kind, sql in self.events if kind == "exits"))
 
     def test_failed_second_batch_holds_only_the_unconfirmed_rating(self) -> None:
         committed, updated_at = self._confirmed_rating()
@@ -876,7 +1175,7 @@ class CapturedFeedback(SweepCase):
         self.assertEqual(self.counts("feedback")["held"], 1)
         self.assertEqual(self.rows("retention_sweep")[0]["detail"]["feedback_unconfirmed"], 1)
         self.assertEqual([row["detail"]["feedback_id"] for row in self.rows("feedback_swept")], [committed])
-        counts = {"read": 2, "new": 1, "changed": 0, "unchanged": 0, "stale": 0, "unreadable": 0}
+        counts = {"read": 2, "new": 1, "changed": 0, "unchanged": 0, "stale": 0, "unreadable": 0, "uncopied": 0}
         self.assertEqual(self.counts("capture"), counts)
         self.assertEqual([row["detail"] for row in self.rows("kept_turns_capture")], [{**counts, "outcome": "failed"}])
 
@@ -893,7 +1192,7 @@ class CapturedFeedback(SweepCase):
         self.assertEqual(self.rows("retention_sweep")[0]["detail"]["feedback_unconfirmed"], 1)
         self.assertIn(feedback_id, self.front.feedback)
         self.assertEqual(self.rows("feedback_swept"), [])
-        counts = {"read": 1, "new": 1, "changed": 0, "unchanged": 0, "stale": 0, "unreadable": 0}
+        counts = {"read": 1, "new": 1, "changed": 0, "unchanged": 0, "stale": 0, "unreadable": 0, "uncopied": 0}
         self.assertEqual([row["detail"] for row in self.rows("kept_turns_capture")], [{**counts, "outcome": "ok"}])
 
     def test_rating_changed_after_listing_is_held_without_a_problem(self) -> None:
@@ -906,7 +1205,8 @@ class CapturedFeedback(SweepCase):
         self.assertLess(self.events.index(("GET", f"{FEEDBACK_LIST_ROUTE}?page=2")), self.events.index(("GET", path)))
         self.assertEqual([method for method, target in self.front.requests if target == path], ["GET"])
         self.assertEqual(self.counts("feedback"), {
-            "read": 1, "swept-by-age": 0, "swept-with-chat": 0, "held": 1, "gone": 0, "failed": 0,
+            "read": 1, "swept-by-age": 0, "swept-with-chat": 0, "swept-orphaned": 0,
+            "held": 1, "gone": 0, "failed": 0,
         })
         self.assertEqual(self.rows("retention_sweep")[0]["detail"]["feedback_unconfirmed"], 0)
         self.assertIn(feedback_id, self.front.feedback)
@@ -925,7 +1225,8 @@ class CapturedFeedback(SweepCase):
         self.assertIn("logs open-webui", self.stage("feedback").fix)
         self.assertNotIn(MESSAGE, out)
         self.assertEqual(self.counts("feedback"), {
-            "read": 1, "swept-by-age": 0, "swept-with-chat": 0, "held": 1, "gone": 0, "failed": 1,
+            "read": 1, "swept-by-age": 0, "swept-with-chat": 0, "swept-orphaned": 0,
+            "held": 1, "gone": 0, "failed": 1,
         })
         self.assertEqual([method for method, target in self.front.requests if target == path], ["GET"])
         self.assertIn(feedback_id, self.front.feedback)
@@ -940,7 +1241,8 @@ class CapturedFeedback(SweepCase):
 
         self.assertEqual([method for method, target in self.front.requests if target == path], ["GET"])
         self.assertEqual(self.counts("feedback"), {
-            "read": 1, "swept-by-age": 0, "swept-with-chat": 0, "held": 0, "gone": 1, "failed": 0,
+            "read": 1, "swept-by-age": 0, "swept-with-chat": 0, "swept-orphaned": 0,
+            "held": 0, "gone": 1, "failed": 0,
         })
         self.assertEqual(self.rows("feedback_swept"), [])
 
@@ -960,6 +1262,54 @@ class CapturedFeedback(SweepCase):
         self.assertEqual(self.rows("retention_sweep")[0]["detail"]["feedback_unconfirmed"], 0)
 
 
+class KeepingOff(SweepCase):
+    def test_off_skips_capture_and_sweeps_legal_ratings_without_item_reads(self) -> None:
+        chat_id = "fixture-expired-chat"
+        self.front.add_chat(chat_id, self.boundary - 1)
+        aged, linked, young = "fixture-aged-legal", "fixture-linked-legal", "fixture-young-legal"
+        self.front.add_feedback(aged, self.boundary - 1, model_id=LEGAL_PIPE_ID)
+        self.front.add_feedback(linked, int(NOW), chat_id=chat_id, model_id=LEGAL_PIPE_ID)
+        self.front.add_feedback(young, int(NOW), model_id=LEGAL_PIPE_ID)
+
+        self.assert_success()
+
+        self.assertNotIn(CAPTURE_PSQL, self.host.calls)
+        self.assertNotIn(CAPTURE_WRITE_PSQL, self.host.calls)
+        self.assertTrue(self.stage("capture").detail.startswith("off, "))
+        counts = {"read": 0, "new": 0, "changed": 0, "unchanged": 0, "stale": 0, "unreadable": 0, "uncopied": 0}
+        self.assertEqual(self.counts("capture"), counts)
+        capture, = self.rows("kept_turns_capture")
+        self.assertEqual(capture["detail"], {**counts, "outcome": "off"})
+        paths = {owuifeedbackshapes.delete_path(item) for item in (aged, linked, young)}
+        self.assertEqual([request for request in self.front.requests if request[1] in paths], [
+            ("DELETE", owuifeedbackshapes.delete_path(aged)),
+            ("DELETE", owuifeedbackshapes.delete_path(linked)),
+        ])
+        self.assertEqual(set(self.front.feedback), {young})
+        self.assertEqual(self.counts("feedback")["held"], 0)
+        self.assertEqual(self.rows("retention_sweep")[0]["detail"]["feedback_unconfirmed"], 0)
+
+    def test_failed_exits_is_reported_and_the_frontend_sweep_continues(self) -> None:
+        self.host.exits_rc = 3
+        self.front.add_feedback("fixture-aged-legal", self.boundary - 1, model_id=LEGAL_PIPE_ID)
+
+        code, out, err = self.sweep()
+
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["exits"])
+        self.assertIn("exit code 3", self.stage("exits").detail)
+        self.assertIn("logs postgres", self.stage("exits").fix)
+        self.assertNotIn(MESSAGE, out)
+        self.assertEqual(self.front.feedback, {})
+        exits, = self.rows("kept_turns_exits")
+        # A failed drop never reads as an empty store.
+        self.assertIn("kept=unknown", self.stage("exits").detail)
+        self.assertEqual(exits["detail"], {
+            **self.counts("exits"), "kept": None, "interval": "off", "outcome": "failed",
+        })
+        self.assertEqual(len(self.rows("feedback_swept")), 1)
+
+
 class Audit(SweepCase):
     def test_listings_and_intent_precede_deletes_and_applied_rows_batch_by_account(self) -> None:
         self.front.add_chat("fixture-alice-first", self.boundary - 1, file_ids=("fixture-upload",))
@@ -969,6 +1319,8 @@ class Audit(SweepCase):
         self.front.knowledge = {"fixture-kb": []}
         self.front.add_feedback("fixture-age-rating", self.boundary - 1, chat_id="fixture-control")
         self.front.add_feedback("fixture-linked-rating", int(NOW), owner=BOB, chat_id="fixture-alice-first")
+        self.host.kept_rows = {"fixture-first-copy": int(NOW), "fixture-second-copy": self.boundary}
+        kept_copies = len(self.host.kept_rows)
         out = self.assert_success()
         expected_listings = [
             ("GET", "/api/v1/users/all"),
@@ -978,18 +1330,28 @@ class Audit(SweepCase):
             ("GET", f"{FEEDBACK_LIST_ROUTE}?page=1"), ("GET", f"{FEEDBACK_LIST_ROUTE}?page=2"),
         ]
         first_delete = next(index for index, (method, _) in enumerate(self.events) if method == "DELETE")
+        exits_event = next(index for index, (method, _) in enumerate(self.events) if method == "exits")
+        exits_audit = next(index for index, (method, text) in enumerate(self.events) if method == "SQL" and "kept_turns_exits" in text)
         intent_event = next(index for index, (method, text) in enumerate(self.events) if method == "SQL" and "retention_sweep" in text)
         for request in expected_listings:
             self.assertEqual(self.front.requests.count(request), 1)
-            self.assertLess(self.events.index(request), intent_event)
+            self.assertLess(self.events.index(request), exits_event)
+        self.assertLess(exits_event, exits_audit)
+        self.assertLess(exits_audit, intent_event)
         self.assertLess(intent_event, first_delete)
         self.assertEqual(self.host.audit_sql[0], "SELECT 1;\n")
         batches = audit_batches(self.host)
         self.assertEqual([[row["kind"] for row in batch] for batch in batches], [
-            ["kept_turns_capture"], ["retention_sweep"], ["chat_swept", "chat_swept", "feedback_swept"], ["chat_swept"],
+            ["kept_turns_capture"], ["kept_turns_exits"], ["retention_sweep"],
+            ["chat_swept", "chat_swept", "feedback_swept"], ["chat_swept"],
         ])
-        capture, intent = batches[0][0], batches[1][0]
+        capture, exits, intent = (batch[0] for batch in batches[:3])
         self.assertIsNone(capture["actor_user_id"])
+        self.assertIsNone(exits["user_id"])
+        self.assertIsNone(exits["chat_id"])
+        counts = {"expired": 0, "withdrawn": 0, "marked": 0, "dropped": kept_copies, "kept": 0}
+        self.assertEqual(self.counts("exits"), counts)
+        self.assertEqual(exits["detail"], {**counts, "interval": "off", "outcome": "ok"})
         self.assertIsNone(intent["user_id"])
         self.assertIsNone(intent["chat_id"])
         self.assertEqual(intent["detail"], {
@@ -997,8 +1359,8 @@ class Audit(SweepCase):
             "chats_read": 4, "candidates": 3, "feedback_read": 2, "feedback_candidates": 2,
             "feedback_unconfirmed": 0,
         })
-        self.assertEqual({row["user_id"] for row in batches[2]}, {ALICE})
-        self.assertEqual({row["user_id"] for row in batches[3]}, {BOB})
+        self.assertEqual({row["user_id"] for row in batches[3]}, {ALICE})
+        self.assertEqual({row["user_id"] for row in batches[4]}, {BOB})
         self.assertEqual({row["chat_id"] for row in self.rows("chat_swept")}, {
             "fixture-alice-first", "fixture-alice-second", "fixture-bob-chat",
         })
@@ -1027,7 +1389,7 @@ class Audit(SweepCase):
     def test_failed_intent_writes_no_applied_rows_and_deletes_nothing(self) -> None:
         self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=("fixture-upload",))
         self.front.add_feedback("fixture-rating", self.boundary - 1, chat_id="fixture-chat")
-        self.host.fail_writes = {1}
+        self.host.fail_writes = {2}
         code, out, err = self.sweep()
         self.assertEqual((code, err), (1, ""), out)
         self.assertFalse(any(method == "DELETE" for method, _ in self.front.requests))
@@ -1038,32 +1400,35 @@ class Audit(SweepCase):
         self.assertEqual(self.counts("files")["deleted"], 0)
         self.assertEqual(self.counts("feedback")["swept-by-age"], 0)
         self.assertEqual(self.counts("feedback")["swept-with-chat"], 0)
-        self.assertEqual(self.counts("audit"), {"written": 1})
+        self.assertEqual(self.counts("audit"), {"written": 2})
         self.assertFalse(self.stage("audit").ok)
         self.assertIn("logs postgres", self.stage("audit").fix)
-        self.assertEqual([[row["kind"] for row in batch] for batch in audit_batches(self.host)], [["kept_turns_capture"]])
-        self.assertEqual(self.host.writes, 2)
+        self.assertEqual([[row["kind"] for row in batch] for batch in audit_batches(self.host)], [
+            ["kept_turns_capture"], ["kept_turns_exits"],
+        ])
+        self.assertEqual(self.host.writes, 3)
 
     def test_failed_applied_batch_does_not_stop_the_next_account(self) -> None:
         self.front.add_chat("fixture-alice-chat", self.boundary - 1)
         self.front.add_chat("fixture-bob-chat", self.boundary - 1, owner=BOB)
-        self.host.fail_writes = {2}
+        self.host.fail_writes = {3}
         code, out, err = self.sweep()
         self.assertEqual((code, err), (1, ""), out)
         self.assertEqual(self.front.chats, {})
         self.assertFalse(self.stage("audit").ok)
         self.assertIn("logs postgres", self.stage("audit").fix)
         self.assertEqual([row["chat_id"] for row in self.rows("chat_swept")], ["fixture-bob-chat"])
-        self.assertEqual(self.counts("audit"), {"written": 3})
+        self.assertEqual(self.counts("audit"), {"written": 4})
 
-    def test_repeated_empty_sweep_records_a_capture_and_an_intent(self) -> None:
+    def test_repeated_empty_sweep_records_capture_exits_and_intent(self) -> None:
         for _ in range(2):
             self.stages.clear()
             self.assert_success()
         self.assertFalse(any(method == "DELETE" for method, _ in self.front.requests))
         batches = audit_batches(self.host)
         self.assertEqual([[row["kind"] for row in batch] for batch in batches], [
-            ["kept_turns_capture"], ["retention_sweep"], ["kept_turns_capture"], ["retention_sweep"],
+            ["kept_turns_capture"], ["kept_turns_exits"], ["retention_sweep"],
+            ["kept_turns_capture"], ["kept_turns_exits"], ["retention_sweep"],
         ])
         for intent in self.rows("retention_sweep"):
             self.assertEqual(intent["detail"]["candidates"], 0)
@@ -1152,6 +1517,7 @@ class Refusals(SweepCase):
         for response in (Response(401, {"detail": PASSWORD + TOKEN}), OwuiError(PASSWORD + TOKEN)):
             with self.subTest(response=type(response).__name__):
                 self.reset_case()
+                self.host.files[SITE] = files(kept_turns="60d")[SITE]
                 self.front.overrides[("POST", "/api/v1/auths/signin")] = response
                 code, out, err = self.sweep()
                 self.assertEqual((code, err), (1, ""), out)
@@ -1160,6 +1526,8 @@ class Refusals(SweepCase):
                 self.assertIn("logs open-webui", self.stage("signin").fix)
                 self.assertEqual(self.front.requests, [("GET", "/ready"), ("POST", "/api/v1/auths/signin")])
                 self.assertEqual(self.host.audit_sql[0], "SELECT 1;\n")
+                self.assertIn(CAPTURE_PSQL, self.host.calls)
+                self.assertNotIn(EXITS_PSQL, self.host.calls)
                 self.assertEqual([[row["kind"] for row in batch] for batch in audit_batches(self.host)], [
                     ["kept_turns_capture"],
                 ])

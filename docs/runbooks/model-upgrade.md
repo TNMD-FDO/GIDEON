@@ -124,6 +124,17 @@ sudo python3 -B -m tools.panel.packets "<kept file>" --first "<first output dire
   --reader "<second role id>" --random "<second count>" --seed "<second seed>" --out "<second output directory>"
 ```
 
+After the packets are built and before the kept file is closed, regrade the kept answers twice with the generator that wrote them, once at the shipped settings and once sampling every grading. Run both from a checkout whose `models.lock` pins that generator while it is served: the proposal checkout during a bump, or the install directory when the kept run's model is the installed one. Use two different nonzero seeds and write both on the approved request.
+
+```sh
+sudo python3 -B -m gideon eval cross-judge --self-agreement shipped --seed "<first seed>" \
+  --run "<run id>" --kept "<kept file>" --judge "<repository>"
+sudo python3 -B -m gideon eval cross-judge --self-agreement sampled --seed "<second seed>" \
+  --run "<run id>" --kept "<kept file>" --judge "<repository>"
+```
+
+Each regrade follows the quiet window and holds the engine lock, as the cross-judge does, and is recorded as its own run. A regrade cut off by the window is recorded as partial, and intake passes it over, so run that decoding again before taking in the grades.
+
 The page works in a fixed order:
 
 1. On an item that shows its reference, the attorney first checks the reference as holding or as wrong or incomplete. The check is against the case's gold passage, or against the answer's evidence where the case has none. The grade opens after the check.
@@ -140,9 +151,11 @@ sudo python3 -B -m tools.panel.intake "<output directory>/manifest.json" "<grade
 
 Check that intake reads back the recorded grades and reports M18. For each part, intake also lists the references marked wrong or incomplete by case ID, separating gold from evidence checks. It counts disagreements by reference arm and reports each reason code's count. Nothing reads these figures. A later sitting for the same release replaces the earlier sitting's figure on the Eval board. To try the kit, add `--rehearsal` to both commands. Rehearsal grades never count toward M18.
 
+After the M18 line, intake prints the judge's self-agreement for each decoding. For the random part, it prints the share of items whose regraded grade falls on the same side of M18's cut as the judge grade in the packet, with its 95 % Wilson interval, the regrade's failures, and the first eight characters of the regrade's run ID. The failure-enriched part's share follows on its own line without an interval, because that part was drawn from the judge's own low grades and estimates no rate. A decoding with no complete regrade prints `not measured`. Read beside M18, a judge that disagrees with itself nearly as often as with the attorney shows that M18 measures the judge's noise as much as its bias. Nothing reads these lines. Intake refuses, before writing, a regrade that lacks one of the packet's items, so regrade over the sitting's own kept file.
+
 A second reader's intake records the grades as a second-reader sitting paired to the first packet. It prints the two readers' agreement on M18's cut: the disagreements with their 95 % Wilson interval, the quadratic-weighted κ, and a 4×4 table with the first reader by rows. It then prints the second reader's random part against the judge. It prints no M18 line, and a second reader's grades never enter M18 or replace a sitting. Nothing reads the agreement.
 
-Once every requested packet is built, the second reader's included, and every judge has graded the answers, remove the kept file with `gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from the install directory. The command checks the kept file against its recorded pin before removing it. A second reader's packet cannot be built after the close.
+Once every requested packet is built, the second reader's included, every judge has graded the answers, and both regrades are recorded, remove the kept file with `gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from the install directory. The command checks the kept file against its recorded pin before removing it. A second reader's packet cannot be built after the close.
 
 ## 11. Merge and tag
 

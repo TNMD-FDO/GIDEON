@@ -9,7 +9,7 @@ from uuid import UUID
 
 from test_evaluation_record import READER_PSQL, RENDERED, FakeHost, read_psql_set
 
-from gideon.evaluation import cross_judge, judge, kept_answers, record
+from gideon.evaluation import cross_judge, judge, kept_answers, record, self_agreement
 from gideon.host.render.ci import CI_STACK
 from gideon.host.report import Problem
 
@@ -80,11 +80,15 @@ class SourceRunRead(TestCase):
         self.assertEqual(read_psql_set(sql.splitlines()[0], "source_run"), RUN)
         for fragment in (
             "WHERE run_id = :'source_run'::uuid", "result.run_started_at = run.started_at",
-            "result.judge ->> 'prompt'", "result.judge -> 'score'", "SELECT count(*) FROM public.eval_runs",
-            f"comparison.kind = '{cross_judge.KIND}'",
-            f"comparison.overrides -> '{cross_judge.OVERRIDE_KEY}' ->> 'source_run' = run.run_id::text",
+            "result.judge ->> 'prompt'", "result.judge -> 'score'",
         ):
             self.assertIn(fragment, sql)
+        self.assertIn(
+            "(SELECT count(*) FROM public.eval_runs AS comparison "
+            f"WHERE comparison.kind = '{cross_judge.KIND}' "
+            f"AND comparison.overrides -> '{cross_judge.OVERRIDE_KEY}' ->> 'source_run' = run.run_id::text) AS cross_judge_count",
+            " ".join(sql.split()),
+        )
         self.assertNotIn("reason", sql)
         self.assertNotIn("detail", sql)
         with self.assertRaises(FrozenInstanceError):
@@ -111,6 +115,25 @@ class SourceRunRead(TestCase):
             "cross-judge source run read failed (exit 17)", record.reader_logs_fix(RENDERED),
         ))
         self.assertIsNone(cross_judge.read_source_run(FakeHost(), RENDERED, RUN))
+
+    def test_self_agreement_run_cannot_be_the_source_even_in_rehearsal(self) -> None:
+        answers = (_answer(901, 1, 0),)
+        header = kept_answers.KeptHeader(
+            kept_answers.FORMAT, RUN, cross_judge.SLICE, PROMPT, "0.0.0-fictional",
+            "example/fictional-answering-generator", "a1" * 20,
+        )
+        pin = kept_answers.pin(b"fictional kept file\n")
+        document = {**source_document(answers, pin), "kind": self_agreement.KIND}
+        host = FakeHost(stdout=json.dumps(document) + "\n")
+        source = cross_judge.read_source_run(host, RENDERED, RUN)
+        assert isinstance(source, cross_judge.SourceRun), source
+
+        for rehearsal in (False, True):
+            with self.subTest(rehearsal=rehearsal):
+                problem = cross_judge.hold_source_run(source, header, answers, pin, rehearsal=rehearsal)
+                assert isinstance(problem, Problem), problem
+                self.assertEqual(problem.problem, f"a {self_agreement.KIND} run cannot be used as the source")
+                self.assertEqual(problem.fix, f"Use the id of a complete recorded {cross_judge.SLICE} source run, then retry.")
 
 
 class CompareGrades(TestCase):

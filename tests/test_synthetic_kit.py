@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_evaluation_record import read_psql_set
 from test_evaluation_set import _synthetic_case
@@ -30,10 +30,12 @@ from test_segmenter_kit import DraftHost
 
 from gideon.evaluation import evalset, record, sampling, synthetic
 from gideon.evaluation.window import refusal_text, window_judgement
-from gideon.host import backuplock, courts, engine, site, stack, weights, worker
+from gideon.host import backuplock, courts, engine, report, site, stack, weights, worker
 from gideon.host.index import buildreport
 from gideon.host.index import sample as indexsample
+from gideon.host.render.api import API_COURTS_PATH
 from gideon.host.render.ci import CI_ROOT
+from gideon.host.render.courts import api_courts_text
 from gideon.host.render.worker import (
     PATTERN_SET_ID,
     PIPELINE_VERSION,
@@ -43,6 +45,7 @@ from gideon.host.render.worker import (
 )
 from gideon.host.report import Problem
 from gideon.host.sysio import PathLike
+from gideon.turn import scope
 from gideon.worker import treatment
 from gideon.worker.citations import NewCitation
 from tools import kits, recordread
@@ -205,6 +208,38 @@ class SyntheticHost(DraftHost):
         if schema["name"] == "closed_book_answer":
             return _reply({"answer": CLOSED})
         return _verdict()
+
+
+class StateHost(SyntheticHost):
+    """Serve a drawable state, a covered state, and a rendered court file."""
+
+    def __init__(self, count: int = 1) -> None:
+        super().__init__(count)
+        state_courts = (
+            courts.Court("exampleorz", "exampleca", "OR", "state_supreme", "Fictitious Oregon High Court"),
+            courts.Court("exampleora", "exampleca", "OR", "state_supreme", "Oregon Supreme Court"),
+            courts.Court("examplewa", "examplecb", "WA", "state_supreme", "Fictitious Washington Supreme Court"),
+            courts.Court("examplescotus", None, None, "scotus", "Supreme Court of the United States"),
+        )
+        self.court_map = replace(self.court_map, courts={
+            **self.court_map.courts, **{court.id: court for court in state_courts},
+        })
+        self.present_courts.append("examplecb")
+        question = f"{QUESTION}: Have the courts of {synthetic.STATE_NAMES['OR']} required written notice?"
+        self.replies = [
+            _reply({"question": question, "answer": ANSWER, "passage": PASSAGE}),
+            _reply({"answer": CLOSED}), _verdict(),
+        ] * count
+
+    def court_file_reader(self, root: Path) -> Callable[[Path], scope.CourtFile]:
+        path = root / API_COURTS_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(api_courts_text(self.court_map, {}, {}), encoding="utf-8")
+
+        def read(requested: Path) -> scope.CourtFile:
+            return scope.read_court_file(root / requested.relative_to(RENDERED))
+
+        return read
 
 
 class PairHost(SyntheticHost):
@@ -599,6 +634,8 @@ def _category_host(category: str) -> SyntheticHost:
         return PairHost()
     if category == "section-attribution":
         return AttributionHost()
+    if category == "unanswerable":
+        return StateHost()
     return SyntheticHost(1)
 
 
@@ -608,6 +645,7 @@ def _run(host: SyntheticHost, root: Path, out: Path, *, count: int | None = 2,
          hold_problem: Problem | None = None,
          stdout: io.StringIO | None = None,
          court_result: courts.CourtMapLoadResult | None = None,
+         court_file_reader: Callable[[Path], scope.CourtFile] | None = None,
          window: int = 1, batch_seed: int = BATCH_SEED,
          instant: datetime = NOW, force: bool = False,
          ) -> tuple[int, str, str]:
@@ -626,6 +664,8 @@ def _run(host: SyntheticHost, root: Path, out: Path, *, count: int | None = 2,
     ))
     engine_target = engine.EngineTarget("fixture-profile", "fixture-model", 100_000) if target is None else target
     weights_root = root / "fictitious-weights"
+    if court_file_reader is None:
+        court_file_reader = host.court_file_reader(root) if isinstance(host, StateHost) else scope.read_court_file
 
     def hold_running(io: object, rendered: PathLike, models_path: PathLike, profile: str, seed: int,
                      *, models_root: PathLike) -> sampling.HeldSet | Problem:
@@ -654,6 +694,7 @@ def _run(host: SyntheticHost, root: Path, out: Path, *, count: int | None = 2,
             args, host=cast(draft.DraftHost, host), root=root / "checkout", rendered_dir=RENDERED,
             models_root=weights_root,
             clock=lambda: instant, sleep=lambda _seconds: None,
+            court_file_reader=court_file_reader,
             stdout=output, stderr=errors,
         )
     return code, output.getvalue(), errors.getvalue()
@@ -953,7 +994,9 @@ class Draft(unittest.TestCase):
                 self.assertEqual((code, errors), (0, ""), output)
                 value = json.loads((root / "draft/manifest.json").read_bytes())
                 self.assertEqual(value["asked"], count)
-                version = 4 if category in ("treatment", "trap") else 2 if category in ("retrieval", "synthesis", "existence") else 1
+                version = 4 if category in ("treatment", "trap") else (
+                    2 if category in ("retrieval", "synthesis", "existence", "unanswerable") else 1
+                )
                 self.assertEqual(value["template"], f"{category}@{version}")
                 self.assertIn(f"order: exhausted, kept 1 of {count}", output)
 
@@ -1601,31 +1644,37 @@ class Draft(unittest.TestCase):
 
 
 class NearMissDraft(unittest.TestCase):
-    """Near misses are checked against the record before generation."""
+    """Near-miss draws use the record and state questions pass the release's court matcher."""
 
     def test_draw_slots_sheet_and_intake_for_each_category(self) -> None:
         for category in ("unanswerable", "poisoned-premise"):
             with self.subTest(category=category), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                host = SyntheticHost(3)
+                host_type = StateHost if category == "unanswerable" else SyntheticHost
+                host = host_type(3)
+                other = host_type(3)
+                reader = Mock(wraps=host.court_file_reader(root) if isinstance(host, StateHost) else scope.read_court_file)
                 out = root / "draft"
-                code, output, errors = _run(host, root, out, count=3, category=category)
+                code, output, errors = _run(host, root, out, count=3, category=category, court_file_reader=reader)
                 self.assertEqual((code, errors), (0, ""), output)
-                other = SyntheticHost(3)
+                if category == "unanswerable":
+                    reader.assert_called_once_with(Path(RENDERED) / API_COURTS_PATH)
+                else:
+                    reader.assert_not_called()
                 other.documents.reverse()
                 other.manifest_rows.reverse()
                 repeat = root / "repeat"
-                self.assertEqual(_run(other, root, repeat, count=3, category=category), (code, output, errors))
+                self.assertEqual(_run(other, root, repeat, count=3, category=category, court_file_reader=reader),
+                                 (code, output, errors))
                 for path in out.iterdir():
                     self.assertEqual(path.read_bytes(), (repeat / path.name).read_bytes())
-                value = json.loads((out / "manifest.json").read_bytes())
+                manifest_text = (out / "manifest.json").read_text(encoding="utf-8")
+                value = json.loads(manifest_text)
                 self.assertEqual(value["format"], manifest.MANIFEST_FORMAT)
                 self.assertTrue(all(entry["citations"] is None for entry in value["entries"]))
                 self.assertEqual(tuple(value), manifest.MANIFEST_KEYS)
                 records = [json.loads(line) for line in (out / "drafts.jsonl").read_bytes().splitlines()]
                 sheet = (out / "sheet.txt").read_text()
-                absent = tuple(sorted(court for court, fact in host.court_map.courts.items()
-                                      if fact.level == "circuit" and court not in host.present_courts))
                 for index, row in enumerate(records):
                     source = row["gold"][0]["source_id"]
                     fact = next(fact for fact in host.documents if source == indexsample.source_id("fictitious", cast(int, fact["opinion_id"])))
@@ -1638,12 +1687,14 @@ class NearMissDraft(unittest.TestCase):
                         self.assertIn(f"Premise: {near}\n", user)
                         near_line = f"Near miss: premise {near} | behavior {synthetic.BEHAVIORS[category]}"
                     else:
-                        near = synthetic.asked_court(value["seed"], source, absent)
-                        self.assertEqual(row["jurisdiction"], [near])
-                        self.assertNotEqual(near, fact["court"])
-                        name = host.court_map.courts[near].name
-                        self.assertIn(f"Asked court: {name}\n", user)
-                        near_line = f"Near miss: asked court {near} ({name}) | behavior {synthetic.BEHAVIORS[category]}"
+                        highest = host.court_map.courts["exampleora"]
+                        self.assertEqual(row["jurisdiction"], [highest.id])
+                        self.assertEqual(row["template"], "unanswerable@2")
+                        near = cast(str, highest.state)
+                        name = synthetic.STATE_NAMES[near]
+                        self.assertIn(f"Asked state: {name}\n", user)
+                        near_line = (f"Near miss: asked state {near} ({name}) | highest court {highest.id} "
+                                     f"| behavior {synthetic.BEHAVIORS[category]}")
                     self.assertEqual(row["expected"], expected)
                     self.assertNotIn("must_cite", row["expected"])
                     text = host.texts[cast(int, fact["opinion_id"])]
@@ -1668,7 +1719,10 @@ class NearMissDraft(unittest.TestCase):
                     self.assertIn("pair->>1", cast(str, statements[0]))
                     self.assertIn(f"near-miss: premises {len(pairs)}, in record 0", output)
                 else:
-                    self.assertIn(f"near-miss: absent courts {len(absent)}", output)
+                    self.assertEqual(value["template"], "unanswerable@2")
+                    self.assertIn("near-miss: absent states 1\n", output)
+                    for private in (QUESTION, ANSWER, CLOSED, REASON, PASSAGE, CASE_NAME, synthetic.STATE_NAMES["OR"]):
+                        self.assertNotIn(private, output + errors + manifest_text)
                 marks = root / "marks.txt"
                 marks.write_text(f"synthetic: CSA-1 {value['sheet_sha256'][:manifest.DIGEST_PREFIX_CHARS]} 2099-01-04\n"
                                  + "".join(f"{index:02d} accept\n" for index in range(1, len(records) + 1)))
@@ -1695,22 +1749,66 @@ class NearMissDraft(unittest.TestCase):
             self.assertIn("premise-in-record=3", output)
             self.assertFalse(any("discarded premise-in-record" in line for line in output.splitlines()))
 
-    def test_all_circuits_present_and_map_failure_refuse_before_requests(self) -> None:
-        for scenario in ("all-present", "map-failure"):
+    def test_empty_state_draw_and_court_read_failures_refuse_before_requests(self) -> None:
+        for scenario in ("all-present", "map-failure", "unreadable-court-file"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                host = SyntheticHost(1)
-                host.present_courts = list(host.court_map.courts)
+                host = StateHost()
+                if scenario == "all-present":
+                    host.present_courts = list(host.court_map.courts)
+                reader = (Mock(side_effect=scope.CourtFileError(REASON)) if scenario == "unreadable-court-file"
+                          else Mock(wraps=host.court_file_reader(root)))
                 code, output, errors = _run(host, root, root / "draft", category="unanswerable",
-                    court_result=courts.CourtMapLoadResult() if scenario == "map-failure" else None)
+                    court_result=courts.CourtMapLoadResult() if scenario == "map-failure" else None,
+                    court_file_reader=reader)
                 self.assertEqual(code, 1)
-                self.assertIn("courts.yaml from the release checkout" if scenario == "map-failure"
-                              else "every circuit-level court is in the record", errors)
-                self.assertIn("Fix:", errors)
+                reader.assert_called_once_with(Path(RENDERED) / API_COURTS_PATH)
+                if scenario == "unreadable-court-file":
+                    self.assertIn("courts: refused", errors)
+                    self.assertIn(f"Fix: {report.apply_fix()}", errors)
+                else:
+                    if scenario == "map-failure":
+                        self.assertIn("courts: refused", errors)
+                        self.assertIn("Fix: Restore courts.yaml from the release checkout", errors)
+                    else:
+                        self.assertIn("draw: refused", errors)
+                        self.assertIn("Fix: Name a court map with a state the corpus does not hold", errors)
                 self.assertEqual(host.bodies, [])
                 self.assertEqual(host.released, [backuplock.ENGINE_LOCK.path])
-                for private in (QUESTION, ANSWER, CLOSED, REASON, CASE_NAME):
+                for private in (QUESTION, ANSWER, CLOSED, REASON, PASSAGE, CASE_NAME):
                     self.assertNotIn(private, output + errors)
+
+    def test_state_question_discards_precede_retrace_and_closed_book(self) -> None:
+        for question, reason in (
+            ("Did the Oregon Supreme Court apply 99 U.S.C. § 1234?", "court-named"),
+            ("Did the Supreme Court require written notice?", "court-named"),
+            ("Did the courts require notice under 99 U.S.C. § 1234?", "object-named"),
+            ("Did the courts of OR require written notice?", "state-unnamed"),
+        ):
+            with self.subTest(question=question), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                host = StateHost()
+                reader = Mock(wraps=host.court_file_reader(root))
+                out = root / "draft"
+                proposed = f"{QUESTION}: {question}"
+                host.replies = [_reply({"question": proposed, "answer": ANSWER, "passage": PASSAGE})]
+                with patch.object(synthetic, "retrace", wraps=synthetic.retrace) as retrace:
+                    code, output, errors = _run(host, root, out, category="unanswerable", court_file_reader=reader)
+                self.assertEqual((code, errors), (0, ""), output)
+                retrace.assert_not_called()
+                reader.assert_called_once_with(Path(RENDERED) / API_COURTS_PATH)
+                self.assertEqual(len(host.bodies), 1)
+                self.assertEqual(host.released, [backuplock.ENGINE_LOCK.path])
+                source = host.manifest_rows[0]["source_id"]
+                self.assertIn(f"{source}: discarded {reason}\n", output)
+                manifest_text = (out / "manifest.json").read_text(encoding="utf-8")
+                value = json.loads(manifest_text)
+                self.assertEqual(value["entries"], [])
+                self.assertEqual(value["discards"], [
+                    {"reason": reason, "source_id": source, "edge": None, "kind": None},
+                ])
+                for private in (QUESTION, question, ANSWER, CLOSED, REASON, PASSAGE, CASE_NAME):
+                    self.assertNotIn(private, output + errors + manifest_text)
 
     def test_record_failures_and_malformed_replies_refuse_with_fixes(self) -> None:
         for category, stage in (("unanswerable", "courts"), ("poisoned-premise", "premises")):

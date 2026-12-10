@@ -20,8 +20,13 @@ from gideon.evaluation import omission
 from gideon.host.report import Problem
 from gideon.host.sysio import Host
 from gideon.improvement import omissionruns, triggers
-from gideon.improvement.feedback import FeedbackReading
-from gideon.improvement.sections import Context, read_fix, read_rows
+from gideon.improvement.feedback import SectionRatings
+from gideon.improvement.sections import (
+    FEEDBACK_WINDOW_DAYS,
+    Context,
+    read_fix,
+    read_rows,
+)
 
 NOW = datetime(2099, 1, 30, 4, 5, 6, tzinfo=UTC)
 BASELINE_FIGURES = {
@@ -55,7 +60,7 @@ def reader_context(host: ReadOnlyHost, registry: triggers.TriggerRegistry | None
         registry=triggers.TriggerRegistry(1, (), {}, ()) if registry is None else registry,
         build_box=True,
         query=lambda sql: read_rows(io, RENDERED, sql),
-        feedback=lambda: FeedbackReading((), 0),
+        feedback=lambda: SectionRatings((), 0, 0, "listed", FEEDBACK_WINDOW_DAYS),
         now=NOW.timestamp,
     )
 

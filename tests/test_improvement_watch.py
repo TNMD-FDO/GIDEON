@@ -5,18 +5,19 @@ import subprocess
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
+from typing import get_args
 from unittest.mock import patch
 
 from test_improvement_omissionruns import fixture_readings, reader_context, tag_listing
-from test_improvement_proposals import REGISTRY_PATH, ReadOnlyHost
+from test_improvement_proposals import REGISTRY_PATH, SUPPORT_RUNS_PATH, ReadOnlyHost
 
 from gideon.evaluation import evalset, judgments
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
 from gideon.improvement import triggers
-from gideon.improvement.feedback import FeedbackReading
+from gideon.improvement.feedback import SectionRatings
 from gideon.improvement.measures import READERS
-from gideon.improvement.sections import Context, SectionReport
+from gideon.improvement.sections import FEEDBACK_WINDOW_DAYS, Context, SectionReport
 from gideon.improvement.sections.triggers import (
     TRIGGERS_SECTION,
     evaluate_clause,
@@ -197,7 +198,7 @@ def _context(host: MeasureHost) -> Context:
         registry=registry,
         build_box=False,
         query=lambda _sql: (),
-        feedback=lambda: FeedbackReading((), 0),
+        feedback=lambda: SectionRatings((), 0, 0, "listed", FEEDBACK_WINDOW_DAYS),
         now=lambda: 0.0,
     )
 
@@ -287,6 +288,7 @@ class ReaderVocabulary(unittest.TestCase):
     """Every available measure declares exactly its vocabulary figures."""
 
     def test_readers_match_the_measure_registry(self) -> None:
+        self.assertEqual(set(get_args(triggers.TriggerMeasure.__value__)), set(triggers.MEASURES))
         expected = set(triggers.MEASURES) - {"unavailable"}
         self.assertEqual(set(READERS), expected)
         for measure, reader in READERS.items():
@@ -294,7 +296,7 @@ class ReaderVocabulary(unittest.TestCase):
                 self.assertEqual(reader.figures, triggers.MEASURES[measure])
 
 
-class CommittedOmissionTriggers(unittest.TestCase):
+class CommittedRunTriggers(unittest.TestCase):
     def setUp(self) -> None:
         loaded = triggers.load_trigger_registry(REGISTRY_PATH)
         assert loaded.registry is not None
@@ -317,7 +319,7 @@ class CommittedOmissionTriggers(unittest.TestCase):
             (newest + preceding[:-1], 1),
         ):
             with self.subTest(runs=len(lines)):
-                host = ReadOnlyHost(run_stdout="\n".join(lines))
+                host = ReadOnlyHost(run_stdout_by_sql={"count(omission)": "\n".join(lines)})
                 host.tag_stdout = tags
                 result = TRIGGERS_SECTION.render(reader_context(host, self.registry))
                 self.assertIsInstance(result, SectionReport)
@@ -329,6 +331,28 @@ class CommittedOmissionTriggers(unittest.TestCase):
                         self.assertIn(by_id[trigger.id].state, ("not yet measurable", "not fired"))
                 self.assertEqual(by_id[replan.id].state, "not yet measurable")
                 self.assertIn(f"{replan_readings} of 2 measured", by_id[replan.id].detail)
+
+    def test_support_check_needs_the_full_series(self) -> None:
+        first, second = SUPPORT_RUNS_PATH.read_text(encoding="utf-8").strip().split("\n\n")
+        newest, preceding = tuple(first.splitlines()), tuple(second.splitlines())
+        support = self.registry.by_id["support-check"]
+        assert support.condition is not None
+        required = support.condition.clauses[0].runs
+        tags = tag_listing(newest + preceding)
+        for lines, measured, state in (
+            ((), 0, "not yet measurable"),
+            (newest[:-1], 0, "not yet measurable"),
+            (newest + preceding[:-1], 1, "not yet measurable"),
+            (newest + preceding, 2, "fired"),
+        ):
+            with self.subTest(runs=len(lines)):
+                host = ReadOnlyHost(run_stdout_by_sql={"count(support_claims)": "\n".join(lines)})
+                host.tag_stdout = tags
+                result = TRIGGERS_SECTION.render(reader_context(host, self.registry))
+                assert isinstance(result, SectionReport)
+                row = next(row for row in result.rows if row.name == support.id)
+                self.assertEqual(row.state, state)
+                self.assertIn(f"{measured} of {required} measured", row.detail)
 
     def test_all_condition_renders_both_figures_in_clause_order(self) -> None:
         trigger = self.registry.by_id["stage-1-reranker"]

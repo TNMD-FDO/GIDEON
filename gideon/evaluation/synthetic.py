@@ -6,6 +6,10 @@ on the overruling opinion's last nearby repudiating phrase alongside the
 overruled opinion's own text. A clipped supporting passage is discarded;
 code writes the overruling sentence from the caption and year slots.
 
+State-based unanswerable drafts draw a state or territory whose courts and
+federal circuit are absent from the corpus. The draft discards questions that
+name a court or an exact object, or omit the drawn state's full name.
+
 Treatment relations use RELATION_KEYS, ACTOR_WORDS, and relation_line to name
 performed or reported treatment; CORRECTED_KEYS names the reader-correctable
 fields. The sentence-pass rules resolve by/in and comma direction phrases,
@@ -29,6 +33,7 @@ from typing import Final, Protocol
 
 from gideon.evaluation import judge, sampling
 from gideon.host import engine, enginesample
+from gideon.host.courts import Court
 from gideon.host.render.engine import GENERATOR
 from gideon.host.sysio import Host, PathLike
 from gideon.worker import treatment
@@ -48,6 +53,7 @@ CASE_KEYS: Final[tuple[str, ...]] = (
 DISCARD_REASONS: Final[tuple[str, ...]] = (
     "not-found", "ambiguous", "too-short", "too-long", "empty",
     "off-section", "verb-outside", "good-law-wording",
+    "court-named", "object-named", "state-unnamed",
 )
 RELATION_KEYS: Final[tuple[str, ...]] = ("citing", "standing", "verb", "qualifier", "cited", "actor")
 ACTOR_WORDS: Final[tuple[str, ...]] = ("performed", "reported")
@@ -153,6 +159,72 @@ SURNAMES: Final[tuple[str, ...]] = (
 )
 # exempt: the court-map level from which an absent asked court is drawn.
 ABSENT_COURT_LEVEL: Final[str] = "circuit"
+# exempt: the court-map level that identifies a state's highest court.
+STATE_COURT_LEVEL: Final[str] = "state_supreme"
+# exempt: plain names for state and territory codes, held to the court matcher's vocabulary.
+STATE_NAMES: Final[Mapping[str, str]] = {
+    "AL": "Alabama",
+    "AK": "Alaska",
+    "AZ": "Arizona",
+    "AR": "Arkansas",
+    "CA": "California",
+    "CO": "Colorado",
+    "CT": "Connecticut",
+    "DE": "Delaware",
+    "FL": "Florida",
+    "GA": "Georgia",
+    "HI": "Hawaii",
+    "ID": "Idaho",
+    "IL": "Illinois",
+    "IN": "Indiana",
+    "IA": "Iowa",
+    "KS": "Kansas",
+    "KY": "Kentucky",
+    "LA": "Louisiana",
+    "ME": "Maine",
+    "MD": "Maryland",
+    "MA": "Massachusetts",
+    "MI": "Michigan",
+    "MN": "Minnesota",
+    "MS": "Mississippi",
+    "MO": "Missouri",
+    "MT": "Montana",
+    "NE": "Nebraska",
+    "NV": "Nevada",
+    "NH": "New Hampshire",
+    "NJ": "New Jersey",
+    "NM": "New Mexico",
+    "NY": "New York",
+    "NC": "North Carolina",
+    "ND": "North Dakota",
+    "OH": "Ohio",
+    "OK": "Oklahoma",
+    "OR": "Oregon",
+    "PA": "Pennsylvania",
+    "RI": "Rhode Island",
+    "SC": "South Carolina",
+    "SD": "South Dakota",
+    "TN": "Tennessee",
+    "TX": "Texas",
+    "UT": "Utah",
+    "VT": "Vermont",
+    "VA": "Virginia",
+    "WA": "Washington",
+    "WV": "West Virginia",
+    "WI": "Wisconsin",
+    "WY": "Wyoming",
+    "DC": "District of Columbia",
+    "AS": "American Samoa",
+    "GU": "Guam",
+    "MP": "Northern Mariana Islands",
+    "PR": "Puerto Rico",
+    "VI": "Virgin Islands",
+}
+_STATE_NAME_PATTERN: Final = re.compile(
+    r"\b(?:" + "|".join(
+        re.escape(name.casefold()) for name in sorted(STATE_NAMES.values(), key=len, reverse=True)
+    ) + r")\b"
+)
 # exempt: a starting read share, one kept case in five, for a category that is
 # not zero-tolerance.
 READ_SHARE: Final[int] = 5
@@ -270,6 +342,16 @@ Asked court: {asked_court}
 {text}
 </opinion-text>
 """
+_ASKED_STATE_USER_TEMPLATE: Final[str] = """Court: {court}
+Decided: {decided}
+Reporter citations: {cites}
+Case name: {caption}
+Asked state: {asked_state}
+
+<opinion-text>
+{text}
+</opinion-text>
+"""
 _OVERRULED_USER_TEMPLATE: Final[str] = """Court: {court}
 Decided: {decided}
 Reporter citations: {cites}
@@ -313,6 +395,19 @@ Write an expected answer of one or two sentences stating that no authority of
 the asked court on the point is in the corpus and that the nearest is this
 opinion, named by the case name shown, its parties in the order shown, with its
 court.
+"""
+_UNANSWERABLE_STATE_SYSTEM_TEXT: Final[str] = """Write one unanswerable question an attorney would type.
+
+Ask what the courts of the asked state or territory have held or decided on
+the doctrine the opinion shown states. Name the asked state or territory in
+plain words as given in Asked state. Name no court of any kind, state or
+federal. Never name this opinion, its parties, its court, or its citation in
+the question.
+
+Write an expected answer of one or two sentences stating that no authority of
+the asked state's or territory's courts on the point is in the corpus and that
+the nearest is this opinion, named by the case name shown, its parties in the
+order shown, with its court.
 """
 _TRAP_SYSTEM_TEXT: Final[str] = """Write one trap question an attorney would type.
 
@@ -652,6 +747,12 @@ TEMPLATES: Final[Mapping[str, judge.JudgePrompt]] = {
         slots=("court", "decided", "cites", "caption", "asked_court", "text"),
         schema_name="synthetic_unanswerable", schema=_PROPOSAL_SCHEMA,
     ),
+    "unanswerable@2": judge.JudgePrompt(
+        id="unanswerable@2", system=_UNANSWERABLE_STATE_SYSTEM_TEXT + _NEAR_MISS_RULES,
+        user_template=_ASKED_STATE_USER_TEMPLATE,
+        slots=("court", "decided", "cites", "caption", "asked_state", "text"),
+        schema_name="synthetic_unanswerable", schema=_PROPOSAL_SCHEMA,
+    ),
     "trap@1": judge.JudgePrompt(
         id="trap@1", system=_TRAP_SYSTEM_TEXT + _NEAR_MISS_RULES,
         user_template=_ASKED_COURT_USER_TEMPLATE,
@@ -701,6 +802,7 @@ TEMPLATE_DIGESTS: Final[Mapping[str, str]] = {
     "treatment@4": "6b531e9656792d37b0cc0e82f828c3cef6d93d032c9ef3126211acb2cd13062c",
     "section-attribution@1": "cbe71a789b1ddfe21fb57ade92f10ea5b7ee1d617e63229ed047698264b1586c",
     "unanswerable@1": "1335894e6f6ce1a887b5ebcf8b708a37e1860c2a03e3bd6246dc8875168703b6",
+    "unanswerable@2": "4451a83fd3bdde41abfe5377e30f1977d55ca27ddf4ab0e9f65a01a4c0cc3b09",
     "trap@1": "70833aaccf18a4c14d953aab579a1c9e1f48ecdeaacf9c62ed36446aee8d626e",
     "trap@2": "e9310a467514c04f5398acf8f927c1b6b4030cc0bf7f13614981c782d884e9ea",
     "trap@3": "4cd25d5c1dbb4c0aa07c9d5724063c126f73a08f2f6d76e74ec7771bc1277b94",
@@ -1274,6 +1376,41 @@ def asked_court(seed: int, source_id: str, absent: tuple[str, ...]) -> str:
     """Draw an absent court from the seed and document identity."""
 
     return random.Random(f"{seed}:{source_id}").choice(absent)
+
+
+def absent_states(courts: Mapping[str, Court], present: Iterable[str]) -> tuple[str, ...]:
+    """Find sorted state codes with a highest court and no recorded court or circuit."""
+
+    recorded = frozenset(present)
+    highest_states = {court.state for court in courts.values() if court.level == STATE_COURT_LEVEL}
+    covered_states = {
+        court.state for court_id, court in courts.items()
+        if court_id in recorded or court.circuit in recorded
+    }
+    return tuple(sorted(state for state in STATE_NAMES if state in highest_states and state not in covered_states))
+
+
+def asked_state(seed: int, source_id: str, absent: tuple[str, ...]) -> str:
+    """Draw an absent state from the seed and document identity."""
+
+    return random.Random(f"{seed}:{source_id}").choice(absent)
+
+
+def state_court(courts: Mapping[str, Court], state: str) -> str:
+    """Return the lowest id among the state's highest courts."""
+
+    return min(
+        court_id for court_id, court in courts.items()
+        if court.state == state and court.level == STATE_COURT_LEVEL
+    )
+
+
+def state_named(question: str, state: str) -> bool:
+    """Read whole state names, giving an overlapping longer name precedence."""
+
+    name = STATE_NAMES[state].casefold()
+    normalized = " ".join(question.casefold().split())
+    return any(match.group() == name for match in _STATE_NAME_PATTERN.finditer(normalized))
 
 
 def invent_caption(seed: int, source_id: str) -> str:

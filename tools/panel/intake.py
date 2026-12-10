@@ -1,9 +1,9 @@
-"""Record panel grades and report sitting figures, pairing a second reader with the first sitting."""
+"""Record panel grades, reporting self-agreement beside M18 and pairing second-reader grades."""
 
 import argparse
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import date
@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Final, TextIO
 from uuid import uuid4
 
-from gideon.evaluation import panel_record
+from gideon.evaluation import panel_record, self_agreement
 from gideon.host import report
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike, RealHost
@@ -128,6 +128,23 @@ def _hold_record(host: Host, production_dir: PathLike, manifest: Manifest) -> No
         raise kits.IntakeError("record", "packet is already recorded", _ALREADY_RECORDED_FIX)
 
 
+def _hold_regrades(host: Host, production_dir: PathLike, manifest: Manifest) -> dict[str, self_agreement.Regrade]:
+    regrades = self_agreement.read_regrades(host, production_dir, manifest.run_id)
+    if isinstance(regrades, Problem):
+        raise kits.IntakeError("record", regrades.problem, regrades.fix)
+    for decoding in self_agreement.DECODINGS:
+        regrade = regrades.get(decoding)
+        if regrade is None:
+            continue
+        missing = [str(item.ordinal) for item in manifest.items if (item.case_id, item.repeat) not in regrade.gradings]
+        if missing:
+            raise kits.IntakeError(
+                "record", f"{decoding} regrade is missing packet items (ordinals: {', '.join(missing)})",
+                "Re-run the regrade over the sitting's kept file, then retry.",
+            )
+    return regrades
+
+
 def _hold_first(host: Host, production_dir: PathLike, manifest: Manifest, *, rehearsal: bool) -> panel_record.Sitting:
     assert manifest.first_digest is not None
     first = panel_record.read_sitting(host, production_dir, manifest.first_digest)
@@ -197,12 +214,38 @@ def _write(host: Host, production_dir: PathLike, sitting: panel_record.Sitting, 
     return recorded
 
 
-def _disagreement_share(disagreements: int, items: int) -> str:
-    interval = panel_record.wilson_interval(disagreements, items)
+def _share(count: int, items: int) -> str:
+    return f"{count / items:.1%} ({count}/{items})" if items else "not measurable"
+
+
+def _disagreement_share(count: int, items: int) -> str:
+    interval = panel_record.wilson_interval(count, items)
     if interval is None:
         return "not measurable"
     low, high = interval
-    return f"{disagreements / items:.1%} ({disagreements}/{items}), 95% Wilson interval {low:.1%} to {high:.1%}"
+    return f"{_share(count, items)}, 95% Wilson interval {low:.1%} to {high:.1%}"
+
+
+def _self_agreement_summary(
+    items: tuple[Item, ...], regrades: Mapping[str, self_agreement.Regrade], stdout: TextIO,
+) -> None:
+    for decoding in self_agreement.DECODINGS:
+        label = f"{self_agreement.KIND} {decoding}"
+        regrade = regrades.get(decoding)
+        if regrade is None:
+            print(f"{label} → not measured", file=stdout)
+            continue
+        for part in (panel_record.RANDOM, panel_record.FAILURE_ENRICHED):
+            pairs = [(item.judge_grade, regrade.gradings[item.case_id, item.repeat]) for item in items if item.part == part]
+            agreeing, scored, failures = self_agreement.part_share(pairs)
+            if part == panel_record.RANDOM:
+                detail = (
+                    f"{_disagreement_share(agreeing, scored)}, regrade failures {failures}/{len(pairs)}, "
+                    f"run {regrade.run_id[:8]}"
+                )
+            else:
+                detail = _share(agreeing, scored)
+            print(f"{label} {part} → {detail}", file=stdout)
 
 
 def _agreement_summary(
@@ -222,7 +265,8 @@ def _agreement_summary(
 
 def _summary(
     grades: tuple[panel_record.PanelGrade, ...], items: tuple[Item, ...],
-    *, proposed: bool, kind: str, first: panel_record.Sitting | None, stdout: TextIO,
+    *, proposed: bool, kind: str, first: panel_record.Sitting | None,
+    regrades: Mapping[str, self_agreement.Regrade], stdout: TextIO,
 ) -> None:
     figures = panel_record.part_figures(grades)
     checks_by_part = panel_record.check_figures(grades)
@@ -264,6 +308,7 @@ def _summary(
     if first is None:
         random = figures[panel_record.RANDOM]
         print(f"M18: {prefix}{_disagreement_share(random.disagreements, random.items)}", file=stdout)
+        _self_agreement_summary(items, regrades, stdout)
     if (kind if first is None else first.kind) == panel_record.REHEARSAL:
         print("summary: rehearsal, no reading counts it", file=stdout)
 
@@ -284,12 +329,15 @@ def _run(host: Host, production_dir: PathLike, root: Path, options: argparse.Nam
     _hold_record(host, production_dir, manifest)
     detail = "run matches, packet is unrecorded"
     first = None
+    regrades: dict[str, self_agreement.Regrade] = {}
     if second_reader:
         first = _hold_first(host, production_dir, manifest, rehearsal=options.rehearsal)
         detail += f", first packet {first.packet_digest[:DIGEST_PREFIX_LENGTH]}, {len(grades)} paired items"
+    else:
+        regrades = _hold_regrades(host, production_dir, manifest)
     print(f"record: ok → {detail}", file=stdout)
     if options.dry_run:
-        _summary(grades, manifest.items, proposed=True, kind=manifest.kind, first=first, stdout=stdout)
+        _summary(grades, manifest.items, proposed=True, kind=manifest.kind, first=first, regrades=regrades, stdout=stdout)
         return
 
     sitting = panel_record.Sitting(
@@ -299,7 +347,7 @@ def _run(host: Host, production_dir: PathLike, root: Path, options: argparse.Nam
         first_packet_digest=manifest.first_digest,
     )
     recorded = _write(host, production_dir, sitting, stdout)
-    _summary(recorded.grades, manifest.items, proposed=False, kind=recorded.kind, first=first, stdout=stdout)
+    _summary(recorded.grades, manifest.items, proposed=False, kind=recorded.kind, first=first, regrades=regrades, stdout=stdout)
 
 
 def _parser(errors: TextIO) -> argparse.ArgumentParser:

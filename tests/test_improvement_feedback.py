@@ -7,13 +7,14 @@ from dataclasses import FrozenInstanceError, asdict, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast, get_args
+from unittest.mock import Mock
 
-from gideon.host import owui, owuifeedbackshapes, secrets
+from gideon.host import owui, owuifeedbackshapes, retention, secrets
 from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE
-from gideon.host.render.owui import ALLOWED_ENDPOINTS
+from gideon.host.render.owui import ALLOWED_ENDPOINTS, GENERAL_MODEL_ID, LEGAL_PIPE_ID
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
-from gideon.improvement import owuifeedback
+from gideon.improvement import owuifeedback, ratings
 from gideon.improvement.feedback import (
     DOWN_REASONS,
     NO_REASON,
@@ -21,12 +22,14 @@ from gideon.improvement.feedback import (
     FeedbackReading,
     FeedbackRecord,
     Rating,
+    SectionRatings,
 )
 from gideon.improvement.sections import (
     FEEDBACK_WINDOW_DAYS,
     TIME_FORMAT,
     Context,
     feedback,
+    guardrail,
     once,
 )
 from gideon.improvement.triggers import TriggerRegistry
@@ -347,6 +350,31 @@ class FeedbackBoundary(unittest.TestCase):
         self.assertEqual(len(result.records), 2)
         self.assertEqual(client.calls, [("GET", f"{FEEDBACK_LIST_ROUTE}?page=1"), ("GET", f"{FEEDBACK_LIST_ROUTE}?page=2")])
 
+    def test_loaded_read_counts_only_legal_and_unidentified_rows_on_a_mixed_page(self) -> None:
+        unidentified = _rated_item("fictional-model", "fictional-unidentified", 1, 9)
+        del cast(dict[str, object], unidentified["data"])["model_id"]
+        items = [
+            _rated_item(LEGAL_PIPE_ID, "fictional-legal-up", 1, 5),
+            _rated_item(GENERAL_MODEL_ID, "fictional-general-up", 1, 6),
+            _rated_item(LEGAL_PIPE_ID, "fictional-legal-unreadable", 0, 7),
+            _rated_item(GENERAL_MODEL_ID, "fictional-general-unreadable", 0, 8),
+            unidentified,
+            _rated_item(LEGAL_PIPE_ID, "fictional-legal-down", -1, 10),
+        ]
+        client = FakeClient([_response({"items": items, "total": len(items)})])
+        host = cast(Host, FakeHost())
+        config = owuifeedback.load_config(host, SITE_PATH)
+        assert not isinstance(config, Problem)
+        reading = owuifeedback.read_loaded(
+            host, config, lambda **kwargs: cast(owui.Client, _check_factory(client, kwargs)),
+            model_id=LEGAL_PIPE_ID,
+        )
+        self.assertEqual(reading, FeedbackReading((
+            FeedbackRecord("up", "fictional-chat", "fictional-message", LEGAL_PIPE_ID, 5),
+            FeedbackRecord("down", "fictional-chat", "fictional-message", LEGAL_PIPE_ID, 10),
+        ), skipped=2))
+        self.assertEqual(client.calls, [("GET", owuifeedbackshapes.page_path(1))])
+
     def test_empty_page_ends_walk_even_below_total(self) -> None:
         _, client, result = _reader([_response({"items": [], "total": 9})])
         self.assertEqual(result, FeedbackReading((), 0))
@@ -428,17 +456,20 @@ class FeedbackBoundary(unittest.TestCase):
 
 
 class FeedbackSectionCase(unittest.TestCase):
-    def test_window_edge_group_order_details_and_unreadable_count(self) -> None:
+    def test_kept_window_edge_details_and_unreadable_count(self) -> None:
         now = 50 * 24 * 60 * 60
         edge = now - FEEDBACK_WINDOW_DAYS * 24 * 60 * 60
-        reading = FeedbackReading(
+        reading = SectionRatings(
             (
-                FeedbackRecord("up", "chat-z", "message-z", "fictional-model-z", edge),
-                FeedbackRecord("down", "chat-a", "message-a", "fictional-model-a", now - 10),
-                FeedbackRecord("up", "chat-b", "message-b", "fictional-model-z", now - 2),
-                FeedbackRecord("down", "chat-old", "message-old", "fictional-model-a", edge - 1),
+                FeedbackRecord("up", "chat-z", "message-z", LEGAL_PIPE_ID, edge),
+                FeedbackRecord("down", "chat-a", "message-a", LEGAL_PIPE_ID, now - 10),
+                FeedbackRecord("up", "chat-b", "message-b", LEGAL_PIPE_ID, now - 2),
+                FeedbackRecord("down", "chat-old", "message-old", LEGAL_PIPE_ID, edge - 1),
             ),
             skipped=1,
+            read=5,
+            source="kept",
+            days=FEEDBACK_WINDOW_DAYS,
         )
         section = feedback.FEEDBACK_SECTION
         context = _context(reading, now)
@@ -447,11 +478,10 @@ class FeedbackSectionCase(unittest.TestCase):
         assert not isinstance(report, Problem)
         self.assertEqual(section.name, "feedback")
         self.assertEqual(section.scope, "office")
-        self.assertEqual(report.detail, "3 ratings in the last 30 days, 5 listed, 1 unreadable")
-        self.assertEqual(tuple(row.name for row in report.rows), ("fictional-model-a", "fictional-model-z"))
+        self.assertEqual(report.detail, f"3 ratings in the last {FEEDBACK_WINDOW_DAYS} days from kept turns, 5 read, 1 unreadable")
+        self.assertEqual(tuple(row.name for row in report.rows), (LEGAL_PIPE_ID,))
         self.assertEqual(report.rows[0].state, "rated")
-        self.assertEqual(report.rows[0].detail, "up 0, down 1 [none 1], newest 1970-02-19T23:59:50Z")
-        self.assertEqual(report.rows[1].detail, "up 2, down 0, newest 1970-02-19T23:59:58Z")
+        self.assertEqual(report.rows[0].detail, "up 2, down 1 [none 1], newest 1970-02-19T23:59:58Z")
 
     def test_down_reasons_are_counted_and_rendered_in_frontend_order(self) -> None:
         page = owuifeedback.decode_page(_page())
@@ -459,8 +489,12 @@ class FeedbackSectionCase(unittest.TestCase):
         now = max(record.created_at for record in page.records)
         # Put reasons in reverse order and repeat one to exercise its count.
         repeated = next(record for record in page.records if record.reason == DOWN_REASONS[0])
-        reading = FeedbackReading((*reversed(page.records), repeated), page.skipped)
-        summary = feedback.summarise(reading, now)[repeated.model_id]
+        records = tuple(
+            replace(record, model_id=LEGAL_PIPE_ID) for record in (*reversed(page.records), repeated)
+            if record.model_id == repeated.model_id
+        )
+        reading = SectionRatings(records, page.skipped, len(records) + page.skipped, "listed", FEEDBACK_WINDOW_DAYS)
+        summary = feedback.summarise(reading, now)[LEGAL_PIPE_ID]
 
         counts = dict.fromkeys((*DOWN_REASONS, NO_REASON), 1)
         counts[DOWN_REASONS[0]] = 2
@@ -470,24 +504,63 @@ class FeedbackSectionCase(unittest.TestCase):
 
         report = feedback.FEEDBACK_SECTION.render(_context(reading, now))
         assert not isinstance(report, Problem)
-        row = next(row for row in report.rows if row.name == repeated.model_id)
+        row = next(row for row in report.rows if row.name == LEGAL_PIPE_ID)
         reason_detail = ", ".join(f"{reason} {count}" for reason, count in counts.items())
-        newest = max(record.created_at for record in page.records if record.model_id == row.name)
+        newest = max(record.created_at for record in records)
         stamp = datetime.fromtimestamp(newest, UTC).strftime(TIME_FORMAT)
         self.assertEqual(row.detail, f"up 0, down {sum(counts.values())} [{reason_detail}], newest {stamp}")
         self.assertNotIn(SENTINEL, repr(report))
 
     def test_empty_reading_and_problem_passthrough(self) -> None:
-        empty = feedback.FEEDBACK_SECTION.render(_context(FeedbackReading((), 0), 7))
+        reading = SectionRatings((), 0, 0, "listed", FEEDBACK_WINDOW_DAYS)
+        empty = feedback.FEEDBACK_SECTION.render(_context(reading, 7))
         self.assertNotIsInstance(empty, Problem)
         assert not isinstance(empty, Problem)
-        self.assertEqual(empty.detail, "0 ratings in the last 30 days, 0 listed")
+        self.assertEqual(empty.detail, f"0 ratings in the last {FEEDBACK_WINDOW_DAYS} days from frontend rows, 0 read")
         self.assertEqual(empty.rows, ())
         problem = Problem("fictional feedback unavailable", "Fix the fictional source.")
         self.assertEqual(feedback.FEEDBACK_SECTION.render(_context(problem, 7)), problem)
 
+    def test_both_listed_headers_and_cutoffs_follow_chat_retention(self) -> None:
+        now = 2_000_000_000
+        items = [
+            _rated_item(LEGAL_PIPE_ID, "fictional-recent-legal", -1, now - 1),
+            _rated_item(LEGAL_PIPE_ID, "fictional-older-legal", -1, now - 8 * 24 * 60 * 60),
+            _rated_item(GENERAL_MODEL_ID, "fictional-recent-general", -1, now - 2),
+        ]
+        trip_lines = ("fictional-family|fictional-pattern|fictional-chat|1",)
 
-def _context(reading: FeedbackReading | Problem, now: float) -> Context:
+        def query(sql: str) -> tuple[str, ...]:
+            self.assertEqual(sql, guardrail.statement(now))
+            return trip_lines
+
+        for chats, days, count in (("7d", retention.RETENTION_DAYS["7d"], 1), ("90d", FEEDBACK_WINDOW_DAYS, 2)):
+            with self.subTest(chats=chats):
+                fake_host = FakeHost()
+                fake_host.files[str(SITE_PATH)] = f"{SITE_TEXT.rstrip()}\nretention:\n  chats: {chats}\n"
+                host = cast(Host, fake_host)
+                client = FakeClient([_response({"items": items, "total": len(items)})])
+                reading = ratings.source(
+                    host, SITE_PATH, query, lambda: now,
+                    Mock(return_value=cast(owui.Client, client)),
+                ).read()
+                context = replace(_context(reading, now), host=host, query=query)
+                feedback_report = feedback.FEEDBACK_SECTION.render(context)
+                guardrail_report = guardrail.GUARDRAIL_SECTION.render(context)
+                assert not isinstance(feedback_report, Problem)
+                assert not isinstance(guardrail_report, Problem)
+                self.assertEqual(feedback_report.detail, f"{count} ratings in the last {days} days from frontend rows, 2 read")
+                self.assertEqual(tuple(row.name for row in feedback_report.rows), (LEGAL_PIPE_ID,))
+                self.assertEqual(
+                    guardrail_report.detail,
+                    f"1 trips in the last {FEEDBACK_WINDOW_DAYS} days, {count} rated down in tripped chats, "
+                    "0 rated down in other chats, 0 trips without a chat id; "
+                    f"down ratings from frontend rows over the last {days} days",
+                )
+                self.assertEqual(tuple(row.name for row in guardrail_report.rows), ("fictional-pattern",) + ("fictional-chat",) * count)
+
+
+def _context(reading: SectionRatings | Problem, now: float) -> Context:
     return Context(
         host=cast(Host, FakeHost()),
         checkout_root=ROOT,
@@ -502,15 +575,15 @@ def _context(reading: FeedbackReading | Problem, now: float) -> Context:
 
 class SharedRead(unittest.TestCase):
     def test_first_result_and_problem_are_cached_for_later_calls(self) -> None:
-        results: tuple[FeedbackReading | Problem, ...] = (
-            FeedbackReading((), 0),
+        results: tuple[SectionRatings | Problem, ...] = (
+            SectionRatings((), 0, 0, "listed", FEEDBACK_WINDOW_DAYS),
             Problem("fictional read refusal", "Fix the fictional source."),
         )
         for result in results:
             with self.subTest(problem=isinstance(result, Problem)):
                 calls = 0
 
-                def read(captured: FeedbackReading | Problem = result) -> FeedbackReading | Problem:
+                def read(captured: SectionRatings | Problem = result) -> SectionRatings | Problem:
                     nonlocal calls
                     calls += 1
                     return captured

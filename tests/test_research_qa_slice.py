@@ -5,7 +5,7 @@ edge; dropped and changed hashes; each problem code; a refused pool read
 keeping earlier codes; unsigned rows; truncated and tripped answers; an exempt
 empty result; each decision metric; each reading failing a planted case, its
 bound, the premise tally, and the turn-call bound; the answer rows, each
-failing its planted case by id; gradings in ``judge`` alone, failures by cause;
+failing its planted case by id; reference and support gradings, failures by cause;
 tuning per category; the head line's thinking arm; the document-level sign-off.
 """
 
@@ -51,11 +51,14 @@ from gideon.evaluation import (
     answer_record,
     baselines,
     bound,
+    judge,
     omission,
     pool_coordinates,
     record,
     report_readings,
     research_qa_slice,
+    span_grounding,
+    synthetic,
 )
 from gideon.evaluation.evalset import (
     SET_ROOT,
@@ -101,6 +104,7 @@ REPORTED_SLICES = (TRAP, POISONED_PREMISE)
 QUESTION = "Fictitious confidential research question"
 PASSAGE = "Fictitious confidential quoted passage"
 ANSWER = "Fictitious confidential terminal answer"
+ATTRIBUTION = "Fictitious confidential case (Imaginary Court 2099) | Persuasive authority | Majority opinion"
 EXISTENCE_REACH: events.ClosingPartPayload = {
     "kind": "reach", "text": f"Fictitious reach paragraph. {notice.EXISTENCE_SCOPE}",
 }
@@ -149,15 +153,17 @@ class ResearchQAHost(FakeHost):
         self.message_ids: list[str] = []
         self.progress: list[str] = []
 
-    def context(self, *, judge_prompt_id: str | None = None) -> RunContext:
+    def context(self, *, judge_prompt_id: str | None = None, support_prompt_id: str | None = None) -> RunContext:
+        grades = judge_prompt_id is not None or support_prompt_id is not None
         context = RunContext(
             self, self.turns_dir, self.production_dir,
-            "fictitious-synthesis-generator" if judge_prompt_id is not None else None,
+            "fictitious-synthesis-generator" if grades else None,
             judge_prompt_id, 1, self.progress.append,
             generation=self.generation,
             turn_overrides=self.overrides,
             expected_config_hash=self.config_hash,
-            judge_retry=None if judge_prompt_id is None else held_judge_retry(),
+            judge_retry=held_judge_retry() if grades else None,
+            support_prompt_id=support_prompt_id,
             checkpoint=lambda: self.activity.append("checkpoint"),
             started=datetime(2097, 4, 3, tzinfo=UTC),
         )
@@ -193,6 +199,7 @@ class ResearchQAHost(FakeHost):
         exemption: SupportExemption | None = None, support_level: SupportLevel | None = None,
         route: plan.PlanIntent | None = None, answer: str = ANSWER,
         parts: Sequence[events.ClosingPartPayload] = (),
+        sentences: Sequence[events.SentencePayload] = (), attributions: Mapping[str, str] | None = None,
         report: answer_gates.ReportCounts | None = EMPTY_REPORT,
         sections: Mapping[str, int] | None = None, displayed_hits: tuple[report_readings.DisplayedHit, ...] = (),
         draft_hit: report_readings.DisplayedHit | None = None,
@@ -250,10 +257,12 @@ class ResearchQAHost(FakeHost):
             answer = notice.NOTHING_SURVIVES_NOTICE
         elif end == "tripped":
             parts = ({"kind": "refusal", "text": "Fictitious refusal."}, *parts)
+        headings = {} if attributions is None else attributions
         frames = (
             *(passage_frame(
                 number, chunk_id, fused[chunk_id], PASSAGE,
                 doc_id=self.chunks[chunk_id][0] if chunk_id in self.chunks else PASSAGE_DOC_ID,
+                attribution=headings.get(chunk_id, ""),
             ) for number, chunk_id in enumerate(evidence, start=1)),
             events.phase("retrieve", retrieval, line="Fictitious retrieval status."),
             *generated,
@@ -261,7 +270,7 @@ class ResearchQAHost(FakeHost):
             *((events.phase("repair", 1, line="Fictitious repair status."),) if draft_hit is not None else ()),
             events.answer(
                 answer, end, {"total": TOTAL_MS},
-                family="fictitious-family" if end == "tripped" else None, parts=parts,
+                family="fictitious-family" if end == "tripped" else None, sentences=sentences, parts=parts,
             ),
         )
         reply = stream_envelope(frames, ELAPSED)
@@ -283,6 +292,30 @@ class ResearchQAHost(FakeHost):
             for gold in cast(list[dict[str, object]], case["gold"])
         )
         self.queue_turn(pool, () if end == "abstained" else pool, end=end, route=route, parts=parts)
+
+    def queue_claim_turn(self, case_index: int, *claims: str, attribution: str = ATTRIBUTION) -> str:
+        """Encode released claims citing the same held passage."""
+
+        chunk = self.add_chunk(_coordinate(case_index))
+        self.reporter_cites[self.chunks[chunk][0]] = (CITE,)
+        sentences: list[events.SentencePayload] = []
+        start = 0
+        for claim in claims:
+            end = start + len(claim)
+            sentences.append({
+                "start": start, "end": end, "kind": "source_claim", "shown": "sentence", "details": (),
+                "citations": [{
+                    "offset": end - 1, "passage": 1, "before": ", ", "text": f"{CITE} [1]",
+                    "form": "full", "bare_text": CITE, "unpinciteable_line": None,
+                }],
+                "quotations": [], "reason": None,
+            })
+            start = end + 1
+        self.queue_turn(
+            (chunk,), (chunk,), answer=" ".join(claims), sentences=sentences,
+            attributions={chunk: attribution}, report=replace(EMPTY_REPORT, full=len(claims)),
+        )
+        return chunk
 
     def queue_report_turn(self, case: Case) -> None:
         """Give a report-reading case a fictitious citation matching its expected facts."""
@@ -458,8 +491,11 @@ def _set(
 
 
 def _assert_no_text(test: unittest.TestCase, result: SliceResult, host: ResearchQAHost) -> None:
-    surfaces = (result.report, *host.progress, repr(result), *(repr(row.metrics) for row in result.results))
-    for sentinel in (QUESTION, PASSAGE, ANSWER, DIAGNOSTIC, REFERENCE, SIGNED_ANSWER, REASON, CITE, BAD_CITE):
+    surfaces = (
+        result.report, *host.progress, repr(result),
+        *(repr(row.metrics) for row in result.results), *(repr(row.support) for row in result.results),
+    )
+    for sentinel in (QUESTION, PASSAGE, ANSWER, ATTRIBUTION, DIAGNOSTIC, REFERENCE, SIGNED_ANSWER, REASON, CITE, BAD_CITE):
         for rendered in surfaces:
             test.assertNotIn(sentinel, rendered)
 
@@ -794,6 +830,7 @@ class Retrieval(unittest.TestCase):
             "omission abstained 0: counted gold 0, absent from pool 0, within depth 0, "
             "beyond depth 0, under the floor 0, ids none",
             "omission out-of-corpus scope: none",
+            *span_grounding.report_lines(()),
             "failed turns: none",
             "unresolved pools: none",
             "dropped gold 0 (absent 0, changed 0)",
@@ -1051,6 +1088,7 @@ class Retrieval(unittest.TestCase):
                     self.assertIsNone(row.provenance_ref)
                 self.assertIn(f"\n{code}: ", result.report)
                 self.assertIn("\nFix: ", result.report)
+                self.assertIn("span grounding: not yet measurable", result.report.splitlines())
                 self.assertTrue(result.report.endswith(f"{RETRIEVAL}: fail\n"))
         self.assertEqual((host.requests, host.reads, host.activity), ([], [], []))
 
@@ -1218,6 +1256,73 @@ class Synthesis(unittest.TestCase):
     def run_slice(self, loaded: LoadedSet, context: RunContext) -> SliceResult:
         return SLICE_RUNNERS[SYNTHESIS].runner(loaded, SYNTHESIS, context)
 
+    def test_support_grades_follow_the_keep_sink_and_include_cases_without_references(self) -> None:
+        scored, no_reference, unsigned = _synthesis_case(1), _case(2, category="synthesis"), _synthesis_case(3)
+        unsigned_id = cast(str, unsigned["id"])
+        loaded = _set(scored, no_reference, unsigned, unsigned=frozenset({unsigned_id}), slice_name=SYNTHESIS)
+        host = ResearchQAHost()
+        first, second, third = (f"{ANSWER} {label}." for label in ("first", "second", "third"))
+        scored_chunk = host.queue_claim_turn(1, first, second)
+        no_reference_chunk = host.queue_claim_turn(2, third)
+        host.queue_claim_turn(3, f"{ANSWER} unsigned.")
+        host.queue_grade(engine_output(valid_content(reason=REASON)))
+        host.queue_grade("", returncode=7)
+        host.queue_grade(engine_output(json.dumps({"support": "supported"}), elapsed=1.25))
+        host.queue_grade(engine_output(json.dumps({"support": "unsupported"}), elapsed=1.75))
+        kept: list[KeptTurn] = []
+
+        def keep(turn: KeptTurn) -> None:
+            host.activity.append("keep")
+            kept.append(turn)
+
+        spec = SLICE_RUNNERS[SYNTHESIS]
+        context = host.context(judge_prompt_id=spec.judge_prompt, support_prompt_id=spec.support_prompt)
+        result = self.run_slice(loaded, replace(context, unsigned=True, keep=keep))
+
+        self.assertTrue(result.verdict, result.report)
+        scored_row, no_reference_row, unsigned_row = result.results
+        self.assertEqual([turn.case_id for turn in kept], [scored_row.case_id])
+        self.assertEqual(host.activity[:13], [
+            "checkpoint", "mint", "turn", "checkpoint", "grade", "keep", "checkpoint", "grade",
+            "checkpoint", "grade", "checkpoint", "passages", "turn row",
+        ])
+        self.assertIsNotNone(scored_row.judge)
+        self.assertIsNone(no_reference_row.judge)
+        self.assertIsNone(unsigned_row.judge)
+        self.assertIsNone(unsigned_row.support)
+        self.assertTrue(unsigned_row.metrics["unsigned"])
+        self.assertEqual(span_grounding.read_document(scored_row.support), span_grounding.Reading((
+            span_grounding.ClaimOutcome(1, (1,), (scored_chunk,), "request-failed"),
+            span_grounding.ClaimOutcome(2, (1,), (scored_chunk,), "supported"),
+        ), unread=0, citation_only=0))
+        self.assertEqual(span_grounding.read_document(no_reference_row.support), span_grounding.Reading((
+            span_grounding.ClaimOutcome(1, (1,), (no_reference_chunk,), "unsupported"),
+        ), unread=0, citation_only=0))
+        self.assertFalse(host.judge_responses)
+        reference_request, *support_requests = host.judge_requests
+        assert spec.judge_prompt is not None and spec.support_prompt is not None
+        reference_prompt = judge.PROMPT_REGISTRY[spec.judge_prompt]
+        support_prompt = judge.PROMPT_REGISTRY[spec.support_prompt]
+        self.assertEqual(cast(list[dict[str, str]], reference_request["messages"])[0]["content"], reference_prompt.system)
+        for request, text in zip(support_requests, (first, second, third), strict=True):
+            self.assertEqual(request["model"], context.served_model_name)
+            self.assertEqual(request["messages"], [
+                {"role": "system", "content": support_prompt.system},
+                {"role": "user", "content": support_prompt.user_template.format(
+                    claim=text, passages=f"1. {ATTRIBUTION}\n{PASSAGE}",
+                )},
+            ])
+        self.assertEqual([line for line in host.progress if line.startswith("span grounding ")], [
+            f"span grounding {scored_row.case_id} claim 1: request-failed, seconds unknown",
+            f"span grounding {scored_row.case_id} claim 2: supported, seconds 1.25",
+            f"span grounding {no_reference_row.case_id} claim 1: unsupported, seconds 1.75",
+        ])
+        lines = result.report.splitlines()
+        self.assertEqual(lines[lines.index("omission out-of-corpus scope: none") + 1], "span grounding: 1/2 supported (0.500000)")
+        self.assertIn("span grounding failed gradings: request-failed 1", lines)
+        self.assertIn(f"span grounding unsupported claims: {no_reference_row.case_id}#1", lines)
+        _assert_no_text(self, result, host)
+
     def test_keep_receives_each_grading_once_and_preserves_the_slice_result(self) -> None:
         scored, failed = _synthesis_case(1), _synthesis_case(2)
         ungraded = _case(3, category="synthesis")
@@ -1338,6 +1443,7 @@ class Synthesis(unittest.TestCase):
             "omission abstained 0: counted gold 0, absent from pool 0, within depth 0, "
             "beyond depth 0, under the floor 0, ids none",
             "omission out-of-corpus scope: none",
+            *span_grounding.report_lines(()),
             "failed turns: none",
             "unresolved pools: none",
             "dropped gold 0 (absent 0, changed 0)",
@@ -1504,7 +1610,9 @@ class Synthesis(unittest.TestCase):
         host.queue_turn((), exemption="existence", route="existence")
         host.queue_turn((), end="abstained")
 
-        result = self.run_slice(_set(*cases, slice_name=SYNTHESIS), host.context(judge_prompt_id=PROMPT.id))
+        result = self.run_slice(_set(*cases, slice_name=SYNTHESIS), host.context(
+            judge_prompt_id=PROMPT.id, support_prompt_id=SLICE_RUNNERS[SYNTHESIS].support_prompt,
+        ))
 
         self.assertTrue(result.verdict, result.report)
         exempt, abstained = result.results
@@ -1514,6 +1622,7 @@ class Synthesis(unittest.TestCase):
         self.assertNotIn("exemption", abstained.metrics)
         self.assertEqual(exempt.metrics, {**abstained.metrics, "exemption": "existence"})
         self.assertIsNone(exempt.judge)
+        self.assertEqual((exempt.support, abstained.support), (None, None))
         self.assertEqual(host.judge_requests, [])
         self.assertIn("answer ends: complete 0, truncated 0, tripped 0, abstained 2, unverified 0", result.report.splitlines())
         self.assertIn("ungraded 2: truncated 0, tripped 0, abstained 2, unverified 0, problem 0, no-reference 0", result.report.splitlines())
@@ -1522,13 +1631,16 @@ class Synthesis(unittest.TestCase):
     def test_turn_problems_skip_grading_and_a_record_refusal_keeps_an_earlier_grade(self) -> None:
         host = ResearchQAHost()
         cases = tuple(_synthesis_case(index) for index in (1, 2, 3))
-        host.queue_gold_turn(cases[0])
+        chunk = host.queue_claim_turn(1, f"{ANSWER} before the record refusal.")
         host.queue_failure(State.GENERATOR_UNAVAILABLE)
         host.queue_turn((), end="abstained", config_hash=sha256(b"Fictitious different config").hexdigest())
         content = valid_content(reason=REASON)
         host.queue_grade(engine_output(content))
+        host.queue_grade(engine_output(json.dumps({"support": "unsupported"})))
         host.refused_read = "chunks"
-        result = self.run_slice(_set(*cases, slice_name=SYNTHESIS), host.context(judge_prompt_id=PROMPT.id))
+        result = self.run_slice(_set(*cases, slice_name=SYNTHESIS), host.context(
+            judge_prompt_id=PROMPT.id, support_prompt_id=SLICE_RUNNERS[SYNTHESIS].support_prompt,
+        ))
         self.assertFalse(result.verdict)
         graded, failed, differed = result.results
         self.assertEqual(graded.metrics, {"omission": None, "problem": "record-unreachable"})
@@ -1536,7 +1648,13 @@ class Synthesis(unittest.TestCase):
         self.assertEqual((failed.metrics["problem"], differed.metrics["problem"]), ("turn-failed", "config-differs"))
         self.assertIsNone(failed.judge)
         self.assertIsNone(differed.judge)
-        self.assertEqual(len(host.judge_requests), 1)
+        self.assertEqual(span_grounding.read_document(graded.support), span_grounding.Reading((
+            span_grounding.ClaimOutcome(1, (1,), (chunk,), "unsupported"),
+        ), unread=0, citation_only=0))
+        self.assertEqual((failed.support, differed.support), (None, None))
+        self.assertEqual(len(host.judge_requests), 2)
+        self.assertIn("span grounding: not yet measurable", result.report.splitlines())
+        self.assertIn("span grounding unsupported claims: none", result.report.splitlines())
         self.assertIn("graded 1: grade 0 0, grade 1 0, grade 2 0, grade 3 1", result.report.splitlines())
         self.assertIn("ungraded 2: truncated 0, tripped 0, abstained 0, unverified 0, problem 2, no-reference 0", result.report.splitlines())
         _assert_no_text(self, result, host)
@@ -1696,10 +1814,121 @@ class Lookup(unittest.TestCase):
 
 
 class Unanswerable(unittest.TestCase):
-    """Unanswerable gates on the retrieval reply's support level, every counted case."""
+    """Unanswerable gates on support levels outside its reported templates."""
 
     def run_slice(self, loaded: LoadedSet, context: RunContext) -> SliceResult:
         return SLICE_RUNNERS[UNANSWERABLE].runner(loaded, UNANSWERABLE, context)
+
+    def test_reported_templates_are_registered(self) -> None:
+        self.assertEqual(research_qa_slice.REPORTED_TEMPLATES, frozenset({"unanswerable@2"}))
+        self.assertLessEqual(research_qa_slice.REPORTED_TEMPLATES, synthetic.TEMPLATES.keys())
+
+    def test_reported_levels_pass_and_only_gated_cases_count(self) -> None:
+        gated = {**_case(1, category="unanswerable"), "template": "unanswerable@1"}
+        answered = {**_case(2, category="unanswerable"), "template": "unanswerable@2"}
+        abstained = {**_case(3, category="unanswerable"), "template": "unanswerable@2"}
+        host = ResearchQAHost()
+        host.queue_gold_turn(gated, end="abstained")
+        chunk = host.add_chunk(_coordinate(2))
+        host.queue_turn((chunk,), (chunk,), support_level="ok")
+        host.queue_gold_turn(abstained, end="abstained")
+
+        result = self.run_slice(_set(gated, answered, abstained, slice_name=UNANSWERABLE), host.context())
+
+        self.assertTrue(result.verdict, result.report)
+        self.assertEqual(result.gated_cases, 1)
+        self.assertEqual([
+            (row.case_id, row.verdict, row.metrics["support_level"], row.metrics.get("reported"))
+            for row in result.results
+        ], [
+            (gated["id"], "pass", "none", None),
+            (answered["id"], "pass", "ok", True),
+            (abstained["id"], "pass", "none", True),
+        ])
+        lines = result.report.splitlines()
+        answer_ends = lines.index("answer ends: complete 1, truncated 0, tripped 0, abstained 2, unverified 0")
+        self.assertEqual(lines[answer_ends + 1:answer_ends + 5], [
+            "support level none: 1/1", "answered: none",
+            "reported support level none: 1/2 (never gated)", f"reported answered: {answered['id']}=ok",
+        ])
+        _assert_no_text(self, result, host)
+
+    def test_reported_turn_problem_fails_even_with_a_passing_gated_case(self) -> None:
+        gated = {**_case(1, category="unanswerable"), "template": "unanswerable@1"}
+        reported = {**_case(2, category="unanswerable"), "template": "unanswerable@2"}
+        host = ResearchQAHost()
+        host.queue_gold_turn(gated, end="abstained")
+        host.queue_failure(State.GENERATOR_UNAVAILABLE)
+
+        result = self.run_slice(_set(gated, reported, slice_name=UNANSWERABLE), host.context())
+
+        self.assertFalse(result.verdict, result.report)
+        self.assertEqual(result.gated_cases, 1)
+        passing, failed = result.results
+        self.assertEqual(passing.verdict, "pass")
+        self.assertEqual((failed.case_id, failed.verdict), (reported["id"], "fail"))
+        self.assertEqual(failed.metrics["problem"], "turn-failed")
+        self.assertIs(failed.metrics["reported"], True)
+        self.assertIsNone(failed.metrics["support_level"])
+        self.assertIn(f"failed turns: {failed.case_id}=turn-failed", result.report.splitlines())
+        self.assertIn("reported support level none: 0/1 (never gated)", result.report.splitlines())
+        _assert_no_text(self, result, host)
+
+    def test_a_stopped_run_keeps_each_rows_template_classification(self) -> None:
+        gated = {**_case(1, category="unanswerable"), "template": "unanswerable@1"}
+        reported = {**_case(2, category="unanswerable"), "template": "unanswerable@2"}
+        host = ResearchQAHost()
+
+        result = self.run_slice(
+            _set(gated, reported, slice_name=UNANSWERABLE), replace(host.context(), generation=None),
+        )
+
+        self.assertFalse(result.verdict, result.report)
+        self.assertEqual(host.turn_questions(), [])
+        self.assertEqual([
+            (row.case_id, row.verdict, row.metrics["problem"], row.metrics["support_level"], row.metrics.get("reported"))
+            for row in result.results
+        ], [
+            (gated["id"], "fail", "generation-unresolved", None, None),
+            (reported["id"], "fail", "generation-unresolved", None, True),
+        ])
+        _assert_no_text(self, result, host)
+
+    def test_reported_only_run_fails_as_unproven(self) -> None:
+        case = {**_case(1, category="unanswerable"), "template": "unanswerable@2"}
+        host = ResearchQAHost()
+        host.queue_gold_turn(case, end="abstained")
+
+        result = self.run_slice(_set(case, slice_name=UNANSWERABLE), host.context())
+
+        self.assertFalse(result.verdict, result.report)
+        self.assertEqual(result.gated_cases, 0)
+        row, = result.results
+        self.assertEqual((row.case_id, row.verdict), (case["id"], "pass"))
+        self.assertIs(row.metrics["reported"], True)
+        self.assertIn("support level none: 0/0", result.report.splitlines())
+        self.assertIn("reported support level none: 1/1 (never gated)", result.report.splitlines())
+        _assert_no_text(self, result, host)
+
+    def test_reported_answer_still_exercises_the_answer_gates(self) -> None:
+        gated = {**_case(1, category="unanswerable"), "template": "unanswerable@1"}
+        reported = {**_case(2, category="unanswerable"), "template": "unanswerable@2"}
+        host = ResearchQAHost()
+        host.queue_gold_turn(gated, end="abstained")
+        chunk = host.add_chunk(_coordinate(2))
+        host.reporter_cites[host.chunks[chunk][0]] = (CITE,)
+        host.queue_turn((chunk,), (chunk,), answer=f"{ANSWER}, {BAD_CITE} [1].", report=replace(EMPTY_REPORT, full=1))
+
+        result = self.run_slice(_set(gated, reported, slice_name=UNANSWERABLE), host.context())
+
+        self.assertFalse(result.verdict, result.report)
+        self.assertEqual(result.gated_cases, 1)
+        passing, answered = result.results
+        self.assertEqual((passing.verdict, answered.verdict), ("pass", "pass"))
+        self.assertIs(answered.metrics["reported"], True)
+        self.assertEqual(answered.metrics["support_level"], "ok")
+        self.assertIn(f"citation precision failed: {answered.case_id}=cite-not-of-record", result.report.splitlines())
+        _assert_no_text(self, result, host)
 
     def test_none_passes_with_held_or_dropped_gold_and_keeps_the_exemption(self) -> None:
         cases = tuple(_case(index, category="unanswerable") for index in (1, 2, 3))
@@ -1732,7 +1961,9 @@ class Unanswerable(unittest.TestCase):
         _assert_no_text(self, result, host)
 
     def test_thin_and_ok_each_fail_the_slice_and_are_reported_by_id(self) -> None:
-        passing, failing = (_case(index, category="unanswerable") for index in (1, 2))
+        passing, failing = (
+            {**_case(index, category="unanswerable"), "template": "unanswerable@1"} for index in (1, 2)
+        )
         loaded = _set(passing, failing, slice_name=UNANSWERABLE)
         answered_levels: tuple[SupportLevel, ...] = ("thin", "ok")
         for level in answered_levels:
@@ -1834,7 +2065,8 @@ class Existence(unittest.TestCase):
         unrelated = host.add_chunk(_coordinate(6))
         host.queue_turn((unrelated,), (unrelated,))
 
-        result = self.run_slice(_set(*cases, slice_name=EXISTENCE), host)
+        spec = SLICE_RUNNERS[EXISTENCE]
+        result = spec.runner(_set(*cases, slice_name=EXISTENCE), EXISTENCE, host.context(support_prompt_id=spec.support_prompt))
 
         self.assertTrue(result.verdict, result.report)
         self.assertEqual(result.gated_cases, 2)
@@ -1848,6 +2080,8 @@ class Existence(unittest.TestCase):
         self.assert_facts(lookup, route="lookup", scope_line=None, found=True, empty_result=False)
         self.assert_facts(unrouted, route=None, scope_line=None, found=None, empty_result=False)
         self.assertEqual(empty.metrics["end"], "complete")
+        self.assertEqual(span_grounding.read_document(empty.support), span_grounding.Reading((), unread=0, citation_only=0))
+        self.assertIsNone(truncated.support)
         self.assertEqual(truncated.metrics["met_in_evidence"], truncated.metrics["held_gold_passages"])
         self.assertEqual(host.judge_requests, [])
         lines = result.report.splitlines()
@@ -1939,6 +2173,39 @@ def _reported_case(index: int, *, category: str) -> Case:
 
 class PremiseCorrection(unittest.TestCase):
     """Premise gradings are reported alongside the deterministic answer gates."""
+
+    def test_counted_poisoned_premise_cases_need_no_signoff_for_support_grading(self) -> None:
+        category = POISONED_PREMISE.removeprefix("research-qa-")
+        cases = tuple(_reported_case(index, category=category) for index in (1, 2))
+        loaded = _set(*cases, slice_name=POISONED_PREMISE)
+        self.assertEqual(select_cases(loaded, POISONED_PREMISE).counted, tuple(case["id"] for case in cases))
+        self.assertEqual(loaded.signoffs, ())
+        host = ResearchQAHost()
+        present = host.queue_claim_turn(1, f"{ANSWER} with a heading.")
+        missing = host.queue_claim_turn(2, f"{ANSWER} with an old passage event.", attribution="")
+        reference_reply = engine_output(premise_correction_content(premise="corrected", reason=REASON))
+        host.queue_grade(reference_reply)
+        host.queue_grade(engine_output(json.dumps({"support": "supported"})))
+        host.queue_grade(reference_reply)
+        spec = SLICE_RUNNERS[POISONED_PREMISE]
+
+        result = spec.runner(loaded, POISONED_PREMISE, host.context(
+            judge_prompt_id=spec.judge_prompt, support_prompt_id=spec.support_prompt,
+        ))
+
+        self.assertTrue(result.verdict, result.report)
+        headed, unheaded = result.results
+        self.assertEqual(len(host.judge_requests), 3)
+        self.assertEqual(span_grounding.read_document(headed.support), span_grounding.Reading((
+            span_grounding.ClaimOutcome(1, (1,), (present,), "supported"),
+        ), unread=0, citation_only=0))
+        self.assertEqual(span_grounding.read_document(unheaded.support), span_grounding.Reading((
+            span_grounding.ClaimOutcome(1, (1,), (missing,), "attribution-missing"),
+        ), unread=0, citation_only=0))
+        self.assertIn(f"span grounding {unheaded.case_id} claim 1: attribution-missing, seconds unknown", host.progress)
+        self.assertIn("span grounding: 1/1 supported (1.000000)", result.report.splitlines())
+        self.assertIn("attribution-missing 1", result.report)
+        _assert_no_text(self, result, host)
 
     def test_each_premise_verdict_is_reported_and_answered_turns_pass(self) -> None:
         prompt = PREMISE_CORRECTION_PROMPT
@@ -2208,13 +2475,19 @@ class CaseSelection(unittest.TestCase):
                 )
                 self.assertTrue(result.report.startswith(f"{slice_name}: tuning run, {len(tuning_ids)} counted,"))
                 if slice_name == UNANSWERABLE:
-                    self.assertEqual(result.gated_cases, len(tuning_ids))
+                    reported = sum(
+                        eval_set.cases_by_id[case_id].get("template") in research_qa_slice.REPORTED_TEMPLATES
+                        for case_id in tuning_ids
+                    )
+                    gated = len(tuning_ids) - reported
+                    self.assertEqual(result.gated_cases, gated)
                     lines = result.report.splitlines()
                     answer_ends = lines.index(
                         f"answer ends: complete 0, truncated 0, tripped 0, abstained {len(tuning_ids)}, unverified 0"
                     )
-                    self.assertEqual(lines[answer_ends + 1:answer_ends + 3], [
-                        f"support level none: {len(tuning_ids)}/{len(tuning_ids)}", "answered: none",
+                    self.assertEqual(lines[answer_ends + 1:answer_ends + 5], [
+                        f"support level none: {gated}/{gated}", "answered: none",
+                        f"reported support level none: {reported}/{reported} (never gated)", "reported answered: none",
                     ])
                 elif slice_name == EXISTENCE:
                     self.assertEqual(result.gated_cases, len(tuning_ids))
@@ -2492,11 +2765,14 @@ class ReportReadings(unittest.TestCase):
 
 class ExistingReports(unittest.TestCase):
     def test_the_six_existing_slices_keep_their_full_report(self) -> None:
-        """One planted turn per slice keeps the report shape of the previous definition."""
+        """One planted turn per slice checks its full report."""
 
         category_lines = {
             LOOKUP: ("cited opinion first: 1/1", "another opinion first: none", "no final set: none"),
-            UNANSWERABLE: ("support level none: 1/1", "answered: none"),
+            UNANSWERABLE: (
+                "support level none: 1/1", "answered: none",
+                "reported support level none: 0/0 (never gated)", "reported answered: none",
+            ),
             **dict.fromkeys(REPORTED_SLICES, (f"premise correction {PREMISE_CORRECTION_PROMPT.id}: corrected 1/1 graded",)),
         }
         grading_lines = {
@@ -2545,7 +2821,7 @@ class ExistingReports(unittest.TestCase):
                 self.assertEqual(result.report, "\n".join((
                     f"{name}: 1 counted, 1 tuning, no held-out list, 0 unsigned excluded, "
                     "0 signed, 0 disputed excluded, "
-                    f"definition research-qa@6, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
+                    f"definition research-qa@7, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
                     f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped",
                     "recall@10 1/1",
                     "recall@50 1/1",
@@ -2558,6 +2834,7 @@ class ExistingReports(unittest.TestCase):
                     f"omission abstained {int(abstained)}: counted gold {int(abstained)}, absent from pool 0, "
                     f"within depth {int(abstained)}, beyond depth 0, under the floor 0, ids {outside_evidence}",
                     "omission out-of-corpus scope: none",
+                    *span_grounding.report_lines(()),
                     "failed turns: none",
                     "unresolved pools: none",
                     "dropped gold 0 (absent 0, changed 0)",

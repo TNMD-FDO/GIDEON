@@ -12,12 +12,14 @@ from gideon.evaluation import (
     general_smoke_slice,
     golddrop_slice,
     guardrails_slice,
+    judge,
     judge_slice,
     judgments_slice,
     rankmetrics2,
     research_qa_slice,
     segmenter_slice,
     smoke_slice,
+    span_grounding,
 )
 from gideon.evaluation.decision import DecisionMetric
 from gideon.evaluation.evalset import TIER_2_CATEGORY, LoadedSet
@@ -68,6 +70,7 @@ class SliceSpec:
     case themselves. Each composite has one owner per category among its parts.
     ``turn_calls`` bounds the engine calls this runner drives over a slice's
     counted cases when a composite routes to it, excluding the judge's readings.
+    ``support_prompt`` names the registered judge prompt for span grounding.
     ``judgments`` names the stores surface for the manifest its definition reads.
     ``accepts_assessments`` is whether ``eval run`` admits ``--assessed``, the
     model assessor's grades file, for the slice. ``accepts_ranked`` admits
@@ -114,8 +117,11 @@ class SliceSpec:
     required_overrides: Mapping[str, JSONValue] = field(default_factory=dict)
     regression_fails_gate: bool = True
     research_reference: bool = False
+    support_prompt: str | None = None
 
     def __post_init__(self) -> None:
+        if self.support_prompt is not None and self.support_prompt not in judge.PROMPT_REGISTRY:
+            raise ValueError("a slice's support prompt must be a registered judge prompt")
         if self.research_reference:
             if CallSurface.RESEARCH not in self.surfaces:
                 raise ValueError("a slice with a Research reference must name the Research surface")
@@ -282,6 +288,7 @@ _RESEARCH_QA_RETRIEVAL: Final[SliceSpec] = SliceSpec(
     surfaces=frozenset({CallSurface.ENGINE, CallSurface.RESEARCH, CallSurface.STORES}),
     repeats=1,
     judge_prompt=None,
+    support_prompt=span_grounding.PROMPT_ID,
     compares_reference=True,
     research_reference=True,
     regression_fails_gate=False,
@@ -354,9 +361,12 @@ _RESEARCH_QA_UNANSWERABLE: Final[SliceSpec] = _with_answer_gates(replace(
     regression_fails_gate=True,
     accepts_thinking_budget=False,
     turn_calls=research_qa_slice.turn_calls,
-    gate_pass="every counted case's turn found no support",
-    gate_fail="a turn failed or a case was answered",
-    gate_fix="Review the answered case ids in the report and check each case's recorded stated scope.",
+    gate_pass="every gated case's turn found no support",
+    gate_fail="a turn failed, a gated case was answered, or no case was gated",
+    gate_fix=(
+        "Review the answered gated case ids in the report and check each case's recorded stated scope. "
+        "The reported lines are outside the support-level gate."
+    ),
 ))
 _SECTION_ATTRIBUTION_CATEGORY: Final = ("research-qa", "section-attribution")
 _RESEARCH_QA_SECTION_ATTRIBUTION: Final[SliceSpec] = _with_answer_gates(replace(

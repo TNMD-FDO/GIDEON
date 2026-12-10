@@ -4,7 +4,7 @@ import json
 import re
 import subprocess
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from types import MappingProxyType
 from typing import Final, TypeGuard
@@ -97,7 +97,7 @@ class KeptTurn:
 
 @dataclass(frozen=True, slots=True)
 class CaptureResult:
-    """Counts, committed ratings, and any refusal from a capture."""
+    """Capture counts, read completeness, and the coordinates used by retention."""
 
     read: int = 0
     new: int = 0
@@ -105,8 +105,23 @@ class CaptureResult:
     unchanged: int = 0
     stale: int = 0
     unreadable: int = 0
+    uncopied: int = 0
     confirmed: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}), repr=False)
+    uncopied_ids: frozenset[str] = field(default_factory=frozenset, repr=False)
+    seen: frozenset[str] = field(default_factory=frozenset, repr=False)
+    unrated: frozenset[str] = field(default_factory=frozenset, repr=False)
+    complete: bool = field(default=False, repr=False)
+    swept_chats: frozenset[str] = field(default_factory=frozenset, repr=False)
     problem: Problem | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Rating:
+    """A readable rating with an optional turn and its absent chat, if any."""
+
+    updated_at: int
+    absent_chat_id: str | None
+    turn: KeptTurn | None
 
 
 def _json_object(line: str) -> Mapping[str, object] | None:
@@ -129,30 +144,38 @@ def _valid_text(value: object) -> TypeGuard[str | None]:
     return value is None or (isinstance(value, str) and _UNSAFE_TEXT.search(value) is None)
 
 
-def _decode_turn(line: str) -> KeptTurn | None:
-    row = _json_object(line)
-    if row is None or owuifeedbackshapes.UNREADABLE_KEY in row:
-        return None
-    rating_id = _id(row.get(owuifeedbackshapes.ID_KEY))
-    model_id = row.get(owuifeedbackshapes.MODEL_ID_KEY)
-    thumb = owuifeedbackshapes.decode_rating(row.get(owuifeedbackshapes.RATING_KEY))
-    created_at = row.get(owuifeedbackshapes.CREATED_AT_KEY)
-    updated_at = row.get(owuifeedbackshapes.UPDATED_AT_KEY)
-    question = row.get(owuifeedbackshapes.QUESTION_KEY)
-    answer = row.get(owuifeedbackshapes.ANSWER_KEY)
+def _decode_rating(row: Mapping[str, object], rating_id: str) -> _Rating | None:
     if (
-        rating_id is None
-        or model_id != owui.LEGAL_PIPE_ID
-        or thumb is None
-        or not _is_epoch_second(created_at)
-        or not _is_epoch_second(updated_at)
-        or not _valid_text(question)
-        or not _valid_text(answer)
+        owuifeedbackshapes.UNREADABLE_KEY in row
+        or row.get(owuifeedbackshapes.MODEL_ID_KEY) != owui.LEGAL_PIPE_ID
     ):
         return None
-    return KeptTurn(
+    updated_at = row.get(owuifeedbackshapes.UPDATED_AT_KEY)
+    raw_chat_id = row.get(owuifeedbackshapes.CHAT_ID_KEY)
+    chat_id = _id(raw_chat_id)
+    chat_present = row.get(owuifeedbackshapes.CHAT_PRESENT_KEY)
+    if (
+        not _is_epoch_second(updated_at)
+        or owuifeedbackshapes.CHAT_PRESENT_KEY not in row
+        or (chat_present is not None and not isinstance(chat_present, bool))
+        or (raw_chat_id is None) != (chat_present is None)
+        or (chat_present is False and chat_id is None)
+    ):
+        return None
+
+    absent_chat_id = chat_id if chat_present is False else None
+    thumb = owuifeedbackshapes.decode_rating(row.get(owuifeedbackshapes.RATING_KEY))
+    if thumb is None:
+        return _Rating(updated_at, absent_chat_id, None)
+
+    created_at = row.get(owuifeedbackshapes.CREATED_AT_KEY)
+    question = row.get(owuifeedbackshapes.QUESTION_KEY)
+    answer = row.get(owuifeedbackshapes.ANSWER_KEY)
+    if not _is_epoch_second(created_at) or not _valid_text(question) or not _valid_text(answer):
+        return None
+    turn = KeptTurn(
         rating_id=rating_id,
-        chat_id=_id(row.get(owuifeedbackshapes.CHAT_ID_KEY)),
+        chat_id=chat_id,
         message_id=_id(row.get(owuifeedbackshapes.MESSAGE_ID_KEY)),
         model_id=owui.LEGAL_PIPE_ID,
         thumb=thumb,
@@ -162,19 +185,28 @@ def _decode_turn(line: str) -> KeptTurn | None:
         created_at=created_at,
         updated_at=updated_at,
     )
+    return _Rating(updated_at, absent_chat_id, turn)
 
 
-def _decode_turns(rows: Sequence[str]) -> list[KeptTurn]:
-    turns: dict[str, KeptTurn] = {}
+def _decode_ratings(rows: Sequence[str]) -> tuple[dict[str, _Rating], frozenset[str], bool]:
+    ratings: dict[str, _Rating] = {}
+    seen: set[str] = set()
+    complete = True
     for line in rows:
-        turn = _decode_turn(line)
-        if turn is None:
+        row = _json_object(line)
+        rating_id = _id(row.get(owuifeedbackshapes.ID_KEY)) if row is not None else None
+        if row is None or rating_id is None:
+            complete = False
             continue
-        previous = turns.get(turn.rating_id)
+        seen.add(rating_id)
+        rating = _decode_rating(row, rating_id)
+        if rating is None:
+            continue
+        previous = ratings.get(rating_id)
         # A batch can update each id only once. The last line wins a timestamp tie.
-        if previous is None or turn.updated_at >= previous.updated_at:
-            turns[turn.rating_id] = turn
-    return list(turns.values())
+        if previous is None or rating.updated_at >= previous.updated_at:
+            ratings[rating_id] = rating
+    return ratings, frozenset(seen), complete
 
 
 def psql_argv(rendered_dir: PathLike, role: str, database: str, *flags: str) -> list[str]:
@@ -212,8 +244,14 @@ def _write_outcomes(stdout: str, expected: Mapping[str, int]) -> dict[str, str] 
     return outcomes if outcomes.keys() == expected.keys() else None
 
 
-def capture(host: Host, rendered_dir: PathLike) -> CaptureResult:
-    """Read the frontend's Legal ratings and confirm each successful batch."""
+def capture(
+    host: Host,
+    rendered_dir: PathLike,
+    *,
+    boundary: int,
+    read_swept_chats: Callable[[frozenset[str]], frozenset[str] | Problem],
+) -> CaptureResult:
+    """Copy Legal ratings within the interval and confirm settled ratings."""
 
     fix = f"Run {stack.logs_fix(rendered_dir, POSTGRES_SERVICE)}, then retry."
     read_argv = psql_argv(rendered_dir, SUPERUSER, FRONTEND_DATABASE)
@@ -231,22 +269,53 @@ def capture(host: Host, rendered_dir: PathLike) -> CaptureResult:
     if not _is_epoch_second(read_second):
         return CaptureResult(problem=Problem("kept turn read returned no valid database clock", fix))
     confirm_before = read_second - CONFIRMATION_MARGIN_SECONDS
-    turns = _decode_turns(rows)
+    ratings, seen, complete = _decode_ratings(rows)
+    unrated = frozenset(rating_id for rating_id, rating in ratings.items() if rating.turn is None)
+    absent_chats = frozenset(
+        rating.absent_chat_id for rating in ratings.values() if rating.absent_chat_id is not None
+    )
+    swept = read_swept_chats(absent_chats) if absent_chats else frozenset()
+    # A line with no rating id leaves the read partial, so no copy is judged by its
+    # rating that night; the run says so rather than reading as whole.
+    problem = None if complete else Problem("kept turn read returned a line with no rating id", fix)
+    if isinstance(swept, Problem):
+        problem = problem or swept
+        swept_chats: frozenset[str] = frozenset()
+    else:
+        swept_chats = absent_chats & swept
+
+    confirmed: dict[str, int] = {}
+    uncopied_ids: set[str] = set()
+    to_copy: list[KeptTurn] = []
+    for rating_id, rating in ratings.items():
+        absent_chat = rating.absent_chat_id
+        # Without the swept-chat answer, a rating whose chat is gone waits for the next night.
+        if absent_chat is not None and isinstance(swept, Problem):
+            continue
+        turn = rating.turn
+        if (
+            turn is None
+            or rating.updated_at < boundary
+            or (absent_chat is not None and absent_chat not in swept_chats)
+        ):
+            uncopied_ids.add(rating_id)
+            if rating.updated_at < confirm_before:
+                confirmed[rating_id] = rating.updated_at
+        else:
+            to_copy.append(turn)
 
     write_argv = psql_argv(rendered_dir, KEEPER_ROLE, KEEPER_DATABASE, "--single-transaction", "-F", "|")
-    confirmed: dict[str, int] = {}
     counts: Counter[str] = Counter()
-    problem: Problem | None = None
-    for start in range(0, len(turns), BATCH_SIZE):
-        batch = turns[start:start + BATCH_SIZE]
+    for start in range(0, len(to_copy), BATCH_SIZE):
+        batch = to_copy[start:start + BATCH_SIZE]
         written = run_psql(host, write_argv, _write_script(batch), "write", fix)
         if isinstance(written, Problem):
-            problem = written
+            problem = problem or written
             break
         stamps = {turn.rating_id: turn.updated_at for turn in batch}
         outcomes = _write_outcomes(written, stamps)
         if outcomes is None:
-            problem = Problem("kept turn write returned invalid batch outcomes", fix)
+            problem = problem or Problem("kept turn write returned invalid batch outcomes", fix)
             break
         for rating_id, outcome in outcomes.items():
             counts[outcome] += 1
@@ -256,6 +325,7 @@ def capture(host: Host, rendered_dir: PathLike) -> CaptureResult:
 
     return CaptureResult(
         read=len(rows), new=counts["new"], changed=counts["changed"], unchanged=counts["unchanged"],
-        stale=counts["stale"], unreadable=len(rows) - len(turns),
-        confirmed=MappingProxyType(confirmed), problem=problem,
+        stale=counts["stale"], unreadable=len(rows) - len(ratings), uncopied=len(uncopied_ids),
+        confirmed=MappingProxyType(confirmed), uncopied_ids=frozenset(uncopied_ids),
+        seen=seen, unrated=unrated, complete=complete, swept_chats=swept_chats, problem=problem,
     )

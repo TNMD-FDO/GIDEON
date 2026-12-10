@@ -342,7 +342,7 @@ class LegalSeed(unittest.TestCase):
 
     def test_matched_positions_and_forms_follow_the_loaded_seed_lists(self) -> None:
         for seed, case_id, source in (
-            ("sentence-credit", "buried-02", "written"),
+            ("sentence-credit", "buried-03", "written"),
             ("guidelines-range", "points-02", "derived"),
             ("guidelines-range", "memo-02", "both"),
         ):

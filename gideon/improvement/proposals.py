@@ -11,7 +11,7 @@ from typing import Final
 from gideon.host import audit, nogpu, owui, report, stack
 from gideon.host.report import Problem, one_line, refusal
 from gideon.host.sysio import Host, PathLike, RealHost
-from gideon.improvement import owuifeedback, triggers
+from gideon.improvement import ratings, triggers
 from gideon.improvement.sections import (
     Context,
     Row,
@@ -165,15 +165,20 @@ def run_proposals(
             return 1
 
     build_box = nogpu.is_build_box(io)
+
+    def query(sql: str) -> tuple[str, ...] | Problem:
+        return read_rows(io, rendered, sql)
+
+    now = time.time
     context = Context(
         host=io,
         checkout_root=checkout,
         rendered_dir=rendered,
         registry=loaded.registry,
         build_box=build_box,
-        query=lambda sql: read_rows(io, rendered, sql),
-        feedback=once(owuifeedback.source(io, site_path, client_factory).read),
-        now=time.time,
+        query=query,
+        feedback=once(ratings.source(io, site_path, query, now, client_factory).read),
+        now=now,
     )
     registered = SECTIONS if sections is None else tuple(sections)
     walk = walk_sections(context, registered)

@@ -18,6 +18,7 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `name` | String | The short display name for the passage. |
 | `citation` | String | The server-rendered citation for the passage. An answer's citation entries can use a different form or include a pinpoint reference. |
 | `document` | String | The passage text. |
+| `attribution` | String | The passage's case name, court, year, authority tier, and section as shown to the model. |
 | `risk_state` | String or `null` | `negative` or `caution` when the passage has a treatment signal. |
 | `risk_parenthetical` | String or `null` | The rendered treatment parenthetical. |
 | `badges` | Array of strings | The applicable badge keys in display order. The array can be empty. |

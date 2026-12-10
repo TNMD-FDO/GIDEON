@@ -1,9 +1,9 @@
 """Office-wide chat, upload, and feedback retention.
 
-Rated Legal turns are captured before the Open WebUI sweep. Selection
-finishes before deletion. Each owner's chats go before their uploads, with
-surviving chats and knowledge bases protecting shared files. Audit writes
-carry identifiers, counts, and outcome words.
+The site's kept-turn policy controls capture and exits. Exits run after
+selection and before frontend deletion. Each owner's chats go before their
+uploads, with surviving chats and knowledge bases protecting shared files.
+Audit writes carry identifiers, counts, and outcome words.
 """
 
 import re
@@ -20,6 +20,7 @@ from urllib.parse import quote
 from gideon.host import (
     audit,
     backuplock,
+    keptexits,
     keptturns,
     owui,
     owuifeedbackshapes,
@@ -74,6 +75,7 @@ class SweepReport:
     feedback_read: int = 0
     feedback_by_age: int = 0
     feedback_with_chat: int = 0
+    feedback_orphaned: int = 0
     feedback_held: int = 0
     feedback_gone: int = 0
     feedback_failed: int = 0
@@ -110,11 +112,11 @@ class _Feedback:
     expired: bool
 
 
-def cutoff(clock_now: float, value: str) -> int:
+def cutoff(clock_now: float, value: str, *, key: str = "retention.chats") -> int:
     """The epoch-second boundary for an office retention interval."""
 
     if value not in RETENTION_DAYS:
-        raise ValueError("retention.chats in the site file is invalid.")
+        raise ValueError(f"{key} in the site file is invalid.")
     return int(clock_now) - RETENTION_DAYS[value] * 24 * 60 * 60
 
 
@@ -218,14 +220,16 @@ class _Sweep:
 
     def __init__(
         self, client: owui.Client, io: Host, rendered_dir: PathLike, boundary: int,
-        *, run_id: str, capture: keptturns.CaptureResult, summary: SweepReport,
+        *, run_id: str, keeping: bool, capture: keptturns.CaptureResult, summary: SweepReport,
     ) -> None:
         self.client = client
         self.io = io
         self.rendered_dir = rendered_dir
         self.boundary = boundary
         self.run_id = run_id
+        self.keeping = keeping
         self.capture = capture
+        self.kept_ids: frozenset[str] | None = None
         self.summary = summary
         self.actor_user_id: str | None = None
         self.chats: dict[str, tuple[_ListedChat, ...]] = {}
@@ -347,6 +351,28 @@ class _Sweep:
         self.summary = replace(self.summary, audit_written=self.summary.audit_written + len(rows))
         return True
 
+    def exits(self, interval: str, boundary: int | None) -> keptexits.ExitsResult:
+        result = keptexits.run(
+            self.io, self.rendered_dir, self.client, boundary=boundary, capture=self.capture,
+            listed_chat_ids={chat.chat_id for chats in self.chats.values() for chat in chats},
+            chats_complete=self.chats_complete,
+        )
+        self.kept_ids = result.kept_ids
+        counts = {
+            "expired": result.expired,
+            "withdrawn": result.withdrawn,
+            "marked": result.marked,
+            "dropped": result.dropped,
+            "kept": result.kept,
+        }
+        _print_counted_stage("exits", result.problem, ", ".join(
+            f"{key}={'unknown' if count is None else count}" for key, count in counts.items()
+        ))
+        self.write((self.row("kept_turns_exits", detail={
+            **counts, "interval": interval, "outcome": "ok" if result.problem is None else "failed",
+        }),))
+        return result
+
     def apply(self, interval: str) -> None:
         if self.actor_user_id is None:
             self.fail("audit", "Retention audit writer has no administrator id.")
@@ -358,7 +384,8 @@ class _Sweep:
             for owner_id, chats in self.chats.items() for chat in chats if chat.expired
         }
         feedback_candidates = sum(
-            item.expired or item.chat_id in candidate_owners for item in self.feedback
+            item.expired or item.chat_id in candidate_owners or self._feedback_orphaned(item)
+            for item in self.feedback
         )
         # The insert, rather than the reachability probe, must succeed before
         # any delete. Applied rows follow each finished account's work.
@@ -382,7 +409,7 @@ class _Sweep:
             feedback_by_owner.setdefault(owner_id, []).append(item)
         for owner_id, feedback in feedback_by_owner.items():
             swept = self.sweep_chats(owner_id)
-            feedback_ids, age_rows = self.sweep_feedback(feedback, {chat.chat_id for chat in swept})
+            feedback_ids, feedback_rows = self.sweep_feedback(feedback, {chat.chat_id for chat in swept})
             swept = tuple(replace(chat, feedback=tuple(feedback_ids.get(chat.chat_id, ()))) for chat in swept)
             self.write(tuple(
                 self.row(
@@ -392,7 +419,7 @@ class _Sweep:
                         "feedback": list(chat.feedback),
                     },
                 ) for chat in swept
-            ) + age_rows)
+            ) + feedback_rows)
 
     def sweep_chats(self, owner_id: str) -> tuple[SweptChat, ...]:
         discovered = self.discover(self.chats.get(owner_id, ()))
@@ -500,9 +527,21 @@ class _Sweep:
             return "failed"
 
     def _feedback_unconfirmed(self, item: _Feedback) -> bool:
+        if not self.keeping or item.model_id != LEGAL_PIPE_ID:
+            return False
+        rating_id = item.feedback_id
         return (
-            item.model_id == LEGAL_PIPE_ID
-            and self.capture.confirmed.get(item.feedback_id) != item.updated_at
+            self.capture.confirmed.get(rating_id) != item.updated_at
+            or (
+                rating_id in self.capture.uncopied_ids
+                and (self.kept_ids is None or rating_id in self.kept_ids)
+            )
+        )
+
+    def _feedback_orphaned(self, item: _Feedback) -> bool:
+        return (
+            self.keeping and item.model_id == LEGAL_PIPE_ID
+            and item.chat_id in self.capture.swept_chats
         )
 
     def _feedback_delete_target(self, item: _Feedback) -> str | None:
@@ -511,7 +550,7 @@ class _Sweep:
             return None
 
         path = owuifeedbackshapes.delete_path(item.feedback_id)
-        if item.model_id != LEGAL_PIPE_ID:
+        if not self.keeping or item.model_id != LEGAL_PIPE_ID:
             return path
         try:
             response = self.client.request("GET", path)
@@ -534,10 +573,11 @@ class _Sweep:
         self, feedback: list[_Feedback], swept_ids: set[str]
     ) -> tuple[dict[str, list[str]], tuple[audit.AuditRow, ...]]:
         with_chat: dict[str, list[str]] = {}
-        age_rows: list[audit.AuditRow] = []
+        rows: list[audit.AuditRow] = []
         for item in feedback:
             linked = item.chat_id in swept_ids
-            if not linked and not item.expired:
+            orphaned = self._feedback_orphaned(item)
+            if not (linked or item.expired or orphaned):
                 continue
             path = self._feedback_delete_target(item)
             if path is None:
@@ -549,19 +589,22 @@ class _Sweep:
             except (owui.OwuiError, OSError):
                 self.fail("feedback", "Open WebUI did not confirm feedback deletion.")
                 continue
-            if linked and item.chat_id is not None:
+            if not orphaned and linked and item.chat_id is not None:
                 with_chat.setdefault(item.chat_id, []).append(item.feedback_id)
                 self.summary = replace(self.summary, feedback_with_chat=self.summary.feedback_with_chat + 1)
             else:
                 chat_id = item.chat_id
                 if chat_id is not None and _CHAT_ID_SHAPE.fullmatch(chat_id) is None:
                     chat_id = None
-                age_rows.append(self.row(
+                rows.append(self.row(
                     "feedback_swept", user_id=item.user_id,
                     detail={"feedback_id": item.feedback_id, "chat_id": chat_id},
                 ))
-                self.summary = replace(self.summary, feedback_by_age=self.summary.feedback_by_age + 1)
-        return with_chat, tuple(age_rows)
+                if orphaned:
+                    self.summary = replace(self.summary, feedback_orphaned=self.summary.feedback_orphaned + 1)
+                else:
+                    self.summary = replace(self.summary, feedback_by_age=self.summary.feedback_by_age + 1)
+        return with_chat, tuple(rows)
 
 
 def _print_counted_stage(name: str, problem: Problem | None, counts: str) -> None:
@@ -573,9 +616,16 @@ def _print_counted_stage(name: str, problem: Problem | None, counts: str) -> Non
 
 
 def _capture(
-    io: Host, rendered_dir: PathLike, run_id: str,
+    io: Host, rendered_dir: PathLike, run_id: str, *, boundary: int | None,
 ) -> tuple[keptturns.CaptureResult, SweepReport]:
-    capture = keptturns.capture(io, rendered_dir)
+    def read_swept_chats(chat_ids: frozenset[str]) -> frozenset[str] | Problem:
+        swept = keptexits.read_swept(io, rendered_dir, rating_ids=frozenset(), chat_ids=chat_ids)
+        return swept if isinstance(swept, Problem) else frozenset(swept.chats)
+
+    capture = (
+        keptturns.CaptureResult() if boundary is None
+        else keptturns.capture(io, rendered_dir, boundary=boundary, read_swept_chats=read_swept_chats)
+    )
     counts = {
         "read": capture.read,
         "new": capture.new,
@@ -583,14 +633,18 @@ def _capture(
         "unchanged": capture.unchanged,
         "stale": capture.stale,
         "unreadable": capture.unreadable,
+        "uncopied": capture.uncopied,
     }
-    _print_counted_stage(
-        "capture", capture.problem, ", ".join(f"{key}={count}" for key, count in counts.items()),
-    )
+    counts_text = ", ".join(f"{key}={count}" for key, count in counts.items())
+    outcome = "failed" if capture.problem is not None else "ok"
+    if boundary is None:
+        counts_text = f"off, {counts_text}"
+        outcome = "off"
+    _print_counted_stage("capture", capture.problem, counts_text)
     row = audit.AuditRow(
         run_id=run_id, kind="kept_turns_capture", actor_user_id=None,
         user_id=None, chat_id=None, kb_ids=(),
-        detail={**counts, "outcome": "ok" if capture.problem is None else "failed"},
+        detail={**counts, "outcome": outcome},
     )
     if audit.write_rows(io, rendered_dir, (row,)) is None:
         return capture, SweepReport(audit_written=1)
@@ -610,7 +664,8 @@ def _print_report(summary: SweepReport) -> int:
         )),
         ("feedback", summary.feedback_problem, (
             f"read={summary.feedback_read}, swept-by-age={summary.feedback_by_age}, "
-            f"swept-with-chat={summary.feedback_with_chat}, held={summary.feedback_held}, "
+            f"swept-with-chat={summary.feedback_with_chat}, swept-orphaned={summary.feedback_orphaned}, "
+            f"held={summary.feedback_held}, "
             f"gone={summary.feedback_gone}, failed={summary.feedback_failed}"
         )),
         ("audit", summary.audit_problem, f"written={summary.audit_written}"),
@@ -630,7 +685,7 @@ def run_retention_sweep(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.time,
 ) -> int:
-    """Capture rated Legal turns, then sweep expired chats, uploads, and feedback."""
+    """Apply kept-turn retention and sweep expired chats, uploads, and feedback."""
 
     io = host or RealHost()
     if io.geteuid() != 0:
@@ -639,11 +694,17 @@ def run_retention_sweep(
     if loaded.errors or loaded.config is None:
         return _refuse(site.render_errors(loaded.errors), "Correct the site file, then retry.")
     config = loaded.config
+    started = clock()
+    kept_interval = config.retention.kept_turns
     try:
-        started = clock()
         boundary = cutoff(started, config.retention.chats)
-    except ValueError:
-        return _refuse("retention.chats in the site file is invalid.", "Correct the site file, then retry.")
+        kept_boundary = (
+            None if kept_interval == "off"
+            else cutoff(started, kept_interval, key="retention.kept_turns")
+        )
+    except ValueError as exc:
+        return _refuse(str(exc), "Correct the site file, then retry.")
+    keeping = kept_boundary is not None
 
     password = secrets.read_secret(io, "gideon_admin_password")
     if not password.ok or password.value is None:
@@ -679,7 +740,7 @@ def run_retention_sweep(
         return 1
     try:
         run_id = str(uuid.uuid4())
-        capture, summary = _capture(io, rendered_dir, run_id)
+        capture, summary = _capture(io, rendered_dir, run_id, boundary=kept_boundary)
         try:
             token = owuiturn.signin(make_client, BREAK_GLASS.email, password.value)
             client = make_client(token=token)
@@ -689,10 +750,14 @@ def run_retention_sweep(
                 _print_counted_stage("audit", summary.audit_problem, f"written={summary.audit_written}")
             return 1
         report.print_stage(StageResult("signin", True, "signed in as the break-glass administrator", ""))
-        sweep = _Sweep(client, io, rendered_dir, boundary, run_id=run_id, capture=capture, summary=summary)
+        sweep = _Sweep(
+            client, io, rendered_dir, boundary, run_id=run_id, keeping=keeping,
+            capture=capture, summary=summary,
+        )
         sweep.select()
+        exits = sweep.exits(kept_interval, kept_boundary)
         sweep.apply(config.retention.chats)
         sweep_status = _print_report(sweep.summary)
-        return int(sweep_status != 0 or capture.problem is not None)
+        return int(sweep_status != 0 or capture.problem is not None or exits.problem is not None)
     finally:
         backuplock.release_claim(io, claim, lock=backuplock.RETENTION_LOCK)

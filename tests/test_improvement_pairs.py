@@ -10,12 +10,19 @@ from uuid import UUID
 
 from test_improvement_proposals import RENDERED, ROOT, ReadOnlyHost, _reader_argv
 
-from gideon.evaluation import challenger, cross_judge, decision, evalset
+from gideon.evaluation import challenger, cross_judge, decision, evalset, self_agreement
 from gideon.evaluation.results import JSONValue
 from gideon.host.report import Problem
 from gideon.host.sysio import Host
-from gideon.improvement.feedback import FeedbackReading
-from gideon.improvement.sections import Context, Row, SectionReport, read_fix, read_rows
+from gideon.improvement.feedback import SectionRatings
+from gideon.improvement.sections import (
+    FEEDBACK_WINDOW_DAYS,
+    Context,
+    Row,
+    SectionReport,
+    read_fix,
+    read_rows,
+)
 from gideon.improvement.sections import challenger as challenger_section
 from gideon.improvement.triggers import TriggerRegistry
 
@@ -126,7 +133,7 @@ def _context(
         registry=cast(TriggerRegistry, None),
         build_box=True,
         query=query,
-        feedback=lambda: FeedbackReading((), 0),
+        feedback=lambda: SectionRatings((), 0, 0, "listed", FEEDBACK_WINDOW_DAYS),
         now=lambda: 0.0,
     )
 
@@ -186,8 +193,10 @@ class StatementsAndParsers(unittest.TestCase):
             challenger_section.parse_pairs((_pair_line(pair), _pair_line(_pair(partner=False)))),
             (pair, _pair(partner=False)),
         )
-        cross = replace(_pair(partner=False), kind=cross_judge.KIND)
-        self.assertEqual(challenger_section.parse_pairs((_pair_line(cross),)), (cross,))
+        for kind in (cross_judge.KIND, self_agreement.KIND):
+            with self.subTest(kind=kind):
+                unpaired = replace(_pair(partner=False), kind=kind)
+                self.assertEqual(challenger_section.parse_pairs((_pair_line(unpaired),)), (unpaired,))
         valid = _pair_line(pair).split("|")
         changes = (
             (0, "FICTIONAL_BAD_UUID"),

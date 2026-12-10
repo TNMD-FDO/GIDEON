@@ -31,6 +31,7 @@ from gideon.evaluation import (
     kept_answers,
     record,
     sampling,
+    self_agreement,
     window,
 )
 from gideon.evaluation.command import git_argv
@@ -75,7 +76,7 @@ DIAGNOSTIC = "Fictitious private engine diagnostic."
 class EngineHost(FakeHost):
     """Serve the fictitious engine and the metrics and eval roles' statements."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, snapshot: Mapping[str, int | float] = SNAPSHOT) -> None:
         lock_text = models_text()
         lock = models.load_models_lock_text(lock_text).lock
         assert lock is not None
@@ -93,7 +94,7 @@ class EngineHost(FakeHost):
         super().__init__(files={
             str(SITE_PATH): site_document, str(MODELS_PATH): lock_text,
             str(RENDERED / "compose.yaml"): f"services:\n  {GENERATOR.service_name}: {{}}\n",
-            str(self.snapshot): json.dumps(SNAPSHOT),
+            str(self.snapshot): json.dumps(dict(snapshot)),
         }, commands={
             PS: completed(PS, stdout=ps_output()), LOCATE: completed(LOCATE, stdout=f"{CONTAINER}\n"),
             INSPECT: completed(INSPECT, stdout=json.dumps([pin.repo, "--revision", pin.revision])),
@@ -160,6 +161,15 @@ def _reply(score: int) -> subprocess.CompletedProcess[str]:
     return completed(REQUEST, stdout=engine_output(valid_content(score=score, reason=fixture.REASON)))
 
 
+def _psql_values(sql: str) -> dict[str, str]:
+    values = {}
+    for line in sql.splitlines():
+        if line.startswith("\\set "):
+            _, name, _ = line.split(maxsplit=2)
+            values[name] = read_psql_set(line, name)
+    return values
+
+
 def invoke_cli(
     host: EngineHost, checkout: Path, path: Path, flags: Sequence[str], *,
     conditions: ConditionsReader, run_id: str = fixture.RUN,
@@ -210,7 +220,9 @@ class CrossJudgeCommand(unittest.TestCase):
             kept_answers.FORMAT, fixture.RUN, cross_judge.SLICE, fixture.PROMPT, "0.0.0-fictional",
             "example/fictional-answering-generator", "a1" * 20,
         )
-        self.answers = (_answer_with_sentinels(932, 2, 1), _answer_with_sentinels(931, 1, 3))
+        self.answers: tuple[kept_answers.KeptAnswer, ...] = (
+            _answer_with_sentinels(932, 2, 1), _answer_with_sentinels(931, 1, 3),
+        )
         self.text_sentinels = tuple(
             text for answer in self.answers for text in (
                 answer.question, answer.reference, answer.answer,
@@ -252,6 +264,10 @@ class CrossJudgeCommand(unittest.TestCase):
     def _grade_for_record(self, *flags: str) -> tuple[int, str, str]:
         return self._invoke("--judge", self.host.pin.repo, *flags)
 
+    def _serve_answering_generator(self) -> None:
+        self.host = EngineHost(snapshot=sampling.THINKING_SAMPLING)
+        self.header = replace(self.header, generator_repo=self.host.pin.repo, generator_revision=self.host.pin.revision)
+
     def assert_stage_refusal(
         self, result: tuple[int, str, str], stage: str, detail: str, fix: str,
     ) -> None:
@@ -282,6 +298,30 @@ class CrossJudgeCommand(unittest.TestCase):
                 self.assertIn(f"Fix: {fix}", stderr)
                 read.assert_not_called()
         self.assertEqual(self.host.calls, [])
+
+    def test_self_agreement_flag_refusals_exit_two_before_any_stage(self) -> None:
+        shipped, sampled = self_agreement.DECODINGS
+        for flags, detail, fix in (
+            (("--self-agreement", shipped), "--self-agreement requires --seed", "Supply --seed"),
+            (("--seed", "23"), "--seed requires --self-agreement", "Add --self-agreement"),
+            (("--self-agreement", shipped, "--seed", "0"), "the seed the recorded run's retry used", "Supply --seed"),
+            (("--self-agreement", sampled, "--seed", "0"), "the seed the recorded run's retry used", "Supply --seed"),
+            (("--self-agreement", sampled, "--seed", str(sampling.MAX_SEED)),
+             f"--seed is out of range for {sampled}", f"Supply --seed from 1 to {sampling.MAX_SEED - 1}"),
+            (("--close", "--self-agreement", shipped), "--close cannot be combined", "Remove --self-agreement"),
+            (("--close", "--seed", "23"), "--close cannot be combined", "Remove --self-agreement and --seed"),
+        ):
+            with self.subTest(flags=flags):
+                code, stdout, stderr = self._invoke(*flags)
+                self.assertEqual((code, stdout), (2, ""))
+                problem, separator, remedy = stderr.strip().partition(" Fix: ")
+                self.assertTrue(separator, stderr)
+                self.assertTrue(problem.startswith("gideon eval cross-judge: "), stderr)
+                self.assertIn(detail, problem)
+                self.assertIn(fix, remedy)
+                self.assertTrue(remedy.endswith(", then retry."), stderr)
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.host.lock_events, [])
 
     def test_kept_stage_checks_privilege_and_paths_before_reading(self) -> None:
         alias = self.path.with_name("fictional-alias.jsonl")
@@ -457,6 +497,22 @@ class CrossJudgeCommand(unittest.TestCase):
         self.assertIn("rehearsal with the answering generator as judge", stdout)
         self.assertNotIn(WRITER, self.host.calls)
         self.conditions.assert_not_called()
+        self.assert_lock_released()
+
+    def test_self_agreement_refuses_a_different_generator_revision_and_releases_the_lock(self) -> None:
+        self.header = replace(self.header, generator_repo=self.host.pin.repo)
+        self.assertNotEqual(self.header.generator_revision, self.host.pin.revision)
+        kept_answers.write(self.path, self.header, self.answers)
+
+        result = self._rehearse("--self-agreement", self_agreement.SHIPPED, "--seed", "23")
+
+        self.assert_stage_refusal(
+            result, "preconditions", "the running judge is not the generator that wrote these answers",
+            "Apply the checkout that pins the answering generator",
+        )
+        self.assertIn("remove --self-agreement and --seed", result[1])
+        self.assertEqual(self.host.requests, [])
+        self.assertNotIn(WRITER, self.host.calls)
         self.assert_lock_released()
 
     def test_provenance_and_writer_probe_must_succeed_before_grading(self) -> None:
@@ -636,6 +692,113 @@ class CrossJudgeCommand(unittest.TestCase):
         self.assertEqual((run.verdict, run.partial, run.finished_at), ("fail", True, deadline))
         self.assertEqual((row.case_id, row.repeat, row.verdict), (self.answers[0].case_id, self.answers[0].repeat, "pass"))
         self.assertNotIn(self.answers[1].case_id, result[1] + self.host.statements[-1][1])
+        self.assert_lock_released()
+
+    def test_self_agreement_decodings_send_the_held_sets_and_record_one_run(self) -> None:
+        seed = 23
+        for decoding, first_seed, retry_seed in (
+            (self_agreement.SHIPPED, None, seed), (self_agreement.SAMPLED, seed, seed + 1),
+        ):
+            with self.subTest(decoding=decoding):
+                self.path.unlink(missing_ok=True)
+                self._serve_answering_generator()
+                pin = self._recorded_source()
+                self.host.replies.extend((completed(REQUEST, stdout=engine_output(None, finish_reason="length")), _reply(0), _reply(1)))
+
+                code, stdout, stderr = self._grade_for_record("--self-agreement", decoding, "--seed", str(seed))
+
+                self.assertEqual((code, stderr), (0, ""), stdout + stderr)
+                self.assertIn(f"{decoding}, seed {seed}, retry seed {retry_seed}", stdout)
+                self.assert_lock_released()
+                fields = set(sampling.THINKING_SAMPLING) | {"seed"}
+                for request, request_seed in zip(self.host.requests, (first_seed, retry_seed, first_seed), strict=True):
+                    expected = {"temperature": 0} if request_seed is None else {**sampling.THINKING_SAMPLING, "seed": request_seed}
+                    self.assertEqual({key: request[key] for key in fields if key in request}, expected)
+
+                probe, (writer, sql) = [entry for entry in self.host.statements if entry[0] == WRITER]
+                self.assertEqual(probe, (WRITER, "SELECT 1;\n"))
+                self.assertIn("--single-transaction", writer)
+                self.assertEqual(sql.count("INSERT INTO eval_runs"), 1)
+                self.assertEqual(sql.count("INSERT INTO eval_results"), len(self.answers))
+                values = _psql_values(sql)
+                self.assertEqual(values["kind"], self_agreement.KIND)
+                self.assertEqual(json.loads(values["overrides"]), {self_agreement.OVERRIDE_KEY: {
+                    "definition": self_agreement.DEFINITION_ID,
+                    "source_run": self.header.run_id,
+                    "kept": {"lines": pin.lines, "sha256": pin.sha256},
+                    "judge_prompt": self.header.judge_prompt,
+                    "judge": {"repo": self.host.pin.repo, "revision": self.host.pin.revision},
+                    "decoding": decoding, "seed": seed, "retry_seed": retry_seed,
+                }})
+                gradings = {
+                    (values[f"result_{index}_case_id"], int(values[f"result_{index}_repeat"])):
+                    json.loads(values[f"result_{index}_judge"])
+                    for index in range(len(self.answers))
+                }
+                first, second = self.answers
+                self.assertEqual(gradings[first.case_id, first.repeat]["retry_seed"], retry_seed)
+                self.assertNotIn("retry_seed", gradings[second.case_id, second.repeat])
+
+                lines = stdout.splitlines()
+                recorded = next(index for index, line in enumerate(lines) if line.startswith("record: ok"))
+                self.assertEqual(lines[recorded + 1:], [
+                    self_agreement.DEFINITION_ID,
+                    "paired 2",
+                    "grading failures (recorded only 0, regraded only 0, both 0)",
+                    "same side of M18's cut 50.0% (1/2)",
+                    "exact agreement 0",
+                    "quadratic-weighted κ 0.286",
+                    "recorded gradings retried 0",
+                    "verdict pass",
+                ])
+                self.assertNotIn(cross_judge.DEFINITION_ID, lines)
+
+    def test_self_agreement_rehearsal_reads_an_unrecorded_source_and_writes_nothing(self) -> None:
+        self._serve_answering_generator()
+        kept_answers.write(self.path, self.header, self.answers)
+        original = self.path.read_bytes()
+        files = self.host.files.copy()
+        self.host.replies.extend((_reply(1), _reply(3)))
+
+        code, stdout, stderr = self._rehearse("--self-agreement", self_agreement.SAMPLED, "--seed", "23")
+
+        self.assertEqual((code, stderr), (0, ""), stdout + stderr)
+        self.assertIn("source run unrecorded, admitted for rehearsal", stdout)
+        self.assertIn(f"record: ok — skipped for rehearsal\n{self_agreement.DEFINITION_ID}\n", stdout)
+        self.assertEqual([argv for argv, _ in self.host.statements], [READER])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(self.host.files, files)
+        self.assert_lock_released()
+
+    def test_partial_self_agreement_excludes_recorded_retries_beyond_the_deadline(self) -> None:
+        self._serve_answering_generator()
+        self.answers = tuple(
+            replace(answer, judge={**answer.judge, "retry_seed": sampling.DEFAULT_SEED})
+            for answer in (*self.answers, _answer_with_sentinels(933, 1, 2))
+        )
+        self._recorded_source()
+        self.host.replies.extend((_reply(0), _reply(3)))
+        deadline = window.window_judgement(START, self.host.zone).end
+        self.host.finish_at[2] = deadline
+
+        result = self._grade_for_record("--self-agreement", self_agreement.SHIPPED, "--seed", "23")
+
+        self.assert_stage_refusal(result, "grade", "after 1 of 3 regrade attempts", "Start the regrade at the next quiet window")
+        _, stdout, stderr = result
+        self.assertEqual(stderr, "")
+        self.assertIn("partial run", stdout)
+        self.assertIn("paired 1", stdout.splitlines())
+        self.assertIn("recorded gradings retried 1", stdout.splitlines())
+        self.assertTrue(stdout.endswith("verdict FAIL\n"))
+        self.assertEqual(len(self.host.requests), 2)
+        _, (_, sql) = [entry for entry in self.host.statements if entry[0] == WRITER]
+        values = _psql_values(sql)
+        self.assertEqual(values["partial"], "true")
+        self.assertEqual(values["kind"], self_agreement.KIND)
+        self.assertEqual(sql.count("INSERT INTO eval_results"), 1)
+        self.assertEqual(values["result_0_case_id"], self.answers[0].case_id)
+        for answer in self.answers[1:]:
+            self.assertNotIn(answer.case_id, stdout + sql)
         self.assert_lock_released()
 
     def test_failed_gradings_record_a_failure_without_untrusted_diagnostics(self) -> None:

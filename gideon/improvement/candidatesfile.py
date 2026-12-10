@@ -1,13 +1,15 @@
-"""Validate and append reviewed questions in the office's candidates file."""
+"""Read, validate, and append blocks in the office's candidates file."""
 
 import re
 import shlex
 import stat
 import unicodedata
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
+from itertools import groupby
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -25,7 +27,31 @@ REVIEWED_PATTERN: Final = re.compile(
     r"(?: accept=(?P<accepted>[A-Za-z0-9_]+(?:,[A-Za-z0-9_]+)*))?$"
 )
 _BLOCK_PATTERN = re.compile(rf"# block (?P<id>{ID_SHAPE.pattern})")
+_SOURCES_PATTERN = re.compile(rf"# sources (?P<ids>{ID_SHAPE.pattern}(?: {ID_SHAPE.pattern})*)")
 _MODE = 0o600
+
+type _StructuralFinding = Literal[
+    "no-question", "question-lines", "no-block-id", "block-id-repeated", "sources-malformed", "extra-lines",
+]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class CandidateBlock:
+    """One candidates paragraph with its location, review metadata, and structure."""
+
+    index: int
+    first_line: int
+    role: str | None
+    on: str | None
+    accepted: tuple[str, ...]
+    marker_malformed: bool
+    question: str | None
+    block_id: str | None
+    source_ids: tuple[str, ...]
+    finding: _StructuralFinding | None
+
+    def __repr__(self) -> str:
+        return f"CandidateBlock(index={self.index}, block_id={self.block_id!r})"
 
 
 class CandidatesHost(LstatHost, ReadBytesHost, Protocol):
@@ -135,6 +161,83 @@ def format_block(
     return "\n".join(lines) + "\n"
 
 
+def _parse_marker(line: str) -> tuple[str, str, tuple[str, ...]] | None:
+    match = REVIEWED_PATTERN.fullmatch(line)
+    if match is None or ROLE_PATTERN.fullmatch(match["role"]) is None:
+        return None
+    on = match["on"]
+    try:
+        parsed_date = date.fromisoformat(on)
+    except ValueError:
+        return None
+    if parsed_date.isoformat() != on:
+        return None
+    accepted = tuple(match["accepted"].split(",")) if match["accepted"] is not None else ()
+    if len(set(accepted)) != len(accepted):
+        return None
+    return match["role"], on, accepted
+
+
+def _parse_block(index: int, first_line: int, lines: list[str], seen_ids: set[str]) -> CandidateBlock:
+    has_marker = lines[0].lstrip().startswith("#")
+    marker = _parse_marker(lines[0]) if has_marker else None
+    role, on, accepted = marker if marker is not None else (None, None, ())
+    body = lines[1:] if has_marker else lines
+
+    block_at, block_id = next(
+        ((i, match["id"]) for i, line in enumerate(body) if (match := _BLOCK_PATTERN.fullmatch(line)) is not None),
+        (len(body), None),
+    )
+    before_block = body[:block_at]
+    question_count = next((i for i, line in enumerate(before_block) if line.lstrip().startswith("#")), block_at)
+    question = None
+    if question_count == 1 and check_question(body[0], question=None, answer=None) is None:
+        question = body[0]
+
+    tail = body[block_at + 1:]
+    sources = _SOURCES_PATTERN.fullmatch(tail[0]) if tail else None
+    source_ids = tuple(sources["ids"].split(" ")) if sources is not None else ()
+    if len(set(source_ids)) != len(source_ids):
+        source_ids = ()
+
+    finding: _StructuralFinding | None = None
+    if question_count > 1:
+        finding = "question-lines"
+    elif question is None:
+        finding = "no-question"
+    elif block_id is None:
+        finding = "no-block-id"
+    elif block_id in seen_ids:
+        finding = "block-id-repeated"
+    elif tail and not source_ids and tail[0].split(maxsplit=2)[:2] == ["#", "sources"]:
+        finding = "sources-malformed"
+    elif question_count != block_at or len(tail) > 1 or (tail and not source_ids):
+        finding = "extra-lines"
+
+    return CandidateBlock(
+        index=index, first_line=first_line, role=role, on=on, accepted=accepted,
+        marker_malformed=has_marker and marker is None, question=question,
+        block_id=block_id, source_ids=source_ids, finding=finding,
+    )
+
+
+def parse_blocks(text: str) -> tuple[CandidateBlock, ...]:
+    """Parse blank-line paragraphs in file order, retaining their physical locations."""
+
+    lines = enumerate((line.removesuffix("\r") for line in text.removeprefix("\ufeff").split("\n")), 1)
+    blocks: list[CandidateBlock] = []
+    seen_ids: set[str] = set()
+    for blank, paragraph in groupby(lines, key=lambda item: not item[1].strip()):
+        if blank:
+            continue
+        (first_line, first), *rest = paragraph
+        block = _parse_block(len(blocks) + 1, first_line, [first, *(line for _, line in rest)], seen_ids)
+        blocks.append(block)
+        if block.block_id is not None:
+            seen_ids.add(block.block_id)
+    return tuple(blocks)
+
+
 def _read_file(host: CandidatesHost, path: PathLike) -> str | Problem:
     problem = check_state(host, path)
     if problem is not None:
@@ -147,7 +250,16 @@ def _read_file(host: CandidatesHost, path: PathLike) -> str | Problem:
     except UnicodeError:
         return Problem(f"the candidates file at {path} is not UTF-8", f"Save {quoted} as UTF-8, then retry.")
     except OSError:
-        return Problem(f"could not read the candidates file at {path}", f"Check access to {quoted}, then retry.")
+        return Problem(f"could not read the candidates file at {path}", f"Check access to {quoted}, then retry with sudo.")
+
+
+def read_blocks(host: CandidatesHost, path: PathLike = CANDIDATES_PATH) -> tuple[CandidateBlock, ...] | Problem:
+    """Check the file's state, then read its paragraphs through the host seam."""
+
+    contents = _read_file(host, path)
+    if isinstance(contents, Problem):
+        return contents
+    return parse_blocks(contents)
 
 
 def read_block_ids(host: CandidatesHost, path: PathLike = CANDIDATES_PATH) -> frozenset[str] | Problem:

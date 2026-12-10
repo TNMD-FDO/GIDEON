@@ -9,6 +9,7 @@ from io import StringIO
 from typing import Final
 from uuid import UUID
 
+from gideon.evaluation import span_grounding
 from gideon.host import report, stack
 from gideon.host.report import Problem
 from gideon.host.staging import DIGEST_PATTERN
@@ -79,6 +80,7 @@ class ResultRow:
     judge: Mapping[str, object] | None
     provenance_ref: str | None
     latency_ms: float | None
+    support: Mapping[str, object] | None = None
 
     def __repr__(self) -> str:
         """Keep the judge's reason out of diagnostic representations.
@@ -218,7 +220,7 @@ def _validate_row(value: RunRow | ResultRow) -> None:
             value.kept_sha256,
         )
     else:
-        fields = (value.run_id, value.case_id, value.verdict, value.metrics, value.judge, value.provenance_ref)
+        fields = (value.run_id, value.case_id, value.verdict, value.metrics, value.judge, value.provenance_ref, value.support)
     if any(_contains_forbidden_text(field) for field in fields):
         raise ValueError("a row value contains CR, LF, or NUL")
 
@@ -296,11 +298,12 @@ def _result_sql(row: ResultRow, lines: list[str], index: int) -> str:
         "NULL"
         if row.latency_ms is None
         else _number_variable(prefix + "latency_ms", row.latency_ms, lines, "::double precision"),
+        "NULL" if row.support is None else _json_variable(prefix + "support", row.support, lines) + "::jsonb",
     ]
     return (
         "INSERT INTO eval_results ("
         "run_id, run_started_at, case_id, repeat, verdict, metrics, judge, "
-        "provenance_ref, latency_ms) VALUES ("
+        "provenance_ref, latency_ms, support) VALUES ("
         + ", ".join(values)
         + ");"
     )
@@ -793,6 +796,37 @@ def read_run_metrics(
         return _decoded_comparand(stdout, run_id, fix), None
     except _ReadRefusal as refused:
         return None, refused.problem
+
+
+def _support_row(row: dict[str, object]) -> span_grounding.Row | None:
+    case_id, repeat, problem = row.get("case_id"), row.get("repeat"), row.get("problem")
+    if not isinstance(case_id, str) or not case_id or type(repeat) is not int or repeat < 1 or type(problem) is not bool:
+        return None
+    return span_grounding.Row(case_id, repeat, problem, span_grounding.read_document(row.get("support")))
+
+
+def read_run_support(
+    io: Host, rendered_dir: PathLike, run_id: str,
+) -> tuple[span_grounding.Row, ...] | Problem:
+    """Read the span grounding rows of the newest run with this id."""
+
+    malformed = _malformed_id(run_id)
+    if malformed is not None:
+        return malformed
+    sql = f"""{bind('run_id', run_id)}
+SELECT json_build_object(
+    'case_id', result.case_id,
+    'repeat', result.repeat,
+    'problem', result.metrics ? 'problem',
+    'support', result.support
+)
+FROM eval_results AS result
+WHERE result.run_id = :'run_id'::uuid
+  AND result.run_started_at = (SELECT max(started_at) FROM eval_runs WHERE run_id = :'run_id'::uuid)
+ORDER BY result.case_id, result.repeat;
+"""
+    rows = read_json_rows(io, rendered_dir, sql, label="eval support", parse=_support_row)
+    return rows if isinstance(rows, Problem) else tuple(rows)
 
 
 def read_newest_run(

@@ -145,13 +145,14 @@ def encode(kind: EventKind, payload: Mapping[str, object]) -> bytes:
 def passage(
     number: int, chunk_id: str, pool_rank: int, *,
     name: str, citation: str, document: str, payload: Mapping[str, object],
+    attribution: str = "",
     risk_state: Literal["negative", "caution"] | None = None, risk_parenthetical: str | None = None,
     badges: Sequence[str] = (), bare_citation: str = "",
     treatment_panel: TreatmentPanelPayload | None = None,
 ) -> bytes:
     return encode("passage", {
         "number": number, "chunk_id": chunk_id, "pool_rank": pool_rank,
-        "name": name, "citation": citation, "document": document,
+        "name": name, "citation": citation, "document": document, "attribution": attribution,
         "risk_state": risk_state, "risk_parenthetical": risk_parenthetical,
         "badges": list(badges), "bare_citation": bare_citation, "treatment_panel": treatment_panel,
         "payload": dict(payload),

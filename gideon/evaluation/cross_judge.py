@@ -15,7 +15,7 @@ from typing import Final, TypeGuard, cast
 from uuid import UUID
 
 from gideon import __version__
-from gideon.evaluation import conditions, judge, kept_answers, record
+from gideon.evaluation import conditions, judge, kept_answers, record, self_agreement
 from gideon.evaluation.panel_record import RunGrading
 from gideon.evaluation.rankmetrics2 import render_figure
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
@@ -188,8 +188,8 @@ def hold_source_run(
         )
     if run.slice != header.slice:
         return Problem("the recorded source run names a different slice", _RUN_FIX)
-    if run.kind == KIND:
-        return Problem("a cross-judge run cannot be used as the source", _RUN_FIX)
+    if run.kind in (KIND, self_agreement.KIND):
+        return Problem(f"a {run.kind} run cannot be used as the source", _RUN_FIX)
     if run.partial:
         return Problem("the recorded source run is partial", _RUN_FIX)
     if run.kept_pin is None and not rehearsal:
@@ -227,15 +227,15 @@ def build_overrides(
 def build_run_row(
     source: SourceRun, *, run_id: str, started_at: datetime, finished_at: datetime, hardware_profile: str,
     git: tuple[str | None, bool | None], overrides: Mapping[str, object], forced: bool, partial: bool, complete: bool,
-    engine_conditions: conditions.EngineConditions,
+    engine_conditions: conditions.EngineConditions, kind: str = KIND,
 ) -> record.RunRow:
-    """Carry the source's evaluation identity and the cross-judge's run facts."""
+    """Carry the source's evaluation identity and the grading run's facts."""
 
     git_sha, git_dirty = git
     return record.RunRow(
         run_id=run_id, started_at=started_at, finished_at=finished_at, product_version=__version__,
         corpus_lockfile=source.corpus_lockfile, eval_set_version=source.eval_set_version, hardware_profile=hardware_profile,
-        stack=source.stack, generation_id=source.generation_id, kind=KIND, slice=source.slice, overrides=overrides,
+        stack=source.stack, generation_id=source.generation_id, kind=kind, slice=source.slice, overrides=overrides,
         repeats=source.repeats, git_sha=git_sha, git_dirty=git_dirty, set_digest=source.set_digest,
         verdict="pass" if complete and not partial else "fail", forced=forced, partial=partial, decision=None,
         engine_in_flight_max=engine_conditions.in_flight_max, engine_preemptions=engine_conditions.preemptions,

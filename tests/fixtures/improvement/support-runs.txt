@@ -1,0 +1,17 @@
+00000000-0000-4000-8000-000000000101|2099-01-21T02:00:00.100000Z|research-qa-retrieval|1000.0.8|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|{}|4|3|3|1|0
+00000000-0000-4000-8000-000000000102|2099-01-21T03:00:00Z|research-qa-synthesis|1000.0.8|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|{}|4|4|1|0|0
+00000000-0000-4000-8000-000000000103|2099-01-21T04:00:00Z|research-qa-lookup|1000.0.8|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|{}|1|1|0|0|0
+00000000-0000-4000-8000-000000000104|2099-01-21T05:00:00Z|research-qa-section-attribution|1000.0.8|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|{}|2|2|0|0|0
+00000000-0000-4000-8000-000000000105|2099-01-21T06:00:00Z|research-qa-treatment|1000.0.8|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|{}|5|5|2|0|0
+00000000-0000-4000-8000-000000000106|2099-01-21T07:00:00Z|research-qa-existence|1000.0.8|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|{"research":{"turn_overrides":{"query_plan":"on"},"required_overrides":["query_plan"]}}|2|2|0|0|0
+00000000-0000-4000-8000-000000000107|2099-01-21T08:00:00Z|research-qa-trap|1000.0.8|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|{}|1|1|0|0|0
+00000000-0000-4000-8000-000000000108|2099-01-21T09:00:00Z|research-qa-poisoned-premise|1000.0.8|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|{}|2|2|0|0|0
+
+00000000-0000-4000-8000-000000000119|2099-01-18T02:00:00Z|research-qa-retrieval|1000.0.7|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|{}|2|2|2|1|0
+00000000-0000-4000-8000-00000000011a|2099-01-18T03:00:00Z|research-qa-synthesis|1000.0.7|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|{}|1|1|0|0|0
+00000000-0000-4000-8000-00000000011b|2099-01-18T04:00:00Z|research-qa-lookup|1000.0.7|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|{}|3|3|1|0|0
+00000000-0000-4000-8000-00000000011c|2099-01-18T05:00:00Z|research-qa-section-attribution|1000.0.7|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|{}|3|3|0|0|0
+00000000-0000-4000-8000-00000000011d|2099-01-18T06:00:00Z|research-qa-treatment|1000.0.7|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|{}|4|3|2|1|0
+00000000-0000-4000-8000-00000000011e|2099-01-18T07:00:00Z|research-qa-existence|1000.0.7|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|{"research":{"turn_overrides":{"query_plan":"on"},"required_overrides":["query_plan"]}}|4|4|1|0|0
+00000000-0000-4000-8000-00000000011f|2099-01-18T08:00:00Z|research-qa-trap|1000.0.7|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|{}|3|3|0|0|0
+00000000-0000-4000-8000-000000000120|2099-01-18T09:00:00Z|research-qa-poisoned-premise|1000.0.7|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|{}|2|2|1|0|0

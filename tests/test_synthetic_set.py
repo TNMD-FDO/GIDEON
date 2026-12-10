@@ -20,14 +20,17 @@ from gideon.evaluation.evalset import (
     held_out_path,
     load_set,
 )
+from gideon.extraction import grammar
 from gideon.host.corpus.lockfile import load_lockfile
 from gideon.host.courts import load_court_map
+from gideon.host.render.courts import api_courts_text
 from gideon.host.render.worker import (
     QUALIFIERS,
     SECTION_TYPES,
     TREATMENT_SIGNALS,
     TREATMENT_STATES,
 )
+from gideon.turn import scope
 from tools.exportboundary import absent_from_export, is_excluded
 
 ROOT: Final[Path] = Path(__file__).resolve().parents[1]
@@ -60,6 +63,7 @@ PINNED_PREFIXES: Final[dict[str, tuple[tuple[int, str], ...]]] = {
     ),
     "unanswerable": (
         (26, "3f5156ee422bb0a13114741c7f778174af0c493b820beca880472efd5834baf2"),
+        (42, "8068d83bd81dea47395c0f904c03e0fc7746d8e8582b7fe1d0acc4d409b0ef99"),
     ),
     "trap": (
         (10, "8418643e8fde64cbf1983c6e445385e96a3b139aac02db1387da7b4e9e0cab34"),
@@ -259,6 +263,31 @@ class SyntheticSetContract(TestCase):
                         else:
                             # The corpus cuts bound possible gold courts when no other case shares the document.
                             self.assertNotIn(asked, corpus_courts)
+
+    def test_state_questions_name_their_state_and_no_court_or_object(self) -> None:
+        result = load_court_map(ROOT / "courts.yaml")
+        self.assertTrue(result.ok, result.errors)
+        assert result.court_map is not None
+        court_map = result.court_map
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "courts.json"
+            path.write_text(api_courts_text(court_map, {}, {}), encoding="utf-8")
+            court_file = scope.read_court_file(path)
+        state_cases = [case for case in self.cases["unanswerable"] if case["template"] == "unanswerable@2"]
+        self.assertTrue(state_cases)
+        for case in state_cases:
+            with self.subTest(case_id=case["id"]):
+                jurisdiction = cast(list[str], case["jurisdiction"])
+                self.assertEqual(len(jurisdiction), 1)
+                court = court_map.courts[jurisdiction[0]]
+                self.assertEqual(court.level, synthetic.STATE_COURT_LEVEL)
+                assert court.state is not None
+                self.assertIn(court.state, synthetic.STATE_NAMES)
+                self.assertEqual(court.id, synthetic.state_court(court_map.courts, court.state))
+                question = cast(str, case["question"])
+                self.assertTrue(synthetic.state_named(question, court.state))
+                self.assertEqual(grammar.extract(question), ())
+                self.assertEqual(court_file.read_names(question, ()), ((), False))
 
     def test_held_out_sidecars_resolve_in_their_file_and_reconcile_with_batch_rows(self) -> None:
         rows = self._batch_rows()

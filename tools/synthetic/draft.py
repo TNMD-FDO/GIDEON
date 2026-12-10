@@ -1,4 +1,8 @@
-"""Draft treatment and overruled trap pairs from production, other cases from the sibling's sample.
+"""Draft synthetic cases, including questions about states absent from the corpus.
+
+Treatment and overruled trap pairs draw from production. Other cases draw from
+the sibling's sample, with unanswerable questions checked against the release's
+court matcher after drawing a state or territory.
 
 The batch seed fixes the draws and generator sampling. A proposal or closed-book
 answer that reaches its token reserve retries once with the next seed.
@@ -40,6 +44,7 @@ from pathlib import Path
 from typing import Final, TextIO, cast
 
 from gideon.evaluation import evalset, judge, sampling, synthetic
+from gideon.extraction import grammar
 from gideon.host import (
     backuplock,
     cas,
@@ -51,6 +56,7 @@ from gideon.host import (
 from gideon.host.index import buildreport
 from gideon.host.index import record as indexrecord
 from gideon.host.index import sample as indexsample
+from gideon.host.render.api import API_COURTS_PATH
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.worker import (
     CITE_FORMS,
@@ -65,6 +71,7 @@ from gideon.host.render.worker import (
 )
 from gideon.host.sysio import PathLike, RealHost
 from gideon.host.worker import bind
+from gideon.turn import scope
 from gideon.worker import treatment
 from gideon.worker.citations import NewCitation
 from tools import kits, recordread
@@ -81,8 +88,6 @@ from tools.synthetic import manifest
 DEFAULT_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 RENDERED_DIR: Final[Path] = Path("/etc/gideon/rendered")
 SITE_PATH: Final[Path] = Path("/etc/gideon/site.yaml")
-# The near-miss categories whose question asks a court the record holds no opinion of.
-_ASKED_COURT_CATEGORIES: Final[tuple[str, ...]] = ("unanswerable",)
 _SET_FIX: Final[str] = "Restore the evaluation set, then retry."
 EDGES_SQL: Final[str] = """SELECT COALESCE(jsonb_agg(to_jsonb(treatment_edges)), '[]'::jsonb)::text
 FROM (
@@ -660,7 +665,7 @@ def _candidate(
     io: DraftHost, rendered_dir: PathLike, served_model_name: str,
     template: judge.JudgePrompt, facts: recordread.OpinionFacts, text: str, figures: Figures,
     *, held: sampling.HeldSet, kind: str = "", target: SectionRow | None = None,
-    near: str = "", court_names: Mapping[str, str] | None = None,
+    near: str = "", court_file: scope.CourtFile | None = None,
     pair: Pair | None = None, overruling_window: str = "",
 ) -> tuple[synthetic.Proposal, synthetic.Retraced, synthetic.ClosedBook] | str:
     values = {
@@ -670,9 +675,9 @@ def _candidate(
     }
     if target is not None:
         values.update(parties=(facts.case_name or "").strip(), kind=kind, section_type=target.section_type)
-    if "asked_court" in template.slots:
-        assert court_names is not None
-        values["asked_court"] = court_names[near]
+    asks_state = "asked_state" in template.slots
+    if asks_state:
+        values["asked_state"] = synthetic.STATE_NAMES[near]
     if "premise" in template.slots:
         values["premise"] = near
     if pair is not None:
@@ -687,6 +692,15 @@ def _candidate(
     )
     if isinstance(proposal, judge.Failure):
         return proposal.code
+    if asks_state:
+        assert court_file is not None
+        named_courts, supreme_court_named = court_file.read_names(proposal.question, ())
+        if named_courts or supreme_court_named:
+            return "court-named"
+        if grammar.extract(proposal.question):
+            return "object-named"
+        if not synthetic.state_named(proposal.question, near):
+            return "state-unnamed"
     retraced = synthetic.retrace(text, proposal.passage)
     if isinstance(retraced, synthetic.Discard):
         return retraced.reason
@@ -886,7 +900,7 @@ def _document(
     template: judge.JudgePrompt, document: synthetic.DrawDocument, facts: recordread.OpinionFacts,
     held: sampling.HeldSet,
     edge: Edge | None = None,
-    court_names: Mapping[str, str] | None = None,
+    court_file: scope.CourtFile | None = None,
     actor: tuple[int, str] | None = None,
     pair: Pair | None = None,
     overruling_windows: Mapping[str, tuple[int, int, int, int, str]] | None = None,
@@ -926,7 +940,7 @@ def _document(
     else:
         result = _candidate(
             io, rendered_dir, served_model_name, template, facts, text, figures,
-            held=held, kind=document.kind, target=target, near=document.near, court_names=court_names,
+            held=held, kind=document.kind, target=target, near=document.near, court_file=court_file,
             pair=pair, overruling_window=overruling_window[4] if overruling_window is not None else "",
         )
     return result, figures, target, sections
@@ -940,7 +954,7 @@ def _sheet(ordinal: int, document: synthetic.DrawDocument, facts: recordread.Opi
            proposal: synthetic.Proposal, retraced: synthetic.Retraced, reading: synthetic.ClosedBook,
            *, required: bool, edge: Edge | None = None, target: SectionRow | None = None,
            sections: Sequence[SectionRow] = (), category: str = "",
-           court_names: Mapping[str, str] | None = None, actor: tuple[int, str] | None = None,
+           asked_state_court: str | None = None, actor: tuple[int, str] | None = None,
            pair: Pair | None = None, overruling_window: tuple[int, int, int, int, str] | None = None,
            citations: Sequence[tuple[int, str]] = (), qualifier: str | None = None) -> str:
     suffix = manifest.SHEET_REQUIRED if required else manifest.SHEET_OPTIONAL
@@ -994,13 +1008,13 @@ def _sheet(ordinal: int, document: synthetic.DrawDocument, facts: recordread.Opi
             f"anchor [{anchor_start}, {anchor_end})",
             text,
         )
+    elif asked_state_court is not None:
+        extra = (
+            f"Near miss: asked state {document.near} ({synthetic.STATE_NAMES[document.near]}) "
+            f"| highest court {asked_state_court} | behavior {synthetic.BEHAVIORS[category]}",
+        )
     elif category in synthetic.NEAR_MISS_CATEGORIES:
-        if category in _ASKED_COURT_CATEGORIES:
-            assert court_names is not None
-            near = f"asked court {document.near} ({court_names[document.near]})"
-        else:
-            near = f"premise {document.near}"
-        extra = (f"Near miss: {near} | behavior {synthetic.BEHAVIORS[category]}",)
+        extra = (f"Near miss: premise {document.near} | behavior {synthetic.BEHAVIORS[category]}",)
     return "\n".join((
         *relation,
         f"{manifest.SHEET_BLOCK_HEADER} {ordinal:02d} {suffix}",
@@ -1021,7 +1035,8 @@ def _sheet(ordinal: int, document: synthetic.DrawDocument, facts: recordread.Opi
 def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: str,
          count: int | None, seed: int, generation: str | None, rendered_dir: PathLike,
          site_path: PathLike, models_path: PathLike, models_root: PathLike, now: Callable[[], datetime],
-         force: bool, sleep: Callable[[float], None], stdout: TextIO) -> None:
+         force: bool, sleep: Callable[[float], None], court_file_reader: Callable[[Path], scope.CourtFile],
+         stdout: TextIO) -> None:
     if io.geteuid() != 0:
         raise DraftError("set", "root privileges are required", "Run sudo python3 -B -m tools.synthetic.draft with the same flags, then retry.")
     loaded_result = evalset.load_set(set_root)
@@ -1134,8 +1149,25 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
         citations: dict[str, tuple[tuple[int, str], ...]] = {}
         edge: Edge | None
         pair: Pair | None
-        court_names: Mapping[str, str] = {}
-        if category == "trap":
+        court_file: scope.CourtFile | None = None
+        court_map: courts.CourtMap | None = None
+        if "asked_state" in template.slots:
+            try:
+                court_file = court_file_reader(Path(rendered_dir) / API_COURTS_PATH)
+            except scope.CourtFileError as error:
+                raise DraftError("courts", "rendered court file cannot be read", report.apply_fix()) from error
+            present = _recorded_courts(io, rendered_dir)
+            court_result = courts.load_court_map(courts.default_courts_path())
+            if court_result.errors or court_result.court_map is None:
+                raise DraftError("courts", "court map cannot be loaded", "Restore courts.yaml from the release checkout, then retry.")
+            court_map = court_result.court_map
+            absent = synthetic.absent_states(court_map.courts, present)
+            if not absent:
+                raise DraftError("draw", "no absent state is drawable",
+                                 "Name a court map with a state the corpus does not hold, then retry.")
+            documents = [replace(document, near=synthetic.asked_state(seed, document.source_id, absent)) for document in documents]
+            print(f"near-miss: absent states {len(absent)}", file=stdout, flush=True)
+        elif category == "trap":
             drawable = {document.source_id: document for document in documents}
             documents = []
             pair_skips: Counter[str] = Counter()
@@ -1190,19 +1222,6 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
                   f"qualified {pair_skips['list-qualified']}, absent {pair_skips['overruling-absent']}, "
                   f"uncited {pair_skips['overruling-uncited']}, unstated {pair_skips['overruling-unstated']}",
                   file=stdout, flush=True)
-        elif category in _ASKED_COURT_CATEGORIES:
-            present = _recorded_courts(io, rendered_dir)
-            court_result = courts.load_court_map(courts.default_courts_path())
-            if court_result.errors or court_result.court_map is None:
-                raise DraftError("courts", "court map cannot be loaded", "Restore courts.yaml from the release checkout, then retry.")
-            court_map = court_result.court_map
-            absent = synthetic.absent_courts({key: court.level for key, court in court_map.courts.items()}, present)
-            if not absent:
-                raise DraftError("draw", "every circuit-level court is in the record",
-                                 "Name a court map with a circuit the corpus does not hold, then retry.")
-            court_names = {key: court.name for key, court in court_map.courts.items()}
-            documents = [replace(document, near=synthetic.asked_court(seed, document.source_id, absent)) for document in documents]
-            print(f"near-miss: absent courts {len(absent)}", file=stdout, flush=True)
         elif category == "poisoned-premise":
             documents = [replace(document, near=synthetic.invent_caption(seed, document.source_id)) for document in documents]
             captions = sorted({document.near for document in documents})
@@ -1357,7 +1376,7 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
                         continue
                     pending.append((document, executor.submit(
                         _document, io, rendered_dir, target.served_model_name,
-                        template, document, facts[document.opinion_id], held, edges.get(document.item), court_names,
+                        template, document, facts[document.opinion_id], held, edges.get(document.item), court_file,
                         actors.get(document.item), pairs.get(document.item), overruling_windows,
                         citations.get(document.item, ()), qualifiers.get(document.item),
                     )))
@@ -1389,6 +1408,7 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
                 else:
                     proposal, retraced, reading = result
                     ordinal = len(entries) + 1
+                    asked_state_court = synthetic.state_court(court_map.courts, document.near) if court_map is not None else None
                     labels = [synthetic.SYNTHETIC_ORIGIN] + ([reading.label] if reading.label is not None else [])
                     expected: dict[str, object] = {"answer": proposal.answer}
                     if category in synthetic.NEAR_MISS_CATEGORIES:
@@ -1400,7 +1420,7 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
                     draft: dict[str, object] = {
                         "suite": spec.suite, "category": category, "branch": spec.fixed_fields["branch"],
                         "question": proposal.question,
-                        "jurisdiction": [document.near if category in _ASKED_COURT_CATEGORIES else document.court],
+                        "jurisdiction": [asked_state_court or document.court],
                         "expected": expected,
                         "gold": [{"source_id": document.source_id, "sha256": document.sha256,
                                   "start": retraced.start, "end": retraced.end, "quote": retraced.quote}],
@@ -1429,7 +1449,7 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
                         ordinal, document, facts[document.opinion_id], proposal, retraced, reading,
                         required=ordinal in synthetic.sample_ordinals(ordinal, read_share),
                         edge=edge, target=section_target, sections=sections,
-                        category=category, court_names=court_names, actor=actor,
+                        category=category, asked_state_court=asked_state_court, actor=actor,
                         pair=pair, overruling_window=overruling_windows.get(document.item),
                         citations=citations.get(document.item, ()), qualifier=qualifiers.get(document.item),
                     ))
@@ -1513,6 +1533,7 @@ def main(argv: Sequence[str] | None = None, *, host: DraftHost | None = None,
          site_path: PathLike = SITE_PATH, models_path: PathLike | None = None,
          models_root: PathLike = weights.MODELS_ROOT,
          clock: Callable[[], datetime] | None = None, sleep: Callable[[float], None] = time.sleep,
+         court_file_reader: Callable[[Path], scope.CourtFile] = scope.read_court_file,
          stdout: TextIO | None = None, stderr: TextIO | None = None) -> int:
     """Run the box-side draft under the engine lock with content-free diagnostics."""
 
@@ -1534,7 +1555,8 @@ def main(argv: Sequence[str] | None = None, *, host: DraftHost | None = None,
             rendered_dir=rendered_dir, site_path=site_path,
             models_path=checkout / "models.lock" if models_path is None else models_path,
             models_root=models_root,
-            now=(lambda: datetime.now(UTC)) if clock is None else clock, force=args.force, sleep=sleep, stdout=output,
+            now=(lambda: datetime.now(UTC)) if clock is None else clock, force=args.force, sleep=sleep,
+            court_file_reader=court_file_reader, stdout=output,
         )
     except DraftError as error:
         print(f"{error.stage}: refused — {error.problem}. Fix: {error.fix}", file=errors)

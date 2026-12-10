@@ -11,7 +11,7 @@ from gideon.host import backupset, grafana, nogpu, owui, report, site, tree
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.report import Problem, one_line, refusal
 from gideon.host.sysio import Host, PathLike, RealHost
-from gideon.improvement import owuifeedback, proposals, triggers
+from gideon.improvement import proposals, ratings, triggers
 from gideon.improvement import sections as improvement_sections
 from gideon.status import attention, developer, fired, glance
 
@@ -58,19 +58,18 @@ def _status_context(
         fix = loaded.errors[0].fix if loaded.errors else _REGISTRY_FIX
         return f"could not check — {_REGISTRY_PROBLEM} Fix: {fix}"
 
+    def query(sql: str) -> tuple[str, ...] | Problem:
+        return improvement_sections.read_rows(host, rendered_dir, sql)
+
     return improvement_sections.Context(
         host=host,
         checkout_root=checkout_root,
         rendered_dir=rendered_dir,
         registry=loaded.registry,
         build_box=build_box,
-        query=lambda sql: improvement_sections.read_rows(host, rendered_dir, sql),
+        query=query,
         feedback=improvement_sections.once(
-            owuifeedback.source(
-                host,
-                site_path,
-                owui_client_factory,
-            ).read
+            ratings.source(host, site_path, query, now, owui_client_factory).read
         ),
         now=now,
     )

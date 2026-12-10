@@ -275,6 +275,28 @@ def rule_held_out(root: Path) -> list[Finding]:
     return findings
 
 
+def rule_candidates(root: Path) -> list[Finding]:
+    """Find candidates case files that the export keeps."""
+
+    findings: list[Finding] = []
+    for path in sorted((root / evalset.SET_ROOT.parent).glob("eval-v*/research-qa/candidates.jsonl")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root).as_posix()
+        if not is_excluded(relative):
+            findings.append(
+                _finding(
+                    root,
+                    path,
+                    0,
+                    "candidates case file is kept in the export",
+                    f"Add {relative!r} to EXCLUDED_PREFIXES in tools/exportboundary.py and "
+                    f"{relative} export-ignore to .gitattributes in the commit that writes the file.",
+                )
+            )
+    return findings
+
+
 def _text_files(root: Path) -> tuple[Path, ...]:
     paths: list[Path] = []
     candidates = [root / path for path in _TEXT_ROOTS]
@@ -529,6 +551,7 @@ def findings(root: Path) -> list[Finding]:
     all_findings.extend(rule_attributes(root))
     all_findings.extend(rule_archive(root))
     all_findings.extend(rule_held_out(root))
+    all_findings.extend(rule_candidates(root))
     all_findings.extend(rule_text(root))
     all_findings.extend(rule_links(root))
     all_findings.extend(rule_imports(root))
@@ -608,6 +631,11 @@ class CommittedTree(unittest.TestCase):
         if items:
             self.fail(render_findings(items))
 
+    def test_committed_candidates_case_files(self) -> None:
+        items = rule_candidates(ROOT)
+        if items:
+            self.fail(render_findings(items))
+
     def test_committed_text(self) -> None:
         items = rule_text(ROOT)
         if items:
@@ -645,6 +673,29 @@ class SeededTrees(unittest.TestCase):
         self.assertIn(excluded_case.as_posix(), items[0].problem)
         self.assertIn("EXCLUDED_PREFIXES", items[0].fix)
         self.assertIn(".gitattributes", items[0].fix)
+
+    def test_candidates_case_files_are_reported_until_listed(self) -> None:
+        candidate_files = tuple(
+            evalset.SET_ROOT.parent / version / "research-qa" / "candidates.jsonl"
+            for version in ("eval-v901", "eval-v903")
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative in candidate_files:
+                path = root / relative
+                path.parent.mkdir(parents=True)
+                path.write_text('{"id":"fictional-candidate"}\n', encoding="utf-8")
+            items = rule_candidates(root)
+            self.assertEqual(tuple(item.path for item in items), candidate_files)
+            for item in items:
+                prefix = item.path.as_posix()
+                self.assertEqual(item.line, 0)
+                self.assertIn(f"{prefix!r} to EXCLUDED_PREFIXES in tools/exportboundary.py", item.fix)
+                self.assertIn(f"{prefix} export-ignore to .gitattributes", item.fix)
+                self.assertIn("in the commit that writes the file", item.fix)
+            excluded = (*EXCLUDED_PREFIXES, *(path.as_posix() for path in candidate_files))
+            with patch("tools.exportboundary.EXCLUDED_PREFIXES", excluded):
+                self.assertEqual(rule_candidates(root), [])
 
     def test_attributes_reports_missing_and_stray_lines(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

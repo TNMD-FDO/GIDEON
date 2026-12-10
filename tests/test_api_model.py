@@ -1,4 +1,4 @@
-"""Contracts for the service's one model id and the engine's name behind it."""
+"""Contracts for the service's model and text admission and upstream addressing."""
 
 import ast
 import json
@@ -10,8 +10,11 @@ from gideon.api.model import (
     MODEL_NOT_FOUND_ERROR,
     MODEL_NOT_FOUND_STATUS,
     MODEL_OWNER,
+    TEXT_ONLY_ERROR,
+    TEXT_ONLY_STATUS,
     address_completion_body,
     admits_model,
+    admits_text,
     model_listing,
 )
 
@@ -40,6 +43,86 @@ class Admission(unittest.TestCase):
         self.assertEqual(MODEL_NOT_FOUND_ERROR["error"]["type"], "invalid_request_error")
         self.assertEqual(MODEL_NOT_FOUND_ERROR["error"]["param"], "model")
         self.assertNotIn("caller-secret", json.dumps(MODEL_NOT_FOUND_ERROR))
+
+
+class TextAdmission(unittest.TestCase):
+    """General admits text and exact text parts in every message."""
+
+    def test_text_and_missing_message_lists_are_admitted(self) -> None:
+        cases = {
+            "string content": {"messages": [{"content": "Fictitious prompt."}]},
+            "null content": {"messages": [{"content": None}]},
+            "absent content": {"messages": [{"role": "assistant"}]},
+            "empty content list": {"messages": [{"content": []}]},
+            "text parts": {"messages": [{"content": [
+                {"type": "text", "text": "Fictitious first part."},
+                {"type": "text", "text": "Fictitious second part."},
+            ]}]},
+            "several messages": {"messages": [
+                {"role": "system", "content": "Fictitious instruction."},
+                {"role": "user", "content": [{"type": "text", "text": "Fictitious prompt."}]},
+                {"role": "assistant", "content": None},
+            ]},
+            "absent messages": {"model": MODEL_ID},
+            "messages is not a list": {"messages": False},
+            "body is not an object": ["Fictitious prompt."],
+            "string reasoning and null reasoning content": {"messages": [
+                {"reasoning": "Fictitious reasoning.", "reasoning_content": None},
+            ]},
+            "null reasoning and string reasoning content": {"messages": [
+                {"reasoning": None, "reasoning_content": "Fictitious reasoning."},
+            ]},
+        }
+        for name, body in cases.items():
+            with self.subTest(case=name):
+                self.assertTrue(admits_text(json.dumps(body).encode()))
+
+    def test_non_text_is_refused_in_any_message(self) -> None:
+        text_part = {"type": "text", "text": "Fictitious caption."}
+        plain_message = {"content": "Fictitious prompt."}
+        parts = {
+            "image part": {"type": "image_url", "image_url": {"url": "http://media.invalid/a.png"}},
+            "video part": {"type": "video_url", "video_url": {"url": "http://media.invalid/a.mp4"}},
+            "audio URL part": {"type": "audio_url", "audio_url": {"url": "http://media.invalid/a.wav"}},
+            "input audio part": {"type": "input_audio", "input_audio": {"data": "", "format": "wav"}},
+            "unknown part type": {"type": "fictitious_media", "fictitious_media": {}},
+            "text-shaped part of another type": {**text_part, "type": "image_url"},
+            "missing type": {"text": text_part["text"]},
+            "non-string type": {**text_part, "type": 7},
+            "non-string text": {**text_part, "text": 7},
+            "text with uuid": {**text_part, "uuid": "fictitious-id"},
+            "text with image URL key": {**text_part, "image_url": None},
+            "text with arbitrary key": {**text_part, "fictitious_extra": None},
+            "string part": "Fictitious bare part.",
+            "numeric part": 7,
+            "list part": [text_part],
+        }
+        messages = {
+            **{name: {"content": [part]} for name, part in parts.items()},
+            "object content": {"content": text_part},
+            "numeric content": {"content": 7},
+            "boolean content": {"content": True},
+            "non-object message": "Fictitious bare message.",
+            "object reasoning": {**plain_message, "reasoning": text_part},
+            "list reasoning": {**plain_message, "reasoning": [text_part]},
+            "object reasoning content": {**plain_message, "reasoning_content": text_part},
+            "list reasoning content": {**plain_message, "reasoning_content": [text_part]},
+        }
+        for name, message in messages.items():
+            for preceding in ([], [plain_message]):
+                with self.subTest(case=name, message_index=len(preceding)):
+                    body = json.dumps({"messages": [*preceding, message]}).encode()
+                    self.assertFalse(admits_text(body))
+
+    def test_refusal_is_fixed_and_names_no_caller_value(self) -> None:
+        error = TEXT_ONLY_ERROR["error"]
+        self.assertEqual(TEXT_ONLY_STATUS, 400)
+        self.assertEqual(set(error), {"message", "type", "param", "code"})
+        self.assertEqual(error["type"], "invalid_request_error")
+        self.assertEqual(error["param"], "messages")
+        self.assertEqual(error["code"], "unsupported_content")
+        self.assertIsInstance(error["message"], str)
+        self.assertNotIn("fictitious-caller-value", json.dumps(TEXT_ONLY_ERROR))
 
 
 class Addressing(unittest.TestCase):

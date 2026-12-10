@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 from unittest.mock import Mock, patch
 
 from test_engine_verify import completed
@@ -31,6 +31,7 @@ PROMPT = judge.PROMPT_REGISTRY["synthesis@1"]
 FALSE_REFUSAL_PROMPT = judge.PROMPT_REGISTRY["false-refusal@1"]
 PREMISE_CORRECTION_PROMPT = judge.PROMPT_REGISTRY["premise-correction@1"]
 PASSAGE_RELEVANCE_PROMPT = judge.PROMPT_REGISTRY["passage-relevance@1"]
+CLAIM_SUPPORT_PROMPT = judge.PROMPT_REGISTRY["claim-support@1"]
 SLOTS = {
     "question": "What is the answer?",
     "reference": "The reference answer.",
@@ -44,6 +45,10 @@ PASSAGE_RELEVANCE_SLOTS = {
     "question": "What rule applies in this fictitious dispute?",
     "caption": "Invented Person v. Imaginary County",
     "passage": "The fictional court applied a rule to the fictional facts.",
+}
+CLAIM_SUPPORT_SLOTS = {
+    "claim": "The fictional court required the widget notice to be written.",
+    "passages": "1. Imaginary County v. Invented Person\nThe widget notice must be in writing.",
 }
 
 
@@ -195,12 +200,17 @@ class Request(unittest.TestCase):
                 self.assertEqual(parameters[name].default, default)
 
     def test_reserve_overrides_reach_the_body_and_engine_independently(self) -> None:
-        for overrides in (
+        class ReserveOverrides(TypedDict, total=False):
+            max_tokens: int
+            max_time: int
+
+        cases: tuple[ReserveOverrides, ...] = (
             {},
             {"max_tokens": judge.JUDGE_MAX_TOKENS + 1},
             {"max_time": judge.JUDGE_TIMEOUT_SECONDS + 1},
             {"max_tokens": judge.JUDGE_MAX_TOKENS + 1, "max_time": judge.JUDGE_TIMEOUT_SECONDS + 1},
-        ):
+        )
+        for overrides in cases:
             with self.subTest(overrides=overrides):
                 host = StubHost(engine_output(valid_content()))
                 with patch.object(engine, "call_model_server", wraps=engine.call_model_server) as call:
@@ -400,6 +410,41 @@ class Request(unittest.TestCase):
             "chat_template_kwargs": {"enable_thinking": True},
         }))
 
+    def test_claim_support_request_uses_two_slots_and_parses_a_reasonless_verdict(self) -> None:
+        document = {"support": "supported"}
+        host = StubHost(engine_output(json.dumps(document)))
+        prompt = CLAIM_SUPPORT_PROMPT
+
+        grading = run_grade(host, prompt=prompt, slots=CLAIM_SUPPORT_SLOTS)
+
+        self.assertEqual(grading.prompt, prompt.id)
+        self.assertEqual(grading.verdict, judge.Verdict(document))
+        self.assertEqual(prompt.slots, tuple(CLAIM_SUPPORT_SLOTS))
+        self.assertIs(prompt.schema, judge.CLAIM_SUPPORT_VERDICT_SCHEMA)
+        assert host.input is not None
+        body = json.loads(host.input)
+        user = prompt.user_template.format(**CLAIM_SUPPORT_SLOTS)
+        self.assertEqual(body["messages"], [
+            {"role": "system", "content": prompt.system},
+            {"role": "user", "content": user},
+        ])
+        for slot, value in CLAIM_SUPPORT_SLOTS.items():
+            self.assertIn(f"<{slot}>\n{value}\n</{slot}>", user)
+        self.assertEqual(body["response_format"], {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "claim_support_verdict",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "support": {"type": "string", "enum": ["supported", "unsupported"]},
+                    },
+                    "required": ["support"],
+                    "additionalProperties": False,
+                },
+            },
+        })
+
     def test_exec_argv_names_the_secret_path_and_nothing_more(self) -> None:
         host = StubHost(engine_output(valid_content()))
         run_grade(host)
@@ -510,6 +555,24 @@ class Retry(unittest.TestCase):
         })
         self.assertNotIn(reason, repr(grading))
         self.assertIn("<redacted>", repr(grading))
+
+    def test_sampled_first_attempt_and_retry_each_send_their_held_fields(self) -> None:
+        first_attempt = sampling.HeldSet(seed=17, values={**self.retry.values, "temperature": 0.625})
+        host = StubHost("")
+        replies = (
+            completed((), stdout=engine_output(None, finish_reason="length")),
+            completed((), stdout=engine_output(valid_content())),
+        )
+        with patch.object(host, "run", side_effect=replies) as run:
+            grading = judge.grade(
+                cast(Any, host), RENDERED, served_model_name="fixture-model", prompt=PROMPT, slots=SLOTS,
+                first_attempt=first_attempt, retry=self.retry,
+            )
+        first, second = run.call_args_list
+        for request, held in ((first, first_attempt), (second, self.retry)):
+            body = json.loads(request.kwargs["input"])
+            self.assertEqual({key: body[key] for key in held.request_fields}, held.request_fields)
+        self.assertEqual(grading.retry_seed, self.retry.seed)
 
     def test_second_length_is_final_and_preserves_known_figures(self) -> None:
         reserve = judge.JUDGE_MAX_TOKENS + 11
@@ -845,10 +908,24 @@ class Registry(unittest.TestCase):
                     if field_name is not None
                 )
                 self.assertEqual(fields, prompt.slots)
+                edited_prompt = replace(prompt, system=prompt.system + " edited")
+                self.assertNotEqual(
+                    judge.prompt_digest(edited_prompt),
+                    judge.PROMPT_DIGESTS[prompt_id],
+                )
+
+    def test_only_claim_support_has_no_reason_in_its_schema(self) -> None:
+        reasonless = set()
+        for prompt_id, prompt in judge.PROMPT_REGISTRY.items():
+            with self.subTest(prompt_id=prompt_id):
                 properties = prompt.schema["properties"]
                 assert isinstance(properties, Mapping)
                 required = prompt.schema["required"]
                 assert isinstance(required, list)
+                if "reason" not in properties:
+                    reasonless.add(prompt_id)
+                    self.assertNotIn("reason", required)
+                    continue
                 self.assertIn("reason", required)
                 reason_schema = properties["reason"]
                 assert isinstance(reason_schema, Mapping)
@@ -856,11 +933,7 @@ class Registry(unittest.TestCase):
                 self.assertEqual(
                     reason_schema["maxLength"], judge.REASON_MAX_LENGTH
                 )
-                edited_prompt = replace(prompt, system=prompt.system + " edited")
-                self.assertNotEqual(
-                    judge.prompt_digest(edited_prompt),
-                    judge.PROMPT_DIGESTS[prompt_id],
-                )
+        self.assertEqual(reasonless, {"claim-support@1"})
 
 
 if __name__ == "__main__":

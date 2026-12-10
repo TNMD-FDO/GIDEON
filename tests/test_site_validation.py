@@ -60,6 +60,7 @@ DEFAULTS = {
     "web.engines": ["bing", "wikipedia", "mojeek"],
     "web.domain_filter": [],
     "retention.chats": "90d",
+    "retention.kept_turns": "off",
     "prompt_logging": "metadata_only",
 }
 
@@ -115,7 +116,7 @@ class SiteValidation(unittest.TestCase):
         self.assertIsNotNone(result.config)
         assert result.config is not None
 
-        self.assertEqual(len(DEFAULTS), 20)
+        self.assertEqual(len(DEFAULTS), 21)
         for path, expected in DEFAULTS.items():
             with self.subTest(path=path):
                 self.assertEqual(config_value(result.config, path), expected)
@@ -162,6 +163,41 @@ class SiteValidation(unittest.TestCase):
                     rendered,
                     f"Invalid value for '{path}': expected one of: {allowed} "
                     f"(got '{value}'). {GENERAL_FIX}",
+                )
+
+    def test_kept_turns_enum_accepts_off_and_the_allowed_intervals(self) -> None:
+        contents = EXAMPLE.read_text(encoding="utf-8")
+        allowed = ("off", "60d", "90d", "180d", "1y")
+        for value in allowed:
+            with self.subTest(value=value):
+                result = load_site_text(contents + f"\nretention: {{kept_turns: {value}}}\n")
+                self.assertTrue(result.ok, render_errors(result.errors))
+                assert result.config is not None
+                self.assertEqual(result.config.retention.kept_turns, value)
+
+        invalid = load_site_text(contents + "\nretention: {kept_turns: bad}\n")
+        self.assertEqual([error.key_path for error in invalid.errors], ["retention.kept_turns"])
+        self.assertEqual(
+            render_errors(invalid.errors),
+            f"Invalid value for 'retention.kept_turns': expected one of: {', '.join(allowed)} "
+            f"(got 'bad'). {GENERAL_FIX}",
+        )
+
+    def test_kept_turns_below_the_floor_has_a_specific_refusal_and_fix(self) -> None:
+        contents = (FIXTURES / "bad-kept-turns.yaml").read_text(encoding="utf-8")
+        fixture_value = yaml.safe_load(contents)["retention"]["kept_turns"]
+        for value in ("1d", "7d", fixture_value):
+            with self.subTest(value=value):
+                result = load_site_text(contents.replace(
+                    f"kept_turns: {fixture_value}", f"kept_turns: {value}"
+                ))
+                self.assertEqual([error.key_path for error in result.errors], ["retention.kept_turns"])
+                self.assertEqual(
+                    render_errors(result.errors),
+                    "Invalid value for 'retention.kept_turns': expected 'off' or an interval "
+                    f"of at least 60d (got {value!r}). "
+                    "Fix: Set retention.kept_turns to 'off' or an interval of at least 60d in "
+                    "/etc/gideon/site.yaml; consult config/site.example.yaml.",
                 )
 
     def test_shape_refusals(self) -> None:

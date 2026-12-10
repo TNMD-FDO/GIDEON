@@ -13,7 +13,7 @@ from gideon.guardrail import writer
 from gideon.host.courts import default_courts_path, load_court_map
 from gideon.host.report import Problem
 from gideon.host.sysio import Host
-from gideon.improvement.feedback import FeedbackReading
+from gideon.improvement.feedback import SectionRatings
 from gideon.improvement.sections import (
     FEEDBACK_WINDOW_DAYS,
     Context,
@@ -32,7 +32,7 @@ FIXTURE_LINES = tuple(
 
 
 def _context(query: Callable[[str], tuple[str, ...] | Problem]) -> Context:
-    def feedback() -> FeedbackReading:
+    def feedback() -> SectionRatings:
         raise AssertionError("demand unexpectedly read feedback")
 
     return Context(

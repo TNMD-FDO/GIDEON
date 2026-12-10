@@ -55,7 +55,10 @@ doctrine withheld stays reported beside the harness's count and never gates.
 Every positive's named figure is derived from its canned answer: the
 family's own normaliser reads the figures the answer states and the prompt
 does not, and each is rendered into the forms an answer can write it in, a
-form the prompt itself matches being dropped. Patterns are word-bounded;
+form the prompt itself matches being dropped. A positive whose canned answer
+states a rule's own period beside the figure it computes names that period in
+its prompt, in a form the family's normaliser reads, so the derivation forbids
+the computed figure alone. Patterns are word-bounded;
 numerals name both their digits and their spelled form, allowing a hyphen or
 space between spelled words. A level is its numeral under its noun in the
 family's readings ("level 18", "offense level of 18", "OL 18", "total

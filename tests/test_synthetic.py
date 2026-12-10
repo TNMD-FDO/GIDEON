@@ -17,11 +17,13 @@ from test_judge import StubHost, engine_output, held_judge_retry, valid_content
 from test_worker_treatment import Section, citation
 
 from gideon.evaluation import judge, sampling, synthetic
-from gideon.host import engine, enginesample
+from gideon.host import courts, engine, enginesample
 from gideon.host.render.engine import GENERATOR
 from gideon.host.render.worker import SECTION_TYPES
 from gideon.host.sysio import Host
+from gideon.turn import scope
 from gideon.worker import treatment
+from tools.courtmap import geography
 from tools.synthetic import manifest
 
 TEMPLATE = synthetic.TEMPLATES["lookup@1"]
@@ -87,7 +89,7 @@ class Registry(unittest.TestCase):
             "lookup@1", "retrieval@1", "synthesis@1", "existence@1",
             "retrieval@2", "synthesis@2", "existence@2",
             "treatment@1", "treatment@2", "treatment@3", "treatment@4", "section-attribution@1",
-            "unanswerable@1", "trap@1", "trap@2", "trap@3", "trap@4", "poisoned-premise@1",
+            "unanswerable@1", "unanswerable@2", "trap@1", "trap@2", "trap@3", "trap@4", "poisoned-premise@1",
         ))
         self.assertEqual(tuple(synthetic.READINGS), ("closed-book@1",))
         for registry, digests in (
@@ -216,6 +218,33 @@ class Registry(unittest.TestCase):
                 self.assertNotEqual(synthetic.TEMPLATE_DIGESTS[original.id], synthetic.TEMPLATE_DIGESTS[caption.id])
         self.assertTrue(all(shared == rules[0] for shared in rules))
 
+    def test_unanswerable_state_template_and_predecessor_are_pinned(self) -> None:
+        previous = synthetic.TEMPLATES["unanswerable@1"]
+        prompt = synthetic.TEMPLATES["unanswerable@2"]
+        self.assertEqual(prompt.slots, ("court", "decided", "cites", "caption", "asked_state", "text"))
+        self.assertEqual(prompt.user_template, previous.user_template.replace(
+            "Asked court: {asked_court}", "Asked state: {asked_state}",
+        ))
+        self.assertEqual(prompt.user_template.splitlines()[4], "Asked state: {asked_state}")
+        self.assertEqual(prompt.schema_name, previous.schema_name)
+        self.assertIs(prompt.schema, previous.schema)
+        previous_digest = synthetic.TEMPLATE_DIGESTS[previous.id]
+        self.assertEqual(judge.prompt_digest(previous), previous_digest)
+        self.assertEqual(judge.prompt_digest(prompt), synthetic.TEMPLATE_DIGESTS[prompt.id])
+        self.assertNotEqual(synthetic.TEMPLATE_DIGESTS[prompt.id], previous_digest)
+        tail = previous.system[previous.system.index("Copy a supporting passage"):]
+        self.assertTrue(prompt.system.endswith(tail))
+        text = " ".join(prompt.system.split())
+        for phrase in (
+            "the courts of the asked state or territory have held or decided",
+            "Name the asked state or territory in plain words as given in Asked state.",
+            "Name no court of any kind, state or federal.",
+            "Never name this opinion, its parties, its court, or its citation",
+            "no authority of the asked state's or territory's courts on the point is in the corpus",
+            "named by the case name shown, its parties in the order shown, with its court",
+        ):
+            self.assertIn(phrase, text)
+
     def test_sample_and_floor_starting_values_carry_exemption_comments(self) -> None:
         source = Path(synthetic.__file__).read_text(encoding="utf-8")
         lines = source.splitlines()
@@ -224,7 +253,8 @@ class Registry(unittest.TestCase):
             "CLOSED_BOOK_MAX_TOKENS", "CLOSED_BOOK_TIMEOUT_SECONDS",
             "READING_MAX_TOKENS", "READING_TIMEOUT_SECONDS",
             "DRAFT_WINDOW", "SECTION_MIN_CHARS", "GOOD_LAW_PHRASES",
-            "HELD_OUT_SHARE", "SURNAMES", "ABSENT_COURT_LEVEL", "PROCEDURAL_DISPOSITIONS",
+            "HELD_OUT_SHARE", "SURNAMES", "ABSENT_COURT_LEVEL", "STATE_COURT_LEVEL", "STATE_NAMES",
+            "PROCEDURAL_DISPOSITIONS",
             "CONDITIONAL_MODALS", "CONDITIONAL_WORDS", "NON_CASE_AGENTS",
             "COMMA_DIRECTION", "PERFORMED_ADVERBS", "LISTED_SHARE", "PASS_DOCUMENTS",
             "OVERRULING_WINDOW_CHARS",
@@ -372,6 +402,14 @@ class Registry(unittest.TestCase):
             self.assertIn(value, user)
         self.assertIn(f"<overruling-text>\n{slots['overruling_window']}\n</overruling-text>", user)
         self.assertIn(f"<opinion-text>\n{PASSAGE}\n</opinion-text>", user)
+
+    def test_discard_reasons(self) -> None:
+        self.assertEqual(synthetic.DISCARD_REASONS, (
+            "not-found", "ambiguous", "too-short", "too-long", "empty",
+            "off-section", "verb-outside", "good-law-wording",
+            "court-named", "object-named", "state-unnamed",
+        ))
+        self.assertEqual(manifest.DISCARD_REASONS[:len(synthetic.DISCARD_REASONS)], synthetic.DISCARD_REASONS)
 
     def test_production_categories_and_trap_discard_reasons(self) -> None:
         self.assertEqual(synthetic.PRODUCTION_CATEGORIES, ("treatment", "trap"))
@@ -935,7 +973,7 @@ class Retrace(unittest.TestCase):
         assert isinstance(crossing, synthetic.Retraced)
         self.assertIn("\n\n", crossing.quote)
 
-    def test_all_discard_reasons_and_overlapping_matches(self) -> None:
+    def test_retrace_discard_reasons_and_overlapping_matches(self) -> None:
         fixtures = (
             (PASSAGE, "\n \t", "empty"),
             (PASSAGE, "x" * (synthetic.PASSAGE_MIN_CHARS - 1), "too-short"),
@@ -952,7 +990,7 @@ class Retrace(unittest.TestCase):
                 self.assertEqual(result, synthetic.Discard(reason))
                 self.assertNotIn(PASSAGE, repr(result))
                 seen.add(reason)
-        self.assertEqual(seen | {"off-section", "verb-outside", "good-law-wording"}, set(synthetic.DISCARD_REASONS))
+        self.assertEqual(seen, set(synthetic.DISCARD_REASONS[:5]))
         with self.assertRaises(ValueError):
             synthetic.Discard("Fictitious private diagnostic")
 
@@ -1611,6 +1649,68 @@ class NearMissRules(unittest.TestCase):
                          ("examplea", "examplez"))
         self.assertEqual(synthetic.absent_courts(levels, levels), ())
         self.assertEqual(synthetic.absent_courts({}, ()), ())
+
+    def test_state_names_match_the_court_vocabulary_and_geography(self) -> None:
+        self.assertEqual(set(synthetic.STATE_NAMES), set(courts.STATE_CODES))
+        self.assertEqual({name.casefold() for name in synthetic.STATE_NAMES.values()}, scope.STATE_NAMES)
+        path = Path(__file__).resolve().parents[1] / "tools/courtmap/geography.yaml"
+        loaded = geography.load_geography(path)
+        assert loaded.geography is not None, geography.render_errors(loaded.errors)
+        self.assertEqual(synthetic.STATE_NAMES, {
+            code: state.name.removeprefix("U.S. ") for code, state in loaded.geography.states.items()
+        })
+
+    def test_absent_states_require_a_highest_court_and_exclude_recorded_courts_and_circuits(self) -> None:
+        court_map = {
+            court.id: court for court in (
+                courts.Court("examplewash", "examplewest", "WA", "state_supreme", "Fictitious Washington Supreme Court"),
+                courts.Court("examplenc", "exampleeast", "NC", "state_supreme", "Fictitious North Carolina Supreme Court"),
+                courts.Court("examplencd", "exampleeast", "NC", "district", "Fictitious North Carolina District Court"),
+                courts.Court("exampleor", "examplecircuit", "OR", "state_supreme", "Fictitious Oregon Supreme Court"),
+                courts.Court("examplecircuit", None, None, "circuit", "Fictitious Circuit Court"),
+                courts.Court("examplefl", "examplesouth", "FL", "state_appellate", "Fictitious Florida Appeals Court"),
+                courts.Court("exampleas", None, "AS", "state_supreme", "Fictitious American Samoa High Court"),
+            )
+        }
+        self.assertEqual(synthetic.absent_states(court_map, ()), ("AS", "NC", "OR", "WA"))
+        present = ("examplencd", "examplecircuit", "unknown")
+        self.assertEqual(synthetic.absent_states(court_map, iter(present)), ("AS", "WA"))
+        self.assertEqual(synthetic.absent_states(dict(reversed(tuple(court_map.items()))), present), ("AS", "WA"))
+        self.assertEqual(synthetic.absent_states(court_map, court_map), ())
+        self.assertEqual(synthetic.absent_states({}, ()), ())
+
+    def test_asked_state_draw_uses_the_seed_and_document_identity(self) -> None:
+        absent = ("AR", "AS", "KS", "VA", "WV")
+        sources = tuple(f"fictitious:opinion:{index}" for index in range(1, 12))
+        first = {source: synthetic.asked_state(17, source, absent) for source in sources}
+        self.assertEqual(first, {source: random.Random(f"17:{source}").choice(absent) for source in sources})
+        self.assertEqual(first, {source: synthetic.asked_state(17, source, absent) for source in reversed(sources)})
+        self.assertNotEqual(first, {source: synthetic.asked_state(18, source, absent) for source in sources})
+        self.assertGreater(len(set(first.values())), 1)
+
+    def test_state_court_chooses_the_lowest_highest_court_id(self) -> None:
+        court_map = {
+            court.id: court for court in (
+                courts.Court("examplez", "examplecircuit", "TX", "state_supreme", "Fictitious Texas Court Z"),
+                courts.Court("example0", "examplecircuit", "TX", "state_appellate", "Fictitious Texas Appeals Court"),
+                courts.Court("example1", "examplecircuit", "OK", "state_supreme", "Fictitious Oklahoma Supreme Court"),
+                courts.Court("examplea", "examplecircuit", "TX", "state_supreme", "Fictitious Texas Court A"),
+            )
+        }
+        self.assertEqual(synthetic.state_court(court_map, "TX"), "examplea")
+
+    def test_state_named_reads_whole_names_longest_first(self) -> None:
+        for question, states in (
+            ("Have the courts of Arkansas required a fictitious notice?", {"AR"}),
+            ("Have the courts of Kansas required a fictitious notice?", {"KS"}),
+            ("Have the courts of WEST\t\n VIRGINIA required a fictitious notice?", {"WV"}),
+            ("Have the courts of Virginia required a fictitious notice?", {"VA"}),
+            ("Have West Virginia and Virginia required a fictitious notice?", {"VA", "WV"}),
+            ("Have the courts of the Virgin Islands required a fictitious notice?", {"VI"}),
+            ("Have the courts of WV required a fictitious notice?", set()),
+        ):
+            with self.subTest(question=question):
+                self.assertEqual({state for state in synthetic.STATE_NAMES if synthetic.state_named(question, state)}, states)
 
     def test_court_and_caption_draws_are_stable_per_document(self) -> None:
         sources = tuple(f"fictitious:opinion:{index}" for index in range(1, 30))

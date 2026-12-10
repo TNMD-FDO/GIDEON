@@ -12,8 +12,14 @@ from gideon.host import stack
 from gideon.host.corpus import record
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, Host, PathLike
-from gideon.improvement.feedback import FeedbackReading
-from gideon.improvement.sections import Context, SectionReport, read_rows, upstream
+from gideon.improvement.feedback import SectionRatings
+from gideon.improvement.sections import (
+    FEEDBACK_WINDOW_DAYS,
+    Context,
+    SectionReport,
+    read_rows,
+    upstream,
+)
 from gideon.improvement.triggers import TriggerRegistry
 
 RENDERED = Path("/tmp/fictional-rendered")
@@ -90,7 +96,7 @@ class UpstreamSectionCase(unittest.TestCase):
             registry=cast(TriggerRegistry, None),
             build_box=build_box,
             query=lambda sql: read_rows(cast(Host, host), RENDERED, sql),
-            feedback=lambda: FeedbackReading((), 0),
+            feedback=lambda: SectionRatings((), 0, 0, "listed", FEEDBACK_WINDOW_DAYS),
             now=lambda: 0.0,
         )
         result = upstream.UPSTREAM_SECTION.render(context)

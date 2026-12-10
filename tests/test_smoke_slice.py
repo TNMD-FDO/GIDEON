@@ -43,7 +43,9 @@ from test_research_qa_slice import (
     SECTION_ATTRIBUTION,
     TREATMENT,
     UNANSWERABLE,
+    ResearchQAHost,
     _case,
+    _set,
 )
 
 import gideon
@@ -273,6 +275,21 @@ class CommandDoorHost(JudgingDoorHost):
 
 class SmokeRunner(unittest.TestCase):
     """The composite gates zero-tolerance guardrail facts and image-leg failures."""
+
+    def test_smoke_answers_a_research_claim_without_grading_it(self) -> None:
+        case = _case(1, category="lookup")
+        host = ResearchQAHost()
+        host.queue_claim_turn(1, "Fictitious panel required a written notice.")
+        spec = SLICE_RUNNERS["smoke"]
+
+        result = spec.runner(_set(case, slice_name="smoke"), "smoke", host.context(support_prompt_id=spec.support_prompt))
+
+        self.assertTrue(result.verdict, result.report)
+        row, = result.results
+        self.assertEqual((row.case_id, row.metrics["end"]), (case["id"], "complete"))
+        self.assertIsNone(row.support)
+        self.assertEqual(host.judge_requests, [])
+        self.assertIn("span grounding: not yet measurable", result.report.splitlines())
 
     def test_image_leg_timeout_exit_and_empty_reply_block_smoke(self) -> None:
         for failure in ("timeout", "exit", "empty"):

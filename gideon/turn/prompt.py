@@ -249,6 +249,22 @@ def stated_scope_line(named_courts: Sequence[str], searched_courts: Sequence[str
     return _STATED_SCOPE_LINE.format(named=", ".join(named_courts), search=search)
 
 
+def attribution_heading(hit: EvidenceHit) -> str:
+    """Build the case, court, year, tier, and section shown for a passage."""
+
+    tier = TIER_LABELS.get(hit.authority_tier)
+    if tier is None:
+        raise ValueError(f"unsupported authority tier at evidence position {hit.number}")
+    section = SECTION_LABELS.get(hit.section_type)
+    if section is None:
+        raise ValueError(f"unsupported section type at evidence position {hit.number}")
+    name = hit.case_name or "Case name unavailable"
+    court_year = " ".join(part for part in (hit.court, str(hit.year) if hit.year is not None else None) if part)
+    if court_year:
+        name += f" ({court_year})"
+    return f"{name} | {tier} | {section}"
+
+
 def _evidence_block(hits: Sequence[EvidenceHit]) -> str:
     if research.RESEARCH_CONFIG["evidence_order"] != "tier":
         raise ValueError("unsupported evidence_order")
@@ -256,17 +272,7 @@ def _evidence_block(hits: Sequence[EvidenceHit]) -> str:
     for position, hit in enumerate(hits, 1):
         if hit.number != position:
             raise ValueError(f"evidence number does not match position {position}")
-        tier = TIER_LABELS.get(hit.authority_tier)
-        if tier is None:
-            raise ValueError(f"unsupported authority tier at evidence position {position}")
-        section = SECTION_LABELS.get(hit.section_type)
-        if section is None:
-            raise ValueError(f"unsupported section type at evidence position {position}")
-        name = hit.case_name or "Case name unavailable"
-        court_year = " ".join(part for part in (hit.court, str(hit.year) if hit.year is not None else None) if part)
-        if court_year:
-            name += f" ({court_year})"
-        heading = f"[SRC:{hit.number}] {name} | {tier} | {section}"
+        heading = f"[SRC:{hit.number}] {attribution_heading(hit)}"
         if hit.risk_state is not None:
             treatment = " ".join(part for part in (hit.risk_state, hit.risk_parenthetical) if part)
             heading += f" | Treatment signal: {treatment}"

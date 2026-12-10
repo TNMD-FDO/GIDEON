@@ -1,4 +1,4 @@
-"""The office ``feedback`` section: the window's ratings counted by model.
+"""The office ``feedback`` section counts Legal's ratings in the source's window.
 
 A ``rated`` row is never ``fired``: a thumbs-down becomes a person's step only
 through the monthly packet, so the report's fired count and ``status``'s
@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from typing import Final
 
 from gideon.host.report import Problem
-from gideon.improvement.feedback import DOWN_REASONS, NO_REASON, FeedbackReading
+from gideon.improvement.feedback import DOWN_REASONS, NO_REASON, SectionRatings
 from gideon.improvement.sections import (
-    FEEDBACK_WINDOW_DAYS,
     RATED_STATE,
+    RATINGS_SOURCE_WORDS,
     Context,
     Row,
     Scope,
@@ -22,7 +22,7 @@ from gideon.improvement.sections import (
     window_cutoff,
 )
 
-HEADER_DETAIL: Final[str] = "{ratings} ratings in the last {days} days, {listed} listed"
+HEADER_DETAIL: Final[str] = "{ratings} ratings in the last {days} days from {source}, {read} read"
 ROW_DETAIL: Final[str] = "up {up}, down {down}{reasons}, newest {newest}"
 
 
@@ -40,10 +40,10 @@ class ModelRatings:
     down_by_reason: tuple[tuple[str, int], ...]
 
 
-def summarise(reading: FeedbackReading, now: float) -> dict[str, ModelRatings]:
+def summarise(reading: SectionRatings, now: float) -> dict[str, ModelRatings]:
     """Count the window's ratings by model id, in id order."""
 
-    cutoff = window_cutoff(now)
+    cutoff = window_cutoff(now, reading.days)
     ups: Counter[str] = Counter()
     newest: dict[str, int] = {}
     downs: dict[str, Counter[str]] = {}
@@ -72,7 +72,7 @@ def summarise(reading: FeedbackReading, now: float) -> dict[str, ModelRatings]:
 
 @dataclass(frozen=True, slots=True)
 class FeedbackSection:
-    """Report the ratings the frontend lists, one row per rated model."""
+    """Report Legal's ratings from the kept turns or the frontend."""
 
     name: str = "feedback"
     scope: Scope = "office"
@@ -86,11 +86,11 @@ class FeedbackSection:
 
         summaries = summarise(reading, context.now())
         ratings = sum(summary.up + summary.down for summary in summaries.values())
-        listed = len(reading.records) + reading.skipped
         detail = HEADER_DETAIL.format(
             ratings=ratings,
-            days=FEEDBACK_WINDOW_DAYS,
-            listed=listed,
+            days=reading.days,
+            source=RATINGS_SOURCE_WORDS[reading.source],
+            read=reading.read,
         )
         if reading.skipped:
             detail += f", {reading.skipped} unreadable"

@@ -18,8 +18,11 @@ from .instruction import instruct_completion_body
 from .model import (
     MODEL_NOT_FOUND_ERROR,
     MODEL_NOT_FOUND_STATUS,
+    TEXT_ONLY_ERROR,
+    TEXT_ONLY_STATUS,
     address_completion_body,
     admits_model,
+    admits_text,
 )
 from .settings import Settings
 from .sse import DONE_EVENT, EventReassembler, is_event_stream
@@ -69,10 +72,10 @@ async def run_with_disconnect(work: Callable[[], Awaitable[None]], receive: Rece
 class CompletionRelay:
     """Relay one judged completion response as a stream or after reading it in full.
 
-    Admission precedes instruction and judging. The judged state reads the
-    instructed body before its model is addressed to the engine, keeping the
-    trip's branch on General's id while both see the same messages.
-    A search-query task call's row is recorded after admission.
+    Model admission and then text admission precede the search-query task
+    call's row, instruction, and judging. The judged state reads the instructed
+    body before its model is addressed to the engine, keeping the trip's branch
+    on General's id while both see the same messages.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -92,6 +95,11 @@ class CompletionRelay:
                 await JSONResponse(
                     MODEL_NOT_FOUND_ERROR, status_code=MODEL_NOT_FOUND_STATUS
                 )(scope, receive, send)
+                return
+            if not admits_text(body):
+                await JSONResponse(TEXT_ONLY_ERROR, status_code=TEXT_ONLY_STATUS)(
+                    scope, receive, send
+                )
                 return
             source = judged.source_for_header(
                 request.headers.getlist(self._settings.source_header), self._settings.eval_identity

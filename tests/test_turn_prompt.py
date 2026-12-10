@@ -35,6 +35,7 @@ from gideon.turn.prompt import (
     OutOfCorpusCourt,
     OutOfCorpusObject,
     PromptProvenance,
+    attribution_heading,
     legal_messages,
     legal_system,
     repair_messages,
@@ -86,8 +87,10 @@ class LegalPrompt(unittest.TestCase):
         self.assertEqual(heading, "Evidence")
         for hit, passage in zip(self.hits, passages, strict=True):
             header, text = passage.split("\n", 1)
-            self.assertTrue(header.startswith(f"[SRC:{hit.number}] {hit.case_name}"))
-            _, tier, section, *treatment = header.split(" | ")
+            tag = f"[SRC:{hit.number}] "
+            self.assertTrue(header.startswith(f"{tag}{hit.case_name}"))
+            name, tier, section, *treatment = header.removeprefix(tag).split(" | ")
+            self.assertEqual(attribution_heading(hit), " | ".join((name, tier, section)))
             self.assertEqual((tier, section), (TIER_LABELS[hit.authority_tier], SECTION_LABELS[hit.section_type]))
             self.assertEqual(treatment, (
                 [f"Treatment signal: {hit.risk_state} {hit.risk_parenthetical}"] if hit.risk_state is not None else []
@@ -256,6 +259,13 @@ class LegalPrompt(unittest.TestCase):
                 self.assertNotIn("777 F.3d 901", header)
                 self.assertNotIn("No. 99-901", header)
                 self.assertEqual(body, text)
+
+    def test_attribution_heading_refuses_unknown_tier_and_section(self) -> None:
+        hit = self.hits[0]
+        with self.assertRaisesRegex(ValueError, f"unsupported authority tier at evidence position {hit.number}"):
+            attribution_heading(replace(hit, authority_tier=cast(AuthorityTier, "fictitious-tier")))
+        with self.assertRaisesRegex(ValueError, f"unsupported section type at evidence position {hit.number}"):
+            attribution_heading(replace(hit, section_type="fictitious-section"))
 
     def test_provenance_stands_with_empty_evidence_and_no_missing_objects(self) -> None:
         filters = ("Scope includes the fictitious harbor courts.", "The district court filter was applied.")

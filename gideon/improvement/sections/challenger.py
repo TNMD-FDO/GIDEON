@@ -74,6 +74,7 @@ _KINDS: Final[frozenset[str]] = frozenset(
         "engine-verify",
         "manual",
         "cross-judge",
+        "self-agreement",
     }
 )
 

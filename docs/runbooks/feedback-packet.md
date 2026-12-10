@@ -1,6 +1,6 @@
 # The feedback packet
 
-Users rate General's and Legal's answers with a thumb up or down, and `gideon proposals` counts those ratings by model and never shows their text. Once a month an office's computer systems administrator (CSA) turns the month's thumbs-down turns into a **candidate packet**: one plain-text page, read on the box by a person, holding each disliked turn's question and answer beside its ids. The person reads the page, writes candidate questions for the evaluation set **in their own words**, and deletes the packet when they are done. No one else reads it, nothing leaves the box with it, and no backup set carries it.
+Users rate General's and Legal's answers with a thumb up or down, and `gideon proposals` counts Legal's ratings and never shows their text. Once a month an office's computer systems administrator (CSA) turns the month's thumbs-down turns into a **candidate packet**: one plain-text page, read on the box by a person, holding each disliked turn's question and answer beside its ids. The person reads the page, writes candidate questions for the evaluation set **in their own words**, and deletes the packet when they are done. No one else reads it, nothing leaves the box with it, and no backup set carries it.
 
 ## 1. Who runs it, and when
 
@@ -118,7 +118,9 @@ A block with no reviewed line is not a candidate yet. The same file carries on m
 
 ## 7. Where a candidate goes next
 
-A candidate is not an evaluation case until a person has added it and an attorney has signed it off. At the evaluation set's next version, its maintainers take the reviewed questions from the candidates file and add each as an unsigned research question in the new set version, by a person's commit. Each then gets a drafted answer, and the sign-off round sends it to an attorney, whose acceptance or correction is what makes it a case. A candidate the attorney rejects does not enter the set.
+Run the candidates intake on the server when preparing the next version of the evaluation set. For the command, category rules, and commit steps, see the [candidates intake procedure](../../eval/sets/eval-v1/research-qa/README.md#candidates-intake).
+
+The intake appends all reviewed blocks together. If a question fails the redaction checks, lacks a valid review marker, or repeats a question in the target set or the candidates file, the intake names the block by number and writes nothing. Each appended record is an unsigned research question that records the reviewer's role id and the review date. Draft an answer for each question and send it to an attorney for sign-off. The question can count in an evaluation once its answer is signed and the case is included in the evaluation's list of cases.
 
 ## 8. Deleting old packets
 

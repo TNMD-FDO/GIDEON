@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import unittest
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict
 from pathlib import Path
@@ -18,10 +19,14 @@ from test_stores import FakeHost
 from gideon.host import keptturns, owuifeedbackshapes, sessionhook, stack, stores
 from gideon.host.render import owui
 from gideon.host.render.compose import service_blocks
+from gideon.host.report import Problem
 from gideon.improvement import owuisnapshot
 
 FIXTURE = (Path(__file__).parent / "fixtures/frontend/kept-turns.jsonl").read_text(encoding="utf-8")
-CLOCK, UP, DOWN, BOOLEAN, MARKER, RECENT = (json.loads(line) for line in FIXTURE.splitlines())
+CLOCK, UP, DOWN, BOOLEAN, MARKER, ABSENT, ORPHAN, RECENT = (
+    json.loads(line) for line in FIXTURE.splitlines()
+)
+BOUNDARY = UP["updated_at"]
 READ_SECOND = CLOCK[owuifeedbackshapes.READ_SECOND_KEY]
 RENDERED = Path("/fictional/rendered")
 DIAGNOSTIC = f"{UP['question']}\n{UP['answer']}"
@@ -87,6 +92,21 @@ class CaptureHost(FakeHost):
         return "changed" if changed else "unchanged"
 
 
+def _fixture_swept_chats(chat_ids: frozenset[str]) -> frozenset[str]:
+    return chat_ids & {ORPHAN["chat_id"]}
+
+
+def _capture(
+    host: CaptureHost,
+    *,
+    boundary: int = BOUNDARY,
+    read_swept_chats: Callable[[frozenset[str]], frozenset[str] | Problem] = _fixture_swept_chats,
+) -> keptturns.CaptureResult:
+    return keptturns.capture(
+        host, RENDERED, boundary=boundary, read_swept_chats=read_swept_chats,
+    )
+
+
 class Capture(unittest.TestCase):
     def assert_problem(self, result: keptturns.CaptureResult, message: str) -> None:
         problem = result.problem
@@ -96,12 +116,16 @@ class Capture(unittest.TestCase):
 
     def test_copies_fixture_rows_and_confirms_only_settled_ratings(self) -> None:
         host = CaptureHost()
-        result = keptturns.capture(host, RENDERED)
+        result = _capture(host)
 
+        uncopied = frozenset(row["id"] for row in (BOOLEAN, ABSENT))
         self.assertEqual(result, keptturns.CaptureResult(
-            read=5, new=3, unreadable=2, confirmed={row["id"]: row["updated_at"] for row in (UP, DOWN)},
+            read=7, new=4, unreadable=1, uncopied=len(uncopied), uncopied_ids=uncopied,
+            confirmed={row["id"]: row["updated_at"] for row in (UP, DOWN, BOOLEAN, ABSENT, ORPHAN)},
+            seen=frozenset(row["id"] for row in (UP, DOWN, BOOLEAN, MARKER, ABSENT, ORPHAN, RECENT)),
+            unrated=frozenset({BOOLEAN["id"]}), complete=True, swept_chats=frozenset({ORPHAN["chat_id"]}),
         ))
-        self.assertEqual(host.rows.keys(), {row["id"] for row in (UP, DOWN, RECENT)})
+        self.assertEqual(host.rows.keys(), {row["id"] for row in (UP, DOWN, ORPHAN, RECENT)})
         self.assertEqual(host.rows[UP["id"]], {
             "rating_id": UP["id"], "chat_id": UP["chat_id"], "message_id": UP["message_id"],
             "model_id": UP["model_id"], "thumb": "up", "reason": None, "question": UP["question"],
@@ -113,17 +137,62 @@ class Capture(unittest.TestCase):
             "created_at": DOWN["created_at"], "updated_at": DOWN["updated_at"],
         })
         self.assertIsNone(host.rows[RECENT["id"]]["reason"])
+        for identifier in (*result.seen, *result.swept_chats):
+            self.assertNotIn(identifier, repr(result))
+
+    def test_reader_failure_holds_every_absent_chat_rating_and_keeps_other_ratings(self) -> None:
+        unrated = dict(ABSENT, id="fictional-unrated-absent-chat", rating=0)
+        expired = dict(ORPHAN, id="fictional-expired-absent-chat", updated_at=BOUNDARY - 1)
+        rows = (UP, ABSENT, ORPHAN, unrated, expired)
+        host = CaptureHost(read_lines(*rows))
+        problem = Problem("fictitious swept-chat read failed", "Check the fictitious audit log.")
+        chat_reads: list[frozenset[str]] = []
+
+        def read_swept_chats(chat_ids: frozenset[str]) -> Problem:
+            self.assertEqual(host.scripts, [])
+            chat_reads.append(chat_ids)
+            return problem
+
+        result = _capture(host, read_swept_chats=read_swept_chats)
+
+        self.assertEqual(chat_reads, [frozenset({ABSENT["chat_id"], ORPHAN["chat_id"]})])
+        self.assertEqual(result, keptturns.CaptureResult(
+            read=len(rows), new=1, seen=frozenset(row["id"] for row in rows), complete=True,
+            confirmed={UP["id"]: UP["updated_at"]}, unrated=frozenset({unrated["id"]}),
+            problem=problem,
+        ))
+        self.assertEqual(host.rows.keys(), {UP["id"]})
+
+    def test_partial_read_keeps_shaped_ids_and_counts_recent_uncopied_ratings(self) -> None:
+        confirm_before = READ_SECOND - keptturns.CONFIRMATION_MARGIN_SECONDS
+        unrated = dict(BOOLEAN, updated_at=confirm_before)
+        absent = dict(ABSENT, updated_at=confirm_before)
+        without_id = {key: value for key, value in MARKER.items() if key != owuifeedbackshapes.ID_KEY}
+        host = CaptureHost(read_lines(UP, unrated, absent, MARKER, without_id))
+
+        result = _capture(host)
+
+        uncopied_ids = frozenset({unrated["id"], absent["id"]})
+        self.assertEqual(result, keptturns.CaptureResult(
+            read=5, new=1, unreadable=2, uncopied=len(uncopied_ids), uncopied_ids=uncopied_ids,
+            confirmed={UP["id"]: UP["updated_at"]}, complete=False,
+            seen=frozenset(row["id"] for row in (UP, unrated, absent, MARKER)),
+            unrated=frozenset({unrated["id"]}), problem=result.problem,
+        ))
+        assert result.problem is not None
+        self.assertEqual(result.problem.problem, "kept turn read returned a line with no rating id")
+        self.assertEqual(host.rows.keys(), {UP["id"]})
 
     def test_thumb_and_reason_updates_keep_the_rating_id(self) -> None:
         host = CaptureHost(read_lines(UP))
-        self.assertEqual(keptturns.capture(host, RENDERED).new, 1)
+        self.assertEqual(_capture(host).new, 1)
         rating_id = UP["id"]
         for offset, reason in enumerate(owuifeedbackshapes.DOWN_REASONS[:2], 1):
             with self.subTest(reason=reason):
                 stamp = UP["updated_at"] + offset
                 host.source = read_lines(dict(UP, rating=-1, reason=reason, updated_at=stamp))
-                self.assertEqual(keptturns.capture(host, RENDERED), keptturns.CaptureResult(
-                    read=1, changed=1, confirmed={rating_id: stamp},
+                self.assertEqual(_capture(host), keptturns.CaptureResult(
+                    read=1, changed=1, confirmed={rating_id: stamp}, seen=frozenset({rating_id}), complete=True,
                 ))
                 self.assertEqual(host.rows.keys(), {rating_id})
                 self.assertEqual(host.rows[rating_id]["thumb"], "down")
@@ -131,27 +200,30 @@ class Capture(unittest.TestCase):
 
     def test_time_only_move_is_unchanged_and_an_older_copy_is_stale(self) -> None:
         host = CaptureHost(read_lines(UP))
-        self.assertEqual(keptturns.capture(host, RENDERED).new, 1)
+        self.assertEqual(_capture(host).new, 1)
         rating_id = UP["id"]
         stamp = UP["updated_at"] + 1
         host.source = read_lines(dict(UP, updated_at=stamp))
-        self.assertEqual(keptturns.capture(host, RENDERED), keptturns.CaptureResult(
-            read=1, unchanged=1, confirmed={rating_id: stamp},
+        self.assertEqual(_capture(host), keptturns.CaptureResult(
+            read=1, unchanged=1, confirmed={rating_id: stamp}, seen=frozenset({rating_id}), complete=True,
         ))
         self.assertEqual(host.rows[rating_id]["updated_at"], stamp)
 
         before = host.rows[rating_id].copy()
         host.source = read_lines(dict(UP, answer="An invented older answer."))
-        self.assertEqual(keptturns.capture(host, RENDERED), keptturns.CaptureResult(read=1, stale=1))
+        self.assertEqual(_capture(host), keptturns.CaptureResult(
+            read=1, stale=1, seen=frozenset({rating_id}), complete=True,
+        ))
         self.assertEqual(host.rows[rating_id], before)
 
     def test_second_version_at_the_same_second_is_copied(self) -> None:
         host = CaptureHost(read_lines(UP))
-        self.assertEqual(keptturns.capture(host, RENDERED).new, 1)
+        self.assertEqual(_capture(host).new, 1)
         version = dict(UP, answer="An invented second answer.")
         host.source = read_lines(version)
-        self.assertEqual(keptturns.capture(host, RENDERED), keptturns.CaptureResult(
+        self.assertEqual(_capture(host), keptturns.CaptureResult(
             read=1, changed=1, confirmed={version["id"]: version["updated_at"]},
+            seen=frozenset({version["id"]}), complete=True,
         ))
         self.assertEqual(host.rows[version["id"]]["answer"], version["answer"])
         self.assertEqual(host.rows[version["id"]]["updated_at"], version["updated_at"])
@@ -163,20 +235,43 @@ class Capture(unittest.TestCase):
         outside = dict(UP, id="fictional-outside", updated_at=boundary - 1)
         host = CaptureHost(read_lines(inside, edge, outside))
 
-        self.assertEqual(keptturns.capture(host, RENDERED), keptturns.CaptureResult(
+        self.assertEqual(_capture(host), keptturns.CaptureResult(
             read=3, new=3, confirmed={outside["id"]: outside["updated_at"]},
+            seen=frozenset(row["id"] for row in (inside, edge, outside)), complete=True,
         ))
         self.assertEqual({rid: row["updated_at"] for rid, row in host.rows.items()}, {
             row["id"]: row["updated_at"] for row in (inside, edge, outside)
         })
+
+    def test_ratings_past_the_boundary_are_uncopied_and_only_confirmed_when_settled(self) -> None:
+        confirm_before = READ_SECOND - keptturns.CONFIRMATION_MARGIN_SECONDS
+        boundary = confirm_before + 1
+        settled = dict(UP, id="fictional-expired-settled", updated_at=boundary - 2)
+        recent = dict(UP, id="fictional-expired-recent", updated_at=boundary - 1)
+        equal = dict(UP, id="fictional-equal-to-cutoff", updated_at=boundary)
+        younger = dict(UP, id="fictional-younger-than-cutoff", updated_at=boundary + 1)
+        host = CaptureHost(read_lines(settled, recent, equal, younger))
+
+        result = _capture(host, boundary=boundary)
+
+        uncopied_ids = frozenset((settled["id"], recent["id"]))
+        self.assertEqual(result, keptturns.CaptureResult(
+            read=4, new=2, uncopied=len(uncopied_ids), uncopied_ids=uncopied_ids,
+            confirmed={settled["id"]: settled["updated_at"]},
+            seen=frozenset(row["id"] for row in (settled, recent, equal, younger)), complete=True,
+        ))
+        self.assertEqual(host.rows.keys(), {equal["id"], younger["id"]})
+        for rating_id in uncopied_ids:
+            self.assertNotIn(rating_id, repr(result))
 
     def test_duplicate_ids_keep_only_the_newest_line(self) -> None:
         newest = dict(UP, updated_at=UP["updated_at"] + 2, question="An invented replacement question?")
         older = dict(UP, updated_at=UP["updated_at"] + 1)
         host = CaptureHost(read_lines(UP, newest, older))
 
-        self.assertEqual(keptturns.capture(host, RENDERED), keptturns.CaptureResult(
+        self.assertEqual(_capture(host), keptturns.CaptureResult(
             read=3, new=1, unreadable=2, confirmed={newest["id"]: newest["updated_at"]},
+            seen=frozenset({newest["id"]}), complete=True,
         ))
         (script,) = host.scripts
         (copied,) = host.payload(script)
@@ -186,26 +281,39 @@ class Capture(unittest.TestCase):
     def test_unreadable_lines_never_reach_the_writer(self) -> None:
         without_id = UP.copy()
         del without_id["id"]
+        rating_id = UP["id"]
         cases = {
-            "marker": json.dumps(MARKER),
-            "malformed JSON": "{invented",
-            "non-object": json.dumps([UP]),
-            "absent id": json.dumps(without_id),
-            "malformed id": json.dumps(dict(UP, id="fictional rating")),
-            "unknown thumb": json.dumps(dict(UP, rating=0)),
-            "boolean thumb": json.dumps(BOOLEAN),
-            "non-integer time": json.dumps(dict(UP, created_at=str(UP["created_at"]))),
-            "boolean time": json.dumps(dict(UP, updated_at=True)),
-            "non-text question": json.dumps(dict(UP, question=["An invented question?"])),
-            "non-text answer": json.dumps(dict(UP, answer=3)),
-            "NUL": json.dumps(dict(UP, question="An invented\x00 question?")),
-            "surrogate": json.dumps(dict(UP, answer="An invented\ud800 answer.")),
+            "marker": (json.dumps(MARKER), MARKER["id"]),
+            "malformed JSON": ("{invented", None),
+            "non-object": (json.dumps([UP]), None),
+            "absent id": (json.dumps(without_id), None),
+            "malformed id": (json.dumps(dict(UP, id="fictional rating")), None),
+            "non-integer time": (json.dumps(dict(UP, created_at=str(UP["created_at"]))), rating_id),
+            "boolean time": (json.dumps(dict(UP, updated_at=True)), rating_id),
+            "non-text question": (json.dumps(dict(UP, question=["An invented question?"])), rating_id),
+            "non-text answer": (json.dumps(dict(UP, answer=3)), rating_id),
+            "NUL": (json.dumps(dict(UP, question="An invented\x00 question?")), rating_id),
+            "surrogate": (json.dumps(dict(UP, answer="An invented\ud800 answer.")), rating_id),
+            "invalid chat presence": (json.dumps(dict(UP, chat_present="fictional")), rating_id),
+            "invalid absent chat id": (json.dumps(dict(ABSENT, chat_id="fictional chat")), ABSENT["id"]),
         }
-        for name, line in cases.items():
+        for name, (line, identifier) in cases.items():
             with self.subTest(name=name):
                 host = CaptureHost(read_lines() + line + "\n")
-                self.assertEqual(keptturns.capture(host, RENDERED), keptturns.CaptureResult(read=1, unreadable=1))
+                seen = frozenset() if identifier is None else frozenset({identifier})
+                result = _capture(host)
+                self.assertEqual(result, keptturns.CaptureResult(
+                    read=1, unreadable=1, seen=seen, complete=identifier is not None,
+                    problem=result.problem,
+                ))
                 self.assertEqual(len(host.calls), 1)
+                # A line with no rating id leaves the read partial, and the run says so.
+                if identifier is None:
+                    assert result.problem is not None
+                    self.assertEqual(result.problem.problem, "kept turn read returned a line with no rating id")
+                    self.assertIn("logs postgres", result.problem.fix)
+                else:
+                    self.assertIsNone(result.problem)
 
     def test_read_failures_report_only_the_action_or_exit_code(self) -> None:
         for failure, message in (
@@ -217,9 +325,10 @@ class Capture(unittest.TestCase):
                 host.read_failure = failure
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with redirect_stdout(stdout), redirect_stderr(stderr):
-                    result = keptturns.capture(host, RENDERED)
+                    result = _capture(host)
                 self.assert_problem(result, message)
                 self.assertEqual(result.read, 0)
+                self.assertFalse(result.complete)
                 self.assertEqual(len(host.calls), 1)
                 self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
                 for key in ("question", "answer"):
@@ -234,9 +343,10 @@ class Capture(unittest.TestCase):
         for source in sources:
             with self.subTest(source=source):
                 host = CaptureHost(source)
-                result = keptturns.capture(host, RENDERED)
+                result = _capture(host)
                 self.assert_problem(result, "kept turn read returned no valid database clock")
                 self.assertEqual(result.read, 0)
+                self.assertFalse(result.complete)
                 self.assertEqual(len(host.calls), 1)
 
     def test_failed_second_batch_keeps_the_first_confirmed(self) -> None:
@@ -244,11 +354,12 @@ class Capture(unittest.TestCase):
         host.write_replies[2] = (9, f"{DOWN['id']}|new\n", DIAGNOSTIC)
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(keptturns, "BATCH_SIZE", 1), redirect_stdout(stdout), redirect_stderr(stderr):
-            result = keptturns.capture(host, RENDERED)
+            result = _capture(host)
 
         self.assert_problem(result, "kept turn write failed with exit code 9")
         self.assertEqual(result, keptturns.CaptureResult(
             read=3, new=1, confirmed={UP["id"]: UP["updated_at"]}, problem=result.problem,
+            seen=frozenset(row["id"] for row in (UP, DOWN, RECENT)), complete=True,
         ))
         self.assertEqual(host.rows.keys(), {UP["id"]})
         self.assertEqual(len(host.scripts), 2)
@@ -270,9 +381,12 @@ class Capture(unittest.TestCase):
             with self.subTest(name=name):
                 host = CaptureHost(read_lines(UP, DOWN))
                 host.write_replies[1] = (0, reply, "")
-                result = keptturns.capture(host, RENDERED)
+                result = _capture(host)
                 self.assert_problem(result, "kept turn write returned invalid batch outcomes")
-                self.assertEqual(result, keptturns.CaptureResult(read=2, problem=result.problem))
+                self.assertEqual(result, keptturns.CaptureResult(
+                    read=2, seen=frozenset(row["id"] for row in (UP, DOWN)), complete=True,
+                    problem=result.problem,
+                ))
 
     def test_only_the_bind_argument_carries_text_and_no_rater_is_copied(self) -> None:
         rater = "fictional-rater"
@@ -280,14 +394,15 @@ class Capture(unittest.TestCase):
         host = CaptureHost(read_lines(updated))
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
-            result = keptturns.capture(host, RENDERED)
+            result = _capture(host)
         self.assertIsNone(result.problem)
         self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
 
         (script,) = host.scripts
         statement, bind, execute = script.rstrip("\n").rsplit("\n", 2)
-        turn = keptturns._decode_turn(json.dumps(updated))
-        assert turn is not None
+        rating = keptturns._decode_rating(updated, updated["id"])
+        assert rating is not None and rating.turn is not None
+        turn = rating.turn
         self.assertEqual(repr(turn), "KeptTurn")
         payload = asdict(turn)
         for key in ("question", "answer", "reason"):
@@ -307,14 +422,14 @@ class Capture(unittest.TestCase):
         self.assertNotIn(rater, repr(payload))
 
         host.source = read_lines(DOWN)
-        self.assertIsNone(keptturns.capture(host, RENDERED).problem)
+        self.assertIsNone(_capture(host).problem)
         next_statement, next_bind, _ = host.scripts[-1].rstrip("\n").rsplit("\n", 2)
         self.assertEqual(next_statement, statement)
         self.assertNotEqual(next_bind, bind)
 
     def test_writer_updates_content_only_for_current_or_newer_stamps(self) -> None:
         host = CaptureHost(read_lines(UP))
-        self.assertEqual(keptturns.capture(host, RENDERED).new, 1)
+        self.assertEqual(_capture(host).new, 1)
         (script,) = host.scripts
         statement = " ".join(script.split("\n\\bind", 1)[0].split())
 
@@ -350,7 +465,9 @@ class Statements(unittest.TestCase):
 
     def test_capture_guards_json_before_extraction_and_filters_only_the_requested_model(self) -> None:
         host = CaptureHost(read_lines())
-        self.assertIsNone(keptturns.capture(host, RENDERED).problem)
+        result = _capture(host)
+        self.assertIsNone(result.problem)
+        self.assertTrue(result.complete)
         ((_, read),) = host.calls
         assert read is not None
         self.assertEqual(read, owuifeedbackshapes.capture_statement(owui.LEGAL_PIPE_ID))
@@ -373,6 +490,18 @@ class Statements(unittest.TestCase):
         self.assertIn("ELSE json_build_object('id', id, 'unreadable', true)", read)
         self.assertIn("WHERE readable IS NOT NULL", read)
         self.assertIn("extract(epoch FROM statement_timestamp())", read)
+        chat_key = owuifeedbackshapes.CHAT_ID_KEY
+        present_key = owuifeedbackshapes.CHAT_PRESENT_KEY
+        table = owuifeedbackshapes.CHAT_TABLE
+        recorded = " ".join(read.split())
+        self.assertIn(f"meta->>'{chat_key}' AS {chat_key}", recorded)
+        self.assertIn(
+            f"'{chat_key}', {chat_key}, '{present_key}', CASE WHEN {chat_key} IS NOT NULL THEN EXISTS ( "
+            f"SELECT 1 FROM {table} WHERE {table}.id = snapshot_fields.{chat_key} ) END,",
+            recorded,
+        )
+        self.assertIn("SELECT 0 AS line_order", recorded)
+        self.assertIn("ORDER BY line_order, created_at, id;", recorded)
 
     def test_snapshot_statement_keeps_its_recorded_bytes(self) -> None:
         # The digest is of the recorded statement for this invented one-day window.

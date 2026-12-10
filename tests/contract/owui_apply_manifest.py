@@ -24,9 +24,11 @@ supplied set and starts empty after a restart.
 
 The feedback cases read a rated turn through the snapshot statement and list
 and delete another account's rating with the break-glass session. The capture
-case copies a Legal rating and its update, counts unreadable rows, and checks
-the administrator's read by id. It also checks the reader roles' refusals
-and the Postgres log after a forced write failure.
+case copies a Legal rating and its update, distinguishes unrated and unreadable
+rows, and reads the chat before and after its owner deletes it. It also checks
+that both reader roles are refused the question and answer, that the metrics role
+reads only its granted columns and the session role none, and that the Postgres log
+holds no text after a forced write failure.
 
 The session reader retains socket access to GIDEON, lacks access to the frontend
 database, creates no large object, and can only set a password that stays expired
@@ -83,7 +85,7 @@ from gideon.host.render.owui import (
 from gideon.host.report import Problem
 from gideon.host.site import group_name, load_site
 from gideon.host.sysio import RealHost
-from gideon.improvement import owuifeedback, owuisnapshot
+from gideon.improvement import keptfeedback, owuifeedback, owuisnapshot
 from gideon.improvement.feedback import DOWN_REASONS, FeedbackReading, FeedbackRecord
 from gideon.improvement.snapshot import RatedTurn, SnapshotReading
 
@@ -982,12 +984,18 @@ class ApplyManifestContract(FrontendContract):
             self.addCleanup(self._delete_poisoned_rating, feedback_id)
             self.assertEqual(inserted.stdout.strip(), feedback_id)
 
+    def _capture_fixture(self, host: ContractHost) -> keptturns.CaptureResult:
+        return keptturns.capture(
+            host, self.stack.directory, boundary=0,
+            read_swept_chats=lambda _: frozenset(),
+        )
+
     def _assert_capture_write_failure_keeps_question_out_of_logs(self, host: ContractHost, sentinel: str) -> None:
         table = f"public.{keptturns.KEPT_TURNS_TABLE}"
         revoked = self._capture_psql(f"REVOKE UPDATE ON TABLE {table} FROM {keptturns.KEEPER_ROLE};\n")
         self.assertEqual(revoked.returncode, 0, revoked.stderr)
         try:
-            failed = keptturns.capture(host, self.stack.directory)
+            failed = self._capture_fixture(host)
             self.assertIsNotNone(failed.problem)
             assert failed.problem is not None
             self.assertIn("kept turn write failed with exit code", failed.problem.problem)
@@ -1009,20 +1017,39 @@ class ApplyManifestContract(FrontendContract):
         sentinel = "FICTIONAL_KEPT_TURN_QUESTION_SENTINEL"
         question = f"{sentinel} Could the moon library's catalogue lend paper stars?"
         answer = "The invented moon library lends paper stars.\nSee the shelf marked \"Fiction\"."
-        chat_id, message_id, parent_id = "fictional-kept-chat", "fictional-kept-message", "fictional-kept-parent"
-        snapshot = {"chat": {"chat": {"history": {"messages": {
-            parent_id: {"role": "user", "content": question},
-            message_id: {"role": "assistant", "content": answer, "parentId": parent_id},
-        }}}}}
+        message_id, parent_id = "fictional-kept-message", "fictional-kept-parent"
+        messages = {
+            parent_id: {"id": parent_id, "role": "user", "content": question, "childrenIds": [message_id]},
+            message_id: {"id": message_id, "role": "assistant", "content": answer, "parentId": parent_id},
+        }
+        chat = {
+            "title": "Fictitious kept-turn contract", "models": [LEGAL_PIPE_ID],
+            "history": {"currentId": message_id, "messages": messages}, "messages": list(messages.values()),
+        }
+        owner = self._eval_session()
+        created = owner.request("POST", "/api/v1/chats/new", {"chat": chat})
+        self.assertEqual(created.status, 200)
+        assert isinstance(created.body, dict)
+        chat_id = created.body.get("id")
+        assert isinstance(chat_id, str) and owuifeedbackshapes.ID_SHAPE.fullmatch(chat_id)
+        snapshot = {"chat": created.body}
+        chat_path = f"/api/v1/chats/{quote(chat_id, safe='')}"
+        chat_deleted = False
+
+        def cleanup_chat() -> None:
+            if not chat_deleted:
+                self.assertIsNone(owuiturn.delete_chat(owner, chat_id), "Fictitious chat cleanup failed.")
+
+        self.addCleanup(cleanup_chat)
         feedback_id, posted = self._post_rating(
             chat_id, message_id, model_id=LEGAL_PIPE_ID, data={"rating": 1}, snapshot=snapshot,
         )
         original_stamp = posted[owuifeedbackshapes.UPDATED_AT_KEY]
         self.assertIs(type(original_stamp), int)
         assert type(original_stamp) is int
-        first = keptturns.capture(host, self.stack.directory)
+        first = self._capture_fixture(host)
         self.assertIsNone(first.problem)
-        self.assertEqual((first.read, first.new, first.unreadable), (1, 1, 0))
+        self.assertEqual((first.read, first.new, first.unreadable, first.uncopied), (1, 1, 0, 0))
         expected = {
             "rating_id": feedback_id, "chat_id": chat_id, "message_id": message_id,
             "model_id": LEGAL_PIPE_ID, "thumb": "up", "reason": None,
@@ -1032,10 +1059,13 @@ class ApplyManifestContract(FrontendContract):
         self.assertEqual(self._kept_turns(), [expected])
 
         self._post_rating("fictional-general-chat", message_id, snapshot=snapshot)
+        unrated_id, _ = self._post_rating(
+            chat_id, "fictional-unrated-message", model_id=LEGAL_PIPE_ID, data={"rating": 0}, snapshot=snapshot,
+        )
         self._insert_poisoned_ratings(feedback_id)
         path = owuifeedbackshapes.delete_path(feedback_id)
         reason = DOWN_REASONS[-1]
-        changed = self._eval_session().request("POST", path, {
+        changed = owner.request("POST", path, {
             "type": "rating",
             "data": {"rating": -1, "reason": reason, "model_id": LEGAL_PIPE_ID},
             "meta": posted[owuifeedbackshapes.META_KEY],
@@ -1053,21 +1083,49 @@ class ApplyManifestContract(FrontendContract):
         self.assertIs(type(updated_at), int)
         self.assertGreaterEqual(updated_at, original_stamp)
 
-        second = keptturns.capture(host, self.stack.directory)
+        second = self._capture_fixture(host)
         self.assertIsNone(second.problem)
-        self.assertEqual((second.read, second.new, second.changed, second.unreadable), (3, 0, 1, 2))
+        self.assertEqual((second.read, second.new, second.changed, second.unreadable), (4, 0, 1, 2))
+        self.assertEqual(second.unrated, frozenset({unrated_id}))
+        self.assertEqual(second.uncopied_ids, frozenset({unrated_id}))
         expected.update(thumb="down", reason=reason, updated_at=updated_at)
         self.assertEqual(self._kept_turns(), [expected])
         self._assert_capture_write_failure_keeps_question_out_of_logs(host, sentinel)
         self.assertEqual(self._kept_turns(), [expected])
 
-        for role in ("gideon_ro_session", "gideon_ro_metrics"):
-            with self.subTest(role=role):
-                denied = self._capture_psql(
-                    f"SELECT rating_id FROM public.{keptturns.KEPT_TURNS_TABLE};\n", role=role,
+        # No reader role reads the question or answer. The metrics role reads exactly
+        # migration 0052's columns, and the session role reads none.
+        readable = {"gideon_ro_session": set(), "gideon_ro_metrics": set(keptfeedback.GRANTED_COLUMNS)}
+        for role, granted in readable.items():
+            for column in ("question", "answer"):
+                with self.subTest(role=role, column=column):
+                    denied = self._capture_psql(
+                        f"SELECT {column} FROM public.{keptturns.KEPT_TURNS_TABLE};\n", role=role,
+                    )
+                    self.assertNotEqual(denied.returncode, 0, f"{role} could read the kept turn's {column}.")
+                    self.assertIn("42501", denied.stderr)
+            with self.subTest(role=role, column="every"):
+                columns = self._capture_psql(
+                    "SELECT attname FROM pg_catalog.pg_attribute "
+                    f"WHERE attrelid = 'public.{keptturns.KEPT_TURNS_TABLE}'::regclass "
+                    "AND attnum > 0 AND NOT attisdropped "
+                    f"AND pg_catalog.has_column_privilege('{role}', attrelid, attnum, 'SELECT');\n",
                 )
-                self.assertNotEqual(denied.returncode, 0, f"{role} could read the kept-turn table.")
-                self.assertIn("42501", denied.stderr)
+                self.assertEqual(columns.returncode, 0, columns.stderr)
+                self.assertEqual(set(columns.stdout.split()), granted, f"{role} reads other kept-turn columns.")
+
+        self.assertEqual(admin.request("GET", chat_path).status, 200)
+        self.assertIsNone(owuiturn.delete_chat(owner, chat_id), "The owner could not delete the fictitious chat.")
+        chat_deleted = True
+        self.assertIn(admin.request("GET", chat_path).status, owuiturn.NOT_FOUND_STATUSES)
+        self.assertTrue(admin.users_all())
+        third = self._capture_fixture(host)
+        self.assertIsNone(third.problem)
+        self.assertTrue(third.complete)
+        self.assertEqual((third.read, third.new, third.changed, third.unreadable, third.uncopied), (4, 0, 0, 2, 2))
+        self.assertEqual(third.uncopied_ids, frozenset({feedback_id, unrated_id}))
+        self.assertEqual(third.unrated, frozenset({unrated_id}))
+        self.assertEqual(self._kept_turns(), [expected])
 
         deleted = admin.request("DELETE", path)
         self.assertEqual(deleted.status, 200, deleted.body)

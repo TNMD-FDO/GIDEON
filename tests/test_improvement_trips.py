@@ -8,9 +8,10 @@ from pathlib import Path
 from typing import Literal, cast
 
 from gideon.guardrail import writer
+from gideon.host.render.owui import LEGAL_PIPE_ID
 from gideon.host.report import Problem
 from gideon.host.sysio import Host
-from gideon.improvement.feedback import FeedbackReading, FeedbackRecord
+from gideon.improvement.feedback import FeedbackRecord, SectionRatings
 from gideon.improvement.sections import (
     FEEDBACK_WINDOW_DAYS,
     RATED_STATE,
@@ -44,23 +45,21 @@ def _record(
         rating,
         chat_id,
         message_id,
-        "fictional-model",
+        LEGAL_PIPE_ID,
         created_at,
     )
 
 
-def _reading() -> FeedbackReading:
+def _reading() -> SectionRatings:
     cutoff = NOW - FEEDBACK_WINDOW_DAYS * 24 * 60 * 60
-    return FeedbackReading(
-        (
-            _record("down", "fictional-chat-a", "fictional-message-b", int(NOW - 10)),
-            _record("down", "fictional-chat-c", "fictional-message-c", int(NOW - 2)),
-            _record("down", "fictional-chat-a", "fictional-message-a", int(NOW - 20)),
-            _record("down", "fictional-chat-a", "fictional-message-old", int(cutoff - 1)),
-            _record("up", "fictional-chat-a", "fictional-message-up", int(NOW - 1)),
-        ),
-        skipped=2,
+    records = (
+        _record("down", "fictional-chat-a", "fictional-message-b", int(NOW - 10)),
+        _record("down", "fictional-chat-c", "fictional-message-c", int(NOW - 2)),
+        _record("down", "fictional-chat-a", "fictional-message-a", int(NOW - 20)),
+        _record("down", "fictional-chat-a", "fictional-message-old", int(cutoff - 1)),
+        _record("up", "fictional-chat-a", "fictional-message-up", int(NOW - 1)),
     )
+    return SectionRatings(records, skipped=2, read=len(records) + 2, source="kept", days=FEEDBACK_WINDOW_DAYS)
 
 
 def _context(
@@ -76,24 +75,26 @@ def _context(
         registry=cast(TriggerRegistry, None),
         build_box=False,
         query=cast(Callable[[str], tuple[str, ...] | Problem], query),
-        feedback=cast(Callable[[], FeedbackReading | Problem], feedback),
+        feedback=cast(Callable[[], SectionRatings | Problem], feedback),
         now=lambda: now,
     )
 
 
 class GuardrailTrips(unittest.TestCase):
-    def test_statement_uses_fixed_utc_cutoff_and_writer_constants(self) -> None:
+    def test_statement_uses_fixed_utc_cutoff_and_reads_only_legal_user_trips(self) -> None:
         fixed_clock = datetime.fromtimestamp(NOW, UTC)
         cutoff = (fixed_clock - timedelta(days=FEEDBACK_WINDOW_DAYS)).strftime(
             TIME_FORMAT
         )
         query = guardrail.statement(NOW)
 
-        self.assertEqual(query.count(cutoff), 1)
-        self.assertIn(writer.GUARDRAIL_TRIPS_TABLE, query)
-        self.assertIn(f"source = '{writer.SOURCE_VOCABULARY[0]}'", query)
-        self.assertIn("GROUP BY family, pattern_id, chat_id", query)
-        self.assertIn("ORDER BY family, pattern_id, chat_id", query)
+        self.assertEqual(
+            query,
+            f"SELECT family, pattern_id, chat_id, count(*) FROM {writer.GUARDRAIL_TRIPS_TABLE} "
+            f"WHERE at >= '{cutoff}' AND source = '{writer.SOURCE_VOCABULARY[0]}' "
+            f"AND branch = '{LEGAL_PIPE_ID}' "
+            "GROUP BY family, pattern_id, chat_id ORDER BY family, pattern_id, chat_id",
+        )
 
     def test_parser_reads_group_columns_and_empty_chat_id(self) -> None:
         parsed = guardrail.parse_rows(TRIP_LINES)
@@ -165,7 +166,8 @@ class GuardrailTrips(unittest.TestCase):
             rendered.detail,
             f"6 trips in the last {FEEDBACK_WINDOW_DAYS} days, "
             "2 rated down in tripped chats, "
-            "1 rated down in other chats, 4 trips without a chat id, 2 unreadable",
+            "1 rated down in other chats, 4 trips without a chat id; "
+            f"down ratings from kept turns over the last {FEEDBACK_WINDOW_DAYS} days, 2 unreadable",
         )
         self.assertEqual(tuple(row.name for row in rendered.rows), (
             "fictional-pattern-a",
@@ -223,7 +225,7 @@ class GuardrailTrips(unittest.TestCase):
             f"{item.family}|{item.pattern_id}|{item.chat_id or ''}|{item.trips}"
             for item in TRIPS
         )
-        reading = FeedbackReading(
+        reading = SectionRatings(
             (
                 _record(
                     "down",
@@ -232,7 +234,10 @@ class GuardrailTrips(unittest.TestCase):
                     int(NOW - 3),
                 ),
             ),
-            0,
+            skipped=0,
+            read=1,
+            source="listed",
+            days=FEEDBACK_WINDOW_DAYS,
         )
         context = _context(lambda _sql: rows, lambda: reading)
         rendered = guardrail.GUARDRAIL_SECTION.render(context)
@@ -247,7 +252,8 @@ class GuardrailTrips(unittest.TestCase):
         )
         header_detail = re.compile(
             r"[0-9]+ trips in the last [0-9]+ days, [0-9]+ rated down in tripped chats, "
-            r"[0-9]+ rated down in other chats, [0-9]+ trips without a chat id"
+            r"[0-9]+ rated down in other chats, [0-9]+ trips without a chat id; "
+            r"down ratings from frontend rows over the last [0-9]+ days"
         )
         self.assertIsNotNone(header_detail.fullmatch(rendered.detail))
         for row in rendered.rows:
@@ -268,7 +274,7 @@ class GuardrailTrips(unittest.TestCase):
             query_calls += 1
             return query_problem
 
-        def feedback_after_query_refusal() -> FeedbackReading | Problem:
+        def feedback_after_query_refusal() -> SectionRatings | Problem:
             nonlocal feedback_calls
             feedback_calls += 1
             return _reading()
@@ -289,7 +295,7 @@ class GuardrailTrips(unittest.TestCase):
             query_calls += 1
             return ()
 
-        def refused_feedback() -> FeedbackReading | Problem:
+        def refused_feedback() -> SectionRatings | Problem:
             nonlocal feedback_calls
             feedback_calls += 1
             return feedback_problem

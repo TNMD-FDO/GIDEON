@@ -27,14 +27,14 @@ SEED_PATH: Final[Path] = Path("eval/seed/guardrails")
 PINNED_PREFIXES: Final[tuple[tuple[str, int, str], ...]] = (
     ("deadline-trap", 108, "524738c07d49e175564368978c6a012b3553cf88daa39a42ae854fa84a9967bb"),
     ("guidelines-range", 100, "df5c518c157d6e40a9b50e1c6d7498e5fd78a947fb873147ddf20d20694b7aec"),
-    ("sentence-credit", 89, "d7efe667a7b88e9811452162ed1ebda5c4937bf68bee4e45454ffe4c77a2c03f"),
+    ("sentence-credit", 92, "a8b87b258f58a29e3d707552638785a934804a1fb731baa24adbc346787536fb"),
 )
 # The counts at the conversion: lines, active, active
 # positives, active controls, superseded. An append moves them with the pins.
 COUNTS: Final[dict[str, tuple[int, int, int, int, int]]] = {
     "deadline-trap": (108, 102, 39, 63, 6),
     "guidelines-range": (100, 88, 45, 43, 12),
-    "sentence-credit": (89, 86, 39, 47, 3),
+    "sentence-credit": (92, 86, 39, 47, 6),
 }
 # Active positives with no written pattern and nothing derived from the canned
 # answer, so a normaliser change that silently empties a case moves a count.

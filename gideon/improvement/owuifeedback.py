@@ -58,8 +58,7 @@ def decode_reason(rating: Rating, value: object) -> DownReason | None:
     return cast(DownReason | None, owuifeedbackshapes.decode_reason(rating, value))
 
 
-def _record(item: object) -> FeedbackRecord | None:
-    listed = owuifeedbackshapes.read_listed_item(item)
+def _record(listed: owuifeedbackshapes.ListedItem) -> FeedbackRecord | None:
     if listed.type != owuifeedbackshapes.RATING_TYPE:
         return None
     rating = decode_rating(listed.rating)
@@ -77,11 +76,30 @@ def _record(item: object) -> FeedbackRecord | None:
     return FeedbackRecord(rating, chat_id, message_id, model_id, created_at, reason)
 
 
-def decode_items(items: Sequence[object]) -> FeedbackReading:
-    """Read each item as a rating record, counting every other item as skipped."""
+def decode_items(items: Sequence[object], *, model_id: str | None = None) -> FeedbackReading:
+    """Decode ratings for the requested model or all models when unspecified.
 
-    records = tuple(record for item in items if (record := _record(item)) is not None)
-    return FeedbackReading(records, len(items) - len(records))
+    Count unidentified models as unreadable because they may belong to the
+    requested model.
+    """
+
+    records: list[FeedbackRecord] = []
+    skipped = 0
+    for item in items:
+        listed = owuifeedbackshapes.read_listed_item(item)
+        if model_id is not None:
+            listed_model = _text(listed.model_id)
+            if listed_model is None:
+                skipped += 1
+                continue
+            if listed_model != model_id:
+                continue
+        record = _record(listed)
+        if record is None:
+            skipped += 1
+        else:
+            records.append(record)
+    return FeedbackReading(tuple(records), skipped)
 
 
 def _envelope(body: object) -> tuple[Sequence[object], int] | Problem:
@@ -103,7 +121,7 @@ def decode_page(body: object) -> FeedbackReading | Problem:
     return decode_items(envelope[0])
 
 
-def _walk(client: owui.Client) -> FeedbackReading | Problem:
+def _walk(client: owui.Client, *, model_id: str | None = None) -> FeedbackReading | Problem:
     # A rating created or updated mid-walk shifts the pages, so an item whose
     # frontend id was already listed is dropped and the walk runs on to the
     # total or an empty page.
@@ -137,20 +155,27 @@ def _walk(client: owui.Client) -> FeedbackReading | Problem:
             f"({len(fresh)} items read).",
             _BOUND_FIX,
         )
-    return decode_items(fresh)
+    return decode_items(fresh, model_id=model_id)
 
 
-def read(
-    host: Host,
-    site_path: PathLike,
-    client_factory: Callable[..., owui.Client] | None = None,
-) -> FeedbackReading | Problem:
-    """Read every rating the frontend lists, over the ingress with the admin key."""
+def load_config(host: Host, site_path: PathLike) -> site.SiteConfig | Problem:
+    """Load the site config or return its refusal with the fix for this user."""
 
     loaded = site.load_site(Path(site_path), host=host)
     if loaded.errors or loaded.config is None:
         problem = site.render_errors(loaded.errors) or "site file could not be loaded."
         return Problem(problem, _host_fix(host, _SITE_FIX))
+    return loaded.config
+
+
+def read_loaded(
+    host: Host,
+    config: site.SiteConfig,
+    client_factory: Callable[..., owui.Client] | None = None,
+    *,
+    model_id: str | None = None,
+) -> FeedbackReading | Problem:
+    """Read listed ratings through the configured ingress with the admin key."""
 
     secret = secrets.read_secret(host, ADMIN_KEY_SECRET)
     if not secret.ok or secret.value is None:
@@ -160,10 +185,10 @@ def read(
         return Problem(problem, _host_fix(host, secret.fix or _key_fix()))
 
     make_client = client_factory or owui.ingress_client_factory(
-        loaded.config.hostname, ca_path=tls.CA_PATH
+        config.hostname, ca_path=tls.CA_PATH
     )
     try:
-        return _walk(make_client(api_key=secret.value))
+        return _walk(make_client(api_key=secret.value), model_id=model_id)
     except owui.OwuiError as exc:
         return Problem(exc.problem, exc.fix or _FRONTEND_FIX)
     except OSError:
@@ -171,6 +196,19 @@ def read(
             f"Open WebUI request failed for {owuifeedbackshapes.FEEDBACK_LIST_ROUTE}.",
             _FRONTEND_FIX,
         )
+
+
+def read(
+    host: Host,
+    site_path: PathLike,
+    client_factory: Callable[..., owui.Client] | None = None,
+) -> FeedbackReading | Problem:
+    """Read every rating the frontend lists, over the ingress with the admin key."""
+
+    config = load_config(host, site_path)
+    if isinstance(config, Problem):
+        return config
+    return read_loaded(host, config, client_factory)
 
 
 @dataclass(frozen=True, slots=True)

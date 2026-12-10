@@ -36,6 +36,7 @@ DOWN_REASONS: Final[tuple[str, ...]] = (
 )
 
 FEEDBACK_TABLE: Final[str] = "feedback"
+CHAT_TABLE: Final[str] = "chat"
 ID_KEY: Final[str] = "id"
 USER_ID_KEY: Final[str] = "user_id"
 TYPE_KEY: Final[str] = "type"
@@ -48,6 +49,7 @@ RATING_KEY: Final[str] = "rating"
 REASON_KEY: Final[str] = "reason"
 MODEL_ID_KEY: Final[str] = "model_id"
 CHAT_ID_KEY: Final[str] = "chat_id"
+CHAT_PRESENT_KEY: Final[str] = "chat_present"
 MESSAGE_ID_KEY: Final[str] = "message_id"
 ANSWER_KEY: Final[str] = "answer"
 ANSWER_ROLE_KEY: Final[str] = "answer_role"
@@ -231,15 +233,20 @@ FROM (
                 '{RATING_KEY}', {DATA_KEY}->'{RATING_KEY}',
                 '{REASON_KEY}', {DATA_KEY}->'{REASON_KEY}',
                 '{MODEL_ID_KEY}', {DATA_KEY}->>'{MODEL_ID_KEY}',
-                '{CHAT_ID_KEY}', {META_KEY}->>'{CHAT_ID_KEY}',
+                '{CHAT_ID_KEY}', {CHAT_ID_KEY},
+                '{CHAT_PRESENT_KEY}', CASE WHEN {CHAT_ID_KEY} IS NOT NULL THEN EXISTS (
+                    SELECT 1 FROM {CHAT_TABLE} WHERE {CHAT_TABLE}.{ID_KEY} = snapshot_fields.{CHAT_ID_KEY}
+                ) END,
                 '{MESSAGE_ID_KEY}', {MESSAGE_ID_KEY},
                 '{ANSWER_KEY}', rated_message->'{CONTENT_KEY}',
                 '{ANSWER_ROLE_KEY}', rated_message->>'{ROLE_KEY}',
                 '{QUESTION_KEY}', messages->(rated_message->>'{PARENT_ID_KEY}')->'{CONTENT_KEY}'
             )
             FROM (
-                SELECT {SNAPSHOT_KEY}{_SNAPSHOT_MESSAGES} AS messages, {META_KEY}->>'{MESSAGE_ID_KEY}' AS {MESSAGE_ID_KEY}
-            ) AS chat
+                SELECT {SNAPSHOT_KEY}{_SNAPSHOT_MESSAGES} AS messages,
+                    {META_KEY}->>'{CHAT_ID_KEY}' AS {CHAT_ID_KEY},
+                    {META_KEY}->>'{MESSAGE_ID_KEY}' AS {MESSAGE_ID_KEY}
+            ) AS snapshot_fields
             CROSS JOIN LATERAL (SELECT messages->{MESSAGE_ID_KEY} AS rated_message) AS rated
         )
         ELSE json_build_object('{ID_KEY}', {ID_KEY}, '{UNREADABLE_KEY}', true)

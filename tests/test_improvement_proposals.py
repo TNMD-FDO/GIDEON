@@ -12,8 +12,15 @@ import unittest
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NoReturn, cast, get_args
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from test_improvement_feedback import (
+    SITE_PATH,
+    SITE_TEXT,
+    FakeClient,
+    _rated_item,
+    _response,
+)
 from test_improvement_upstream import watch_state_row
 
 from gideon import cli
@@ -21,12 +28,21 @@ from gideon.evaluation import challenger, evalset, judgments, record
 from gideon.evaluation.command import git_argv
 from gideon.host import owui, report, secrets, stack
 from gideon.host.nogpu import BUILD_BOX_PATH, NO_GPU_PATH
-from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE
+from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE, page_path
+from gideon.host.render.owui import GENERAL_MODEL_ID, LEGAL_PIPE_ID
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
-from gideon.improvement import omissionruns, proposals, tally, triggers
-from gideon.improvement.feedback import FeedbackReading, FeedbackRecord
+from gideon.improvement import (
+    keptfeedback,
+    omissionruns,
+    owuifeedback,
+    proposals,
+    tally,
+    triggers,
+)
+from gideon.improvement.measures import Figures
 from gideon.improvement.sections import (
+    FEEDBACK_WINDOW_DAYS,
     ROW_STATES,
     Context,
     Row,
@@ -35,6 +51,7 @@ from gideon.improvement.sections import (
     Section,
     SectionReport,
     demand,
+    guardrail,
     upstream,
 )
 from gideon.improvement.sections import triggers as triggers_section
@@ -45,6 +62,7 @@ IMPROVEMENT = ROOT / "gideon" / "improvement"
 TRIGGERS_ONLY = (triggers_section.TRIGGERS_SECTION,)
 REGISTRY_PATH = ROOT / "config" / "triggers.yaml"
 OMISSION_RUNS_PATH = ROOT / "tests/fixtures/improvement/omission-runs.txt"
+SUPPORT_RUNS_PATH = ROOT / "tests/fixtures/improvement/support-runs.txt"
 RENDERED = Path("/etc/gideon/rendered")
 DIAGNOSTIC = "FICTIONAL_DATABASE_DIAGNOSTIC"
 QUERY = "SELECT 'fictional query';\n"
@@ -101,6 +119,7 @@ class ReadOnlyHost:
         self.run_stderr = run_stderr
         self.run_error = run_error
         self.tag_stdout: str | None = None
+        self.tag_rc = 0
         self.calls: list[tuple[tuple[str, ...], str | None]] = []
         self.write_attempted = False
 
@@ -119,7 +138,7 @@ class ReadOnlyHost:
         command = tuple(argv)
         self.calls.append((command, input))
         if command == _tag_argv() and input is None and self.tag_stdout is not None:
-            return subprocess.CompletedProcess(list(command), 0, self.tag_stdout, "")
+            return subprocess.CompletedProcess(list(command), self.tag_rc, self.tag_stdout, "")
         if not command or command[0] != "docker":
             raise AssertionError(f"unexpected command: {command}")
         if self.run_error is not None:
@@ -357,19 +376,32 @@ class ReportCase(unittest.TestCase):
         columns = run_line.split("|")
         slice_name, version, sha, recorded_verdict = columns[2:6]
         self.assertEqual(slice_name, "judgments")
-        host = self._host(build_box=True, run_stdout_by_sql={"FROM eval_runs AS run": run_line})
-        host.tag_stdout = f"v{version}\tcommit\t{sha}\t\t\n"
+        support_lines = SUPPORT_RUNS_PATH.read_text(encoding="utf-8").split("\n\n")[0]
+        support_columns = [line.split("|") for line in support_lines.splitlines()]
+        support_version, support_sha = support_columns[0][3:5]
+        host = self._host(build_box=True, run_stdout_by_sql={
+            "count(omission)": run_line,
+            "count(support_claims)": support_lines,
+        })
+        host.tag_stdout = (
+            f"v{version}\tcommit\t{sha}\t\t\n"
+            f"v{support_version}\tcommit\t{support_sha}\t\t\n"
+        )
         registry = self._registry(host)
         code, stdout, stderr = self._cli(host, ["proposals"])
 
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
-        figures = {
+        graded = sum(int(row[-3]) for row in support_columns)
+        unsupported = sum(int(row[-2]) for row in support_columns)
+        support_share = round(unsupported / graded, 4)
+        figures: dict[str, Figures] = {
             "eval-set": {"judged_queries": (0,), "held_out_ids": (0,)},
             "omission": {
                 "judgments_gate_failed": (int(recorded_verdict == "fail"),),
                 "judgments_gold_beyond_depth": (int(columns[-2]),),
             },
+            "span-grounding": {"unsupported_claim_share": (support_share,)},
         }
         verdicts = tuple(
             triggers_section.evaluate_trigger(
@@ -397,9 +429,18 @@ class ReportCase(unittest.TestCase):
             stdout.count("\n  "),
             len(registry.watching),
         )
-        self.assertEqual(len(host.calls), 2)
-        self.assertIn("FROM eval_runs AS run", host.calls[0][1] or "")
+        support = registry.by_id["support-check"]
+        assert support.condition is not None
+        clause = support.condition.clauses[0]
+        self.assertIn(
+            f"{clause.figure} {support_share} {clause.op} {clause.value} "
+            f"on {clause.runs} runs (1 of {clause.runs} measured)",
+            stdout,
+        )
+        self.assertEqual(len(host.calls), 3)
+        self.assertIn("count(omission)", host.calls[0][1] or "")
         self.assertEqual(host.calls[1], (_tag_argv(), None))
+        self.assertIn("count(support_claims)", host.calls[2][1] or "")
         self.assertTrue(
             stdout.rstrip().endswith(
                 f"proposals: {fired} fired, {len(TRIGGERS_ONLY)} sections, 0 skipped"
@@ -628,7 +669,9 @@ triggers:
         allowed = set(sys.stdlib_module_names) | {"yaml", "gideon"}
         new_modules = {
             IMPROVEMENT / "feedback.py",
+            IMPROVEMENT / "keptfeedback.py",
             IMPROVEMENT / "owuifeedback.py",
+            IMPROVEMENT / "ratings.py",
             IMPROVEMENT / "snapshot.py",
             IMPROVEMENT / "owuisnapshot.py",
             IMPROVEMENT / "packet.py",
@@ -637,6 +680,7 @@ triggers:
             IMPROVEMENT / "sections/demand.py",
             IMPROVEMENT / "sections/challenger.py",
             IMPROVEMENT / "omissionruns.py",
+            IMPROVEMENT / "supportruns.py",
         }
         self.assertTrue(new_modules.issubset(set(IMPROVEMENT.rglob("*.py"))))
         for path in sorted(IMPROVEMENT.rglob("*.py")):
@@ -674,7 +718,7 @@ triggers:
         host.files[str(secrets.secret_path("gideon_admin_api_key"))] = "fictional-admin-key"
         page = {"items": [{
             "id": "fictional-rating-id", "type": "rating",
-            "data": {"rating": 1, "model_id": "fictional-rated-model"},
+            "data": {"rating": 1, "model_id": LEGAL_PIPE_ID},
             "meta": {"chat_id": "fictional-chat", "message_id": "fictional-message"},
             "created_at": int(fixed_now) - 10,
         }], "total": 1}
@@ -707,7 +751,7 @@ triggers:
         self.assertIn("court/fictional-missing-court/existence: counted — 2 objects in 2 turns", rendered)
         self.assertIn("section challenger (product): none set", rendered)
         self.assertIn("  newest: skipped — none set", rendered)
-        self.assertIn("fictional-rated-model: rated", rendered)
+        self.assertIn(f"{LEGAL_PIPE_ID}: rated", rendered)
         trigger_lines = rendered.split("section feedback", 1)[0].splitlines()
         fired = sum(": fired —" in line for line in trigger_lines)
         self.assertTrue(rendered.rstrip().endswith(
@@ -720,61 +764,64 @@ triggers:
         self.assertEqual(sum(sql == demand_sql for _argv, sql in host.calls), 1)
         self.assertFalse(host.write_attempted)
 
-    def test_guardrail_section_follows_feedback_and_reuses_its_read(self) -> None:
+    def test_guardrail_follows_feedback_and_shares_one_read_from_either_source(self) -> None:
         fixed_now = 4_000_000_000.0
-        reading = FeedbackReading(
-            (
-                FeedbackRecord(
-                    "down",
-                    "fictional-chat-a",
-                    "fictional-message-a",
-                    "fictional-model-a",
-                    int(fixed_now - 10),
-                ),
-            ),
-            0,
+        stamp = int(fixed_now) - 10
+        trip_sql = guardrail.statement(fixed_now)
+        kept_sql = keptfeedback.statement(fixed_now)
+        trip_lines = "fictional-family|fictional-pattern|fictional-chat|2\n"
+        kept_lines = (
+            f"down|fictional-chat|fictional-message|{LEGAL_PIPE_ID}|{stamp}|\n"
+            f"down|fictional-chat|fictional-general-message|{GENERAL_MODEL_ID}|{stamp}|\n"
         )
-        trip_lines = "fictional-family|fictional-pattern-a|fictional-chat-a|2\n"
-        host = self._host(
-            run_stdout_by_sql={"FROM guardrail_trips": trip_lines},
-        )
+        items = [
+            _rated_item(LEGAL_PIPE_ID, "fictional-legal-rating", -1, stamp),
+            _rated_item(GENERAL_MODEL_ID, "fictional-general-rating", -1, stamp),
+        ]
+        for kept, words in ((False, "frontend rows"), (True, "kept turns")):
+            with self.subTest(source=words):
+                host = self._host(run_stdout_by_sql={trip_sql: trip_lines, kept_sql: kept_lines})
+                if kept:
+                    host.files[str(SITE_PATH)] = f"{SITE_TEXT.rstrip()}\nretention:\n  kept_turns: 1y\n  chats: 7d\n"
+                else:
+                    host.files[str(SITE_PATH)] = SITE_TEXT
+                    host.files[str(secrets.secret_path(owuifeedback.ADMIN_KEY_SECRET))] = "fictional-admin-key"
+                client = FakeClient([_response({"items": items, "total": len(items)})])
+                factory = Mock(return_value=cast(owui.Client, client))
+                output = io.StringIO()
+                with (
+                    patch.object(proposals.ratings, "source", wraps=proposals.ratings.source) as bind,
+                    patch.object(proposals, "walk_sections", wraps=proposals.walk_sections) as walk,
+                    patch.object(proposals.time, "time", return_value=fixed_now),
+                    contextlib.redirect_stdout(output),
+                ):
+                    code = proposals.run_proposals(
+                        argparse.Namespace(), host=host, checkout_root=ROOT, site_path=SITE_PATH, client_factory=factory,
+                    )
 
-        class CountingFeedback:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def read(self) -> FeedbackReading:
-                self.calls += 1
-                return reading
-
-        class Source:
-            def __init__(self, reader: CountingFeedback) -> None:
-                self.read = reader.read
-
-        fake = CountingFeedback()
-        output = io.StringIO()
-        with (
-            patch.object(proposals, "RealHost", return_value=host),
-            patch.object(proposals.owuifeedback, "source", return_value=Source(fake)),
-            patch("gideon.improvement.proposals.time.time", return_value=fixed_now),
-            contextlib.redirect_stdout(output),
-            contextlib.redirect_stderr(io.StringIO()),
-        ):
-            code = cli.main(["proposals"])
-
-        rendered = output.getvalue()
-        self.assertEqual(code, 0)
-        self.assertLess(rendered.index("section feedback"), rendered.index("section guardrail"))
-        self.assertIn("fictional-pattern-a: rated — 2 trips, 1 rated down", rendered)
-        self.assertIn("fictional-chat-a: rated — message fictional-message-a", rendered)
-        self.assertIn("section challenger (product): skipped — ", rendered)
-        self.assertTrue(rendered.rstrip().endswith("proposals: 0 fired, 6 sections, 2 skipped"))
-        self.assertEqual(fake.calls, 1)
-        self.assertEqual(len(host.calls), 3)
-        self.assertIn("FROM guardrail_trips", host.calls[0][1] or "")
-        self.assertEqual(host.calls[1][1], upstream.STATEMENT)
-        self.assertEqual(host.calls[2][1], demand.statement(fixed_now))
-        self.assertFalse(host.write_attempted)
+                context = walk.call_args.args[0]
+                bind.assert_called_once_with(host, SITE_PATH, context.query, context.now, factory)
+                rendered = output.getvalue()
+                self.assertEqual(code, 0)
+                self.assertLess(rendered.index("section feedback"), rendered.index("section guardrail"))
+                self.assertIn(f"1 ratings in the last {FEEDBACK_WINDOW_DAYS} days from {words}, 1 read", rendered)
+                self.assertIn(f"{LEGAL_PIPE_ID}: rated", rendered)
+                self.assertIn("fictional-pattern: rated — 2 trips, 1 rated down", rendered)
+                self.assertIn("fictional-chat: rated — message fictional-message", rendered)
+                self.assertIn(f"down ratings from {words} over the last {FEEDBACK_WINDOW_DAYS} days", rendered)
+                self.assertNotIn(GENERAL_MODEL_ID, rendered)
+                self.assertNotIn("fictional-general-message", rendered)
+                self.assertIn("section challenger (product): skipped — ", rendered)
+                self.assertTrue(rendered.rstrip().endswith("proposals: 0 fired, 6 sections, 2 skipped"))
+                expected_sql = [trip_sql, upstream.STATEMENT, demand.statement(fixed_now)]
+                if kept:
+                    expected_sql.insert(0, kept_sql)
+                    factory.assert_not_called()
+                    self.assertEqual(client.calls, [])
+                else:
+                    factory.assert_called_once_with(api_key="fictional-admin-key")
+                    self.assertEqual(client.calls, [("GET", page_path(1))])
+                self.assertEqual([sql for _, sql in host.calls], expected_sql)
 
     def test_refused_feedback_read_is_one_refuse_and_exits_one_without_writes(self) -> None:
         host = self._host(build_box=True)

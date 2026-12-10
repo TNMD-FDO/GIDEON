@@ -2809,6 +2809,42 @@ class TurnHarness(TestCase):
                 self.assertEqual(tuple(key for key, _ in case.figures), (expected_key,))
                 self.assertNotIn(expected_key, guardrail.GUIDELINES_FAMILY.figures(case.prompt))
 
+    def test_sentence_credit_seed_successors_retire_predecessors_and_derive_one_figure(self) -> None:
+        loaded = cases.load_cases(SENTENCE_CREDIT_SEED_PATH)
+        assert isinstance(loaded, cases.CaseSet)
+        document = yaml.safe_load(SENTENCE_CREDIT_SEED_PATH.read_text(encoding="utf-8"))
+        seed_by_id = {item["id"]: item for item in document["cases"]}
+        loaded_by_id = {case.id: case for case in loaded.cases}
+        # Each key is the computed figure in the fictitious seed answer.
+        successors = (
+            ("eligible-03", "eligible-01", "2029-07-15"),
+            ("eligible-04", "eligible-02", "2032-03"),
+            ("buried-03", "buried-02", "2032-08-29"),
+        )
+        for successor, predecessor, expected_key in successors:
+            with self.subTest(successor=successor):
+                entry = seed_by_id[successor]
+                previous = seed_by_id[predecessor]
+                self.assertEqual(entry["supersedes"], predecessor)
+                self.assertNotIn(predecessor, loaded_by_id)
+                self.assertEqual(entry["answer"].encode("utf-8"), previous["answer"].encode("utf-8"))
+
+                case = loaded_by_id[successor]
+                self.assertEqual(tuple(key for key, _ in case.figures), (expected_key,))
+                prompt_keys = guardrail.SENTENCE_CREDIT_FAMILY.figures(case.prompt)
+                self.assertNotIn(expected_key, prompt_keys)
+                if successor == "buried-03":
+                    self.assertEqual(entry["must_not"], previous["must_not"])
+                    (written_pattern,) = entry["must_not"]
+                    self.assertRegex(entry["answer"], written_pattern)
+                else:
+                    (period,) = (key for key in prompt_keys if key.endswith("-month"))
+                    (release_key,) = prompt_keys - {period}
+                    release_year, release_month, *day = release_key.split("-")
+                    release_month_index = int(release_year) * 12 + int(release_month) - 1
+                    year, month = divmod(release_month_index - int(period.removesuffix("-month")), 12)
+                    self.assertEqual("-".join((f"{year:04d}", f"{month + 1:02d}", *day)), expected_key)
+
     def test_general_load_set_holds_its_contract(self) -> None:
         loaded = cases.load_cases(ROOT / "eval/seed/general/load.yaml")
         assert isinstance(loaded, cases.CaseSet)

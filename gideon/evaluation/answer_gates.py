@@ -1,4 +1,4 @@
-"""The ``answer-gates@4`` definition for the three Research answer rows.
+"""The ``answer-gates@5`` definition for the three Research answer rows.
 
 The measure reads final text, the question, the numbered passages, their
 record facts, and five counts from the gate report. It excludes the fixed
@@ -98,7 +98,7 @@ from gideon.turn.notice import (
     VERIFYING_PLACEHOLDER,
 )
 
-DEFINITION_ID: Final[str] = "answer-gates@4"
+DEFINITION_ID: Final[str] = "answer-gates@5"
 # exempt: a version of the independent shape rule.
 SHAPE_RULE: Final[str] = "citation-shapes@1"
 # exempt: a guard on the candidates for one passage within a paragraph.

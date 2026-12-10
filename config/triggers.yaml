@@ -75,14 +75,14 @@ triggers:
 
   - id: support-check
     reopens: §13.3
-    measure: unavailable
+    measure: span-grounding
     state: watching
     condition:
       figure: unsupported_claim_share
       op: above
       value: 0
       runs: 2
-    says: The support check may be proposed when any source claim on an answerable category reads unsupported on two full runs running.
+    says: The support check may be proposed when the unsupported share of source claims on the answerable categories stays above zero, a starting line, on two full runs running.
 
   - id: stage-1-reranker
     reopens: §12.4

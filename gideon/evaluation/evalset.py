@@ -3,11 +3,12 @@
 An extraction case is a harvest, an invented, or a variant case; a variant
 names its parent, carries the parent's cluster, and retires with it. A judge
 triple is an invented reference-and-candidate grading case. A research-qa case
-is one reviewed research question. A harvest case's signed answer lives in the
-sign-offs file. A synthetic case carries its own expected answer and retraced
-gold evidence. A synthetic synthesis case can use a signed answer or have its
-passage disputed. A treatment case's expected relation and actor are held to
-its gold. The actor is the citing source id or a cluster other than the cited.
+is one reviewed harvest, candidate, or synthetic question. Harvest and candidate
+cases take signed answers in the sign-offs file. A synthetic case carries its
+own expected answer and retraced gold evidence. A synthetic synthesis case can
+use a signed answer or have its passage disputed. A treatment case's expected
+relation and actor are held to its gold. The actor is the citing source id or
+a cluster other than the cited.
 A corrected synthetic treatment review preserves the drafted relation values,
 in vocabulary and differing from the reader's relation.
 A case is unsigned iff its shape takes a sign-off, it carries no
@@ -34,6 +35,7 @@ import re
 import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
@@ -61,12 +63,13 @@ EVAL_SET_VERSION: Final[str] = "eval-v1"
 SET_ROOT: Final[Path] = Path("eval", "sets", EVAL_SET_VERSION)
 """The release's eval set, relative to the checkout root."""
 HELD_OUT_SUFFIX: Final[str] = ".held-out.ids"
+CANDIDATE_ORIGIN: Final[str] = "candidate"
+VERSION_PATTERN: Final[re.Pattern[str]] = re.compile(r"eval-v[0-9]+")
 
 _CASE_FIX: Final[str] = "Correct the named JSONL file, then retry."
 _SLICE_FIX: Final[str] = "Correct the named slice id list, then retry."
 _HELD_OUT_FIX: Final[str] = "Correct the named held-out list, then retry."
 _READ_FIX: Final[str] = "Restore the eval set from the release checkout, then retry."
-_VERSION_PATTERN: Final[re.Pattern[str]] = re.compile(r"eval-v[0-9]+")
 _EXTRACTION_ID: Final[re.Pattern[str]] = re.compile(r"extraction-[0-9]{3}")
 _VARIANT_AXIS: Final[re.Pattern[str]] = re.compile(r"[a-z]+(?:-[a-z]+)*@[1-9][0-9]*")
 JUDGMENT_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"judgments-[0-9]{3,}")
@@ -146,11 +149,11 @@ class ShapeSpec:
 
     ``question_origins`` is the origin vocabulary of a shape whose case is one
     reviewed research question, and empty for every other shape. Non-empty, it
-    carries that family's one-line question and court-map checks. Harvest and
-    written questions also carry wording labels and accepted review flags;
-    synthetic questions use their own keys and labels. ``zero_tolerance`` marks
-    shapes whose dropped gold fails the gate and whose synthetic cases require
-    a full read; other synthetic reviews also say whether the case was read.
+    carries that family's one-line question and court-map checks. Harvest,
+    candidate, and CHU-written questions carry wording labels and accepted review
+    flags. Synthetic questions use their own keys and labels. ``zero_tolerance``
+    marks shapes whose dropped gold fails the gate and whose synthetic cases
+    require a full read. Other synthetic reviews also say whether the case was read.
     """
 
     suite: str
@@ -203,8 +206,11 @@ class ShapeSpec:
             keys[labels_index + 1 : labels_index + 1] = ["seed"]
             if "supersedes" in record:
                 keys.append("supersedes")
-        elif "supersedes" in record:
-            keys.append("supersedes")
+        else:
+            if origin == CANDIDATE_ORIGIN and "authorities" in record:
+                keys.insert(keys.index("labels") + 1, "authorities")
+            if "supersedes" in record:
+                keys.append("supersedes")
         return tuple(keys)
 
     def review_keys_for(self, origin: str | None, *, corrected: bool = False) -> tuple[str, ...]:
@@ -281,7 +287,7 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         RESEARCH_QA_ID_PATTERN,
         _HARVEST_CLUSTER,
         ("by", "on", "accepted_flags"),
-        question_origins=("harvest", "synthetic"),
+        question_origins=("harvest", "synthetic", CANDIDATE_ORIGIN),
         takes_signoff=True,
         synthetic_keys=_SYNTHETIC_KEYS,
     ),
@@ -293,7 +299,7 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         RESEARCH_QA_ID_PATTERN,
         _HARVEST_CLUSTER,
         ("by", "on", "accepted_flags"),
-        question_origins=("harvest", "synthetic"),
+        question_origins=("harvest", "synthetic", CANDIDATE_ORIGIN),
         takes_signoff=True,
         synthetic_keys=_SYNTHETIC_KEYS,
     ),
@@ -305,7 +311,7 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         RESEARCH_QA_ID_PATTERN,
         _HARVEST_CLUSTER,
         ("by", "on", "accepted_flags"),
-        question_origins=("harvest", "synthetic"),
+        question_origins=("harvest", "synthetic", CANDIDATE_ORIGIN),
         takes_signoff=True,
         synthetic_keys=_SYNTHETIC_KEYS,
         zero_tolerance=True,
@@ -318,7 +324,7 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         RESEARCH_QA_ID_PATTERN,
         _HARVEST_CLUSTER,
         ("by", "on", "accepted_flags"),
-        question_origins=("harvest",),
+        question_origins=("harvest", CANDIDATE_ORIGIN),
         takes_signoff=True,
         zero_tolerance=True,
     ),
@@ -469,6 +475,10 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
     ),
 }
 
+CANDIDATE_CATEGORIES: Final[tuple[str, ...]] = tuple(
+    spec.category for spec in SHAPE_REGISTRY.values() if CANDIDATE_ORIGIN in spec.question_origins
+)
+
 
 @dataclass(frozen=True, slots=True)
 class Finding:
@@ -499,8 +509,8 @@ class LoadedSet:
     """
 
     version: str
-    cases_by_file: Mapping[str, tuple[Case, ...]]
-    cases_by_id: Mapping[str, Case]
+    cases_by_file: Mapping[str, tuple[Case, ...]] = dataclass_field(repr=False)
+    cases_by_id: Mapping[str, Case] = dataclass_field(repr=False)
     active_ids: tuple[str, ...]
     slices: Mapping[str, tuple[str, ...]]
     slice_lists: Mapping[str, Mapping[str, tuple[str, ...]]]
@@ -589,6 +599,17 @@ def _file_paths(root: Path, suffix: str, excluded_relatives: frozenset[str]) -> 
         if path.is_file() and _relative(root, path) not in excluded_relatives
     ]
     return tuple(sorted(paths, key=lambda path: _relative(root, path)))
+
+
+def case_files(root: str | Path) -> tuple[Path, ...]:
+    """List case files in path order, excluding judgments, sign-offs, and segmenter labels."""
+
+    from gideon.evaluation import judgments, segmenter_labels, signoffs
+
+    excluded = frozenset(
+        path.as_posix() for path in (judgments.JUDGMENTS_PATH, signoffs.SIGNOFFS_PATH, segmenter_labels.LABELS_PATH)
+    )
+    return _file_paths(Path(root), ".jsonl", excluded)
 
 
 def _slice_dirs(root: Path) -> tuple[Path, ...]:
@@ -892,6 +913,20 @@ def _validate_shape(
                 findings.append(Finding(relative, case_id, line, "synthetic labels", _CASE_FIX))
             if spec.synthetic_keys:
                 _validate_synthetic_fields(spec, record, relative, case_id, line, findings)
+        elif origin == CANDIDATE_ORIGIN:
+            if labels != [CANDIDATE_ORIGIN, "rewritten"]:
+                findings.append(Finding(relative, case_id, line, "candidate labels", _CASE_FIX))
+            if "authorities" in record:
+                from gideon.host.owuifeedbackshapes import ID_SHAPE
+
+                authorities = record["authorities"]
+                if (
+                    not isinstance(authorities, list)
+                    or not authorities
+                    or any(not isinstance(item, str) or ID_SHAPE.fullmatch(item) is None for item in authorities)
+                    or len(set(authorities)) != len(authorities)
+                ):
+                    findings.append(Finding(relative, case_id, line, "authorities", _CASE_FIX))
         elif len(labels) < 2:
             findings.append(Finding(relative, case_id, line, "labels", _CASE_FIX))
         else:
@@ -1623,7 +1658,7 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
 
     set_root = Path(root)
     findings: list[Finding] = []
-    if _VERSION_PATTERN.fullmatch(set_root.name) is None:
+    if VERSION_PATTERN.fullmatch(set_root.name) is None:
         findings.append(Finding(set_root.as_posix(), None, 0, "set version must match eval-vN", _READ_FIX))
     court_id_set = None if court_ids is None else frozenset(court_ids)
     judgments_file = judgments.JUDGMENTS_PATH.as_posix()
@@ -1631,7 +1666,7 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
     labels_file = segmenter_labels.LABELS_PATH.as_posix()
     files: dict[str, bytes] = {}
     try:
-        case_paths = _file_paths(set_root, ".jsonl", frozenset({judgments_file, signoffs_file, labels_file}))
+        case_paths = case_files(set_root)
         slice_directories = _slice_dirs(set_root)
         sidecar_paths = {held_out_path(path) for path in case_paths}
         for path in _file_paths(set_root, HELD_OUT_SUFFIX, frozenset()):

@@ -1,13 +1,13 @@
-"""Grade kept synthesis answers, report the comparison, and close the kept file."""
+"""Cross-judge kept answers, regrade them for self-agreement, or close the kept file."""
 
 import argparse
 import os
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 from uuid import uuid4
 
 from gideon.evaluation import (
@@ -17,6 +17,7 @@ from gideon.evaluation import (
     kept_answers,
     record,
     sampling,
+    self_agreement,
     window,
 )
 from gideon.evaluation.command import git_fix, provenance
@@ -35,10 +36,26 @@ _SLOTS: Final = ("question", "reference", "candidate")
 
 
 def _flag_problem(args: argparse.Namespace) -> Problem | None:
+    decoding, seed = args.self_agreement, args.seed
     if args.close:
+        if decoding is not None or seed is not None:
+            return Problem(
+                "--close cannot be combined with --self-agreement or --seed",
+                "Remove --self-agreement and --seed when using --close, then retry.",
+            )
         if args.judge is not None or args.force:
             return Problem("--close cannot be combined with --judge or --force", "Remove --judge and --force when using --close.")
         return None
+    if decoding is None and seed is not None:
+        return Problem("--seed requires --self-agreement", "Add --self-agreement with a decoding or remove --seed, then retry.")
+    if decoding is not None:
+        seeds = self_agreement.seed_range(decoding)
+        fix = f"Supply --seed from {seeds.start} to {seeds.stop - 1} for {decoding}, then retry."
+        if seed is None:
+            return Problem("--self-agreement requires --seed", fix)
+        if seed not in seeds:
+            detail = "--seed 0 is the seed the recorded run's retry used" if seed == 0 else f"--seed is out of range for {decoding}"
+            return Problem(detail, fix)
     if args.judge is None:
         return Problem("grading requires --judge", "Add --judge <repository> naming the running judge, then retry.")
     if models.HF_REPO.fullmatch(args.judge) is None:
@@ -104,7 +121,8 @@ def _close(io: Host, path: Path, checked: os.stat_result, pin: kept_answers.Kept
 
 def _grade(
     io: Host, rendered_dir: PathLike, answers: Sequence[kept_answers.KeptAnswer], *,
-    served_model_name: str, prompt: judge.JudgePrompt, retry: sampling.HeldSet, checkpoint: Callable[[], None],
+    served_model_name: str, prompt: judge.JudgePrompt, first_attempt: sampling.HeldSet | None, retry: sampling.HeldSet,
+    checkpoint: Callable[[], None], regrade: bool,
 ) -> tuple[dict[tuple[str, int], judge.Grading], StageResult]:
     gradings: dict[tuple[str, int], judge.Grading] = {}
     try:
@@ -112,6 +130,7 @@ def _grade(
             checkpoint()
             grading = judge.grade(
                 io, rendered_dir, served_model_name=served_model_name, prompt=prompt, retry=retry,
+                first_attempt=first_attempt,
                 slots=dict(zip(_SLOTS, (answer.question, answer.reference, answer.answer), strict=True)),
             )
             checkpoint()
@@ -123,17 +142,38 @@ def _grade(
                 detail = f"score {grading.verdict.document['score']}"
             print(f"{answer.case_id} repeat {answer.repeat} {detail}", flush=True)
     except window.WindowOverrun as error:
+        attempt = "regrade" if regrade else "grading"
+        operation = "regrade" if regrade else "cross-judge"
         return gradings, StageResult(
-            "grade", False, f"{error} after {len(gradings)} of {len(answers)} grading attempts",
-            "Start the cross-judge at the next quiet window, then retry.",
+            "grade", False, f"{error} after {len(gradings)} of {len(answers)} {attempt} attempts",
+            f"Start the {operation} at the next quiet window, then retry.",
         )
 
     if not answers:
-        return gradings, StageResult("grade", False, "the kept file has no answers", "Use a kept file with answers, then retry.")
+        detail = "the kept file has no answers to regrade" if regrade else "the kept file has no answers"
+        return gradings, StageResult("grade", False, detail, "Use a kept file with answers, then retry.")
     failed = sum(grading.failure is not None for grading in gradings.values())
-    detail = f"graded {len(gradings) - failed} of {len(answers)} answers, failed {failed}"
-    fix = "Check the judge's grading failures and retry." if failed else ""
-    return gradings, StageResult("grade", failed == 0, detail, fix)
+    action = "regraded" if regrade else "graded"
+    detail = f"{action} {len(gradings) - failed} of {len(answers)} answers, failed {failed}"
+    fix = "Check the judge's regrade failures, then retry." if regrade else "Check the judge's grading failures and retry."
+    return gradings, StageResult("grade", failed == 0, detail, fix if failed else "")
+
+
+def _self_agreement_lines(
+    answers: Sequence[kept_answers.KeptAnswer], gradings: Mapping[tuple[str, int], judge.Grading],
+) -> tuple[str, ...]:
+    pairs: list[tuple[int | None, int | None]] = []
+    retried = 0
+    for answer in answers:
+        grading = gradings.get((answer.case_id, answer.repeat))
+        if grading is None:
+            continue
+        # The kept reader and the synthesis verdict schema have validated the scores.
+        recorded = cast(int | None, answer.judge.get("score"))
+        regraded = None if grading.verdict is None else cast(int, grading.verdict.document["score"])
+        pairs.append((recorded, regraded))
+        retried += "retry_seed" in answer.judge
+    return self_agreement.lines(self_agreement.compare_grades(pairs, retried=retried))
 
 
 def _record(
@@ -198,12 +238,13 @@ def run_cross_judge(
     if file_stat is not None:
         return _close(io, path, file_stat, kept.pin, 0 if source is None else source.cross_judge_count)
 
+    decoding: str | None = args.self_agreement
     now = clock if clock is not None else lambda: datetime.now(UTC)
     lock_path = checkout / "models.lock" if models_path is None else models_path
     tool = report.command(_COMMAND)
     target = sampling.check_target(
         io, rendered_dir, site_path, lock_path,
-        tool=tool, work="cross-judging", instant=now(), force=args.force, sleep=sleep,
+        tool=tool, work="cross-judging" if decoding is None else "regrading", instant=now(), force=args.force, sleep=sleep,
     )
     if isinstance(target, Problem):
         return _stage_refusal("preconditions", target)
@@ -223,14 +264,30 @@ def run_cross_judge(
                 f"Use --judge {repository} or apply the checkout for the intended judge, then retry.",
             ))
         self_grade = pin == (kept.header.generator_repo, kept.header.generator_revision)
-        if self_grade and not args.rehearsal:
-            return _stage_refusal("preconditions", Problem(
-                "the running judge is the generator that wrote these answers",
-                "Serve a different judge pin and name its repository with --judge, or add --rehearsal, then retry.",
-            ))
-        retry = sampling.hold_snapshot(io, repository, revision, sampling.DEFAULT_SEED, models_root=models_root)
-        if isinstance(retry, Problem):
-            return _stage_refusal("preconditions", retry)
+        if decoding is None:
+            if self_grade and not args.rehearsal:
+                return _stage_refusal("preconditions", Problem(
+                    "the running judge is the generator that wrote these answers",
+                    "Serve a different judge pin and name its repository with --judge, or add --rehearsal, then retry.",
+                ))
+            held = sampling.hold_snapshot(io, repository, revision, sampling.DEFAULT_SEED, models_root=models_root)
+        else:
+            if not self_grade:
+                return _stage_refusal("preconditions", Problem(
+                    "the running judge is not the generator that wrote these answers",
+                    "Apply the checkout that pins the answering generator, or remove --self-agreement and --seed "
+                    "for a cross-judge, then retry.",
+                ))
+            held = sampling.hold(io, repository, revision, args.seed, models_root=models_root)
+        if isinstance(held, Problem):
+            return _stage_refusal("preconditions", held)
+
+        if decoding is None:
+            first_attempt, retry = None, held
+            sampling_detail = f"retry seed {retry.seed}"
+        else:
+            first_attempt, retry = self_agreement.held_sets(decoding, held)
+            sampling_detail = f"{self_agreement.KIND} {decoding}, seed {held.seed}, retry seed {retry.seed}"
 
         git: tuple[str | None, bool | None] = (None, None)
         mode_detail = ""
@@ -247,13 +304,14 @@ def run_cross_judge(
                 return _stage_refusal("preconditions", Problem(probe_problem, stack.logs_fix(rendered_dir, record.POSTGRES_SERVICE)))
         print_stage(StageResult(
             "preconditions", True,
-            f"{target.window_detail}, {claim.detail}, judge {repository}@{revision}, retry seed {retry.seed}{mode_detail}", "",
+            f"{target.window_detail}, {claim.detail}, judge {repository}@{revision}, {sampling_detail}{mode_detail}", "",
         ))
 
         started_at = now()
         gradings, grade = _grade(
             io, rendered_dir, kept.answers, served_model_name=target.target.served_model_name, prompt=prompt,
-            retry=retry, checkpoint=window.deadline_checkpoint(now, target.end),
+            first_attempt=first_attempt, retry=retry, checkpoint=window.deadline_checkpoint(now, target.end),
+            regrade=decoding is not None,
         )
         finished_at = now()
         print_stage(grade)
@@ -263,16 +321,27 @@ def run_cross_judge(
             assert source is not None
             read_conditions = read_engine_conditions if conditions is None else conditions
             engine_conditions = read_conditions(started_at, finished_at)
+            if decoding is None:
+                kind = cross_judge.KIND
+                overrides = cross_judge.build_overrides(source.run_id, kept.header, kept.pin, pin, retry.seed)
+            else:
+                kind = self_agreement.KIND
+                overrides = self_agreement.build_overrides(
+                    source.run_id, kept.header, kept.pin, pin, decoding=decoding, seed=held.seed, retry_seed=retry.seed,
+                )
             run = cross_judge.build_run_row(
                 source, run_id=str(uuid4()), started_at=started_at, finished_at=finished_at,
-                hardware_profile=target.target.profile_name, git=git,
-                overrides=cross_judge.build_overrides(source.run_id, kept.header, kept.pin, pin, retry.seed),
+                hardware_profile=target.target.profile_name, git=git, kind=kind, overrides=overrides,
                 forced=args.force, partial=len(gradings) < len(kept.answers), complete=grade.ok,
                 engine_conditions=engine_conditions,
             )
             recorded = _record(io, rendered_dir, run, cross_judge.build_result_rows(run, kept.answers, gradings), engine_conditions)
         print_stage(recorded)
-        for line in cross_judge.lines(cross_judge.compare_grades(kept.answers, gradings)):
+        if decoding is None:
+            lines = cross_judge.lines(cross_judge.compare_grades(kept.answers, gradings))
+        else:
+            lines = _self_agreement_lines(kept.answers, gradings)
+        for line in lines:
             print(line)
         complete = grade.ok and recorded.ok
         print("verdict pass" if complete else "verdict FAIL")

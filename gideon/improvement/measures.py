@@ -7,7 +7,7 @@ from typing import Final
 
 from gideon.evaluation import evalset
 from gideon.host.report import Problem
-from gideon.improvement import omissionruns, triggers
+from gideon.improvement import omissionruns, supportruns, triggers
 from gideon.improvement.sections import Context
 
 type Figures = Mapping[str, tuple[int | float, ...]]
@@ -71,4 +71,5 @@ def _eval_set(context: Context) -> Figures | Problem:
 READERS: Final[Mapping[triggers.TriggerMeasure, MeasureReader]] = {
     "eval-set": MeasureReader(_EVAL_SET_FIGURES, _eval_set),
     "omission": MeasureReader(triggers.MEASURES["omission"], omissionruns.read),
+    "span-grounding": MeasureReader(triggers.MEASURES["span-grounding"], supportruns.read),
 }

@@ -292,6 +292,18 @@
             "1y"
           ],
           "type": "string"
+        },
+        "kept_turns": {
+          "default": "off",
+          "description": "Rated Legal turns kept from the rating's last update; off keeps none and drops every copy nightly; 60d is the floor.",
+          "enum": [
+            "off",
+            "60d",
+            "90d",
+            "180d",
+            "1y"
+          ],
+          "type": "string"
         }
       },
       "type": "object"

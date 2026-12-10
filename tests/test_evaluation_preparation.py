@@ -70,6 +70,7 @@ from gideon.evaluation import (
     research_qa_slice,
     sampling,
     slices,
+    span_grounding,
 )
 from gideon.evaluation.assessments import (
     ASSESSMENTS_FIX,
@@ -103,6 +104,13 @@ class SliceSurfaces(unittest.TestCase):
             with self.subTest(slice_name=name):
                 self.assertIs(type(spec.surfaces), frozenset)
                 self.assertTrue(all(type(surface) is CallSurface for surface in spec.surfaces))
+
+    def test_only_research_qa_slices_register_the_support_prompt(self) -> None:
+        for name, spec in SLICE_RUNNERS.items():
+            with self.subTest(slice_name=name):
+                self.assertEqual(spec.support_prompt, span_grounding.PROMPT_ID if name.startswith("research-qa-") else None)
+        with self.assertRaisesRegex(ValueError, "support prompt must be a registered judge prompt"):
+            replace(SLICE_RUNNERS[RETRIEVAL], support_prompt="fictitious-support@1")
 
     def test_every_entry_names_an_on_box_surface(self) -> None:
         on_box = {surface for surface in CallSurface if surface.on_box}
@@ -1433,13 +1441,13 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertTrue(is_plain_run(spec, overrides))
                 self.assertEqual(context.served_model_name, target.served_model_name)
                 self.assertEqual(context.judge_prompt_id, prompt_id)
-                if prompt_id is not None:
-                    hold.assert_called_once()
-                    self.assertIs(context.judge_retry, held)
-                    self.assertIn(f"prompt {prompt_id}", _summary_line(stdout, "preconditions: ok"))
-                else:
-                    hold.assert_not_called()
-                    self.assertIsNone(context.judge_retry)
+                self.assertEqual(context.support_prompt_id, spec.support_prompt)
+                hold.assert_called_once()
+                self.assertIs(context.judge_retry, held)
+                self.assertIn(
+                    f"prompt {prompt_id or 'none'}, support prompt {spec.support_prompt}, judge retry seed {held.seed}",
+                    _summary_line(stdout, "preconditions: ok"),
+                )
                 self.assertEqual(host.locks, {})
 
     def test_existence_sets_the_required_plan_in_the_context_and_record(self) -> None:

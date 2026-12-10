@@ -28,7 +28,7 @@ The review runs once a month from the release checkout on the box, and it starts
 gideon proposals
 ```
 
-The report's `guardrail` section follows `feedback`. It reads the last thirty days, so a run on any day of the month covers the month before it. Its header counts the users' trips, the thumbs-downs given in chats that tripped, the thumbs-downs given in other chats, the trips with no chat id, and any rating the frontend returned that could not be read. The eval identity's deliberate trips are never counted.
+The report's `guardrail` section follows `feedback`. It reads the last thirty days of the Legal chat's trips, so a run on any day of the month covers the month before it. Its thumbs-downs are the ones the `feedback` section reads: Legal's kept turns over the same thirty days while `retention.kept_turns` names an interval, and otherwise the frontend's remaining rows over the days `retention.chats` keeps, up to thirty. Its header counts the users' trips, the thumbs-downs given in chats that tripped, the thumbs-downs given in other chats, the trips with no chat id, and any rating that could not be read, and names the ratings' source and days beside the trips' thirty. The eval identity's deliberate trips and General's trips and ratings are never counted.
 
 Below the header come two kinds of row, holding ids and figures only:
 

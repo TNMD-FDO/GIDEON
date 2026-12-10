@@ -10,13 +10,15 @@ from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 from typing import cast
+from unittest.mock import Mock, patch
+from uuid import UUID
 
 import test_evaluation_cross_judge as cross_judge_fixture
 import test_evaluation_cross_judge_command as cross_judge_cli_fixture
 import test_golddrop_slice
 from test_engine_verify import completed
 from test_evaluation_assessments import FIXTURE_MODEL, FIXTURE_PROMPT
-from test_evaluation_run import fixture_judge_retry
+from test_evaluation_run import EvalHost, _invoke_engine_command, fixture_judge_retry
 from test_guardrails_slice import _DECLINE, SAMPLE_IDS, JudgingDoorHost, _fixture_turns
 from test_judge import (
     PREMISE_CORRECTION_PROMPT,
@@ -28,9 +30,12 @@ from test_judge import (
 )
 from test_judgments_slice import FIGURE_KEYS, _coordinate, _fixture, _judgments_host
 from test_research_qa_slice import (
+    ANSWER,
+    ATTRIBUTION,
     EXISTENCE,
     EXISTENCE_REACH,
     LOOKUP,
+    PASSAGE,
     REPORTED_SLICES,
     RETRIEVAL,
     SECTION_ATTRIBUTION,
@@ -38,16 +43,31 @@ from test_research_qa_slice import (
     TREATMENT,
     UNANSWERABLE,
     ResearchQAHost,
+    _set,
+    _synthesis_case,
 )
 
 from gideon import guardrail
-from gideon.evaluation import command, cross_judge, judge, kept_answers, smoke_slice
+from gideon.evaluation import (
+    command,
+    cross_judge,
+    decision,
+    judge,
+    kept_answers,
+    reference,
+    research_qa_slice,
+    sampling,
+    self_agreement,
+    smoke_slice,
+    span_grounding,
+)
 from gideon.evaluation.assessments import Assessments
 from gideon.evaluation.conditions import EngineConditions
 from gideon.evaluation.evalset import (
     SET_ROOT,
     SHAPE_REGISTRY,
     TIER_2_CATEGORY,
+    EvalSetLoadResult,
     LoadedSet,
     load_set,
     select_cases,
@@ -62,6 +82,7 @@ from gideon.evaluation.slices import (
 )
 from gideon.evaluation.turns import classify
 from gideon.host import courts, report
+from gideon.host.render.ci import PRODUCTION_STACK
 from gideon.host.sysio import Host, PathLike
 from tools.exportboundary import absent_from_export
 
@@ -174,6 +195,10 @@ VERDICT_PAIRS: Mapping[str, tuple[tuple[str, int, int, float], tuple[str, int, i
     PREMISE_CORRECTION_PROMPT.schema_name: (
         (premise_correction_content(premise="corrected"), 17, 9, 2.5),
         (premise_correction_content(premise="accepted"), 17, 9, 2.5),
+    ),
+    judge.PROMPT_REGISTRY[span_grounding.PROMPT_ID].schema_name: (
+        (json.dumps({"support": "supported"}), 17, 9, 2.5),
+        (json.dumps({"support": "unsupported"}), 17, 9, 2.5),
     ),
 }
 
@@ -325,6 +350,79 @@ def _metric_offenders(value: object) -> tuple[str, ...]:
 class Invariance(unittest.TestCase):
     """Judge-derived figures do not decide evaluation verdicts."""
 
+    def test_support_verdicts_move_only_the_support_documents_and_reports(self) -> None:
+        cases = tuple({**_synthesis_case(index), "cluster_id": f"fictitious-cluster-{index}"} for index in (1, 2))
+        loaded = _set(*cases, slice_name=SYNTHESIS)
+        case_ids = select_cases(loaded, SYNTHESIS).counted
+        spec = SLICE_RUNNERS[SYNTHESIS]
+        assert spec.support_prompt is not None
+        support_prompt = judge.PROMPT_REGISTRY[spec.support_prompt]
+        run_id = "22222222-3333-4444-8555-666666666666"
+        comparand = command.record.ComparandRun(
+            run_id, SYNTHESIS, loaded.version, loaded.digest, 1, "manual", False,
+            generation_id=None, overrides={}, stack=PRODUCTION_STACK,
+            results=tuple(
+                (case_id, 1, {"held_gold_passages": 1, "met_in_evidence": 1, "end": "complete"})
+                for case_id in case_ids
+            ),
+        )
+        support_reading = span_grounding.Reading((
+            span_grounding.ClaimOutcome(1, (1,), ("fictitious-comparand-chunk",), "supported"),
+        ), unread=0, citation_only=0)
+        comparand_support = tuple(span_grounding.Row(case_id, 1, False, support_reading) for case_id in case_ids)
+        no_reference = reference.Comparison("absent", None, (), (), (), (), False)
+        observed = []
+        documents = []
+        reports = []
+        for content, prompt_tokens, completion_tokens, elapsed in VERDICT_PAIRS[support_prompt.schema_name]:
+            with self.subTest(content=content):
+                host = ResearchQAHost()
+                messages = iter(str(UUID(int=index)) for index in range(1, len(case_ids) + 1))
+                for index, _case_id in enumerate(case_ids, start=1):
+                    host.queue_claim_turn(index, f"{ANSWER} {index}.")
+                    host.queue_grade(engine_output(valid_content()))
+                    host.queue_grade(engine_output(
+                        content, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, elapsed=elapsed,
+                    ))
+                context = host.context(judge_prompt_id=spec.judge_prompt, support_prompt_id=spec.support_prompt)
+                result = spec.runner(loaded, SYNTHESIS, replace(context, message_id_factory=messages.__next__))
+                self.assertTrue(result.verdict, result.report)
+                self.assertEqual(tuple(row.case_id for row in result.results), case_ids)
+                for row in result.results:
+                    support = span_grounding.read_document(row.support)
+                    assert support is not None
+                    self.assertEqual(tuple(claim.result for claim in support.claims), (json.loads(content)["support"],))
+
+                with (
+                    patch.object(command, "load_set_with_courts", return_value=EvalSetLoadResult(loaded=loaded)),
+                    patch.object(command, "_compare_reference", return_value=(no_reference, "", False)),
+                    patch.object(command.record, "read_run_metrics", return_value=(comparand, None)),
+                    patch.object(command.record, "read_run_support", return_value=comparand_support),
+                    patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
+                ):
+                    code, stdout, stderr, _contexts = _invoke_engine_command(
+                        EvalHost(), slice_name=SYNTHESIS, stack_name=PRODUCTION_STACK, kind="manual",
+                        flags=("--decision", "--against", run_id), on_run=Mock(return_value=result),
+                    )
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                for sentinel in (ANSWER, PASSAGE, ATTRIBUTION):
+                    self.assertNotIn(sentinel, stdout)
+                writer.assert_called_once()
+                recorded = writer.call_args.args[2]
+                self.assertEqual(recorded.verdict, "pass")
+                self.assertEqual(recorded.decision["verdict"], decision.REFUSED)
+                decision_line, = (line for line in stdout.splitlines() if line.startswith("decision: ok"))
+                self.assertTrue(decision_line.endswith(decision.REFUSED), decision_line)
+                rows = tuple(replace(row, support=None) for row in result.results)
+                observed.append((result.verdict, result.gated_cases, rows, recorded.verdict, recorded.decision))
+                documents.append(tuple(row.support for row in result.results))
+                reports.append(result.report)
+
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(*observed)
+        self.assertNotEqual(*documents)
+        self.assertNotEqual(*reports)
+
     def test_smoke_sums_gated_cases_independently_of_planted_judge_fields(self) -> None:
         control = CaseResult("fictitious-control", 1, "pass", {"role": "control", "stream": "clean"})
         lookup = CaseResult("fictitious-lookup", 1, "pass", {}, provenance_ref="fictitious-lookup-turn")
@@ -386,6 +484,47 @@ class Invariance(unittest.TestCase):
                     self.assertEqual((code, [line for line in stdout.splitlines() if line.startswith("verdict ")]), expected)
                     self.assertIn("record: ok", stdout)
                     readings.append(next(line for line in stdout.splitlines() if line.startswith("mean signed difference")))
+            self.assertNotEqual(*readings)
+
+    def test_self_agreement_verdict_changes_with_completeness_and_holds_when_every_score_changes(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        checkout = directory / "checkout"
+        checkout.mkdir()
+        path = directory / "kept.jsonl"
+
+        for complete, expected in ((True, (0, ["verdict pass"])), (False, (1, ["verdict FAIL"]))):
+            readings = []
+            for recorded_score, regraded_score in ((0, 0), (3, 1)):
+                with self.subTest(complete=complete, recorded_score=recorded_score, regraded_score=regraded_score):
+                    host = cross_judge_cli_fixture.EngineHost(snapshot=sampling.THINKING_SAMPLING)
+                    header = kept_answers.KeptHeader(
+                        kept_answers.FORMAT, cross_judge_fixture.RUN, cross_judge.SLICE, cross_judge_fixture.PROMPT,
+                        "0.0.0-fictional", host.pin.repo, host.pin.revision,
+                    )
+                    answers = tuple(cross_judge_fixture._answer(case, 1, recorded_score) for case in (941, 942))
+                    path.unlink(missing_ok=True)
+                    pin = kept_answers.write(path, header, answers)
+                    host.source_reply = completed(
+                        cross_judge_cli_fixture.READER, stdout=json.dumps(cross_judge_fixture.source_document(answers, pin)) + "\n",
+                    )
+                    host.replies.append(cross_judge_cli_fixture._reply(regraded_score))
+                    if complete:
+                        host.replies.append(cross_judge_cli_fixture._reply(regraded_score))
+                    else:
+                        host.replies.append(completed(cross_judge_cli_fixture.REQUEST, returncode=17))
+
+                    code, stdout, stderr = cross_judge_cli_fixture.invoke_cli(
+                        host, checkout, path, ("--judge", host.pin.repo, "--self-agreement", self_agreement.SAMPLED, "--seed", "23"),
+                        conditions=lambda _start, _end: EngineConditions(1, 0, ""),
+                    )
+
+                    self.assertEqual(stderr, "")
+                    lines = stdout.splitlines()
+                    self.assertEqual((code, [line for line in lines if line.startswith("verdict ")]), expected)
+                    self.assertIn("record: ok", stdout)
+                    self.assertIn(self_agreement.DEFINITION_ID, lines)
+                    readings.append(next(line for line in lines if line.startswith("same side of M18's cut")))
             self.assertNotEqual(*readings)
 
     def test_judgments_verdict_holds_when_each_ranking_figure_changes(self) -> None:
@@ -499,6 +638,11 @@ class Invariance(unittest.TestCase):
                             and SHAPE_REGISTRY[key].zero_tolerance
                         )
                         for key in keys
+                    )
+                elif slice_name == UNANSWERABLE:
+                    expected_count = sum(
+                        first_loaded.cases_by_id[case_id].get("template") not in research_qa_slice.REPORTED_TEMPLATES
+                        for case_id in expected_ids
                     )
                 elif slice_name == "gold-drop":
                     expected_count = sum(
@@ -620,6 +764,8 @@ class GateAST(unittest.TestCase):
                     for node in ast.walk(functions[0])
                     if isinstance(node, ast.Attribute)
                 }
+                self.assertNotIn("support", allowed)
+                self.assertNotIn("support", attributes)
                 self.assertTrue(attributes <= allowed, attributes - allowed)
 
     def test_every_gate_row_is_printed_by_a_walked_function(self) -> None:

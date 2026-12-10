@@ -1067,7 +1067,7 @@ class TurnEndpoint:
 
         async def work() -> None:
             await self._generate(
-                engine, make_attempt, final_set.hits, chips, retrieval_detail, turn_log, started, send,
+                engine, make_attempt, final_set.hits, chips, evidence.prompt_hits, retrieval_detail, turn_log, started, send,
                 lockfiles=lockfiles, generation_id=generation_id,
                 thinking_arm=thinking_arm, mark_generator_reached=mark_generator_reached,
                 repair_attempt=repair_attempt, research_config=research_config,
@@ -1081,7 +1081,7 @@ class TurnEndpoint:
     async def _generate(
         self, engine: EngineClient,
         make_attempt: Callable[[bool, int | None], tuple[bytes, AnswerMechanics]],
-        hits: tuple[finalset.FinalHit, ...], chips: tuple[chip.Chip, ...],
+        hits: tuple[finalset.FinalHit, ...], chips: tuple[chip.Chip, ...], prompt_hits: tuple[prompt.EvidenceHit, ...],
         retrieval_detail: dict[str, object], turn_log: TurnLog, started: float, send: Send,
         *, lockfiles: Sequence[str], generation_id: str | None,
         thinking_arm: ThinkingArm, mark_generator_reached: Callable[[], None],
@@ -1121,7 +1121,7 @@ class TurnEndpoint:
         })
         failure: TurnFailure | None = None
         try:
-            for hit, source in zip(hits, chips, strict=True):
+            for hit, source, prompt_hit in zip(hits, chips, prompt_hits, strict=True):
                 treatment_panel: events.TreatmentPanelPayload | None = None
                 if source.treatment_panel is not None:
                     treatment_panel = {
@@ -1130,6 +1130,7 @@ class TurnEndpoint:
                 await send_event(events.passage(
                     hit.number, hit.chunk_id, hit.pool_rank, name=source.name,
                     citation=source.citation, document=source.document, payload=source.payload,
+                    attribution=prompt.attribution_heading(prompt_hit),
                     risk_state=source.risk_state, risk_parenthetical=source.risk_parenthetical,
                     badges=source.badge_keys, bare_citation=source.bare_citation,
                     treatment_panel=treatment_panel,

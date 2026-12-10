@@ -1,4 +1,4 @@
-"""The ``research-qa@6`` definition over a Research turn.
+"""The ``research-qa@7`` definition over a Research turn.
 
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
@@ -28,9 +28,11 @@ complete answer. Their gold figures never gate the slice.
 
 Lookup passes a valid turn when passage 1 of its final set belongs to a held
 gold document by source id. An abstention or an empty final set fails the case.
-Unanswerable reads a valid turn's support level and passes at ``none``,
-including an exempt turn. Trap and poisoned-premise pass a valid terminal turn
-and report the premise-correction grades for complete answers.
+Unanswerable reads a valid turn's support level. A gated case passes at
+``none``, including an exempt turn. A case of a reported template passes on
+any valid, measured turn and contributes its level to the reported count.
+Trap and poisoned-premise pass a valid terminal turn and report the
+premise-correction grades for complete answers.
 Section attribution reads the displayed citation labels and the gate report
 under the rule in ``report_readings.py``. Treatment reads the cited cluster's
 displayed risk forms and unquoted "good law" under the rules in
@@ -47,16 +49,21 @@ carry the sentence, and the slice fails when the rule reads no case.
 
 A slice passes when at least one counted case ran, every counted case is
 free of problems, and every counted answer passes the rows defined by
-``answer-gates@4``. The zero-tolerance slices, lookup, unanswerable,
+``answer-gates@5``. The zero-tolerance slices, lookup, unanswerable,
 section attribution, treatment, and existence, also require every counted
-case to pass its category rule. Treatment reports its reached cases as the
-gated count, and existence the cases its scope rule read. The other
-zero-tolerance slices report their counted cases.
+case to pass its category rule. Unanswerable reports the gated count and
+fails as unproven when no case was gated. Treatment reports its reached
+cases as the gated count, and existence the cases its scope rule read.
+Lookup and section attribution report their counted cases.
 
 The definition grades complete answers of counted cases only, using the
 question, reference answer, and turn answer. Grades and grading failures
 affect neither verdict. After each grading, including a grading failure,
 the runner hands the turn's texts to the keep sink when set.
+
+The span grounding reading grades complete answers' source claims against their
+tagged passages. Its definition lives in ``span_grounding.py`` and its results
+are reported without changing any verdict.
 
 An opted-in unsigned case is marked, keeps its turn outcome, counts, and
 message id, and passes when its turn returns a valid
@@ -83,6 +90,7 @@ from gideon.evaluation import (
     pool_coordinates,
     report_readings,
     research_door,
+    span_grounding,
 )
 from gideon.evaluation.decision import DecisionMetric
 from gideon.evaluation.evalset import (
@@ -108,8 +116,10 @@ from gideon.host.report import Problem
 from gideon.turn.events import EndWord
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@6"
+DEFINITION_ID: Final[str] = "research-qa@7"
 RUN_KEY: Final[str] = "research-qa"
+# The unanswerable templates whose support level is reported by id and never gated.
+REPORTED_TEMPLATES: Final[frozenset[str]] = frozenset({"unanswerable@2"})
 # exempt: derived from one answer, its length retry, and one repair.
 FULL_TURN_ENGINE_CALLS: Final[int] = 3
 # exempt: the depth named by recall@10 is a constant of the definition.
@@ -168,6 +178,7 @@ class _Turn:
     problem: str | None = None
     turn_state: str | None = None
     grading: judge.Grading | None = field(default=None, repr=False)
+    support: span_grounding.Reading | None = None
     answer_reading: answer_gates.Reading | None = None
     answer_read_problem: Problem | None = None
     text_facts: report_readings.TextFacts | None = None
@@ -274,33 +285,47 @@ def _lookup_lines(
 
 
 _SUPPORT_LEVEL: Final[str] = "support_level"
+_REPORTED: Final[str] = "reported"
 
 
 def _unanswerable(
-    turn: _Turn | None, measurement: _Measurement | None, _requires_complete: bool, _case: Case | None,
+    turn: _Turn | None, measurement: _Measurement | None, _requires_complete: bool, case: Case | None,
 ) -> tuple[bool, dict[str, JSONValue]]:
+    template = case.get("template") if case is not None else None
+    reported = isinstance(template, str) and template in REPORTED_TEMPLATES
     level = None
     if measurement is not None:
         assert turn is not None and turn.retrieval is not None
         level = turn.retrieval.support_level
-    return level == "none", {_SUPPORT_LEVEL: level}
+    facts: dict[str, JSONValue] = {_SUPPORT_LEVEL: level}
+    if reported:
+        facts[_REPORTED] = True
+    return level is not None and (reported or level == "none"), facts
+
+
+def _unanswerable_slice_rule(results: tuple[CaseResult, ...]) -> tuple[bool, int]:
+    gated_cases = sum(result.metrics.get(_REPORTED) is not True for result in results)
+    return gated_cases > 0, gated_cases
 
 
 def _unanswerable_lines(
     results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
 ) -> tuple[str, ...]:
-    no_support = 0
-    answered: list[str] = []
-    for result in results:
-        level = result.metrics[_SUPPORT_LEVEL]
-        if level == "none":
-            no_support += 1
-        elif level is not None:
-            answered.append(f"{result.case_id}={level}")
-    return (
-        f"support level none: {no_support}/{len(results)}",
-        f"answered: {' '.join(answered) or 'none'}",
-    )
+    lines: list[str] = []
+    for reported in (False, True):
+        levels = [
+            (result.case_id, result.metrics[_SUPPORT_LEVEL]) for result in results
+            if result.metrics.get(_REPORTED, False) is reported
+        ]
+        no_support = sum(level == "none" for _, level in levels)
+        answered = " ".join(f"{case_id}={level}" for case_id, level in levels if level not in (None, "none"))
+        prefix = "reported " if reported else ""
+        suffix = " (never gated)" if reported else ""
+        lines.extend((
+            f"{prefix}support level none: {no_support}/{len(levels)}{suffix}",
+            f"{prefix}answered: {answered or 'none'}",
+        ))
+    return tuple(lines)
 
 
 def _existence(
@@ -463,6 +488,7 @@ _READINGS: Final[Mapping[tuple[str, str], _Reading]] = {
     ("research-qa", "lookup"): _Reading(case_rule=_lookup, zero_tolerance=True, report_lines=_lookup_lines),
     ("research-qa", "unanswerable"): _Reading(
         case_rule=_unanswerable, zero_tolerance=True, report_lines=_unanswerable_lines,
+        slice_rule=_unanswerable_slice_rule,
     ),
     ("research-qa", "section-attribution"): _Reading(
         case_rule=_section_attribution, zero_tolerance=True, report_lines=_section_attribution_lines,
@@ -509,10 +535,43 @@ def _read_answer(
     return replace(turn, report_facts=report_facts, answer_reading=answer_reading)
 
 
+def _grade_support(
+    case_id: str, reply: research_door.FullReply, prompt: judge.JudgePrompt, context: RunContext,
+) -> span_grounding.Reading:
+    claims = span_grounding.find_claims(reply)
+    outcomes: list[span_grounding.ClaimOutcome] = []
+    for claim in claims.claims:
+        context.checkpoint()
+        prepared = span_grounding.prepare_claim(reply, claim)
+        seconds = "unknown"
+        if isinstance(prepared, span_grounding.ClaimRequest):
+            assert context.served_model_name is not None and context.judge_retry is not None
+            grading = judge.grade(
+                context.host, context.production_dir,
+                served_model_name=context.served_model_name, prompt=prompt,
+                slots=prepared, retry=context.judge_retry,
+            )
+            if grading.failure is not None:
+                word = grading.failure.code
+            else:
+                assert grading.verdict is not None
+                support_word = grading.verdict.document["support"]
+                assert isinstance(support_word, str)
+                word = support_word
+            outcome = prepared.outcome(word)
+            if grading.elapsed_seconds is not None:
+                seconds = f"{grading.elapsed_seconds:.2f}"
+        else:
+            outcome = prepared
+        outcomes.append(outcome)
+        context.progress(f"span grounding {case_id} claim {outcome.ordinal}: {outcome.result}, seconds {seconds}")
+    return span_grounding.Reading(tuple(outcomes), claims.unread, claims.citation_only)
+
+
 def _run_turns(
     eval_set: LoadedSet, case_ids: tuple[str, ...], generation: GenerationAccess,
     expected_hash: str, context: RunContext, prompt: judge.JudgePrompt | None, reading: _Reading,
-    *, unsigned: bool = False,
+    *, support_prompt: judge.JudgePrompt | None, unsigned: bool = False,
 ) -> dict[str, _Turn]:
     turns: dict[str, _Turn] = {}
     for case_id in case_ids:
@@ -551,9 +610,9 @@ def _run_turns(
             f"research-qa {case_id}: {turn.problem or turn.end}, pool {pool_size}, "
             f"evidence {len(turn.evidence)}, attempts {turn.attempts}, seconds {seconds}"
         )
-        if prompt is not None and isinstance(reply, research_door.FullReply) and turn.problem is None and turn.end == "complete":
-            reference = reference_answer(eval_set, case_id)
-            if reference is not None:
+        if isinstance(reply, research_door.FullReply) and turn.problem is None and turn.end == "complete":
+            reference = None if prompt is None else reference_answer(eval_set, case_id)
+            if prompt is not None and reference is not None:
                 assert context.served_model_name is not None and context.judge_retry is not None
                 context.checkpoint()
                 grading = judge.grade(
@@ -567,6 +626,8 @@ def _run_turns(
                     context.keep(KeptTurn(case_id, message_id, question, reference, reply.answer, reply.passages))
                 context.progress(progress_line(case_id, 1, grading))
                 turn = replace(turn, grading=grading)
+            if support_prompt is not None:
+                turn = replace(turn, support=_grade_support(case_id, reply, support_prompt, context))
         if not unsigned and isinstance(reply, research_door.FullReply) and turn.problem is None:
             context.checkpoint()
             turn = _read_answer(turn, reply, question, context, reads_report=reading.reads_report)
@@ -799,6 +860,7 @@ def _result(
     return CaseResult(
         case_id, 1, "pass" if passed else "fail", metrics, judge=judge_field,
         latency_ms=turn.latency_ms, provenance_ref=turn.message_id,
+        support=None if turn.support is None else span_grounding.row_mapping(turn.support),
     )
 
 
@@ -884,7 +946,7 @@ def _report(
     slice_name: str, head: tuple[str, ...], turns: Mapping[str, _Turn], measurements: Mapping[str, _Measurement],
     problems: Mapping[str, str], read_problem: Problem | None, verdict: bool,
     *, reading_lines: tuple[str, ...], answer_readings: Mapping[str, answer_gates.Reading], prompt: judge.JudgePrompt | None,
-    unsigned_results: tuple[CaseResult, ...] | None,
+    results: tuple[CaseResult, ...], unsigned_results: tuple[CaseResult, ...] | None,
 ) -> str:
     figures = {case_id: measurement.figures for case_id, measurement in measurements.items()}
     held = sum(case.held_gold_passages for case in figures.values())
@@ -913,6 +975,12 @@ def _report(
         omission.out_of_corpus_line(
             case_id for case_id, measurement in measurements.items() if measurement.scope_out_of_corpus
         ),
+        *span_grounding.report_lines(
+            span_grounding.Row(
+                result.case_id, result.repeat, "problem" in result.metrics, span_grounding.read_document(result.support),
+            )
+            for result in results
+        ),
         f"failed turns: {failed_turns or 'none'}",
         f"unresolved pools: {unresolved or 'none'}",
         f"dropped gold {dropped.total()} ({kinds})",
@@ -940,7 +1008,7 @@ def _report(
 
 
 def _failed(
-    slice_name: str, case_ids: tuple[str, ...], code: str, problem: Problem,
+    slice_name: str, eval_set: LoadedSet, case_ids: tuple[str, ...], code: str, problem: Problem,
     *, head: tuple[str, ...], reading: _Reading, prompt: judge.JudgePrompt | None,
     unsigned_results: tuple[CaseResult, ...] | None,
 ) -> SliceResult:
@@ -950,14 +1018,18 @@ def _failed(
     rows of any unsigned turns already sent are returned beside the failures.
     """
 
-    _, facts = reading.case_rule(None, None, False, None)
     results = tuple(
-        CaseResult(case_id, 1, "fail", {"omission": None, "problem": code, **facts}) for case_id in case_ids
+        CaseResult(case_id, 1, "fail", {
+            "omission": None, "problem": code,
+            **reading.case_rule(None, None, False, eval_set.cases_by_id[case_id])[1],
+        })
+        for case_id in case_ids
     )
     grading = () if prompt is None else _grading_lines(prompt, (), stopped=len(case_ids))
     lines = (
         *head,
         *report.failure_lines(problem.fix, f"{code}: {problem.problem}"),
+        span_grounding.report_lines(())[0],
         *grading,
         *(() if unsigned_results is None else (_unsigned_line(unsigned_results),)),
         f"{slice_name}: fail",
@@ -974,7 +1046,8 @@ def _run_unsigned(
     if not context.unsigned:
         return None
     turns = _run_turns(
-        eval_set, tuple(sorted(unsigned_ids)), generation, expected_hash, context, None, reading, unsigned=True,
+        eval_set, tuple(sorted(unsigned_ids)), generation, expected_hash, context, None, reading,
+        support_prompt=None, unsigned=True,
     )
     return tuple(
         _result(case_id, turn, None, turn.problem, reading=reading, unsigned=True) for case_id, turn in turns.items()
@@ -990,6 +1063,9 @@ def _run(
     generation = context.generation
     expected_hash = context.expected_config_hash
     prompt = None if context.judge_prompt_id is None else judge.PROMPT_REGISTRY[context.judge_prompt_id]
+    support_prompt = (
+        None if context.support_prompt_id is None else judge.PROMPT_REGISTRY[context.support_prompt_id]
+    )
     has_held_out = any(
         (eval_set.cases_by_id[case_id].get("suite"), eval_set.cases_by_id[case_id].get("category")) == category
         for case_id in eval_set.held_out_ids
@@ -999,12 +1075,12 @@ def _run(
     )
     if generation is None:
         retry = report.command(f"eval run --slice {slice_name} --generation <name>")
-        return _failed(slice_name, case_ids, "generation-unresolved", Problem(
+        return _failed(slice_name, eval_set, case_ids, "generation-unresolved", Problem(
             "the stores generation was not resolved",
             f"Run {retry} through the command's stores preconditions, then retry.",
         ), head=head, reading=reading, prompt=prompt, unsigned_results=() if context.unsigned else None)
     if expected_hash is None:
-        return _failed(slice_name, case_ids, "config-differs", Problem(
+        return _failed(slice_name, eval_set, case_ids, "config-differs", Problem(
             "the expected retrieval configuration hash was not prepared",
             f"Run the {slice_name} slice through the command's Research preconditions, then retry.",
         ), head=head, reading=reading, prompt=prompt, unsigned_results=() if context.unsigned else None)
@@ -1016,7 +1092,7 @@ def _run(
         != category
     )
     if foreign_cases:
-        return _failed(slice_name, case_ids, "case-outside-category", Problem(
+        return _failed(slice_name, eval_set, case_ids, "case-outside-category", Problem(
             f"selected cases outside {category[0]}/{category[1]}: {' '.join(foreign_cases)}",
             f"List only {category[0]}/{category[1]} cases in the set's {slice_name} slice, then retry.",
         ), head=head, reading=reading, prompt=prompt, unsigned_results=() if context.unsigned else None)
@@ -1029,12 +1105,12 @@ def _run(
                 slice_name, selected, generation, context, counted=0, signed=signed, has_held_out=has_held_out,
                 unsigned_run=len(unsigned_results),
             )
-        return _failed(slice_name, case_ids, "no-cases", Problem(
+        return _failed(slice_name, eval_set, case_ids, "no-cases", Problem(
             "the slice has no counted cases",
             f"List an active, counted {category[0]}/{category[1]} case in the set's {slice_name} slice, then retry.",
         ), head=head, reading=reading, prompt=prompt, unsigned_results=unsigned_results)
 
-    turns = _run_turns(eval_set, case_ids, generation, expected_hash, context, prompt, reading)
+    turns = _run_turns(eval_set, case_ids, generation, expected_hash, context, prompt, reading, support_prompt=support_prompt)
     unsigned_results = _run_unsigned(eval_set, selected.unsigned, generation, expected_hash, context, reading)
     if unsigned_results is not None:
         head = _head(
@@ -1067,7 +1143,8 @@ def _run(
         verdict,
         _report(
             slice_name, head, turns, measurements, problems, read_problem, verdict,
-            reading_lines=reading_lines, answer_readings=answer_readings, prompt=prompt, unsigned_results=unsigned_results,
+            reading_lines=reading_lines, answer_readings=answer_readings, prompt=prompt,
+            results=results, unsigned_results=unsigned_results,
         ),
         results + (unsigned_results or ()),
         gated_cases=gated_cases,

@@ -16,23 +16,38 @@ from functools import partial
 from itertools import product
 from pathlib import Path
 from typing import Any, NoReturn, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from test_grafana import canned_grafana_connection
+from test_improvement_feedback import FakeClient, _rated_item, _response
 from test_improvement_upstream import watch_state_row
 
 import gideon
 from gideon import cli
-from gideon.host import backupset, grafana, nogpu, owui, report, secrets, site, stack
+from gideon.host import (
+    backupset,
+    grafana,
+    nogpu,
+    owui,
+    report,
+    retention,
+    secrets,
+    site,
+    stack,
+)
 from gideon.host.checks.capacity import DATA_DF_ARGV
+from gideon.host.owuifeedbackshapes import page_path
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
+from gideon.host.render.owui import LEGAL_PIPE_ID
 from gideon.host.render.worker import METRICS_ROLE
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike, RealHost
-from gideon.improvement import feedback
+from gideon.improvement import keptfeedback, owuifeedback
+from gideon.improvement.feedback import SectionRatings
 from gideon.improvement.sections import (
+    FEEDBACK_WINDOW_DAYS,
     Context,
     Row,
     Scope,
@@ -55,6 +70,7 @@ TRIGGERS_PATH = CHECKOUT / "config/triggers.yaml"
 STAGING = Path("/tmp/gideon-status/staging")
 NOW = datetime(2099, 1, 3, 12, tzinfo=UTC)
 DEMAND_SQL = demand.statement(NOW.timestamp())
+KEPT_FEEDBACK_SQL = keptfeedback.statement(NOW.timestamp())
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nFICTITIOUS\n-----END CERTIFICATE-----\n"
 SITE_TEXT = (ROOT / "config/site.example.yaml").read_text(encoding="utf-8")
 _SITE_CONFIG = site.load_site_text(SITE_TEXT).config
@@ -172,6 +188,7 @@ class ReadOnlyHost:
         eval_run_stdout: str = "null",
         guardrail_rc: int = 0,
         guardrail_stdout: str = "",
+        kept_feedback_stdout: str = "",
         upstream_stdout: str = "",
         demand_rc: int = 0,
         demand_stdout: str = "",
@@ -212,6 +229,7 @@ class ReadOnlyHost:
         self.eval_run_stdout = eval_run_stdout
         self.guardrail_rc = guardrail_rc
         self.guardrail_stdout = guardrail_stdout
+        self.kept_feedback_stdout = kept_feedback_stdout
         self.upstream_stdout = upstream_stdout
         self.demand_rc = demand_rc
         self.demand_stdout = demand_stdout
@@ -258,6 +276,8 @@ class ReadOnlyHost:
                     return self._completed(
                         command_argv, self.guardrail_rc, self.guardrail_stdout
                     )
+                if input == KEPT_FEEDBACK_SQL:
+                    return self._completed(command_argv, self.psql_rc, self.kept_feedback_stdout)
                 if input == upstream.STATEMENT:
                     return self._completed(command_argv, self.psql_rc, self.upstream_stdout)
                 if input == DEMAND_SQL:
@@ -443,7 +463,7 @@ class FeedbackContextSection:
     scope: Scope = "office"
 
     def __init__(self) -> None:
-        self.reading: feedback.FeedbackReading | Problem | None = None
+        self.reading: SectionRatings | Problem | None = None
         self.clock: float | None = None
 
     def render(self, context: Context) -> SectionReport | Problem:
@@ -1380,46 +1400,41 @@ class Status(unittest.TestCase):
                 self.assertEqual(sum(sql == upstream.STATEMENT for _argv, sql in host.calls), 1)
 
     def test_office_sections_share_feedback_and_guardrail_rows_do_not_wait(self) -> None:
-        host = self.make_host(
-            guardrail_stdout="fictional-family|fictional-pattern|fictional-chat|1\n"
-        )
-        reading = feedback.FeedbackReading(
-            (
-                feedback.FeedbackRecord(
-                    "down",
-                    "fictional-chat",
-                    "fictional-message",
-                    "fictional-model",
-                    int(NOW.timestamp()) - 10,
-                ),
-            ),
-            0,
-        )
+        stamp = int(NOW.timestamp()) - 10
+        for kept in (False, True):
+            with self.subTest(kept=kept):
+                host = self.make_host(
+                    guardrail_stdout="fictional-family|fictional-pattern|fictional-chat|1\n",
+                    kept_feedback_stdout=f"down|fictional-chat|fictional-message|{LEGAL_PIPE_ID}|{stamp}|\n",
+                )
+                if not kept:
+                    host.files[os.fspath(secrets.secret_path(owuifeedback.ADMIN_KEY_SECRET))] = "fictional-admin-key"
+                item = _rated_item(LEGAL_PIPE_ID, "fictional-rating", -1, stamp)
+                client = FakeClient([_response({"items": [item], "total": 1})])
+                factory = Mock(return_value=cast(owui.Client, client))
+                key = patch.object(command.ratings, "_kept_turns", return_value="1y") if kept else contextlib.nullcontext()
+                with (
+                    key,
+                    patch.object(command.ratings, "source", wraps=command.ratings.source) as bind,
+                    patch.object(command.fired, "lines", wraps=command.fired.lines) as fired_lines,
+                ):
+                    code, stdout, stderr, _ = self.run_status(
+                        host, FakeGrafana(), sections=(FEEDBACK_SECTION, GUARDRAIL_SECTION), owui_factory=factory,
+                    )
 
-        class Source:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def read(self) -> feedback.FeedbackReading:
-                self.calls += 1
-                return reading
-
-        source = Source()
-        with patch.object(command.owuifeedback, "source", return_value=source):
-            code, stdout, stderr, _ = self.run_status(
-                host,
-                FakeGrafana(),
-                sections=(FEEDBACK_SECTION, GUARDRAIL_SECTION),
-            )
-
-        waiting = stdout.split("waiting on you\n", 1)[1].split("\nat a glance", 1)[0]
-        self.assertEqual((code, stderr), (0, ""))
-        self.assertEqual(waiting, "none")
-        self.assertEqual(source.calls, 1)
-        self.assertEqual(
-            sum("FROM guardrail_trips" in (input_text or "") for _argv, input_text in host.calls),
-            1,
-        )
+                context = fired_lines.call_args.args[0]
+                bind.assert_called_once_with(host, SITE_PATH, context.query, context.now, factory)
+                waiting = stdout.split("waiting on you\n", 1)[1].split("\nat a glance", 1)[0]
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertEqual(waiting, "none")
+                self.assertEqual(sum(sql == KEPT_FEEDBACK_SQL for _, sql in host.calls), int(kept))
+                self.assertEqual(sum("FROM guardrail_trips" in (sql or "") for _, sql in host.calls), 1)
+                if kept:
+                    factory.assert_not_called()
+                    self.assertEqual(client.calls, [])
+                else:
+                    factory.assert_called_once_with(api_key="fictional-admin-key")
+                    self.assertEqual(client.calls, [("GET", page_path(1))])
 
     def test_refused_guardrail_read_is_one_waiting_line_with_its_fix(self) -> None:
         host = self.make_host(guardrail_rc=1)
@@ -1482,7 +1497,9 @@ class Status(unittest.TestCase):
             host, FakeGrafana(), sections=(section,), owui_factory=factory
         )
         self.assertEqual((code, stderr), (0, ""))
-        self.assertEqual(section.reading, feedback.FeedbackReading((), 0))
+        assert _SITE_CONFIG is not None
+        days = min(FEEDBACK_WINDOW_DAYS, retention.RETENTION_DAYS[_SITE_CONFIG.retention.chats])
+        self.assertEqual(section.reading, SectionRatings((), 0, 0, "listed", days))
         self.assertEqual(section.clock, NOW.timestamp())
         self.assertEqual(calls, [("GET", "/api/v1/evaluations/feedbacks/list?page=1")])
 

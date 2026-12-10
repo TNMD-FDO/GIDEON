@@ -102,6 +102,7 @@ from gideon.evaluation import (
     sampling,
     signoffs,
     smoke_slice,
+    span_grounding,
     stacks,
     window,
 )
@@ -761,6 +762,7 @@ class Command(unittest.TestCase):
             patch.object(command, "_paired_decision", return_value=paired),
             patch.object(command, "_decision_gate", wraps=command._decision_gate) as gate,
             patch.object(command, "print_stage", wraps=command.print_stage) as stages,
+            patch.object(command.record, "read_run_support") as support_reader,
             patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
         ):
             code, stdout, stderr = _invoke(
@@ -768,6 +770,8 @@ class Command(unittest.TestCase):
                 **_run_kwargs(host),
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
+        support_reader.assert_not_called()
+        self.assertNotIn("span-grounding:", stdout)
         gate.assert_called_once()
         self.assertIs(gate.call_args.args[3], paired)
         rows = {
@@ -860,6 +864,97 @@ class Command(unittest.TestCase):
         self.assertEqual(recorded["clusters"], len(clusters))
         self.assertEqual(recorded["mean_difference"], 0.5)
         self.assertEqual(recorded["completed_repeats"], decision.DECISION_REPEATS)
+
+    def test_span_grounding_stage_reports_the_pair_without_changing_the_decision(self) -> None:
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        by_cluster = {
+            cast(str, loaded.cases_by_id[case_id]["cluster_id"]): case_id
+            for case_id in select_cases(loaded, RETRIEVAL).counted
+        }
+        paired_ids = tuple(by_cluster.values())[:decision.CLUSTER_FLOOR]
+        candidate_only, comparand_only, problem_case = tuple(by_cluster.values())[len(paired_ids):len(paired_ids) + 3]
+        candidate_ids = (*paired_ids, candidate_only, problem_case)
+        comparand_ids = (*paired_ids, comparand_only, problem_case, "fictitious-retired-case")
+        run_id = "22222222-3333-4444-8555-666666666666"
+        comparand = command.record.ComparandRun(
+            run_id, RETRIEVAL, loaded.version, "fictitious-comparand-digest", 1, "manual", False,
+            generation_id=None, overrides={}, stack=PRODUCTION_STACK,
+            results=tuple((case_id, 1, {"held_gold_passages": 1, "met_in_evidence": 0}) for case_id in comparand_ids),
+        )
+        supported_claim = span_grounding.ClaimOutcome(1, (1,), ("fictitious-chunk",), "supported")
+        unsupported_claim = replace(supported_claim, ordinal=2, result="unsupported")
+        reading = span_grounding.Reading((supported_claim, unsupported_claim), unread=0, citation_only=0)
+        comparand_rows = tuple(span_grounding.Row(case_id, 1, False, reading) for case_id in comparand_ids)
+        unmeasured = tuple(replace(row, support=None) for row in comparand_rows)
+        supported = span_grounding.row_mapping(replace(reading, claims=(supported_claim,)))
+        unsupported = span_grounding.row_mapping(replace(reading, claims=(unsupported_claim,)))
+        sentinel = "Fictitious confidential text in a judge reason and reader problem"
+        no_reference = reference.Comparison("absent", None, (), (), (), (), False)
+        decisions = []
+        for document, read, mean, detail in (
+            (supported, comparand_rows, "+0.5000", decision.WINS),
+            (unsupported, comparand_rows, "−0.5000", decision.LOSES),
+            (supported, report.Problem(sentinel, sentinel), None, "span grounding: not compared (comparand support read failed)"),
+            (supported, unmeasured, None, "span grounding: not compared (comparand has no support documents)"),
+        ):
+            with self.subTest(detail=detail):
+                metrics = {"held_gold_passages": 1, "met_in_evidence": 1}
+                candidate = SliceResult(True, "Fictitious Research results\n", tuple(
+                    CaseResult(
+                        case_id, 1, "pass", metrics if case_id != problem_case else {**metrics, "problem": None},
+                        judge={"reason": sentinel}, support=document,
+                    )
+                    for case_id in candidate_ids
+                ))
+                host = EvalHost()
+                with (
+                    patch.object(command, "_compare_reference", return_value=(no_reference, "", False)),
+                    patch.object(command.record, "read_run_metrics", return_value=(comparand, None)),
+                    patch.object(command.record, "read_run_support", return_value=read) as reader,
+                    patch.object(span_grounding, "paired_line", wraps=span_grounding.paired_line) as pair,
+                    patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
+                ):
+                    code, stdout, stderr, _observed = _invoke_engine_command(
+                        host, slice_name=RETRIEVAL, stack_name=PRODUCTION_STACK, kind="manual",
+                        flags=("--decision", "--against", run_id), on_run=Mock(return_value=candidate),
+                    )
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                self.assertNotIn(sentinel, stdout)
+                reader.assert_called_once_with(host, _run_kwargs(host)["rendered_dir"], run_id)
+                pair.assert_called_once()
+                candidate_rows, against, clusters = pair.call_args.args
+                self.assertEqual({row.case_id for row in candidate_rows if row.problem}, {problem_case})
+                self.assertEqual(against, None if isinstance(read, report.Problem) else read)
+                ids = set(candidate_ids) if against is None else set(candidate_ids) | set(comparand_ids)
+                self.assertEqual(clusters, {
+                    case_id: loaded.cases_by_id[case_id]["cluster_id"] for case_id in ids & loaded.cases_by_id.keys()
+                })
+                self.assertEqual(pair.call_args.kwargs, {
+                    "against": run_id, "requested_repeats": decision.DECISION_REPEATS,
+                    "completed_repeats": decision.DECISION_REPEATS, "digest_equal": False,
+                })
+                lines = stdout.splitlines()
+                stage, = (line for line in lines if line.startswith("span-grounding:"))
+                self.assertTrue(lines[lines.index(stage) - 1].startswith("decision: ok"))
+                if mean is None:
+                    self.assertEqual(stage, f"span-grounding: ok — {detail}")
+                else:
+                    self.assertIn(
+                        f"span-grounding: ok — {span_grounding.DEFINITION_ID} vs {run_id}: "
+                        f"{len(paired_ids)} paired in {len(paired_ids)} clusters", stage,
+                    )
+                    self.assertIn(f"mean {mean}", stage)
+                    self.assertTrue(stage.endswith(f"candidate-only 1, comparand-only 3: {detail}"), stage)
+                writer.assert_called_once()
+                recorded, rows = writer.call_args.args[2:]
+                self.assertEqual(recorded.verdict, "pass")
+                self.assertEqual(recorded.decision["verdict"], decision.WINS)
+                self.assertEqual(recorded.decision["metric"], research_qa_slice.IN_EVIDENCE.name)
+                self.assertTrue(rows)
+                self.assertTrue(all(row.support == document for row in rows))
+                decisions.append(recorded.decision)
+        self.assertTrue(all(value == decisions[0] for value in decisions))
 
     def test_parser_kinds_and_decision_resolve_to_modes(self) -> None:
         parser = build_parser()
@@ -3375,9 +3470,10 @@ class SliceRegistry(unittest.TestCase):
             ),
             (
                 UNANSWERABLE, "unanswerable", None,
-                "every counted case's turn found no support",
-                "a turn failed or a case was answered",
-                "Review the answered case ids in the report and check each case's recorded stated scope.",
+                "every gated case's turn found no support",
+                "a turn failed, a gated case was answered, or no case was gated",
+                "Review the answered gated case ids in the report and check each case's recorded stated scope. "
+                "The reported lines are outside the support-level gate.",
             ),
             (
                 SECTION_ATTRIBUTION, "section-attribution", None,
@@ -3459,8 +3555,8 @@ class SliceRegistry(unittest.TestCase):
             replace(SLICE_RUNNERS[LOOKUP], compares_reference=False)
 
     def test_report_readings_advance_both_research_definition_ids(self) -> None:
-        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@6")
-        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@4")
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@7")
+        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@5")
         names = tuple(SLICE_RUNNERS)
         position = names.index(SECTION_ATTRIBUTION)
         self.assertEqual(names[position:position + 2], (SECTION_ATTRIBUTION, TREATMENT))
@@ -4621,6 +4717,7 @@ class SelectionFlags(unittest.TestCase):
             patch.object(command.nogpu, "is_no_gpu_host", return_value=False),
             patch.object(command.research_door, "probe", return_value=None),
             patch.object(command, "has_reranker", return_value=True),
+            patch.object(command.sampling, "hold_running", return_value=fixture_judge_retry()) as hold,
             patch.object(command.engine, "resolve_engine_target", return_value=command.engine.EngineTarget(
                 "fictitious-profile", "fictitious-model", 1000,
             )),
@@ -4629,6 +4726,7 @@ class SelectionFlags(unittest.TestCase):
                 ["eval", "run", "--slice", self.slice_name, flag, *override_flags], **kwargs,
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
+        hold.assert_called_once()
         self.assertEqual(research.turn_questions(), [planted[case_id]["question"] for case_id in expected])
         sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_results" in payload)
         bindings: dict[str, str] = {}
@@ -4889,7 +4987,12 @@ class ChallengerPair(unittest.TestCase):
 
     def test_two_passes_record_pair_and_grade_each_prompt(self) -> None:
         host = ChallengerHost()
-        code, stdout, stderr, contexts = _challenger_invoke(host)
+        slice_name = challenger.SUBJECTS[0].slice_name
+        support_prompt = SLICE_RUNNERS[RETRIEVAL].support_prompt
+        assert support_prompt is not None
+        spec = replace(SLICE_RUNNERS[slice_name], support_prompt=support_prompt)
+        with patch.dict(command.SLICE_RUNNERS, {slice_name: spec}):
+            code, stdout, stderr, contexts = _challenger_invoke(host)
         self.assertEqual((code, stderr), (0, ""), stdout)
         self.assertNotIn("visibly-fictitious-case-text-sentinel", stdout + stderr)
         loaded = challenger.load_challenger(ROOT / challenger.CHALLENGER_PATH)
@@ -4898,11 +5001,13 @@ class ChallengerPair(unittest.TestCase):
         subject = next(item for item in challenger.SUBJECTS if item.name == entry.subject)
         self.assertEqual(entry.release, SLICE_RUNNERS[subject.slice_name].judge_prompt)
         self.assertEqual([context.judge_prompt_id for context in contexts], [entry.release, entry.challenger])
+        self.assertEqual([context.support_prompt_id for context in contexts], [None, None])
         retry = fixture_judge_retry()
         self.assertEqual([context.judge_retry for context in contexts], [retry, retry])
         preconditions = [line for line in stdout.splitlines() if line.startswith("preconditions: ok")]
         for line, prompt_id in zip(preconditions, (entry.release, entry.challenger), strict=True):
             self.assertIn(f"prompt {prompt_id}, judge retry seed {retry.seed},", line)
+            self.assertNotIn(support_prompt, line)
         self.assertEqual(len(host.judge_requests), 2)
         self.assertEqual(
             [request["messages"][0]["content"] for request in host.judge_requests],

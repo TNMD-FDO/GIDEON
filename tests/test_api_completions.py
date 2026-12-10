@@ -1804,6 +1804,78 @@ class ApiCompletions(unittest.TestCase):
                 self.assertNotIn(body.decode("utf-8", errors="replace"),
                                  service_records[0].getMessage())
 
+    def test_non_text_is_refused_before_engine_and_event_rows(self) -> None:
+        address = "https://media.example.invalid/sentinel-image-7f3c.png"
+        image_part = {"type": "image_url", "image_url": {"url": address}}
+        headers = {"Authorization": f"Bearer {API_KEY}", **_SENTINEL_HEADERS}
+
+        for search_query, stream in ((False, False), (True, False), (False, True)):
+            with self.subTest(search_query=search_query, stream=stream):
+                prompt = searchturn.SEARCH_QUERY_TELL if search_query else _TRIP_PROMPT
+                body = json.dumps({
+                    "model": MODEL_ID,
+                    "stream": stream,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": prompt},
+                        image_part,
+                    ]}],
+                }).encode()
+                self.assertEqual(searchturn.is_search_query_call(body), search_query)
+                received: list[bytes] = []
+                trip_rows: list[tuple[str, str, str, str, str | None]] = []
+                search_rows: list[tuple[str | None, str | None, str]] = []
+
+                def engine(request: httpx.Request, observed: list[bytes] = received) -> httpx.Response:
+                    observed.append(request.content)
+                    return httpx.Response(200, content=whole_completion([_TRIP_CHOICE]), request=request)
+
+                with (
+                    trip_driver(self.recording_connect(trip_rows, threading.Event(), search_rows)),
+                    capture_logs() as captured,
+                ):
+                    response = self.request(httpx.MockTransport(engine), body=body, headers=headers)
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.headers[b"content-type"], b"application/json")
+                self.assertEqual(int(response.headers[b"content-length"]), len(response.body))
+                self.assertEqual(json.loads(response.body)["error"]["code"], "unsupported_content")
+                self.assertNotIn(address.encode(), response.body)
+                self.assertEqual(received, [])
+                self.assertEqual(trip_rows, [])
+                self.assertEqual(search_rows, [])
+                service_records = [
+                    record for record in captured.records
+                    if record.name.startswith("gideon.api.")
+                ]
+                self.assertEqual(len(service_records), 1)
+                record = service_records[0]
+                self.assertEqual(record.name, "gideon.api.request")
+                self.assertIn("POST /v1/chat/completions 400", record.getMessage())
+                self.assertNotIn(address, logging.Formatter().format(record))
+
+    def test_admitted_text_reaches_engine_with_its_content_preserved(self) -> None:
+        for content in (_TRIP_PROMPT, [{"type": "text", "text": _TRIP_PROMPT}]):
+            with self.subTest(content=content):
+                received: list[bytes] = []
+
+                def engine(request: httpx.Request, observed: list[bytes] = received) -> httpx.Response:
+                    observed.append(request.content)
+                    return httpx.Response(200, content=b'{"choices":[]}', request=request)
+
+                message = {"role": "user", "content": content}
+                body = json.dumps({"model": MODEL_ID, "messages": [message]}).encode()
+                response = self.request(
+                    httpx.MockTransport(engine), body=body,
+                    headers={"Authorization": f"Bearer {API_KEY}"},
+                )
+                expected = json.dumps({
+                    "model": ENGINE_MODEL,
+                    "messages": [{"role": "system", "content": INSTRUCTION}, message],
+                }, separators=(",", ":")).encode()
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(received, [expected])
+
     def test_admitted_body_without_messages_reaches_engine_addressed(self) -> None:
         received: list[bytes] = []
 

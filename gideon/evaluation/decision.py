@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from math import fsum, sqrt
-from typing import Final
+from typing import Final, Protocol
 
 from gideon.evaluation.results import JSONValue
 from gideon.evaluation.studentt import two_sided_quantile
@@ -65,6 +65,16 @@ class PairedDecision:
     digest_equal: bool
 
 
+class PairedMetric(Protocol):
+    """The metric fields used to compare already computed values."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def higher_is_better(self) -> bool: ...
+
+
 def per_case_values(
     results: Iterable[tuple[str, int, Mapping[str, JSONValue]]],
     metric: DecisionMetric,
@@ -83,7 +93,7 @@ def paired_decision(
     candidate: Mapping[str, tuple[float, ...]],
     comparand: Mapping[str, tuple[float, ...]],
     clusters: Mapping[str, str],
-    metric: DecisionMetric,
+    metric: PairedMetric,
     *,
     against: str,
     requested_repeats: int,

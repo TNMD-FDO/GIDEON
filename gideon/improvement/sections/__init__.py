@@ -3,16 +3,18 @@
 Sections have ``product`` scope, printed only on a build box, or ``office``
 scope, printed everywhere. Rows contain only ids, section numbers, register
 tags, figure names, and numbers. Sections never read the build-box marker, and
-this module's query seam is the report's only path to Postgres. A runner wraps
-an input two sections read, the frontend's ratings, in ``once``.
+this module's query seam is the report's only path to Postgres. Two sections
+share Legal's ratings from the kept turns or the frontend through ``once``.
+The context also shares one lazy release tag read across the report.
 The row states, the window with its cutoff and UTC format, and the metrics-row
 parse loop live here so that no section imports another section module.
 """
 
 import subprocess
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Final, Literal, Protocol, get_args
 
@@ -24,7 +26,7 @@ from gideon.evaluation.record import (
 from gideon.host import report, stack
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
-from gideon.improvement.feedback import FeedbackReading
+from gideon.improvement.feedback import RatingsSource, SectionRatings
 from gideon.improvement.triggers import TriggerRegistry
 
 type Scope = Literal["product", "office"]
@@ -55,8 +57,10 @@ class SectionReport:
 class Context:
     """Read-only inputs shared with every improvement section.
 
-    ``feedback`` reads the content-free frontend seam, and ``now`` supplies
-    the seconds clock used by time-windowed sections.
+    ``feedback`` reads Legal's ratings from the kept turns or the frontend.
+    ``now`` supplies the seconds clock used by time-windowed sections.
+    ``release_tags`` reads the checkout's release tag commits once when
+    needed by a measure.
     """
 
     host: Host
@@ -65,8 +69,18 @@ class Context:
     registry: TriggerRegistry
     build_box: bool
     query: Callable[[str], tuple[str, ...] | Problem]
-    feedback: Callable[[], FeedbackReading | Problem]
+    feedback: Callable[[], SectionRatings | Problem]
     now: Callable[[], float]
+    release_tags: Callable[[], Mapping[str, str] | Problem] = field(
+        init=False, repr=False, compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        from gideon.improvement.omissionruns import read_tag_commits
+
+        object.__setattr__(
+            self, "release_tags", once(partial(read_tag_commits, self.host, self.checkout_root)),
+        )
 
 
 class Section(Protocol):
@@ -133,6 +147,10 @@ def read_rows(
 
 RATED_STATE: Final[RowState] = "rated"
 FEEDBACK_WINDOW_DAYS: Final[int] = 30
+RATINGS_SOURCE_WORDS: Final[Mapping[RatingsSource, str]] = {
+    "kept": "kept turns",
+    "listed": "frontend rows",
+}
 TIME_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%SZ"
 _SECONDS_PER_DAY: Final[int] = 24 * 60 * 60
 

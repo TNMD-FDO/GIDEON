@@ -245,10 +245,12 @@ def wilson_interval(successes: int, trials: int) -> tuple[float, float] | None:
 def quadratic_weighted_kappa(grades: Iterable[PanelGrade]) -> tuple[float | None, tuple[tuple[int, ...], ...]]:
     """Return kappa for one part and its table of reader rows by judge columns."""
 
-    return _quadratic_weighted_kappa((grade.reader_grade, grade.judge_grade) for grade in grades)
+    return kappa_for_pairs((grade.reader_grade, grade.judge_grade) for grade in grades)
 
 
-def _quadratic_weighted_kappa(pairs: Iterable[tuple[int, int]]) -> tuple[float | None, tuple[tuple[int, ...], ...]]:
+def kappa_for_pairs(pairs: Iterable[tuple[int, int]]) -> tuple[float | None, tuple[tuple[int, ...], ...]]:
+    """Return quadratic-weighted kappa and the table of first grades by second grades."""
+
     scale = range(4)
     counts = [[0 for _ in scale] for _ in scale]
     for row, column in pairs:
@@ -283,7 +285,7 @@ def agreement_figures(first_grades: Iterable[PanelGrade], second_grades: Iterabl
             raise ValueError("second reader's item has no first reader's grade")
         pairs.append((first_grade, grade.reader_grade))
 
-    kappa, table = _quadratic_weighted_kappa(pairs)
+    kappa, table = kappa_for_pairs(pairs)
     return AgreementFigures(
         len(pairs),
         sum((first >= RIGHT_FLOOR) != (second >= RIGHT_FLOOR) for first, second in pairs),

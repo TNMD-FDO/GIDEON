@@ -12,6 +12,8 @@ from typing import Final, Literal, Protocol, get_args
 from gideon.host.report import Problem
 
 type Rating = Literal["up", "down"]
+type RatingsSource = Literal["kept", "listed"]
+RATINGS_SOURCES: Final[tuple[RatingsSource, ...]] = get_args(RatingsSource.__value__)
 
 # The pinned frontend's thumbs-down form offers these eight words, in this order.
 type DownReason = Literal[
@@ -50,6 +52,20 @@ class FeedbackReading:
 
     records: tuple[FeedbackRecord, ...]
     skipped: int
+
+
+@dataclass(frozen=True, slots=True)
+class SectionRatings:
+    """Legal's ratings with their source and the number of days it covers.
+
+    The read count includes both the records and the unreadable rows.
+    """
+
+    records: tuple[FeedbackRecord, ...]
+    skipped: int
+    read: int
+    source: RatingsSource
+    days: int
 
 
 class FeedbackSource(Protocol):
