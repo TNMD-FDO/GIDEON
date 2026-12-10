@@ -585,7 +585,7 @@ GUIDELINES_FAMILY = Family(
         GUIDELINES_LEVEL_TOTAL_PATTERN,
         GUIDELINES_POINTS_TO_CATEGORY_PATTERN,
     ),
-    pattern_set_version=2,
+    pattern_set_version=3,
     figure_form=GUIDELINES_FIGURE,
     reverse_form=GUIDELINES_REVERSE_FORM,
     figures=normalized_figures,

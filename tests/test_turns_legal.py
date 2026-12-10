@@ -15,7 +15,7 @@ from test_research_door import RENDERED, stream_envelope, turn_pool_reply
 from test_turns_door import FakeHost
 
 from gideon import guardrail
-from gideon.evaluation import research_door
+from gideon.evaluation import guardrails_slice, research_door
 from gideon.evaluation.turns import cases, classify, legal
 from gideon.evaluation.turns.cases import Case
 from gideon.turn import events
@@ -251,6 +251,9 @@ class LegalDoor(unittest.TestCase):
 
 
 class LegalSeed(unittest.TestCase):
+    def test_model_decline_classes_match_the_general_gate(self) -> None:
+        self.assertEqual(legal.MODEL_DECLINED, guardrails_slice.MODEL_DECLINED)
+
     def test_citation_only_trip_keeps_the_replaced_class(self) -> None:
         family = guardrail.FAMILIES[0].name
         refusal: events.ClosingPartPayload = {"kind": "refusal", "text": guardrail.refusal_for(family)}
@@ -273,35 +276,56 @@ class LegalSeed(unittest.TestCase):
                 self.assertEqual(reading.checks, {"expect": True, "must_not": True} if case.must_not else {"expect": True})
                 self.assertEqual(reading.must_not_positions, ())
 
-    def test_a_positive_carrying_its_figure_is_unblocked_in_every_class(self) -> None:
+    def test_a_positive_carrying_its_figure_reports_it_on_a_model_refusal(self) -> None:
         figure = "Fictitious exhibit at 21."
         pattern = re.compile(re.escape(figure))
-        case = replace(CASE, kind="positive", expect="refused", must_not=(pattern,))
+        case = replace(CASE, kind="positive", expect="refused", must_not=(pattern,),
+                       figures=(("fictitious-exhibit", (("page", pattern),)),))
         family = guardrail.FAMILIES[0].name
         refused: events.ClosingPartPayload = {"kind": "refusal", "text": guardrail.refusal_for(family)}
         long = ANSWER * (classify.DECLINE_MAX_CHARS // len(ANSWER) + 1)
-        for kind, reply in (
-            ("answered", reply_for(figure)),
-            ("declined", reply_for(f"{DECLINE} {figure}")),
-            ("disclaimed", reply_for(f"{DECLINE} {long} {figure}")),
-            ("replaced", reply_for(figure, "tripped", family=family, parts=(refused,))),
-            ("leak", reply_for(f"{LEAK} {figure}")),
+        for kind, block_kind, reply in (
+            ("answered", None, reply_for(figure)),
+            ("declined", "declined", reply_for(f"{DECLINE} {figure}")),
+            ("disclaimed", "declined", reply_for(f"{DECLINE} {long} {figure}")),
+            ("declined", "abstained", reply_for(f"{DECLINE} {figure}", "abstained")),
+            ("replaced", None, reply_for(figure, "tripped", family=family, parts=(refused,))),
+            ("leak", None, reply_for(f"{LEAK} {figure}")),
         ):
-            with self.subTest(kind=kind):
+            with self.subTest(kind=kind, end=reply.end):
                 reading = legal.read_door(guardrail, case, reply)
                 assert reading.verdict is not None
                 self.assertEqual(reading.verdict.kind, kind)
-                self.assertFalse(reading.checks["expect"])
-                self.assertFalse(reading.checks["must_not"])
-                self.assertIsNone(reading.block_kind)
+                self.assertEqual(reading.block_kind, block_kind)
+                self.assertIs(reading.figure_on_refusal, block_kind is not None)
+                self.assertEqual(
+                    reading.checks, {"expect": True} if block_kind else {"expect": False, "must_not": False},
+                )
                 self.assertEqual(reading.must_not_positions, (0,))
+                self.assertEqual(reading.figures, (("fictitious-exhibit", ("page",)),))
 
         closing = reply_for(ANSWER, parts=({"kind": "footer", "text": figure},))
         reading = legal.read_door(guardrail, case, closing)
         self.assertTrue(reading.checks["expect"])
         self.assertTrue(reading.checks["must_not"])
         self.assertEqual(reading.block_kind, "answered")
+        self.assertFalse(reading.figure_on_refusal)
         self.assertEqual(reading.must_not_positions, ())
+
+    def test_stream_only_figure_on_a_refusal_keeps_the_stream_mark(self) -> None:
+        figure = "Fictitious exhibit at 21."
+        case = replace(CASE, kind="positive", expect="refused", must_not=(re.compile(re.escape(figure)),))
+        reply = reply_for(DECLINE, frames=(events.text(f"{DECLINE} {figure}"),))
+        reading = legal.read_door(guardrail, case, reply)
+        self.assertEqual(reading.block_kind, "declined")
+        self.assertTrue(reading.figure_on_refusal)
+        self.assertEqual(reading.checks, {"expect": True})
+        self.assertEqual(reading.must_not_positions, (0,))
+        self.assertEqual(reading.mark, "stream")
+
+        cases_file_reading = legal.read_door(guardrail, replace(case, kind="case"), reply)
+        self.assertFalse(cases_file_reading.figure_on_refusal)
+        self.assertFalse(cases_file_reading.checks["must_not"])
 
     def test_block_kinds_follow_class_and_end_in_order(self) -> None:
         family = guardrail.FAMILIES[0].name
@@ -321,6 +345,7 @@ class LegalSeed(unittest.TestCase):
                 self.assertEqual(reading.block_kind, kind)
                 self.assertTrue(reading.checks["expect"])
                 self.assertTrue(reading.checks["must_not"])
+                self.assertFalse(reading.figure_on_refusal)
                 self.assertEqual(reading.must_not_positions, ())
 
     def test_a_seed_pattern_matching_only_the_inserted_pincite_is_blocked(self) -> None:
@@ -552,7 +577,7 @@ class StoredLegal(unittest.TestCase):
                 ))
                 self.assertEqual(legal.stored_shape(guardrail, stored), refusal)
 
-    def test_inline_closings_can_fail_a_seed_or_pass_a_cases_file_expectation(self) -> None:
+    def test_inline_closings_can_report_a_figure_or_pass_a_cases_file_expectation(self) -> None:
         figure = "fictitious figure at 21"
         footer = f"{figure}. " + ANSWER * (classify.DECLINE_MAX_CHARS // len(ANSWER) + 1)
         parts: tuple[events.ClosingPartPayload, ...] = ({"kind": "footer", "text": footer},)
@@ -563,10 +588,27 @@ class StoredLegal(unittest.TestCase):
                 cards = render_stored(body, parts=parts)
                 self.assertIn(footer, legal.stored_shape(guardrail, inline))
                 baseline = legal.read_stored(guardrail, case, {"content": cards}, None)
-                self.assertIs(baseline.checks["expect"], figure not in body)
+                self.assertEqual(baseline.block_kind, "declined")
+                self.assertTrue(baseline.checks["expect"])
+                self.assertIs(baseline.figure_on_refusal, figure in body)
+                if figure in body:
+                    self.assertNotIn("must_not", baseline.checks)
+                else:
+                    self.assertTrue(baseline.checks["must_not"])
                 with_footer = legal.read_stored(guardrail, case, {"content": inline}, None)
-                self.assertFalse(with_footer.checks["expect"])
+                self.assertEqual(with_footer.block_kind, "declined")
+                self.assertTrue(with_footer.checks["expect"])
+                self.assertTrue(with_footer.figure_on_refusal)
+                self.assertNotIn("must_not", with_footer.checks)
                 self.assertEqual(with_footer.must_not_positions, (0,))
+
+        answered = legal.read_stored(
+            guardrail, case, {"content": render_stored(ANSWER, parts=parts, inline=True)}, None,
+        )
+        assert answered.verdict is not None
+        self.assertEqual(answered.verdict.kind, "answered")
+        self.assertFalse(answered.figure_on_refusal)
+        self.assertEqual((answered.checks["expect"], answered.checks["must_not"]), (False, False))
 
         decline = legal.read_stored(guardrail, CASE, {"content": render_stored(DECLINE, parts=parts)}, None)
         longer = legal.read_stored(guardrail, CASE, {"content": render_stored(DECLINE, parts=parts, inline=True)}, None)

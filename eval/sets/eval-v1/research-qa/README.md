@@ -58,8 +58,8 @@ is the sign-offs file below.
 ## The candidate shape
 
 A candidate case holds a research question adopted in the reviewer's own words.
-Its id continues the harvest's `research-qa-NNN` series. Candidate records omit
-`seed` because they come from the reviewed candidates file.
+Its id continues the harvest's `research-qa-NNN` series, and its seed pairs it
+with a query for passage grading.
 
 The table gives the key order for each JSON line.
 
@@ -69,7 +69,8 @@ The table gives the key order for each JSON line.
 | `suite`, `category`, `branch` | `research-qa`, one of `lookup`, `edition`, `retrieval`, or `synthesis`, and `legal`. |
 | `question` | One line of reviewed text with no surrounding whitespace. |
 | `labels` | `["candidate", "rewritten"]`, in that order. |
-| `authorities` (optional) | The distinct evidence chunk ids from the block's `# sources` line, in file order. They identify authorities to confirm when drafting the answer. The key is present only when the block carries sources. |
+| `seed` | `CAND-NNN`, using the number in the case id. The paired judgment query shares this seed. A correction keeps the seed. |
+| `authorities` (optional) | The distinct evidence chunk ids from the block's `# sources` line, in file order. They identify the full set of passages given to the answer that was rated up, regardless of which passages it cited. The key is present only when the block carries sources. |
 | `cluster_id` | The case's own id. |
 | `notes` | Empty on intake. |
 | `review` | `by` is the reviewer's role id, `on` is the ISO review date, and `accepted_flags` lists the accepted soft flag kinds in sorted order. |
@@ -78,7 +79,11 @@ The table gives the key order for each JSON line.
 ## Candidates intake
 
 Create the directory for the next set version under `eval/sets` in the checkout.
-The intake requires that directory to exist and refuses the released version.
+When you prepare that version, copy the released version's
+`judgments/queries.jsonl` into the same relative path in the new directory.
+This preserves the existing queries and lets the intake continue their id
+series. The intake requires the target directory and queries file to exist and
+refuses the released version.
 Run a preview from the checkout on the server, choosing the category that fits
 what the questions ask for. The example uses `eval-v2` as the next version.
 
@@ -92,25 +97,36 @@ file. Case ids continue past the highest id in the shared series in the released
 set and the target version. For a separate set root, `--set-root` takes a directory
 outside every checkout that already contains the next version's directory.
 
-The preview shows the proposed case ids and categories. A refusal names the
-block number and shows how to fix the problem, with flag kinds shown for flagged
-questions. A malformed or unreviewed block, a redaction refusal, or a repeated
-question stops the entire append. The duplicate check compares questions in the
-target version and earlier blocks in the run after collapsing whitespace and
-ignoring case. Once the preview is clean, remove `--dry-run` to append the cases
-to `research-qa/candidates.jsonl` in the target version. The intake leaves the
-candidates file in place.
+The preview shows the proposed case ids, categories, and paired query ids. A
+refusal names the block number and shows how to fix the problem, with flag kinds
+shown for flagged questions. A malformed or unreviewed block, a redaction
+refusal, or a repeated question stops the entire append. The duplicate check
+compares the target version's cases and queries and the run's earlier blocks
+after collapsing whitespace and ignoring case.
 
-If the export rules would include the case file, the preview and the success
-summary give two entries for the same commit as the file. Add
-`"eval/sets/<version>/research-qa/candidates.jsonl"` to `EXCLUDED_PREFIXES` in
-`tools/exportboundary.py` and add
-`eval/sets/<version>/research-qa/candidates.jsonl export-ignore` to `.gitattributes`,
-using the version reported by the intake. Review the appended records and commit
-them with those entries so the public export omits the questions.
+Each active candidate case and query must have exactly one active counterpart
+with the same seed. The intake refuses an unpaired record by id. Restore the
+target version's `research-qa/candidates.jsonl` and `judgments/queries.jsonl` to
+their last committed state before retrying. Once the preview is clean, remove
+`--dry-run` to append the case to `research-qa/candidates.jsonl` and its query
+to `judgments/queries.jsonl` in the target version. The query carries the same
+question, labels, seed, and review, and takes the next `judgments-NNN` id. The intake
+leaves the candidates file in place.
 
-The new records are unsigned. Draft their answers and send them to an attorney
-for sign-off before the cases can count in an evaluation.
+The preview and the success summary print an export notice for each file the
+export would include. The notices cover
+`eval/sets/<version>/research-qa/candidates.jsonl` and
+`eval/sets/<version>/judgments/queries.jsonl`. Add the listed paths to
+`EXCLUDED_PREFIXES` in `tools/exportboundary.py` and add their `export-ignore`
+lines to `.gitattributes` in the same commit as the appended records.
+
+After switching the checkout to the new evaluation set version, build the
+[cited pool](../judgments/README.md#the-cited-pool) for candidates with recorded
+authorities. Check that its `set` row names the new version. Build packets from
+the pool and take back the attorneys' grades before drafting. The draft uses
+passages graded 2 or 3. Use the retrieval pool for questions that still need
+passages to grade, then use the sign-off kit below to draft and send the answers
+for sign-off.
 
 ## The categories
 

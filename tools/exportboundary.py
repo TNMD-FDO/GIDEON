@@ -14,8 +14,9 @@ pattern names.
 A case file's ``.held-out.ids`` sidecar leaves with its excluded file, its
 boundary and attributes lines added by the same commit that writes it, as held
 by ``tests/test_export_boundary.py``.
-A ``research-qa/candidates.jsonl`` case file also leaves the export, with its
-boundary and attributes lines added by the commit that writes it.
+A version's ``research-qa/candidates.jsonl`` and ``judgments/queries.jsonl``
+leave the export, with their boundary and attributes lines added by the commit
+that writes them.
 """
 
 import re
@@ -56,6 +57,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_evidence_hygiene.py",  # the tracker assets' secret check
     "tests/test_release_git.py",  # bin/release-git's tests
     "tests/test_release_lock.py",  # bin/release-lock's tests
+    "tests/test_release_hold.py",  # bin/release-hold's tests
     "tests/test_release_tag.py",  # bin/release-tag's tests
     "tests/test_export_tree_check.py",  # bin/export-tree-check's tests
     "tests/test_venv_build.py",  # bin/venv-build's tests
@@ -75,6 +77,7 @@ EXCLUDED_PREFIXES = (
     "tools/signoffs",  # the sign-off kit tooling
     "tests/test_judgments_assess.py",  # model assessor kit tests
     "tests/test_judgments_candidates.py",  # candidates intake tests
+    "tests/test_judgments_cited.py",  # judgment cited pool writer tests
     "tests/test_judgments_holes.py",  # judgment hole writer tests
     "tests/test_judgments_intake.py",  # judgment intake's excluded tests
     "tests/test_judgments_kit.py",  # judgment packet and grades intake tests

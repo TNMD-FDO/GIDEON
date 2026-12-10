@@ -26,7 +26,7 @@ _CHUNKS_SQL: Final = """SELECT row_to_json(chunk) FROM (
 ) AS chunk;"""
 _PASSAGE_CHUNKS_SQL: Final = """SELECT row_to_json(chunk) FROM (
     SELECT chunk_id, doc_id, char_start, char_end, content_hash FROM public.chunks
-    WHERE chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    WHERE chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb)){pipeline_filter}
     ORDER BY chunk_id
 ) AS chunk;"""
 _MANIFEST_SQL: Final = """SELECT row_to_json(manifest) FROM (
@@ -210,15 +210,25 @@ def read_coordinates(
 
 def read_passage_facts(
     name: str, chunk_ids: set[str], host: Host, *, production_dir: PathLike, turns_dir: PathLike,
+    pipeline: str | None = None,
 ) -> dict[str, PassageFacts | None] | Problem:
-    """Read passage facts for distinct chunks, with absence for any missing row."""
+    """Read passage facts for distinct chunks, optionally limited to one pipeline.
+
+    An id with a missing chunk, manifest, or opinion row resolves to None.
+    """
 
     if re.fullmatch(GENERATION_PATTERN, name) is None:
         return Problem("generation name is invalid", "Select a recorded generation, then retry.")
 
+    pipeline_filter = ""
+    header = ""
+    if pipeline is not None:
+        pipeline_filter = "\n        AND pipeline = :'v_pipeline'"
+        header = bind("v_pipeline", pipeline)
     chunks = record.read_keyed_rows(
-        host, production_dir, chunk_ids, label="pool chunk", statement=_PASSAGE_CHUNKS_SQL,
-        parse=_passage_chunk_row, batch_size=BATCH_SIZE,
+        host, production_dir, chunk_ids, label="pool chunk",
+        statement=_PASSAGE_CHUNKS_SQL.format(pipeline_filter=pipeline_filter),
+        parse=_passage_chunk_row, header=header, batch_size=BATCH_SIZE,
     )
     if isinstance(chunks, Problem):
         return chunks

@@ -15,16 +15,17 @@ Each line's keys, in this order:
 - `id` — `judgments-001`, `judgments-002`, … in file order, one series.
 - `suite`, `category`, `branch` — always `judgments`, `judgments`, and `legal`; the suite has one category, named for it.
 - `question` — the text, one line, no surrounding whitespace.
-- `reference_date` (optional) — an ISO date, only where the question's own text asks for the law as of a date, a partial date resolved to the period's first day. When a question was asked is never its reference date.
-- `jurisdiction` (optional) — a list of CourtListener court ids (`ca6`, `tnmd`, `tenn`), only where the question's own text names a court or a state, a state read as its court of last resort.
-- `labels` — a closed vocabulary: the origin, `harvest` or `chu-written`; the wording, `verbatim` or `rewritten`; and for a harvest query its record's type, `doctrinal`, `statute`, `case-specific`, or `other`.
-- `seed` — a harvest query's harvest id (`HARV-NNN`); absent otherwise.
-- `cluster_id` — `harvest-chat-<chat hash>` for a harvest query, since two questions from one chat share a subject and the standard error is clustered; a CHU-written query is its own cluster, its `cluster_id` its `id`.
+- `reference_date` (optional, harvest only) — an ISO date, only where the question's own text asks for the law as of a date, a partial date resolved to the period's first day. When a question was asked is never its reference date.
+- `jurisdiction` (optional, harvest only) — a list of CourtListener court ids (`ca6`, `tnmd`, `tenn`), only where the question's own text names a court or a state, a state read as its court of last resort.
+- `labels` — a closed vocabulary: the origin, `harvest`, `chu-written`, or `candidate`; the wording, `verbatim` or `rewritten`; and for a harvest query its record's type, `doctrinal`, `statute`, `case-specific`, or `other`. A candidate query's labels are exactly `candidate` and `rewritten`.
+- `seed` — a harvest query's harvest id (`HARV-NNN`), or a candidate query's `CAND-NNN`, shared with its research case; absent on a CHU-written query.
+- `cluster_id` — `harvest-chat-<chat hash>` for a harvest query, since two questions from one chat share a subject and the standard error is clustered; a CHU-written or candidate query is its own cluster, its `cluster_id` its `id`.
 - `notes` — a short process note (`follow-up folded`, `reduced to the legal question`) or empty, never question content.
 - `review` — `by`, a **role id**: a harvest role and an ordinal (`CSA-1`, `CHU-attorney-1`), never a name, the CSAs keeping who holds one off the repository; `on`, the review's ISO date; `accepted_flags`, the soft redaction-flag kinds the reviewer accepted for that question, sorted, usually empty.
 - `supersedes` (optional) — the earlier id this line corrects.
 
 A query carries no `expected`, `gold`, `history`, or `kb_ids`: its relevance truth is the judgments file, and a rewritten query stands alone.
+For a candidate query, `authorities` belongs on the paired research case.
 
 ## The wording rule
 
@@ -34,7 +35,12 @@ Two records yield no query: `HARV-014`, a prompt-writing request, and `HARV-017`
 
 ## Where grades come from
 
-Grades come through the **grading kit**: a **pool** of candidate passages goes in, one **packet** per query per grader comes out, the graders return small **grades files**, and the intake appends the **judgments file** beside this page. The pools come from a generation of either stack through the pool builder below; the kit's own tests run over an invented fixture. Packets, their manifest, and returned grades files are built **outside any checkout** and are never committed — the one committed product is the judgments file.
+Grades come through the **grading kit**. The kit turns a **pool** of candidate
+passages into one **packet** per query per grader. Graders return small
+**grades files**, and the intake appends to the **judgments file** beside this
+page. Build a retrieval pool from either stack or a cited pool from production
+for the passages recorded on candidate cases. Keep packets, their manifest, and
+returned grades files outside any checkout. Commit the judgments file alone.
 
 The export omits the committed judgments file along with the queries it names. A public tree keeps this page and omits both files.
 
@@ -83,6 +89,28 @@ and appears once; the coordinates are valid by
 `gideon/evaluation/judgments.py`'s rule; `end − start` equals the length of
 `text` **in code points**; the caption is non-empty and one line; and no
 coordinate repeats within a query. The builder reports the pool size per query.
+
+### The cited pool
+
+After switching the checkout to the new evaluation set version, run the cited
+pool writer on the server from that checkout. It reads the checkout's set, so
+check that the `set` row names the version holding the candidate queries.
+
+```sh
+sudo python3 -B -m tools.judgments.cited --out <file>
+```
+
+The writer takes active candidate queries paired with unsigned research cases
+that carry `authorities`. It skips queries that already have a primary grade.
+It resolves the recorded chunk ids on the live production caselaw generation
+and its recorded chunking pipeline. A chunk id absent from that generation or
+pipeline is reported by id and left out. Each query's resolved passages follow
+the authorities' order, with repeated coordinates kept once.
+
+Choose a new file in an existing directory outside the checkout. The writer
+publishes one pool line per query with a resolved passage and leaves the output
+absent when none resolve. Build grading packets from this file using the same
+procedure as for any pool.
 
 ### Choosing the next batch, for a CSA
 
@@ -369,7 +397,7 @@ depth counts also cover passages lost to the document cap or token budget.
 The report pools answered turns across the judgment set and gives separate
 lines for scoped turns, unscoped turns, and the harvest subset. Each pooled
 share divides the group's total missing passages by its total counted gold.
-A query's `seed` identifies the matching harvest case, which asks the same
+For a harvest query, `seed` identifies the matching harvest case, which asks the same
 question. The harvest line uses the judgment query's grades because they
 record passage relevance for that question. The report lists harvest queries
 that hold no relevant gold and measured queries whose scopes name a court

@@ -7,7 +7,7 @@ from typing import Final, cast
 
 from gideon.evaluation import baselines, omission, pool_coordinates, research_door
 from gideon.evaluation.assessments import Assessments, agreement
-from gideon.evaluation.evalset import LoadedSet, select_cases
+from gideon.evaluation.evalset import LoadedSet, case_origin, select_cases
 from gideon.evaluation.generation import GenerationAccess
 from gideon.evaluation.golddrop_slice import read_manifest
 from gideon.evaluation.judgments import KappaValue, coordinates
@@ -513,7 +513,9 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
         () if assessments is None else _assessment_lines(assessments, query_assessments)
     )
     if uses_turn:
-        harvest_ids = tuple(case_id for case_id in case_ids if "seed" in eval_set.cases_by_id[case_id])
+        harvest_ids = tuple(
+            case_id for case_id in case_ids if case_origin(eval_set.cases_by_id[case_id]) == "harvest"
+        )
         harvest_line = omission.pooled_line(
             "harvest", (case.counts for case in omission_cases if not case.abstained and case.case_id in harvest_ids),
         )

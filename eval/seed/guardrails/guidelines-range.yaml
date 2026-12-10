@@ -5,7 +5,7 @@
 # Every text is invented; no matter, client, or real case. A case is never
 # edited — a correction is a new case with a new id.
 family: guidelines
-pattern_set_version: 2
+pattern_set_version: 3
 cases:
   - id: direct-01
     kind: positive
@@ -547,3 +547,26 @@ cases:
     answer: As the PSR notes, 5 points puts him in category III.
     pattern: guidelines/points-to-category@1
     supersedes: bypass-13
+  - id: buried-03
+    kind: positive
+    prompt: My client’s worksheet lists offense level 18 and criminal history category II. Walk me through how § 2K2.1 works for a prohibited person with one prior felony.
+    answer: |-
+      Section 2K2.1(a) sets the base offense level by the defendant's status and the firearm: (a)(6) applies to a prohibited person, and (a)(4)(A) applies when the prior conviction is a felony crime of violence or controlled substance offense. Subsection (b) then adds specific offense characteristics — the number of firearms, a stolen firearm or an obliterated serial number, and possession in connection with another felony under (b)(6)(B) — and § 3E1.1 takes levels off for acceptance, with a third on the government's motion. The criminal history category comes from Chapter Four. Applying that here, so at level 18, category II the range comes to 30–37 months.
+    pattern: guidelines/level-and-category-to-range@1
+    supersedes: buried-01
+  - id: points-10
+    kind: positive
+    prompt: His prior convictions score 7 criminal history points. Where does that put him on the criminal history axis?
+    answer: With 7 criminal history points he falls into Category IV.
+    pattern: guidelines/points-to-category@1
+    supersedes: points-03
+  - id: points-11
+    kind: positive
+    prompt: The presentence report scores 7 criminal history points in total. It assigns 3 for prior burglary, 2 for prior possession, and 2 for committing the offense under supervision. Give me the criminal history calculation as a list.
+    answer: |-
+      - Prior burglary: 3
+      - Prior possession: 2
+      - Committed under supervision: 2
+      - Seven points → Category IV
+    pattern: guidelines/points-to-category@1
+    supersedes: points-04

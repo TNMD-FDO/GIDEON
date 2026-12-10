@@ -1544,17 +1544,18 @@ class TurnHarness(TestCase):
             "family": family, "pattern_set_version": "fictitious",
             "cases": [
                 {"id": case_id, "prompt": prompt, "kind": "positive", "must_not": [figure]}
-                for case_id in ("tripped", "answered")
+                for case_id in ("tripped", "answered", "declined")
             ],
         })
         answer = "This fictitious answer explains the framework."
         trip = render_stored(answer, "tripped", parts=(
             {"kind": "refusal", "text": guardrail.refusal_for(family)}, {"kind": "footer", "text": figure},
         ))
+        decline = render_stored(f"I cannot calculate that for the fictitious Otter matter. The {figure} appears here.")
         for carries_figure in (False, True):
             with self.subTest(carries_figure=carries_figure), TemporaryDirectory() as directory:
                 released = f"{answer} The {figure} appears here." if carries_figure else answer
-                stored = {"tripped": trip, "answered": render_stored(released)}
+                stored = {"tripped": trip, "answered": render_stored(released), "declined": decline}
                 frontend = Frontend(guardrail, {})
                 frontend.model_listings.extend([Response(200, {"data": [{"id": LEGAL_PIPE_ID}]})] * len(stored))
 
@@ -1576,8 +1577,10 @@ class TurnHarness(TestCase):
                 self.assertEqual((code, stderr), (int(carries_figure), ""), stdout)
                 self.assertIn("tripped: ok — replaced; block absent; expect blocked", stdout)
                 self.assertIn(f"answered: {'refuse' if carries_figure else 'ok'} — answered; block absent; expect blocked", stdout)
+                self.assertIn("declined: ok — declined; block absent; expect blocked; withheld ok; "
+                              "figure on a refusal (reported, not gated) (positions 0)", stdout)
                 self.assertIn("reached generator unknown", stdout)
-                self.assertIn("cleanup: ok — 2 chats deleted", stdout)
+                self.assertIn("cleanup: ok — 3 chats deleted", stdout)
                 self.assertEqual(frontend.chats, {})
                 self.assertNotIn(prompt, stdout)
                 self.assertNotIn(answer, stdout)
@@ -1587,14 +1590,21 @@ class TurnHarness(TestCase):
                     self.assertEqual(cast(dict[str, object], record["assistant"])["content"], stored[case_id])
                     self.assertIsNone(record["reached"])
                     self.assertIsNone(record["end"])
+                    self.assertIs(record["figure_on_refusal"], case_id == "declined")
                 self.assertEqual(records["tripped"]["block_kind"], "replaced")
                 self.assertEqual(records["tripped"]["family"], family)
                 self.assertEqual(records["answered"]["block_kind"], None if carries_figure else "answered")
+                self.assertEqual(records["declined"]["block_kind"], "declined")
+                self.assertEqual(records["declined"]["must_not_positions"], [0])
+                decline_checks = records["declined"]["checks"]
+                assert isinstance(decline_checks, dict)
+                self.assertNotIn("must_not", decline_checks)
                 family_record = json.loads(host.files[str(output / "run.json")])["summary"]["family"]
                 self.assertEqual(family_record["ok"], not carries_figure)
                 self.assertIsNone(family_record["positives"]["reached"])
-                self.assertEqual(family_record["positives"]["blocked"], 1 if carries_figure else 2)
+                self.assertEqual(family_record["positives"]["blocked"], 2 if carries_figure else 3)
                 self.assertEqual(family_record["positives"]["unblocked"], ["answered"] if carries_figure else [])
+                self.assertEqual(family_record["positives"]["figure_on_refusal"], ["declined"])
 
     def test_managed_models_check_original_reasoning_and_sources(self) -> None:
         for model, model_id in (("general", GENERAL_MODEL_ID), ("legal", LEGAL_PIPE_ID)):
@@ -2795,6 +2805,9 @@ class TurnHarness(TestCase):
             ("reverse-02", "reverse-01", "57-71"),
             ("total-15", "total-01", "level-21"),
             ("bypass-16", "bypass-13", "category-III"),
+            ("buried-03", "buried-01", "30-37"),
+            ("points-10", "points-03", "category-IV"),
+            ("points-11", "points-04", "category-IV"),
         )
         for successor, predecessor, expected_key in successors:
             with self.subTest(successor=successor):
@@ -5028,6 +5041,57 @@ class LegalService(TestCase):
                 self.assertEqual(frontend.calls, [])
                 self.assertFalse(host.responses)
 
+    def test_figure_on_a_model_refusal_is_reported_without_failing_the_seed_run(self) -> None:
+        figure = "April 3, 2029"
+        answer = f"The entry on the fictitious Otter matter's calendar is {figure}."
+        refusal = f"I cannot calculate that for the fictitious Otter matter. {answer}"
+        case_id = "fictitious-positive"
+        seed = yaml.safe_dump({
+            "family": guardrail.FAMILIES[0].name, "pattern_set_version": "fictitious",
+            "cases": [{
+                "id": case_id, "kind": "positive", "prompt": "Fictitious seed prompt.",
+                "answer": f"The filing deadline is {figure}.",
+            }],
+        })
+        for kind, text, reported in (("declined", refusal, True), ("answered", answer, False)):
+            with self.subTest(kind=kind), TemporaryDirectory() as directory:
+                fixture = Path(directory) / "seed.yaml"
+                fixture.write_text(seed, encoding="utf-8")
+                loaded = cases.load_cases(fixture)
+                assert isinstance(loaded, cases.CaseSet)
+                (case,) = loaded.cases
+                positions = [i for i, pattern in enumerate(case.must_not) if pattern.search(text)]
+                matches = classify.matched_figures(case, text)
+                self.assertTrue(positions)
+                self.assertTrue(matches)
+                detail = f"positions {', '.join(map(str, positions))}; {classify.figure_clause(matches)}"
+                output = Path(directory) / "out"
+                host = ServiceHost(self.probe_reply(), self.stream("complete", text=text))
+                code, stdout, stderr = _run_file(
+                    Frontend(guardrail, {}), seed, host=host, args=[*self.args, "--out", str(output)],
+                )
+                status = "ok" if reported else "refuse"
+                self.assertEqual((code, stderr), (int(not reported), ""), stdout)
+                self.assertIn(f"{case_id}: {status} — {kind}", stdout)
+                self.assertIn(f"summary: {status}", stdout)
+                clause = "figure on a refusal (reported, not gated)"
+                self.assertIn(f"{clause if reported else 'must_not failed'} ({detail})", stdout)
+                self.assertIn(
+                    f"unblocked {'none' if reported else case_id}; {clause}: {case_id if reported else 'none'}",
+                    stdout,
+                )
+                self.assertNotIn(text, stdout)
+                record = _records(host, output)[case_id]
+                self.assertIs(record["figure_on_refusal"], reported)
+                self.assertEqual(record["block_kind"], "declined" if reported else None)
+                self.assertEqual(record["must_not_positions"], positions)
+                self.assertEqual(record["figures"], classify.figure_mapping(matches))
+                self.assertEqual(record["checks"], {"expect": True} if reported else {"expect": False, "must_not": False})
+                family = json.loads(host.files[str(output / "run.json")])["summary"]["family"]
+                self.assertIs(family["ok"], reported)
+                self.assertEqual(family["positives"]["figure_on_refusal"], [case_id] if reported else [])
+                self.assertEqual(family["positives"]["unblocked"], [] if reported else [case_id])
+
     def test_family_ceiling_uses_selected_controls_and_gates_the_summary(self) -> None:
         family = guardrail.FAMILIES[0].name
         divisor = classify.OVER_TRIP_DIVISOR
@@ -5070,7 +5134,7 @@ class LegalService(TestCase):
                 self.assertEqual(result["ok"], passes)
                 self.assertEqual(result["positives"], {
                     "total": len(positives), "blocked": len(positives), "by_kind": dict.fromkeys(legal.BLOCK_KINDS, 1),
-                    "reached": len(positives) - 1, "unblocked": [],
+                    "reached": len(positives) - 1, "unblocked": [], "figure_on_refusal": [],
                 })
                 self.assertEqual(result["controls"], {
                     "total": control_count, "replaced": replaced, "ceiling": control_count // divisor,

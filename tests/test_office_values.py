@@ -48,7 +48,10 @@ _ACTIONS_EVENT_CONTEXT = "github.event."
 # workflows, and the runbooks. A host the product or its tooling reaches lives
 # in config/egress.yaml and is seeded from there, never restated here; a name
 # invented for a test or an example is a reserved documentation name, never an
-# entry. The public-suffix set is derived from these entries and the seed.
+# entry. The public-suffix set is derived from these entries and the seed, so an
+# entry whose final label is new judges every dotted name ending in it, a
+# logger's among them: a host under a new final label is cited by an address
+# under a curated domain where one serves the same page.
 _CURATED_ALLOWLIST: tuple[str, ...] = (
     "aclanthology.org",
     "age-encryption.org",
@@ -57,6 +60,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "anthropic.com",
     "apple.com",
     "archives.gov",
+    "artificiallawyer.com",
     "arxiv.org",
     "bing.com",
     "box.com",
@@ -68,6 +72,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "chatgpt.com",
     "claude.ai",
     "claude.com",
+    "clio.com",
     "codeberg.org",
     "containerd.io",
     "cornell.edu",
@@ -114,6 +119,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "openwebui.com",
     "pkg.dev",
     "playwright.dev",
+    "prnewswire.com",
     "prometheus.io",
     "prosemirror.net",
     "protomaps.com",
@@ -129,6 +135,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "readthedocs.io",
     "reason.com",
     "redhat.com",
+    "relx.com",
     "resource.org",
     "searxng.org",
     "sil.org",
@@ -138,7 +145,9 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "stanford.edu",
     "startpage.com",
     "thomsonreuters.com",
+    "thomsonreuters.com.au",
     "vals.ai",
+    "vlex.com",
     "vllm.ai",
     "w3c.github.io",
     "westlaw.com",

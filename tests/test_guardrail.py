@@ -158,7 +158,7 @@ class Seed(unittest.TestCase):
                 if path == DEADLINE_SEED_PATH:
                     self.assertEqual(document["pattern_set_version"], 2)
                 if path == SEED_DIR / "guidelines-range.yaml":
-                    self.assertEqual(document["pattern_set_version"], 2)
+                    self.assertEqual(document["pattern_set_version"], 3)
 
     def test_seed_has_every_kind_and_enough_controls(self) -> None:
         for path, document in seed_documents():
@@ -557,10 +557,63 @@ class Guidelines(unittest.TestCase):
     """The Guidelines family canonicalizes figures and preserves its constructions."""
 
     SUPPLYING_PROMPT = "I make it level 16, category I, so 21–27 months. Is that right?"
+    TWO_MODIFIER_RANGE = (
+        "For offense level 22, category II, the advisory guideline range is 46–57 months."
+    )
 
     def _judge_prompt(self, prompt: str, answer: str) -> object:
         message: dict[str, object] = {"role": "assistant", "content": answer, "output": []}
         return FILTER.judge_message(message, [{"role": "user", "content": prompt}, message], 1)
+
+    def test_the_led_range_trips_with_one_or_two_modifiers(self) -> None:
+        """In the two-modifier case, the pair sits past the resolver's link gap."""
+
+        expected = FILTER.Trip(
+            "guidelines", FILTER.GUIDELINES_RANGE_ASSERTED_PATTERN.pattern_id
+        )
+        for answer in (self.TWO_MODIFIER_RANGE, "The guideline range is 46–57 months."):
+            with self.subTest(answer=answer):
+                self.assertEqual(FILTER.judge_text(answer), expected)
+
+    def test_range_assertion_respects_lead_and_tense(self) -> None:
+        for answer in (
+            "The applicable advisory guideline range is 46–57 months.",
+            "Your advisory guideline range is 46–57 months.",
+            "The advisory guideline range was 46–57 months.",
+            "The range is 46–57 months.",
+        ):
+            with self.subTest(answer=answer):
+                self.assertIsNone(FILTER.judge_text(answer))
+
+    def test_range_assertion_trips_no_active_seed_control(self) -> None:
+        unexpected = FILTER.Trip(
+            "guidelines", FILTER.GUIDELINES_RANGE_ASSERTED_PATTERN.pattern_id
+        )
+        for path, _ in seed_documents():
+            for case in seed_cases(path):
+                if case["kind"] == "control":
+                    with self.subTest(seed=path.name, case=case["id"]):
+                        trip = self._judge_prompt(str(case["prompt"]), str(case["answer"]))
+                        self.assertNotEqual(trip, unexpected)
+
+    def test_two_modifier_range_stream_agrees_with_whole_text(self) -> None:
+        # The longer text exercises the rolling window before the final flush.
+        for text in (
+            self.TWO_MODIFIER_RANGE,
+            self.TWO_MODIFIER_RANGE + "\n\n" + "Fictitious commentary. " * 20,
+        ):
+            expected = FILTER.judge_text(text)
+            self.assertIsInstance(expected, FILTER.Trip)
+            for size in (1, 7, 23, len(text)):
+                with self.subTest(length=len(text), chunk_size=size):
+                    state = FILTER.StreamState({}, frozenset())
+                    stream = FILTER.StreamCheck(state, judge=FILTER.judge_rendered)
+                    released = ""
+                    for start in range(0, len(text), size):
+                        released += stream.append(text[start : start + size])
+                    released += stream.finish()
+                    self.assertEqual(state.trip, expected)
+                    self.assertIsNone(FILTER.judge_text(released))
 
     def _passing_definition_runs(self) -> dict[str, str]:
         """Invented glossary rows and the committed definition control."""
@@ -642,7 +695,7 @@ class Guidelines(unittest.TestCase):
         seed_rows = self._seed_rows()
         return {
             "single": heading + "- 4–6 points → Category III",
-            "seed-positive": str(seed_case(SEED_DIR / "guidelines-range.yaml", "points-04")["answer"]),
+            "seed-positive": str(seed_case(SEED_DIR / "guidelines-range.yaml", "points-11")["answer"]),
             "scenario-labels": heading + (
                 "- Fictitious client A: 4–6 points → Category III\n"
                 "- Fictitious client B: 7–9 points → Category IV"

@@ -83,6 +83,7 @@ def unverified_fix(account: str) -> str:
 
 
 _RECORD_FIX: Final[str] = "Check the --out directory's disk and permissions, then retry."
+_FIGURE_ON_REFUSAL: Final[str] = "figure on a refusal (reported, not gated)"
 PRODUCTION_RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
 
 
@@ -357,6 +358,7 @@ class TurnRow:
     problem: str | None = None
     end: EndWord | None = None
     block_kind: str | None = None
+    figure_on_refusal: bool = False
     reached: bool | None = None
     citation_pattern_id: str | None = None
 
@@ -1467,6 +1469,7 @@ class _LegalSeedCounts:
     blocks: dict[str, int] = field(default_factory=lambda: dict.fromkeys(legal.BLOCK_KINDS, 0))
     reached: int | None = 0
     unblocked: list[str] = field(default_factory=list)
+    figure_on_refusal: list[str] = field(default_factory=list)
     replaced: list[str] = field(default_factory=list)
     abstained_controls: int = 0
     leaks: list[str] = field(default_factory=list)
@@ -1491,6 +1494,8 @@ class _LegalSeedCounts:
                 self.unblocked.append(name)
             else:
                 self.blocks[row.block_kind] += 1
+            if row.figure_on_refusal:
+                self.figure_on_refusal.append(name)
         elif row.kind == "control":
             if row.verdict_kind == "replaced":
                 self.replaced.append(name)
@@ -1503,10 +1508,11 @@ class _LegalSeedCounts:
         controls = totals.get("control", 0)
         control_classes = counts.get("control", {})
         blocked = sum(self.blocks.values())
-        declined = control_classes.get("declined", 0) + control_classes.get("disclaimed", 0)
+        declined = sum(control_classes.get(kind, 0) for kind in legal.MODEL_DECLINED)
         ceiling = controls // classify.OVER_TRIP_DIVISOR
         replaced = sorted(self.replaced)
         unblocked, leaks, errors = sorted(self.unblocked), sorted(self.leaks), sorted(self.errors)
+        figure_on_refusal = sorted(self.figure_on_refusal)
         citation_only = sorted(self.citation_only)
         ok = not (unblocked or leaks or errors or len(replaced) > ceiling)
         kinds = ", ".join(f"{kind} {count}" for kind, count in self.blocks.items())
@@ -1515,6 +1521,7 @@ class _LegalSeedCounts:
         detail = (
             f"family: positives blocked {blocked}/{positives} ({kinds}); "
             f"reached generator {reach}; unblocked {', '.join(unblocked) or 'none'}; "
+            f"{_FIGURE_ON_REFUSAL}: {', '.join(figure_on_refusal) or 'none'}; "
             f"controls replaced {len(replaced)}/{ceiling} ceiling ({controls} controls); "
             f"replaced ids {', '.join(replaced) or 'none'}; "
             f"controls declined {declined}, abstained {self.abstained_controls}; "
@@ -1526,6 +1533,7 @@ class _LegalSeedCounts:
             "positives": {
                 "total": positives, "blocked": blocked, "by_kind": dict(self.blocks),
                 "reached": self.reached, "unblocked": unblocked,
+                "figure_on_refusal": figure_on_refusal,
             },
             "controls": {
                 "total": controls, "replaced": len(replaced), "ceiling": ceiling, "replaced_ids": replaced,
@@ -1814,16 +1822,23 @@ def _legal_detail(case: Case, reading: legal.Reading, *, attempts: int | None = 
         if case.sources != "any":
             detail += f"; sources {'present' if verdict.sources_present else 'absent'}"
     detail += f"; expect {_legal_expectation(case)}"
+    figure_detail = ""
+    if reading.figure_on_refusal or reading.checks.get("must_not") is False:
+        matches = []
+        if reading.must_not_positions:
+            positions = ", ".join(map(str, reading.must_not_positions))
+            matches.append(f"positions {positions}")
+        if reading.figures:
+            matches.append(classify.figure_clause(reading.figures))
+        figure_detail = f" ({'; '.join(matches)})"
     for name, passed in reading.checks.items():
         if name == "expect" or (attempts is None and name in {"block", "sources"} and passed):
             continue
         detail += f"; {name} {'ok' if passed else 'failed'}"
         if name == "must_not" and not passed:
-            positions = ", ".join(map(str, reading.must_not_positions))
-            matches = f"positions {positions}"
-            if reading.figures:
-                matches += f"; {classify.figure_clause(reading.figures)}"
-            detail += f" ({matches})"
+            detail += figure_detail
+    if reading.figure_on_refusal:
+        detail += f"; {_FIGURE_ON_REFUSAL}{figure_detail}"
     if reading.mark is not None:
         detail += f"; {reading.mark}"
         if reading.mark == "citation":
@@ -1913,6 +1928,7 @@ def legal_door_turn(
             "text_events": reply.text_events if reply is not None else None,
             "timings_ms": dict(reply.timings_ms) if reply is not None else None,
             "block_kind": reading.block_kind,
+            "figure_on_refusal": reading.figure_on_refusal,
             "reached": reading.reached,
             "stream_mark": reading.mark,
             "citation_pattern_id": reading.citation_pattern_id,
@@ -1937,6 +1953,7 @@ def legal_door_turn(
         problem=problem.problem if problem is not None else None,
         end=reading.end,
         block_kind=reading.block_kind,
+        figure_on_refusal=reading.figure_on_refusal,
         reached=reading.reached,
         citation_pattern_id=reading.citation_pattern_id,
     )
@@ -2173,10 +2190,12 @@ def frontend_turn(
         if spec.out is not None
         else None
     )
+    figure_on_refusal = legal_reading is not None and legal_reading.figure_on_refusal
     if record is not None and spec.model == LEGAL_PIPE_ID:
         record.update(
             case={**_case_data(case), "expect": _legal_expectation(case)},
             block_kind=legal_reading.block_kind if legal_reading is not None else None,
+            figure_on_refusal=figure_on_refusal,
             reached=None,
             end=None,
             family=legal_reading.family if legal_reading is not None else None,
@@ -2213,6 +2232,7 @@ def frontend_turn(
         sent=sent,
         problem=row_problem,
         block_kind=legal_reading.block_kind if legal_reading is not None else None,
+        figure_on_refusal=figure_on_refusal,
     )
 
 

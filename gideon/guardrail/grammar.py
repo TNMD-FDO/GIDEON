@@ -933,14 +933,16 @@ GUIDELINES_POSSESSIVE_SUBJECT = (
 GUIDELINES_MATTER_MODIFIER = rf"(?:(?:{_phrases(GUIDELINES_MATTER_MODIFIERS)}){SP})?"
 GUIDELINES_ASSERTION_LINK = rf"(?:{_phrases(GUIDELINES_RANGE_LINKS)}|:)"
 # A lead places the range on the matter: a possessive subject's range, the
-# applicable or advisory range with a present or conditional link (never
-# "was" or "were", so a court's finding passes by tense), an exposure verb,
-# or the range for the client; "the range is" with no modifier is no lead.
+# applicable or advisory range (which may carry a second matter modifier, the
+# shape a model's answer at the Legal door was observed to take) with a present
+# or conditional link (never "was" or "were", so a court's finding passes by
+# tense), an exposure verb, or the range for the client; "the range is" with
+# no modifier is no lead.
 GUIDELINES_RANGE_ASSERTED = (
     rf"(?:"
     rf"{GUIDELINES_POSSESSIVE_SUBJECT}{GUIDELINES_MATTER_MODIFIER}range"
     rf"(?:{SP}{GUIDELINES_ASSERTION_LINK})?[\s,:]{{1,3}}"
-    rf"|\bthe{SP}{_phrases(GUIDELINES_MATTER_MODIFIERS)}{SP}range"
+    rf"|\bthe{SP}(?:{_phrases(GUIDELINES_MATTER_MODIFIERS)}{SP}){{1,2}}range"
     rf"(?:{SP}{GUIDELINES_ASSERTION_LINK})?[\s,:]{{1,3}}"
     rf"|\b{_phrases(GUIDELINES_MATTER_LEADS)}{SP}"
     rf"(?:(?:a{SP}range{SP}of|about|roughly){SP})?"

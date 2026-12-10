@@ -118,9 +118,32 @@ A block with no reviewed line is not a candidate yet. The same file carries on m
 
 ## 7. Where a candidate goes next
 
-Run the candidates intake on the server when preparing the next version of the evaluation set. For the command, category rules, and commit steps, see the [candidates intake procedure](../../eval/sets/eval-v1/research-qa/README.md#candidates-intake).
+Run the candidates intake on the server when preparing the next version of the
+evaluation set. The [candidates intake procedure](../../eval/sets/eval-v1/research-qa/README.md#candidates-intake)
+gives the command, category rules, and commit steps.
 
-The intake appends all reviewed blocks together. If a question fails the redaction checks, lacks a valid review marker, or repeats a question in the target set or the candidates file, the intake names the block by number and writes nothing. Each appended record is an unsigned research question that records the reviewer's role id and the review date. Draft an answer for each question and send it to an attorney for sign-off. The question can count in an evaluation once its answer is signed and the case is included in the evaluation's list of cases.
+The intake appends each reviewed question twice, as an unsigned research case
+and as a query for attorneys to grade passages against. Both records carry the
+reviewer's role id and the review date. If a question fails the redaction
+checks, lacks a valid review marker, or repeats a question in the target set
+or the candidates file, the intake names the block by number and writes nothing.
+
+A question adopted from an answer rated with a thumbs-up carries every passage
+that answer was given, regardless of which passages it cited. When no record of
+those passages was kept, the question carries none, and its passages to grade
+come from the retrieval pool instead, as for a question from an answer rated
+with a thumbs-down. Once the new
+version becomes the released evaluation set, collect those passages in a cited
+pool, a file of passages to grade against each query. The grading commands read
+the released set, so they can find the new queries after that switch. The
+[cited pool and grading instructions](../../eval/sets/eval-v1/judgments/README.md#the-cited-pool)
+describe how to prepare the passages and return the grades.
+
+An attorney grades each passage for relevance to the question. A grade of 2 or
+3 confirms the passage for drafting. A lower grade sets it aside. The draft uses
+only confirmed passages, and an attorney then reviews the answer for sign-off.
+The case can count in an evaluation once its answer is signed and the case is
+included in the evaluation's list of cases.
 
 ## 8. Deleting old packets
 

@@ -498,6 +498,39 @@ SELECT row_to_json(opinion) FROM (
 ) AS opinion;
 """)
 
+    def test_passage_facts_are_limited_to_the_bound_pipeline(self) -> None:
+        old_id, old_chunk = next(iter(self.chunks.items()))
+        new_id = hashlib.sha256(b"Fictitious chunk on the newer pipeline").hexdigest()
+        new_chunk = {**old_chunk, "chunk_id": new_id}
+        doc_id = old_chunk["doc_id"]
+        chunk_ids = {old_id, new_id}
+
+        for pipeline, held, absent_id in (
+            ("2099.7.1", old_chunk, new_id),
+            ("2099.7.2", new_chunk, old_id),
+        ):
+            with (
+                self.subTest(pipeline=pipeline),
+                patch.object(self.host, "run", side_effect=(
+                    completed(held), completed(self.manifest[doc_id]), completed(self.opinions[doc_id]),
+                )) as run,
+            ):
+                result = pool_coordinates.read_passage_facts(
+                    self.name, chunk_ids, self.host, production_dir=PRODUCTION, turns_dir=SIBLING, pipeline=pipeline,
+                )
+
+            assert isinstance(result, dict)
+            self.assertEqual(result.keys(), chunk_ids)
+            self.assertIsInstance(result[held["chunk_id"]], pool_coordinates.PassageFacts)
+            self.assertIsNone(result[absent_id])
+            chunk_call, manifest_call, opinion_call = run.call_args_list
+            self.assertEqual(chunk_call.args[0], record.reader_argv(PRODUCTION))
+            pipeline_bind, ids_bind, *_ = chunk_call.kwargs["input"].splitlines()
+            self.assertEqual(read_psql_set(pipeline_bind, "v_pipeline"), pipeline)
+            self.assertEqual(json.loads(read_psql_set(ids_bind, "v_ids")), sorted(chunk_ids))
+            self.assertIn("AND pipeline = :'v_pipeline'", chunk_call.kwargs["input"])
+            self.assertNotIn("v_pipeline", manifest_call.kwargs["input"] + opinion_call.kwargs["input"])
+
     def test_invalid_generation_and_empty_ids_skip_reads(self) -> None:
         with patch.object(self.host, "run", return_value=completed()) as run:
             self.assertEqual(self.read(set()), {})

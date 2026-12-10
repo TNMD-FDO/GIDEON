@@ -25,6 +25,7 @@ from gideon.evaluation.evalset import (
     Finding,
     LoadedSet,
     ShapeSpec,
+    candidate_seed,
     case_files,
     case_findings,
     held_out_path,
@@ -184,7 +185,8 @@ def _research_qa_case(
 
 
 def _candidate_case(category: str = "retrieval", *, authorities: list[str] | None = None) -> dict[str, object]:
-    case_id = "research-qa-002"
+    number = 2
+    case_id = f"research-qa-{number:03d}"
     record: dict[str, object] = {
         "id": case_id,
         "suite": "research-qa",
@@ -192,6 +194,7 @@ def _candidate_case(category: str = "retrieval", *, authorities: list[str] | Non
         "branch": "legal",
         "question": SENTINEL,
         "labels": [CANDIDATE_ORIGIN, "rewritten"],
+        "seed": candidate_seed(number),
     }
     if authorities is not None:
         record["authorities"] = authorities
@@ -1277,17 +1280,47 @@ class CandidateCases(unittest.TestCase):
                 self.assert_refused(record, "case keys or order")
         record = {"supersedes": _research_qa_case()["id"], **_candidate_case()}
         self.assert_refused(record, "case keys or order")
-        record = _candidate_case() | {"seed": "HARV-100"}
+        record = _candidate_case(authorities=["fictional-id"])
+        record["seed"] = record.pop("seed")
         self.assert_refused(record, "case keys or order")
-        self.assert_refused(record, "seed forbidden")
 
-    def test_candidate_loads_unsigned_and_outside_existing_slices(self) -> None:
+    def test_candidate_case_and_query_require_a_candidate_seed_in_order(self) -> None:
+        candidate = _candidate_case()
+        query = candidate | {
+            "id": "judgments-001", "suite": "judgments", "category": "judgments", "cluster_id": "judgments-001",
+        }
+        for record, relative in ((candidate, self.relative), (query, "judgments/queries.jsonl")):
+            with self.subTest(relative=relative):
+                self.assertEqual(case_findings(record, relative, 1), ())
+                self.assertEqual(case_findings(record | {"seed": candidate_seed(1000)}, relative, 1), ())
+                missing = dict(record)
+                seed = missing.pop("seed")
+                self.assertIn("seed", {finding.rule for finding in case_findings(missing, relative, 1)})
+                for invalid_seed in ("HARV-100", "CAND-12"):
+                    findings = case_findings(record | {"seed": invalid_seed}, relative, 1)
+                    self.assertEqual(tuple(finding.rule for finding in findings), ("seed",))
+                findings = case_findings(missing | {"seed": seed}, relative, 1)
+                self.assertEqual(tuple(finding.rule for finding in findings), ("case keys or order",))
+
+        findings = case_findings(query | {"authorities": ["fictional-id"]}, "judgments/queries.jsonl", 1)
+        self.assertIn("authorities forbidden", {finding.rule for finding in findings})
+        findings = case_findings(query | {"labels": [CANDIDATE_ORIGIN, "verbatim"]}, "judgments/queries.jsonl", 1)
+        self.assertEqual(tuple(finding.rule for finding in findings), ("candidate labels",))
+        findings = case_findings(_judgment_case() | {"seed": candidate["seed"]}, "judgments/queries.jsonl", 1)
+        self.assertIn("seed forbidden", {finding.rule for finding in findings})
+
+    def test_candidate_pair_loads_with_the_case_unsigned_and_outside_existing_slices(self) -> None:
         candidate = _candidate_case(authorities=["fictional-chunk-2", "fictional-chunk-1"])
         candidate_id = str(candidate["id"])
+        query_id = "judgments-001"
+        query = {key: value for key, value in candidate.items() if key != "authorities"} | {
+            "id": query_id, "suite": "judgments", "category": "judgments", "cluster_id": query_id,
+        }
         harvest = _research_qa_case()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "eval-v9"
             _write(root, self.relative, json.dumps(candidate))
+            _write(root, "judgments/queries.jsonl", json.dumps(query))
             _write_research_cases(root, (harvest,))
             _write(root, "slices/demo/cases.ids", str(harvest["id"]))
             result = load_set(root)
@@ -1295,8 +1328,9 @@ class CandidateCases(unittest.TestCase):
         self.assertTrue(result.ok, result.findings)
         assert result.loaded is not None
         self.assertEqual(result.loaded.cases_by_id[candidate_id], candidate)
-        self.assertIn(candidate_id, result.loaded.active_ids)
-        self.assertIn(candidate_id, result.loaded.unsigned_ids)
+        self.assertEqual(result.loaded.cases_by_id[query_id], query)
+        self.assertTrue({candidate_id, query_id}.issubset(result.loaded.active_ids))
+        self.assertEqual(result.loaded.unsigned_ids, {candidate_id, harvest["id"]})
         self.assertEqual(result.loaded.slices, {"demo": (harvest["id"],)})
         self.assertNotIn(SENTINEL, repr(result))
 

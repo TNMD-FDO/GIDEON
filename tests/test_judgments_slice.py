@@ -40,7 +40,14 @@ from gideon.evaluation import (
     research_door,
 )
 from gideon.evaluation.assessments import Assessments
-from gideon.evaluation.evalset import SET_ROOT, LoadedSet, load_set
+from gideon.evaluation.evalset import (
+    CANDIDATE_ORIGIN,
+    SET_ROOT,
+    LoadedSet,
+    candidate_seed,
+    case_origin,
+    load_set,
+)
 from gideon.evaluation.generation import GenerationAccess
 from gideon.evaluation.judgments import Judgment, path_for, serialize
 from gideon.evaluation.judgments_slice import run_judgments
@@ -62,6 +69,7 @@ from gideon.host.render.engine import RERANK
 from gideon.turn.config import OverrideRefusal, effective_config
 from gideon.turn.research import turn_hash
 from gideon.turn.states import State, TurnFailure
+from tools.exportboundary import absent_from_export
 
 SENTINEL = "[FICTIONAL TEST ONLY] this question must never enter a stream"
 FIGURE_KEYS = ("ndcg_at_10", "recall_at_50", "hole_at_10")
@@ -1312,6 +1320,19 @@ class ResearchRunner(unittest.TestCase):
             f"beyond depth 0, under the floor 1, ids {abstained}",
         )
 
+    def test_committed_harvest_origin_selects_the_same_queries_as_seed_presence(self) -> None:
+        if absent_from_export(SET_ROOT / "judgments/queries.jsonl", ROOT):
+            self.skipTest("the committed judgments queries are excluded from the export")
+        load = load_set(ROOT / SET_ROOT)
+        self.assertTrue(load.ok, load.findings)
+        assert load.loaded is not None
+        cases = load.loaded.cases_by_id
+        ids = load.loaded.slices["judgments"]
+        by_seed = [case_id for case_id in ids if "seed" in cases[case_id]]
+        by_origin = [case_id for case_id in ids if case_origin(cases[case_id]) == "harvest"]
+        self.assertTrue(by_seed)
+        self.assertEqual(by_origin, by_seed)
+
     def test_courts_read_once_for_scoped_held_gold_and_report_harvest(self) -> None:
         unscoped, harvest, stopped, empty_harvest, other_scoped = self.ids[:5]
         common, inside, unknown, unscoped_only, lower_grade = self.ranked[:5]
@@ -1319,8 +1340,15 @@ class ResearchRunner(unittest.TestCase):
         document_ids = {row["source_id"]: doc_id for doc_id, row in self.documents.items()}
         self.courts = {document_ids[common[0]]: outside_court, document_ids[inside[0]]: in_scope_court}
         cases = dict(self.loaded.cases_by_id)
-        for case_id, seed in ((harvest, "fictitious-seed"), (stopped, "fictitious-stopped"), (empty_harvest, None)):
-            cases[case_id] = {**cases[case_id], "seed": seed}
+        harvest_ids = (harvest, stopped, empty_harvest)
+        harvest_seeds = tuple(f"HARV-{number:03d}" for number in range(1, len(harvest_ids) + 1))
+        for case_id, seed in zip(harvest_ids, harvest_seeds, strict=True):
+            cases[case_id] = {
+                **cases[case_id], "labels": ["harvest", "verbatim", "doctrinal"],
+                "seed": seed, "cluster_id": "harvest-chat-abc123",
+            }
+        twin_seed = candidate_seed(10)
+        cases[unscoped] = {**cases[unscoped], "labels": [CANDIDATE_ORIGIN, "rewritten"], "seed": twin_seed}
         counted = (unscoped, harvest, stopped, empty_harvest, other_scoped)
         loaded = replace(
             self.loaded, cases_by_id=cases, slices={"judgments": counted},
@@ -1390,7 +1418,7 @@ class ResearchRunner(unittest.TestCase):
             f"omission out-of-corpus scope: {harvest}",
             f"omission harvest with no relevant gold: {empty_harvest}",
         ])
-        for identifier in (in_scope_court, outside_court, out_of_corpus, "fictitious-seed", "fictitious-stopped"):
+        for identifier in (in_scope_court, outside_court, out_of_corpus, *harvest_seeds, twin_seed):
             self.assertNotIn(identifier, run.report + json.dumps(rows))
 
     def test_refused_court_read_fails_every_counted_query_with_its_fix(self) -> None:

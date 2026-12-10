@@ -4,9 +4,10 @@ An extraction case is a harvest, an invented, or a variant case; a variant
 names its parent, carries the parent's cluster, and retires with it. A judge
 triple is an invented reference-and-candidate grading case. A research-qa case
 is one reviewed harvest, candidate, or synthetic question. Harvest and candidate
-cases take signed answers in the sign-offs file. A synthetic case carries its
-own expected answer and retraced gold evidence. A synthetic synthesis case can
-use a signed answer or have its passage disputed. A treatment case's expected
+cases take signed answers in the sign-offs file. A ``CAND-`` seed links a
+candidate case to its judgments query. A synthetic case carries its own
+expected answer and retraced gold evidence. A synthetic synthesis case can use
+a signed answer or have its passage disputed. A treatment case's expected
 relation and actor are held to its gold. The actor is the citing source id or
 a cluster other than the cited.
 A corrected synthetic treatment review preserves the drafted relation values,
@@ -76,6 +77,7 @@ JUDGMENT_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"judgments-[0-9]{3,}")
 SHA256_PATTERN: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 _TRIPLE_ID: Final[re.Pattern[str]] = re.compile(r"judge-[0-9]{3}")
 _HARVEST_ID: Final[re.Pattern[str]] = re.compile(r"HARV-[0-9]{3}")
+CANDIDATE_SEED_PATTERN: Final[re.Pattern[str]] = re.compile(r"CAND-[0-9]{3,}")
 _HARVEST_CLUSTER: Final[re.Pattern[str]] = re.compile(r"harvest-chat-[0-9a-f]+")
 _JUDGMENT_CLUSTER: Final[re.Pattern[str]] = re.compile(r"harvest-chat-[A-Za-z0-9_-]+")
 RESEARCH_QA_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"research-qa-[0-9]{3,}")
@@ -198,17 +200,15 @@ class ShapeSpec:
             if "supersedes" in record:
                 keys.append("supersedes")
             keys.append("notes")
-        elif origin == "harvest":
-            question_index = keys.index("question") + 1
-            optional = [key for key in ("reference_date", "jurisdiction") if key in record]
-            keys[question_index:question_index] = optional
-            labels_index = keys.index("labels")
-            keys[labels_index + 1 : labels_index + 1] = ["seed"]
-            if "supersedes" in record:
-                keys.append("supersedes")
         else:
-            if origin == CANDIDATE_ORIGIN and "authorities" in record:
-                keys.insert(keys.index("labels") + 1, "authorities")
+            if origin == "harvest":
+                question_index = keys.index("question") + 1
+                optional = [key for key in ("reference_date", "jurisdiction") if key in record]
+                keys[question_index:question_index] = optional
+            if origin in {"harvest", CANDIDATE_ORIGIN}:
+                keys.insert(keys.index("labels") + 1, "seed")
+            if origin == CANDIDATE_ORIGIN and self.suite == "research-qa" and "authorities" in record:
+                keys.insert(keys.index("seed") + 1, "authorities")
             if "supersedes" in record:
                 keys.append("supersedes")
         return tuple(keys)
@@ -277,7 +277,7 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         JUDGMENT_ID_PATTERN,
         _JUDGMENT_CLUSTER,
         ("by", "on", "accepted_flags"),
-        question_origins=("harvest", "chu-written"),
+        question_origins=("harvest", "chu-written", CANDIDATE_ORIGIN),
     ),
     ("research-qa", "retrieval"): ShapeSpec(
         "research-qa",
@@ -476,8 +476,15 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
 }
 
 CANDIDATE_CATEGORIES: Final[tuple[str, ...]] = tuple(
-    spec.category for spec in SHAPE_REGISTRY.values() if CANDIDATE_ORIGIN in spec.question_origins
+    spec.category for spec in SHAPE_REGISTRY.values()
+    if spec.suite == "research-qa" and CANDIDATE_ORIGIN in spec.question_origins
 )
+
+
+def candidate_seed(case_number: int) -> str:
+    """Return the shared seed for a candidate's research case number."""
+
+    return f"CAND-{case_number:03d}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -650,7 +657,9 @@ def _case_id(record: Mapping[str, object]) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _origin(record: Mapping[str, object]) -> str | None:
+def case_origin(record: Mapping[str, object]) -> str | None:
+    """Return the case's first label when it is an origin string."""
+
     labels = record.get("labels")
     if isinstance(labels, list) and labels and isinstance(labels[0], str):
         return labels[0]
@@ -864,14 +873,14 @@ def _validate_shape(
         return
     if Path(relative).parts[0] != spec.suite:
         findings.append(Finding(relative, case_id, line, "suite does not match directory", _CASE_FIX))
-    origin = _origin(record)
+    origin = case_origin(record)
     id_pattern = (
         synthetic.synthetic_id_pattern(spec.category)
         if origin == synthetic.SYNTHETIC_ORIGIN and spec.synthetic_keys else spec.id_pattern
     )
     if not isinstance(case_id, str) or id_pattern.fullmatch(case_id) is None:
         findings.append(Finding(relative, case_id, line, "id pattern", _CASE_FIX))
-    if tuple(record) != spec.keys_for(record, _origin(record)):
+    if tuple(record) != spec.keys_for(record, origin):
         findings.append(Finding(relative, case_id, line, "case keys or order", _CASE_FIX))
     for field, expected in spec.fixed_fields.items():
         if record.get(field) != expected:
@@ -885,6 +894,9 @@ def _validate_shape(
         or (spec.is_question_case and ("\n" in question or "\r" in question))
     ):
         findings.append(Finding(relative, case_id, line, "question shape", _CASE_FIX))
+
+    if spec.suite == "judgments" and "authorities" in record:
+        findings.append(Finding(relative, case_id, line, "authorities forbidden", _CASE_FIX))
 
     labels = record.get("labels")
     if not isinstance(labels, list) or len(labels) < 1:
@@ -916,7 +928,7 @@ def _validate_shape(
         elif origin == CANDIDATE_ORIGIN:
             if labels != [CANDIDATE_ORIGIN, "rewritten"]:
                 findings.append(Finding(relative, case_id, line, "candidate labels", _CASE_FIX))
-            if "authorities" in record:
+            if spec.suite != "judgments" and "authorities" in record:
                 from gideon.host.owuifeedbackshapes import ID_SHAPE
 
                 authorities = record["authorities"]
@@ -980,6 +992,9 @@ def _validate_shape(
     seed = record.get("seed")
     if origin == "harvest":
         if not isinstance(seed, str) or _HARVEST_ID.fullmatch(seed) is None:
+            findings.append(Finding(relative, case_id, line, "seed", _CASE_FIX))
+    elif origin == CANDIDATE_ORIGIN:
+        if not isinstance(seed, str) or CANDIDATE_SEED_PATTERN.fullmatch(seed) is None:
             findings.append(Finding(relative, case_id, line, "seed", _CASE_FIX))
     elif "seed" in record:
         findings.append(Finding(relative, case_id, line, "seed forbidden", _CASE_FIX))
@@ -1617,7 +1632,7 @@ def _parent_findings(
         (relative, line, case_id, parent, case)
         for relative, line, case in occurrences
         for case_id, parent in ((_case_id(case), case.get("parent")),)
-        if case_id is not None and _origin(case) == "variant" and isinstance(parent, str)
+        if case_id is not None and case_origin(case) == "variant" and isinstance(parent, str)
     )
     for relative, line, case_id, parent, case in sorted(
         claims,
@@ -1637,7 +1652,7 @@ def _parent_findings(
                 or parent_series[1] >= case_series[1]
             ):
                 rule = "parent names no earlier case of its id series"
-            elif _origin(parent_case) == "variant":
+            elif case_origin(parent_case) == "variant":
                 rule = "parent names a variant"
             elif (
                 isinstance(case.get("cluster_id"), str)
@@ -1850,7 +1865,7 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
         for spec in (_shape_for(cases_by_id[case_id]),)
         if (
             spec is not None and spec.takes_signoff and case_id not in signed_ids
-            and _origin(cases_by_id[case_id]) != synthetic.SYNTHETIC_ORIGIN
+            and case_origin(cases_by_id[case_id]) != synthetic.SYNTHETIC_ORIGIN
         )
     )
     disputed_ids = frozenset(located.record.case_id for located in located_disputes)
