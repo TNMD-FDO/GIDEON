@@ -30,6 +30,7 @@ from test_turns_legal import citation_span, render_stored
 
 from gideon import guardrail
 from gideon.api import progress, stamp
+from gideon.api.priority import EVAL_PRIORITY
 from gideon.evaluation import research_door
 from gideon.evaluation.turns import (
     access,
@@ -2241,7 +2242,8 @@ class TurnHarness(TestCase):
                 self.assertFalse(body["stream"])
                 self.assertNotIn("chat_id", body)
                 self.assertNotIn("session_id", body)
-                self.assertEqual(list(body), ["model", "stream", "messages"])
+                self.assertEqual(list(body), ["model", "stream", "messages", "priority"])
+                self.assertEqual(body["priority"], EVAL_PRIORITY)
                 messages = cast(list[dict[str, str]], body["messages"])
                 self.assertEqual(messages[0]["role"], "user")
                 self.assertRegex(messages[0]["content"], r"\[turn harness [0-9a-f]{8} ")
@@ -2318,6 +2320,7 @@ class TurnHarness(TestCase):
         self.assertIn("/v1/chat/completions", " ".join(command))
         self.assertEqual(body["model"], "served-engine")
         self.assertFalse(body["stream"])
+        self.assertEqual(body["priority"], EVAL_PRIORITY)
         self.assertEqual(
             body["messages"],
             [

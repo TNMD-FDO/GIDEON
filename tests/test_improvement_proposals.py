@@ -6,10 +6,12 @@ import contextlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import unittest
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn, cast, get_args
 from unittest.mock import Mock, patch
@@ -26,13 +28,14 @@ from test_improvement_upstream import watch_state_row
 from gideon import cli
 from gideon.evaluation import challenger, evalset, judgments, record
 from gideon.evaluation.command import git_argv
-from gideon.host import owui, report, secrets, stack
+from gideon.host import owui, report, secrets, site, stack
 from gideon.host.nogpu import BUILD_BOX_PATH, NO_GPU_PATH
 from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE, page_path
 from gideon.host.render.owui import GENERAL_MODEL_ID, LEGAL_PIPE_ID
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
 from gideon.improvement import (
+    candidatesfile,
     keptfeedback,
     omissionruns,
     owuifeedback,
@@ -156,6 +159,9 @@ class ReadOnlyHost:
             raise FileNotFoundError(key)
         return self.files[key]
 
+    def read_bytes(self, path: PathLike) -> bytes:
+        return self.read_text(path).encode("utf-8")
+
     def write_text(
         self,
         path: PathLike,
@@ -188,8 +194,17 @@ class ReadOnlyHost:
         self._refuse_write()
 
     def stat(self, path: PathLike) -> os.stat_result:
-        del path
-        raise FileNotFoundError
+        key = _key(path)
+        if key in self.files:
+            mode = stat.S_IFREG | 0o600
+        elif key in self.directories:
+            mode = stat.S_IFDIR | 0o755
+        else:
+            raise FileNotFoundError(key)
+        return os.stat_result((mode, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        return self.stat(path)
 
     def chmod(self, path: PathLike, mode: int) -> None:
         del path, mode
@@ -388,7 +403,17 @@ class ReportCase(unittest.TestCase):
             f"v{support_version}\tcommit\t{support_sha}\t\t\n"
         )
         registry = self._registry(host)
-        code, stdout, stderr = self._cli(host, ["proposals"])
+        question = "Which fictitious lighthouse guides the moonship?"
+        fixed_now = datetime(2040, 6, 12, 12, tzinfo=UTC).timestamp()
+        config = site.load_site_text(SITE_TEXT).config
+        assert config is not None
+        reviewed = candidatesfile.office_date(config.office.timezone, fixed_now)
+        host.files[_key(candidatesfile.CANDIDATES_PATH)] = candidatesfile.format_block(
+            "CSA-8", reviewed, question, "fictional-moonship",
+        )
+        host.files["/etc/gideon/site.yaml"] = SITE_TEXT
+        with patch.object(proposals.time, "time", return_value=fixed_now):
+            code, stdout, stderr = self._cli(host, ["proposals"])
 
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
@@ -402,6 +427,7 @@ class ReportCase(unittest.TestCase):
                 "judgments_gold_beyond_depth": (int(columns[-2]),),
             },
             "span-grounding": {"unsupported_claim_share": (support_share,)},
+            "candidates": {"accepted_waiting": (1,), "oldest_waiting_days": (0,)},
         }
         verdicts = tuple(
             triggers_section.evaluate_trigger(
@@ -425,6 +451,11 @@ class ReportCase(unittest.TestCase):
             for clause_verdict in verdict.clauses:
                 self.assertIn(clause_verdict.clause.figure, stdout)
             self.assertNotIn(verdict.trigger.says, stdout)
+        cut_verdict = next(verdict for verdict in verdicts if verdict.trigger.id == "eval-set-cut")
+        cut_row = triggers_section.render_row(cut_verdict)
+        self.assertIn(f"  {cut_row.name}: {cut_row.state} — {cut_row.detail}\n", stdout)
+        self.assertNotIn(question, stdout)
+        self.assertNotIn(question, stderr)
         self.assertEqual(
             stdout.count("\n  "),
             len(registry.watching),
@@ -753,6 +784,11 @@ triggers:
         self.assertIn("  newest: skipped — none set", rendered)
         self.assertIn(f"{LEGAL_PIPE_ID}: rated", rendered)
         trigger_lines = rendered.split("section feedback", 1)[0].splitlines()
+        self.assertTrue(any(
+            line.startswith("  eval-set-cut: not fired — any: accepted_waiting 0 ")
+            and "oldest_waiting_days 0 " in line
+            for line in trigger_lines
+        ))
         fired = sum(": fired —" in line for line in trigger_lines)
         self.assertTrue(rendered.rstrip().endswith(
             f"proposals: {fired} fired, {len(proposals.SECTIONS)} sections, 0 skipped"

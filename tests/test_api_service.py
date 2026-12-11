@@ -1,6 +1,7 @@
 """Contracts for the GIDEON API service boundary."""
 
 import asyncio
+import json
 import re
 import tempfile
 import unittest
@@ -12,9 +13,12 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 from starlette.applications import Starlette
 
+from gideon import guardrail
 from gideon.api import __main__ as api_main
 from gideon.api.app import create_app
+from gideon.api.priority import EVAL_PRIORITY
 from gideon.api.settings import RecordCoordinates, Settings, load_settings
+from gideon.api.upstream import UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS, EngineClient
 from gideon.turn import measures, objects
 from gideon.turn.endpoint import TurnEndpoint
 from gideon.turn.scope import CourtFileError
@@ -279,6 +283,70 @@ class ApiService(unittest.TestCase):
 
         self.assertEqual(response.status_code, 401)
         self.assertEqual(calls, [])
+
+    def test_engine_completion_sets_priority_by_bound_source(self) -> None:
+        calls: list[httpx.Request] = []
+
+        def engine(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(200, json={})
+
+        body = b'{"model":"fictitious-model","priority":"fictitious override"}'
+        content_type = "application/json"
+
+        async def run() -> None:
+            client = EngineClient(self.settings(), transport=httpx.MockTransport(engine))
+            try:
+                for caller in (
+                    client.with_source(guardrail.EVAL_SOURCE),
+                    client.with_source(guardrail.USER_SOURCE),
+                    client,
+                ):
+                    response = await caller.completion(body, content_type)
+                    assert response is not None
+                    await response.aclose()
+            finally:
+                await client.aclose()
+
+        asyncio.run(run())
+
+        self.assertEqual(len(calls), 3)
+        for request in calls:
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.url, httpx.URL(f"{ENGINE_URL}/chat/completions"))
+            self.assertEqual(request.headers["authorization"], f"Bearer {ENGINE_KEY}")
+            self.assertEqual(request.headers["content-type"], content_type)
+            self.assertEqual(request.extensions["timeout"]["read"], UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS)
+        self.assertEqual(json.loads(calls[0].content), {
+            "model": "fictitious-model", "priority": EVAL_PRIORITY,
+        })
+        self.assertEqual(calls[1].content, b'{"model":"fictitious-model"}')
+        self.assertEqual(calls[2].content, calls[1].content)
+
+    def test_bound_engine_client_shares_pool_and_only_owner_closes_it(self) -> None:
+        def engine(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.url, httpx.URL(f"{ENGINE_URL}/models"))
+            self.assertEqual(request.content, b"")
+            return httpx.Response(200, json={"data": []})
+
+        async def run() -> None:
+            transport = httpx.MockTransport(engine)
+            with patch.object(transport, "aclose", wraps=transport.aclose) as close_transport:
+                client = EngineClient(self.settings(), transport=transport)
+                try:
+                    bound = client.with_source(guardrail.EVAL_SOURCE)
+                    self.assertIs(bound._client, client._client)
+                    await bound.aclose()
+                    close_transport.assert_not_awaited()
+                    listing = await bound.list_models()
+                    assert listing is not None
+                    self.assertEqual(listing.status_code, 200)
+                finally:
+                    await client.aclose()
+                close_transport.assert_awaited_once_with()
+
+        asyncio.run(run())
 
     def test_models_lists_general_and_passes_engine_error_through(self) -> None:
         replies = iter(

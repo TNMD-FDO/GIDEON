@@ -75,7 +75,8 @@ class CompletionRelay:
     Model admission and then text admission precede the search-query task
     call's row, instruction, and judging. The judged state reads the instructed
     body before its model is addressed to the engine, keeping the trip's branch
-    on General's id while both see the same messages.
+    on General's id while both see the same messages. After addressing, the
+    engine client sets the request's priority from the caller's identity.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -111,7 +112,8 @@ class CompletionRelay:
             instructed = instruct_completion_body(body, self._settings.instruction)
             state = judged.stream_state_from_body(instructed, source, chat_id)
             addressed = address_completion_body(instructed, self._settings.engine_model)
-            upstream = await request.app.state.engine.completion(addressed, content_type)
+            engine = request.app.state.engine.with_source(source)
+            upstream = await engine.completion(addressed, content_type)
             if upstream is None:
                 await JSONResponse(UPSTREAM_ERROR, status_code=502)(scope, receive, send)
                 return

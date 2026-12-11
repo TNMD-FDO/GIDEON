@@ -145,6 +145,10 @@ only confirmed passages, and an attorney then reviews the answer for sign-off.
 The case can count in an evaluation once its answer is signed and the case is
 included in the evaluation's list of cases.
 
+`gideon proposals` says when the next version's cut is due. Its `eval-set-cut` row fires when 30 reviewed candidates wait or the oldest has waited 90 days, both starting values. A row that fires proposes the cut; the developer decides it.
+
+When the intake appends to the checkout's own set, it rewrites the first line of each block it took from `# reviewed <role-id> <date>` to `# taken <eval-vN> <role-id> <date>`, keeping the rest of the line. A taken block no longer counts as waiting and later runs pass over it; the review keeps reading its block id. The intake holds the review lock from its read to its last write, so it cannot run beside a review sitting: if one is open, wait for it to end.
+
 ## 8. Deleting old packets
 
 A packet is the one file on the box that holds users' text outside the frontend's database, so delete each month's directory once its candidates are written and the guardrail review has read its reports (`guardrail.md` §3):

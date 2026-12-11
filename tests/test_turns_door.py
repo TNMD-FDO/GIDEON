@@ -1376,6 +1376,29 @@ class DoorBody(unittest.TestCase):
                     headers[API_CHAT_HEADER] = chat_id
                 self.assertEqual(host.exec_inputs[-1], json.dumps({"headers": headers, "body": body}))
 
+    def test_request_replaces_eval_headers_and_preserves_chat_attribution(self) -> None:
+        host = FakeHost()
+        identity = {
+            API_USER_NAME_HEADER: "fictitious-reader",
+            API_USER_EMAIL_HEADER: "reader@example.invalid",
+            API_USER_ROLE_HEADER: "user",
+        }
+        chat_id = "fictitious-chat-123"
+        body = door.completion_body(model=GENERAL_MODEL_ID, prompt="Fictitious question.", instruction=None, stream=False)
+        for replacement in (identity, {}):
+            with self.subTest(replacement=replacement):
+                supplied = dict(replacement)
+                reply = door.request(
+                    host, RENDERED_COMPOSE.parent, url="http://fixture.invalid/completions",
+                    body=body, max_time=1.0, chat_id=chat_id, forwarded_headers=supplied,
+                )
+
+                self.assertIsNone(reply.problem)
+                self.assertEqual(supplied, replacement)
+                self.assertEqual(json.loads(host.exec_inputs[-1]), {
+                    "headers": {**replacement, API_CHAT_HEADER: chat_id}, "body": body,
+                })
+
     def test_instruction_rides_as_the_system_message_and_one_flag_drops_it(self) -> None:
         instructed = door.completion_body(
             model=GENERAL_MODEL_ID,

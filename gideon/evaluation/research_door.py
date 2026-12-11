@@ -84,6 +84,14 @@ class Passage:
 
 
 @dataclass(frozen=True, slots=True)
+class PlacedCitation:
+    """A passage number and its rendered citation from a terminal span."""
+
+    passage: int
+    text: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class SentenceSpan:
     """A terminal answer span with absent or unreadable fields held as None."""
 
@@ -92,6 +100,7 @@ class SentenceSpan:
     kind: events.SentenceKind | None
     shown: events.SentenceShown | None
     passages: tuple[int, ...] | None
+    citations: tuple[PlacedCitation, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,11 +375,16 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
 def _read_sentence_span(span: Mapping[str, object]) -> SentenceSpan:
     # Inline composition has already checked offsets and any supplied citations.
     kind, shown, citations = span.get("kind"), span.get("shown"), span.get("citations")
+    placed = (
+        tuple(PlacedCitation(citation["passage"], citation["text"]) for citation in citations)
+        if isinstance(citations, list) else None
+    )
     return SentenceSpan(
         start=cast(int, span["start"]), end=cast(int, span["end"]),
         kind=cast(events.SentenceKind, kind) if kind in _SENTENCE_KINDS else None,
         shown=cast(events.SentenceShown, shown) if shown in _SENTENCE_SHOWN else None,
-        passages=tuple(citation["passage"] for citation in citations) if isinstance(citations, list) else None,
+        passages=tuple(citation.passage for citation in placed) if placed is not None else None,
+        citations=placed,
     )
 
 

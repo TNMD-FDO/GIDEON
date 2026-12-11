@@ -345,12 +345,13 @@ def request(
     keep_failure_detail: bool = False,
     named_events: bool = False,
     chat_id: str | None = None,
+    forwarded_headers: Mapping[str, str] | None = None,
 ) -> DoorReply:
-    """Send one keyed API request with optional chat attribution."""
+    """Send a keyed request with optional chat attribution and an eval identity by default."""
 
     try:
         source = _client_source()
-        headers = identity_headers()
+        headers = identity_headers() if forwarded_headers is None else dict(forwarded_headers)
         if chat_id is not None:
             headers[API_CHAT_HEADER] = chat_id
         request_text = json.dumps({"headers": headers, "body": body})

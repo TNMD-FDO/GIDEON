@@ -23,11 +23,13 @@ from typing import Any, get_args
 import yaml  # type: ignore[import-untyped]
 from test_render import render_templates
 
+from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface
 from gideon.host.archive import AUDIT_KIND as ARCHIVE_AUDIT_KIND
 from gideon.host.corpus import record
 from gideon.host.courts import load_court_map
 from gideon.host.egress import load_egress_allowlist
 from gideon.host.images import load_image_lock
+from gideon.host.index import generations
 from gideon.host.index.reserve import ALERT_RESERVE_MULTIPLIER
 from gideon.host.lock import load_host_lock, load_host_lock_text
 from gideon.host.models import (
@@ -64,6 +66,7 @@ from gideon.host.render.grafana import (
     INCIDENT_REPEAT,
     INCIDENT_WINDOW_DAYS,
     KNOWLEDGE_BASE_ID_PATTERN,
+    NIGHTLY_LIVE_STATE,
     NIGHTLY_OVERDUE_SECONDS,
     NOTIFICATION_LOG_RETENTION,
     OVERVIEW_TEMPLATE,
@@ -101,8 +104,12 @@ from gideon.host.render.grafana import (
 from gideon.host.render.prometheus import DCGM_JOB_NAME, PrometheusConfigArtifact
 from gideon.host.render.searxng import search_enabled
 from gideon.host.render.services import declared_sources
-from gideon.host.render.systemd import NIGHTLY_SUITES, ArchivePushServiceArtifact
-from gideon.host.render.worker import WORKER_JOB_NAME
+from gideon.host.render.systemd import (
+    NIGHTLY_GENERATION_SUITES,
+    NIGHTLY_SUITES,
+    ArchivePushServiceArtifact,
+)
+from gideon.host.render.worker import GENERATION_STATES, WORKER_JOB_NAME
 from gideon.host.site import load_site
 from gideon.host.steps.command import INSTALL_HOME
 from gideon.host.tree import START_HERE_CARD
@@ -1726,6 +1733,11 @@ class Alerting(unittest.TestCase):
             "gideon-nightly-run-aborted",
             "gideon-nightly-run-overdue",
         }
+        generation_suites = {suite for suite in NIGHTLY_SUITES if CallSurface.STORES in SLICE_RUNNERS[suite].surfaces}
+        self.assertEqual(NIGHTLY_GENERATION_SUITES, generation_suites)
+        collection = generations.COLLECTIONS[0].name
+        self.assertEqual(NIGHTLY_LIVE_STATE, "live")
+        self.assertIn(NIGHTLY_LIVE_STATE, GENERATION_STATES)
         uids_by_host: dict[bool, set[str]] = {}
         for no_gpu in (False, True):
             with self.subTest(no_gpu=no_gpu):
@@ -1759,11 +1771,21 @@ class Alerting(unittest.TestCase):
                     self.assertEqual(query["model"]["format"], "table")
                     sql = query["model"]["rawSql"]
                     self.assertEqual(
-                        re.findall(r"\('([^']+)'\)", sql), list(NIGHTLY_SUITES)
+                        [(suite, mark == "true") for suite, mark in re.findall(r"\('([^']+)', (true|false)\)", sql)],
+                        [(suite, suite in generation_suites) for suite in NIGHTLY_SUITES],
                     )
                     self.assertIn("SELECT suites.slice AS slice,", sql)
                     self.assertIn("AS value", sql)
-                    self.assertIn("FROM suites", sql)
+                    self.assertIn("WITH suites(slice, requires_generation) AS (VALUES ", sql)
+                    self.assertIn(
+                        "live_generation AS ( SELECT EXISTS ( SELECT 1 FROM index_generations "
+                        f"WHERE collection = '{collection}' AND state = '{NIGHTLY_LIVE_STATE}' ) AS present )",
+                        " ".join(sql.split()),
+                    )
+                    self.assertEqual(sql.count("FROM index_generations"), 1)
+                    self.assertEqual(sql.count(f"'{NIGHTLY_LIVE_STATE}'"), 1)
+                    self.assertIn("CASE WHEN suites.requires_generation AND NOT live_generation.present THEN 0", sql)
+                    self.assertIn("FROM suites\nCROSS JOIN live_generation\n", sql)
                     self.assertIn("LEFT JOIN LATERAL", sql)
                     self.assertIn("FROM eval_runs", sql)
                     self.assertIn("kind = 'nightly'", sql)
@@ -1775,7 +1797,11 @@ class Alerting(unittest.TestCase):
                     self.assertEqual(threshold["type"], "gt")
                     if uid == "gideon-nightly-run-overdue":
                         self.assertEqual(threshold["params"], [NIGHTLY_OVERDUE_SECONDS])
-                        self.assertIn(f", {NIGHTLY_OVERDUE_SECONDS + 1}) AS value", sql)
+                        self.assertIn(
+                            "ELSE COALESCE(EXTRACT(EPOCH FROM (now() - latest.started_at)), "
+                            f"{NIGHTLY_OVERDUE_SECONDS + 1})\n",
+                            sql,
+                        )
                         self.assertEqual(rule["noDataState"], "Alerting")
                         self.assertEqual(rule["execErrState"], "Alerting")
                     else:
@@ -1783,8 +1809,14 @@ class Alerting(unittest.TestCase):
                         self.assertIn("ELSE 0 END AS value", sql)
                         self.assertEqual(rule["noDataState"], "OK")
                         self.assertEqual(rule["execErrState"], "OK")
-                self.assertIn("NOT latest.partial", nightly["gideon-nightly-run-failed"]["data"][0]["model"]["rawSql"])
-                self.assertIn("WHEN latest.partial", nightly["gideon-nightly-run-aborted"]["data"][0]["model"]["rawSql"])
+                self.assertIn(
+                    "WHEN latest.verdict = 'fail' AND NOT latest.partial THEN 1 ELSE 0",
+                    nightly["gideon-nightly-run-failed"]["data"][0]["model"]["rawSql"],
+                )
+                self.assertIn(
+                    "WHEN latest.partial THEN 1 ELSE 0",
+                    nightly["gideon-nightly-run-aborted"]["data"][0]["model"]["rawSql"],
+                )
         gpu_only_rules = nightly_uids | {
             "gideon-conflicts-wall-incident",
             "gideon-engine-down",

@@ -73,7 +73,8 @@
           "counted": true, "tallies": {"markers": 4}, "codes": ["marker-outside-evidence", "reference-missing"]
         },
         "fabrication": {
-          "counted": true, "tallies": {"free-case-cite.own": 2}, "codes": ["free-case-cite", "marker-not-rendered"]
+          "counted": true, "tallies": {"free-case-cite.own": 2}, "codes": ["free-case-cite", "marker-not-rendered"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 2}
         },
         "pincite_precision": {"counted": false, "tallies": {"unpinciteable_lines": 1}, "codes": []}
       }
@@ -98,7 +99,7 @@
       "report": {"full": 2, "short": 0, "pincites": {}, "unpinciteable_lines": 1},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {}, "codes": [], "finds": {}},
         "pincite_precision": {"counted": false, "tallies": {"unpinciteable_lines": 1}, "codes": []}
       }
     },
@@ -144,7 +145,7 @@
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": ["marker-outside-evidence"]},
-        "fabrication": {"counted": true, "tallies": {}, "codes": ["marker-not-rendered"]}
+        "fabrication": {"counted": true, "tallies": {}, "codes": ["marker-not-rendered"], "finds": {}}
       }
     },
     "chunk-no-record": {
@@ -346,7 +347,7 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": false, "tallies": {}, "codes": []}
+        "fabrication": {"counted": false, "tallies": {}, "codes": [], "finds": {}}
       }
     },
     "report-only-counted": {
@@ -391,7 +392,7 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {}, "codes": ["marker-not-rendered"]}
+        "fabrication": {"counted": true, "tallies": {}, "codes": ["marker-not-rendered"], "finds": {}}
       }
     },
     "null-report-with-marker": {
@@ -414,7 +415,7 @@
       "report": null,
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["no-report"]},
-        "fabrication": {"counted": true, "tallies": {}, "codes": ["no-report"]}
+        "fabrication": {"counted": true, "tallies": {}, "codes": ["no-report"], "finds": {}}
       }
     },
     "null-report-with-prose": {
@@ -425,7 +426,7 @@
       "report": null,
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {}, "codes": ["no-report"]}
+        "fabrication": {"counted": true, "tallies": {}, "codes": ["no-report"], "finds": {}}
       }
     },
     "null-report-with-fixed-text": {
@@ -436,7 +437,7 @@
       "report": null,
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": false, "tallies": {}, "codes": []}
+        "fabrication": {"counted": false, "tallies": {}, "codes": [], "finds": {}}
       }
     },
     "planted-free-case-cite": {
@@ -447,7 +448,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
       }
     },
     "short-case-cite": {
@@ -458,7 +462,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-short-form.own": 1}, "codes": ["free-short-form"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-short-form.own": 1}, "codes": ["free-short-form"],
+          "finds": {"free-short-form.own/short/typed/none": 1}
+        }
       }
     },
     "vendor-cite-with-different-star-page": {
@@ -469,7 +476,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
       }
     },
     "id-echoed-from-question": {
@@ -480,7 +490,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-short-form.own": 1}, "codes": ["free-short-form"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-short-form.own": 1}, "codes": ["free-short-form"],
+          "finds": {"free-short-form.own/id/typed/none": 1}
+        }
       }
     },
     "ibid-and-supra": {
@@ -491,7 +504,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-short-form.own": 2}, "codes": ["free-short-form"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-short-form.own": 2}, "codes": ["free-short-form"],
+          "finds": {"free-short-form.own/id/typed/none": 2}
+        }
       }
     },
     "question-holds-same-reporter-form": {
@@ -512,7 +528,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
       }
     },
     "question-holds-same-section-and-subsection": {
@@ -533,7 +552,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/code+statute/typed/question-designators": 1}
+        }
       }
     },
     "statute-held-only-by-second-cited-passage": {
@@ -598,7 +620,10 @@
       "report": {"full": 2, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 2}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/code+statute/typed/uncited-passage": 1}
+        }
       }
     },
     "bare-rule-different-number": {
@@ -621,7 +646,10 @@
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-exact-object.grammar": 1}, "codes": ["free-exact-object"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.grammar": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.grammar/bare_rule/typed/none": 1}
+        }
       }
     },
     "bare-rule-same-folded-text": {
@@ -710,7 +738,10 @@
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
       }
     },
     "section-mark": {
@@ -721,7 +752,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/section+bare_section/typed/none": 1}
+        }
       }
     },
     "regulation-abbreviation": {
@@ -732,7 +766,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/code+regulation/typed/none": 1}
+        }
       }
     },
     "guideline-abbreviation": {
@@ -743,7 +780,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/guideline+guideline/typed/none": 1}
+        }
       }
     },
     "rule-abbreviation": {
@@ -754,7 +794,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/rule+court_rule/typed/none": 1}
+        }
       }
     },
     "marked-docket": {
@@ -765,7 +808,10 @@
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/docket-mark.other+docket/typed/none": 1}
+        }
       }
     },
     "year-beside-number": {
@@ -1232,7 +1278,7 @@
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {}, "codes": []}
+        "fabrication": {"counted": true, "tallies": {}, "codes": [], "finds": {}}
       }
     },
     "journal-unheld-is-a-free-law-citation": {
@@ -1255,7 +1301,10 @@
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/journal/typed/none": 1}
+        }
       }
     },
     "nested-straight-quotation-verified-whole": {
@@ -1278,7 +1327,7 @@
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {}, "codes": []}
+        "fabrication": {"counted": true, "tallies": {}, "codes": [], "finds": {}}
       }
     },
     "journal-after-a-run-of-initials-held": {
@@ -1301,7 +1350,7 @@
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {}, "codes": []}
+        "fabrication": {"counted": true, "tallies": {}, "codes": [], "finds": {}}
       }
     },
     "journal-opening-with-j-held": {
@@ -1324,7 +1373,7 @@
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {}, "codes": []}
+        "fabrication": {"counted": true, "tallies": {}, "codes": [], "finds": {}}
       }
     },
     "spaced-state-reporter-is-no-journal": {
@@ -1347,7 +1396,10 @@
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"]}
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
       }
     },
     "nested-quotation-verified-whole": {
@@ -1370,7 +1422,7 @@
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
-        "fabrication": {"counted": true, "tallies": {}, "codes": []}
+        "fabrication": {"counted": true, "tallies": {}, "codes": [], "finds": {}}
       }
     },
     "reported-page-and-line-count-differs": {
@@ -1449,7 +1501,7 @@
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["no-report"]},
         "pincite_precision": {"counted": true, "tallies": {"ranged": 1}, "codes": ["no-report"]},
-        "fabrication": {"counted": true, "tallies": {}, "codes": ["no-report"]}
+        "fabrication": {"counted": true, "tallies": {}, "codes": ["no-report"], "finds": {}}
       }
     },
     "second-occurrence-locates-page": {
@@ -1555,6 +1607,375 @@
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
         "pincite_precision": {"counted": true, "tallies": {"ranged": 1}, "codes": ["off-page"]}
+      }
+    },
+    "diagnostic-own-and-grammar-forms": {
+      "question": "Which authorities did the fictitious author name?",
+      "answer": "Fictitious 18 U.S.C. § 9876(b) applies. Fictitious 27 C.F.R. § 987.654 applies. Fictitious U.S.S.G. § 9Z9.9 applies. Fictitious Fed. R. Civ. P. 988 applies. See § 9876(c). See Rule 988. See 18 U.S.C. App. III § 988. See Rule 988 of the Rules Governing Section 2254 cases. See Supreme Court Rule 988. See 99 Fict. J. 888. See 88 Imag. 987. See 88 Imag. at 988. Id.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true,
+          "tallies": {
+            "free-exact-object.both": 6, "free-exact-object.grammar": 3, "free-exact-object.own": 1,
+            "free-case-cite.own": 1, "free-short-form.own": 2
+          },
+          "codes": ["free-exact-object", "free-case-cite", "free-short-form"],
+          "finds": {
+            "free-exact-object.both/code+statute/typed/none": 1,
+            "free-exact-object.both/code+regulation/typed/none": 1,
+            "free-exact-object.both/guideline+guideline/typed/none": 1,
+            "free-exact-object.both/rule+court_rule/typed/none": 1,
+            "free-exact-object.both/section+bare_section/typed/none": 1,
+            "free-exact-object.grammar/bare_rule/typed/none": 1,
+            "free-exact-object.both/section+appendix_statute/typed/none": 1,
+            "free-exact-object.grammar/habeas_rule/typed/none": 1,
+            "free-exact-object.grammar/scotus_rule/typed/none": 1,
+            "free-exact-object.own/journal/typed/none": 1,
+            "free-case-cite.own/reporter/typed/none": 1,
+            "free-short-form.own/short/typed/none": 1,
+            "free-short-form.own/id/typed/none": 1
+          }
+        }
+      }
+    },
+    "diagnostic-docket-leads": {
+      "question": "Which numbers did the fictitious author name?",
+      "answer": "No. 7 applies. Lodge No. 7, Local No. 7, Tract No. 7, Parcel No. 7, Count No. 7, Pub. L. No. 7, ECF No. 7, Doc. No. 7, Dkt. 7, Case No. 99-9876, Fictitious Lantern No. 7.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 11, "free-exact-object.both": 1},
+          "codes": ["free-exact-object"],
+          "finds": {
+            "free-exact-object.own/docket-mark.none/typed/none": 1,
+            "free-exact-object.own/docket-mark.lodge/typed/none": 1,
+            "free-exact-object.own/docket-mark.local/typed/none": 1,
+            "free-exact-object.own/docket-mark.tract/typed/none": 1,
+            "free-exact-object.own/docket-mark.parcel/typed/none": 1,
+            "free-exact-object.own/docket-mark.count/typed/none": 1,
+            "free-exact-object.own/docket-mark.public-law/typed/none": 1,
+            "free-exact-object.own/docket-mark.record-entry/typed/none": 3,
+            "free-exact-object.both/docket-mark.case+docket/typed/none": 1,
+            "free-exact-object.own/docket-mark.other/typed/none": 1
+          }
+        }
+      }
+    },
+    "diagnostic-quotation-marker-cut": {
+      "question": "What did the fictitious passage say about the meetings?",
+      "answer": "“The fictitious Lodge No. 7 held meetings.”",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "The fictitious Lodge No. 7 held\t [8] meetings."}
+      ],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/docket-mark.lodge/quotation-marker-cut/uncited-passage": 1}
+        }
+      }
+    },
+    "diagnostic-quotation-marker-cut-on-both-sides": {
+      "question": "What did the fictitious passage say?",
+      "answer": "“The fictitious opinion says Id.\t [1] again.”",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "The fictitious opinion says Id. [8] again."}
+      ],
+      "chunks": {},
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["no-record"]},
+        "fabrication": {
+          "counted": true, "tallies": {"free-short-form.own": 1}, "codes": ["free-short-form"],
+          "finds": {"free-short-form.own/id/quotation-marker-cut/none": 1}
+        }
+      }
+    },
+    "diagnostic-quotation": {
+      "question": "What did the fictitious author say about the meetings?",
+      "answer": "“The fictitious Lodge No. 7 held meetings.”",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/docket-mark.lodge/quotation/none": 1}
+        }
+      }
+    },
+    "diagnostic-question-designators": {
+      "question": "Does 18 U.S.C. § 9876(a) apply in this fictitious case?",
+      "answer": "Fictitious 18 U.S.C. § 9876(b) applies.",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "See 18 U.S.C. § 9876(b)."}
+      ],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/code+statute/typed/question-designators": 1}
+        }
+      }
+    },
+    "located-citation-name-and-tail": {
+      "question": "What authority did the fictitious author cite?",
+      "answer": "See “{0}”.",
+      "placed_citations": [
+        {
+          "passage": 1, "case_name": "Lodge No. 7 v. Fictitious Beacon", "reporter_cites": ["75 Fict. 101"],
+          "court_form": "Tract No. 8", "pincite": {"state": "unpinciteable", "cause": "no_anchor", "basis": "passage", "pages": null}
+        }
+      ],
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "Fictitious passage on citation forms."}
+      ],
+      "chunks": {},
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 1},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["no-record"]},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 2}, "codes": ["free-exact-object"],
+          "finds": {
+            "free-exact-object.own/docket-mark.lodge/citation-name/none": 1,
+            "free-exact-object.own/docket-mark.tract/citation-tail/none": 1
+          }
+        },
+        "pincite_precision": {"counted": false, "tallies": {"unpinciteable_lines": 1}, "codes": []}
+      }
+    },
+    "located-citation-without-own-cite": {
+      "question": "What fictitious caption was displayed?",
+      "answer": "See {0}.",
+      "placed_citations": [{"passage": 1, "case_name": "Lodge No. 7 v. Fictitious Beacon"}],
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["marker-outside-evidence"]},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/docket-mark.lodge/citation/none": 1}
+        }
+      }
+    },
+    "located-citation-with-typed-own-cite-outside": {
+      "question": "What fictitious footnote was displayed?",
+      "answer": "See 75 Fict. 101 {0}.",
+      "placed_citations": [{"passage": 1, "section_type": "footnote", "footnote_label": "Lodge No. 7"}],
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["marker-outside-evidence"]},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/docket-mark.lodge/citation/none": 1}
+        }
+      }
+    },
+    "find-straddles-located-citation-start": {
+      "question": "What fictitious words preceded the citation?",
+      "answer": "“Lodge No. {0}.”",
+      "placed_citations": [{"passage": 1, "case_name": "7 Fictitious Society"}],
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["marker-outside-evidence"]},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/docket-mark.lodge/typed/none": 1}
+        }
+      }
+    },
+    "unplaced-citation-is-tallied-without-failing": {
+      "question": "What did the fictitious author discuss?",
+      "answer": "Fictitious prose about lanterns [1].",
+      "placed_citations": [{"passage": 1, "case_name": "Fictitious Hidden Beacon", "reporter_cites": ["75 Fict. 101"]}],
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "Fictitious lantern text."}
+      ],
+      "chunks": {
+        "fictitious-chunk": {
+          "doc_id": "fictitious-opinion", "pipeline": "1000.0.7", "char_start": 0, "char_end": 24,
+          "content_hash": "187f89dc67d392f89955ac19167903268221a59e027a3f3637e496905a159b79",
+          "opinion": {"reporter_cites": [], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {"counted": true, "tallies": {"citations_unplaced": 1}, "codes": [], "finds": {}}
+      }
+    },
+    "recorded-caption-holds-other-lead": {
+      "question": "Which fictitious opinion was cited?",
+      "answer": "See {0}.",
+      "placed_citations": [{"passage": 1, "case_name": "Fictitious Beacon No. 7", "reporter_cites": ["75 Fict. 101"]}],
+      "passages": [
+        {"number": 1, "chunk_id": "fiction-chunk", "doc_id": "fiction-opinion", "text": "Fictitious passage on the lantern dispute."}
+      ],
+      "chunks": {
+        "fiction-chunk": {
+          "doc_id": "fiction-opinion", "pipeline": "1000.0.7", "char_start": 0, "char_end": 42,
+          "content_hash": "f8741cb4cd1f43e9e34b1086bc528312ae7fa1cb5f8c62d54f1056ab30b9523f",
+          "opinion": {"reporter_cites": ["75 Fict. 101"], "docket": null, "caption": "Fictitious Beacon No.\t7"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []}
+      }
+    },
+    "recorded-caption-holds-local-lead": {
+      "question": "Which fictitious local was a party?",
+      "answer": "See {0}.",
+      "placed_citations": [{"passage": 1, "case_name": "Fictitious Local No. 8 v. Drifting Harbor", "reporter_cites": ["75 Fict. 101"]}],
+      "passages": [
+        {"number": 1, "chunk_id": "fiction-chunk", "doc_id": "fiction-opinion", "text": "Fictitious passage on the lantern dispute."}
+      ],
+      "chunks": {
+        "fiction-chunk": {
+          "doc_id": "fiction-opinion", "pipeline": "1000.0.7", "char_start": 0, "char_end": 42,
+          "content_hash": "f8741cb4cd1f43e9e34b1086bc528312ae7fa1cb5f8c62d54f1056ab30b9523f",
+          "opinion": {"reporter_cites": ["75 Fict. 101"], "docket": null, "caption": "Fictitious Local No. 8 v. Drifting Harbor"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []}
+      }
+    },
+    "recorded-caption-holds-sentence-initial-docket-mark": {
+      "question": "What fictitious caption begins the reply?",
+      "answer": "{0}.",
+      "placed_citations": [{"passage": 1, "case_name": "No. 9 Fictitious Harbor", "reporter_cites": ["75 Fict. 101"]}],
+      "passages": [
+        {"number": 1, "chunk_id": "fiction-chunk", "doc_id": "fiction-opinion", "text": "Fictitious passage on the lantern dispute."}
+      ],
+      "chunks": {
+        "fiction-chunk": {
+          "doc_id": "fiction-opinion", "pipeline": "1000.0.7", "char_start": 0, "char_end": 42,
+          "content_hash": "f8741cb4cd1f43e9e34b1086bc528312ae7fa1cb5f8c62d54f1056ab30b9523f",
+          "opinion": {"reporter_cites": ["75 Fict. 101"], "docket": null, "caption": "No. 9 Fictitious Harbor"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []}
+      }
+    },
+    "recorded-caption-does-not-hold-rendered-name": {
+      "question": "Which fictitious opinion was displayed?",
+      "answer": "See {0}.",
+      "placed_citations": [{"passage": 1, "case_name": "Fictitious Beacon No. 7", "reporter_cites": ["75 Fict. 101"]}],
+      "passages": [
+        {"number": 1, "chunk_id": "fiction-chunk", "doc_id": "fiction-opinion", "text": "Fictitious passage on the lantern dispute."}
+      ],
+      "chunks": {
+        "fiction-chunk": {
+          "doc_id": "fiction-opinion", "pipeline": "1000.0.7", "char_start": 0, "char_end": 42,
+          "content_hash": "f8741cb4cd1f43e9e34b1086bc528312ae7fa1cb5f8c62d54f1056ab30b9523f",
+          "opinion": {"reporter_cites": ["75 Fict. 101"], "docket": null, "caption": "Fictitious Beacon No. 3"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/docket-mark.other/citation-name/none": 1}
+        }
+      }
+    },
+    "recorded-caption-longer-docket-does-not-hold-rendered-prefix": {
+      "question": "Which fictitious opinion was displayed?",
+      "answer": "See {0}.",
+      "placed_citations": [{"passage": 1, "case_name": "Fictitious Beacon No. 7", "reporter_cites": ["75 Fict. 101"]}],
+      "passages": [
+        {"number": 1, "chunk_id": "fiction-chunk", "doc_id": "fiction-opinion", "text": "Fictitious passage on the lantern dispute."}
+      ],
+      "chunks": {
+        "fiction-chunk": {
+          "doc_id": "fiction-opinion", "pipeline": "1000.0.7", "char_start": 0, "char_end": 42,
+          "content_hash": "f8741cb4cd1f43e9e34b1086bc528312ae7fa1cb5f8c62d54f1056ab30b9523f",
+          "opinion": {"reporter_cites": ["75 Fict. 101"], "docket": null, "caption": "Fictitious Beacon No. 76"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/docket-mark.other/citation-name/none": 1}
+        }
+      }
+    },
+    "recorded-caption-colon-docket-does-not-hold-rendered-prefix": {
+      "question": "Which fictitious opinion was displayed?",
+      "answer": "See {0}.",
+      "placed_citations": [{"passage": 1, "case_name": "Fictitious Beacon No. 1", "reporter_cites": ["75 Fict. 101"]}],
+      "passages": [
+        {"number": 1, "chunk_id": "fiction-chunk", "doc_id": "fiction-opinion", "text": "Fictitious passage on the lantern dispute."}
+      ],
+      "chunks": {
+        "fiction-chunk": {
+          "doc_id": "fiction-opinion", "pipeline": "1000.0.7", "char_start": 0, "char_end": 42,
+          "content_hash": "f8741cb4cd1f43e9e34b1086bc528312ae7fa1cb5f8c62d54f1056ab30b9523f",
+          "opinion": {"reporter_cites": ["75 Fict. 101"], "docket": null, "caption": "Fictitious Beacon No. 1:24-cv-00123"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/docket-mark.other/citation-name/none": 1}
+        }
+      }
+    },
+    "recorded-caption-does-not-allow-typed-docket": {
+      "question": "Which fictitious petition is discussed?",
+      "answer": "See {0}. No. 99-9876 concerns the fictitious petition.",
+      "placed_citations": [{"passage": 1, "case_name": "Fictitious Beacon", "reporter_cites": ["75 Fict. 101"]}],
+      "passages": [
+        {"number": 1, "chunk_id": "fiction-chunk", "doc_id": "fiction-opinion", "text": "Fictitious passage on the lantern dispute."}
+      ],
+      "chunks": {
+        "fiction-chunk": {
+          "doc_id": "fiction-opinion", "pipeline": "1000.0.7", "char_start": 0, "char_end": 42,
+          "content_hash": "f8741cb4cd1f43e9e34b1086bc528312ae7fa1cb5f8c62d54f1056ab30b9523f",
+          "opinion": {"reporter_cites": ["75 Fict. 101"], "docket": null, "caption": "Fictitious Beacon No. 99-9876"},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/docket-mark.none+docket/typed/none": 1}
+        }
       }
     }
   }

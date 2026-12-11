@@ -141,6 +141,8 @@ class RunContext:
     deadline it raises ``window.WindowOverrun``, so no turn starts after the
     window's end. The command also calls it around every runner call, which
     bounds a runner that never calls it; the default is a no-op.
+    ``width`` is the number of cases a wide runner may work at once, set by
+    the command. The default is one.
     ``unsigned`` opts in to unsigned cases and ``tuning`` selects tuning cases.
     Runners that read neither flag are unchanged. ``message_id_factory`` mints
     a message id per call, a random UUID as text by default.
@@ -159,6 +161,7 @@ class RunContext:
     support_prompt_id: str | None = field(default=None, kw_only=True)
     turns: TurnAccess | None = None
     checkpoint: Callable[[], None] = no_checkpoint
+    width: int = field(default=1, kw_only=True)
     checkout: PathLike | None = None
     image: ImageAccess | None = None
     generation: GenerationAccess | None = None

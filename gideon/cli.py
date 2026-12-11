@@ -493,6 +493,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="frozen slice to run; repeat with --kind nightly for the night's suites in order",
     )
     eval_run.add_argument(
+        "--width",
+        type=int,
+        metavar="N",
+        help="how many of a slice's cases run at once",
+    )
+    eval_run.add_argument(
         "--set",
         metavar="DIR",
         help="eval set version directory",

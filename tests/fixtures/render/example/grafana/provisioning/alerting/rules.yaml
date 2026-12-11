@@ -311,10 +311,18 @@ groups:
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice) AS (VALUES ('general-smoke'), ('guardrails'))
+                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
+                live_generation AS (
+                    SELECT EXISTS (
+                        SELECT 1 FROM index_generations
+                        WHERE collection = 'caselaw' AND state = 'live'
+                    ) AS present
+                )
                 SELECT suites.slice AS slice,
-                       CASE WHEN latest.verdict = 'fail' AND NOT latest.partial THEN 1 ELSE 0 END AS value
+                       CASE WHEN suites.requires_generation AND NOT live_generation.present THEN 0
+                            WHEN latest.verdict = 'fail' AND NOT latest.partial THEN 1 ELSE 0 END AS value
                 FROM suites
+                CROSS JOIN live_generation
                 LEFT JOIN LATERAL (
                     SELECT verdict, partial
                     FROM eval_runs
@@ -356,10 +364,18 @@ groups:
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice) AS (VALUES ('general-smoke'), ('guardrails'))
+                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
+                live_generation AS (
+                    SELECT EXISTS (
+                        SELECT 1 FROM index_generations
+                        WHERE collection = 'caselaw' AND state = 'live'
+                    ) AS present
+                )
                 SELECT suites.slice AS slice,
-                       CASE WHEN latest.partial THEN 1 ELSE 0 END AS value
+                       CASE WHEN suites.requires_generation AND NOT live_generation.present THEN 0
+                            WHEN latest.partial THEN 1 ELSE 0 END AS value
                 FROM suites
+                CROSS JOIN live_generation
                 LEFT JOIN LATERAL (
                     SELECT partial
                     FROM eval_runs
@@ -401,10 +417,19 @@ groups:
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice) AS (VALUES ('general-smoke'), ('guardrails'))
+                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
+                live_generation AS (
+                    SELECT EXISTS (
+                        SELECT 1 FROM index_generations
+                        WHERE collection = 'caselaw' AND state = 'live'
+                    ) AS present
+                )
                 SELECT suites.slice AS slice,
-                       COALESCE(EXTRACT(EPOCH FROM (now() - latest.started_at)), 129601) AS value
+                       CASE WHEN suites.requires_generation AND NOT live_generation.present THEN 0
+                            ELSE COALESCE(EXTRACT(EPOCH FROM (now() - latest.started_at)), 129601)
+                       END AS value
                 FROM suites
+                CROSS JOIN live_generation
                 LEFT JOIN LATERAL (
                     SELECT started_at
                     FROM eval_runs

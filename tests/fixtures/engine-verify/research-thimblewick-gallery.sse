@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-fixture-thimblewick-gallery","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-thimblewick-gallery","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":"The gallery must give the lender a written condition record when returning the borrowed quilt [SRC:1]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-thimblewick-gallery","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":" The record must describe any change the gallery observed while the quilt was on display [SRC:1]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-thimblewick-gallery","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":""},"logprobs":null,"finish_reason":"stop"}]}
+
+data: [DONE]
+

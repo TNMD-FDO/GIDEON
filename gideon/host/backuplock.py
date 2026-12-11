@@ -80,7 +80,7 @@ RETENTION_LOCK = Lock(
 REVIEW_LOCK = Lock(
     f"{LOCK_DIR}/review.lock",
     "feedback review",
-    "Another review sitting is open. Retry when it ends.",
+    "Wait for the review sitting or candidates intake to finish, then retry.",
 )
 UNAVAILABLE_LOCK = Lock(
     f"{LOCK_DIR}/unavailable.lock",

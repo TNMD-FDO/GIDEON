@@ -19,9 +19,11 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
+import test_engine_research
 import yaml  # type: ignore[import-untyped]
 
 from gideon import guardrail
+from gideon.evaluation.turns import doorclient
 from gideon.host import (
     audit,
     backuplock,
@@ -34,6 +36,7 @@ from gideon.host import (
     secrets,
 )
 from gideon.host.owui import OwuiError
+from gideon.host.render.api import API_COURTS_PATH, API_SERVICE_NAME
 from gideon.host.render.engine import (
     EMBED,
     ENGINE_PORT,
@@ -48,16 +51,19 @@ from gideon.host.render.owui import (
     GENERAL_MODEL_ID,
 )
 from gideon.host.render.services.model_server import model_command
+from gideon.host.render.worker import METRICS_ROLE
 from gideon.host.report import Problem
 from gideon.host.secrets import SECRET_REGISTRY
 from gideon.host.stack import exec_argv, logs_fix
 from gideon.host.sysio import Command, PathLike
+from gideon.turn.events import EndWord
 
 ROOT = Path(__file__).resolve().parent.parent
 SITE_PATH = "/etc/gideon/site.yaml"
 RENDERED = "/etc/gideon/rendered"
 MODELS_PATH = "/models.lock"
 SAMPLE_PATH = "/sample.yaml"
+COURT_FILE = str(Path(RENDERED) / API_COURTS_PATH)
 SECRET_VALUE = "not-a-real-secret"
 RERANK_KEY = "fictitious-reranker-key-value"
 RERANK_ELAPSED_SECONDS = 0.75
@@ -71,6 +77,16 @@ class TimedReply:
     returncode: int = 0
     elapsed: float | None = 1.5
     transform: Callable[[dict[str, Any]], object] | None = None
+
+
+@dataclass(frozen=True)
+class ResearchReply:
+    """Overrides for one fake frozen-evidence turn."""
+
+    end: EndWord = "complete"
+    text: str = test_engine_research.TEXT
+    rendered: tuple[str, ...] | None = None
+    row: Mapping[str, object] | None = None
 
 
 def completed(
@@ -182,6 +198,7 @@ def ps_output(
     embed_health: str = "healthy", embed_state: str = "running",
     rerank_health: str = "healthy", rerank_state: str = "running",
     pin_reranker: bool = True,
+    api_health: str | None = None,
 ) -> str:
     rows = [
         {"Service": ENGINE_SERVICE_NAME, "State": state, "Health": health},
@@ -189,6 +206,8 @@ def ps_output(
     ]
     if pin_reranker:
         rows.append({"Service": RERANK.service_name, "State": rerank_state, "Health": rerank_health})
+    if api_health is not None:
+        rows.append({"Service": API_SERVICE_NAME, "State": "running", "Health": api_health})
     return json.dumps(rows)
 
 
@@ -312,6 +331,9 @@ class FakeHost:
         self.rerank_argv = rerank_argv
         self.rerank_argv_returncode = rerank_argv_returncode
         self.timed_replies = dict(timed_replies or {})
+        self.research_cases: dict[str, enginesample.ResearchCase] = {}
+        self.research_replies: dict[str, list[ResearchReply | subprocess.CompletedProcess[str]]] = {}
+        self.research_rows: dict[str, Mapping[str, object]] = {}
         self.runs: list[tuple[tuple[str, ...], str | None, float | None]] = []
         self.lock_holder = lock_holder
         self.lock_error = lock_error
@@ -493,6 +515,24 @@ class FakeHost:
             )
         return completed(command, stdout=stdout)
 
+    def _research_reply(self, input: str) -> subprocess.CompletedProcess[str]:
+        body = json.loads(input)["body"]
+        case = self.research_cases[body["message"]]
+        overrides = self.research_replies.get(case.id)
+        reply = overrides.pop(0) if overrides else ResearchReply()
+        if isinstance(reply, subprocess.CompletedProcess):
+            return reply
+        if reply.end == "complete":
+            count = 1 if reply.rendered is None else len(reply.rendered)
+            self.research_rows[body["message_id"]] = (
+                reply.row if reply.row is not None else test_engine_research._row(full=count)
+            )
+        return test_engine_research._reply(
+            test_engine_research.HEAD,
+            test_engine_research._answer(case, end=reply.end, text=reply.text, rendered=reply.rendered),
+            test_engine_research.END, test_engine_research.ELAPSED,
+        )
+
     def run(
         self,
         argv: Command,
@@ -539,6 +579,14 @@ class FakeHost:
             raise self.exec_error
         if tuple(command[-4:]) == ("ps", "--all", "--format", "json"):
             return completed(command, stdout=self.ps)
+        if "exec" in command and API_SERVICE_NAME in command and doorclient.__name__ in command:
+            assert input is not None
+            return self._research_reply(input)
+        if "psql" in command and METRICS_ROLE in command:
+            assert input is not None
+            binding = re.match(r"\\set v_message_id '([^']+)'\n", input)
+            assert binding is not None
+            return completed(command, stdout=json.dumps(self.research_rows[binding[1]]) + "\n")
         if command == tuple(exec_argv(RENDERED, RERANK.service_name, "cat", "/proc/1/cmdline")):
             process_argv = ["python3", "vllm", "serve", *model_command(self.rerank_pin(), RERANK)]
             if self.rerank_argv is not None:
@@ -947,7 +995,7 @@ class CommandTests(unittest.TestCase):
                 for fix in fixes:
                     self.assertNotRegex(fix, r"\bFunction\b")
 
-                host = self.make_host(ps=ps_output(embed_state="exited", embed_health=""))
+                host = self.make_host(ps=ps_output(embed_state="exited", embed_health="", api_health="healthy"))
                 with patch.object(host, "take_lock", wraps=host.take_lock) as take_lock:
                     code, output, _backend = self.run_command(host)
                 self.assertEqual(code, 1)
@@ -999,7 +1047,7 @@ class CommandTests(unittest.TestCase):
         self.assertIn("logs gideon-embed", reply.problem.fix)
 
     def make_host(self, *, pin_reranker: bool = True, **kwargs: Any) -> FakeHost:
-        services: dict[str, dict[str, object]] = {GENERATOR.service_name: {}, EMBED.service_name: {}}
+        services: dict[str, dict[str, object]] = {GENERATOR.service_name: {}, EMBED.service_name: {}, API_SERVICE_NAME: {}}
         if pin_reranker:
             services[RERANK.service_name] = {}
         files = {
@@ -1007,15 +1055,25 @@ class CommandTests(unittest.TestCase):
             str(Path(RENDERED) / "compose.yaml"): yaml.safe_dump({"services": services}),
             MODELS_PATH: models_text(pin_reranker=pin_reranker),
             SAMPLE_PATH: ROOT.joinpath("eval/engine-verify/sample.yaml").read_text(),
+            COURT_FILE: json.dumps({
+                "format": 2,
+                "courts": {"scotus": {"level": "scotus", "circuit": None, "state": None, "name": "Supreme Court"}},
+                "lockfiles": {
+                    "corpus-2099-06-02": {"courts": ["scotus"], "case_law_date": "2099-06-01"},
+                    "corpus-2099-06-01": {"courts": ["scotus"], "case_law_date": "2099-05-31"},
+                },
+            }),
             str(secrets.secret_path(EVAL_PASSWORD_SECRET)): SECRET_VALUE,
             str(secrets.secret_path(RERANK.secret_name)): RERANK_KEY,
         }
         files.update(kwargs.pop("files", {}))
-        kwargs.setdefault("ps", ps_output(pin_reranker=pin_reranker))
+        kwargs.setdefault("ps", ps_output(pin_reranker=pin_reranker, api_health="healthy"))
         host = FakeHost(files=files, **kwargs)
         sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
-        if sample is not None and "needle_content" not in kwargs:
-            host.needle_content = sample.needle.expected
+        if sample is not None:
+            host.research_cases = {case.question: case for case in sample.research}
+            if "needle_content" not in kwargs:
+                host.needle_content = sample.needle.expected
         return host
 
     def make_frontend(
@@ -1076,8 +1134,14 @@ class CommandTests(unittest.TestCase):
     def structured_requests(self, host: FakeHost) -> list[dict[str, Any]]:
         return [
             json.loads(body) for argv, body, _ in host.runs
-            if "exec" in argv and body is not None
+            if "exec" in argv and ENGINE_SERVICE_NAME in argv and body is not None
             and isinstance(json.loads(body).get("response_format"), Mapping)
+        ]
+
+    def research_requests(self, host: FakeHost) -> list[dict[str, Any]]:
+        return [
+            json.loads(text)["body"] for argv, text, _ in host.runs
+            if doorclient.__name__ in argv and text is not None
         ]
 
     def rerank_requests(self, host: FakeHost) -> list[tuple[tuple[str, ...], str, float | None]]:
@@ -1110,11 +1174,20 @@ class CommandTests(unittest.TestCase):
 
     def test_stage_order_body_and_audit(self) -> None:
         host = self.make_host()
-        code, output, backend = self.run_command(host)
+        observed: list[tuple[str, int]] = []
+
+        def observe(row: engine.StageResult) -> None:
+            if row.name.startswith("research-"):
+                observed.append((row.name, len(self.research_requests(host))))
+
+        code, output, backend = self.run_command(host, observe=observe)
         loaded = enginesample.load_sample(SAMPLE_PATH, host=host).sample
         assert loaded is not None
+        research_names = [f"research-{case.id}" for case in loaded.research]
 
         self.assertEqual(code, 0)
+        self.assertEqual(observed, list(zip(research_names, range(1, len(research_names) + 1), strict=True)))
+        self.assertEqual(host.reads.count(COURT_FILE), 1)
         self.assertEqual(
             [line.split(":", 1)[0] for line in output.splitlines()],
             [
@@ -1129,6 +1202,7 @@ class CommandTests(unittest.TestCase):
                     f"{engine.FRONTEND_ROW_PREFIX}{case.id}"
                     for case in (*loaded.frontend.positives, loaded.frontend.trip)
                 ),
+                *research_names,
                 "embed-vectors",
                 "embed-throughput",
                 "embed-latency",
@@ -1212,12 +1286,177 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(len(frontend_checks), 3)
         self.assertTrue(all(isinstance(value, Mapping) for value in frontend_checks.values()))
 
+        research_requests = self.research_requests(host)
+        labels = json.loads(host.files[COURT_FILE])["lockfiles"]
+        self.assertNotEqual(next(iter(labels)), min(labels))
+        self.assertEqual(len({body["message_id"] for body in research_requests}), len(loaded.research))
+        self.assertEqual([name for name in checks if name.startswith("research-")], research_names)
+        kept = self.kept_checks(backend)
+        for case, name, body in zip(loaded.research, research_names, research_requests, strict=True):
+            with self.subTest(case=case.id):
+                self.assertEqual(body["message"], case.question)
+                self.assertEqual(body["evidence"], {
+                    "lockfiles": [min(labels)], "passages": list(case.passages),
+                })
+                self.assertIn(f"{name}: ok — 1 rendered citation(s) in", output)
+                self.assertEqual(kept[name], {
+                    "ok": True, "attempts": 1, "ends": ["complete"],
+                    "elapsed_seconds": test_engine_research.ELAPSED["seconds"],
+                    "answer_seconds": test_engine_research.ANSWER_MS / 1000,
+                    "passages_sent": len(case.passages), "turn_log": test_engine_research._row(),
+                })
+                for value in (case.question, *case.citations, *(p["text"] for p in case.passages)):
+                    assert isinstance(value, str)
+                    self.assertNotIn(value, output)
+                    self.assertNotIn(value, repr(row.detail))
+        self.assertNotIn(test_engine_research.TEXT, output)
+        self.assertNotIn(test_engine_research.TEXT, repr(row.detail))
+
+    def test_research_head_failure_refuses_every_case_without_sending(self) -> None:
+        for reason, detail in (
+            ("unhealthy", f"service {API_SERVICE_NAME} is not healthy (health: unhealthy)"),
+            ("missing", "rendered API court file is missing"),
+            ("labelless", "rendered API court file has no lockfile label"),
+            ("unreadable", "rendered API court file is unreadable"),
+        ):
+            with self.subTest(reason=reason):
+                host = self.make_host()
+                if reason == "unhealthy":
+                    host.ps = ps_output(api_health="unhealthy")
+                elif reason == "missing":
+                    del host.files[COURT_FILE]
+                elif reason == "labelless":
+                    courts = json.loads(host.files[COURT_FILE])
+                    courts["lockfiles"] = {}
+                    host.files[COURT_FILE] = json.dumps(courts)
+                else:
+                    host.files[COURT_FILE] = test_engine_research.TEXT
+                names = [f"{engine.RESEARCH_ROW_PREFIX}{case.id}" for case in host.research_cases.values()]
+                observed: list[engine.StageResult] = []
+                code, output, backend = self.run_command(host, observe=observed.append)
+                self.assertEqual(code, 1, output)
+                self.assertEqual(self.research_requests(host), [])
+                self.assertFalse(any(METRICS_ROLE in argv for argv, _, _ in host.runs))
+                self.assertEqual(host.reads.count(COURT_FILE), 0 if reason == "unhealthy" else 1)
+                fix = f"Run {logs_fix(RENDERED, API_SERVICE_NAME)}. {report.apply_fix()}"
+                self.assertEqual([row for row in observed if row.name in names], [
+                    engine.StageResult(name, False, detail, fix) for name in names
+                ])
+                self.assertEqual([line for line in output.splitlines() if line.startswith(engine.RESEARCH_ROW_PREFIX)], [
+                    f"{name}: refuse — {detail} Fix: {fix}" for name in names
+                ])
+                self.assertNotIn(test_engine_research.TEXT, output)
+                self.assertIn("embed-vectors: ok", output)
+                self.assertIn("audit: ok", output)
+                kept = self.kept_checks(backend)
+                self.assertEqual([name for name, figures in kept.items() if not figures["ok"]], names)
+                for name in names:
+                    self.assertEqual(kept[name], {
+                        "ok": False, "attempts": 0, "ends": [], "elapsed_seconds": None,
+                        "answer_seconds": None, "passages_sent": 0, "turn_log": None,
+                    })
+
+    def test_research_resends_only_the_case_that_proves_nothing(self) -> None:
+        decline = ResearchReply(end="truncated", rendered=())
+        for declines in (1, engine.SAMPLE_ATTEMPTS):
+            with self.subTest(declines=declines):
+                host = self.make_host()
+                case, *others = host.research_cases.values()
+                host.research_replies[case.id] = [decline] * declines
+                name = f"{engine.RESEARCH_ROW_PREFIX}{case.id}"
+                code, output, backend = self.run_command(host)
+                exhausted = declines == engine.SAMPLE_ATTEMPTS
+                attempts = declines if exhausted else declines + 1
+                self.assertEqual(code, int(exhausted), output)
+                requests = self.research_requests(host)
+                self.assertEqual([body["message"] for body in requests], [
+                    *([case.question] * attempts), *(other.question for other in others),
+                ])
+                self.assertEqual(len({body["message_id"] for body in requests}), len(requests))
+                self.assertEqual(host.reads.count(COURT_FILE), 1)
+                figure = self.kept_checks(backend)[name]
+                self.assertEqual(figure["attempts"], attempts)
+                self.assertEqual(figure["ends"], [decline.end] * declines + ([] if exhausted else ["complete"]))
+                self.assertEqual(figure["turn_log"], None if exhausted else test_engine_research._row())
+                self.assertEqual(figure["ok"], not exhausted)
+                row = next(line for line in output.splitlines() if line.startswith(f"{name}:"))
+                self.assertIn(f"on attempt {attempts} of {engine.SAMPLE_ATTEMPTS}", row)
+                for number in range(1, attempts):
+                    self.assertIn(f"attempt {number}: {decline.end}", row)
+                if exhausted:
+                    self.assertIn("Research case exhausted", row)
+                    self.assertIn(f"Run {report.command('engine verify')} by hand", row)
+                    self.assertIn("supersede the case under a new id as eval/engine-verify/README.md says.", row)
+                else:
+                    self.assertIn("ok — 1 rendered citation(s)", row)
+                self.assertIn("audit: ok", output)
+
+    def test_broken_research_guarantees_fail_after_one_request(self) -> None:
+        for reply, detail in (
+            (ResearchReply(rendered=(), text=f"{test_engine_research.TEXT} [SRC:1]"), "1 raw source tag"),
+            (ResearchReply(rendered=(), row=test_engine_research._row()), "rendered citation counts disagree"),
+        ):
+            with self.subTest(detail=detail):
+                host = self.make_host()
+                case, *others = host.research_cases.values()
+                host.research_replies[case.id] = [reply]
+                name = f"{engine.RESEARCH_ROW_PREFIX}{case.id}"
+                code, output, backend = self.run_command(host)
+                self.assertEqual(code, 1, output)
+                self.assertEqual([body["message"] for body in self.research_requests(host)], [
+                    case.question, *(other.question for other in others),
+                ])
+                row = next(line for line in output.splitlines() if line.startswith(f"{name}:"))
+                self.assertTrue(row.startswith(f"{name}: refuse — "))
+                self.assertIn(detail, row)
+                self.assertIn(f"Do not go live on this engine. Run {logs_fix(RENDERED, API_SERVICE_NAME)}", row)
+                self.assertIn(f"revert the driver or engine change, then re-run {report.command('engine verify')}.", row)
+                self.assertNotIn(test_engine_research.TEXT, row)
+                kept = self.kept_checks(backend)
+                self.assertEqual([check for check, figures in kept.items() if not figures["ok"]], [name])
+                self.assertEqual(kept[name]["attempts"], 1)
+                self.assertEqual(kept[name]["ends"], ["complete"])
+                self.assertEqual(kept[name]["turn_log"], reply.row)
+                self.assertIn("audit: ok", output)
+
+    def test_research_door_client_failure_refuses_the_case_after_one_request(self) -> None:
+        host = self.make_host()
+        case, *others = host.research_cases.values()
+        failure = test_engine_research._reply(
+            test_engine_research.HEAD, {"kind": "failure", "exception": TimeoutError.__name__},
+            returncode=doorclient.FAILURE_EXIT_CODE,
+        )
+        host.research_replies[case.id] = [failure]
+
+        code, output, backend = self.run_command(host)
+
+        self.assertEqual(code, 1, output)
+        requests = self.research_requests(host)
+        self.assertEqual([body["message"] for body in requests], [case.question, *(item.question for item in others)])
+        failed_id = requests[0]["message_id"]
+        reads = [sql for argv, sql, _ in host.runs if METRICS_ROLE in argv]
+        self.assertEqual(len(reads), len(others))
+        self.assertTrue(all(sql is not None and failed_id not in sql for sql in reads))
+        name = f"{engine.RESEARCH_ROW_PREFIX}{case.id}"
+        fix = f"Run {logs_fix(RENDERED, API_SERVICE_NAME)}. {report.apply_fix()}"
+        self.assertIn(f"{name}: refuse — {TimeoutError.__name__} Fix: {fix}", output.splitlines())
+        self.assertIn("audit: ok", output)
+        kept = self.kept_checks(backend)
+        self.assertEqual([check for check, figures in kept.items() if not figures["ok"]], [name])
+        self.assertEqual(kept[name], {
+            "ok": False, "attempts": 1, "ends": [None], "elapsed_seconds": None,
+            "answer_seconds": None, "passages_sent": len(case.passages), "turn_log": None,
+        })
+        for content in (test_engine_research.TEXT, test_engine_research.KEY):
+            self.assertNotIn(content, output)
+            self.assertNotIn(content, repr(backend.rows[0].detail))
+
     def test_sequence_cap_row_and_audit_match_the_fixture_lock(self) -> None:
         document = yaml.safe_load(models_text())
         profile_document = document["profiles"][document["reference"]]
         profile_document["client_reserve_seqs"] = (
             profile_document["models"][GENERATOR.role]["serve"]["flags"]["max-num-seqs"]
-            - engine.CONCURRENT_SESSIONS_CEILING
+            - engine.EVAL_WIDTH
         )
         for equals in (False, True):
             with self.subTest(equals=equals):
@@ -1240,7 +1479,8 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual(
                     row.detail,
                     f"lock max-num-seqs {cap}; running max-num-seqs {cap}; "
-                    f"widest batch {engine.CONCURRENT_SESSIONS_CEILING}; client reserve {profile.client_reserve_seqs}",
+                    f"widest batch {engine.CONCURRENT_SESSIONS_CEILING}; client reserve {profile.client_reserve_seqs}; "
+                    f"eval width {engine.EVAL_WIDTH}",
                 )
                 figures = self.kept_checks(backend)["sequence-cap"]
                 self.assertEqual(figures, {
@@ -1249,6 +1489,7 @@ class CommandTests(unittest.TestCase):
                     "running_max_num_seqs": cap,
                     "widest_batch": engine.CONCURRENT_SESSIONS_CEILING,
                     "client_reserve_seqs": profile.client_reserve_seqs,
+                    "eval_width": engine.EVAL_WIDTH,
                 })
                 self.assertTrue(all(type(value) is int for key, value in figures.items() if key != "ok"))
                 read_argv = tuple(exec_argv(RENDERED, GENERATOR.service_name, "cat", "/proc/1/cmdline"))
@@ -1317,11 +1558,46 @@ class CommandTests(unittest.TestCase):
                     "running_max_num_seqs": running_cap,
                     "widest_batch": engine.CONCURRENT_SESSIONS_CEILING,
                     "client_reserve_seqs": profile.client_reserve_seqs,
+                    "eval_width": engine.EVAL_WIDTH,
                 })
                 self.assertTrue(all(value is None or type(value) is int for key, value in figures.items() if key != "ok"))
                 for forbidden in (pin.repo, "fixture private argv", "fixture argv read diagnostic", SECRET_VALUE):
                     self.assertNotIn(forbidden, output)
                     self.assertNotIn(forbidden, repr(backend.rows[0].detail))
+
+    def test_sequence_cap_refuses_eval_width_over_either_limit(self) -> None:
+        document = yaml.safe_load(models_text())
+        profile = document["profiles"][document["reference"]]
+        cap = profile["models"][GENERATOR.role]["serve"]["flags"]["max-num-seqs"]
+        ceiling = engine.CONCURRENT_SESSIONS_CEILING
+        default = engine.EVAL_WIDTH
+        cases = (
+            (ceiling + 1, ceiling + 1, f"exceeds the concurrent session ceiling {ceiling}"),
+            (default, default - 1, f"exceeds the profile's batch share {default - 1} after the client reserve"),
+        )
+        for eval_width, batch_share, problem in cases:
+            with self.subTest(eval_width=eval_width, batch_share=batch_share):
+                reserve = cap - batch_share
+                profile["client_reserve_seqs"] = reserve
+                host = self.make_host(files={MODELS_PATH: yaml.safe_dump(document)})
+                with patch.object(engine, "EVAL_WIDTH", eval_width):
+                    code, output, backend = self.run_command(host)
+                self.assertEqual(code, 1, output)
+                self.assertIn(
+                    f"sequence-cap: refuse — eval width {eval_width} {problem} "
+                    f"Fix: Use a release with an eval width within both limits, then re-run {report.command('engine verify')}.",
+                    output,
+                )
+                checks = self.kept_checks(backend)
+                self.assertTrue(all(check["ok"] for name, check in checks.items() if name != "sequence-cap"))
+                self.assertEqual(checks["sequence-cap"], {
+                    "ok": False,
+                    "lock_max_num_seqs": cap,
+                    "running_max_num_seqs": cap,
+                    "widest_batch": ceiling,
+                    "client_reserve_seqs": reserve,
+                    "eval_width": eval_width,
+                })
 
     def test_sequence_cap_argv_reader_forms_and_last_occurrence(self) -> None:
         first, last = 11, 23
@@ -1977,9 +2253,9 @@ class CommandTests(unittest.TestCase):
         )
         cases = (
             (missing, f"rendered Compose has no {RERANK.words} service", f"Run {apply_command}, then retry."),
-            (self.make_host(ps=ps_output(rerank_health="starting")),
+            (self.make_host(ps=ps_output(rerank_health="starting", api_health="healthy")),
              f"service {RERANK.service_name} is not healthy (health: starting)", stopped_fix),
-            (self.make_host(ps=ps_output(rerank_state="exited", rerank_health="")),
+            (self.make_host(ps=ps_output(rerank_state="exited", rerank_health="", api_health="healthy")),
              f"service {RERANK.service_name} is not running (state: exited)", stopped_fix),
         )
         for host, detail, fix in cases:
@@ -2024,8 +2300,10 @@ class CommandTests(unittest.TestCase):
             ("pin", {"files": {MODELS_PATH: yaml.safe_dump(without_pin)}}, "no embed pin", "Edit models.lock"),
             ("space", {"files": {MODELS_PATH: yaml.safe_dump(without_space)}}, "no embedding_space", "Edit models.lock"),
             ("role", {"files": {MODELS_PATH: yaml.safe_dump(wrong_role)}}, "embedding_space names generator", "Edit models.lock"),
-            ("unhealthy", {"ps": ps_output(embed_health="starting")}, EMBED.service_name, "sudo python3 -m gideon apply"),
-            ("stopped", {"ps": ps_output(embed_state="exited", embed_health="")}, EMBED.service_name, "sudo python3 -m gideon apply"),
+            ("unhealthy", {"ps": ps_output(embed_health="starting", api_health="healthy")},
+             EMBED.service_name, "sudo python3 -m gideon apply"),
+            ("stopped", {"ps": ps_output(embed_state="exited", embed_health="", api_health="healthy")},
+             EMBED.service_name, "sudo python3 -m gideon apply"),
         )
         for name, options, detail, fix in cases:
             with self.subTest(name=name):
@@ -2463,8 +2741,8 @@ class CommandTests(unittest.TestCase):
                 checks = backend.rows[0].detail["checks"]
                 assert isinstance(checks, Mapping)
                 names = list(checks)
-                supporting_start = names.index("embed-vectors")
-                self.assertEqual(names[supporting_start - len(expected_names):supporting_start], expected_names)
+                research_start = names.index(f"{engine.RESEARCH_ROW_PREFIX}{sample.research[0].id}")
+                self.assertEqual(names[research_start - len(expected_names):research_start], expected_names)
                 delete_paths = [
                     path for method, path, _ in frontend.requests if method == "DELETE"
                 ]
@@ -2551,7 +2829,7 @@ class CommandTests(unittest.TestCase):
             self.assertGreater(detail["sizing_rounds"], 1)
             self.assertTrue(detail["recalled"])
 
-        exec_runs = [run for run in host.runs if "exec" in run[0]]
+        exec_runs = [run for run in host.runs if "exec" in run[0] and ENGINE_SERVICE_NAME in run[0]]
         requests = [(run[0][-3], json.loads(run[1])) for run in exec_runs if run[1] is not None]
         tokenize_requests = [body for url, body in requests if url.endswith("/tokenize")]
         needle_requests = [
@@ -2626,6 +2904,7 @@ class CommandTests(unittest.TestCase):
             run
             for run in host.runs
             if "exec" in run[0]
+            and ENGINE_SERVICE_NAME in run[0]
             and run[1] is not None
             and isinstance(json.loads(run[1]).get("response_format"), Mapping)
         ]
@@ -2801,7 +3080,8 @@ class CommandTests(unittest.TestCase):
             list(checks),
             [
                 "sequence-cap", "needle-32k", "needle-128k", "needle-256k", "structured", "smoke",
-                *expected_frontend, "embed-vectors", "embed-throughput", "embed-latency", "rerank-2-triple",
+                *expected_frontend, *(f"{engine.RESEARCH_ROW_PREFIX}{case.id}" for case in sample.research),
+                "embed-vectors", "embed-throughput", "embed-latency", "rerank-2-triple",
                 "rerank-2-flags", "rerank-2-latency", "rerank-2-throughput",
             ],
         )

@@ -281,6 +281,26 @@ class Rendering(unittest.TestCase):
                 if digits == "1000":
                     self.assertIsNone(re.search(source, "one thousand"))
 
+    def test_range_bounds_exclude_adjacent_subsections(self) -> None:
+        forms = figures._render("30-37")
+        for text, matches in (
+            ("Compare the fictitious Otter Code §§ 921(a)(30) and 922(b)(1)(37).", ()),
+            ("The fictitious Otter Code cites § 921(a)(THIRTY).", ()),
+            ("The fictitious Otter table gives 30–37 months.", ("lower", "upper")),
+            ("The fictitious table (30) lists the entry.", ("lower",)),
+            ("The fictitious table (B)(30 months) lists the entry.", ("lower",)),
+            ("The fictitious table (B) (30) lists the entry.", ("lower",)),
+            ("The fictitious table (B)(30) lists 30–37 months.", ("lower", "upper")),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(tuple(label for label, source in forms if re.search(source, text)), matches)
+
+    def test_life_range_bound_excludes_adjacent_subsections(self) -> None:
+        (_, source), = figures._render("360-life")
+        self.assertIsNone(re.search(source, "The fictitious Otter Code cites § 921(a)(360)."))
+        self.assertIsNone(re.search(source, "The fictitious Otter Code cites § 921(a)(three-hundred-sixty)."))
+        self.assertIsNotNone(re.search(source, "The fictitious Otter table gives 360 months to life."))
+
 
 class Derivation(unittest.TestCase):
     def test_prompt_subtraction_and_alternative_drop(self) -> None:
@@ -309,6 +329,14 @@ class Derivation(unittest.TestCase):
         answer = "The range is 30-37 months."
         self.assertEqual(tuple(key for key, _ in figures.derive("guidelines", "", answer)), ("30-37",))
         self.assertEqual(figures.derive("guidelines", "Exhibits 30 and 37 are attached.", answer), ())
+
+    def test_prompt_subsection_keeps_the_range_bound(self) -> None:
+        prompt = "What range does the fictitious Otter table give under § 921(a)(30)?"
+        answer = "The fictitious Otter table gives 30–37 months."
+        self.assertEqual(
+            figures.derive("guidelines", prompt, answer),
+            (("30-37", figures._render("30-37")),),
+        )
 
     def test_merge_orders_sources_and_collapses_duplicates(self) -> None:
         derived = (

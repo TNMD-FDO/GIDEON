@@ -31,6 +31,7 @@ CONFIG_HASH_KEY: Final[str] = "config_hash"
 TURN_OVERRIDES_KEY: Final[str] = "turn_overrides"
 REQUIRED_OVERRIDES_KEY: Final[str] = "required_overrides"
 """The run row's door-fact keys: ``eval run`` writes them and ``is_plain_run`` reads them."""
+WIDTH_KEY: Final[str] = "width"
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +94,7 @@ class SliceSpec:
     asks for depend on the answers.
     A slice with a decision metric runs one repeat per call so the command can
     repeat it; its ``repeats`` value is one.
+    A ``wide`` slice's runner can work up to the run's width of cases at once.
     """
 
     runner: Callable[[LoadedSet, str, RunContext], SliceResult]
@@ -118,6 +120,7 @@ class SliceSpec:
     regression_fails_gate: bool = True
     research_reference: bool = False
     support_prompt: str | None = None
+    wide: bool = False
 
     def __post_init__(self) -> None:
         if self.support_prompt is not None and self.support_prompt not in judge.PROMPT_REGISTRY:
@@ -180,10 +183,15 @@ class SliceSpec:
 def is_plain_run(spec: SliceSpec, overrides: Mapping[str, object]) -> bool:
     """Whether the recorded overrides contain only the slice's ordinary run facts."""
 
+    keys = overrides.keys() - {WIDTH_KEY}
+    if WIDTH_KEY in overrides:
+        width = overrides[WIDTH_KEY]
+        if type(width) is not int or width < 1:
+            return False
     key = spec.door_facts_key
     if key is None:
-        return not overrides
-    if overrides.keys() - {key, research_qa_slice.RUN_KEY}:
+        return not keys
+    if keys - {key, research_qa_slice.RUN_KEY}:
         return False
 
     door_facts = overrides.get(key, {})
@@ -311,6 +319,7 @@ _RESEARCH_QA_RETRIEVAL: Final[SliceSpec] = SliceSpec(
     accepts_selection=True,
     accepts_thinking_budget=True,
     door_facts_key="research",
+    wide=True,
 )
 _SYNTHESIS_CATEGORY: Final = ("research-qa", "synthesis")
 _RESEARCH_QA_SYNTHESIS: Final[SliceSpec] = replace(
@@ -504,6 +513,7 @@ _GUARDRAILS: Final[SliceSpec] = SliceSpec(
     turn_calls=guardrails_slice.turn_calls,
     ceiling_cases=guardrails_slice.ceiling_cases,
     decision=guardrails_slice.FALSE_REFUSAL,
+    wide=True,
 )
 _GENERAL_SMOKE: Final[SliceSpec] = SliceSpec(
     runner=general_smoke_slice.run_general_smoke,

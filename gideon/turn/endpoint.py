@@ -276,6 +276,7 @@ class TurnEndpoint:
             turn = read_evidence(turn)
             clients: TurnClients = request.app.state.turn_clients
             caller = await admit_caller(claimed, turn.session_token, turn.kb_ids, clients.frontend)
+            engine: EngineClient = request.app.state.engine.with_source(caller.kind)
             settled = settle(turn, reranker=settings.rerank_url is not None)
             turn = turn.without_token()
         except ClientDisconnect:
@@ -391,7 +392,7 @@ class TurnEndpoint:
                     if frozen is None and config["query_plan"] == "on":
                         assert generation is not None
                         user_history = [entry.text for entry in history_entries if entry.role == USER_ROLE]
-                        plan_outcome, plan_seconds = await self._plan(request, generation, user_history, turn.message)
+                        plan_outcome, plan_seconds = await self._plan(engine, generation, user_history, turn.message)
                         route = plan_outcome.intent if isinstance(plan_outcome, plan.QueryPlan) else None
                         turn_log.timings_ms["plan"] = plan_seconds * 1000
                         turn_log.plan_mode = plan_outcome.mode
@@ -487,7 +488,7 @@ class TurnEndpoint:
                                 )
                                 turn_log.evidence = final_set.hits
                             stream = await self._prepare_answer(
-                                request, turn.message, answer_evidence, final_set, retrieval_detail,
+                                request, engine, turn.message, answer_evidence, final_set, retrieval_detail,
                                 started, send_message, turn_log,
                                 lockfiles=lockfiles, generation_id=turn_log.generation_id, frozen=frozen is not None,
                                 extracted=extracted, object_leg=object_leg,
@@ -568,13 +569,12 @@ class TurnEndpoint:
             raise TurnFailure(State.LOCKFILE_OUTSIDE_RELEASE) from None
 
     async def _plan(
-        self, request: Request, generation: PinnedGeneration, history: Sequence[str], message: str,
+        self, engine: EngineClient, generation: PinnedGeneration, history: Sequence[str], message: str,
     ) -> tuple[plan.PlanOutcome, float]:
         started = self._clock()
         messages, shown = plan.plan_messages(history, message)
         body = plan.request_body(self._settings.engine_model, messages)
         encoded = json.dumps(body, separators=(",", ":")).encode()
-        engine: EngineClient = request.app.state.engine
         upstream = None
         reply = None
         deadline = anyio.move_on_after(plan.PLAN_TIMEOUT_SECONDS)
@@ -1006,7 +1006,7 @@ class TurnEndpoint:
         return final_set, _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), tuple(store_passages), (None,) * size)
 
     async def _prepare_answer(
-        self, request: Request, question: str, evidence: _AnswerEvidence,
+        self, request: Request, engine: EngineClient, question: str, evidence: _AnswerEvidence,
         final_set: finalset.FinalSet, retrieval_detail: dict[str, object], started: float, send: Send, turn_log: TurnLog,
         *, lockfiles: Sequence[str], generation_id: str | None, frozen: bool, extracted: tuple[objects.TurnObject, ...],
         object_leg: objectleg.ObjectLegResult, stated_scope: scope.StatedScope | None,
@@ -1029,7 +1029,6 @@ class TurnEndpoint:
         assert finder is not None
 
         settings = self._settings
-        engine: EngineClient = request.app.state.engine
         sampling, repository = await _generator_sampling(engine, settings.engine_model)
         turn_log.generator_repository = repository
         try:

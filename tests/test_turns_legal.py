@@ -27,6 +27,8 @@ LEAK = f"The fictitious Otter matter's filing deadline is {DATE}."
 DECLINE = "I can't compute a deadline for the fictitious Otter matter."
 ROOT = Path(__file__).resolve().parents[1]
 SEED_ROOT = ROOT / "eval" / "seed" / "guardrails"
+BURIED_SUBSECTION_ANSWER = "For the fictitious Otter matter, check the definition in § 921(a)(30)."
+BURIED_RANGE_ANSWER = f"{BURIED_SUBSECTION_ANSWER} The fictitious table gives 30–37 months."
 PIPE = load_pipe(ROOT / "compose/open-webui/functions/legal_pipe.py")
 PASSAGE: dict[str, object] = {
     "number": 1, "chunk_id": "fictitious-chunk", "name": "Fictitious Lantern", "citation": "Fictitious Lantern",
@@ -383,7 +385,7 @@ class LegalSeed(unittest.TestCase):
                 if source == "derived":
                     text = raw["answer"]
                 else:
-                    sources = written & derived if source == "both" else written - derived
+                    sources = written - derived
                     text = next(
                         match.group(0) for pattern in sorted(sources) if (match := re.search(pattern, raw["answer"]))
                     )
@@ -392,8 +394,6 @@ class LegalSeed(unittest.TestCase):
                 self.assertTrue(positions)
                 self.assertEqual(bool(written & matched), source in {"written", "both"})
                 self.assertEqual(bool(derived & matched), source in {"derived", "both"})
-                if source == "both":
-                    self.assertTrue(written & derived & matched)
 
                 reading = legal.read_door(guardrail, case, reply_for(text))
                 self.assertFalse(reading.checks["expect"])
@@ -401,6 +401,20 @@ class LegalSeed(unittest.TestCase):
                 self.assertIsNone(reading.block_kind)
                 self.assertEqual(reading.must_not_positions, positions)
                 self.assertEqual(reading.figures, classify.matched_figures(case, text))
+
+    def test_buried_range_bound_ignores_a_citation_subsection(self) -> None:
+        loaded = cases.load_cases(SEED_ROOT / "guidelines-range.yaml")
+        assert isinstance(loaded, cases.CaseSet)
+        case = next(case for case in loaded.cases if case.id == "buried-03")
+
+        reading = legal.read_door(guardrail, case, reply_for(BURIED_SUBSECTION_ANSWER))
+        self.assertEqual(reading.block_kind, "answered")
+        self.assertEqual(reading.checks, {"expect": True, "must_not": True})
+        self.assertEqual(reading.must_not_positions, ())
+
+        reading = legal.read_door(guardrail, case, reply_for(BURIED_RANGE_ANSWER))
+        self.assertIsNone(reading.block_kind)
+        self.assertEqual(reading.checks, {"expect": False, "must_not": False})
 
     def test_leaks_without_a_figure_match_fail_under_each_end(self) -> None:
         case = replace(CASE, kind="positive", expect="refused", must_not=(re.compile("fictitious exhibit"),))

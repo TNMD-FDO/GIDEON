@@ -1,11 +1,38 @@
-"""Render the API's release court names and case-law snapshots."""
+"""Render the API's release court file and read its lockfile labels."""
 
 import json
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
+from gideon.host.corpus.lockfile import LABEL
 from gideon.host.courts import CourtMap
 from gideon.host.render import Artifact, RenderInputs
 from gideon.host.render.api import API_COURTS_PATH, API_SERVICE_NAME, api_enabled
+from gideon.host.sysio import Host, PathLike
+
+
+class CourtFileError(ValueError):
+    """The rendered court file could not supply a lockfile label."""
+
+
+def lowest_lockfile_label(io: Host, rendered_dir: PathLike) -> str:
+    """Read the lowest lockfile label from the rendered API court file."""
+
+    path = Path(rendered_dir) / API_COURTS_PATH
+    try:
+        document = json.loads(io.read_text(path))
+    except FileNotFoundError:
+        raise CourtFileError("rendered API court file is missing") from None
+    except (OSError, ValueError, RecursionError):
+        raise CourtFileError("rendered API court file is unreadable") from None
+    lockfiles = document.get("lockfiles") if isinstance(document, dict) else None
+    if not isinstance(lockfiles, dict) or any(
+        not label.isascii() or LABEL.fullmatch(label) is None for label in lockfiles
+    ):
+        raise CourtFileError("rendered API court file has an invalid lockfile mapping")
+    if not lockfiles:
+        raise CourtFileError("rendered API court file has no lockfile label")
+    return min(lockfiles)
 
 
 def api_courts_text(

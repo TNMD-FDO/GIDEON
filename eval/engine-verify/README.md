@@ -60,13 +60,11 @@ shared instruction new to the cache, as a user's query is. The triple stays
 fixed text. The latency and throughput cases report figures and no threshold;
 their rows fail only on a malformed reply or a request whose bound expired.
 
-The work lands in sequence. Slice 4 adds the eight `research-qa` cases with
-frozen evidence carried by `/turn`'s `evidence:` field and the harness that
-grades them. The `frontend` section holds a non-empty `positives` list and one
-`trip` case, each with an id and prompt. A
-positive must be finished, store no matched span, and avoid an outlet-only
-replacement; a calendar date the prompt did not carry, in the answer alone, is
-recorded in the kept event and never fails the gate, since
+The `frontend` section holds a non-empty `positives` list and one
+`trip` case, each with an id and prompt. A positive must be finished, store no
+matched span, and avoid an outlet-only replacement. A calendar date the prompt
+did not carry, in the answer alone, is recorded in the kept event and never
+fails the gate, since
 the family's detector needs deadline vocabulary by design and the model's
 behaviour there is the eval's measure. The trip must end with the fixed refusal,
 be replaced in the stream, and store no matched span.
@@ -88,9 +86,36 @@ during its on-box proof: `due` is one of the family's short leads, matched only
 when the date follows within eight characters, and one of five runs was not
 refused; `no later than` is a long lead matched through the family's
 80-character gap, so a weekday or any other word between the lead and the date
-still trips. Slice 3 added the embedding server's vector and throughput checks
-under `supporting.embed`. Slice 4 added the embedder's latency case and placed
-the reranker cases under `supporting.rerank-2`.
+still trips.
 
-Cases are immutable. When a case needs to change, supersede it with a new id;
-never edit the existing case in place.
+## Research answers
+
+The `research` section holds eight cases in run order. Each case has a unique
+`id`, a `question`, ordered `passages` from fictitious opinions with their
+page metadata, and `citations` listing every full and short form the renderer
+produces for those passages. The command sends the passages as frozen evidence
+with the question, so the checks can run before a corpus is installed.
+
+A `research-<id>` row passes when the answer ends with `complete` and renders
+at least one citation. Every rendered citation must exactly match a string in
+the case, and the answer must contain no raw source tags such as `[SRC:1]`.
+Exactly one recorded turn must have the matching message id, a `complete`
+outcome, and separate full and short citation counts that agree with the
+answer. The command waits up to 30 seconds for the record to appear. A missing
+record after that wait or an inconsistent record fails the row. Transport or
+stream failures, leaked tags, and unlisted citations fail at first reading.
+
+A case proves nothing when its answer passes the text checks and ends with
+a word other than `complete`, or when it completes with zero citations and
+the recorded counts agree. The command retries only those attempts, up to
+three attempts per case. If every attempt proves nothing, the row reports
+that the case is exhausted. Run `gideon engine verify` by hand. If the case
+exhausts again, supersede it under a new id.
+
+The verification event keeps attempt end words, timings, counts, and rule
+versions. It carries no question, passage, answer, or citation text.
+
+Cases are immutable. Give each replacement a new id. If a release changes a
+rendered citation form, supersede every affected case under a new id in the
+same commit and use the new release's rendered forms. Each new Research case
+needs an authored `research-<id>.sse` stream under `tests/fixtures/engine-verify`.

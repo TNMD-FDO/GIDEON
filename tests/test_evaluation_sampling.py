@@ -15,6 +15,7 @@ from test_engine_verify import completed, models_text, site_text
 from test_host_import_boundary import absolute_targets
 from test_preflight import FakeHost
 
+from gideon.api.priority import EVAL_PRIORITY
 from gideon.evaluation import judge, sampling, window
 from gideon.host import engine, models, nogpu, report, site, stack, weights
 from gideon.host.render.engine import GENERATOR
@@ -153,6 +154,7 @@ class ChatRequest(TestCase):
                 "json_schema": {"name": schema_name, "schema": schema},
             },
             "chat_template_kwargs": {"enable_thinking": False},
+            "priority": EVAL_PRIORITY,
         }))
 
     def test_supplied_sampling_fields_keep_their_values_and_order_with_thinking_on(self) -> None:
@@ -166,9 +168,11 @@ class ChatRequest(TestCase):
                 )
                 self.assertEqual(tuple(body), (
                     "model", "messages", "max_tokens", *fields, "stream", "response_format", "chat_template_kwargs",
+                    "priority",
                 ))
                 self.assertEqual({key: body[key] for key in fields}, fields)
                 self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True})
+                self.assertEqual(body["priority"], EVAL_PRIORITY)
 
 
 class SamplingConfig(TestCase):

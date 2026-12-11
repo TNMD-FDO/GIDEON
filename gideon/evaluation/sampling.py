@@ -13,6 +13,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
+from gideon.api.priority import EVAL_PRIORITY
 from gideon.evaluation import window
 from gideon.host import engine, models, nogpu, report, site, stack, weights
 from gideon.host.render.engine import GENERATOR
@@ -59,7 +60,10 @@ def chat_request(
     schema_name: str, schema: Mapping[str, object], enable_thinking: bool,
     sampling_fields: Mapping[str, object] | None = None,
 ) -> Mapping[str, object]:
-    """Build a non-streaming chat request with a JSON schema and optional sampling fields."""
+    """Build a non-streaming chat request with a JSON schema and optional sampling fields.
+
+    Every eval request built here runs behind a user's turn.
+    """
 
     return {
         "model": served_model_name,
@@ -75,6 +79,7 @@ def chat_request(
             "json_schema": {"name": schema_name, "schema": schema},
         },
         "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        "priority": EVAL_PRIORITY,
     }
 
 

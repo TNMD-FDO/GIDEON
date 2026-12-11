@@ -1,6 +1,7 @@
 """Pure systemd service and timer artifacts."""
 
 from collections.abc import Mapping
+from pathlib import Path
 from string import Template
 from typing import Final
 
@@ -33,9 +34,13 @@ BACKUP_CALENDAR: Final = "*-*-* 01:00:00"
 # to its deadline; the budget backup.py's prune deadline reads.
 BACKUP_TIMEOUT_START_SECONDS: Final = 21600
 VERIFY_ALL_CALENDAR: Final = "Sat *-01,04,07,10-8..14 04:00:00"
-# The box ledger's earliest GIDEON hour: general-smoke's measured nine minutes
-# and guardrails' four hours end near 01:30, the 01:00 backup shares the disk
-# and not the engine, and the rest of the night before 06:00 is a hand run's.
+# E62's starting value. The box ledger's earliest GIDEON hour; the readings
+# below decide nothing. The first night of the eight suites, 2026-12-10:
+# general-smoke 9 minutes, guardrails 5 h 40 min, three Research suites 46, 47,
+# and 43 minutes, the fourth stopped at 06:00 after 59, research-qa-existence
+# and judgments not reached, the support check's judge calls the night's
+# overrun. The 01:00 backup shares the disk and not the engine;
+# no hours are left before 06:00 for a hand run.
 NIGHTLY_CALENDAR: Final = "*-*-* 21:00:00"
 # After the quiet window's 06:00 close, so Monday's message reads that morning's count.
 PROPOSALS_TALLY_CALENDAR: Final = "*-*-* 07:00:00"
@@ -58,8 +63,33 @@ ANNOUNCEMENTS_SYNC_CALENDAR: Final = "*-*-* *:*:00"
 # Exempt operational starting value: allow the frontend read, write, and
 # read-back at their request bounds, and stop a stalled run before the next minute.
 ANNOUNCEMENTS_SYNC_TIMEOUT_START_SECONDS: Final = 50
+# The evaluation set's slices directory, copied across the render boundary and held equal by test.
+NIGHTLY_SET_SLICES: Final = Path("eval/sets/eval-v1/slices")
 # One undashed command runs the suites in order, so a stop's SIGTERM ends the unit.
-NIGHTLY_SUITES: Final = ("general-smoke", "guardrails")
+# judgments is last: it gates nothing and passes when its turns succeed, so the
+# unit's exit, its last suite's, stays zero behind a red Research gate and the
+# challenger line still runs; the nightly rules, which read rows, page the gate.
+NIGHTLY_SUITES: Final = (
+    "general-smoke",
+    "guardrails",
+    "research-qa-lookup",
+    "research-qa-unanswerable",
+    "research-qa-section-attribution",
+    "research-qa-treatment",
+    "research-qa-existence",
+    "judgments",
+)
+# The suites whose run reads a generation: the slice registry's stores surface,
+# copied because the render imports nothing from the evaluation package, and
+# held equal by test. On a box with no live generation each skips and pages none.
+NIGHTLY_GENERATION_SUITES: Final = frozenset({
+    "research-qa-lookup",
+    "research-qa-unanswerable",
+    "research-qa-section-attribution",
+    "research-qa-treatment",
+    "research-qa-existence",
+    "judgments",
+})
 # The build box's challenger is last: `-` keeps a failed pair off the unit's verdict.
 NIGHTLY_CHALLENGER_COMMAND: Final = "eval run --challenger --stack ci --kind nightly"
 # Ten hours, 21:00 to 06:00 plus the last judge readings and one turn's bound:
@@ -80,6 +110,15 @@ DRILL_CALENDAR: Final[Mapping[str, str]] = {
     "6m": "Sat *-01,07-1..7 04:00:00",
     "1y": "Sat *-01-1..7 04:00:00",
 }
+
+
+def nightly_suites(inputs: RenderInputs) -> tuple[str, ...]:
+    """Keep the nightly order over the suites shipped by this release tree."""
+
+    shipped = inputs.shipped_slices
+    if shipped is None:
+        return NIGHTLY_SUITES
+    return tuple(suite for suite in NIGHTLY_SUITES if suite in shipped)
 
 
 def _calendar_with_zone(calendar: str, inputs: RenderInputs) -> str:
@@ -234,7 +273,7 @@ class NightlyServiceArtifact(_SystemdArtifact):
 
     def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
         substitutions = dict(super()._substitutions(inputs))
-        substitutions["suite_flags"] = "".join(f" --slice {name}" for name in NIGHTLY_SUITES)
+        substitutions["suite_flags"] = "".join(f" --slice {name}" for name in nightly_suites(inputs))
         substitutions["challenger_line"] = (
             f"ExecStart=-/usr/bin/python3 -m gideon {NIGHTLY_CHALLENGER_COMMAND}\n"
             if inputs.build_box

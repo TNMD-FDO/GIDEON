@@ -12,6 +12,7 @@ from unittest.mock import patch
 from test_index_record import FakeHost
 from test_judge import engine_output
 
+from gideon.api.priority import EVAL_PRIORITY
 from gideon.evaluation import judge, judgments, sampling, signoff_draft
 from gideon.host import engine
 from gideon.host.render.engine import GENERATOR
@@ -82,6 +83,7 @@ class SignoffPrompt(TestCase):
                 "json_schema": {"name": prompt.schema_name, "schema": shown},
             },
             "chat_template_kwargs": {"enable_thinking": True},
+            "priority": EVAL_PRIORITY,
         })
         self.assertNotEqual(sent["temperature"], 0)
         self.assertIn("numbered 1 to 2", sent["messages"][1]["content"])

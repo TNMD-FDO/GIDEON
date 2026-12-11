@@ -808,7 +808,15 @@ class FullResearchTurn(unittest.TestCase):
         self.assertEqual((reply.released, reply.displayed), (clean, inline))
         self.assertEqual((reply.streamed, reply.streamed_displayed), (clean + self.delta, inline + self.delta))
         self.assertEqual(reply.text_events, 2)
-        self.assertEqual(reply.sentences, (research_door.SentenceSpan(0, len(clean), "source_claim", "sentence", (1,)),))
+        placed = research_door.PlacedCitation(span["citations"][0]["passage"], rendered)
+        self.assertEqual(reply.sentences, (
+            research_door.SentenceSpan(0, len(clean), "source_claim", "sentence", (placed.passage,), (placed,)),
+        ))
+        decoded, = reply.sentences
+        assert decoded.citations is not None
+        self.assertEqual(decoded.passages, tuple(citation.passage for citation in decoded.citations))
+        for value in (reply, reply.sentences, decoded, decoded.citations, *decoded.citations):
+            self.assertNotIn(rendered, repr(value))
 
     def test_passage_attributions_are_kept_out_of_reprs(self) -> None:
         headings = (
@@ -883,7 +891,7 @@ class FullResearchTurn(unittest.TestCase):
         self.assertTrue(all(passage.attribution is None for passage in reply.passages))
         self.assertEqual(reply.sentences, (
             research_door.SentenceSpan(0, boundary, None, None, None),
-            research_door.SentenceSpan(boundary, length, "analysis", "sentence", ()),
+            research_door.SentenceSpan(boundary, length, "analysis", "sentence", (), ()),
         ))
 
     def test_text_and_terminal_spans_refuse_malformed_composition(self) -> None:

@@ -10,10 +10,18 @@
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice) AS (VALUES $nightly_suites)
+                WITH suites(slice, requires_generation) AS (VALUES $nightly_suites),
+                live_generation AS (
+                    SELECT EXISTS (
+                        SELECT 1 FROM index_generations
+                        WHERE collection = '$collection' AND state = '$live_state'
+                    ) AS present
+                )
                 SELECT suites.slice AS slice,
-                       CASE WHEN latest.verdict = 'fail' AND NOT latest.partial THEN 1 ELSE 0 END AS value
+                       CASE WHEN suites.requires_generation AND NOT live_generation.present THEN 0
+                            WHEN latest.verdict = 'fail' AND NOT latest.partial THEN 1 ELSE 0 END AS value
                 FROM suites
+                CROSS JOIN live_generation
                 LEFT JOIN LATERAL (
                     SELECT verdict, partial
                     FROM eval_runs
@@ -55,10 +63,18 @@
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice) AS (VALUES $nightly_suites)
+                WITH suites(slice, requires_generation) AS (VALUES $nightly_suites),
+                live_generation AS (
+                    SELECT EXISTS (
+                        SELECT 1 FROM index_generations
+                        WHERE collection = '$collection' AND state = '$live_state'
+                    ) AS present
+                )
                 SELECT suites.slice AS slice,
-                       CASE WHEN latest.partial THEN 1 ELSE 0 END AS value
+                       CASE WHEN suites.requires_generation AND NOT live_generation.present THEN 0
+                            WHEN latest.partial THEN 1 ELSE 0 END AS value
                 FROM suites
+                CROSS JOIN live_generation
                 LEFT JOIN LATERAL (
                     SELECT partial
                     FROM eval_runs
@@ -100,10 +116,19 @@
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice) AS (VALUES $nightly_suites)
+                WITH suites(slice, requires_generation) AS (VALUES $nightly_suites),
+                live_generation AS (
+                    SELECT EXISTS (
+                        SELECT 1 FROM index_generations
+                        WHERE collection = '$collection' AND state = '$live_state'
+                    ) AS present
+                )
                 SELECT suites.slice AS slice,
-                       COALESCE(EXTRACT(EPOCH FROM (now() - latest.started_at)), $missing_age_seconds) AS value
+                       CASE WHEN suites.requires_generation AND NOT live_generation.present THEN 0
+                            ELSE COALESCE(EXTRACT(EPOCH FROM (now() - latest.started_at)), $missing_age_seconds)
+                       END AS value
                 FROM suites
+                CROSS JOIN live_generation
                 LEFT JOIN LATERAL (
                     SELECT started_at
                     FROM eval_runs

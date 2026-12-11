@@ -30,6 +30,11 @@ _ROW_KEYS: Final = frozenset({"gen_id", "corpus_lockfile", "state"})
 
 
 @dataclass(frozen=True, slots=True)
+class NoLiveGeneration(Problem):
+    """A successful read found no live generation for the collection."""
+
+
+@dataclass(frozen=True, slots=True)
 class GenerationAccess:
     """The recorded identity, corpus lockfile, and state of a resolved generation."""
 
@@ -152,12 +157,13 @@ def resolve_generation(
             return Problem("generation record row is invalid", logs_fix)
         rows.append(row)
     if not rows:
-        detail = (
-            f"no live {COLLECTION} generation on the {stack_name} stack"
-            if name is None
-            else f"generation {name} is not recorded on the {stack_name} stack"
+        if name is None:
+            return NoLiveGeneration(
+                f"no live {COLLECTION} generation on the {stack_name} stack", selection_fix,
+            )
+        return Problem(
+            f"generation {name} is not recorded on the {stack_name} stack", selection_fix,
         )
-        return Problem(detail, selection_fix)
     if len(rows) > 1:
         if name is None:
             return Problem(

@@ -1,4 +1,4 @@
-"""The ``research-qa@7`` definition over a Research turn.
+"""The ``research-qa@9`` definition over a Research turn.
 
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
@@ -49,7 +49,7 @@ carry the sentence, and the slice fails when the rule reads no case.
 
 A slice passes when at least one counted case ran, every counted case is
 free of problems, and every counted answer passes the rows defined by
-``answer-gates@5``. The zero-tolerance slices, lookup, unanswerable,
+``answer-gates@7``. The zero-tolerance slices, lookup, unanswerable,
 section attribution, treatment, and existence, also require every counted
 case to pass its category rule. Unanswerable reports the gated count and
 fails as unproven when no case was gated. Treatment reports its reached
@@ -91,6 +91,7 @@ from gideon.evaluation import (
     report_readings,
     research_door,
     span_grounding,
+    width,
 )
 from gideon.evaluation.decision import DecisionMetric
 from gideon.evaluation.evalset import (
@@ -116,7 +117,7 @@ from gideon.host.report import Problem
 from gideon.turn.events import EndWord
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@7"
+DEFINITION_ID: Final[str] = "research-qa@9"
 RUN_KEY: Final[str] = "research-qa"
 # The unanswerable templates whose support level is reported by id and never gated.
 REPORTED_TEMPLATES: Final[frozenset[str]] = frozenset({"unanswerable@2"})
@@ -529,7 +530,10 @@ def _read_answer(
         report_readings.ReportFacts(row.sections, row.displayed_hits) if reads_report and row.sections is not None else None
     )
     answer_reading = (
-        answer_gates.measure(reply.answer, question, reply.passages, chunks, report=row.report)
+        answer_gates.measure(
+            reply.answer, question, reply.passages, chunks, report=row.report,
+            placed_citations=tuple(citation for span in reply.sentences for citation in span.citations or ()),
+        )
         if text else answer_gates.Reading()
     )
     return replace(turn, report_facts=report_facts, answer_reading=answer_reading)
@@ -537,11 +541,12 @@ def _read_answer(
 
 def _grade_support(
     case_id: str, reply: research_door.FullReply, prompt: judge.JudgePrompt, context: RunContext,
+    *, recorder: width.Recorder[KeptTurn], checkpoint: Callable[[], None],
 ) -> span_grounding.Reading:
     claims = span_grounding.find_claims(reply)
     outcomes: list[span_grounding.ClaimOutcome] = []
     for claim in claims.claims:
-        context.checkpoint()
+        checkpoint()
         prepared = span_grounding.prepare_claim(reply, claim)
         seconds = "unknown"
         if isinstance(prepared, span_grounding.ClaimRequest):
@@ -564,8 +569,14 @@ def _grade_support(
         else:
             outcome = prepared
         outcomes.append(outcome)
-        context.progress(f"span grounding {case_id} claim {outcome.ordinal}: {outcome.result}, seconds {seconds}")
+        recorder.progress(f"span grounding {case_id} claim {outcome.ordinal}: {outcome.result}, seconds {seconds}")
     return span_grounding.Reading(tuple(outcomes), claims.unread, claims.citation_only)
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnItem:
+    case_id: str
+    message_id: str | None = None
 
 
 def _run_turns(
@@ -573,10 +584,12 @@ def _run_turns(
     expected_hash: str, context: RunContext, prompt: judge.JudgePrompt | None, reading: _Reading,
     *, support_prompt: judge.JudgePrompt | None, unsigned: bool = False,
 ) -> dict[str, _Turn]:
-    turns: dict[str, _Turn] = {}
-    for case_id in case_ids:
-        context.checkpoint()
-        message_id = context.message_id_factory()
+    def prepare(item: _TurnItem) -> _TurnItem:
+        return replace(item, message_id=context.message_id_factory())
+
+    def work(item: _TurnItem, recorder: width.Recorder[KeptTurn], checkpoint: Callable[[], None]) -> _Turn:
+        case_id, message_id = item.case_id, item.message_id
+        assert message_id is not None
         case = eval_set.cases_by_id[case_id]
         question = cast(str, case["question"])
         reply = research_door.send_full(
@@ -606,7 +619,7 @@ def _run_turns(
             if reply.elapsed is not None:
                 seconds = f"{reply.elapsed:.2f}"
         pool_size = 0 if turn.retrieval is None else len(turn.retrieval.chunk_ids)
-        context.progress(
+        recorder.progress(
             f"research-qa {case_id}: {turn.problem or turn.end}, pool {pool_size}, "
             f"evidence {len(turn.evidence)}, attempts {turn.attempts}, seconds {seconds}"
         )
@@ -614,7 +627,7 @@ def _run_turns(
             reference = None if prompt is None else reference_answer(eval_set, case_id)
             if prompt is not None and reference is not None:
                 assert context.served_model_name is not None and context.judge_retry is not None
-                context.checkpoint()
+                checkpoint()
                 grading = judge.grade(
                     context.host, context.production_dir,
                     served_model_name=context.served_model_name,
@@ -622,18 +635,24 @@ def _run_turns(
                     slots={"question": question, "reference": reference, "candidate": reply.answer},
                     retry=context.judge_retry,
                 )
-                if context.keep is not None:
-                    context.keep(KeptTurn(case_id, message_id, question, reference, reply.answer, reply.passages))
-                context.progress(progress_line(case_id, 1, grading))
+                if recorder.keep is not None:
+                    recorder.keep(KeptTurn(case_id, message_id, question, reference, reply.answer, reply.passages))
+                recorder.progress(progress_line(case_id, 1, grading))
                 turn = replace(turn, grading=grading)
             if support_prompt is not None:
-                turn = replace(turn, support=_grade_support(case_id, reply, support_prompt, context))
+                turn = replace(turn, support=_grade_support(
+                    case_id, reply, support_prompt, context, recorder=recorder, checkpoint=checkpoint,
+                ))
         if not unsigned and isinstance(reply, research_door.FullReply) and turn.problem is None:
-            context.checkpoint()
+            checkpoint()
             turn = _read_answer(turn, reply, question, context, reads_report=reading.reads_report)
-        del reply
-        turns[case_id] = turn
-    return turns
+        return turn
+
+    turns = width.ordered_map(
+        (_TurnItem(case_id) for case_id in case_ids), work, width=context.width,
+        checkpoint=context.checkpoint, progress=context.progress, keep=context.keep, prepare=prepare,
+    )
+    return dict(zip(case_ids, turns, strict=True))
 
 
 def _gold(case: Case, must_cite: Mapping[str, tuple[str, ...]], case_id: str) -> tuple[omission.GoldEntry, ...]:

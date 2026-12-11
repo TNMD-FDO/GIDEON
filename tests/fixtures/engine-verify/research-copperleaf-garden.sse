@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-fixture-copperleaf-garden","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-copperleaf-garden","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":"The garden board must display a drawing of the proposed route at the entrance before replacing the footpath [SRC:1]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-copperleaf-garden","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":" The board must give plot holders a way to submit comments on the drawing [SRC:1]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-copperleaf-garden","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":""},"logprobs":null,"finish_reason":"stop"}]}
+
+data: [DONE]
+

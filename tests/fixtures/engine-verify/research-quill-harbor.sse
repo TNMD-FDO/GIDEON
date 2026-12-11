@@ -1,0 +1,14 @@
+data: {"id":"chatcmpl-fixture-quill-harbor","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-quill-harbor","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":"A harbor board must post written notice at the pier entrance before a planned closure [SRC:1]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-quill-harbor","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":" The notice must state the reason for the closure and explain how to request review [SRC:1]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-quill-harbor","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":" When there is an immediate hazard, the board may close the pier first [SRC:2]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-quill-harbor","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":" The board must then post notice as soon as it can safely do so and explain the hazard [SRC:2]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-quill-harbor","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":""},"logprobs":null,"finish_reason":"stop"}]}
+
+data: [DONE]
+

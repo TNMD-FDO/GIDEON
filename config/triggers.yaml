@@ -5,6 +5,9 @@
 # the demand map. For omission, each slice contributes its newest reading per
 # release, with the newest readings forming the first value and the preceding
 # readings forming the second, so `runs: 2` compares those two totals.
+# An `any:` condition fires when at least one clause holds.
+# The `candidates` figures count accepted candidates still waiting and whole
+# days since the oldest waiting candidate was reviewed.
 # Thresholds are starting values; the format is the loader's,
 # gideon/improvement/triggers.py, and a refusal names
 # docs/runbooks/release-files.md §7.
@@ -109,3 +112,18 @@ triggers:
       op: above
       value: 300
     says: The bulk embedding server may be proposed when query embedding's p95 passes 300 ms while a corpus build runs.
+
+  - id: eval-set-cut
+    reopens: §18.2
+    register: M34
+    measure: candidates
+    state: watching
+    condition:
+      any:
+        - figure: accepted_waiting
+          op: at-least
+          value: 30
+        - figure: oldest_waiting_days
+          op: at-least
+          value: 90
+    says: The next eval set version's cut may be proposed when either starting threshold is met, with at least 30 accepted candidates waiting or the oldest waiting at least 90 days.

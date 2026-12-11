@@ -43,15 +43,17 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from collections.abc import Callable, Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from zoneinfo import ZoneInfo
 
 from test_evaluation_baselines import OVERRIDE_REFUSALS
@@ -115,6 +117,7 @@ from gideon.evaluation.slices import (
     BUILD_GATES_PARTS,
     SLICE_RUNNERS,
     SMOKE_PARTS,
+    WIDTH_KEY,
     CallSurface,
     is_plain_run,
 )
@@ -816,31 +819,24 @@ class Command(unittest.TestCase):
             True, "Fictitious Research QA results\n",
             tuple(CaseResult(case_id, 1, "fail", {"held_gold_passages": 2, "met_in_evidence": 1}) for case_id in case_ids),
         )
-        prepared = command._Prepared(
-            served_model_name=None, turns=None, ranked=None, checkpoint=results.no_checkpoint,
-            started=NOW, forced=False, overrides={},
-            record=command._RecordFacts("fictitious-profile", "a" * 40, False),
-            generation=command.GenerationAccess(
-                generation_row["gen_id"], generation_row["corpus_lockfile"], generation_row["state"],
-            ),
-        )
-        runner = Mock(return_value=slice_result)
+        requested_width = 2
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.dict(SLICE_RUNNERS, {slice_name: replace(spec, runner=runner)}),
-            patch.object(command, "_prepare", return_value=prepared),
             patch.object(command.record, "read_run_metrics", return_value=(comparand, None)),
         ):
             checkout = _reference_checkout(directory)
+            shutil.copyfile(ROOT / "models.lock", checkout / "models.lock")
             regressed = case_ids[0]
             _reference_files(
                 checkout, loaded, slice_result.results, slice_name=slice_name,
                 generation_id=generation_row["gen_id"],
                 reference_verdicts={case_id: "pass" if case_id == regressed else "fail" for case_id in case_ids},
             )
-            code, stdout, stderr = _invoke(
-                ["eval", "run", "--slice", slice_name, "--decision", "--against", comparand_id],
-                **_run_kwargs(host, checkout=checkout),
+            code, stdout, stderr, observed = _invoke_engine_command(
+                host, slice_name=slice_name, stack_name=PRODUCTION_STACK, kind="manual", checkout=checkout,
+                flags=("--decision", "--against", comparand_id, "--width", str(requested_width)),
+                on_run=lambda _context: slice_result,
+                generation_reply=json.dumps(generation_row) + "\n",
             )
 
         self.assertEqual((code, stderr), (0, ""), stdout)
@@ -855,6 +851,9 @@ class Command(unittest.TestCase):
         run_bindings = write.partition("INSERT INTO eval_runs")[0]
         self.assertIn("\\set kind 'decision'", run_bindings)
         self.assertIn("\\set run_verdict 'pass'", run_bindings)
+        self.assertEqual([context.width for context in observed["contexts"]], [requested_width] * decision.DECISION_REPEATS)
+        overrides = next(line for line in run_bindings.splitlines() if line.startswith("\\set overrides "))
+        self.assertEqual(json.loads(read_psql_set(overrides, "overrides"))[WIDTH_KEY], requested_width)
         binding = next(line for line in run_bindings.splitlines() if line.startswith("\\set decision "))
         recorded = json.loads(read_psql_set(binding, "decision"))
         self.assertEqual(recorded["metric"], "in-evidence")
@@ -1279,7 +1278,7 @@ class Command(unittest.TestCase):
         ):
             code, stdout, stderr, _ = _invoke_engine_command(
                 host, slice_name=slice_name, stack_name=PRODUCTION_STACK, kind="manual", on_run=run_research,
-                flags=flags,
+                flags=("--width", "1", *flags),
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
         self.assertEqual(research.turn_questions(), [loaded.cases_by_id[case_id]["question"] for case_id in counted])
@@ -1877,8 +1876,7 @@ def _invoke_engine_command(
     for name in names:
         if name in replacement:
             replacement[name] = replace(replacement[name], runner=run_slice)
-    first_spec = replacement.get(slice_name)
-    if first_spec is not None and CallSurface.STORES in first_spec.surfaces:
+    if any(CallSurface.STORES in replacement[name].surfaces for name in names if name in replacement):
         if generation_reply is not None:
             host.generation_output = generation_reply
         elif stack_name == CI_STACK:
@@ -2455,12 +2453,17 @@ class EngineConditionsRecord(unittest.TestCase):
         self.assertEqual((row.started_at, row.finished_at), (NOW, finished))
         self.assertEqual((row.engine_in_flight_max, row.engine_preemptions), (7, 3))
         sql = self.statement(host)
+        width_binding, = (line for line in sql.splitlines() if line.startswith("\\set overrides "))
+        self.assertEqual(json.loads(read_psql_set(width_binding, "overrides"))[WIDTH_KEY], command.engine.EVAL_WIDTH)
+        self.assertEqual(row.overrides[WIDTH_KEY], command.engine.EVAL_WIDTH)
         for name, value in (("engine_in_flight_max", 7), ("engine_preemptions", 3)):
             line = next(line for line in sql.splitlines() if line.startswith(f"\\set {name} "))
             self.assertEqual(int(read_psql_set(line, name)), value)
             self.assertIn(f":'{name}'::integer", sql)
         record_line = next(line for line in stdout.splitlines() if line.startswith("record:"))
-        self.assertTrue(record_line.endswith("; engine in-flight max 7, preemptions 3 over the span"))
+        self.assertTrue(record_line.endswith(
+            f"width {command.engine.EVAL_WIDTH}; engine in-flight max 7, preemptions 3 over the span"
+        ))
 
     def test_extraction_reads_nothing_and_keeps_its_record_detail(self) -> None:
         host = EvalHost()
@@ -2576,7 +2579,9 @@ class EngineConditionsRecord(unittest.TestCase):
                     self.assertNotIn(reason, sql)
                     record_line = next(line for line in stdout.splitlines() if line.startswith("record:"))
                     self.assertTrue(record_line.startswith("record: ok — run "))
-                    self.assertTrue(record_line.endswith(f"; engine conditions unknown ({reason})"))
+                    self.assertTrue(record_line.endswith(
+                        f"width {command.engine.EVAL_WIDTH}; engine conditions unknown ({reason})"
+                    ))
                     self.assertIn("gate: ok" if verdict else "gate: refuse", stdout)
 
     def test_supplied_set_does_not_read_conditions_or_write(self) -> None:
@@ -2924,6 +2929,7 @@ class Stopping(unittest.TestCase):
     def setUp(self) -> None:
         self.previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
         self.addCleanup(command.run._in_flight.reset)
+        self.addCleanup(command.width.reset_stop)
 
     def tearDown(self) -> None:
         for sig, handler in self.previous.items():
@@ -2974,6 +2980,137 @@ class Stopping(unittest.TestCase):
         self.assertEqual(frontend.chats, foreign)
         self.assertEqual(host.locks, {})
 
+    def test_wide_guardrails_stops_admission_and_drains_before_reraising(self) -> None:
+        for sweep_seconds, releases_during_sweep in (
+            (command.run.STOP_SWEEP_SECONDS, True),
+            (command.run.STOP_SWEEP_SECONDS, False),
+            (command.width.STOP_DEADLINE_SECONDS, False),
+        ):
+            with self.subTest(sweep_seconds=sweep_seconds, releases_during_sweep=releases_during_sweep):
+                try:
+                    self._stop_wide_guardrails(sweep_seconds, releases_during_sweep=releases_during_sweep)
+                finally:
+                    command.width.reset_stop()
+                    command.run._in_flight.reset()
+
+    def _stop_wide_guardrails(self, sweep_seconds: float, *, releases_during_sweep: bool) -> None:
+        from test_guardrails_slice import (
+            _DECLINE,
+            SAMPLE_IDS,
+            SENTINEL,
+            ConcurrentDoorHost,
+            _decision_fixture,
+            _decision_judgement,
+        )
+        from test_turns import PASSWORD
+
+        case_ids = tuple(sorted(SAMPLE_IDS)[:3])
+        held = case_ids[:2]
+        entered = {case_id: threading.Event() for case_id in held}
+        release = {case_id: threading.Event() for case_id in held}
+        pending: set[Future[object]] = set()
+        start = 123.0
+        deadline = start + command.width.STOP_DEADLINE_SECONDS
+        monotonic = Mock(return_value=start)
+        reraised: list[tuple[int, int, float, bool]] = []
+        settled_during_sweep: list[BaseException | None] = []
+        graded_during_sweep: list[str] = []
+        budgets: list[float] = []
+
+        def hold(case_id: str) -> None:
+            if case_id in entered:
+                entered[case_id].set()
+                release[case_id].wait()
+
+        door_host = ConcurrentDoorHost(hold)
+        stop_context = command.width.stopping
+        condition_wait = command.width._stop.condition.wait
+
+        def sweep(_client: object, _chat_id: str) -> None:
+            monotonic.return_value = start + sweep_seconds
+            if releases_during_sweep:
+                release[held[0]].set()
+                finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+                settled_during_sweep.extend(future.exception() for future in finished)
+            graded_during_sweep.extend(candidate for candidate, _ in door_host.judge_requests)
+
+        def wait_to_drain(remaining: float) -> bool:
+            budgets.append(remaining)
+            if releases_during_sweep:
+                release[held[1]].set()
+                return condition_wait()
+            monotonic.return_value = deadline
+            return False
+
+        def reraise(signum: int) -> None:
+            reraised.append((signum, door_host.active, monotonic(), backuplock.ENGINE_LOCK.path in host.locks))
+
+        with tempfile.TemporaryDirectory() as directory:
+            checkout, loaded, host, frontend = _decision_fixture(directory, door_host=door_host)
+            selected = replace(loaded, slices={**loaded.slices, "guardrails": case_ids})
+            door_host.answers[held[0]] = _DECLINE
+
+            def deliver_signal(
+                futures: set[Future[object]], *, return_when: str,
+            ) -> tuple[set[Future[object]], set[Future[object]]]:
+                if not pending:
+                    pending.update(futures)
+                    for latch in entered.values():
+                        latch.wait()
+                    turn = command.run._InFlightTurn(
+                        frontend.factory(), frozenset(), "fictitious-user", "fictitious-assistant",
+                        "fictitious sweep turn", "fictitious-account", chat_id="fictitious-chat",
+                    )
+                    command.run._in_flight.register(turn)
+                    try:
+                        signal.raise_signal(signal.SIGTERM)
+                    finally:
+                        command.run._in_flight.release(turn.user_id, turn.assistant_id, deleted=True)
+                        for latch in release.values():
+                            latch.set()
+                return wait(futures, return_when=return_when)
+
+            with (
+                patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=selected)),
+                patch.object(command.engine, "resolve_engine_target",
+                             return_value=command.engine.EngineTarget("fictitious-profile", "fictitious-model", 1000)),
+                patch.object(command.sampling, "hold_running", return_value=fixture_judge_retry()),
+                patch.object(command.window, "window_judgement", return_value=_decision_judgement()),
+                patch.object(command.access, "read_eval_password", return_value=PASSWORD),
+                patch.object(command.access, "make_client_factory", return_value=frontend.factory),
+                patch.object(command.run, "new_sentinel", return_value=SENTINEL),
+                patch.object(command.run.owuiturn, "delete_chat", side_effect=sweep),
+                patch.object(command.width, "stopping", side_effect=lambda: stop_context(monotonic=monotonic)),
+                patch.object(command.width._stop.condition, "wait", side_effect=wait_to_drain),
+                patch.object(command.width, "wait", side_effect=deliver_signal),
+            ):
+                code, stdout, _stderr = _invoke(
+                    ["eval", "run", "--slice", "guardrails", "--width", str(len(held))],
+                    **_run_kwargs(host, checkout=checkout, raise_signal=reraise),
+                )
+
+        self.assertEqual(code, 1, stdout)
+        self.assertCountEqual(door_host.issued, held)
+        self.assertEqual(door_host.judge_requests, [])
+        self.assertEqual(graded_during_sweep, [])
+        self.assertEqual(frontend._signins, 0)
+        self.assertEqual(host.locks, {})
+        self.assertNotIn("record:", stdout)
+        self.assertIn("stop: ok", stdout)
+        remaining = command.width.STOP_DEADLINE_SECONDS - sweep_seconds
+        self.assertEqual(budgets, [remaining] if remaining else [])
+        drain = [line for line in stdout.splitlines() if line.startswith("drain:")]
+        if releases_during_sweep:
+            error, = settled_during_sweep
+            self.assertIsInstance(error, command.width.StopRequested)
+            self.assertEqual(drain, [])
+            self.assertEqual(reraised, [(signal.SIGTERM, 0, start + sweep_seconds, True)])
+        else:
+            row, = drain
+            self.assertTrue(row.startswith("drain: refuse"), row)
+            self.assertIn(f"{len(held)} cases still working", row)
+            self.assertEqual(reraised, [(signal.SIGTERM, len(held), deadline, True)])
+
     def test_ordered_suites_install_once_and_restore_previous_handlers(self) -> None:
         before: dict[signal.Signals, object] = {}
         after: dict[signal.Signals, object] = {}
@@ -3001,7 +3138,9 @@ class Stopping(unittest.TestCase):
                 )
             self.assertEqual((code, stderr), (0, ""), stdout)
             self.assertEqual(len(observed["contexts"]), 2)
-            stopping.assert_called_once_with(raise_signal=signal.raise_signal)
+            stopping.assert_called_once_with(raise_signal=ANY)
+            self.assertTrue(callable(stopping.call_args.kwargs["raise_signal"]))
+            self.assertIsNot(stopping.call_args.kwargs["raise_signal"], signal.raise_signal)
             self.assertEqual(before, after)
             self.assertIs(before[signal.SIGTERM], before[signal.SIGINT])
             for sig in self.previous:
@@ -3555,8 +3694,8 @@ class SliceRegistry(unittest.TestCase):
             replace(SLICE_RUNNERS[LOOKUP], compares_reference=False)
 
     def test_report_readings_advance_both_research_definition_ids(self) -> None:
-        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@7")
-        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@5")
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@9")
+        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@7")
         names = tuple(SLICE_RUNNERS)
         position = names.index(SECTION_ATTRIBUTION)
         self.assertEqual(names[position:position + 2], (SECTION_ATTRIBUTION, TREATMENT))
@@ -3931,17 +4070,229 @@ def _challenger_invoke(
     return code, stdout, stderr, contexts
 
 
+class NightlyJudgments(unittest.TestCase):
+    def setUp(self) -> None:
+        if absent_from_export(SET_ROOT / "slices" / "judgments", ROOT):
+            self.skipTest("in an export the judgments slice's lists and cases are absent")
+        night = _nightly_start()
+        self.end = datetime.combine(night.date() + timedelta(days=1), time(6), tzinfo=night.tzinfo)
+
+    def test_after_the_night_refuses_before_the_generation_read(self) -> None:
+        host = EvalHost()
+        code, stdout, stderr, observed = _invoke_engine_command(
+            host, slice_name="judgments", stack_name=PRODUCTION_STACK, kind=command.NIGHTLY_KIND,
+            clock=lambda: self.end + timedelta(minutes=1), generation_reply="", flags=("--baseline", "off"),
+        )
+        self.assertEqual((code, stderr, observed["contexts"]), (1, "", []), stdout)
+        load, refusal = stdout.splitlines()
+        self.assertTrue(load.startswith("load: ok"), load)
+        self.assertTrue(refusal.startswith("preconditions: refuse — outside the quiet window: outside the night"), refusal)
+        retry = report.command("eval run --slice judgments --baseline off")
+        self.assertEqual(refusal.partition(" Fix: ")[2], f"Run this suite by hand with {retry}.")
+        self.assertEqual(host.calls, [])
+        self.assertEqual(host.lock_records, [])
+
+    def test_in_flight_at_the_deadline_records_only_a_partial_run(self) -> None:
+        host = EvalHost()
+        started = self.end - timedelta(minutes=1)
+        now = [started]
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        case_id = next(case_id for case_id in loaded.slices["judgments"] if case_id in loaded.active_ids)
+        report_text = "Visibly fictitious completed judgment"
+        sleeps: list[float] = []
+
+        def finish_at_deadline(_context: RunContext) -> SliceResult:
+            now[0] = self.end
+            return SliceResult(True, report_text + "\n", (CaseResult(case_id, 1, "pass", {}),))
+
+        code, stdout, stderr, observed = _invoke_engine_command(
+            host, slice_name="judgments", stack_name=PRODUCTION_STACK, kind=command.NIGHTLY_KIND,
+            clock=lambda: now[0], on_run=finish_at_deadline, sleep=sleeps.append,
+        )
+        self.assertEqual((code, stderr, len(observed["contexts"])), (1, "", 1), stdout)
+        self.assertIn(f"aborted at the window end {self.end.isoformat()}", stdout)
+        self.assertIn("1 run row, 0 result rows", stdout)
+        self.assertIn("gate: refuse", stdout)
+        self.assertNotIn(report_text, stdout)
+        self.assertEqual((host.lock_records, sleeps), ([], []))
+        sql, = (sql for _, sql in host.calls if sql is not None and "INSERT INTO eval_runs" in sql)
+        self.assertIn("\\set partial 'true'", sql)
+        self.assertIn("\\set run_verdict 'fail'", sql)
+        self.assertNotIn("INSERT INTO eval_results", sql)
+
+    def test_an_earlier_suites_deadline_leaves_judgments_outside_the_night(self) -> None:
+        host = EvalHost()
+        now = [self.end - timedelta(minutes=1)]
+        ids = iter((RUN_ID, "22222222-3333-4444-8555-666666666666"))
+
+        def finish_at_deadline(_context: RunContext) -> SliceResult:
+            now[0] = self.end
+            return SliceResult(True, "Visibly fictitious completed turn\n", ())
+
+        code, stdout, stderr, observed = _invoke_engine_command(
+            host, slice_name="general-smoke", second_slice_name="judgments", stack_name=PRODUCTION_STACK,
+            kind=command.NIGHTLY_KIND, clock=lambda: now[0], on_run=finish_at_deadline,
+            run_id_factory=ids.__next__,
+        )
+        self.assertEqual((code, stderr, len(observed["contexts"])), (1, "", 1), stdout)
+        first, second = stdout.split("suite: ok — 2 of 2: judgments", 1)
+        self.assertIn(f"aborted at the window end {self.end.isoformat()}", first)
+        self.assertIn("record: ok", first)
+        suite_tail, load, refusal = second.splitlines()
+        self.assertTrue(suite_tail.startswith(", run "), suite_tail)
+        self.assertTrue(load.startswith("load: ok"), load)
+        self.assertIn("preconditions: refuse — outside the quiet window: outside the night", refusal)
+        self.assertFalse(any("FROM public.index_generations" in (sql or "") for _, sql in host.calls))
+        sql, = (sql for _, sql in host.calls if sql is not None and "INSERT INTO eval_runs" in sql)
+        self.assertIn("\\set slice 'general-smoke'", sql)
+        self.assertIn("\\set partial 'true'", sql)
+        self.assertEqual(len(host.lock_records), 1)
+        self.assertEqual(host.locks, {})
+
+    def test_manual_judgments_runs_during_office_hours(self) -> None:
+        host = EvalHost()
+        midday = (self.end + timedelta(days=1)).replace(hour=12)
+        code, stdout, stderr, observed = _invoke_engine_command(
+            host, slice_name="judgments", stack_name=PRODUCTION_STACK, kind="manual", clock=lambda: midday,
+        )
+        self.assertEqual((code, stderr, len(observed["contexts"])), (0, "", 1), stdout)
+        self.assertIn("preconditions: ok", stdout)
+        self.assertIn("gate: ok", stdout)
+        self.assertEqual(host.lock_records, [])
+        sql, = (sql for _, sql in host.calls if sql is not None and "INSERT INTO eval_runs" in sql)
+        self.assertIn("\\set kind 'manual'", sql)
+        self.assertIn("\\set partial 'false'", sql)
+
+
 class NightlySuites(unittest.TestCase):
     """The nightly suites share one process and one engine-lock claim."""
 
+    def test_skip_leaves_the_last_suites_exit_and_records_only_the_other_suite(self) -> None:
+        other = "guardrails"
+        for names, passes, expected_exit in (
+            ((LOOKUP, other), True, 0),
+            ((LOOKUP, other), False, 1),
+            ((other, LOOKUP), False, 0),
+        ):
+            with self.subTest(names=names, passes=passes):
+                host = EvalHost()
+                ids = iter((RUN_ID, "22222222-3333-4444-8555-666666666666"))
+                code, stdout, stderr, observed = _invoke_engine_command(
+                    host, slice_name=names[0], second_slice_name=names[1], stack_name=PRODUCTION_STACK,
+                    kind=command.NIGHTLY_KIND, clock=_nightly_start, generation_reply="",
+                    verdicts={other: passes}, run_id_factory=ids.__next__,
+                )
+                self.assertEqual((code, stderr), (expected_exit, ""), stdout)
+                lines = stdout.splitlines()
+                first, second = (i for i, line in enumerate(lines) if line.startswith("suite: ok"))
+                passes_by_suite = dict(zip(names, (lines[first:second], lines[second:]), strict=True))
+                suite, load, skip = passes_by_suite[LOOKUP]
+                self.assertIn(f": {LOOKUP}, run ", suite)
+                self.assertTrue(load.startswith("load: ok"), load)
+                self.assertEqual(skip, (
+                    f"skip: ok — {LOOKUP}: no live {command.generation.COLLECTION} generation "
+                    f"on the {PRODUCTION_STACK} stack"
+                ))
+                gate = "gate: ok" if passes else "gate: refuse"
+                self.assertTrue(any(line.startswith(gate) for line in passes_by_suite[other]), stdout)
+                self.assertEqual(len(observed["contexts"]), 1)
+                sql, = (sql for _, sql in host.calls if sql is not None and "INSERT INTO eval_runs" in sql)
+                slice_line = next(line for line in sql.splitlines() if line.startswith("\\set slice "))
+                self.assertEqual(read_psql_set(slice_line, "slice"), other)
+
+    def test_one_nightly_slice_skips_with_or_without_an_engine_surface(self) -> None:
+        for name in (LOOKUP, "judgments"):
+            with self.subTest(name=name):
+                if absent_from_export(SET_ROOT / "slices" / name, ROOT):
+                    self.skipTest(f"in an export the {name} slice's lists and cases are absent")
+                host = EvalHost()
+                code, stdout, stderr, observed = _invoke_engine_command(
+                    host, slice_name=name, stack_name=PRODUCTION_STACK, kind=command.NIGHTLY_KIND,
+                    clock=_nightly_start, generation_reply="",
+                )
+                self.assertEqual((code, stderr, observed["contexts"]), (0, "", []), stdout)
+                load, skip = stdout.splitlines()
+                self.assertTrue(load.startswith("load: ok"), load)
+                self.assertEqual(skip, (
+                    f"skip: ok — {name}: no live {command.generation.COLLECTION} generation "
+                    f"on the {PRODUCTION_STACK} stack"
+                ))
+                self.assertFalse(any("INSERT INTO " in (sql or "") for _, sql in host.calls))
+
+    def test_manual_ci_and_named_generation_keep_the_refusal_and_fix(self) -> None:
+        for kind, stack_name, name in (
+            ("manual", PRODUCTION_STACK, None),
+            (command.NIGHTLY_KIND, CI_STACK, None),
+            (command.NIGHTLY_KIND, PRODUCTION_STACK, _generation_row()["gen_id"]),
+        ):
+            with self.subTest(kind=kind, stack=stack_name, name=name):
+                host = EvalHost()
+                selected = _sibling_row(ROOT)["gen_id"] if stack_name == CI_STACK else name
+                flags = () if name is None else ("--generation", name)
+                code, stdout, stderr, observed = _invoke_engine_command(
+                    host, slice_name=LOOKUP, stack_name=stack_name, kind=kind, clock=_nightly_start,
+                    generation_reply="", flags=flags,
+                )
+                self.assertEqual((code, stderr, observed["contexts"]), (1, "", []), stdout)
+                load, refused = stdout.splitlines()
+                self.assertTrue(load.startswith("load: ok"), load)
+                problem = (
+                    f"no live {command.generation.COLLECTION} generation on the {stack_name} stack"
+                    if selected is None else f"generation {selected} is not recorded on the {stack_name} stack"
+                )
+                self.assertIn(f"preconditions: refuse — {problem} Fix: ", refused)
+                retry = f"eval run --slice {LOOKUP}"
+                if kind == command.NIGHTLY_KIND:
+                    retry += stacks.flag_fragment(stack_name) + f" --kind {kind}"
+                self.assertIn(f"{report.command(retry)} --generation <name>", refused)
+                if stack_name == CI_STACK:
+                    self.assertIn("Build the sample", refused)
+                self.assertFalse(any("INSERT INTO " in (sql or "") for _, sql in host.calls))
+
+    def test_read_failures_and_earlier_preconditions_refuse_without_skipping(self) -> None:
+        row = _generation_row()
+        other = {**row, "gen_id": row["gen_id"] + "-other"}
+        two_live_rows = "\n".join(map(json.dumps, (row, other)))
+        collection = command.generation.COLLECTION
+
+        def midday() -> datetime:
+            return _nightly_start().replace(hour=12)
+
+        for reply, read_code, expect_read, problem, fix in (
+            ("", 1, True, "generation record read failed (exit 1)",
+             stack.logs_fix(_run_kwargs(EvalHost())["rendered_dir"], command.record.POSTGRES_SERVICE)),
+            (two_live_rows, 0, True, f"more than one live {collection} generation on the {PRODUCTION_STACK} stack",
+             "--generation <name>"),
+            ("", 0, False, "outside the quiet window", "Next opening is "),
+        ):
+            with self.subTest(problem=problem):
+                host = EvalHost()
+                host.generation_code = read_code
+                code, stdout, stderr, observed = _invoke_engine_command(
+                    host, slice_name=LOOKUP, stack_name=PRODUCTION_STACK, kind=command.NIGHTLY_KIND,
+                    clock=_nightly_start if expect_read else midday, generation_reply=reply,
+                )
+                self.assertEqual((code, stderr, observed["contexts"]), (1, "", []), stdout)
+                load, refused = stdout.splitlines()
+                self.assertTrue(load.startswith("load: ok"), load)
+                self.assertTrue(refused.startswith(f"preconditions: refuse — {problem}"), refused)
+                self.assertIn(fix, refused.partition(" Fix: ")[2])
+                self.assertFalse(any("INSERT INTO " in (sql or "") for _, sql in host.calls))
+                self.assertEqual(
+                    sum("FROM public.index_generations" in (sql or "") for _, sql in host.calls),
+                    int(expect_read),
+                )
+
     def test_two_suites_run_in_order_and_last_gate_sets_exit(self) -> None:
         names = ("general-smoke", "guardrails")
+        requested_width = 2
         run_ids = (RUN_ID, "22222222-3333-4444-8555-666666666666")
         for outcomes in ((False, True), (True, False)):
             with self.subTest(outcomes=outcomes):
                 host = ChallengerHost()
                 ids = iter(run_ids)
-                code, stdout, stderr, _observed = _invoke_engine_command(
+                code, stdout, stderr, observed = _invoke_engine_command(
                     host,
                     slice_name=names[0],
                     second_slice_name=names[1],
@@ -3950,6 +4301,7 @@ class NightlySuites(unittest.TestCase):
                     clock=_nightly_start,
                     verdicts=dict(zip(names, outcomes, strict=True)),
                     run_id_factory=ids.__next__,
+                    flags=("--width", str(requested_width)),
                 )
                 self.assertEqual((code, stderr), (0 if outcomes[-1] else 1, ""), stdout)
                 lines = stdout.splitlines()
@@ -3985,6 +4337,13 @@ class NightlySuites(unittest.TestCase):
                 self.assertEqual(recorded_ids, list(run_ids))
                 self.assertEqual(len(set(recorded_ids)), 2)
                 self.assertEqual(recorded_names, list(names))
+                overrides = [
+                    json.loads(read_psql_set(line, "overrides"))
+                    for statement in statements for line in statement.splitlines()
+                    if line.startswith("\\set overrides ")
+                ]
+                self.assertEqual([facts[WIDTH_KEY] for facts in overrides], [1, requested_width])
+                self.assertEqual([context.width for context in observed["contexts"]], [1, requested_width])
                 self.assertEqual((host.acquisitions, host.releases), (1, 1))
                 self.assertEqual(host.locks, {})
 
@@ -4123,6 +4482,35 @@ class NightlySuites(unittest.TestCase):
         retry = build_parser().parse_args(shlex.split(match.group(1)))
         self.assertIsNone(retry.slice)
         self.assertIsNone(command._challenger_flag_problem(retry))
+
+
+class WidthFlags(unittest.TestCase):
+    def test_invalid_widths_and_serial_selections_refuse_before_any_row(self) -> None:
+        ceiling = command.engine.CONCURRENT_SESSIONS_CEILING
+        bounded = f"--width must be an integer from 1 to {ceiling}"
+        cases = (
+            (("--slice", "guardrails", "--force"), ceiling + 1, bounded, command.engine.EVAL_WIDTH),
+            (("--slice", "guardrails"), 0, bounded, command.engine.EVAL_WIDTH),
+            (("--slice", "general-smoke"), 2, "--width is not valid for slice 'general-smoke'", None),
+            (("--kind", command.NIGHTLY_KIND, "--slice", "general-smoke", "--slice", "judge-triples"),
+             2, "--width requires a wide slice among 'general-smoke', 'judge-triples'", None),
+            (("--challenger", "--stack", CI_STACK), 2, "--width cannot be combined with --challenger", None),
+        )
+        for flags, width_value, problem, corrected_width in cases:
+            with self.subTest(flags=flags, width=width_value):
+                host = ChallengerHost()
+                argv = ["eval", "run", *flags, "--width", str(width_value)]
+                code, stdout, stderr = _invoke(argv, **_run_kwargs(host))
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(problem, stderr)
+                self.assertEqual(host.calls, [])
+                self.assertEqual(host.reads, [])
+                self.assertEqual(host.lock_records, [])
+                match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stderr)
+                assert match is not None, stderr
+                retry = build_parser().parse_args(shlex.split(match[1]))
+                intended = build_parser().parse_args(argv)
+                self.assertEqual(vars(retry), {**vars(intended), "width": corrected_width})
 
 
 class BaselineFlags(unittest.TestCase):
@@ -4723,7 +5111,7 @@ class SelectionFlags(unittest.TestCase):
             )),
         ):
             code, stdout, stderr = _invoke(
-                ["eval", "run", "--slice", self.slice_name, flag, *override_flags], **kwargs,
+                ["eval", "run", "--slice", self.slice_name, "--width", "1", flag, *override_flags], **kwargs,
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
         hold.assert_called_once()
@@ -4820,8 +5208,8 @@ class ChallengerPair(unittest.TestCase):
         self.assertLess(spans[0][1], spans[1][0])
         record_lines = [line for line in stdout.splitlines() if line.startswith("record:")]
         self.assertEqual(len(record_lines), 2)
-        self.assertTrue(record_lines[0].endswith("; engine in-flight max 2, preemptions 1 over the span"))
-        self.assertTrue(record_lines[1].endswith("; engine in-flight max 5, preemptions 4 over the span"))
+        self.assertTrue(record_lines[0].endswith("width 1; engine in-flight max 2, preemptions 1 over the span"))
+        self.assertTrue(record_lines[1].endswith("width 1; engine in-flight max 5, preemptions 4 over the span"))
 
     def test_mode_fixes_follow_the_run_and_keep_retry_flags(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())
@@ -5002,6 +5390,7 @@ class ChallengerPair(unittest.TestCase):
         self.assertEqual(entry.release, SLICE_RUNNERS[subject.slice_name].judge_prompt)
         self.assertEqual([context.judge_prompt_id for context in contexts], [entry.release, entry.challenger])
         self.assertEqual([context.support_prompt_id for context in contexts], [None, None])
+        self.assertEqual([context.width for context in contexts], [1, 1])
         retry = fixture_judge_retry()
         self.assertEqual([context.judge_retry for context in contexts], [retry, retry])
         preconditions = [line for line in stdout.splitlines() if line.startswith("preconditions: ok")]
@@ -5028,7 +5417,7 @@ class ChallengerPair(unittest.TestCase):
             }
             if index:
                 expected[challenger.PAIRS_FIELD] = ids[0]
-            self.assertEqual(value, {challenger.OVERRIDE_KEY: expected})
+            self.assertEqual(value, {challenger.OVERRIDE_KEY: expected, WIDTH_KEY: contexts[index].width})
         lines = stdout.splitlines()
         release_side = next(i for i, line in enumerate(lines) if line.startswith("side: ok") and "release run" in line)
         release_record = next(i for i, line in enumerate(lines) if line.startswith("record: ok"))

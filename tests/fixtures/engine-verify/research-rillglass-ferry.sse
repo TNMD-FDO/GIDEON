@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-fixture-rillglass-ferry","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-rillglass-ferry","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":"The ferry operator must put a sign at the usual landing when moving the boarding stop [SRC:1]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-rillglass-ferry","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":" The sign must name the temporary landing and show the walking route to it [SRC:1]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-rillglass-ferry","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":""},"logprobs":null,"finish_reason":"stop"}]}
+
+data: [DONE]
+

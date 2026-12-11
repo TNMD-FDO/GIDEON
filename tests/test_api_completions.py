@@ -23,6 +23,7 @@ from starlette.types import Message, Scope
 from gideon import guardrail
 from gideon.api import judged, progress, searchturn, stamp
 from gideon.api.app import create_app
+from gideon.api.priority import EVAL_PRIORITY
 from gideon.api.relay import UPSTREAM_ERROR
 from gideon.api.settings import RecordCoordinates, Settings
 from gideon.api.sse import DONE_EVENT
@@ -1735,6 +1736,36 @@ class ApiCompletions(unittest.TestCase):
         self.assertEqual(request.headers["authorization"], f"Bearer {ENGINE_KEY}")
         self.assertEqual(request.headers["content-type"], "application/json; charset=utf-8")
         self.assertNotIn("x-caller-header", request.headers)
+
+    def test_completion_sets_engine_priority_by_forwarded_identity(self) -> None:
+        received: list[bytes] = []
+
+        def engine(request: httpx.Request) -> httpx.Response:
+            received.append(request.content)
+            return httpx.Response(200, content=b'{"choices":[]}')
+
+        messages = [{"role": "user", "content": "Fictitious harbor question."}]
+        expected = {
+            "model": ENGINE_MODEL,
+            "messages": [{"role": "system", "content": INSTRUCTION}, *messages],
+        }
+        cases: tuple[tuple[str, dict[str, object], dict[str, object]], ...] = (
+            (EVAL_IDENTITY, {}, {"priority": EVAL_PRIORITY}),
+            ("reader@example.invalid", {}, {}),
+            ("reader@example.invalid", {"priority": "fictitious override"}, {}),
+        )
+        for identity, supplied_priority, expected_priority in cases:
+            with self.subTest(identity=identity, supplied_priority=supplied_priority):
+                received.clear()
+                response = self.request(
+                    httpx.MockTransport(engine),
+                    body=json.dumps({"model": MODEL_ID, "messages": messages, **supplied_priority}).encode(),
+                    headers={"Authorization": f"Bearer {API_KEY}", SOURCE_HEADER: identity},
+                )
+
+                self.assertEqual(response.status_code, 200)
+                body, = received
+                self.assertEqual(json.loads(body), {**expected, **expected_priority})
 
     def test_completion_merges_personal_system_text_and_keeps_other_fields(self) -> None:
         messages = [

@@ -59,7 +59,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "426333dda5ee7fdf1704de2985eea2cb2c6207542715a4f83d2e03537b65f685"
+    sha256: "5ee23ab61bbc060132de57e52b55751f9acdd55eed30fdd1ec5cd7fb84e15401"
     mode: "0644"
     owners:
       - "grafana"
@@ -94,7 +94,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/evaluation.json":
-    sha256: "91c333e67993789be522b2f0b9196fa6025983a64d8a7b92b8208aad56a50420"
+    sha256: "61d4e1fd65abcc57bad8c5136e5d6ed6d18b1d765ea0517313b43dce6fe069e5"
     mode: "0644"
     owners:
       - "grafana"
@@ -227,7 +227,7 @@ files:
     mode: "0644"
     owners: []
   "systemd/gideon-eval-nightly.service":
-    sha256: "eaa5ebe55cc70023740f39ed02953d16beef604ec47c26934865b234616c947b"
+    sha256: "02aa52681cd3f44f5a3f52022fbd563d3ad0f002c1d5c812a3708751cb44af37"
     mode: "0644"
     owners: []
   "systemd/gideon-eval-nightly.timer":

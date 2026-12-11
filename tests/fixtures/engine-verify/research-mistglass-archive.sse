@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-fixture-mistglass-archive","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-mistglass-archive","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":"The archive must give the requester a written explanation that identifies the map and states why it refused inspection [SRC:1]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-mistglass-archive","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":" The archive must keep a copy of the written decision in the public inspection register [SRC:2]."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-mistglass-archive","object":"chat.completion.chunk","created":0,"model":"fixture-generator","choices":[{"index":0,"delta":{"content":""},"logprobs":null,"finish_reason":"stop"}]}
+
+data: [DONE]
+

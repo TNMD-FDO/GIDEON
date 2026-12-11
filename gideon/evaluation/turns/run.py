@@ -16,6 +16,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, Final, Protocol, cast, get_args
 
+from gideon.api.priority import EVAL_PRIORITY
 from gideon.evaluation import research_door
 from gideon.evaluation.turns import browser, chromium, classify, door, legal, session
 from gideon.evaluation.turns.cases import CASE_KINDS, Case
@@ -624,6 +625,7 @@ class UnfilteredTurnDriver:
             instruction=self._instruction,
             stream=False,
         )
+        body["priority"] = EVAL_PRIORITY
         response = engine.call_model_server(
             self._io,
             self._rendered_dir,

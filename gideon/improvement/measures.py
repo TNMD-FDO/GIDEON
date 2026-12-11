@@ -72,4 +72,5 @@ READERS: Final[Mapping[triggers.TriggerMeasure, MeasureReader]] = {
     "eval-set": MeasureReader(_EVAL_SET_FIGURES, _eval_set),
     "omission": MeasureReader(triggers.MEASURES["omission"], omissionruns.read),
     "span-grounding": MeasureReader(triggers.MEASURES["span-grounding"], supportruns.read),
+    "candidates": MeasureReader(triggers.MEASURES["candidates"], lambda context: context.candidates()),
 }

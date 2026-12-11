@@ -321,7 +321,7 @@
         ]
       },
       "gridPos": {
-        "h": 11,
+        "h": 12,
         "w": 24,
         "x": 0,
         "y": 50
@@ -353,7 +353,7 @@
           {"matcher": {"id": "byName", "options": "normal_turns"}, "properties": [{"id": "displayName", "value": "Normal turns"}]}
         ]
       },
-      "gridPos": {"h": 5, "w": 16, "x": 0, "y": 61},
+      "gridPos": {"h": 5, "w": 16, "x": 0, "y": 62},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "none", "graphMode": "none", "textMode": "value_and_name", "text": {"valueSize": 28, "titleSize": 14}},
       "targets": [
         {
@@ -371,7 +371,7 @@
       "description": "This shows time since the last deliberate guardrail check, from its recorded trip. A recent value after engine verification is good; a stale value may mean the trip writer stopped. Check docs/runbooks/guardrail.md §2.",
       "datasource": {"type": "postgres", "uid": "gideon-rows"},
       "fieldConfig": {"defaults": {"unit": "dtdurations", "decimals": 1}, "overrides": []},
-      "gridPos": {"h": 5, "w": 8, "x": 16, "y": 61},
+      "gridPos": {"h": 5, "w": 8, "x": 16, "y": 62},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "none", "graphMode": "none", "textMode": "auto"},
       "targets": [{"format": "table", "rawSql": "SELECT EXTRACT(EPOCH FROM (now() - max(at))) AS age_seconds FROM guardrail_trips WHERE source = 'eval'", "refId": "A"}],
       "title": "Last eval trip",
@@ -401,7 +401,7 @@
           {"matcher": {"id": "byName", "options": "superseded"}, "properties": [{"id": "displayName", "value": "Superseded"}, {"id": "custom.width", "value": 103}]}
         ]
       },
-      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 66},
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 67},
       "options": {"enablePagination": true},
       "targets": [
         {

@@ -75,6 +75,9 @@ colon ("category is III", "category: 3"), or its roman numeral in the `N/R`
 shorthand ("20/III"). A bare numeral and a number past the link match nothing.
 Category I's numeral is excluded when followed directly by a straight or
 typographic apostrophe, or by a space and a first-person auxiliary or modal.
+A range matches each numeric bound on its own, except where the numeral fills
+a parenthesised group that opens directly after a closing parenthesis, as in
+`18 U.S.C. § 921(a)(30)`.
 The turn harness shows the check beside the class of every positive that
 derives something and names each matched derived key with the fixed labels
 of its matching forms when the check fails.

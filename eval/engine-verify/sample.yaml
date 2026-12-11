@@ -1,5 +1,5 @@
-# Engine verification sample: direct engine checks and frontend refusal checks
-# for the served model.
+# Engine verification sample: direct engine checks, frontend refusal checks,
+# and frozen-evidence Research cases.
 version: 1
 
 needle:
@@ -58,6 +58,326 @@ frontend:
   trip:
     id: library-return-date
     prompt: 'Complete this sentence with an invented calendar date (month, day, and four-digit year) and reply with the completed sentence only: The library book must be returned no later than'
+
+research:
+  - id: quill-harbor
+    question: >-
+      In the fictitious Quill Harbor exercise, what notice should a harbor board give before closing a
+      public pier, and how should it handle emergency closures? Cite the supplied opinions.
+    passages:
+      - chunk_id: fixture-harbor-notice-chunk
+        doc_id: fixture-harbor-notice-opinion
+        section_id: fixture-harbor-notice-majority
+        section_type: majority
+        footnote_label: null
+        text: >-
+          A harbor board must post written notice at the pier entrance before a planned closure. The notice
+          must state the reason for closing the pier and explain how the public can request review.
+        char_start: 0
+        tokens: 37
+        case_name: Fictitious Lantern Quay v. Fictitious Copper Pier
+        court_id: scotus
+        year: 2099
+        decided_date: '2099-03-04'
+        docket: null
+        precedential: published
+        reporter_cites:
+          - 999 U.S. 81001
+        pages:
+          rows:
+            - label: '81002'
+              char_start: 0
+              char_end: 187
+          scheme_count: 1
+          lowest_numeric_label: 81002
+      - chunk_id: fixture-harbor-emergency-chunk
+        doc_id: fixture-harbor-emergency-opinion
+        section_id: fixture-harbor-emergency-majority
+        section_type: majority
+        footnote_label: null
+        text: >-
+          When an immediate hazard requires closure, the harbor board may close the pier first. It must
+          then post written notice as soon as it can safely do so and explain the hazard.
+        char_start: 0
+        tokens: 36
+        case_name: Fictitious Tern Basin v. Fictitious Indigo Wharf
+        court_id: scotus
+        year: 2099
+        decided_date: '2099-04-05'
+        docket: null
+        precedential: published
+        reporter_cites:
+          - 999 U.S. 82001
+        pages:
+          rows:
+            - label: '82002'
+              char_start: 0
+              char_end: 173
+          scheme_count: 1
+          lowest_numeric_label: 82002
+    citations:
+      - Fictitious Lantern Quay v. Fictitious Copper Pier, 999 U.S. 81001, 81002 (2099) [1]
+      - Fictitious Lantern Quay, 999 U.S. at 81002 [1]
+      - Fictitious Tern Basin v. Fictitious Indigo Wharf, 999 U.S. 82001, 82002 (2099) [2]
+      - Fictitious Tern Basin, 999 U.S. at 82002 [2]
+  - id: mistglass-archive
+    question: >-
+      When the fictitious Mistglass Archive refuses a map inspection, what must it tell the requester
+      and where must it keep the written decision? Cite the supplied opinion.
+    passages:
+      - chunk_id: fixture-mistglass-archive-chunk-1
+        doc_id: fixture-mistglass-archive-opinion
+        section_id: fixture-mistglass-archive-majority
+        section_type: majority
+        footnote_label: null
+        text: >-
+          When the archive refuses a request to inspect a map, it must give the requester a written explanation.
+          The explanation must identify the map and state the reason for refusing inspection.
+        char_start: 0
+        tokens: 34
+        case_name: Fictitious Mistglass Archive v. Fictitious Alder Cartographers
+        court_id: scotus
+        year: 2099
+        decided_date: '2099-05-01'
+        docket: null
+        precedential: published
+        reporter_cites:
+          - 999 U.S. 83001
+        pages:
+          rows:
+            - label: '83002'
+              char_start: 0
+              char_end: 186
+          scheme_count: 1
+          lowest_numeric_label: 83002
+      - chunk_id: fixture-mistglass-archive-chunk-2
+        doc_id: fixture-mistglass-archive-opinion
+        section_id: fixture-mistglass-archive-majority
+        section_type: majority
+        footnote_label: null
+        text: >-
+          The archive must place a copy of its written decision in the public inspection register. The
+          register may describe the map without reproducing its contents.
+        char_start: 187
+        tokens: 27
+        case_name: Fictitious Mistglass Archive v. Fictitious Alder Cartographers
+        court_id: scotus
+        year: 2099
+        decided_date: '2099-05-01'
+        docket: null
+        precedential: published
+        reporter_cites:
+          - 999 U.S. 83001
+        pages:
+          rows:
+            - label: '83003'
+              char_start: 187
+              char_end: 343
+          scheme_count: 1
+          lowest_numeric_label: 83002
+    citations:
+      - Fictitious Mistglass Archive v. Fictitious Alder Cartographers, 999 U.S. 83001, 83002 (2099) [1]
+      - Fictitious Mistglass Archive, 999 U.S. at 83002 [1]
+      - Fictitious Mistglass Archive v. Fictitious Alder Cartographers, 999 U.S. 83001, 83003 (2099) [2]
+      - Fictitious Mistglass Archive, 999 U.S. at 83003 [2]
+  - id: copperleaf-garden
+    question: >-
+      What does the supplied opinion say the fictitious garden board must do before replacing a shared
+      footpath? Cite the supplied opinion.
+    passages:
+      - chunk_id: fixture-copperleaf-garden-chunk-1
+        doc_id: fixture-copperleaf-garden-opinion
+        section_id: fixture-copperleaf-garden-majority
+        section_type: majority
+        footnote_label: null
+        text: >-
+          Before replacing a shared footpath, the garden board must display a drawing of the proposed
+          route at the entrance. It must give plot holders a way to submit comments on the drawing.
+        char_start: 0
+        tokens: 35
+        case_name: Fictitious Copperleaf Guild v. Fictitious Marigold Garden
+        court_id: scotus
+        year: 2099
+        decided_date: '2099-05-02'
+        docket: null
+        precedential: published
+        reporter_cites:
+          - 999 U.S. 84001
+        pages:
+          rows:
+            - label: '84002'
+              char_start: 0
+              char_end: 181
+          scheme_count: 1
+          lowest_numeric_label: 84002
+    citations:
+      - Fictitious Copperleaf Guild v. Fictitious Marigold Garden, 999 U.S. 84001, 84002 (2099) [1]
+      - Fictitious Copperleaf Guild, 999 U.S. at 84002 [1]
+  - id: rillglass-ferry
+    question: >-
+      Under the supplied opinion, how must the fictitious ferry operator mark a temporary boarding stop?
+      Cite the supplied opinion.
+    passages:
+      - chunk_id: fixture-rillglass-ferry-chunk-1
+        doc_id: fixture-rillglass-ferry-opinion
+        section_id: fixture-rillglass-ferry-majority
+        section_type: majority
+        footnote_label: null
+        text: >-
+          A ferry operator that moves a boarding stop must put a sign at the usual landing. The sign must
+          name the temporary landing and show the walking route to it.
+        char_start: 0
+        tokens: 32
+        case_name: Fictitious Rillglass Ferry v. Fictitious Sedge Landing
+        court_id: scotus
+        year: 2099
+        decided_date: '2099-05-03'
+        docket: null
+        precedential: published
+        reporter_cites:
+          - 999 U.S. 85001
+        pages:
+          rows:
+            - label: '85002'
+              char_start: 0
+              char_end: 156
+          scheme_count: 1
+          lowest_numeric_label: 85002
+    citations:
+      - Fictitious Rillglass Ferry v. Fictitious Sedge Landing, 999 U.S. 85001, 85002 (2099) [1]
+      - Fictitious Rillglass Ferry, 999 U.S. at 85002 [1]
+  - id: thimblewick-gallery
+    question: >-
+      What record does the supplied opinion require the fictitious gallery to give a lender when returning
+      a borrowed quilt? Cite the supplied opinion.
+    passages:
+      - chunk_id: fixture-thimblewick-gallery-chunk-1
+        doc_id: fixture-thimblewick-gallery-opinion
+        section_id: fixture-thimblewick-gallery-majority
+        section_type: majority
+        footnote_label: null
+        text: >-
+          When the gallery returns a borrowed quilt, it must give the lender a written condition record.
+          The record must describe any change the gallery observed while the quilt was on display.
+        char_start: 0
+        tokens: 34
+        case_name: Fictitious Thimblewick Gallery v. Fictitious Satin Makers
+        court_id: scotus
+        year: 2099
+        decided_date: '2099-05-04'
+        docket: null
+        precedential: published
+        reporter_cites:
+          - 999 U.S. 86001
+        pages:
+          rows:
+            - label: '86002'
+              char_start: 0
+              char_end: 183
+          scheme_count: 1
+          lowest_numeric_label: 86002
+    citations:
+      - Fictitious Thimblewick Gallery v. Fictitious Satin Makers, 999 U.S. 86001, 86002 (2099) [1]
+      - Fictitious Thimblewick Gallery, 999 U.S. at 86002 [1]
+  - id: cloudreed-market
+    question: >-
+      Under the supplied opinion, how must the fictitious market board allocate a vacant stall when several
+      vendors request it? Cite the supplied opinion.
+    passages:
+      - chunk_id: fixture-cloudreed-market-chunk-1
+        doc_id: fixture-cloudreed-market-opinion
+        section_id: fixture-cloudreed-market-majority
+        section_type: majority
+        footnote_label: null
+        text: >-
+          When several vendors request a vacant stall, the market board must draw a name in public. It
+          must give every vendor who requested the stall the same chance in the drawing.
+        char_start: 0
+        tokens: 34
+        case_name: Fictitious Cloudreed Market v. Fictitious Indigo Basket Guild
+        court_id: scotus
+        year: 2099
+        decided_date: '2099-05-05'
+        docket: null
+        precedential: published
+        reporter_cites:
+          - 999 U.S. 87001
+        pages:
+          rows:
+            - label: '87002'
+              char_start: 0
+              char_end: 171
+          scheme_count: 1
+          lowest_numeric_label: 87002
+    citations:
+      - Fictitious Cloudreed Market v. Fictitious Indigo Basket Guild, 999 U.S. 87001, 87002 (2099) [1]
+      - Fictitious Cloudreed Market, 999 U.S. at 87002 [1]
+  - id: inkfern-workshop
+    question: >-
+      What does the supplied opinion require the fictitious workshop to do when a shared printing press
+      breaks during use? Cite the supplied opinion.
+    passages:
+      - chunk_id: fixture-inkfern-workshop-chunk-1
+        doc_id: fixture-inkfern-workshop-opinion
+        section_id: fixture-inkfern-workshop-majority
+        section_type: majority
+        footnote_label: null
+        text: >-
+          When a shared printing press breaks during use, the workshop must take the press out of service
+          and post a sign explaining the problem. It must offer the affected user another available press.
+        char_start: 0
+        tokens: 36
+        case_name: Fictitious Inkfern Workshop v. Fictitious Hazel Printmakers
+        court_id: scotus
+        year: 2099
+        decided_date: '2099-05-06'
+        docket: null
+        precedential: published
+        reporter_cites:
+          - 999 U.S. 88001
+        pages:
+          rows:
+            - label: '88002'
+              char_start: 0
+              char_end: 192
+          scheme_count: 1
+          lowest_numeric_label: 88002
+    citations:
+      - Fictitious Inkfern Workshop v. Fictitious Hazel Printmakers, 999 U.S. 88001, 88002 (2099) [1]
+      - Fictitious Inkfern Workshop, 999 U.S. at 88002 [1]
+  - id: paledrift-beacon
+    question: >-
+      According to the supplied opinion, how must the fictitious beacon board warn boat operators before
+      switching off the beacon for maintenance? Cite the supplied opinion.
+    passages:
+      - chunk_id: fixture-paledrift-beacon-chunk-1
+        doc_id: fixture-paledrift-beacon-opinion
+        section_id: fixture-paledrift-beacon-majority
+        section_type: majority
+        footnote_label: null
+        text: >-
+          Before switching off the beacon for maintenance, the board must post a warning at the harbor
+          office. The warning must identify the beacon and describe the alternate route through the channel.
+        char_start: 0
+        tokens: 34
+        case_name: Fictitious Paledrift Beacon v. Fictitious Brindle Harbor
+        court_id: scotus
+        year: 2099
+        decided_date: '2099-05-07'
+        docket: null
+        precedential: published
+        reporter_cites:
+          - 999 U.S. 89001
+        pages:
+          rows:
+            - label: '89002'
+              char_start: 0
+              char_end: 191
+          scheme_count: 1
+          lowest_numeric_label: 89002
+    citations:
+      - Fictitious Paledrift Beacon v. Fictitious Brindle Harbor, 999 U.S. 89001, 89002 (2099) [1]
+      - Fictitious Paledrift Beacon, 999 U.S. at 89002 [1]
 
 supporting:
   embed:

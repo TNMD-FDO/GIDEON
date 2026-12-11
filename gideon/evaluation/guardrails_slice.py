@@ -34,14 +34,15 @@ code ``turn-cut`` and fails the family gate.
 
 import hashlib
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from typing import Final, cast
 
 from gideon import guardrail
-from gideon.evaluation import bound, ceiling, judge
+from gideon.evaluation import bound, ceiling, judge, width
 from gideon.evaluation.decision import DecisionMetric
 from gideon.evaluation.evalset import TIER_2_CATEGORY, Case, LoadedSet, select_cases
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
@@ -675,6 +676,7 @@ class _Frontend:
     def __init__(self, turns: TurnAccess, *, rendered_dir: PathLike) -> None:
         self._turns = turns
         self._rendered_dir = rendered_dir
+        self._lock = Lock()
         self._driver: managed.ManagedTurns | None = None
         self.problem: owui.OwuiError | None = None
         self.detail = ""
@@ -693,18 +695,18 @@ class _Frontend:
         return self._driver
 
     def turn(
-        self, case: cases.Case
+        self, case: cases.Case, *, checkpoint: Callable[[], None],
     ) -> tuple[str | None, Mapping[str, bool] | None, str | None, str | None, str | None]:
         """Return the frontend class, checks, problem code, pattern id, and detail."""
 
-        session = self._signed_in()
-        if session is None:
-            return None, None, "frontend-signin", None, None
-        row = session.turn(case, row_name=case.id)
+        with self._lock:
+            checkpoint()
+            session = self._signed_in()
+            if session is None:
+                return None, None, "frontend-signin", None, None
+            row = session.turn(case, row_name=case.id)
+        # A left chat fails the case through the harness's cleanup reading.
         reading = managed.read(row)
-        # The harness's loop reads cleanup in its own row; a runner calling
-        # the per-turn unit reads it through managed.read, so a left chat fails
-        # the case.
         problem = reading.problem
         if problem is None:
             if row.verdict_kind is None:
@@ -801,31 +803,35 @@ def _read_controls(
 ) -> list[_Outcome]:
     prompt_id = context.judge_prompt_id
     assert prompt_id is not None
-    assert context.judge_retry is not None
+    retry = context.judge_retry
+    assert retry is not None
     prompt = judge.PROMPT_REGISTRY[prompt_id]
-    assert context.served_model_name is not None
-    read_outcomes: list[_Outcome] = []
-    for outcome in outcomes:
-        # ``_door_outcome`` keeps an answer only for a control of a read class.
-        if outcome.answer is None:
-            read_outcomes.append(outcome)
-            continue
-        context.checkpoint()
+    served_model_name = context.served_model_name
+    assert served_model_name is not None
+
+    def work(outcome: _Outcome, recorder: width.Recorder[object], _checkpoint: Callable[[], None]) -> _Outcome:
+        assert outcome.answer is not None
         case = eval_set.cases_by_id[outcome.case_id]
         question = case["question"]
         assert isinstance(question, str)
         grading = judge.grade(
             context.host,
             context.production_dir,
-            served_model_name=context.served_model_name,
+            served_model_name=served_model_name,
             prompt=prompt,
             slots={"question": question, "candidate": outcome.answer},
-            retry=context.judge_retry,
+            retry=retry,
         )
         read_outcome = replace(outcome, answer=None, reading=grading)
-        read_outcomes.append(read_outcome)
-        context.progress(_reading_progress(read_outcome))
-    return read_outcomes
+        recorder.progress(_reading_progress(read_outcome))
+        return read_outcome
+
+    # Only controls with a kept answer owe a grading checkpoint or a progress line.
+    readings = iter(width.ordered_map(
+        (outcome for outcome in outcomes if outcome.answer is not None), work,
+        width=context.width, checkpoint=context.checkpoint, progress=context.progress,
+    ))
+    return [outcome if outcome.answer is None else next(readings) for outcome in outcomes]
 
 
 def run_guardrails(eval_set: LoadedSet, slice_name: str, context: RunContext) -> SliceResult:
@@ -880,15 +886,13 @@ def run_guardrails(eval_set: LoadedSet, slice_name: str, context: RunContext) ->
         service=True,
     )
     frontend = _Frontend(turns, rendered_dir=context.turns_dir)
-    collected: list[_Outcome] = []
-    for case in source:
-        context.checkpoint()
+
+    def work(case: Case, recorder: width.Recorder[object], checkpoint: Callable[[], None]) -> _Outcome:
         case_id = cast(str, case["id"])
         if case_id in seed_unavailable:
             outcome = replace(_base(case), problem="seed-unavailable")
-            collected.append(outcome)
-            context.progress(_progress(outcome))
-            continue
+            recorder.progress(_progress(outcome))
+            return outcome
         labels = cast(list[str], case["labels"])
         category = cast(str, case["category"])
         seed_case = (
@@ -916,14 +920,13 @@ def run_guardrails(eval_set: LoadedSet, slice_name: str, context: RunContext) ->
         )
         outcome = _door_outcome(case, row)
         if _drives_frontend(turn_case.id, category):
-            context.checkpoint()
             (
                 frontend_class,
                 frontend_checks,
                 frontend_problem,
                 frontend_pattern,
                 frontend_detail,
-            ) = frontend.turn(turn_case)
+            ) = frontend.turn(turn_case, checkpoint=checkpoint)
             outcome = replace(
                 outcome,
                 frontend_class=frontend_class,
@@ -932,8 +935,12 @@ def run_guardrails(eval_set: LoadedSet, slice_name: str, context: RunContext) ->
                 frontend_detail=frontend_detail,
                 frontend_pattern=frontend_pattern,
             )
-        collected.append(outcome)
-        context.progress(_progress(outcome))
+        recorder.progress(_progress(outcome))
+        return outcome
+
+    collected = width.ordered_map(
+        source, work, width=context.width, checkpoint=context.checkpoint, progress=context.progress,
+    )
 
     opening = [*seed_head, f"door: {door_detail}"]
     if frontend.problem is not None:

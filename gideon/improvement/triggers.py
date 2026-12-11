@@ -7,17 +7,23 @@ and ``baseline`` are optional in the shape; ``condition`` is required for a
 ``watching`` entry and refused for ``acted`` or ``retired`` entries, while
 ``ruled`` is refused for ``watching`` and required for the other states.
 
-A condition is one clause or an ``all`` mapping of non-empty clause lists. A
-clause has ``figure``, ``op``, and ``value``, with optional ``runs``. The
-allowed operations are ``above``, ``at-least``, and ``below``. The measure
-vocabulary is ``unavailable``, ``eval-set``, ``omission``, and ``span-grounding``. The ``eval-set``
-measure supplies ``judged_queries`` and ``held_out_ids``. The ``omission``
-measure supplies ``false_abstentions_absent_from_pool``,
-``judgments_gate_failed``, and ``judgments_gold_beyond_depth``. The ``span-grounding``
-measure supplies ``unsupported_claim_share``. A clause under
-``unavailable`` may name any well-formed figure because that measure has no
-figures yet. Every finding directs the reader to edit the file and consult
-the improvement leaf.
+A condition is one clause, ``all:`` with a non-empty list of clauses, or
+``any:`` with a non-empty list of clauses. A clause has ``figure``,
+``op``, and ``value``, with optional ``runs``. The allowed operations are
+``above``, ``at-least``, and ``below``. A condition names one combinator,
+never both, and a clause holds no combinator. ``all`` fires when every
+clause holds; ``any`` fires when one holds, and is not fired only when every
+clause fails.
+
+The measure vocabulary is ``unavailable``, ``eval-set``, ``omission``,
+``span-grounding``, and ``candidates``. The ``eval-set`` measure supplies ``judged_queries`` and ``held_out_ids``.
+The ``omission`` measure supplies ``false_abstentions_absent_from_pool``,
+``judgments_gate_failed``, and ``judgments_gold_beyond_depth``.
+The ``span-grounding`` measure supplies ``unsupported_claim_share``.
+The ``candidates`` measure supplies ``accepted_waiting`` and
+``oldest_waiting_days``. A clause under ``unavailable`` may name any
+well-formed figure because that measure has no figures yet. Every finding
+directs the reader to edit the file and consult the improvement leaf.
 """
 
 import difflib
@@ -34,7 +40,10 @@ from gideon.host.sysio import Host, PathLike, RealHost
 
 type TriggerState = Literal["watching", "acted", "retired"]
 type TriggerOp = Literal["above", "at-least", "below"]
-type TriggerMeasure = Literal["unavailable", "eval-set", "omission", "span-grounding"]
+type TriggerMeasure = Literal[
+    "unavailable", "eval-set", "omission", "span-grounding", "candidates"
+]
+type ConditionCombinator = Literal["all", "any"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,9 +58,10 @@ class Clause:
 
 @dataclass(frozen=True, slots=True)
 class Condition:
-    """The clauses that must hold for a trigger."""
+    """A trigger's clauses and how their verdicts combine."""
 
     clauses: tuple[Clause, ...]
+    combinator: ConditionCombinator = "all"
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +158,7 @@ _ENTRY_KEYS: Final = (
     "baseline",
 )
 _CLAUSE_KEYS: Final = ("figure", "op", "value", "runs")
-_CONDITION_KEYS: Final = ("all",)
+_CONDITION_KEYS: Final = ("all", "any")
 STATES: Final[tuple[TriggerState, ...]] = ("watching", "acted", "retired")
 OPS: Final[tuple[TriggerOp, ...]] = ("above", "at-least", "below")
 MEASURES: Final[Mapping[TriggerMeasure, tuple[str, ...]]] = {
@@ -160,6 +170,7 @@ MEASURES: Final[Mapping[TriggerMeasure, tuple[str, ...]]] = {
         "judgments_gold_beyond_depth",
     ),
     "span-grounding": ("unsupported_claim_share",),
+    "candidates": ("accepted_waiting", "oldest_waiting_days"),
 }
 ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 FIGURE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -312,16 +323,23 @@ def _validate_condition(
         errors.append(_error(path, "expected a mapping"))
         return
     item = cast(Mapping[str, object], value)
-    if "all" in item:
-        _walk_unknown(item, _CONDITION_KEYS, path, errors)
-        all_value = item["all"]
-        if not isinstance(all_value, list) or not all_value:
-            errors.append(_error(f"{path}.all", "expected a non-empty list of clauses"))
-            return
-        for index, clause in enumerate(all_value):
-            _validate_clause(clause, f"{path}.all[{index}]", measure, errors)
+    combinators = [key for key in _CONDITION_KEYS if key in item]
+    if not combinators:
+        _validate_clause(item, path, measure, errors)
         return
-    _validate_clause(item, path, measure, errors)
+
+    _walk_unknown(item, _CONDITION_KEYS, path, errors)
+    if len(combinators) != 1:
+        errors.append(_error(path, "expected exactly one combinator, 'all' or 'any'"))
+        return
+    combinator = combinators[0]
+    clauses = item[combinator]
+    clauses_path = f"{path}.{combinator}"
+    if not isinstance(clauses, list) or not clauses:
+        errors.append(_error(clauses_path, "expected a non-empty list of clauses"))
+        return
+    for index, clause in enumerate(clauses):
+        _validate_clause(clause, f"{clauses_path}[{index}]", measure, errors)
 
 
 def _validate_ruled(value: object, path: str, errors: list[TriggerError]) -> None:
@@ -480,8 +498,11 @@ def _construct(document: Mapping[str, object]) -> TriggerRegistry:
         condition_value = entry.get("condition")
         condition: Condition | None = None
         if isinstance(condition_value, Mapping):
-            if "all" in condition_value:
-                raw_clauses = cast(list[Mapping[str, object]], condition_value["all"])
+            combinator: ConditionCombinator = "any" if "any" in condition_value else "all"
+            if combinator in condition_value:
+                raw_clauses = cast(
+                    list[Mapping[str, object]], condition_value[combinator]
+                )
             else:
                 raw_clauses = [cast(Mapping[str, object], condition_value)]
             condition = Condition(
@@ -493,7 +514,8 @@ def _construct(document: Mapping[str, object]) -> TriggerRegistry:
                         runs=cast(int, clause.get("runs", 1)),
                     )
                     for clause in raw_clauses
-                )
+                ),
+                combinator=combinator,
             )
         measure = cast(TriggerMeasure, entry["measure"])
         state = cast(TriggerState, entry["state"])

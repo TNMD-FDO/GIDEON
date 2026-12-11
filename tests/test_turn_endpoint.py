@@ -59,6 +59,7 @@ from test_turn_objectleg import invalid_msearch_replies
 
 from gideon import guardrail
 from gideon.api.app import create_app
+from gideon.api.priority import EVAL_PRIORITY
 from gideon.api.progress import REASONING_KEYS
 from gideon.api.settings import RecordCoordinates, Settings
 from gideon.api.sse import DONE_EVENT, SSE_EVENT_BUFFER_LIMIT_BYTES, EventReassembler
@@ -1015,7 +1016,9 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self.engine_paths(), [COMPLETIONS_ROUTE])
         request, = self.engine_requests
-        self.assertEqual(json.loads(request.content), {**fixture["request"], "model": self.settings.engine_model})
+        self.assertEqual(json.loads(request.content), {
+            **fixture["request"], "model": self.settings.engine_model, "priority": EVAL_PRIORITY,
+        })
         self.assertTrue(stream.closed)
         body = response.json()
         off = baseline.json()
@@ -2655,7 +2658,9 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertFalse(sent[-1].get("more_body", False))
                 request, = self.engine_requests
                 self.assertTrue(is_plan_request(request))
-                self.assertEqual(json.loads(request.content), {**fixture["request"], "model": self.settings.engine_model})
+                self.assertEqual(json.loads(request.content), {
+                    **fixture["request"], "model": self.settings.engine_model, "priority": EVAL_PRIORITY,
+                })
                 row = self.assert_failed_row(state, "canonical")
                 self.assertEqual(row["plan_mode"], "on")
                 self.assertEqual(json.loads(row["provenance"])["plan"], retrieval["provenance"]["plan"])
@@ -5430,6 +5435,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
             "thinking_token_budget": RESEARCH_CONFIG["thinking_budget"],
+            "priority": EVAL_PRIORITY,
         })
 
     def test_docket_form_and_publication_badges_render_from_the_record(self) -> None:
@@ -6162,6 +6168,41 @@ class TurnEndpoint(TurnEndpointFixture):
 
         unmarked, marked = results
         self.assertEqual(marked, unmarked)
+
+    def test_plan_answer_and_repair_set_engine_priority_by_caller_kind(self) -> None:
+        # Enable planning for both callers through the fixture's release config.
+        self.enterContext(patch("gideon.turn.config.RETRIEVAL_CONFIG", {**RETRIEVAL_CONFIG, "query_plan": "on"}))
+        token = "fixture.session.priority"
+        self.frontend_replies[SESSION_ROUTE] = session_reply(token)
+        text = f"{REPAIR_SUPPORTED} [SRC:1]. {REPAIR_HELD} [SRC:?]."
+
+        for source in guardrail.SOURCE_VOCABULARY:
+            with self.subTest(source=source):
+                eval_caller = source == guardrail.EVAL_SOURCE
+                turn = dict(FULL_TURN)
+                if not eval_caller:
+                    turn["session_token"] = token
+                stream = FixtureStream(sse(payload({"content": text}, finish_reason="stop")))
+                self.completions = [completion(stream), repair_response(f"{REPAIR_REWRITE} [SRC:1].")]
+
+                emitted = self.read_events(self.request(payload=turn, eval_caller=eval_caller, private_values=(token,)))
+
+                self.assertEqual(self.assert_answer_row(emitted, "complete")["source"], source)
+                self.assertEqual(self.engine_paths(), [
+                    COMPLETIONS_ROUTE, MODELS_ROUTE, COMPLETIONS_ROUTE, COMPLETIONS_ROUTE,
+                ])
+                plan_request, _, answer_request, repair_request = self.engine_requests
+                self.assertTrue(is_plan_request(plan_request))
+                for stage, request, streamed in (
+                    ("plan", plan_request, False), ("answer", answer_request, True), ("repair", repair_request, False),
+                ):
+                    with self.subTest(stage=stage):
+                        body = json.loads(request.content)
+                        self.assertIs(body["stream"], streamed)
+                        if eval_caller:
+                            self.assertEqual(body["priority"], EVAL_PRIORITY)
+                        else:
+                            self.assertNotIn("priority", body)
 
     def test_repair_splices_the_terminal_answer_and_records_the_eval_thinking_arm(self) -> None:
         """The repair preserves both sides of the placeholder and contributes to M5."""

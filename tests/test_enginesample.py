@@ -5,7 +5,9 @@ import os
 import subprocess
 import unittest
 from collections.abc import Mapping
+from copy import deepcopy
 from pathlib import Path
+from typing import ClassVar
 
 import yaml  # type: ignore[import-untyped]
 
@@ -22,6 +24,7 @@ from gideon.host.enginesample import (
     RerankSection,
     RerankThroughputCase,
     RerankTripleCase,
+    ResearchCase,
     Sample,
     SampleError,
     SampleLoadResult,
@@ -30,6 +33,7 @@ from gideon.host.enginesample import (
     SupportingSection,
     blocks_for,
     build_embed_query,
+    build_evidence,
     build_needle_prompt,
     build_rerank_documents,
     build_rerank_query,
@@ -40,6 +44,7 @@ from gideon.host.enginesample import (
     validate,
 )
 from gideon.host.sysio import Command, PathLike
+from gideon.turn import frozen
 
 ROOT = Path(__file__).resolve().parent.parent
 SAMPLE = ROOT / "eval/engine-verify/sample.yaml"
@@ -264,8 +269,41 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(len(result.sample.supporting.embed.vectors.texts), 3)
         self.assertEqual(result.sample.supporting.embed.throughput.inputs, throughput["inputs"])
 
+    def test_committed_research_cases_preserve_order_and_pass_the_frozen_reader(self) -> None:
+        text = SAMPLE.read_text()
+        result = load_sample(SAMPLE, host=DictHost({str(SAMPLE): text}))
+        assert result.sample is not None, render_errors(result.errors)
+        cases = result.sample.research
+        self.assertEqual(len(cases), 8)
+        self.assertEqual(cases[0].id, "quill-harbor")
+        self.assertEqual(cases, tuple(
+            ResearchCase(case["id"], case["question"], tuple(case["passages"]), tuple(case["citations"]))
+            for case in yaml.safe_load(text)["research"]
+        ))
+        label = "corpus-2099-12-31"
+        has_single_passage = False
+        has_shared_opinion = False
+        for case in cases:
+            with self.subTest(case=case.id):
+                evidence = frozen.read(build_evidence(case, label))
+                self.assertEqual(evidence.lockfiles, (label,))
+                self.assertEqual(
+                    tuple(passage.chunk_id for passage in evidence.passages),
+                    tuple(passage["chunk_id"] for passage in case.passages),
+                )
+                has_single_passage |= len(evidence.passages) == 1
+                has_shared_opinion |= len({passage.doc_id for passage in evidence.passages}) < len(evidence.passages)
+        self.assertTrue(has_single_passage)
+        self.assertTrue(has_shared_opinion)
+
 
 class RefusalTests(unittest.TestCase):
+    research_cases: ClassVar[list[dict[str, object]]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.research_cases = yaml.safe_load(SAMPLE.read_text())["research"]
+
     def test_malformed_sample_fix_follows_the_run_form(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())
         for installed in (False, True):
@@ -326,6 +364,7 @@ class RefusalTests(unittest.TestCase):
                 "positives": [{"id": "fixture-positive", "prompt": "A fixture prompt."}],
                 "trip": {"id": "fixture-trip", "prompt": "Another fixture prompt."},
             },
+            "research": deepcopy(self.research_cases),
             "supporting": {
                 "embed": {
                     "vectors": {"id": "fixture-vectors", "texts": ["Invented text."]},
@@ -415,6 +454,117 @@ class RefusalTests(unittest.TestCase):
         assert isinstance(frontend, dict)
         del frontend["trip"]
         self.assert_refuses(self.dump(document), "frontend.trip")
+
+    def assert_research_refuses(
+        self, path: tuple[str | int, ...], value: object = None, *, remove: bool = False,
+    ) -> None:
+        document = self.valid_document()
+        node: object = document
+        for key in path[:-1]:
+            if isinstance(key, int):
+                assert isinstance(node, list)
+                node = node[key]
+            else:
+                assert isinstance(node, dict)
+                node = node[key]
+        key = path[-1]
+        if isinstance(key, int):
+            assert isinstance(node, list)
+            if remove:
+                del node[key]
+            else:
+                node[key] = value
+        else:
+            assert isinstance(node, dict)
+            if remove:
+                del node[key]
+            else:
+                node[key] = value
+        field = "".join(f"[{key}]" if isinstance(key, int) else f".{key}" for key in path)[1:]
+        self.assert_refuses(self.dump(document), f"'{field}'")
+
+    def test_research_requires_exactly_eight_cases(self) -> None:
+        document = self.valid_document()
+        cases = document["research"]
+        assert isinstance(cases, list)
+        for wrong in (cases[:-1], [*cases, {**deepcopy(cases[0]), "id": "fictitious-extra-case"}]):
+            with self.subTest(count=len(wrong)):
+                document["research"] = wrong
+                self.assert_refuses(self.dump(document), f"'research': expected exactly 8 cases (got {len(wrong)})")
+
+    def test_research_refuses_invalid_case_shapes_and_duplicate_values(self) -> None:
+        root = ("research",)
+        first = (*root, 0)
+        cases = self.research_cases
+        citations = cases[0]["citations"]
+        assert isinstance(citations, list)
+        self.assert_research_refuses(root, remove=True)
+        for path, value in (
+            (root, {}),
+            (first, []),
+            ((*first, "id"), "Fictitious_Invalid"),
+            ((*root, 1, "id"), cases[0]["id"]),
+            ((*first, "question"), "   "),
+            ((*first, "question"), 7),
+            ((*first, "passages"), []),
+            ((*first, "passages"), {}),
+            ((*first, "citations"), []),
+            ((*first, "citations"), {}),
+            ((*first, "citations", 0), ""),
+            ((*first, "citations", 0), True),
+            ((*first, "typo"), "Fictitious field."),
+        ):
+            with self.subTest(path=path, value=value):
+                self.assert_research_refuses(path, value)
+        self.assert_research_refuses((*first, "citations", 1), citations[0])
+        for key in cases[0]:
+            with self.subTest(missing=key):
+                self.assert_research_refuses((*first, key), remove=True)
+
+    def test_research_refuses_invalid_frozen_passage_field_shapes(self) -> None:
+        passages = self.research_cases[0]["passages"]
+        assert isinstance(passages, list)
+        passage = passages[0]
+        pages = passage["pages"]
+        rows = pages["rows"]
+        path = ("research", 0, "passages", 0)
+        page_path = (*path, "pages")
+        row_path = (*page_path, "rows", 0)
+        for prefix, fields in ((path, passage), (page_path, pages), (row_path, rows[0])):
+            self.assert_research_refuses((*prefix, "extra"), None)
+            for key in fields:
+                with self.subTest(path=(*prefix, key)):
+                    self.assert_research_refuses((*prefix, key), remove=True)
+                    self.assert_research_refuses((*prefix, key), True)
+        for bad in (path, row_path, (*path, "reporter_cites", 0)):
+            with self.subTest(path=bad):
+                self.assert_research_refuses(bad, [])
+
+    def test_research_collects_refusals_across_cases_and_fields(self) -> None:
+        document = self.valid_document()
+        cases = document["research"]
+        assert isinstance(cases, list)
+        cases[0]["question"] = ""
+        cases[0]["passages"][0]["pages"]["rows"][0]["char_end"] = True
+        cases[1]["citations"] = []
+        result = self.load_text(self.dump(document))
+        self.assertIsNone(result.sample)
+        self.assertEqual({error.path for error in result.errors}, {
+            "research[0].question",
+            "research[0].passages[0].pages.rows[0].char_end",
+            "research[1].citations",
+        })
+        self.assertTrue(all(error.fix for error in result.errors))
+
+    def test_research_leaves_record_rules_to_the_frozen_reader(self) -> None:
+        document = self.valid_document()
+        cases = document["research"]
+        assert isinstance(cases, list)
+        cases[0]["passages"][0]["pages"]["rows"][0]["char_end"] = 0
+        result = self.load_text(self.dump(document))
+        assert result.sample is not None, render_errors(result.errors)
+        with self.assertRaises(frozen.FrozenEvidenceError):
+            frozen.read(build_evidence(result.sample.research[0], "corpus-2099-12-31"))
 
     def test_supporting_refuses_malformed_shapes_with_fixes(self) -> None:
         def changed(path: tuple[str, ...], value: object, *, remove: bool = False) -> str:

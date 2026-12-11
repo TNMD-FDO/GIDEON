@@ -53,11 +53,19 @@ class SectionReport:
     rows: tuple[Row, ...]
 
 
+def _unbound_candidates() -> Problem:
+    return Problem(
+        "the candidates reading is not bound",
+        "Bind the candidates reader in the report context, then retry.",
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Context:
     """Read-only inputs shared with every improvement section.
 
     ``feedback`` reads Legal's ratings from the kept turns or the frontend.
+    ``candidates`` reads the count and age of accepted candidates still waiting.
     ``now`` supplies the seconds clock used by time-windowed sections.
     ``release_tags`` reads the checkout's release tag commits once when
     needed by a measure.
@@ -71,6 +79,9 @@ class Context:
     query: Callable[[str], tuple[str, ...] | Problem]
     feedback: Callable[[], SectionRatings | Problem]
     now: Callable[[], float]
+    candidates: Callable[[], Mapping[str, tuple[int | float, ...]] | Problem] = field(
+        default=_unbound_candidates, kw_only=True,
+    )
     release_tags: Callable[[], Mapping[str, str] | Problem] = field(
         init=False, repr=False, compare=False,
     )

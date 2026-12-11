@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 from typing import Any, Final
 
 from gideon.host import tree
+from gideon.host.index import generations
 from gideon.host.index.reserve import ALERT_RESERVE_MULTIPLIER
 from gideon.host.ldap import bind_identity
 from gideon.host.render import (
@@ -21,7 +22,11 @@ from gideon.host.render.engine import ENGINE_JOB_NAME
 from gideon.host.render.opensearch import OPENSEARCH_JOB_NAME
 from gideon.host.render.prometheus import DCGM_JOB_NAME
 from gideon.host.render.searxng import SEARXNG_JOB_NAME, search_enabled
-from gideon.host.render.systemd import NIGHTLY_SUITES, ArchivePushServiceArtifact
+from gideon.host.render.systemd import (
+    NIGHTLY_GENERATION_SUITES,
+    ArchivePushServiceArtifact,
+    nightly_suites,
+)
 from gideon.host.steps.command import INSTALL_HOME
 
 LDAP_TEMPLATE: Final = "grafana/ldap.toml.tmpl"
@@ -137,6 +142,9 @@ ENGINE_PENDING_PERIOD: Final = "5m"
 # Consecutive starts can be 33 hours apart; 36 hours leaves room for that
 # wait and pages a missed night at about 09:00. This is a starting value.
 NIGHTLY_OVERDUE_SECONDS: Final = 36 * 3600
+# The generation record's served state, a copy of the table's check held by test:
+# without one, the nightly rules read nothing for a suite that reads a generation.
+NIGHTLY_LIVE_STATE: Final = "live"
 # exempt: schedule — the weekly archive push plus one day's grace.
 ARCHIVE_PUSH_OVERDUE_SECONDS: Final = 8 * 86400
 # exempt: schedule — a new upstream notice pages for one full weekly interval.
@@ -458,7 +466,12 @@ class GrafanaRulesArtifact(Artifact):
                 inputs,
                 NIGHTLY_RULE_TEMPLATE,
                 {
-                    "nightly_suites": ", ".join(f"('{suite}')" for suite in NIGHTLY_SUITES),
+                    "nightly_suites": ", ".join(
+                        f"('{suite}', {'true' if suite in NIGHTLY_GENERATION_SUITES else 'false'})"
+                        for suite in nightly_suites(inputs)
+                    ),
+                    "collection": generations.COLLECTIONS[0].name,
+                    "live_state": NIGHTLY_LIVE_STATE,
                     "overdue_seconds": NIGHTLY_OVERDUE_SECONDS,
                     "missing_age_seconds": NIGHTLY_OVERDUE_SECONDS + 1,
                 },

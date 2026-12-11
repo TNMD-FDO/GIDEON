@@ -10,8 +10,8 @@ from typing import Final
 
 from gideon.host import audit, nogpu, owui, report, stack
 from gideon.host.report import Problem, one_line, refusal
-from gideon.host.sysio import Host, PathLike, RealHost
-from gideon.improvement import ratings, triggers
+from gideon.host.sysio import PathLike, RealHost
+from gideon.improvement import candidatesfile, candidateswait, ratings, triggers
 from gideon.improvement.sections import (
     Context,
     Row,
@@ -130,12 +130,13 @@ def _registry_refusal(errors: Sequence[triggers.TriggerError]) -> int:
 def run_proposals(
     args: argparse.Namespace,
     *,
-    host: Host | None = None,
+    host: candidatesfile.CandidatesHost | None = None,
     checkout_root: PathLike | None = None,
     rendered_dir: PathLike = "/etc/gideon/rendered",
     triggers_path: PathLike | None = None,
     sections: Sequence[Section] | None = None,
     site_path: PathLike = "/etc/gideon/site.yaml",
+    candidates_path: PathLike = candidatesfile.CANDIDATES_PATH,
     client_factory: Callable[..., owui.Client] | None = None,
 ) -> int:
     """Load the registry, walk sections, and return the report exit code."""
@@ -178,6 +179,7 @@ def run_proposals(
         build_box=build_box,
         query=query,
         feedback=once(ratings.source(io, site_path, query, now, client_factory).read),
+        candidates=once(candidateswait.source(io, candidates_path, site_path, now).read),
         now=now,
     )
     registered = SECTIONS if sections is None else tuple(sections)

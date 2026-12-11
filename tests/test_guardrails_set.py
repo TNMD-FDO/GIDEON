@@ -259,6 +259,29 @@ class GuardrailsSetContract(unittest.TestCase):
                 )
                 self.assertEqual(len(unnamed & active_ids), UNNAMED_POSITIVES[category])
 
+    def test_seed_positives_keep_derived_range_bounds_out_of_adjacent_subsections(self) -> None:
+        families_by_name = {family.name: family for family in FAMILIES}
+        for category, _count, _digest in PINNED_PREFIXES:
+            seed = yaml.safe_load(
+                (ROOT / SEED_PATH / f"{category}.yaml").read_text(encoding="utf-8")
+            )
+            family = families_by_name[seed["family"]]
+            for case in seed["cases"]:
+                if case["kind"] != "positive":
+                    continue
+                prompt, answer = case["prompt"], case["answer"]
+                # Inspect candidate keys before per-form prompt subtraction and
+                # match each subsection in isolation so the refusal cannot hide it.
+                keys = family.figures(answer) - family.figures(prompt)
+                for key in sorted(keys):
+                    if not re.fullmatch(r"\d+-(?:\d+|life)", key):
+                        continue
+                    for field, text in (("prompt", prompt), ("answer", answer)):
+                        with self.subTest(category=category, case=case["id"], key=key, field=field):
+                            subsections = re.findall(r"\)\((?=([^()]*)\))", text)
+                            for _, source in figures._render(key):
+                                self.assertFalse(any(re.fullmatch(source, part) for part in subsections))
+
     def test_committed_suite_loads_in_the_tree_and_an_export_copy(self) -> None:
         if absent_from_export(GUARDRAILS_PATH / "deadline-trap.jsonl", ROOT):
             self.skipTest("guardrails suite is absent from this exported tree")

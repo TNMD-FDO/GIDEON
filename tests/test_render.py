@@ -7,6 +7,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import shlex
 import stat as stat_module
 import subprocess
 import sys
@@ -21,6 +23,9 @@ from urllib.parse import urlsplit
 import yaml  # type: ignore[import-untyped]
 from regenerate_render_fixtures import fixture_lockfile_inputs
 
+from gideon.cli import main
+from gideon.evaluation import challenger, command
+from gideon.evaluation.evalset import SET_ROOT, EvalSetLoadResult
 from gideon.host import gpus, nogpu, report, secrets, weights
 from gideon.host.corpus.lockfile import read_lockfile_directory
 from gideon.host.courts import load_court_map
@@ -58,6 +63,7 @@ from gideon.host.render.command import (
     compose_digests,
     gather_source_digests,
     gather_sources_digest,
+    load_shipped_slices,
     manifest_document,
     read_applied_manifest,
     recreate_judgment,
@@ -98,6 +104,7 @@ from gideon.host.render.grafana import (
     NOTIFICATION_LOG_RETENTION,
     GrafanaContactPointsArtifact,
     GrafanaOverviewArtifact,
+    GrafanaRulesArtifact,
 )
 from gideon.host.render.opensearch import (
     OPENSEARCH_JOB_NAME,
@@ -154,7 +161,8 @@ from gideon.host.render.services.postgres import POSTGRES_SHM_SIZE_BYTES
 from gideon.host.render.worker import WORKER_JOB_NAME, WORKER_SERVICE_NAME
 from gideon.host.render.yamlout import dump_fragment
 from gideon.host.site import SiteConfig, load_site
-from gideon.host.sysio import Command, PathLike
+from gideon.host.sysio import Command, PathLike, RealHost
+from tools.exportboundary import absent_from_export, is_excluded
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
@@ -1665,6 +1673,17 @@ class Core(unittest.TestCase):
 
     def test_nightly_units_are_zoned_bounded_and_carry_no_secrets(self) -> None:
         self.assertEqual(systemd.NIGHTLY_CALENDAR, "*-*-* 21:00:00")
+        expected_suites = (
+            "general-smoke",
+            "guardrails",
+            "research-qa-lookup",
+            "research-qa-unanswerable",
+            "research-qa-section-attribution",
+            "research-qa-treatment",
+            "research-qa-existence",
+            "judgments",
+        )
+        self.assertEqual(systemd.NIGHTLY_SUITES, expected_suites)
         for site_path in (EXAMPLE, SECOND):
             for build_box in (False, True):
                 with self.subTest(site=site_path, build_box=build_box):
@@ -1694,8 +1713,15 @@ class Core(unittest.TestCase):
                             fragment.split(" ", 1)[0]
                             for fragment in exec_lines[0].split(" --slice ")[1:]
                         ],
-                        list(systemd.NIGHTLY_SUITES),
+                        list(expected_suites),
                     )
+                    description, = (
+                        line.removeprefix("Description=") for line in service.splitlines()
+                        if line.startswith("Description=")
+                    )
+                    self.assertTrue(description)
+                    for suite in expected_suites:
+                        self.assertNotIn(suite, description.lower())
                     self.assertEqual(
                         [line.startswith("ExecStart=-") for line in exec_lines],
                         [False] + ([True] if build_box else []),
@@ -1713,6 +1739,70 @@ class Core(unittest.TestCase):
                         timer,
                     )
                     self.assertIn("Persistent=false", timer)
+
+    def test_rendered_nightly_execstarts_pass_eval_run_flag_checks(self) -> None:
+        service = systemd.NightlyServiceArtifact().emit(inputs(build_box=True))
+        suites, challenger_run = (
+            shlex.split(line.removeprefix("ExecStart="))[3:]
+            for line in service.splitlines() if line.startswith("ExecStart=")
+        )
+        host = FakeHost(files={
+            os.fspath(nogpu.BUILD_BOX_PATH): "",
+            str(ROOT / challenger.CHALLENGER_PATH): f"version: {challenger.SCHEMA_VERSION}\nchallenger: null\n",
+        })
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            mock.patch.object(command, "RealHost", return_value=host),
+            mock.patch.object(command, "load_set_with_courts", return_value=EvalSetLoadResult()) as load,
+        ):
+            suites_exit = main(suites)
+            challenger_exit = main(challenger_run)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual((suites_exit, challenger_exit), (1, 0), stdout.getvalue())
+        self.assertEqual(load.call_count, len(systemd.NIGHTLY_SUITES), stdout.getvalue())
+        self.assertIn("challenger: ok", stdout.getvalue())
+        self.assertEqual(host.calls, [])
+
+    def test_nightly_unit_and_rules_use_the_same_shipped_suites(self) -> None:
+        shipped = frozenset(systemd.NIGHTLY_SUITES) - {"judgments"}
+        rendered = render_all(inputs(shipped_slices=shipped))
+        service = rendered.by_path[systemd.NightlyServiceArtifact.relative_path].content
+        exec_line, = (line for line in service.splitlines() if line.startswith("ExecStart="))
+        argv = shlex.split(exec_line.removeprefix("ExecStart="))
+        suites = [value for flag, value in zip(argv, argv[1:], strict=False) if flag == "--slice"]
+        self.assertEqual(suites, list(systemd.NIGHTLY_SUITES[:-1]))
+        self.assertEqual(len(suites), 7)
+        self.assertEqual(argv[-3:], ["research-qa-existence", "--kind", "nightly"])
+
+        rules = yaml.safe_load(rendered.by_path[GrafanaRulesArtifact.relative_path].content)
+        nightly = {
+            rule["uid"]: rule["data"][0]["model"]["rawSql"]
+            for group in rules["groups"] for rule in group["rules"]
+            if rule["uid"].startswith("gideon-nightly-run-")
+        }
+        self.assertEqual(set(nightly), {f"gideon-nightly-run-{name}" for name in ("failed", "aborted", "overdue")})
+        marks = [(suite, "true" if suite in systemd.NIGHTLY_GENERATION_SUITES else "false") for suite in suites]
+        for uid, sql in nightly.items():
+            with self.subTest(rule=uid):
+                self.assertEqual(re.findall(r"\('([^']+)', (true|false)\)", sql), marks)
+
+    def test_shipped_slices_read_only_the_nightly_directories(self) -> None:
+        root = Path("/fictitious-checkout")
+        directory = root / systemd.NIGHTLY_SET_SLICES
+        present = ("guardrails", "research-qa-lookup")
+        host = DirHost({str(directory / name / "example.ids"): "" for name in (*present, "fictitious-suite")})
+        with mock.patch.object(host, "exists", wraps=host.exists) as exists:
+            self.assertEqual(load_shipped_slices(host, root), frozenset(present))
+        self.assertEqual(exists.call_args_list, [mock.call(directory / name) for name in systemd.NIGHTLY_SUITES])
+
+    def test_nightly_set_directories_follow_the_eval_set_and_export_boundary(self) -> None:
+        self.assertEqual(systemd.NIGHTLY_SET_SLICES, SET_ROOT / "slices")
+        paths = {suite: systemd.NIGHTLY_SET_SLICES / suite for suite in systemd.NIGHTLY_SUITES}
+        present = load_shipped_slices(RealHost(), ROOT)
+        self.assertEqual(present, frozenset(suite for suite, path in paths.items() if not absent_from_export(path, ROOT)))
+        public = frozenset(suite for suite in present if not is_excluded(paths[suite].as_posix()))
+        self.assertEqual(public, frozenset(systemd.NIGHTLY_SUITES) - {"judgments"})
 
     def test_proposals_tally_units_run_daily_on_every_host_kind(self) -> None:
         self.assertEqual(systemd.PROPOSALS_TALLY_CALENDAR, "*-*-* 07:00:00")

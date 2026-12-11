@@ -24,7 +24,7 @@ _PIPELINE_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _END_WORDS: Final = get_args(EndWord)
 _PASSAGES_SQL: Final = """SELECT row_to_json(passage) FROM (
     SELECT c.chunk_id, c.doc_id, c.pipeline, c.char_start, c.char_end, c.content_hash,
-        (SELECT json_build_object('reporter_cites', o.reporter_cites, 'docket', o.docket)
+        (SELECT json_build_object('reporter_cites', o.reporter_cites, 'docket', o.docket, 'caption', o.case_name)
          FROM public.opinions AS o WHERE o.doc_id = c.doc_id) AS opinion,
         COALESCE(
             (SELECT json_agg(
@@ -117,15 +117,16 @@ class DisplayedChunkRow:
 
 
 def _opinion_row(row: object) -> answer_gates.OpinionFacts | None:
-    if not isinstance(row, dict) or row.keys() != {"reporter_cites", "docket"}:
+    if not isinstance(row, dict) or row.keys() != {"reporter_cites", "docket", "caption"}:
         return None
-    cites, docket = row["reporter_cites"], row["docket"]
+    cites, docket, caption = row["reporter_cites"], row["docket"], row["caption"]
     if (
         not isinstance(cites, list) or not all(isinstance(cite, str) and cite.strip() for cite in cites)
         or (docket is not None and not isinstance(docket, str))
+        or (caption is not None and not isinstance(caption, str))
     ):
         return None
-    return answer_gates.OpinionFacts(tuple(cites), docket)
+    return answer_gates.OpinionFacts(tuple(cites), docket, caption if caption and caption.strip() else None)
 
 
 def _page_rows(rows: object, chunk_start: int, chunk_end: int) -> tuple[answer_gates.PageRow, ...] | None:

@@ -19,6 +19,7 @@ from gideon import guardrail
 from gideon.host import (
     apply,
     backuplock,
+    engineresearch,
     enginesample,
     models,
     nogpu,
@@ -31,6 +32,8 @@ from gideon.host import (
     tls,
 )
 from gideon.host import audit as audit_module
+from gideon.host.render.api import API_SERVICE_NAME
+from gideon.host.render.courts import CourtFileError, lowest_lockfile_label
 from gideon.host.render.engine import EMBED, GENERATOR, RERANK, ModelServerMember
 from gideon.host.render.owui import (
     EVAL_IDENTITY,
@@ -53,6 +56,8 @@ _STDERR_LIMIT: Final[int] = 200
 # a rolling window. This bounds GIDEON's widest batch of engine sequences;
 # correct it when the frontend pin's window changes.
 CONCURRENT_SESSIONS_CEILING: Final[int] = 15
+# E63: starting width for eval slices that can run cases concurrently.
+EVAL_WIDTH: Final[int] = 4
 
 # exempt: acceptance bounds, starting values corrected by measurement.  The
 # smoke is a bounded operator check; the timing is not a pass threshold.
@@ -103,6 +108,9 @@ SAMPLE_ATTEMPTS: Final[int] = 3
 # 245 s of thinking.
 FRONTEND_TURN_TIMEOUT_SECONDS: Final[int] = 600
 FRONTEND_ROW_PREFIX: Final[str] = "frontend-"
+RESEARCH_ROW_PREFIX: Final[str] = "research-"
+# exempt: acceptance bounds. Wait for the API before sending the Research cases.
+RESEARCH_API_WAIT_SECONDS: Final[int] = 60
 
 # The empty Expect header stops curl's 100-continue handshake on a body over a
 # kilobyte (a needle prompt is a megabyte), so no request waits on the server's
@@ -269,10 +277,10 @@ def _frontend_fix(rendered_dir: PathLike) -> str:
     )
 
 
-def _decline_fix() -> str:
+def _decline_fix(condition: str = "the model declines on every run") -> str:
     verify = report.command("engine verify")
     return (
-        f"Run {verify} by hand; when the model declines on every run, "
+        f"Run {verify} by hand; when {condition}, "
         "supersede the case under a new id as eval/engine-verify/README.md says."
     )
 
@@ -462,13 +470,14 @@ def _sequence_cap_check(
     *,
     target: EngineTarget,
 ) -> CheckOutcome:
-    """Compare the running generator's sequence cap with its release pin."""
+    """Check the running sequence cap and the release's eval width."""
 
     figures: dict[str, object] = {
         "lock_max_num_seqs": target.max_num_seqs,
         "running_max_num_seqs": None,
         "widest_batch": CONCURRENT_SESSIONS_CEILING,
         "client_reserve_seqs": target.client_reserve_seqs,
+        "eval_width": EVAL_WIDTH,
     }
     if target.max_num_seqs is None:
         return CheckOutcome(
@@ -493,10 +502,25 @@ def _sequence_cap_check(
             f"running max-num-seqs {running_cap} differs from the lock's {target.max_num_seqs}",
             _apply_fix(), figures,
         )
+    batch_share = target.max_num_seqs - target.client_reserve_seqs
+    fix = f"Use a release with an eval width within both limits, then re-run {report.command('engine verify')}."
+    if EVAL_WIDTH > CONCURRENT_SESSIONS_CEILING:
+        return CheckOutcome(
+            "sequence-cap", False,
+            f"eval width {EVAL_WIDTH} exceeds the concurrent session ceiling {CONCURRENT_SESSIONS_CEILING}",
+            fix, figures,
+        )
+    if batch_share < EVAL_WIDTH:
+        return CheckOutcome(
+            "sequence-cap", False,
+            f"eval width {EVAL_WIDTH} exceeds the profile's batch share {batch_share} after the client reserve",
+            fix, figures,
+        )
     return CheckOutcome(
         "sequence-cap", True,
         f"lock max-num-seqs {target.max_num_seqs}; running max-num-seqs {running_cap}; "
-        f"widest batch {CONCURRENT_SESSIONS_CEILING}; client reserve {target.client_reserve_seqs}",
+        f"widest batch {CONCURRENT_SESSIONS_CEILING}; client reserve {target.client_reserve_seqs}; "
+        f"eval width {EVAL_WIDTH}",
         "", figures,
     )
 
@@ -1362,6 +1386,68 @@ def _frontend_checks(
         )
 
 
+def _research_figures(
+    ends: tuple[str | None, ...], judged: engineresearch.AttemptResult | None = None,
+) -> dict[str, object]:
+    figures = engineresearch.attempt_figures() if judged is None else dict(judged.figures)
+    del figures["end"]
+    figures.update(attempts=len(ends), ends=ends)
+    return figures
+
+
+def _research_case(
+    io: Host,
+    rendered_dir: PathLike,
+    case: enginesample.ResearchCase,
+    lockfile_label: str,
+    sleep: Callable[[float], None],
+) -> CheckOutcome:
+    name = f"{RESEARCH_ROW_PREFIX}{case.id}"
+    ends: list[str | None] = []
+    for number in range(1, SAMPLE_ATTEMPTS + 1):
+        result = engineresearch.attempt(io, rendered_dir, case, lockfile_label, sleep=sleep)
+        end = result.figures["end"]
+        assert end is None or isinstance(end, str)
+        ends.append(end)
+        detail, fix = result.detail, result.fix
+        if result.outcome == "proved_nothing":
+            if number < SAMPLE_ATTEMPTS:
+                continue
+            detail = f"Research case exhausted after proving nothing on every attempt ({detail})"
+            fix = _decline_fix("the case proves nothing on every run")
+        return CheckOutcome(
+            name, result.outcome == "passed",
+            _attempt_detail(detail, number, SAMPLE_ATTEMPTS, tuple(ends[:-1])),
+            fix, _research_figures(tuple(ends), result),
+        )
+    raise AssertionError("Research attempt bound must be positive")
+
+
+def _research_checks(
+    io: Host, rendered_dir: PathLike, cases: tuple[enginesample.ResearchCase, ...],
+    sleep: Callable[[float], None],
+) -> Iterator[CheckOutcome]:
+    """Check the API and court file once, then yield each Research row as it finishes."""
+
+    ready, detail, _ = apply.wait_for_services(
+        io, rendered_dir, (API_SERVICE_NAME,), sleep, exact=False, require_healthy=True,
+        wait_seconds=RESEARCH_API_WAIT_SECONDS, fail_on_command_error=True,
+    )
+    label = None
+    if ready:
+        try:
+            label = lowest_lockfile_label(io, rendered_dir)
+        except CourtFileError as exc:
+            detail = str(exc)
+    if label is None:
+        fix = engineresearch.api_fix(rendered_dir)
+        for case in cases:
+            yield CheckOutcome(f"{RESEARCH_ROW_PREFIX}{case.id}", False, detail, fix, _research_figures(()))
+        return
+    for case in cases:
+        yield _research_case(io, rendered_dir, case, label, sleep)
+
+
 def _audit_detail(
     outcome: str,
     profile: str,
@@ -2206,6 +2292,9 @@ def run_engine_verify(
             frontend_fix=_frontend_fix(rendered_dir),
             rendered_dir=rendered_dir,
         ):
+            record(outcome)
+
+        for outcome in _research_checks(io, rendered_dir, sample.research, sleep):
             record(outcome)
 
         # The supporting models' sequence.

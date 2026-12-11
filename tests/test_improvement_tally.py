@@ -4,11 +4,23 @@ import json
 import subprocess
 import unittest
 from collections.abc import Sequence
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
+from zoneinfo import ZoneInfo
 
+from test_improvement_feedback import SITE_PATH, SITE_TEXT
+from test_improvement_proposals import REGISTRY_PATH, ReadOnlyHost
+
+from gideon.host import site
 from gideon.host.sysio import Command, Host, PathLike
-from gideon.improvement import proposals, tally, triggers
+from gideon.improvement import (
+    candidatesfile,
+    candidateswait,
+    proposals,
+    tally,
+    triggers,
+)
 from gideon.improvement.sections import Row, SectionReport, demand, feedback
 from gideon.improvement.sections import triggers as triggers_section
 
@@ -107,6 +119,45 @@ class TallyCase(unittest.TestCase):
 
         for value in strings(detail):
             self.assertFalse(any(character in value for character in "\r\n\x00"))
+
+    def test_eval_set_cut_tally_keeps_both_figures_and_no_question_text(self) -> None:
+        registry = triggers.load_trigger_registry(REGISTRY_PATH).registry
+        assert registry is not None
+        trigger = registry.by_id["eval-set-cut"]
+        assert trigger.condition is not None
+        count_clause, age_clause = trigger.condition.clauses
+        age = int(age_clause.value)
+
+        config = site.load_site_text(SITE_TEXT).config
+        assert config is not None
+        now = datetime(2040, 6, 12, 12, tzinfo=ZoneInfo(config.office.timezone))
+        question = "Which fictitious bell alerts the residents of the cloud city?"
+        path = candidatesfile.CANDIDATES_PATH
+        text = candidatesfile.format_block(
+            "CSA-4", now.date() - timedelta(days=age), question, "fictional-cloud-bell",
+        )
+        host = ReadOnlyHost(files={str(path): text, str(SITE_PATH): SITE_TEXT})
+        figures = candidateswait.source(host, path, SITE_PATH, now.timestamp).read()
+        assert isinstance(figures, dict)
+        row = triggers_section.render_row(triggers_section.evaluate_trigger(trigger, figures))
+        walk = proposals.WalkResult(
+            (proposals.SectionOutcome(triggers_section.TRIGGERS_SECTION, SectionReport("", (row,))),),
+            fired=1,
+            skipped=0,
+            refused=0,
+        )
+        detail = tally.tally_detail(walk, False)
+        self.assertEqual(detail["triggers"], [{
+            "id": trigger.id,
+            "state": "fired",
+            "detail": (
+                f"any: {count_clause.figure} 1 {count_clause.op} {count_clause.value}; "
+                f"{age_clause.figure} {age} {age_clause.op} {age_clause.value}; "
+                f"reopens {trigger.reopens} ({trigger.register})"
+            ),
+        }])
+        self.assertNotIn(question, json.dumps(detail))
+        self.assertNotIn(trigger.says, json.dumps(detail))
 
     def test_skipped_product_section_has_no_trigger_rows(self) -> None:
         walk = proposals.WalkResult(

@@ -67,7 +67,8 @@ class PassageRead(unittest.TestCase):
         )
         self.chunk_id = "a" * 64
         self.second_id = "b" * 64
-        opinion = answer_gates.OpinionFacts(("812 Fict. 51", "59 Example 711"), "No. Fiction-31")
+        self.caption = "Fictitious reserved opinion caption"
+        opinion = answer_gates.OpinionFacts(("812 Fict. 51", "59 Example 711"), "No. Fiction-31", self.caption)
         first_page = answer_gates.PageRow("51", 0, 80, "fictitious")
         next_page = answer_gates.PageRow("52", 80, 140, "fictitious")
         self.facts = answer_gates.ChunkFacts("c" * 64, "1000.0.7", 25, 90, "d" * 64, opinion, (first_page, next_page))
@@ -96,7 +97,7 @@ class PassageRead(unittest.TestCase):
         query = " ".join(sql.split())
         for fragment in (
             "SELECT c.chunk_id, c.doc_id, c.pipeline, c.char_start, c.char_end, c.content_hash,",
-            "json_build_object('reporter_cites', o.reporter_cites, 'docket', o.docket)",
+            "json_build_object('reporter_cites', o.reporter_cites, 'docket', o.docket, 'caption', o.case_name)",
             "FROM public.opinions AS o WHERE o.doc_id = c.doc_id",
             "json_build_object('label', a.label, 'char_start', a.char_start, "
             "'char_end', a.char_end, 'scheme', a.attrs ->> 'scheme')",
@@ -105,14 +106,15 @@ class PassageRead(unittest.TestCase):
             "FROM public.chunks AS c WHERE c.chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))",
         ):
             self.assertIn(fragment, query)
-        for field in ("*", "case_name", "canonical_text", "turn_log"):
+        for field in ("*", "canonical_text", "turn_log"):
             self.assertNotIn(field, sql)
 
         self.assertEqual(result, {self.chunk_id: self.facts, self.second_id: second})
+        self.assertNotIn(self.caption, repr(result))
 
     def test_missing_opinion_remains_distinct_from_an_opinion_without_references(self) -> None:
         missing = {**self.chunk, "opinion": None, "pages": []}
-        present = {**missing, "chunk_id": self.second_id, "opinion": {"reporter_cites": [], "docket": None}}
+        present = {**missing, "chunk_id": self.second_id, "opinion": {"reporter_cites": [], "docket": None, "caption": None}}
         absent_id = "e" * 64
         with patch.object(self.host, "run", return_value=completed(missing, present)):
             result = answer_record.read_passages((self.chunk_id, self.second_id, absent_id), self.context)
@@ -121,6 +123,15 @@ class PassageRead(unittest.TestCase):
         self.assertEqual(result[self.chunk_id].pages, ())
         self.assertEqual(result[self.second_id].opinion, answer_gates.OpinionFacts((), None))
         self.assertNotIn(absent_id, result)
+
+    def test_empty_and_blank_captions_are_read_as_absent(self) -> None:
+        opinion = self.facts.opinion
+        assert opinion is not None
+        expected = replace(self.facts, opinion=replace(opinion, caption=None))
+        for caption in ("", " \t\n"):
+            row = {**self.chunk, "opinion": {**self.opinion, "caption": caption}}
+            with self.subTest(caption=caption), patch.object(self.host, "run", return_value=completed(row)):
+                self.assertEqual(answer_record.read_passages((self.chunk_id,), self.context), {self.chunk_id: expected})
 
     def test_empty_passages_skip_the_record(self) -> None:
         with patch.object(self.host, "run") as run:
@@ -150,7 +161,14 @@ class PassageRead(unittest.TestCase):
             "negative offset": completed({**row, "char_start": -1}),
             "chunk span": completed({**row, "char_end": row["char_start"]}),
             "opinion shape": completed({**row, "opinion": []}),
-            "missing docket": completed({**row, "opinion": {"reporter_cites": []}}),
+            **{
+                f"missing opinion {field}": completed({
+                    **row, "opinion": {key: value for key, value in self.opinion.items() if key != field},
+                })
+                for field in self.opinion
+            },
+            "extra opinion field": completed({**row, "opinion": {**self.opinion, "extra": SENTINEL}}),
+            "caption type": completed({**row, "opinion": {**self.opinion, "caption": [SENTINEL]}}),
             "docket type": completed({**row, "opinion": {**self.opinion, "docket": True}}),
             "cites type": completed({**row, "opinion": {**self.opinion, "reporter_cites": SENTINEL}}),
             "cite type": completed({**row, "opinion": {**self.opinion, "reporter_cites": [None]}}),

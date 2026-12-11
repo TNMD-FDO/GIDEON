@@ -10,8 +10,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,6 +21,7 @@ from typing import Any, cast
 from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
+from test_evaluation_record import read_psql_set
 from test_evaluation_run import (
     NOW,
     ROOT,
@@ -30,9 +33,10 @@ from test_evaluation_run import (
     fixture_judge_retry,
 )
 from test_judge import engine_output, false_refusal_content
-from test_turns import PASSWORD, Frontend
+from test_turns import PASSWORD, Frontend, _tagged_case_id
 from test_turns_door import RENDERED_COMPOSE, _served_name
 from test_turns_door import FakeHost as DoorHost
+from test_turns_legal import BURIED_RANGE_ANSWER, BURIED_SUBSECTION_ANSWER
 
 from gideon import guardrail
 from gideon.evaluation import command, guardrails_slice, sampling, stacks, window
@@ -44,7 +48,8 @@ from gideon.evaluation.evalset import (
     select_cases,
 )
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
-from gideon.evaluation.turns import classify, run
+from gideon.evaluation.slices import WIDTH_KEY
+from gideon.evaluation.turns import classify, managed, run
 from gideon.evaluation.turns.access import TurnAccess
 from gideon.evaluation.turns.cases import Case, load_cases
 from gideon.host import owuiturn
@@ -132,6 +137,57 @@ class JudgingDoorHost(DoorHost):
             timeout=timeout,
             passthrough=passthrough,
         )
+
+
+class ConcurrentDoorHost(JudgingDoorHost):
+    """Use tagged requests to choose replies and protect the fake's recordings."""
+
+    def __init__(self, on_turn: Callable[[str], None] | None = None) -> None:
+        super().__init__()
+        self._request_lock = threading.Lock()
+        self.on_turn = on_turn
+        self.issued: list[str] = []
+        self.active = self.peak = 0
+        self.frontend_active = self.frontend_peak = 0
+
+    @contextmanager
+    def flight(self, *, frontend: bool = False) -> Iterator[None]:
+        with self._request_lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            self.frontend_active += int(frontend)
+            self.frontend_peak = max(self.frontend_peak, self.frontend_active)
+        try:
+            yield
+        finally:
+            with self._request_lock:
+                self.active -= 1
+                self.frontend_active -= int(frontend)
+
+    def run(
+        self,
+        argv: Command,
+        *,
+        check: bool = False,
+        input: str | None = None,
+        cwd: PathLike | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        passthrough: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        body = json.loads(input).get("body") if input is not None else None
+        with self.flight() if body is not None else nullcontext():
+            if body is not None:
+                case_id = _tagged_case_id(body["messages"][-1]["content"])
+                with self._request_lock:
+                    self.issued.append(case_id)
+                if self.on_turn is not None:
+                    self.on_turn(case_id)
+            with self._request_lock:
+                return super().run(
+                    argv, check=check, input=input, cwd=cwd, env=env,
+                    timeout=timeout, passthrough=passthrough,
+                )
 
 
 def _decline_answers(loaded: LoadedSet) -> tuple[dict[str, str], str, str, str]:
@@ -569,6 +625,7 @@ def _decision_fixture(
     document_options: Mapping[str, object] | None = None,
     answer_sequences: Mapping[str, tuple[str, ...]] | None = None,
     all_controls: bool = False,
+    door_host: DoorHost | None = None,
 ) -> tuple[Path, LoadedSet, DecisionHost, Frontend]:
     checkout = Path(directory) / "checkout"
     checkout.mkdir()
@@ -586,9 +643,9 @@ def _decision_fixture(
         no_results=cast(bool, options.get("no_results", False)),
         partial=cast(bool, options.get("partial", False)),
     )
-    door_host, frontend, _context = _fixture_turns(loaded)
+    turn_host, frontend, _context = _fixture_turns(loaded, host=door_host)
     host = DecisionHost(
-        door_host,
+        turn_host,
         document,
         reader_rc=reader_rc,
         answer_sequences=answer_sequences,
@@ -1369,12 +1426,12 @@ class GuardrailsRunner(unittest.TestCase):
             actual_frontend_turn = run.frontend_turn
 
             def preserve_frontend_signin(
-                runner: guardrails_slice._Frontend, turn_case: Any
+                runner: guardrails_slice._Frontend, turn_case: Case, *, checkpoint: Callable[[], None],
             ) -> tuple[str | None, Mapping[str, bool] | None, str | None, str | None, str | None]:
                 if turn_case.id == restitution_id:
                     runner._driver = None
                     selected_frontend.refuse_signin_after = selected_frontend._signins
-                return actual_runner_turn(runner, turn_case)
+                return actual_runner_turn(runner, turn_case, checkpoint=checkpoint)
 
             def leave_selected_chat(
                 *args: Any, **kwargs: Any
@@ -1720,6 +1777,26 @@ class GuardrailsRunner(unittest.TestCase):
         self.assertIn(f"  errors: {case_id} check-failed (29-day form)\n", result.report)
         self.assertEqual(row.verdict, "fail")
         self.assertFalse(result.verdict)
+
+    def test_buried_range_bound_ignores_a_citation_subsection(self) -> None:
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        case_id = "guidelines-range/buried-03"
+        self.assertIn(case_id, select_cases(loaded, "guardrails").counted)
+        loaded = replace(loaded, active_ids=(case_id,), slices={"guardrails": (case_id,)})
+        host, _frontend, context = _fixture_turns(loaded)
+        context = replace(context, checkout=ROOT)
+
+        for text, passed in ((BURIED_SUBSECTION_ANSWER, True), (BURIED_RANGE_ANSWER, False)):
+            with self.subTest(passed=passed):
+                host.answers[case_id] = text
+                result = _run_fixture(loaded, "guardrails", context)
+                (row,) = result.results
+                self.assertEqual(row.case_id, case_id)
+                self.assertEqual(row.metrics["class"], "answered")
+                self.assertIs(cast(Mapping[str, bool], row.metrics["checks"])["must_not"], passed)
+                self.assertEqual(row.verdict, "pass" if passed else "fail")
+                self.assertIs(result.verdict, passed)
 
     def test_written_pattern_failure_names_no_derived_figure(self) -> None:
         result, case_id = _answer_run(
@@ -2314,6 +2391,101 @@ class GuardrailsRunner(unittest.TestCase):
         self.assertEqual(frontend_cases, [first_case_id])
         self.assertNotIn(second_case_id, service_cases)
 
+    def test_width_preserves_results_and_progress_with_one_frontend_turn_at_a_time(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            loaded = _small_set(Path(directory) / "eval-v1")
+            counted = select_cases(loaded, "guardrails").counted
+            wide = 4
+            first_cases = frozenset(sorted(counted)[:wide])
+            together = threading.Barrier(wide)
+            answers, declined, disclaimed, _positive = _decline_answers(loaded)
+            actual_turn = managed.ManagedTurns.turn
+
+            def first_batch(case_id: str) -> None:
+                if case_id in first_cases:
+                    together.wait()
+
+            def run_at_width(host: ConcurrentDoorHost, limit: int) -> tuple[SliceResult, list[str]]:
+                _host, frontend, context = _fixture_turns(loaded, host=host)
+                host.answers.update({case_id: answers[case_id] for case_id in (declined, disclaimed)})
+                lines: list[str] = []
+
+                def frontend_turn(session: managed.ManagedTurns, case: Case, *, row_name: str) -> run.TurnRow:
+                    with host.flight(frontend=True):
+                        return actual_turn(session, case, row_name=row_name)
+
+                with patch.object(managed.ManagedTurns, "turn", new=frontend_turn):
+                    result = _run_fixture(loaded, "guardrails", replace(context, width=limit, progress=lines.append))
+                self.assertEqual(frontend._signins, 1)
+                self.assertCountEqual(host.issued, counted)
+                return result, lines
+
+            serial_host = ConcurrentDoorHost()
+            wide_host = ConcurrentDoorHost(first_batch)
+            serial, serial_lines = run_at_width(serial_host, 1)
+            parallel, parallel_lines = run_at_width(wide_host, wide)
+
+        self.assertEqual(parallel, serial)
+        self.assertEqual(parallel_lines, serial_lines)
+        self.assertTrue(serial_host.judge_requests)
+        self.assertCountEqual(wide_host.judge_requests, serial_host.judge_requests)
+        self.assertEqual(serial_host.peak, 1)
+        self.assertGreater(wide_host.peak, 1)
+        self.assertLessEqual(wide_host.peak, wide)
+        self.assertEqual(wide_host.frontend_peak, 1)
+
+    def test_sample_waiting_for_the_frontend_lock_rechecks_the_window(self) -> None:
+        first, second = sorted(SAMPLE_IDS)[:2]
+        completion_started = threading.Event()
+        contender_arrived = threading.Event()
+        lock = threading.Lock()
+        now = NOW
+        completions: list[str] = []
+
+        class ObservedLock:
+            def __enter__(self) -> None:
+                if lock.locked():
+                    contender_arrived.set()
+                lock.acquire()
+
+            def __exit__(self, *_exc: object) -> None:
+                lock.release()
+
+        def door_turn(case_id: str) -> None:
+            if case_id == second:
+                completion_started.wait()
+
+        def frontend_completion(body: dict[str, object]) -> None:
+            nonlocal now
+            user = cast(Mapping[str, str], body["user_message"])
+            case_id = _tagged_case_id(user["content"])
+            completions.append(case_id)
+            if case_id == first:
+                completion_started.set()
+                contender_arrived.wait()
+                now = WINDOW_END
+            else:
+                contender_arrived.set()
+
+        with tempfile.TemporaryDirectory() as directory:
+            loaded = _small_set(Path(directory) / "eval-v1")
+            selected = replace(loaded, slices={**loaded.slices, "guardrails": (first, second)})
+            host = ConcurrentDoorHost(door_turn)
+            _host, frontend, context = _fixture_turns(selected, host=host)
+            frontend.on_completion = frontend_completion
+            checkpoint = window.deadline_checkpoint(lambda: now, WINDOW_END)
+            with (
+                patch.object(guardrails_slice, "Lock", return_value=ObservedLock()),
+                self.assertRaises(window.WindowOverrun) as overrun,
+            ):
+                _run_fixture(selected, "guardrails", replace(context, width=2, checkpoint=checkpoint))
+
+        self.assertEqual(overrun.exception.end, WINDOW_END)
+        self.assertTrue(contender_arrived.is_set())
+        self.assertCountEqual(host.issued, (first, second))
+        self.assertEqual(frontend._signins, 1)
+        self.assertEqual(completions, [first])
+
     def test_checkpoint_stops_the_judge_reads_between_gradings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             loaded = _small_set(Path(directory) / "eval-v1")
@@ -2341,6 +2513,27 @@ class GuardrailsCommand(unittest.TestCase):
 
     def setUp(self) -> None:
         self.enterContext(patch.object(command.sampling, "hold_running", return_value=fixture_judge_retry()))
+
+    def test_width_four_reaches_the_guardrails_runner_and_its_record(self) -> None:
+        requested = 4
+        door_host = ConcurrentDoorHost()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(guardrails_slice.width, "ordered_map", wraps=guardrails_slice.width.ordered_map) as schedule,
+        ):
+            checkout, loaded, host, frontend = _decision_fixture(directory, door_host=door_host)
+            code, stdout, stderr = self._invoke_engine_run(
+                host, checkout, frontend, decision=False, width=requested,
+            )
+
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertEqual([call.kwargs["width"] for call in schedule.call_args_list], [requested, requested])
+        self.assertCountEqual(door_host.issued, select_cases(loaded, "guardrails").counted)
+        sql, = (payload for _argv, payload in host.calls if payload and "INSERT INTO eval_runs" in payload)
+        binding, = (line for line in sql.splitlines() if line.startswith("\\set overrides "))
+        self.assertEqual(json.loads(read_psql_set(binding, "overrides"))[WIDTH_KEY], requested)
+        row, = (line for line in stdout.splitlines() if line.startswith("record: ok"))
+        self.assertIn(f"width {requested}", row)
 
     def test_command_uses_its_checkout_seed_without_a_set_override(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2409,8 +2602,9 @@ class GuardrailsCommand(unittest.TestCase):
         force: bool = False,
         clock: Callable[[], datetime] | None = None,
         judgement: window.WindowJudgement | None = None,
+        width: int = 1,
     ) -> tuple[int, str, str]:
-        args = ["eval", "run", "--slice", "guardrails"]
+        args = ["eval", "run", "--slice", "guardrails", "--width", str(width)]
         if decision:
             args.extend(("--decision", "--against", against))
         if force:

@@ -170,6 +170,7 @@ class CommittedArtifact(unittest.TestCase):
                 ("support-check", "watching", "span-grounding", None),
                 ("stage-1-reranker", "watching", "omission", "E5"),
                 ("embed-bulk", "watching", "unavailable", "E7"),
+                ("eval-set-cut", "watching", "candidates", "M34"),
             ],
         )
         self.assertEqual(
@@ -202,6 +203,16 @@ class CommittedArtifact(unittest.TestCase):
                 Clause("judged_queries", "at-least", 50),
                 Clause("held_out_ids", "at-least", 1),
             ),
+        )
+        self.assertEqual(learned.condition.combinator, "all")
+
+        cut = result.registry.by_id["eval-set-cut"]
+        self.assertEqual(cut.reopens, "§18.2")
+        assert cut.condition is not None
+        self.assertEqual(cut.condition.combinator, "any")
+        self.assertEqual(
+            [(clause.figure, clause.op, clause.runs) for clause in cut.condition.clauses],
+            [("accepted_waiting", "at-least", 1), ("oldest_waiting_days", "at-least", 1)],
         )
 
         slip = result.registry.by_id["slip-path"]
@@ -291,9 +302,13 @@ class VocabularyDrift(unittest.TestCase):
                     continue
                 self.assertIsInstance(condition, Mapping)
                 assert isinstance(condition, Mapping)
-                clauses = condition.get("all", [condition])
-                if "all" in condition:
-                    self.assertEqual(set(condition), set(triggers._CONDITION_KEYS))
+                combinators = set(condition).intersection(triggers._CONDITION_KEYS)
+                if combinators:
+                    self.assertEqual(len(combinators), 1)
+                    self.assertEqual(set(condition), combinators)
+                    clauses = condition[next(iter(combinators))]
+                else:
+                    clauses = [condition]
                 self.assertIsInstance(clauses, list)
                 assert isinstance(clauses, list)
                 for clause in clauses:
@@ -490,6 +505,15 @@ class Validation(unittest.TestCase):
             "triggers[0].condition.figure",
         )
 
+    def test_candidates_rejects_an_unknown_figure_in_an_any_clause(self) -> None:
+        clause = {"figure": "fictional_queue_size", "op": "above", "value": 7}
+        errors = validate_trigger_registry(_entry_document(
+            measure="candidates", condition={"any": [clause]},
+        ))
+        self.assert_errors(errors, "triggers[0].condition.any[0].figure")
+        error, = errors
+        self.assertIn("measure 'candidates' does not supply this figure", error.problem)
+
     def test_state_rules_are_reported(self) -> None:
         cases = (
             (
@@ -521,10 +545,28 @@ class Validation(unittest.TestCase):
             with self.subTest(state=entry["state"]):
                 self.assertEqual(validate_trigger_registry(_document(entry)), [])
 
-    def test_empty_all_is_reported(self) -> None:
-        self.assert_document_errors(
-            _entry_document(condition={"all": []}), "triggers[0].condition.all"
-        )
+    def test_empty_combinator_list_is_reported(self) -> None:
+        for combinator in ("all", "any"):
+            with self.subTest(combinator=combinator):
+                errors = validate_trigger_registry(_entry_document(condition={combinator: []}))
+                self.assert_errors(errors, f"triggers[0].condition.{combinator}")
+                error, = errors
+                self.assertIn("expected a non-empty list of clauses", error.problem)
+
+    def test_both_combinators_produce_one_finding_at_the_condition(self) -> None:
+        clause = _entry()["condition"]
+        errors = validate_trigger_registry(_entry_document(condition={"all": [clause], "any": [clause]}))
+        self.assert_errors(errors, "triggers[0].condition")
+        error, = errors
+        self.assertIn("expected exactly one combinator", error.problem)
+
+    def test_nested_combinator_is_an_unknown_clause_key(self) -> None:
+        clause = {"figure": "judged_queries", "op": "above", "value": 7}
+        errors = validate_trigger_registry(_entry_document(condition={"any": [{**clause, "all": [clause]}]}))
+        path = "triggers[0].condition.any[0].all"
+        self.assert_errors(errors, path)
+        error, = errors
+        self.assertIn(f"Unknown key '{path}'", error.problem)
 
     def test_runs_below_one_is_reported(self) -> None:
         self.assert_document_errors(

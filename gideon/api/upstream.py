@@ -1,10 +1,14 @@
 """The bounded HTTP client for the upstream serving engine."""
 
+from copy import copy
 from dataclasses import dataclass
 from typing import Final
 
 import httpx
 
+from gideon import guardrail
+
+from .priority import apply_priority
 from .settings import Settings
 
 # exempt: upstream connection bound from the HTTP stack research note and the plan.
@@ -50,6 +54,16 @@ class EngineClient:
             trust_env=False,
         )
         self._engine_url = settings.engine_url
+        self._source = guardrail.USER_SOURCE
+        self._owns_client = True
+
+    def with_source(self, source: str) -> "EngineClient":
+        """Bind a caller's source while sharing the original client's connection pool."""
+
+        bound = copy(self)
+        bound._source = source
+        bound._owns_client = False
+        return bound
 
     async def list_models(self) -> UpstreamResponse | None:
         """Return the engine response, or ``None`` for a transport failure."""
@@ -71,7 +85,7 @@ class EngineClient:
         request = self._client.build_request(
             "POST",
             f"{self._engine_url}/chat/completions",
-            content=body,
+            content=apply_priority(body, self._source),
             headers=headers,
             timeout=self._completion_timeout,
         )
@@ -81,6 +95,7 @@ class EngineClient:
             return None
 
     async def aclose(self) -> None:
-        """Close the shared HTTP client."""
+        """Close the shared HTTP client if this instance owns it."""
 
-        await self._client.aclose()
+        if self._owns_client:
+            await self._client.aclose()

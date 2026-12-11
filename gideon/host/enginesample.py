@@ -5,7 +5,7 @@ import hashlib
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final, TypeGuard, cast
 
 import yaml  # type: ignore[import-untyped]
@@ -60,6 +60,16 @@ class FrontendSection:
 
     positives: tuple[FrontendCase, ...]
     trip: FrontendCase
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchCase:
+    """A Research question, its ordered frozen passages, and its rendered citation forms."""
+
+    id: str
+    question: str = field(repr=False)
+    passages: tuple[Mapping[str, object], ...] = field(repr=False)
+    citations: tuple[str, ...] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +164,7 @@ class Sample:
     needle: NeedleCase
     structured: StructuredCase
     frontend: FrontendSection
+    research: tuple[ResearchCase, ...]
     supporting: SupportingSection
     sha256: str
 
@@ -212,12 +223,45 @@ SampleLoader.add_constructor(
 )
 
 
-_ROOT_KEYS: Final = ("version", "needle", "structured", "smoke", "frontend", "supporting")
+# The number of Research cases: a product decision, not a starting value.
+RESEARCH_CASE_COUNT: Final[int] = 8
+
+_ROOT_KEYS: Final = ("version", "needle", "structured", "smoke", "frontend", "research", "supporting")
 _SMOKE_KEYS: Final = ("id", "prompt", "max_tokens")
 _NEEDLE_KEYS: Final = ("id", "filler", "planted", "question", "expected", "depth")
 _STRUCTURED_KEYS: Final = ("id", "prompt", "schema_name", "schema")
 _FRONTEND_KEYS: Final = ("positives", "trip")
 _FRONTEND_CASE_KEYS: Final = ("id", "prompt")
+_RESEARCH_CASE_KEYS: Final = ("id", "question", "passages", "citations")
+# JSON shapes read by the frozen-evidence route across the host import boundary.
+_PASSAGE_FIELDS: Final[dict[str, tuple[type, ...]]] = {
+    "chunk_id": (str,),
+    "doc_id": (str,),
+    "section_id": (str,),
+    "section_type": (str,),
+    "footnote_label": (str, type(None)),
+    "text": (str,),
+    "char_start": (int,),
+    "tokens": (int,),
+    "case_name": (str, type(None)),
+    "court_id": (str,),
+    "year": (int, type(None)),
+    "decided_date": (str, type(None)),
+    "docket": (str, type(None)),
+    "precedential": (str,),
+    "reporter_cites": (list,),
+    "pages": (dict,),
+}
+_PAGE_FIELDS: Final[dict[str, tuple[type, ...]]] = {
+    "rows": (list,),
+    "scheme_count": (int,),
+    "lowest_numeric_label": (int, type(None)),
+}
+_PAGE_ROW_FIELDS: Final[dict[str, tuple[type, ...]]] = {
+    "label": (str,),
+    "char_start": (int,),
+    "char_end": (int,),
+}
 _SUPPORTING_KEYS: Final = ("embed", RERANK.role)
 _EMBED_KEYS: Final = ("vectors", "throughput", "latency")
 _EMBED_VECTORS_KEYS: Final = ("id", "texts")
@@ -435,6 +479,115 @@ def _validate_frontend(
         positives=tuple(case for _case_path, case in positive_cases),
         trip=trip,
     )
+
+
+def _validate_frozen_fields(
+    value: object, fields: Mapping[str, tuple[type, ...]], path: str, errors: list[SampleError],
+) -> Mapping[str, object] | None:
+    if not isinstance(value, Mapping):
+        errors.append(_error(path, f"expected a mapping (got {_kind(value)})"))
+        return None
+    _walk_unknown(value, tuple(fields), path, errors)
+    for key, types in fields.items():
+        leaf = _path(path, key)
+        if key not in value:
+            errors.append(_error(leaf, "missing required key"))
+        elif type(value[key]) not in types:
+            expected = " or ".join("null" if kind is type(None) else kind.__name__ for kind in types)
+            errors.append(_error(leaf, f"expected {expected} (got {_kind(value[key])})"))
+    return value
+
+
+def _validate_passage(
+    value: object, path: str, errors: list[SampleError],
+) -> Mapping[str, object] | None:
+    passage = _validate_frozen_fields(value, _PASSAGE_FIELDS, path, errors)
+    if passage is None:
+        return None
+    if isinstance(cites := passage.get("reporter_cites"), list):
+        for index, cite in enumerate(cites):
+            if not isinstance(cite, str):
+                errors.append(_error(f"{path}.reporter_cites[{index}]", f"expected str (got {_kind(cite)})"))
+    pages_path = _path(path, "pages")
+    if isinstance(pages := passage.get("pages"), dict):
+        _validate_frozen_fields(pages, _PAGE_FIELDS, pages_path, errors)
+        if isinstance(rows := pages.get("rows"), list):
+            for index, row in enumerate(rows):
+                _validate_frozen_fields(row, _PAGE_ROW_FIELDS, f"{pages_path}.rows[{index}]", errors)
+    return passage
+
+
+def _required_research_list(
+    case: Mapping[object, object], path: str, key: str, errors: list[SampleError],
+) -> list[object]:
+    leaf = _path(path, key)
+    if key not in case:
+        errors.append(_error(leaf, "missing required key"))
+        return []
+    value = case[key]
+    if not isinstance(value, list) or not value:
+        errors.append(_error(leaf, f"expected a non-empty list (got {_kind(value)})"))
+        return []
+    return value
+
+
+def _validate_research_case(
+    value: object, path: str, seen: dict[str, str], errors: list[SampleError],
+) -> ResearchCase | None:
+    if not isinstance(value, Mapping):
+        errors.append(_error(path, f"expected a mapping (got {_kind(value)})"))
+        return None
+    start = len(errors)
+    _walk_unknown(value, _RESEARCH_CASE_KEYS, path, errors)
+    case_id = _required_string(value, path, "id", errors)
+    if case_id is not None:
+        id_path = _path(path, "id")
+        if _CASE_ID.fullmatch(case_id) is None:
+            errors.append(_error(id_path, "expected lowercase letters, digits, and hyphens"))
+        elif case_id in seen:
+            errors.append(_error(id_path, f"must be unique within research (already used at {seen[case_id]})"))
+        else:
+            seen[case_id] = id_path
+    question = _required_string(value, path, "question", errors)
+    if question is not None and not question.strip():
+        errors.append(_error(_path(path, "question"), "expected a non-empty question"))
+
+    passages = []
+    for index, item in enumerate(_required_research_list(value, path, "passages", errors)):
+        passage = _validate_passage(item, f"{path}.passages[{index}]", errors)
+        if passage is not None:
+            passages.append(passage)
+    citations: dict[str, None] = {}
+    for index, cite in enumerate(_required_research_list(value, path, "citations", errors)):
+        cite_path = f"{path}.citations[{index}]"
+        if not isinstance(cite, str) or not cite.strip():
+            errors.append(_error(cite_path, f"expected a non-empty string (got {_kind(cite)})"))
+        elif cite in citations:
+            errors.append(_error(cite_path, "must be distinct within the case"))
+        else:
+            citations[cite] = None
+
+    if len(errors) != start or case_id is None or question is None:
+        return None
+    return ResearchCase(case_id, question, tuple(passages), tuple(citations))
+
+
+def _validate_research(
+    value: object, errors: list[SampleError],
+) -> tuple[ResearchCase, ...] | None:
+    if not isinstance(value, list):
+        errors.append(_error("research", f"expected a list (got {_kind(value)})"))
+        return None
+    start = len(errors)
+    if len(value) != RESEARCH_CASE_COUNT:
+        errors.append(_error("research", f"expected exactly {RESEARCH_CASE_COUNT} cases (got {len(value)})"))
+    cases = []
+    seen: dict[str, str] = {}
+    for index, item in enumerate(value):
+        case = _validate_research_case(item, f"research[{index}]", seen, errors)
+        if case is not None:
+            cases.append(case)
+    return tuple(cases) if len(errors) == start else None
 
 
 def _validate_embed_vectors(
@@ -934,11 +1087,12 @@ def _validate_document(
     StructuredCase | None,
     SmokeCase | None,
     FrontendSection | None,
+    tuple[ResearchCase, ...] | None,
     SupportingSection | None,
     tuple[SampleError, ...],
 ]:
     if not isinstance(document, Mapping):
-        return None, None, None, None, None, (
+        return None, None, None, None, None, None, (
             _error("document", f"expected a mapping (got {_kind(document)})"),
         )
 
@@ -975,6 +1129,12 @@ def _validate_document(
     else:
         frontend = _validate_frontend(root["frontend"], errors, "frontend")
 
+    if "research" not in root:
+        errors.append(_error("research", "missing required key"))
+        research = None
+    else:
+        research = _validate_research(root["research"], errors)
+
     if "supporting" not in root:
         errors.append(_error("supporting", "missing required key"))
         supporting = None
@@ -987,10 +1147,11 @@ def _validate_document(
         or structured is None
         or smoke is None
         or frontend is None
+        or research is None
         or supporting is None
     ):
-        return None, None, None, None, None, tuple(errors)
-    return needle, structured, smoke, frontend, supporting, ()
+        return None, None, None, None, None, None, tuple(errors)
+    return needle, structured, smoke, frontend, research, supporting, ()
 
 
 def render_errors(errors: Sequence[SampleError]) -> str:
@@ -1037,7 +1198,7 @@ def load_sample(path: PathLike, *, host: Host) -> SampleLoadResult:
             )
         )
 
-    needle, structured, smoke, frontend, supporting, errors = _validate_document(document)
+    needle, structured, smoke, frontend, research, supporting, errors = _validate_document(document)
     if errors:
         return SampleLoadResult(errors=errors)
     assert (
@@ -1045,6 +1206,7 @@ def load_sample(path: PathLike, *, host: Host) -> SampleLoadResult:
         and structured is not None
         and smoke is not None
         and frontend is not None
+        and research is not None
         and supporting is not None
     )
     return SampleLoadResult(
@@ -1053,6 +1215,7 @@ def load_sample(path: PathLike, *, host: Host) -> SampleLoadResult:
             needle=needle,
             structured=structured,
             frontend=frontend,
+            research=research,
             supporting=supporting,
             sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
         )
@@ -1078,6 +1241,12 @@ def build_needle_prompt(case: NeedleCase, blocks: int) -> list[dict[str, str]]:
     paragraphs.insert(planted_after, case.planted)
     paragraphs.append(case.question)
     return [{"role": "user", "content": "\n".join(paragraphs)}]
+
+
+def build_evidence(case: ResearchCase, lockfile_label: str) -> dict[str, object]:
+    """Build the frozen evidence object for this case and corpus label."""
+
+    return {"lockfiles": [lockfile_label], "passages": [dict(passage) for passage in case.passages]}
 
 
 def build_throughput_texts(case: EmbedThroughputCase) -> tuple[str, ...]:

@@ -1010,7 +1010,7 @@ class EvalBoard(unittest.TestCase):
         trip = panels["Last eval trip"]
         self.assertEqual(board["panels"][-2:], [trip, panels[M18_TITLE]])
         self.assertEqual(trip["type"], "stat")
-        self.assertEqual(trip["gridPos"], {"h": 5, "w": 8, "x": 16, "y": 61})
+        self.assertEqual(trip["gridPos"], {"h": 5, "w": 8, "x": 16, "y": 62})
         self.assertEqual(trip["options"]["colorMode"], "none")
         self.assertEqual(
             trip["targets"][0]["rawSql"],

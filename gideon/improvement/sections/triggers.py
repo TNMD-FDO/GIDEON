@@ -61,8 +61,16 @@ def evaluate_trigger(
         if condition is None
         else tuple(evaluate_clause(clause, figures) for clause in condition.clauses)
     )
-    if any(clause.state == "fails" for clause in clause_verdicts):
-        state: TriggerState = "not fired"
+    state: TriggerState
+    if condition is not None and condition.combinator == "any":
+        if any(clause.state == "holds" for clause in clause_verdicts):
+            state = "fired"
+        elif all(clause.state == "fails" for clause in clause_verdicts):
+            state = "not fired"
+        else:
+            state = "not yet measurable"
+    elif any(clause.state == "fails" for clause in clause_verdicts):
+        state = "not fired"
     elif any(clause.state == "unmeasurable" for clause in clause_verdicts):
         state = "not yet measurable"
     else:
@@ -91,7 +99,10 @@ def render_row(verdict: TriggerVerdict) -> Row:
     details.append(reopens)
     if trigger.baseline is not None:
         details.append(f"baseline {trigger.baseline}")
-    return Row(trigger.id, verdict.state, "; ".join(details))
+    detail = "; ".join(details)
+    if trigger.condition is not None and trigger.condition.combinator == "any":
+        detail = f"any: {detail}"
+    return Row(trigger.id, verdict.state, detail)
 
 
 @dataclass(frozen=True, slots=True)

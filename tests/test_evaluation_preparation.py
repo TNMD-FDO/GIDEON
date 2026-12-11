@@ -78,6 +78,11 @@ from gideon.evaluation.assessments import (
     Assessments,
 )
 from gideon.evaluation.evalset import SET_ROOT, EvalSetLoadResult, LoadedSet
+from gideon.evaluation.generation import (
+    COLLECTION,
+    NoLiveGeneration,
+    resolve_generation,
+)
 from gideon.evaluation.rankmetrics import RELEVANT_GRADE
 from gideon.evaluation.results import RunContext, SliceResult
 from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface, SliceSpec, is_plain_run
@@ -89,7 +94,7 @@ from gideon.host.corpus.lockfile import (
 )
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.render.engine import GENERATOR, RERANK
-from gideon.host.sysio import ReadBytesHost
+from gideon.host.sysio import Host, ReadBytesHost
 from gideon.turn import config as turn_config
 from gideon.turn.research import THINKING_BUDGET, turn_hash
 
@@ -98,6 +103,12 @@ _ENGINE_RESEARCH_SURFACES = frozenset({CallSurface.ENGINE, CallSurface.RESEARCH,
 
 class SliceSurfaces(unittest.TestCase):
     """Each registry entry names the surfaces its runs reach."""
+
+    def test_only_guardrails_and_research_qa_are_wide(self) -> None:
+        expected = {"guardrails"} | {name for name in SLICE_RUNNERS if name.startswith("research-qa-")}
+        self.assertEqual({name for name, spec in SLICE_RUNNERS.items() if spec.wide}, expected)
+        for name in ("smoke", "build-gates"):
+            self.assertFalse(SLICE_RUNNERS[name].wide)
 
     def test_every_entry_names_its_surfaces_from_the_closed_list(self) -> None:
         for name, spec in SLICE_RUNNERS.items():
@@ -201,10 +212,25 @@ class SliceSurfaces(unittest.TestCase):
 
 
 class PlainRuns(unittest.TestCase):
-    def test_slice_without_research_requires_empty_overrides(self) -> None:
+    def test_slice_without_research_accepts_empty_overrides_and_refuses_a_challenger(self) -> None:
         spec = SLICE_RUNNERS["extraction"]
         self.assertTrue(is_plain_run(spec, {}))
         self.assertFalse(is_plain_run(spec, {challenger.OVERRIDE_KEY: {}}))
+
+    def test_width_is_plain_only_as_a_positive_whole_number(self) -> None:
+        research = SLICE_RUNNERS[RETRIEVAL]
+        key = research.door_facts_key
+        assert key is not None
+        for spec, facts in (
+            (SLICE_RUNNERS["guardrails"], {}),
+            (research, {key: {slices.DOOR_KEY: "fictitious-door"}}),
+        ):
+            for value, plain in (
+                (1, True), (command.engine.EVAL_WIDTH, True),
+                (0, False), (-1, False), (True, False), (2.0, False), ("2", False),
+            ):
+                with self.subTest(door=spec.door_facts_key, width=value):
+                    self.assertEqual(is_plain_run(spec, {**facts, slices.WIDTH_KEY: value}), plain)
 
     def test_research_admits_ordinary_door_and_run_facts(self) -> None:
         spec = SLICE_RUNNERS[RETRIEVAL]
@@ -678,7 +704,10 @@ class PreparationRoutes(unittest.TestCase):
                         }
                         if turn_overrides is not None:
                             facts.update(baseline=baseline, turn_overrides=dict(turn_overrides))
-                        self.assertEqual(json.loads(_binding(sql, "overrides")), {planted.door_facts_key: facts})
+                        expected: dict[str | None, object] = {planted.door_facts_key: facts}
+                        if CallSurface.ENGINE in surfaces:
+                            expected[slices.WIDTH_KEY] = context.width
+                        self.assertEqual(json.loads(_binding(sql, "overrides")), expected)
                         preconditions, = (line for line in stdout.splitlines() if line.startswith("preconditions:"))
                         self.assertTrue(preconditions.endswith(
                             f", door {command.research_door.TURN_PATH} probed, baseline {baseline or 'shipped'}"
@@ -796,6 +825,57 @@ class PreparationRoutes(unittest.TestCase):
                     self.assertFalse(
                         any("INSERT INTO eval_runs" in (input or "") for _, input in host.calls)
                     )
+
+
+class GenerationRead(unittest.TestCase):
+    def test_only_an_unnamed_empty_read_returns_no_live_generation(self) -> None:
+        row = _generation_row()
+        name = row["gen_id"]
+        live_row = json.dumps(row)
+        other_row = json.dumps({**row, "gen_id": name + "-other"})
+        retry = report.command("eval run --slice judgments")
+        host = EvalHost()
+        stack_dir = _run_kwargs(host)["rendered_dir"]
+        selection_fix = (
+            f"Name a built generation with {retry} --generation <name> "
+            f"({report.command('index report')} lists production's; "
+            "the sibling's sample is <production name>__sample), then retry."
+        )
+        logs = command.stack.logs_fix(stack_dir, command.record.POSTGRES_SERVICE)
+        logs_fix = f"Run {logs}, then run {retry} again."
+        build = report.command(f"index build {COLLECTION}")
+        build_fix = (
+            f"Finish its build ({build}) or name a built one with "
+            f"{retry} --generation <name>, then retry."
+        )
+        cases = (
+            (None, "", 0, None, NoLiveGeneration(
+                f"no live {COLLECTION} generation on the {PRODUCTION_STACK} stack", selection_fix,
+            )),
+            ("not-a-generation", "", 0, None, report.Problem("not a generation name", selection_fix)),
+            (name, "", 0, None, report.Problem(
+                f"generation {name} is not recorded on the {PRODUCTION_STACK} stack", selection_fix,
+            )),
+            (None, f"{live_row}\n{other_row}", 0, None, report.Problem(
+                f"more than one live {COLLECTION} generation on the {PRODUCTION_STACK} stack", selection_fix,
+            )),
+            (None, "", 127, None, report.Problem("generation record read failed (exit 127)", logs_fix)),
+            (None, "", 0, OSError("fictitious unavailable tool"), report.Problem(
+                "generation record read could not run", logs_fix,
+            )),
+            (None, "fictitious invalid row", 0, None, report.Problem("generation record row is invalid", logs_fix)),
+            (None, json.dumps(_generation_row(state="building")), 0, None, report.Problem(
+                f"generation {name} is building", build_fix,
+            )),
+        )
+        for selected, reply, code, error, expected in cases:
+            with self.subTest(problem=expected.problem):
+                host.generation_output, host.generation_code, host.generation_error = reply, code, error
+                resolved = resolve_generation(
+                    cast(Host, host), stack_dir, selected, stack_name=PRODUCTION_STACK, retry_command=retry,
+                )
+                self.assertIs(type(resolved), type(expected))
+                self.assertEqual(resolved, expected)
 
 
 class StoresPreparation(unittest.TestCase):
@@ -1309,7 +1389,9 @@ class ResearchPreparation(unittest.TestCase):
                         facts["baseline"] = baseline
                     if overrides is not None:
                         facts["turn_overrides"] = overrides
-                    self.assertEqual(json.loads(_binding(sql, "overrides")), {"judgments": facts})
+                    self.assertEqual(json.loads(_binding(sql, "overrides")), {
+                        "judgments": facts, slices.WIDTH_KEY: 1,
+                    })
 
     def test_planned_judgments_refuses_no_gpu_and_held_lock_and_releases_after_a_door_refusal(self) -> None:
         lock_path = backuplock.ENGINE_LOCK.path
@@ -1433,7 +1515,8 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(context.started, NOW)
                 self.assertEqual(context.started, datetime.fromisoformat(_binding(write_sql, "run_started_at")))
                 overrides = json.loads(_binding(write_sql, "overrides"))
-                self.assertEqual(set(overrides), {spec.door_facts_key, research_qa_slice.RUN_KEY})
+                self.assertEqual(set(overrides), {spec.door_facts_key, research_qa_slice.RUN_KEY, slices.WIDTH_KEY})
+                self.assertEqual(overrides[slices.WIDTH_KEY], command.engine.EVAL_WIDTH)
                 self.assertEqual(overrides[spec.door_facts_key], {
                     slices.DOOR_KEY: "turn", slices.CONFIG_HASH_KEY: expected_hash,
                 })
@@ -1608,7 +1691,7 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(facts[spec.door_facts_key], door_facts)
                 self.assertTrue(is_plain_run(spec, facts))
                 if slice_name == "smoke":
-                    self.assertEqual(facts, {spec.door_facts_key: door_facts})
+                    self.assertEqual(facts, {spec.door_facts_key: door_facts, slices.WIDTH_KEY: context.width})
 
     def site_without_reranker(self) -> Path:
         profile = next(profile for profile in self.profiles if profile.model(RERANK.role) is None)

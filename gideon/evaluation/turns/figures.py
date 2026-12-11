@@ -17,7 +17,9 @@ and bounded in every quantifier:
   and zero or a thousand and more is digits alone;
 - a level ``level-N`` is the number under its noun in the family's readings
   or in the ``N/R`` shorthand, never bare; a range ``A-B`` its two bounds,
-  and ``A-life`` its numeric bound alone;
+  and ``A-life`` its numeric bound alone, either bound never read where its
+  numeral alone fills parentheses opened directly after a closing one, a
+  citation's subsection number such as ``(a)(30)``, which states no range;
 - a category ``category-R`` is the capital roman numeral, digit, or word
   directly under a category noun, the numeral or digit after the noun and
   "is", "would be", or a colon, or the numeral in the ``N/R`` shorthand,
@@ -117,7 +119,8 @@ def _number(digits: str) -> str:
 
 
 def _numeral(digits: str) -> str:
-    return rf"(?i)\b{_number(digits)}\b"
+    number = _number(digits)
+    return rf"(?i)\b(?!(?<=\)\(){number}\)){number}\b"
 
 
 def _level(digits: str) -> tuple[Form, ...]:

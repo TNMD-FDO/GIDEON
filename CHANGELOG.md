@@ -9,6 +9,7 @@ A major release note carries a `## Breaking` section. When an upgrade crosses
 a major version, `gideon upgrade <tag>` prints that section before refusing
 to proceed without `--acknowledge-breaking`.
 
+- [v0.4.39](docs/release-notes/v0.4.39.md) — 2026-12-11 — the engine puts a chat question ahead of the tests' requests, and installing or upgrading checks the Legal answer path
 - [v0.4.38](docs/release-notes/v0.4.38.md) — 2026-12-10 — General refuses a Guidelines range led by two describing words, and a rated answer's cited passages reach attorney grading
 - [v0.4.37](docs/release-notes/v0.4.37.md) — 2026-12-10 — General refuses a request carrying anything but text, and a site setting decides how long rated Legal turns are kept
 - [v0.4.36](docs/release-notes/v0.4.36.md) — 2026-12-09 — a new command reviews the kept Legal turns at a terminal, and a second attorney's panel grades are recorded apart

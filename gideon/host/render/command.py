@@ -38,6 +38,7 @@ from gideon.host.render.owui import OWUI_SECRET_NAMES
 from gideon.host.render.proxy import PROXY_AUTH_NAME
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME, site_search_enabled
 from gideon.host.render.services import declared_sources
+from gideon.host.render.systemd import NIGHTLY_SET_SLICES, NIGHTLY_SUITES
 from gideon.host.render.yamlout import dump, dump_fragment
 from gideon.host.report import Problem, refusal
 from gideon.host.secrets import is_generated, read_secret, secret_path
@@ -744,6 +745,15 @@ def _print_summary(
     print(f"Summary: {', '.join(parts) or 'no changes'}.")
 
 
+def load_shipped_slices(io: Host, root: Path) -> frozenset[str]:
+    """Read which nightly suite directories the checkout ships."""
+
+    # The public export omits a slice whose cases stay in the office.
+    # A nightly unit naming it would fail every night.
+    slices_dir = root / NIGHTLY_SET_SLICES
+    return frozenset(suite for suite in NIGHTLY_SUITES if io.exists(slices_dir / suite))
+
+
 def load_render_inputs(
     io: Host,
     *,
@@ -897,6 +907,7 @@ def load_render_inputs(
             },
             no_gpu=no_gpu,
             build_box=build_box,
+            shipped_slices=load_shipped_slices(io, root),
         ),
         site_text,
         lock_text,

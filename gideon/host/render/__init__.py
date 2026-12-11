@@ -33,6 +33,7 @@ class RenderInputs:
     lockfile_case_law_dates: Mapping[str, str] | None = None
     no_gpu: bool = False
     build_box: bool = False
+    shipped_slices: frozenset[str] | None = None
 
 
 class Artifact:

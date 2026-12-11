@@ -30,6 +30,7 @@ from gideon.evaluation import (
     sampling,
     span_grounding,
     stacks,
+    width,
     window,
 )
 from gideon.evaluation import decision as decision_stats
@@ -66,6 +67,7 @@ from gideon.evaluation.slices import (
     REQUIRED_OVERRIDES_KEY,
     SLICE_RUNNERS,
     TURN_OVERRIDES_KEY,
+    WIDTH_KEY,
     CallSurface,
     SliceSpec,
     is_plain_run,
@@ -177,7 +179,10 @@ def _challenger_retry(flags: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _Request:
-    """The selected slice, flags, and commands printed by their fixes."""
+    """The selected slice, flags, and commands printed by their fixes.
+
+    An omitted ``width`` uses the release default on wide slices.
+    """
 
     slice_name: object
     mode: _Mode
@@ -198,6 +203,7 @@ class _Request:
     tuning: bool = False
     thinking_budget: ThinkingArm = None
     keep_path: str | None = None
+    width: int | None = None
 
     @property
     def query_plan_on(self) -> bool:
@@ -207,6 +213,11 @@ class _Request:
         return slice_spec.run_surfaces(
             has_ranked=self.ranked_path is not None, query_plan_on=self.query_plan_on,
         )
+
+    def effective_width(self, slice_spec: SliceSpec) -> int:
+        if not slice_spec.wide:
+            return 1
+        return engine.EVAL_WIDTH if self.width is None else self.width
 
     def retry_command(
         self, *, slice_spec: SliceSpec | None = None, flags: str | None = None,
@@ -232,7 +243,15 @@ class _Request:
         # A supplied set is reprinted as a placeholder, never its path, so a
         # retry neither scores the release's set nor records in its place.
         set_flag = " --set <dir>" if self.supplied_set else ""
-        return f"eval run --slice {self.slice_name}{set_flag}{ranked_flag}{assessed_flag}{command_flags}{keep_flag}"
+        width_flag = (
+            f" --width {self.width}"
+            if self.width is not None and slice_spec is not None and slice_spec.wide
+            else ""
+        )
+        return (
+            f"eval run --slice {self.slice_name}{set_flag}{ranked_flag}{assessed_flag}"
+            f"{command_flags}{width_flag}{keep_flag}"
+        )
 
     def challenger_retry_fix(self, slice_spec: SliceSpec | None = None) -> str:
         return f"Run {report.command(self.retry_command(slice_spec=slice_spec))}, then retry."
@@ -332,6 +351,13 @@ class _Prepared:
     expected_config_hash: str | None = None
     override_keys: tuple[str, ...] = ()
     keep_path: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Skipped:
+    """The reason a suite skips during preparation."""
+
+    detail: str
 
 
 @dataclass(slots=True)
@@ -919,6 +945,41 @@ def _suite_problem(
     return None
 
 
+def _width_flag_problem(
+    args: argparse.Namespace, names: tuple[str, ...], mode: _Mode, requested: int, flags: str,
+) -> Problem | None:
+    """Refuse width against the whole selection before it can print a row."""
+
+    wide = not mode.challenger and any(
+        spec is not None and spec.wide for spec in map(SLICE_RUNNERS.get, names)
+    )
+    ceiling = engine.CONCURRENT_SESSIONS_CEILING
+    if type(requested) is not int or not 1 <= requested <= ceiling:
+        detail = f"--width must be an integer from 1 to {ceiling}"
+    elif wide:
+        return None
+    elif mode.challenger:
+        detail = "--width cannot be combined with --challenger, which runs serially"
+    elif len(names) == 1:
+        detail = f"--width is not valid for slice {names[0]!r}"
+    elif names:
+        detail = f"--width requires a wide slice among {', '.join(map(repr, names))}"
+    else:
+        detail = "--width requires a wide slice"
+
+    if mode.challenger:
+        retry = _challenger_retry(flags)
+    else:
+        retry = "eval run" + "".join(f" --slice {name}" for name in names or ("guardrails",))
+        for flag, placeholder in (("set", "<dir>"), ("ranked", "<file>"), ("assessed", "<file>"), ("keep", "<file>")):
+            if getattr(args, flag, None) is not None:
+                retry += f" --{flag} {placeholder}"
+        retry += flags
+        if wide:
+            retry += f" --width {engine.EVAL_WIDTH}"
+    return Problem(detail, f"Run {report.command(retry)}, then retry.")
+
+
 def _selection_flag_problem(
     names: tuple[str, ...], mode: _Mode, flags: str, *,
     unsigned: bool, tuning: bool, supplied_set: bool,
@@ -1266,8 +1327,8 @@ def _sibling_index_job_problem(
 
 def _prepare_generation(
     request: _Request, seams: _Seams, slice_spec: SliceSpec,
-) -> GenerationAccess | None | StageResult:
-    """Resolve the stores surface, or return its one refusing stage row."""
+) -> GenerationAccess | _Skipped | None | StageResult:
+    """Resolve the stores surface and report a skip or refusal when needed."""
 
     if CallSurface.STORES not in request.run_surfaces(slice_spec):
         return None
@@ -1293,6 +1354,13 @@ def _prepare_generation(
         stack_name=request.paths.name,
         retry_command=report.command(retry),
     )
+    if (
+        isinstance(resolved, generation.NoLiveGeneration)
+        and request.mode.kind == NIGHTLY_KIND
+        and request.paths.name == PRODUCTION_STACK
+        and name is None
+    ):
+        return _Skipped(resolved.problem)
     if isinstance(resolved, Problem):
         return StageResult("preconditions", False, resolved.problem, resolved.fix)
     return resolved
@@ -1451,11 +1519,10 @@ def _prepare_on_box(
     ranked_lists: Mapping[str, tuple[rankmetrics.Coordinates, ...]] | None,
     supplied_assessments: Assessments | None,
     overrides: Mapping[str, object],
-) -> _Prepared | None:
+) -> _Prepared | _Skipped | None:
     """Run the ``preconditions`` stage.
 
-    Returns the prepared value, or None after the stage's one refusing row
-    when a required seam is unavailable.
+    Returns the prepared run, a skip, or None after a refusing row.
     """
 
     surfaces = request.run_surfaces(slice_spec)
@@ -1508,6 +1575,20 @@ def _prepare_on_box(
     turn_generation: str | None = None
     expected_config_hash: str | None = None
     if CallSurface.ENGINE not in surfaces:
+        checkpoint = no_checkpoint
+        window_detail = ""
+        if request.mode.kind == NIGHTLY_KIND and not request.mode.challenger:
+            night = request.mode.judgement(started, config.office.timezone)
+            if not night.inside:
+                detail, _ = window.refusal_text(night)
+                flags = request.command_flags.replace(request.mode.kind_flags, "", 1)
+                retry = request.retry_command(slice_spec=slice_spec, flags=flags)
+                print_stage(StageResult(
+                    "preconditions", False, detail, f"Run this suite by hand with {report.command(retry)}.",
+                ))
+                return None
+            checkpoint = window.deadline_checkpoint(seams.clock, night.end)
+            window_detail = f"{night.description}, "
         if request.paths.name == CI_STACK and CallSurface.STORES in surfaces:
             job_problem = _sibling_index_job_problem(request, seams, slice_spec)
             if job_problem is not None:
@@ -1519,6 +1600,8 @@ def _prepare_on_box(
         if isinstance(resolved_generation, StageResult):
             print_stage(resolved_generation)
             return None
+        if isinstance(resolved_generation, _Skipped):
+            return resolved_generation
         if CallSurface.RESEARCH in surfaces:
             research = _prepare_research_step(
                 request, seams, slice_spec, resolved_generation, overrides,
@@ -1543,7 +1626,7 @@ def _prepare_on_box(
         print_stage(StageResult(
             "preconditions", True,
             f"root, site{', image present' if image is not None else ''}, "
-            f"profile {config.hardware_profile}, {writer}"
+            f"{window_detail}profile {config.hardware_profile}, {writer}"
             + _generation_detail(resolved_generation, named_to_turn=turn_generation is not None) + door_detail, "",
         ))
         return _Prepared(
@@ -1551,7 +1634,7 @@ def _prepare_on_box(
             turns=None,
             ranked=ranked_lists,
             assessments=supplied_assessments,
-            checkpoint=no_checkpoint,
+            checkpoint=checkpoint,
             started=started,
             forced=False,
             overrides=overrides,
@@ -1754,6 +1837,8 @@ def _prepare_on_box(
     if isinstance(resolved_generation, StageResult):
         print_stage(resolved_generation)
         return None
+    if isinstance(resolved_generation, _Skipped):
+        return resolved_generation
     if CallSurface.RESEARCH in surfaces:
         research = _prepare_research_step(
             request, seams, slice_spec, resolved_generation, overrides, profile_name=config.hardware_profile,
@@ -1772,6 +1857,8 @@ def _prepare_on_box(
         if request.thinking_budget is not None:
             selection_facts[THINKING_BUDGET] = request.thinking_budget
         overrides = {**overrides, research_qa_slice.RUN_KEY: selection_facts}
+    if CallSurface.ENGINE in surfaces:
+        overrides = {**overrides, WIDTH_KEY: request.effective_width(slice_spec)}
     record_facts = _on_box_record_facts(request, seams, target.profile_name)
     if isinstance(record_facts, StageResult):
         print_stage(record_facts)
@@ -1954,13 +2041,13 @@ def _prepare(
     loaded: LoadedSet,
     *,
     started: datetime,
-) -> _Prepared | None:
+) -> _Prepared | _Skipped | None:
     """Resolve the slice's surfaces, optional assessments, and record facts.
 
-    Returns None after exactly one refusing row. Record lookups can refuse
-    under ``preconditions`` because a run of the release's set must be
-    recordable before it starts. A surface the slice does not name leaves its
-    field neutral.
+    Passes through a skip or returns None after a refusing row. Record
+    lookups can refuse under ``preconditions`` because a run of the release's
+    set must be recordable before it starts. A surface the slice does not name
+    leaves its field neutral.
     """
 
     ranked_step = _prepare_ranked(
@@ -2078,6 +2165,8 @@ def _record(
         )
         return _RecordOutcome(False, False)
     detail = f"run {pass_value.run_id} recorded (1 run row, {len(results)} result rows)"
+    if WIDTH_KEY in prepared.overrides:
+        detail += f", width {prepared.overrides[WIDTH_KEY]}"
     if engine_conditions is not None:
         detail += "; " + describe(engine_conditions)
     print_stage(
@@ -2125,7 +2214,7 @@ def _run_body(
     if slice_name not in loaded.slices:
         available = ", ".join(sorted(loaded.slices)) or "none"
         fix = _slice_fix()
-        if request.thinking_budget is not None:
+        if request.thinking_budget is not None or request.width is not None:
             retry = report.command(request.retry_command(slice_spec=slice_spec))
             fix = f"Use an eval set containing {slice_name}, then run {retry}."
         print_stage(
@@ -2171,6 +2260,9 @@ def _run_body(
     prepared = _prepare(request, seams, pass_value, slice_spec, loaded, started=started)
     if prepared is None:
         return _RunBodyOutcome(1)
+    if isinstance(prepared, _Skipped):
+        print_stage(StageResult("skip", True, f"{slice_name}: {prepared.detail}", ""))
+        return _RunBodyOutcome(0)
 
     comparand: record.ComparandRun | None = None
     if request.mode.pairs:
@@ -2220,6 +2312,7 @@ def _run_body(
         judge_retry=prepared.judge_retry,
         support_prompt_id=prepared.support_prompt_id,
         repeats=slice_spec.repeats,
+        width=request.effective_width(slice_spec),
         progress=print,
         ranked=prepared.ranked,
         turn_overrides=prepared.turn_overrides,
@@ -2533,12 +2626,14 @@ def run_eval(
     unsigned = bool(getattr(args, "unsigned", False))
     tuning = bool(getattr(args, "tuning", False))
     selection_flags = (" --unsigned" if unsigned else "") + (" --tuning" if tuning else "")
+    requested_width = getattr(args, "width", None)
+    width_flag = "" if requested_width is None else f" --width {requested_width}"
     thinking_budget = getattr(args, "thinking_budget", None)
     budget_flag = ""
     if thinking_budget is not None:
         retry_selection = " --tuning" if unsigned and tuning else selection_flags
         budget_problem = _thinking_budget_flag_problem(
-            args, names, thinking_budget, stack_flag + engine_flags + retry_selection,
+            args, names, thinking_budget, stack_flag + engine_flags + retry_selection + width_flag,
         )
         if budget_problem is not None:
             print(refusal(_COMMAND, budget_problem.problem, budget_problem.fix), file=sys.stderr)
@@ -2562,6 +2657,17 @@ def run_eval(
     retrieval_overrides = cast(Mapping[str, JSONValue] | None, merged)
     arm_flags = "" if baseline is None else f" --baseline {baseline}"
     arm_flags += "".join(baselines.override_flag(key, value) for key, value in pairs)
+    mode_flags = ("" if mode.challenger else stack_flag) + mode.kind_flags
+    against = getattr(args, "against", None)
+    decision_flags = ""
+    if mode.pairs and isinstance(against, str) and against:
+        decision_flags = f" --decision --against {against}"
+    command_flags = budget_flag + mode_flags + decision_flags + engine_flags + selection_flags
+    if requested_width is not None:
+        width_problem = _width_flag_problem(args, names, mode, requested_width, arm_flags + command_flags)
+        if width_problem is not None:
+            print(refusal(_COMMAND, width_problem.problem, width_problem.fix), file=sys.stderr)
+            return 1
 
     entry: challenger.ChallengerEntry | None = None
     subject: challenger.ChallengerSubject | None = None
@@ -2613,22 +2719,16 @@ def run_eval(
                 "",
             )
         )
-    mode_flags = ("" if mode.challenger else stack_flag) + mode.kind_flags
-    against = getattr(args, "against", None)
-    decision_flags = ""
-    if mode.pairs and isinstance(against, str) and against:
-        decision_flags = f" --decision --against {against}"
     supplied_root = getattr(args, "set", None)
     flag_problem = _selection_flag_problem(
-        names, mode, arm_flags + budget_flag + ("" if mode.challenger else stack_flag) + engine_flags,
+        names, mode, arm_flags + budget_flag + ("" if mode.challenger else stack_flag) + engine_flags + width_flag,
         unsigned=unsigned, tuning=tuning,
         supplied_set=supplied_root is not None,
     )
     if flag_problem is not None:
         print(refusal(_COMMAND, flag_problem.problem, flag_problem.fix), file=sys.stderr)
         return 1
-    command_flags = budget_flag + mode_flags + decision_flags + engine_flags + selection_flags
-    baseline_problem = _baseline_flag_problem(args, names, command_flags, arm_flags, retrieval_overrides)
+    baseline_problem = _baseline_flag_problem(args, names, command_flags + width_flag, arm_flags, retrieval_overrides)
     if baseline_problem is not None:
         print(refusal(_COMMAND, baseline_problem.problem, baseline_problem.fix), file=sys.stderr)
         return 1
@@ -2637,8 +2737,8 @@ def run_eval(
     suite_problem = _suite_problem(
         names,
         mode,
-        command_flags,
-        f"{arm_flags}{stack_flag} --kind {NIGHTLY_KIND}{force_flag}{generation_flag}",
+        command_flags + width_flag,
+        f"{arm_flags}{stack_flag} --kind {NIGHTLY_KIND}{force_flag}{generation_flag}{width_flag}",
         supplied_set=supplied_root is not None,
     )
     if suite_problem is not None:
@@ -2672,6 +2772,7 @@ def run_eval(
         supplied_set=supplied_root is not None,
         command_flags=command_flags,
         paired_problem=paired_problem,
+        width=requested_width,
     )
     seams = _Seams(
         host=io,
@@ -2687,8 +2788,12 @@ def run_eval(
         lock_claim=_EngineLockClaim(),
     )
 
+    def drain_and_raise(signum: int) -> None:
+        width.drain()
+        raise_signal(signum)
+
     try:
-        with run.stopping(raise_signal=raise_signal):
+        with run.stopping(raise_signal=drain_and_raise), width.stopping():
             if not mode.challenger:
                 if len(names) <= 1:
                     return _run_body(request, seams, _Pass(new_run_id())).exit_code

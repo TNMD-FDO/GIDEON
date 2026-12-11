@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from test_engine_verify import completed
 from test_preflight import FakeHost
 
+from gideon.api.priority import EVAL_PRIORITY
 from gideon.evaluation import challenger, judge, record, results, sampling
 from gideon.host import engine, stack, weights
 from gideon.host.render.engine import (
@@ -249,7 +250,7 @@ class Request(unittest.TestCase):
         for slot in candidate.slots:
             self.assertIn(SLOTS[slot], user)
 
-    def test_request_contains_prompt_schema_slots_and_thinking_flag(self) -> None:
+    def test_request_contains_prompt_schema_slots_thinking_flag_and_eval_priority(self) -> None:
         host = StubHost(engine_output(valid_content()))
         grading = run_grade(host)
         self.assertIsNotNone(grading.verdict)
@@ -260,6 +261,7 @@ class Request(unittest.TestCase):
         self.assertEqual(body["temperature"], 0)
         self.assertIs(body["stream"], False)
         self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual(body["priority"], EVAL_PRIORITY)
         self.assertNotIn("reasoning_effort", body)
         self.assertEqual(body["response_format"]["type"], "json_schema")
         self.assertEqual(body["response_format"]["json_schema"]["name"], PROMPT.schema_name)
@@ -408,6 +410,7 @@ class Request(unittest.TestCase):
                 },
             },
             "chat_template_kwargs": {"enable_thinking": True},
+            "priority": EVAL_PRIORITY,
         }))
 
     def test_claim_support_request_uses_two_slots_and_parses_a_reasonless_verdict(self) -> None:
@@ -541,6 +544,7 @@ class Retry(unittest.TestCase):
             "stream": False,
             "response_format": {"type": "json_schema", "json_schema": {"name": PROMPT.schema_name, "schema": PROMPT.schema}},
             "chat_template_kwargs": {"enable_thinking": True},
+            "priority": EVAL_PRIORITY,
         }
         self.assertEqual(greedy.kwargs["input"], json.dumps(body))
         self.assertEqual(sampled.args, greedy.args)

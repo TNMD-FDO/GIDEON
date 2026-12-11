@@ -105,13 +105,48 @@ compares the target version's cases and queries and the run's earlier blocks
 after collapsing whitespace and ignoring case.
 
 Each active candidate case and query must have exactly one active counterpart
-with the same seed. The intake refuses an unpaired record by id. Restore the
-target version's `research-qa/candidates.jsonl` and `judgments/queries.jsonl` to
-their last committed state before retrying. Once the preview is clean, remove
+with the same seed. The intake refuses an unpaired record by id. A malformed
+seed, or several records sharing one, comes only from a hand edit: correct the
+seed in place, or retire the extra record with a superseding line, so every line
+keeps its id. When a record has no counterpart, the refusal names every record in that file
+without one. A run that did not finish leaves exactly those lines last in the
+file, so remove them together, or restore their counterparts. Queries named
+anywhere else in `judgments/queries.jsonl` can only have their cases restored,
+since removing one would move a later query's id. Do not restore the
+file's last committed state instead, which would also drop an earlier run's lines
+whose blocks are already marked taken. Once the preview is clean, remove
 `--dry-run` to append the case to `research-qa/candidates.jsonl` and its query
 to `judgments/queries.jsonl` in the target version. The query carries the same
 question, labels, seed, and review, and takes the next `judgments-NNN` id. The intake
 leaves the candidates file in place.
+
+Without `--dry-run` the intake runs as root and holds the review lock from its
+read of the candidates file to its last write; a review sitting that is open
+refuses it, and it takes no lock for a preview. It writes the queries file, then
+the case file, and after both, under the checkout's own set root, whether
+`--set-root` is omitted or names that root, it marks each block it took by
+rewriting its first line from `# reviewed <role-id> <date>` to
+`# taken <eval-vN> <role-id> <date>`, the rest of the line unchanged, in one
+write. A taken block is passed over by later runs and cannot be named by `--as`;
+the summary counts the blocks passed over and the blocks marked. If the mark
+cannot be written, the intake puts the case file back as it was, or removes it
+when the run created it, puts the queries file back as it was, and writes
+nothing; if a put-back also fails, the refusal names the case ids or query ids to
+remove from that file by hand. A run under any other set root never writes the
+candidates file, so a rehearsal leaves every block waiting.
+
+A run stopped after both appends and before its mark is finished by the next run.
+A waiting block whose question matches a candidate case the target already holds
+and that case's query, no other case or query asking it and no taken block
+claiming it, is judged again and rebuilt under the run's options with the stored
+case's and query's ids. When the rebuilt case and query equal the stored ones key
+for key, the block is shown as already held with both ids, appended nowhere, and
+marked with the run's other blocks. Run the retry with the first run's
+`--category` and `--as`: a rebuilt case or query that differs is refused by a row
+naming its id and the differing keys, and nothing is written. Otherwise remove
+the stored case and every line after it from `research-qa/candidates.jsonl`, and
+its query and every line after it from `judgments/queries.jsonl`, so the blocks
+of the run that stopped are taken again whole.
 
 The preview and the success summary print an export notice for each file the
 export would include. The notices cover

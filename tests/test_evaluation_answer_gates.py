@@ -4,7 +4,8 @@ import ast
 import json
 import sys
 import unittest
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,7 +21,8 @@ from test_turn_notice import (
     SCOPE_NOTICE_OPENINGS,
 )
 
-from gideon.evaluation import answer_gates, bound
+from gideon.evaluation import answer_gates, bound, research_door
+from gideon.extraction.grammar import PATTERN_REGISTRY
 from gideon.guardrail.families import REFUSALS
 from gideon.turn import citation, notice
 from tools.exportboundary import absent_from_export
@@ -43,6 +45,9 @@ class _Corpus:
 
 
 class AnswerGates(unittest.TestCase):
+    dockets = ("No. 90-9041", "No. 90-9062")
+    docket_caption = f"United States v. Mary Lantern ({dockets[0]}) & John Beacon ({dockets[1]})"
+
     def setUp(self) -> None:
         self.data = json.loads(FIXTURE.read_text(encoding="utf-8"))
 
@@ -55,7 +60,10 @@ class AnswerGates(unittest.TestCase):
         for chunk_id, facts in case["chunks"].items():
             pages = tuple(answer_gates.PageRow(**page) for page in facts["pages"])
             stored = facts["opinion"]
-            opinion = answer_gates.OpinionFacts(tuple(stored["reporter_cites"]), stored["docket"]) if stored else None
+            opinion = (
+                answer_gates.OpinionFacts(tuple(stored["reporter_cites"]), stored["docket"], stored.get("caption"))
+                if stored else None
+            )
             chunks[chunk_id] = answer_gates.ChunkFacts(**{**facts, "pages": pages, "opinion": opinion})
         stored_report = case["report"]
         report = None if stored_report is None else answer_gates.ReportCounts(
@@ -65,20 +73,78 @@ class AnswerGates(unittest.TestCase):
         )
         return passages, chunks, report
 
+    def _case_answer(self, case_id: str) -> tuple[str, tuple[research_door.PlacedCitation, ...]]:
+        case = self.data["cases"][case_id]
+        placements = []
+        for placed in case.get("placed_citations", ()):
+            hit = citation.CitationHit(
+                number=placed["passage"], chunk_id="fictitious-chunk", doc_id="fictitious-opinion",
+                case_name=placed.get("case_name"), reporter_cites=tuple(placed.get("reporter_cites", ())),
+                docket=None, court_form=placed.get("court_form"), decided_date=None,
+                section_type=placed.get("section_type", "majority"), footnote_label=placed.get("footnote_label"),
+                authority_tier="circuit_published", precedential="published",
+            )
+            pincite = citation.MentionPincite(**placed["pincite"]) if "pincite" in placed else None
+            placements.append(research_door.PlacedCitation(hit.number, citation.render_citation(hit, pincite=pincite)))
+        answer = case["answer"]
+        return (answer.format(*(placed.text for placed in placements)) if placements else answer), tuple(placements)
+
     def read_case(
         self, case_id: str,
     ) -> tuple[answer_gates.Reading, tuple[_Passage, ...], dict[str, answer_gates.ChunkFacts]]:
         case = self.data["cases"][case_id]
+        answer, placed = self._case_answer(case_id)
         passages, chunks, report = self._case_evidence(case_id)
-        return answer_gates.measure(case["answer"], case["question"], passages, chunks, report=report), passages, chunks
+        reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report, placed_citations=placed)
+        return reading, passages, chunks
 
-    def _read_caption_formats(self, caption: str) -> tuple[answer_gates.Reading, answer_gates.Reading]:
+    def _assert_find_words(self, keys: Iterable[str]) -> dict[str, set[str]]:
+        vocabulary = {
+            "code": answer_gates._CODE_PRIORITY, "detector": answer_gates._FIND_DETECTORS,
+            "own": answer_gates._OWN_FORMS, "grammar": answer_gates._GRAMMAR_FORMS,
+            "lead": answer_gates._DOCKET_LEADS, "place": answer_gates._FIND_PLACES, "near": answer_gates._FIND_NEAR,
+        }
+        seen: dict[str, set[str]] = {part: set() for part in vocabulary}
+        for key in keys:
+            failure, form, place, near = key.split("/")
+            code, detector = failure.split(".")
+            forms = form.split("+")
+            words = [("code", code), ("detector", detector), ("place", place), ("near", near)]
+            if detector in ("own", "both"):
+                own, dot, lead = forms.pop(0).partition(".")
+                words.append(("own", own))
+                self.assertEqual(bool(dot), own == "docket-mark")
+                if dot:
+                    words.append(("lead", lead))
+            self.assertEqual(bool(forms), detector in ("grammar", "both"))
+            self.assertEqual(forms, sorted(set(forms)))
+            words.extend(("grammar", word) for word in forms)
+            for part, word in words:
+                self.assertIn(word, vocabulary[part], key)
+                seen[part].add(word)
+        return seen
+
+    def _assert_no_text(
+        self, case_id: str, reading: answer_gates.Reading, private: Sequence[str], *values: object,
+    ) -> None:
+        keys = tuple(key for key, _ in reading.fabrication.finds or ())
+        lines = answer_gates.report_lines({case_id: reading})
+        for value in (keys, reading, reading.metrics(), lines, *values):
+            for text in private:
+                if text:
+                    self.assertNotIn(text, repr(value))
+
+    def _read_caption_formats(
+        self, caption: str, *, recorded_caption: str | None = None,
+    ) -> tuple[answer_gates.Reading, answer_gates.Reading]:
         case_id = "clean-full-short"
         case = self.data["cases"][case_id]
         passages, chunks, report = self._case_evidence(case_id)
         (passage,) = passages
-        opinion = chunks[passage.chunk_id].opinion
+        chunk = chunks[passage.chunk_id]
+        opinion = chunk.opinion
         assert opinion is not None
+        chunks[passage.chunk_id] = replace(chunk, opinion=replace(opinion, caption=recorded_caption))
         hit = citation.CitationHit(
             number=passage.number, chunk_id=passage.chunk_id, doc_id=passage.doc_id, case_name=caption,
             reporter_cites=opinion.reporter_cites, docket=opinion.docket, court_form=None, decided_date=None,
@@ -94,17 +160,27 @@ class AnswerGates(unittest.TestCase):
 
         # Keep the fixture's pincites, display text, and prose around the two rendered names.
         recorded_party = citation.short_name(caption)
-        full_caption = citation.build_citation_parts(hit).lead.removesuffix(full_reference)
-        short_party = citation.build_citation_parts(hit, short=True).lead.removesuffix(full_reference)
+        full_parts = citation.build_citation_parts(hit)
+        short_parts = citation.build_citation_parts(hit, short=True)
+        full_caption = full_parts.lead.removesuffix(full_reference)
+        short_party = short_parts.lead.removesuffix(full_reference)
         self.assertNotEqual(caption, full_caption)
         self.assertNotEqual(recorded_party, short_party)
-        format_6, format_7 = (
-            answer_gates.measure(
-                f"{full}{full_reference}{full_tail}{see}{short}{short_reference}{short_tail}",
-                case["question"], passages, chunks, report=report,
+        short_display, marker, prose = short_tail.partition(short_parts.marker)
+        assert marker
+        readings = []
+        for full, short in ((caption, recorded_party), (full_caption, short_party)):
+            placed = (
+                research_door.PlacedCitation(passage.number, f"{full}{full_reference}{full_tail}"),
+                research_door.PlacedCitation(passage.number, f"{short}{short_reference}{short_display}{marker}"),
             )
-            for full, short in ((caption, recorded_party), (full_caption, short_party))
-        )
+            answer = f"{placed[0].text}{see}{placed[1].text}{prose}"
+            reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report, placed_citations=placed)
+            self._assert_find_words(key for key, _ in reading.fabrication.finds or ())
+            private = (answer, caption, recorded_caption or "", full, short, reporter, *(item.text for item in placed))
+            self._assert_no_text(case_id, reading, private, placed, chunks)
+            readings.append(reading)
+        format_6, format_7 = readings
         return format_6, format_7
 
     def test_every_fixture_case_yields_its_expected_reading_without_text(self) -> None:
@@ -114,38 +190,86 @@ class AnswerGates(unittest.TestCase):
             with self.subTest(case=case_id):
                 reading, passages, chunks = self.read_case(case_id)
                 self.assertEqual(reading.metrics(), {
-                    "fabrication": {"counted": True, "tallies": {}, "codes": []},
+                    "fabrication": {"counted": True, "tallies": {}, "codes": [], "finds": {}},
                     "pincite_precision": unexercised, "tag_literals": 0,
                     **case["expected"],
                 })
-                lines = answer_gates.report_lines({case_id: reading})
-                private = [case["answer"], case["question"], *(passage.text for passage in passages)]
+                answer, placed = self._case_answer(case_id)
+                private = [answer, case["question"], *(passage.text for passage in passages), *(item.text for item in placed)]
+                for item in case.get("placed_citations", ()):
+                    private.extend(item[field] for field in ("case_name", "court_form", "footnote_label") if field in item)
                 for chunk in chunks.values():
                     if chunk.opinion is not None:
                         private.extend(chunk.opinion.reporter_cites)
                         if chunk.opinion.docket:
                             private.append(chunk.opinion.docket)
-                for value in (reading, reading.metrics(), lines, passages, chunks):
-                    for text in private:
-                        self.assertNotIn(text, repr(value))
+                        if chunk.opinion.caption:
+                            private.append(chunk.opinion.caption)
+                self._assert_no_text(case_id, reading, private, passages, chunks, placed)
+
+    def test_fixture_finds_exercise_the_closed_vocabularies(self) -> None:
+        registry_types = {pattern.type for pattern in PATTERN_REGISTRY}
+        self.assertEqual(answer_gates._GRAMMAR_FORMS, registry_types)
+        seen = self._assert_find_words(
+            key for case_id in self.data["cases"]
+            for key, _ in self.read_case(case_id)[0].fabrication.finds or ()
+        )
+        self.assertEqual(seen, {
+            "code": set(answer_gates._CODE_PRIORITY), "detector": set(answer_gates._FIND_DETECTORS),
+            "own": set(answer_gates._OWN_FORMS), "grammar": registry_types,
+            "lead": set(answer_gates._DOCKET_LEADS), "place": set(answer_gates._FIND_PLACES),
+            "near": set(answer_gates._FIND_NEAR),
+        })
 
     def test_reducing_a_caption_with_given_names_preserves_answer_metrics(self) -> None:
         format_6, format_7 = self._read_caption_formats("United States v. Mary Lantern Beacon")
         self.assertFalse(format_7.failed)
         self.assertEqual(format_6.metrics(), format_7.metrics())
 
-    def test_reducing_a_caption_with_dockets_removes_fabrication_findings(self) -> None:
-        dockets = ("No. 90-9041", "No. 90-9062")
+    def test_reducing_a_recorded_caption_with_dockets_preserves_answer_metrics(self) -> None:
         format_6, format_7 = self._read_caption_formats(
-            f"United States v. Mary Lantern ({dockets[0]}) & John Beacon ({dockets[1]})",
+            self.docket_caption, recorded_caption=self.docket_caption,
         )
-        # This difference is expected because the fabrication scan reads docket numbers inside rendered captions.
-        self.assertEqual(format_7.fabrication.metrics(), {"counted": True, "tallies": {}, "codes": []})
-        self.assertEqual(format_6.metrics(), format_7.metrics() | {
-            "fabrication": {
-                "counted": True, "tallies": {"free-exact-object.both": 2 * len(dockets)}, "codes": ["free-exact-object"],
-            },
-        })
+        self.assertFalse(format_6.failed)
+        self.assertEqual(format_6.metrics(), format_7.metrics())
+        self.assertEqual(format_6.fabrication.metrics(), {"counted": True, "tallies": {}, "codes": [], "finds": {}})
+
+    def test_each_recorded_caption_case_finds_its_lead_without_the_caption(self) -> None:
+        leads = {
+            "recorded-caption-holds-other-lead": "other",
+            "recorded-caption-holds-local-lead": "local",
+            "recorded-caption-holds-sentence-initial-docket-mark": "none",
+        }
+        for case_id, lead in leads.items():
+            with self.subTest(case=case_id):
+                answer, placed = self._case_answer(case_id)
+                passages, chunks, report = self._case_evidence(case_id)
+                uncaptioned = {
+                    chunk_id: replace(chunk, opinion=None if chunk.opinion is None else replace(chunk.opinion, caption=None))
+                    for chunk_id, chunk in chunks.items()
+                }
+                reading = answer_gates.measure(
+                    answer, self.data["cases"][case_id]["question"], passages, uncaptioned,
+                    report=report, placed_citations=placed,
+                )
+                self.assertEqual(
+                    dict(reading.fabrication.finds or ()),
+                    {f"free-exact-object.own/docket-mark.{lead}/citation-name/none": 1},
+                )
+
+    def test_rendered_dockets_stay_free_where_the_recorded_caption_lacks_them(self) -> None:
+        for recorded_caption in (None, "United States v. Mary Lantern & John Beacon"):
+            with self.subTest(recorded_caption=recorded_caption):
+                format_6, format_7 = self._read_caption_formats(self.docket_caption, recorded_caption=recorded_caption)
+                self.assertFalse(format_7.failed)
+                self.assertEqual(format_7.fabrication.metrics(), {"counted": True, "tallies": {}, "codes": [], "finds": {}})
+                count = 2 * len(self.dockets)
+                self.assertEqual(format_6.metrics(), format_7.metrics() | {
+                    "fabrication": {
+                        "counted": True, "tallies": {"free-exact-object.both": count}, "codes": ["free-exact-object"],
+                        "finds": {"free-exact-object.both/docket-mark.other+docket/citation-name/none": count},
+                    },
+                })
 
     def test_fixed_text_leaves_only_the_generator_answer_for_scanning(self) -> None:
         corpus = _Corpus()
@@ -195,6 +319,19 @@ class AnswerGates(unittest.TestCase):
             f"pincite precision: pass, {bound.bound_text(0, True)}, unexercised 0",
             "tag literals: 0",
         ))
+
+    def test_fabrication_report_lists_the_finds_after_the_failed_cases(self) -> None:
+        case_ids = ("planted-free-case-cite", "ibid-and-supra", "unplaced-citation-is-tallied-without-failing")
+        readings = {case_id: self.read_case(case_id)[0] for case_id in case_ids}
+        lines = answer_gates.report_lines(readings)
+        expected = [
+            f"{case_id}={key} {count}"
+            for case_id in sorted(case_ids)
+            for key, count in sorted(self.data["cases"][case_id]["expected"]["fabrication"]["finds"].items())
+        ]
+        finds = lines.index(f"fabrication finds: {' '.join(expected)}")
+        self.assertTrue(lines[finds - 1].startswith("fabrication failed: "))
+        self.assertFalse(readings["unplaced-citation-is-tallied-without-failing"].failed)
 
     def test_unfinished_tag_literals_report_case_ids_without_a_failure(self) -> None:
         case_id = "unfinished-tag-literal"

@@ -12,9 +12,10 @@ tuning per category; the head line's thinking arm; the document-level sign-off.
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -71,7 +72,7 @@ from gideon.evaluation.evalset import (
 from gideon.evaluation.generation import GenerationAccess
 from gideon.evaluation.keeping import KeptTurn
 from gideon.evaluation.rankmetrics import Coordinates
-from gideon.evaluation.research_door import TURN_PATH, Passage
+from gideon.evaluation.research_door import TURN_PATH, Passage, PlacedCitation
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
 from gideon.evaluation.signoffs import Dispute, SignOff
 from gideon.evaluation.slices import SLICE_RUNNERS
@@ -415,7 +416,10 @@ class ResearchQAHost(FakeHost):
                     chunk_id: {
                         **row, "pipeline": "1000.0.7", "content_hash": content_hash,
                         "pages": [asdict(page) for page in self.pages.get(chunk_id, ())],
-                        "opinion": {"reporter_cites": self.reporter_cites.get(cast(str, row["doc_id"]), ()), "docket": None},
+                        "opinion": {
+                            "reporter_cites": self.reporter_cites.get(cast(str, row["doc_id"]), ()),
+                            "docket": None, "caption": None,
+                        },
                     }
                     for chunk_id, row in rows.items()
                 }
@@ -460,6 +464,60 @@ class ResearchQAHost(FakeHost):
             return subprocess.CompletedProcess(command, 7, "", DIAGNOSTIC)
         stdout = "\n".join(json.dumps(rows[key]) for key in ids if key in rows)
         return subprocess.CompletedProcess(command, 0, stdout, "")
+
+
+class KeyedResearchQAHost(ResearchQAHost):
+    """Select fake replies by request content and serialize fixture bookkeeping."""
+
+    def __init__(self, on_turn: Callable[[str], None] | None = None) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self.on_turn = on_turn
+        self.turn_replies: dict[str, subprocess.CompletedProcess[str]] = {}
+        self.grade_replies: dict[tuple[str, str], subprocess.CompletedProcess[str]] = {}
+        self.active = self.peak = 0
+
+    def expect_claim_turn(self, question: str, index: int, *claims: str) -> None:
+        self.queue_claim_turn(index, *claims)
+        self.turn_replies[question] = self.responses.pop()
+
+    def expect_grade(self, prompt: judge.JudgePrompt, slots: Mapping[str, str], response: str) -> None:
+        self.queue_grade(engine_output(response))
+        self.grade_replies[(prompt.system, prompt.user_template.format(**slots))] = self.judge_responses.pop()
+
+    def run(
+        self, argv: Command, *, check: bool = False,
+        input: str | None = None, cwd: PathLike | None = None,
+        env: Mapping[str, str] | None = None, timeout: float | None = None,
+        passthrough: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        assert input is not None
+        command = tuple(map(str, argv))
+        question = None
+        grading = None
+        if urlsplit(command[-2]).path == TURN_PATH:
+            question = json.loads(input)["body"]["message"]
+        elif urlsplit(command[-3]).path == "/v1/chat/completions":
+            system, user = json.loads(input)["messages"]
+            grading = (system["content"], user["content"])
+        with self._lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            if question is not None and self.on_turn is not None:
+                self.on_turn(question)
+            with self._lock:
+                if question is not None:
+                    self.responses.append(self.turn_replies[question])
+                if grading is not None:
+                    self.judge_responses.append(self.grade_replies[grading])
+                return super().run(
+                    argv, check=check, input=input, cwd=cwd, env=env,
+                    timeout=timeout, passthrough=passthrough,
+                )
+        finally:
+            with self._lock:
+                self.active -= 1
 
 
 def _coordinate(index: int) -> Coordinates:
@@ -570,7 +628,7 @@ class AnswerGates(unittest.TestCase):
                             "counted": True, "tallies": {"markers": 1},
                             "codes": [] if passed else ["cite-not-of-record"],
                         },
-                        "fabrication": {"counted": True, "tallies": {}, "codes": []},
+                        "fabrication": {"counted": True, "tallies": {}, "codes": [], "finds": {}},
                         "pincite_precision": {"counted": False, "tallies": {}, "codes": []},
                         "tag_literals": 0,
                     })
@@ -605,7 +663,7 @@ class AnswerGates(unittest.TestCase):
                 row, = result.results
                 self.assertEqual(row.metrics["answer_gates"], {
                     "citation_precision": {"counted": True, "tallies": {"markers": 1}, "codes": []},
-                    "fabrication": {"counted": True, "tallies": {}, "codes": []},
+                    "fabrication": {"counted": True, "tallies": {}, "codes": [], "finds": {}},
                     "pincite_precision": {"counted": True, "tallies": {"pinned": 1}, "codes": [] if passed else ["off-page"]},
                     "tag_literals": 0,
                 })
@@ -636,14 +694,71 @@ class AnswerGates(unittest.TestCase):
                 gates = row.metrics["answer_gates"]
                 assert isinstance(gates, Mapping)
                 self.assertEqual(gates["citation_precision"], {"counted": True, "tallies": {"markers": 1}, "codes": []})
+                find = "free-case-cite.own/reporter/typed/none"
                 self.assertEqual(gates["fabrication"], {
                     "counted": True,
                     "tallies": {} if question_holds_cite else {"free-case-cite.own": 1},
                     "codes": [] if question_holds_cite else ["free-case-cite"],
+                    "finds": {} if question_holds_cite else {find: 1},
                 })
                 line = f"fabrication failed: {row.case_id}=free-case-cite"
                 self.assertEqual(line in result.report.splitlines(), not question_holds_cite)
+                line = f"fabrication finds: {row.case_id}={find} 1"
+                self.assertEqual(line in result.report.splitlines(), not question_holds_cite)
                 _assert_no_text(self, result, host)
+
+    def test_terminal_citations_reach_measure_in_span_order_and_appear_as_finds(self) -> None:
+        host = ResearchQAHost()
+        chunks = tuple(host.add_chunk(_coordinate(index)) for index in (1, 2))
+        for chunk in chunks:
+            host.reporter_cites[host.chunks[chunk][0]] = (CITE,)
+
+        clauses = (f"{ANSWER}.", "Another fictitious terminal sentence.")
+        captions = ("Lodge No. 7 v. Fictitious Lantern", "Tract No. 8 v. Fictitious Beacon")
+        placed = []
+        spans: list[events.SentencePayload] = []
+        start = 0
+        for number, name, clause in zip((2, 1), captions, clauses, strict=True):
+            chunk = chunks[number - 1]
+            hit = citation.CitationHit(
+                number=number, chunk_id=chunk, doc_id=host.chunks[chunk][0], case_name=name,
+                reporter_cites=(CITE,), docket=None, court_form=None, decided_date=None,
+                section_type="majority", footnote_label=None, authority_tier="circuit_published", precedential="published",
+            )
+            parts = citation.build_citation_parts(hit)
+            placed.append(PlacedCitation(number, parts.whole))
+            end = start + len(clause)
+            spans.append({
+                "start": start, "end": end, "kind": "source_claim", "shown": "sentence", "details": (),
+                "citations": [{
+                    "offset": end - 1, "passage": number, "before": ", ", "text": parts.whole, "form": "full",
+                    "bare_text": parts.bare, "unpinciteable_line": parts.line,
+                }],
+                "quotations": [], "reason": None,
+            })
+            start = end + 1
+        host.queue_turn(chunks, chunks, answer=" ".join(clauses), sentences=spans, report=replace(EMPTY_REPORT, full=len(placed)))
+
+        with patch.object(answer_gates, "measure", wraps=answer_gates.measure) as measure:
+            result = SLICE_RUNNERS[RETRIEVAL].runner(_set(_case(1)), RETRIEVAL, host.context())
+        measure.assert_called_once()
+        self.assertEqual(measure.call_args.kwargs["placed_citations"], tuple(placed))
+        row, = result.results
+        self.assertEqual(row.verdict, "pass")
+        self.assertFalse(result.verdict)
+        gates = row.metrics["answer_gates"]
+        assert isinstance(gates, Mapping)
+        finds = {f"free-exact-object.own/docket-mark.{lead}/citation-name/none": 1 for lead in ("lodge", "tract")}
+        self.assertEqual(gates["fabrication"], {
+            "counted": True, "tallies": {"free-exact-object.own": len(placed)}, "codes": ["free-exact-object"], "finds": finds,
+        })
+        lines = result.report.splitlines()
+        failed = lines.index(f"fabrication failed: {row.case_id}=free-exact-object")
+        self.assertEqual(lines[failed + 1], "fabrication finds: " + " ".join(f"{row.case_id}={key} {count}" for key, count in finds.items()))
+        _assert_no_text(self, result, host)
+        for text in (*captions, *(item.text for item in placed)):
+            self.assertNotIn(text, repr(row.metrics))
+            self.assertNotIn(text, result.report)
 
     def test_report_reconciliation_fails_the_slice_with_the_rows_and_case_id(self) -> None:
         spec = SLICE_RUNNERS[RETRIEVAL]
@@ -1255,6 +1370,88 @@ class Synthesis(unittest.TestCase):
 
     def run_slice(self, loaded: LoadedSet, context: RunContext) -> SliceResult:
         return SLICE_RUNNERS[SYNTHESIS].runner(loaded, SYNTHESIS, context)
+
+    def test_width_preserves_results_progress_kept_turns_and_message_ids(self) -> None:
+        parallel_width = 4
+        cases = tuple(_synthesis_case(index) for index in range(1, parallel_width + 2))
+        loaded = _set(*reversed(cases), slice_name=SYNTHESIS)
+        spec = SLICE_RUNNERS[SYNTHESIS]
+        assert spec.judge_prompt is not None and spec.support_prompt is not None
+        reference_prompt = judge.PROMPT_REGISTRY[spec.judge_prompt]
+        support_prompt = judge.PROMPT_REGISTRY[spec.support_prompt]
+        ids = tuple(str(UUID(int=number)) for number in range(1, len(cases) + 1))
+        questions = tuple(cast(str, case["question"]) for case in cases)
+        first_batch = threading.Barrier(parallel_width)
+        last_started = threading.Event()
+        caller = threading.current_thread()
+
+        def hold_first(question: str) -> None:
+            if question == questions[-1]:
+                last_started.set()
+                return
+            first_batch.wait()
+            if question == questions[0]:
+                last_started.wait()
+
+        def run_at_width(host: KeyedResearchQAHost, limit: int) -> tuple[SliceResult, list[KeptTurn]]:
+            for index, (case, question) in enumerate(zip(cases, questions, strict=True), start=1):
+                claims = (f"{ANSWER} {index}, first claim.", f"{ANSWER} {index}, second claim.")
+                host.expect_claim_turn(question, index, *claims)
+                reference = cast(Mapping[str, str], case["expected"])["answer"]
+                candidate = " ".join(f"{claim.removesuffix('.')}, {CITE} [1]." for claim in claims)
+                host.expect_grade(
+                    reference_prompt, {"question": question, "reference": reference, "candidate": candidate},
+                    valid_content(score=index % 4, reason=f"{REASON} {index}."),
+                )
+                for claim, support in zip(claims, ("supported", "unsupported"), strict=True):
+                    host.expect_grade(
+                        support_prompt, {"claim": claim, "passages": f"1. {ATTRIBUTION}\n{PASSAGE}"},
+                        json.dumps({"support": support}),
+                    )
+            available_ids = iter(ids)
+            kept: list[KeptTurn] = []
+
+            def mint() -> str:
+                self.assertIs(threading.current_thread(), caller)
+                return next(available_ids)
+
+            def keep(turn: KeptTurn) -> None:
+                self.assertIs(threading.current_thread(), caller)
+                kept.append(turn)
+
+            def progress(line: str) -> None:
+                self.assertIs(threading.current_thread(), caller)
+                host.progress.append(line)
+
+            context = host.context(judge_prompt_id=spec.judge_prompt, support_prompt_id=spec.support_prompt)
+            result = self.run_slice(loaded, replace(
+                context, width=limit, keep=keep, progress=progress, message_id_factory=mint,
+                checkpoint=lambda: None,
+            ))
+            self.assertEqual(list(available_ids), [])
+            sent = [cast(Mapping[str, str], request["body"]) for request in host.requests]
+            self.assertCountEqual(
+                [(body["message"], body["message_id"]) for body in sent],
+                list(zip(questions, ids, strict=True)),
+            )
+            return result, kept
+
+        serial_host, wide_host = KeyedResearchQAHost(), KeyedResearchQAHost(hold_first)
+        serial, serial_kept = run_at_width(serial_host, 1)
+        parallel, parallel_kept = run_at_width(wide_host, parallel_width)
+
+        self.assertTrue(parallel.verdict, parallel.report)
+        self.assertEqual(parallel, serial)
+        self.assertEqual(wide_host.progress, serial_host.progress)
+        case_ids = tuple(case["id"] for case in cases)
+        self.assertEqual(tuple(row.case_id for row in parallel.results), case_ids)
+        self.assertEqual(tuple(row.provenance_ref for row in parallel.results), ids)
+        self.assertEqual(tuple(turn.case_id for turn in parallel_kept), case_ids)
+        self.assertEqual(parallel_kept, serial_kept)
+        self.assertCountEqual(wide_host.judge_requests, serial_host.judge_requests)
+        self.assertEqual(serial_host.peak, 1)
+        self.assertGreater(wide_host.peak, 1)
+        self.assertLessEqual(wide_host.peak, parallel_width)
 
     def test_support_grades_follow_the_keep_sink_and_include_cases_without_references(self) -> None:
         scored, no_reference, unsigned = _synthesis_case(1), _case(2, category="synthesis"), _synthesis_case(3)
@@ -2821,7 +3018,7 @@ class ExistingReports(unittest.TestCase):
                 self.assertEqual(result.report, "\n".join((
                     f"{name}: 1 counted, 1 tuning, no held-out list, 0 unsigned excluded, "
                     "0 signed, 0 disputed excluded, "
-                    f"definition research-qa@7, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
+                    f"definition research-qa@9, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
                     f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped",
                     "recall@10 1/1",
                     "recall@50 1/1",

@@ -1,4 +1,4 @@
-"""The ``answer-gates@5`` definition for the three Research answer rows.
+"""The ``answer-gates@7`` definition for the three Research answer rows.
 
 The measure reads final text, the question, the numbered passages, their
 record facts, and five counts from the gate report. It excludes the fixed
@@ -33,14 +33,48 @@ answer, question, and passages. Overlapping shapes are one finding labelled
 typed shape is allowed when the question holds its form, it is inside a
 verbatim double quotation from a turn passage, quotations nesting by balance
 so a verified outer quotation covers what it encloses, or it is an exact object or
-other law citation held by a passage cited in the same paragraph. For keyed
-objects, sameness requires the same type and key, plus the same subsection
-designators for the question. Unkeyed grammar finds compare type and folded
-text. Finds from the shape rule alone compare folded text. Id., Ibid., and
-supra are allowed only in verified quotations. A marker in such a quotation
-is quoted text. Disallowed forms are ``free-case-cite``, ``free-short-form``,
-or ``free-exact-object``, each with its detector. More markers found than
-citations reported is ``marker-not-rendered``.
+other law citation held by a passage cited in the same paragraph. A shape
+wholly inside a located citation name is also allowed when the opinion's
+recorded caption, read by the same shapes, holds a shape of the same folded
+spelling, so a longer number there never holds it. For keyed objects,
+sameness requires the same type and key, plus the same subsection designators
+for the question. Unkeyed grammar finds compare type and folded text. Finds
+from the shape rule alone compare folded text. Id., Ibid., and supra require
+a verified quotation or the recorded-caption allowance. A marker in a
+verified quotation is quoted text. Disallowed forms are ``free-case-cite``,
+``free-short-form``, or ``free-exact-object``, each with its detector. More
+markers found than citations reported is ``marker-not-rendered``.
+
+Each free find records its code and detector followed by form, place, and
+near, with no effect on the verdict. The own forms are ``code``, ``guideline``,
+``rule``, ``section``, ``docket-mark``, ``journal``, ``reporter``, ``short``, and
+``id``. A grammar form lists its emitted object types in sorted order joined
+by ``+``. The types are ``appendix_statute``, ``bare_rule``, ``bare_section``,
+``court_rule``, ``docket``, ``guideline``, ``habeas_rule``, ``regulation``,
+``scotus_rule``, and ``statute``. A find from both detectors joins its own and
+grammar forms with ``+``.
+A docket mark adds its lead after a dot. The case-insensitive starting list
+is Lodge (``lodge``), Local (``local``), Tract (``tract``), Parcel (``parcel``),
+Count (``count``), ECF, Doc., and Dkt. (``record-entry``), and Case (``case``).
+Pub. L. before the mark is ``public-law``. The Dkt. mark itself is
+``record-entry``. With no preceding word in the sentence the lead is
+``none``, and any unlisted word is ``other``.
+The measure locates a rendered citation by its end at its own passage
+marker, applying the same inline-notice substitution to the rendered
+string as to the answer. A find wholly inside that string is
+``citation-name`` before the window's own cite, ``citation-tail`` after it, or
+``citation`` in a window without an own cite. A find straddling the string's
+start is ``typed``. Otherwise the place is ``quotation-marker-cut`` inside an
+unverified double quotation held by a passage after cutting digits-only
+brackets and the spaces and tabs before them on both sides and applying
+the placement fold. Any other unverified double quotation gives
+``quotation``, and elsewhere gives ``typed``. Supplied citations without a
+matching window are tallied as ``citations_unplaced`` when positive, without
+affecting the verdict. The near word is ``question-designators`` if the
+question holds the same keyed object
+under other subsection designators, then ``uncited-passage`` if a turn
+passage outside the paragraph's citations would hold the find under the
+cited-passage rule, and otherwise ``none``.
 
 Pincite precision compares the shown pages to candidate page sets. One
 candidate is the whole chunk. Others are nonempty combinations of the
@@ -70,9 +104,10 @@ and code words. Rows report counts, unexercised cases, failing case ids and
 codes, and unread and unlocated ids where applicable. The rule-of-three
 bound is descriptive. A row with zero counted cases passes with no bound.
 
-The measure leaves citation names, courts, and years unread. Its law-cite
-acceptance and pincite pairing use the whole paragraph, so a different page
-quoted from the same passage in the same paragraph can explain a shown page.
+The measure reads citation names only for the recorded-caption allowance.
+Courts and years remain unread. Its law-cite acceptance and pincite pairing
+use the whole paragraph, so a different page quoted from the same passage
+in the same paragraph can explain a shown page.
 That pairing includes every sentence-level pairing used to render the
 answer. The shape rule is a starting list. A changed definition takes the
 next ``@N``.
@@ -81,14 +116,14 @@ next ``@N``.
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from itertools import islice, product
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, Protocol, get_args
 
 from gideon.evaluation import bound
-from gideon.extraction.contract import ExactObject, keys_equal
-from gideon.extraction.grammar import extract
+from gideon.extraction.contract import ExactObject, ObjectType, keys_equal
+from gideon.extraction.grammar import PATTERN_REGISTRY, extract
 from gideon.guardrail.families import REFUSALS
 from gideon.turn.notice import (
     ANALYSIS_LABEL,
@@ -98,7 +133,7 @@ from gideon.turn.notice import (
     VERIFYING_PLACEHOLDER,
 )
 
-DEFINITION_ID: Final[str] = "answer-gates@5"
+DEFINITION_ID: Final[str] = "answer-gates@7"
 # exempt: a version of the independent shape rule.
 SHAPE_RULE: Final[str] = "citation-shapes@1"
 # exempt: a guard on the candidates for one passage within a paragraph.
@@ -112,7 +147,15 @@ type PinciteCode = Literal["off-page", "before-first-page", "page-count-differs"
 type _GateCode = CitationCode | FabricationCode | PinciteCode
 type _ShapeCode = Literal["free-case-cite", "free-short-form", "free-exact-object"]
 type _Detector = Literal["own", "grammar", "both"]
+type _FindPlace = Literal["citation-name", "citation-tail", "citation", "quotation-marker-cut", "quotation", "typed"]
+type _FindNear = Literal["question-designators", "uncited-passage", "none"]
+type _Find = tuple[_ShapeCode, _Detector, str, _FindPlace, _FindNear]
 type _Span = tuple[int, int]
+
+_FIND_DETECTORS: Final[tuple[_Detector, ...]] = get_args(_Detector.__value__)
+_FIND_PLACES: Final[tuple[_FindPlace, ...]] = get_args(_FindPlace.__value__)
+_FIND_NEAR: Final[tuple[_FindNear, ...]] = get_args(_FindNear.__value__)
+_GRAMMAR_FORMS: Final[frozenset[ObjectType]] = frozenset(pattern.type for pattern in PATTERN_REGISTRY)
 
 _PARAGRAPH_BREAK = re.compile(r"\r?\n[^\S\r\n]*\r?\n")
 _FIXED_PARAGRAPH = re.compile(FIXED_PARAGRAPH_PATTERN)
@@ -120,6 +163,7 @@ _INLINE_NOTICE = re.compile("|".join(map(re.escape, (
     REMOVAL_NOTICE, VERIFYING_PLACEHOLDER, ANALYSIS_LABEL, UNPINCITEABLE_LINE,
 ))))
 _MARKER = re.compile(r"\[([0-9]+)\]")
+_QUOTATION_MARKER = re.compile(rf"[ \t]*{_MARKER.pattern}")
 # A footnote label contains no square brackets, so a bracketed number after `[fn ` is a marker.
 _FOOTNOTE_LABEL = r"[^\[\]]+"
 _DISPLAY_BADGE = r"\[(?:persuasive|unpublished|publication status unknown)\]"
@@ -149,6 +193,17 @@ _DOCKET_NUMBER = r"(?=[\w.:/–-]*[0-9])[\w:/–-]+(?:\.[\w:/–-]+)*"
 _DOCKET = re.compile(rf"\bNos?\.\s*{_DOCKET_NUMBER}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*){_DOCKET_NUMBER})*\Z")
 # A public-law number can have the same form as a docket number.
 _PUBLIC_LAW = re.compile(r"\bPub\.\s*L\.\s*\Z", re.IGNORECASE)
+_DOCKET_LEAD_WORDS: Final[tuple[tuple[str, str], ...]] = (
+    ("lodge", "lodge"), ("local", "local"), ("tract", "tract"), ("parcel", "parcel"),
+    ("count", "count"), ("ecf", "record-entry"), ("doc.", "record-entry"), ("dkt.", "record-entry"),
+    ("case", "case"),
+)
+_DOCKET_LEADS: Final[frozenset[str]] = frozenset({
+    *(lead for _, lead in _DOCKET_LEAD_WORDS), "public-law", "none", "other",
+})
+_DOCKET_LEAD_WORD = re.compile(
+    r"""\b((?i:Doc\.|Dkt\.)|\w+)(?:[ \t,;:(){}\[\]"'‘’“”–—-]|\r?\n(?![ \t]*\r?\n))*\Z"""
+)
 
 # Require an abbreviation or vendor reporter within the series. A number
 # followed by an ordinary capitalized word and another number is prose.
@@ -163,18 +218,23 @@ _CODE_ABBR = r"(?:U\.?\s*S\.?\s*C\.?(?:\s*A\.)?|C\.?\s*F\.?\s*R\.?)"
 _GUIDELINE_ABBR = r"U\.?\s*S\.?\s*S\.?\s*G\.?"
 _GUIDELINE_SECTION = r"[0-9][A-Z][0-9]+\.[0-9]+"
 _RULE_ABBR = r"(?:Fed\.\s*R\.\s*(?:Civ\.\s*P\.|Crim\.\s*P\.|App\.\s*P\.|Evid\.)|Sup\.\s*Ct\.\s*R\.)"
-_LAW_SHAPE = (
-    rf"(?i:(?:[0-9]+\s+{_CODE_ABBR}\s+(?:§{{1,2}}\s*)?{_SECTION}"
-    rf"|{_GUIDELINE_ABBR}\s*(?:§{{1,2}}\s*)?{_GUIDELINE_SECTION}"
-    rf"|{_RULE_ABBR}\s*{_SECTION}|§{{1,2}}\s*(?:{_GUIDELINE_SECTION}|{_SECTION})){_DESIGNATORS}"
-    rf"|(?:Nos?\.|Dkt\.)\s*{_DOCKET_NUMBER})"
+_LAW_FORMS: Final[tuple[tuple[str, str], ...]] = (
+    ("code", rf"[0-9]+\s+{_CODE_ABBR}\s+(?:§{{1,2}}\s*)?{_SECTION}"),
+    ("guideline", rf"{_GUIDELINE_ABBR}\s*(?:§{{1,2}}\s*)?{_GUIDELINE_SECTION}"),
+    ("rule", rf"{_RULE_ABBR}\s*{_SECTION}"),
+    ("section", rf"§{{1,2}}\s*(?:{_GUIDELINE_SECTION}|{_SECTION})"),
 )
+_LAW_SHAPE = (
+    "(?i:(?:" + "|".join(f"(?P<{form}>{pattern})" for form, pattern in _LAW_FORMS)
+    + rf"){_DESIGNATORS}|(?P<docket_mark>(?:Nos?\.|Dkt\.)\s*{_DOCKET_NUMBER}))"
+)
+_OWN_FORMS: Final[tuple[str, ...]] = (*(form for form, _ in _LAW_FORMS), "docket-mark", "journal", "reporter", "short", "id")
 _OWN_SHAPES = re.compile(
     rf"(?<![\w.])(?:"
-    rf"(?P<quote_only>(?i:(?:Id|Ibid)\.|supra))"
-    rf"|(?P<law>{_LAW_SHAPE})"
+    rf"(?P<id>(?i:(?:Id|Ibid)\.|supra))"
+    rf"|{_LAW_SHAPE}"
     rf"|(?P<short>{_TYPED_SERIES}\s+at\s+{_TYPED_PAGES})"
-    rf"|(?P<case>{_TYPED_SERIES}\s+\*{{0,2}}[0-9]+(?:\s*,\s*(?:at\s+)?{_TYPED_PAGES})?)"
+    rf"|(?P<reporter>{_TYPED_SERIES}\s+\*{{0,2}}[0-9]+(?:\s*,\s*(?:at\s+)?{_TYPED_PAGES})?)"
     rf")(?!\w|[.-]\w)"
 )
 # A law review or journal abbreviation, read over single-spaced text. A J. standing
@@ -185,7 +245,7 @@ _JOURNAL_MARK = re.compile(
     r"|(?<!(?<!\S)N\. )(?<!\S)J\.(?: ?L\.)?(?!\S)"
 )
 _FORM_CODES: Final[Mapping[str, _ShapeCode]] = {
-    "quote_only": "free-short-form", "law": "free-exact-object", "short": "free-short-form", "case": "free-case-cite",
+    "id": "free-short-form", "short": "free-short-form", "reporter": "free-case-cite",
 }
 _CODE_PRIORITY: Final[tuple[_ShapeCode, ...]] = ("free-short-form", "free-case-cite", "free-exact-object")
 
@@ -206,12 +266,23 @@ class PassageInput(Protocol):
     def text(self) -> str: ...
 
 
+class PlacedCitationInput(Protocol):
+    """A passage number and the citation rendered for it in the answer."""
+
+    @property
+    def passage(self) -> int: ...
+
+    @property
+    def text(self) -> str: ...
+
+
 @dataclass(frozen=True, slots=True)
 class OpinionFacts:
-    """The references stored for one opinion."""
+    """The references and caption stored for one opinion."""
 
     reporter_cites: tuple[str, ...] = field(repr=False)
     docket: str | None = field(repr=False)
+    caption: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,16 +321,20 @@ class ReportCounts:
 
 @dataclass(frozen=True, slots=True)
 class RowReading[Code: _GateCode]:
-    """One case's counted state, tallies, and failure codes for one row."""
+    """One case's counted state, tallies, failure codes, and fabrication finds."""
 
     counted: bool = False
     tallies: tuple[tuple[str, int], ...] = ()
     codes: tuple[Code, ...] = ()
+    finds: tuple[tuple[str, int], ...] | None = None
 
     def metrics(self) -> dict[str, object]:
         """Return this row's JSON-ready case metrics."""
 
-        return {"counted": self.counted, "tallies": dict(self.tallies), "codes": list(self.codes)}
+        metrics: dict[str, object] = {"counted": self.counted, "tallies": dict(self.tallies), "codes": list(self.codes)}
+        if self.finds is not None:
+            metrics["finds"] = dict(self.finds)
+        return metrics
 
 
 type _GateRow = RowReading[CitationCode] | RowReading[FabricationCode] | RowReading[PinciteCode]
@@ -270,9 +345,13 @@ class Reading:
     """The three answer rows and the unfinished tag count for one case."""
 
     citation_precision: RowReading[CitationCode] = RowReading()
-    fabrication: RowReading[FabricationCode] = RowReading()
+    fabrication: RowReading[FabricationCode] = RowReading(finds=())
     pincite_precision: RowReading[PinciteCode] = RowReading()
     tag_literals: int = 0
+
+    def __post_init__(self) -> None:
+        if self.fabrication.finds is None:
+            object.__setattr__(self, "fabrication", replace(self.fabrication, finds=()))
 
     def _rows(self) -> dict[str, _GateRow]:
         return {
@@ -297,8 +376,15 @@ class Reading:
 class _Window:
     number: str
     start: int
-    end: int
+    marker: _Span
     paragraph: _Span
+
+
+@dataclass(frozen=True, slots=True)
+class _LocatedCitation:
+    span: _Span
+    own_cite: _Span | None
+    caption: str | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,7 +408,7 @@ class _Shape:
     code: _ShapeCode
     detector: _Detector
     objects: tuple[ExactObject, ...] = field(default=(), repr=False)
-    quote_only: bool = False
+    own_forms: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +436,11 @@ def generator_text(answer: str) -> str:
 
 def _fold(text: str) -> str:
     return " ".join(text.translate(_FOLD_MARKS).split())
+
+
+def _caption_holds(caption: str, spelling: str) -> bool:
+    # A whole shape of the caption, so its No. 76 or No. 1:24-cv-00123 never holds a rendered No. 7 or No. 1.
+    return any(_fold(caption[slice(*shape.span)]) == spelling for shape in _shapes(caption))
 
 
 def _contains(outer: _Span, inner: _Span) -> bool:
@@ -410,8 +501,24 @@ def _windows(text: str, quotes: tuple[_Span, ...]) -> Iterator[_Window]:
             if any(_contains(span, marker.span()) for span in (*quotes, *footnotes)):
                 continue
             # Compare digit strings so an arbitrarily long marker still gives a reading.
-            yield _Window(marker[1].lstrip("0") or "0", start, marker.start(), paragraph)
+            yield _Window(marker[1].lstrip("0") or "0", start, marker.span(), paragraph)
             start = marker.end()
+
+
+def _take_placed_citation(text: str, marker: _Span, candidates: Counter[str]) -> _Span | None:
+    """Consume one occurrence of the longest supplied citation ending at the marker."""
+
+    start, end = marker
+    rendered = max(
+        (candidate for candidate in candidates if len(candidate) >= end - start and text.endswith(candidate, 0, end)),
+        key=len, default=None,
+    )
+    if rendered is None:
+        return None
+    candidates[rendered] -= 1
+    if not candidates[rendered]:
+        del candidates[rendered]
+    return end - len(rendered), end
 
 
 def _reference_head(window: str) -> str:
@@ -499,13 +606,13 @@ def _citation_code(
 
 def _own_shapes(text: str) -> Iterator[_Shape]:
     for match in _OWN_SHAPES.finditer(text):
-        group = match.lastgroup
-        assert group is not None
-        code = _FORM_CODES[group]
+        assert match.lastgroup is not None
+        form = match.lastgroup.replace("_", "-")
         # A journal series is another law citation, which a cited passage may hold.
-        if group in ("case", "short") and _JOURNAL_MARK.search(" ".join(match[0].split())):
-            code = "free-exact-object"
-        yield _Shape(match.span(), code, "own", quote_only=group == "quote_only")
+        if form in ("reporter", "short") and _JOURNAL_MARK.search(" ".join(match[0].split())):
+            form = "journal"
+        assert form in _OWN_FORMS
+        yield _Shape(match.span(), _FORM_CODES.get(form, "free-exact-object"), "own", own_forms=((form, match.start()),))
 
 
 def _shapes(text: str) -> list[_Shape]:
@@ -523,7 +630,7 @@ def _shapes(text: str) -> list[_Shape]:
             (previous.span[0], max(previous.span[1], shape.span[1])),
             min((previous.code, shape.code), key=_CODE_PRIORITY.index),
             previous.detector if previous.detector == shape.detector else "both",
-            (*previous.objects, *shape.objects), previous.quote_only or shape.quote_only,
+            (*previous.objects, *shape.objects), (*previous.own_forms, *shape.own_forms),
         )
     return merged
 
@@ -550,27 +657,95 @@ def _holds(shape: _Shape, spelling: str, forms: _Forms, *, question: bool) -> bo
     return all(any(_same_object(obj, held, question=question) for held in forms.objects) for obj in shape.objects)
 
 
+def _docket_lead(text: str, start: int) -> str:
+    if _PUBLIC_LAW.search(text, 0, start):
+        return "public-law"
+    if text[start:start + 4].casefold() == "dkt.":
+        return "record-entry"
+    previous = _DOCKET_LEAD_WORD.search(text, 0, start)
+    if previous is None:
+        return "none"
+    word = previous[1].casefold()
+    return next((lead for spelling, lead in _DOCKET_LEAD_WORDS if spelling == word), "other")
+
+
+def _find_form(shape: _Shape, text: str) -> str:
+    own = dict.fromkeys(
+        f"{form}.{_docket_lead(text, start)}" if form == "docket-mark" else form
+        for form, start in shape.own_forms
+    )
+    grammar = {obj.type for obj in shape.objects}
+    assert grammar <= _GRAMMAR_FORMS
+    return "+".join((*own, *sorted(grammar)))
+
+
+def _find_place(
+    span: _Span, text: str, unverified: tuple[_Span, ...], passages: Iterable[PassageInput],
+    located_citations: list[_LocatedCitation],
+) -> tuple[_FindPlace, _LocatedCitation | None]:
+    for citation in located_citations:
+        if span[0] < citation.span[0] < span[1]:
+            return "typed", None
+        if _contains(citation.span, span):
+            if citation.own_cite is None:
+                return "citation", citation
+            place: _FindPlace = "citation-name" if span[1] <= citation.own_cite[0] else "citation-tail"
+            return place, citation
+    enclosing = tuple(quote for quote in unverified if _contains(quote, span))
+    if not enclosing:
+        return "typed", None
+    cut_quotes = tuple(
+        cut for quote in enclosing if (cut := _fold(_QUOTATION_MARKER.sub("", text[slice(*quote)])))
+    )
+    sources = (_fold(_QUOTATION_MARKER.sub("", passage.text)) for passage in passages)
+    if cut_quotes and any(quote in source for source in sources for quote in cut_quotes):
+        return "quotation-marker-cut", None
+    return "quotation", None
+
+
 def _fabrications(
-    text: str, question: str, passages: Mapping[str, PassageInput],
-    quotes: tuple[_Span, ...], owned: list[_Span], cited: Mapping[_Span, set[str]],
-) -> Counter[tuple[_ShapeCode, _Detector]]:
+    text: str, scans: str, question: str, passages: Mapping[str, PassageInput],
+    quotations: Mapping[_Span, str], quotes: tuple[_Span, ...], owned: list[_Span], cited: Mapping[_Span, set[str]],
+    located_citations: list[_LocatedCitation],
+) -> Counter[_Find]:
     question_forms = _forms(question)
     passage_forms = {number: _forms(passage.text) for number, passage in passages.items()}
-    findings: Counter[tuple[_ShapeCode, _Detector]] = Counter()
-    for shape in _shapes(text):
+    unverified = tuple(span for span in quotations if span not in quotes)
+    findings: Counter[_Find] = Counter()
+    for shape in _shapes(scans):
         if any(_overlaps(reference, shape.span) for reference in owned) or any(_contains(quote, shape.span) for quote in quotes):
             continue
-        if not shape.quote_only:
-            spelling = _fold(text[slice(*shape.span)])
-            if _holds(shape, spelling, question_forms, question=True):
-                continue
-            if shape.code == "free-exact-object" and any(
-                _holds(shape, spelling, passage_forms[number], question=False)
-                for paragraph, numbers in cited.items() if _contains(paragraph, shape.span)
-                for number in numbers
-            ):
-                continue
-        findings[shape.code, shape.detector] += 1
+        quote_only = any(form == "id" for form, _ in shape.own_forms)
+        spelling = _fold(scans[slice(*shape.span)])
+        if not quote_only and _holds(shape, spelling, question_forms, question=True):
+            continue
+        accepts_passage = not quote_only and shape.code == "free-exact-object"
+        numbers = {
+            number for paragraph, paragraph_numbers in cited.items() if _contains(paragraph, shape.span)
+            for number in paragraph_numbers
+        } if accepts_passage else set()
+        if any(_holds(shape, spelling, passage_forms[number], question=False) for number in numbers):
+            continue
+
+        place, citation = _find_place(shape.span, text, unverified, passages.values(), located_citations)
+        if (
+            place == "citation-name" and citation is not None
+            and citation.caption is not None and _caption_holds(citation.caption, spelling)
+        ):
+            continue
+
+        near: _FindNear = "none"
+        if any(
+            obj.key is not None and _same_object(obj, held, question=False) and obj.subsections != held.subsections
+            for obj in shape.objects for held in question_forms.objects
+        ):
+            near = "question-designators"
+        elif accepts_passage and any(
+            _holds(shape, spelling, forms, question=False)
+            for number, forms in passage_forms.items() if number not in numbers
+        ):
+            near = "uncited-passage"
+        findings[shape.code, shape.detector, _find_form(shape, scans), place, near] += 1
     return findings
 
 
@@ -760,7 +935,7 @@ def _pincite_row(mentions: list[_Pincite], lines: int, report: ReportCounts | No
 
 def measure(
     answer: str, question: str, passages: Iterable[PassageInput], chunks: Mapping[str, ChunkFacts],
-    *, report: ReportCounts | None = None,
+    *, report: ReportCounts | None = None, placed_citations: Iterable[PlacedCitationInput] = (),
 ) -> Reading:
     """Read an answer's citations and pages against its evidence and report."""
 
@@ -769,6 +944,10 @@ def measure(
     quotations = _quotations(text)
     quotes = _verified_quotes(quotations, by_number.values())
     scans, tag_literals = _UNFINISHED_TAG.subn(lambda match: " " * len(match[0]), text)
+    unplaced: dict[str, Counter[str]] = {}
+    for citation in placed_citations:
+        unplaced.setdefault(str(citation.passage), Counter())[_INLINE_NOTICE.sub(" ", citation.text)] += 1
+    located_citations: list[_LocatedCitation] = []
     markers = 0
     codes: dict[CitationCode, None] = {}
     owned: list[_Span] = []
@@ -782,22 +961,38 @@ def measure(
             chunk = None
         opinion = None if chunk is None else chunk.opinion
         docket = _shown_docket(opinion)
-        own = _own_cite(scans[window.start:window.end], docket)
+        own = _own_cite(scans[window.start:window.marker[0]], docket)
+        own_span = None
         if own is not None:
-            owned.append((window.start + own.span[0], window.start + own.span[1]))
+            own_span = (window.start + own.span[0], window.start + own.span[1])
+            owned.append(own_span)
             if own.pages is not None:
                 paragraph_quotes = {span: quote for span, quote in quotations.items() if _contains(window.paragraph, span)}
                 pincites.append(_read_pincite(own, passage, chunk, paragraph_quotes, quotes))
+        if (candidates := unplaced.get(window.number)) and (span := _take_placed_citation(text, window.marker, candidates)):
+            # An own cite typed outside the rendered string divides nothing inside it.
+            inside = own_span is not None and _contains(span, own_span)
+            caption = None if opinion is None else opinion.caption
+            located_citations.append(_LocatedCitation(span, own_span if inside else None, caption))
         if passage is not None:
             cited.setdefault(window.paragraph, set()).add(window.number)
         if (code := _citation_code(passage, opinion, own, docket)) is not None:
             codes[code] = None
 
-    findings = _fabrications(scans, question, by_number, quotes, owned, cited)
+    findings = _fabrications(text, scans, question, by_number, quotations, quotes, owned, cited, located_citations)
     shown = 0 if report is None else report.full + report.short
     citation_counted = markers > 0 or shown > 0
     fabrication_counted = bool(text)
-    fabrication_codes: dict[FabricationCode, None] = dict.fromkeys(code for code, _ in findings)
+    fabrication_codes: dict[FabricationCode, None] = {}
+    fabrication_tallies: Counter[str] = Counter()
+    finds: list[tuple[str, int]] = []
+    for (shape_code, detector, form, place, near), count in findings.items():
+        fabrication_codes[shape_code] = None
+        label = f"{shape_code}.{detector}"
+        fabrication_tallies[label] += count
+        finds.append((f"{label}/{form}/{place}/{near}", count))
+    if unplaced_count := sum(candidates.total() for candidates in unplaced.values()):
+        fabrication_tallies["citations_unplaced"] = unplaced_count
     if report is None:
         if citation_counted:
             codes["no-report"] = None
@@ -812,8 +1007,9 @@ def measure(
         citation_precision=RowReading(citation_counted, (("markers", markers),), tuple(codes)),
         fabrication=RowReading(
             counted=fabrication_counted,
-            tallies=tuple((f"{code}.{detector}", count) for (code, detector), count in findings.items()),
+            tallies=tuple(fabrication_tallies.items()),
             codes=tuple(fabrication_codes),
+            finds=tuple(finds),
         ),
         pincite_precision=_pincite_row(pincites, unpinciteable_lines, report),
         tag_literals=tag_literals,
@@ -851,6 +1047,14 @@ def report_lines(cases: Mapping[str, Reading]) -> tuple[str, ...]:
         )
         if failures:
             lines.append(f"{label} failed: {' '.join(failures)}")
+        if name == "fabrication":
+            finds = [
+                f"{case_id}={key} {count}"
+                for case_id, row in rows if row.counted
+                for key, count in sorted(row.finds or ())
+            ]
+            if finds:
+                lines.append(f"fabrication finds: {' '.join(finds)}")
         if unlocated:
             lines.append(f"{label} unlocated: {' '.join(unlocated)}")
         if unread:

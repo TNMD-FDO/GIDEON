@@ -175,7 +175,7 @@ Models pull fetches and verifies the selected profile's model files, adding the 
 
 ### gideon engine verify
 
-Engine verify runs corpus-independent engine, frontend guardrail, embedding, and reranker checks, recording their results. A CSA or developer runs it after an engine or driver change; install and upgrade also run it. It refuses while an evaluation holds the engine lock.
+Engine verify runs corpus-independent engine, frontend guardrail, Research answer, embedding, and reranker checks and records their results. Eight Research cases use frozen evidence to check for complete answers that render the expected citation forms, leave no raw source tags, and agree with the recorded citation counts. A CSA or developer runs it after an engine or driver change. Install, upgrade, and rollback also run it. It refuses while an evaluation holds the engine lock.
 
 **Command.** `gideon engine verify`.\
 **Steps.** [docs/runbooks/model-upgrade.md §7](runbooks/model-upgrade.md).
@@ -287,9 +287,9 @@ Index reseed loads the rendered users, roles, and mappings into OpenSearch by st
 
 ### gideon eval run --slice <name>
 
-Eval run scores an evaluation set, compares per-case verdicts with the committed reference, and records the run and results with the gate's verdict as its exit code. A developer runs it with the system Python; a proposal's run uses `sudo python3 -B -m gideon eval run …` from the proposal checkout. Engine-reaching runs take the engine lock and obey their time window.
+Eval run scores an evaluation set, compares per-case verdicts with the committed reference, and records the run and results with the gate's verdict as its exit code. A developer runs it with the system Python; a proposal's run uses `sudo python3 -B -m gideon eval run …` from the proposal checkout. Engine-reaching runs take the engine lock and obey their time window. Use `--width <n>` to set how many cases run at once in `guardrails` and `research-qa-*`, which default to four concurrent cases.
 
-**Command.** `gideon eval run --slice <name> [--stack ci] [--decision --against <run-id>] [--challenger] [--force] [--set <dir>] [--kind <kind>] [--unsigned | --tuning] [--baseline off|plan-off|plan-on] [--override KEY=VALUE]... [--thinking-budget <n>|off] [--keep <file>]`.\
+**Command.** `gideon eval run --slice <name> [--width <n>] [--stack ci] [--decision --against <run-id>] [--challenger] [--force] [--set <dir>] [--kind <kind>] [--unsigned | --tuning] [--baseline off|plan-off|plan-on] [--override KEY=VALUE]... [--thinking-budget <n>|off] [--keep <file>]`.\
 **Steps.** For a model decision, [docs/runbooks/model-upgrade.md §8](runbooks/model-upgrade.md).
 
 The quiet window covers weeknights 19:00 to 06:00 and Friday 19:00 to Monday 06:00 in the site's timezone. The account used for evaluation turns through the frontend is called the eval identity.
@@ -336,7 +336,7 @@ The ten Research slices, `judgments` and the nine `research-qa` ones, compare wi
 
 A zero-tolerance gate reports counted cases and the 3/n bound on its gate row and `bound:` line before `verdict`, and a `research-qa` run's three answer rows report their own counts and bounds beside it; the count stays on the run record, while the bound is reported without gating. Recorded engine-reaching runs carry the engine's in-flight maximum and preemption count on the run and `record` rows, with those readings unknown when Prometheus is unreadable or engine scrapes do not cover the span.
 
-At 21:00 office time, the nightly timer runs `general-smoke` then `guardrails` in one `--kind nightly` invocation, waiting once behind a held engine and stopping each suite at 06:00; on the build box, the challenger's pair follows.
+At 21:00 office time, the nightly timer runs `general-smoke`, `guardrails`, `research-qa-lookup`, `research-qa-unanswerable`, `research-qa-section-attribution`, `research-qa-treatment`, `research-qa-existence`, and `judgments` in that order in one `--kind nightly` invocation; a release tree that does not ship a suite's slice leaves it out of the unit and its rules, so a public install runs seven, ending with `research-qa-existence`. The invocation takes its exit code from the last suite, so a passing `judgments` run lets the build box start the challenger pair even after an earlier Research gate failure. The alert rules still page for that failure from the suite's recorded verdict. The nightly waits for a held engine lock until the lock becomes available or the night ends. Every scheduled suite must start inside 19:00–06:00 and is recorded as partial if it is still running at 06:00, including suites that run without the engine. On production, when `--generation` is omitted and there is no live generation, each suite that needs one prints a `skip` row naming the suite, returns exit code 0 for that pass, and writes no run record.
 
 ### gideon eval reference --run <id>
 
